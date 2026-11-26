@@ -136,6 +136,13 @@ impl WriteCore {
             let queued =
                 self.enqueue_window(&inputs, true, sample, WindowKind::Point, staged.is_some())?;
             deadline = Instant::now() + self.config.timeout;
+            #[cfg(test)]
+            if std::mem::take(&mut self.test_hooks.lock().expire_next_write_deadline) {
+                // Already expired: the resolution wait below fails at its first
+                // predicate check, which is how a real deadline behaves once it
+                // passes. Tests use this to time a caller out without a delay.
+                deadline = started;
+            }
             if let (Some(started), Some(counters)) = (admission_started.take(), staged) {
                 counters.record_timing(LiveTimingStage::LeasedPutAdmission, elapsed(started), 1);
             }
