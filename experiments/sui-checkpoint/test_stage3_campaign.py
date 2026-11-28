@@ -516,6 +516,8 @@ class Driver(unittest.TestCase):
         self.assertEqual((record['count'], record['scaled']), (50_000, 200_000))
         self.assertEqual(record['final_window_seconds'], 40.0)
         self.assertTrue(record['final_in_band'])
+        # The corrected window's record is part of the passed evidence.
+        self.assertIn('rescale.json', json.dumps(entry))
         # The rerun reads the rescaled spec; the frozen spec is untouched.
         self.assertEqual(json.loads(Path(record['path']).read_text())['phases']
                          ['measurement_operations'], 200_000)

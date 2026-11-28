@@ -997,6 +997,9 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                 rescale = stage3_specs.rescale_for(cell, measure_window(output))
                 if rescale is not None:
                     write_rescale(output, rescale)
+                    # The record is written after run_cell scanned the
+                    # evidence; re-scan so it is published and verified.
+                    produced = artifacts(output)
                     if bucket is not None:
                         bucket.publish(cell['id'], produced, output,
                                        attempt=entry['attempts'])
@@ -1028,6 +1031,7 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                                 f'{stage3_specs.MAX_WINDOW_SECONDS} s; kept as measured')
                             entry['window_note'] = rescale['final_reason']
                         write_rescale(output, rescale)
+                        produced = artifacts(output)
                 if bucket is not None:
                     bucket.publish(cell['id'], produced, output, attempt=entry['attempts'])
                     ledger.mark_passed(entry, produced, store=bucket.ledger_store)
