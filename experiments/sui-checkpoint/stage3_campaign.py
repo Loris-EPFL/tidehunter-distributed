@@ -114,6 +114,14 @@ class CellFailure(RuntimeError):
         self.record = record
 
 
+class WindowOutOfBand(ValueError):
+    """A cell whose window cannot reach the plan's 9.1 band is invalid (9.4).
+
+    The one allowed rescale either cannot move a floor- or cap-bound count or
+    leaves the window outside 20-120 s; plan 9.9 then stops Stage 3.
+    """
+
+
 def quote(value):
     return shlex.quote(str(value))
 
@@ -993,13 +1001,19 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                               if owners is not None else ()))
                 # Plan 9.4 step 4: one rescale of a cell whose own measured
                 # window left the 9.1 band. The attempt that left the band is
-                # published and recorded as superseded, never passed.
+                # published and recorded as superseded, never passed. A cell
+                # that still cannot reach the band is invalid and Stage 3 stops
+                # (plan 9.9), and so is a cell whose bounded count cannot move.
                 rescale = stage3_specs.rescale_for(cell, measure_window(output))
                 if rescale is not None:
                     write_rescale(output, rescale)
                     # The record is written after run_cell scanned the
                     # evidence; re-scan so it is published and verified.
                     produced = artifacts(output)
+                    if not rescale['rerun']:
+                        # The floor or a cap already binds: a second identical
+                        # attempt measures the same cell, so it never passes.
+                        raise WindowOutOfBand(rescale['reason'])
                     if bucket is not None:
                         bucket.publish(cell['id'], produced, output,
                                        attempt=entry['attempts'])
@@ -1007,31 +1021,32 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                                      count=rescale['count'], window=rescale['window'],
                                      scaled=rescale['scaled'])
                     save(ledger, bucket)
-                    if rescale['rerun']:
-                        cell = dict(cell, path=rescale['path'])
-                        entry = ledger.begin(stage=cell['stage'], cell_id=cell['id'],
-                                             config_hash=cell['config_hash'],
-                                             unit=cell.get('unit'), start_from='fresh')
-                        save(ledger, bucket)
-                        watchers = gate_owners(cell)
-                        produced = run_cell(
-                            cell, runner, output=output, stale_root=stale_root,
-                            attempt=entry['attempts'], timeout=timeout,
-                            watchers=watchers,
-                            stops=owners.stops[before:] if owners is not None else (),
-                            cleanups=(owners.cleanups[cleanups_before:]
-                                      if owners is not None else ()))
-                        final = measure_window(output)
-                        rescale.update(final_window_seconds=final,
-                                       final_in_band=stage3_specs.window_in_band(final))
-                        if not rescale['final_in_band']:
-                            rescale['final_reason'] = (
-                                f'the one rescale kept a {final:.1f} s window outside '
-                                f'{stage3_specs.MIN_WINDOW_SECONDS}-'
-                                f'{stage3_specs.MAX_WINDOW_SECONDS} s; kept as measured')
-                            entry['window_note'] = rescale['final_reason']
+                    cell = dict(cell, path=rescale['path'])
+                    entry = ledger.begin(stage=cell['stage'], cell_id=cell['id'],
+                                         config_hash=cell['config_hash'],
+                                         unit=cell.get('unit'), start_from='fresh')
+                    save(ledger, bucket)
+                    watchers = gate_owners(cell)
+                    produced = run_cell(
+                        cell, runner, output=output, stale_root=stale_root,
+                        attempt=entry['attempts'], timeout=timeout,
+                        watchers=watchers,
+                        stops=owners.stops[before:] if owners is not None else (),
+                        cleanups=(owners.cleanups[cleanups_before:]
+                                  if owners is not None else ()))
+                    final = measure_window(output)
+                    rescale.update(final_window_seconds=final,
+                                   final_in_band=stage3_specs.window_in_band(final))
+                    if not rescale['final_in_band']:
+                        rescale['final_reason'] = (
+                            f'the one rescale kept a {final:.1f} s window outside '
+                            f'{stage3_specs.MIN_WINDOW_SECONDS}-'
+                            f'{stage3_specs.MAX_WINDOW_SECONDS} s')
                         write_rescale(output, rescale)
                         produced = artifacts(output)
+                        raise WindowOutOfBand(rescale['final_reason'])
+                    write_rescale(output, rescale)
+                    produced = artifacts(output)
                 if bucket is not None:
                     bucket.publish(cell['id'], produced, output, attempt=entry['attempts'])
                     ledger.mark_passed(entry, produced, store=bucket.ledger_store)
@@ -1040,6 +1055,23 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                 save(ledger, bucket)
                 results.append(dict(id=cell['id'], status='passed', mode=runner.mode,
                                     rescaled=bool(rescale and rescale['rerun'])))
+            except WindowOutOfBand as error:
+                # Plan 9.1/9.4: a window outside the band is invalid, never a
+                # passed cell, and Stage 3 stops on the first one (9.9).
+                write_lifecycle(
+                    output,
+                    stops=owners.stops[before:] if owners is not None else (),
+                    cleanups=(owners.cleanups[cleanups_before:]
+                              if owners is not None else ()))
+                ledger.invalidate(entry, error)
+                if bucket is not None:
+                    bucket.evidence.persist_failure(
+                        entry, failure_artifacts(output), error)
+                save(ledger, bucket)
+                results.append(dict(id=cell['id'], status='invalid', mode=runner.mode,
+                                    failure=str(error)))
+                if stop_on_failure:
+                    break
             except Exception as error:
                 # The failure upload keeps the attempt's receipt, run.json and
                 # samples: a fleet DELETE must not destroy the only copy. A

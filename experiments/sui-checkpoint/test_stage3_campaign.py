@@ -533,14 +533,38 @@ class Driver(unittest.TestCase):
         self.assertEqual(record['final_window_seconds'], 40.0)
         self.assertEqual(entry['attempts'], 2)
 
-    def test_a_second_out_of_band_window_is_kept_with_the_reason(self):
+    def test_a_second_out_of_band_window_invalidates_the_cell(self):
         result, entry, record, cell = self.windowed([10_000_000_000, 10_000_000_000])
-        self.assertEqual(result['status'], 'passed')
-        self.assertEqual(entry['attempts'], 2)
+        self.assertEqual(result['status'], 'invalid')
+        self.assertIn('kept a 10.0 s window', result['failure'])
+        self.assertEqual(entry['status'], 'invalid')
         self.assertFalse(record['final_in_band'])
-        self.assertIn('kept as measured', record['final_reason'])
-        self.assertIn('10.0 s window', entry['window_note'])
         self.assertEqual([row['status'] for row in entry['superseded']], ['superseded'])
+        self.assertTrue((self.root / 'stage3' / 'out' / cell['id']
+                         / 'rescale.json').is_file())
+
+    def test_a_floor_bound_count_is_invalid_and_stops_the_stage(self):
+        """20,000 calls at 165 calls/s is a 121 s cell: the count cannot move."""
+        first = self.grid_cell(count=20_000)
+        second_path = self.root / 'stage3' / 'spec' / 'S3-A1-c4-native-cache0.json'
+        second = dict(id='S3-A1-c4-native-cache0', stage='stage3',
+                      unit='S3-A1-c4-native-cache0', arm='A', tier='native',
+                      path=str(second_path), config_hash=ledger_module.config_hash(
+                          spec=ledger_module.sha256_file(second_path), knobs={},
+                          engine_rev='e', sui_rev='s', binary_ids={'kv': 'b'}))
+        os.environ['WINDOW_NS_SEQ'] = '121000000000,40000000000'
+        self.addCleanup(os.environ.pop, 'WINDOW_NS_SEQ', None)
+        results, planned = self.run_campaign(cells=[first, second])
+        self.assertEqual(len(planned), 2)
+        # Plan 9.9 stops after the first invalid cell.
+        self.assertEqual([row['status'] for row in results], ['invalid'])
+        self.assertIn('cannot reach the band', results[0]['failure'])
+        out = self.root / 'stage3' / 'out' / first['id']
+        record = json.loads((out / 'rescale.json').read_text())
+        self.assertFalse(record['rerun'])
+        self.assertEqual(record['scaled'], record['count'])
+        # The record written after run_cell's scan is in the failure evidence.
+        self.assertTrue((out / 'rescale.json').is_file())
 
     def test_an_arm_a_rescale_rerun_resets_the_owners_first(self):
         """A rerun mints a new database, so the one-slot owner must be empty.

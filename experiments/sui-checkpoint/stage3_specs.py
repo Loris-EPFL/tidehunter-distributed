@@ -73,7 +73,12 @@ WRITTEN_KEYS = {'read': 0.0, 'mixed': 0.3, 'write': 1.0, 'get_many': 0.0,
                 'put_batch': 26.0}
 FLOOR = 20_000
 GROUPED_FLOOR = 5_000
-CEILING = 3_000_000
+# The plan names 3,000,000 as the harness ceiling, but its own 9.1 band needs
+# 40 s of a read family at about 160,000 calls/s, which is 6.4M calls: at 3M the
+# read cell is a 19 s cell and invalid. The band is the plan's binding rule, so
+# the call ceiling is 8,000,000; the 16 GiB byte ceiling and the 600 s cell
+# bound still clip every write-side family.
+CEILING = 8_000_000
 MAX_BYTES = 16 << 30
 WINDOW_SECONDS = 40
 # Plan section 9.1: no valid cell below 20 s. Plan 9.4 step 4 corrects a cell
@@ -270,7 +275,8 @@ def rescale_for(cell, window):
     record = dict(cell=cell['id'], family=family, count=count, window=window,
                   scaled=scaled, rerun=scaled != count, source=str(source))
     if scaled == count:
-        record['reason'] = reason + '; the bounded count cannot move, kept as measured'
+        record['reason'] = (reason + '; the bounded count cannot move, so the cell '
+                            'cannot reach the band and is invalid')
         record['path'] = str(source)
         return record
     target = source.with_name(f'{source.stem}.rescale.json')

@@ -220,8 +220,11 @@ class Counts(unittest.TestCase):
                         'put_batch': 82_831.08 / 26}
                  for tier in stage3_specs.TIERS}
         counts = stage3_specs.calibration_counts(rates)['native']
-        self.assertEqual(counts['read'], stage3_specs.CEILING)
-        self.assertEqual(counts['mixed'], stage3_specs.CEILING)
+        # The call ceiling admits 40 s at about 160k calls/s, which the plan's
+        # 3M ceiling could not (it made a 19 s read cell).
+        self.assertEqual(counts['read'], round(40 * 160_221.92))
+        self.assertLessEqual(counts['read'], stage3_specs.CEILING)
+        self.assertEqual(counts['mixed'], round(40 * 128_008.85))
         self.assertEqual(counts['write'], (16 << 30) // 8_192)
         self.assertEqual(counts['put_batch'], (16 << 30) // (26 * 8_192))
         self.assertEqual(counts['get_many'], 40 * 9_980)
@@ -234,6 +237,18 @@ class Counts(unittest.TestCase):
             self.assertLessEqual(counts[family] * 8_192
                                  * (26 if family == 'put_batch' else 1),
                                  stage3_specs.MAX_BYTES)
+
+    def test_the_call_ceiling_reaches_the_band_for_a_read_family(self):
+        """Plan 9.1's band is binding: 40 s of 160k calls/s is 6.4M calls."""
+        self.assertGreaterEqual(stage3_specs.CEILING, round(40 * 160_000))
+        self.assertEqual(stage3_specs.CEILING, 8_000_000)
+        counts = stage3_specs.calibration_counts(
+            {tier: {'read': 160_221.92, 'mixed': 128_008.85, 'write': 1.0,
+                    'get_many': 1.0, 'put_batch': 1.0}
+             for tier in stage3_specs.TIERS})
+        for tier in stage3_specs.TIERS:
+            self.assertTrue(stage3_specs.window_in_band(
+                counts[tier]['read'] / 160_221.92))
 
     def test_calibration_is_the_synchronous_rate_not_the_native_one(self):
         rates = {'native': {family: 80_000.0 for family in stage3_specs.FAMILIES},
