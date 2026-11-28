@@ -39,9 +39,11 @@ import socket
 import tempfile
 import time
 
-STATUSES = ('pending', 'running', 'passed', 'failed', 'invalid', 'not_reached')
+STATUSES = ('pending', 'running', 'passed', 'failed', 'invalid', 'not_reached',
+            'superseded')
 PASSED = 'passed'
 INVALID = 'invalid'
+SUPERSEDED = 'superseded'
 
 # The campaign production geometry: coordinator read cache off in every cell and
 # a 1024 MiB coordinator index fragment. A cell whose plan row forces another
@@ -318,8 +320,23 @@ class Ledger:
             status='running', attempts=(previous['attempts'] if previous else 0) + 1,
             started_unix_ns=time.time_ns(), finished_unix_ns=None,
             result_paths=[], start_from=start_from, failure=None, stale=stale,
-            host=socket.gethostname(), updated_ns=time.time_ns())
+            host=socket.gethostname(), updated_ns=time.time_ns(),
+            superseded=list(previous.get('superseded', [])) if previous else [])
         self.entries[key] = entry
+        return entry
+
+    def supersede(self, entry, reason, **fields):
+        """Record one attempt as superseded: its artifacts stay, it never passes.
+
+        Plan section 9.4 step 4 allows one rescale per cell; the attempt that
+        left the window band is kept here with its own reason and numbers, and
+        the cell's own entry is re-begun for the rescaled attempt.
+        """
+        entry.setdefault('superseded', []).append(
+            dict(attempt=entry['attempts'], status=SUPERSEDED,
+                 reason=str(reason), **fields))
+        entry.update(status=SUPERSEDED, failure=str(reason),
+                     finished_unix_ns=time.time_ns(), updated_ns=time.time_ns())
         return entry
 
     def fail(self, entry, reason):

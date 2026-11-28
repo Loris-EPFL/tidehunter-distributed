@@ -921,6 +921,19 @@ def write_lifecycle(output, *, stops=(), cleanups=()):
         write_stops(Path(output) / 'owner-cleanup.json', cleanups)
 
 
+def write_rescale(output, record):
+    """Plan 9.4 step 4 evidence: both attempts, the count and the reason."""
+    path = Path(output) / 'rescale.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+    return path
+
+
+def measure_window(output):
+    """The measurement window of one finished cell, from its own samples."""
+    return proc_sampler.sample_totals(Path(output) / 'samples.csv')['window_seconds']
+
+
 def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket=None,
                  only=None, from_=None, stop_on_failure=True, timeout=None,
                  allow_local_ledger=False):
@@ -965,13 +978,51 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                     stops=owners.stops[before:] if owners is not None else (),
                     cleanups=(owners.cleanups[cleanups_before:]
                               if owners is not None else ()))
+                # Plan 9.4 step 4: one rescale of a cell whose own measured
+                # window left the 9.1 band. The attempt that left the band is
+                # published and recorded as superseded, never passed.
+                rescale = stage3_specs.rescale_for(cell, measure_window(output))
+                if rescale is not None:
+                    write_rescale(output, rescale)
+                    if bucket is not None:
+                        bucket.publish(cell['id'], produced, output,
+                                       attempt=entry['attempts'])
+                    ledger.supersede(entry, rescale['reason'],
+                                     count=rescale['count'], window=rescale['window'],
+                                     scaled=rescale['scaled'])
+                    save(ledger, bucket)
+                    if rescale['rerun']:
+                        cell = dict(cell, path=rescale['path'])
+                        entry = ledger.begin(stage=cell['stage'], cell_id=cell['id'],
+                                             config_hash=cell['config_hash'],
+                                             unit=cell.get('unit'), start_from='fresh')
+                        save(ledger, bucket)
+                        produced = run_cell(
+                            cell, runner, output=output, stale_root=stale_root,
+                            attempt=entry['attempts'], timeout=timeout,
+                            watchers=(owners.watchers()
+                                      if (owners and cell['arm'] == 'A') else ()),
+                            stops=owners.stops[before:] if owners is not None else (),
+                            cleanups=(owners.cleanups[cleanups_before:]
+                                      if owners is not None else ()))
+                        final = measure_window(output)
+                        rescale.update(final_window_seconds=final,
+                                       final_in_band=stage3_specs.window_in_band(final))
+                        if not rescale['final_in_band']:
+                            rescale['final_reason'] = (
+                                f'the one rescale kept a {final:.1f} s window outside '
+                                f'{stage3_specs.MIN_WINDOW_SECONDS}-'
+                                f'{stage3_specs.MAX_WINDOW_SECONDS} s; kept as measured')
+                            entry['window_note'] = rescale['final_reason']
+                        write_rescale(output, rescale)
                 if bucket is not None:
                     bucket.publish(cell['id'], produced, output, attempt=entry['attempts'])
                     ledger.mark_passed(entry, produced, store=bucket.ledger_store)
                 else:
                     campaign_upload.pass_local(ledger, entry, produced)
                 save(ledger, bucket)
-                results.append(dict(id=cell['id'], status='passed', mode=runner.mode))
+                results.append(dict(id=cell['id'], status='passed', mode=runner.mode,
+                                    rescaled=bool(rescale and rescale['rerun'])))
             except Exception as error:
                 # The failure upload keeps the attempt's receipt, run.json and
                 # samples: a fleet DELETE must not destroy the only copy. A

@@ -76,6 +76,10 @@ GROUPED_FLOOR = 5_000
 CEILING = 3_000_000
 MAX_BYTES = 16 << 30
 WINDOW_SECONDS = 40
+# Plan section 9.1: no valid cell below 20 s. Plan 9.4 step 4 corrects a cell
+# above 120 s (and a cell below 20 s) once, with its own measured rate.
+MIN_WINDOW_SECONDS = 20
+MAX_WINDOW_SECONDS = 120
 # Plan section 9.4: a 10 s calibration, not a burst. 200,000 calls reach 1.3 s
 # on a read family and 6 s or more on a write family at window-2 rates, so a
 # write family is measured sustained, which its 0.24 s pilot was not.
@@ -212,6 +216,72 @@ def receipt_path(root, tier, partition):
     """Where the driver copies the owner-published durability receipt."""
     return (Path(root) / 'stage3' / 'owner-durability' / tier /
             f'node-{partition}.durability.json')
+
+
+def window_in_band(window):
+    """Plan section 9.1: no valid cell below 20 s; 9.4 corrects above 120 s."""
+    return window is not None and MIN_WINDOW_SECONDS <= window <= MAX_WINDOW_SECONDS
+
+
+def family_of(document):
+    """The family whose mix the spec's workload names."""
+    mix = (document.get('workload') or {}).get('mix')
+    for family, declared in MIXES.items():
+        if declared == mix:
+            return family
+    raise ValueError(f'spec workload mix names no stage-3 family: {mix}')
+
+
+def rescale_count(count, window, family, value_size):
+    """Plan 9.4 step 4: 40 s of the cell's own measured rate, bounded.
+
+    The corrected count is still clipped to the floor, the call ceiling, the
+    harness byte ceiling and the cell deadline: a rescale can never buy a cell
+    more than the floor or the caps allow.
+    """
+    rate = count / window
+    scaled = max(FLOOR, min(CEILING, round(WINDOW_SECONDS * rate)))
+    cap = byte_cap(family, value_size)
+    if cap is not None:
+        scaled = min(scaled, cap)
+    return min(scaled, round(rate * DEADLINE_SECONDS))
+
+
+def rescale_for(cell, window):
+    """The one rescale plan 9.4 allows a cell whose window left the band.
+
+    Returns None when the window is in band. A bounded count that cannot move
+    (floor or a cap already binds the original count) returns a record with
+    `rerun=False`: the measured window stays with its reason, because a second
+    identical run measures the same cell. The rescaled spec is written beside
+    the frozen one as `<case>.rescale.json`, so the frozen spec is unchanged
+    and a resume still matches the passed cell's config hash.
+    """
+    if not window or window <= 0 or window_in_band(window):
+        return None
+    source = Path(cell['path'])
+    document = json.loads(source.read_text())
+    count = document['phases']['measurement_operations']
+    family = family_of(document)
+    value_size = document['dataset']['value_size']
+    scaled = rescale_count(count, window, family, value_size)
+    reason = (f'window {window:.1f} s outside {MIN_WINDOW_SECONDS}-'
+              f'{MAX_WINDOW_SECONDS} s at {count} calls')
+    record = dict(cell=cell['id'], family=family, count=count, window=window,
+                  scaled=scaled, rerun=scaled != count, source=str(source))
+    if scaled == count:
+        record['reason'] = reason + '; the bounded count cannot move, kept as measured'
+        record['path'] = str(source)
+        return record
+    target = source.with_name(f'{source.stem}.rescale.json')
+    rescaled = json.loads(json.dumps(document))
+    rescaled['phases']['measurement_operations'] = scaled
+    rescaled['phases']['warmup_operations'] = int(scaled * WARMUP_FRACTION)
+    rescaled['limits']['max_operations'] = operation_limit(scaled)
+    target.write_text(json.dumps(rescaled, indent=2, sort_keys=True) + '\n')
+    record.update(path=str(target),
+                  reason=f'{reason}; rescaled once to {scaled} calls')
+    return record
 
 
 def load_external(directory, *, tier, database=None):

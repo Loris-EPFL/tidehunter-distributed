@@ -75,11 +75,20 @@ FAKE = textwrap.dedent("""\
     parser.add_argument('--validate-config', action='store_true')
     args = parser.parse_args()
     case = Path(args.config).stem
+    cell = case[:-len('.rescale')] if case.endswith('.rescale') else case
     log = Path(os.environ['CALL_LOG'])
+    prior = 0
+    if log.exists():
+        prior = sum(1 for line in log.read_text().splitlines() if line == cell)
     with log.open('a') as stream:
-        stream.write(case + '\\n')
-    if case in os.environ.get('FAIL_CASES', '').split(','):
+        stream.write(cell + '\\n')
+    if cell in os.environ.get('FAIL_CASES', '').split(','):
         raise SystemExit(2)
+    seq = [int(value) for value in os.environ.get('WINDOW_NS_SEQ', '').split(',') if value]
+    window_ns = seq[min(prior, len(seq) - 1)] if seq else int(
+        os.environ.get('WINDOW_NS', '40000000000'))
+    if case.startswith('S3-CAL') or case == 'S3-P1-armB-c8-synchronous-probe':
+        window_ns = 4_000_000
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     (out / 'summary.json').write_text(json.dumps({
@@ -91,8 +100,12 @@ FAKE = textwrap.dedent("""\
         'completed_operations': 5}))
     rows = ['phase,operation,outcome,api_ns,completed_ns,bytes',
             'preload,put,success,0,0,8192']
-    rows += [f'measurement,put,success,{index * 1000},'
-             f'{index * 1000000},8192' for index in range(5)]
+    if case.startswith('S3-CAL') or case == 'S3-P1-armB-c8-synchronous-probe':
+        rows += [f'measurement,put,success,{index * 1000},'
+                 f'{index * 1000000},8192' for index in range(5)]
+    else:
+        rows += [f'measurement,put,success,0,{window_ns * index // 4},8192'
+                 for index in range(5)]
     (out / 'samples.csv').write_text('\\n'.join(rows) + '\\n')
     """)
 
@@ -157,6 +170,7 @@ class FakeRemote:
         self.owner_ready = {}
         self.owner_ready_by_tier = {}
         self.tier_for_next_start = None
+        self.windows = {}
         self.alive = set()
         self.fail_cases = set()
 
@@ -238,6 +252,13 @@ class FakeRemote:
             'status': 'completed', 'errors_or_wrong_values': 0,
             'completed_operations': 5}).encode()
         files[f'{output}/samples.csv'] = MEASUREMENT_CSV
+        if not (case.startswith('S3-CAL') or case == stage3_specs.PROBE_CASE):
+            window = self.windows.get(case, 40.0)
+            rows = ['phase,operation,outcome,api_ns,completed_ns,bytes',
+                    'preload,put,success,0,0,8192']
+            rows += [f'measurement,put,success,0,{int(window * 1e9) * i // 4},8192'
+                     for i in range(5)]
+            files[f'{output}/samples.csv'] = ('\n'.join(rows) + '\n').encode()
         config = Path(tokens[tokens.index('--config') + 1])
         database = config.parent.parent / 'db' / config.stem
         files[f'{database}/evidence/read.json'] = b'{"read": 1}\n'
@@ -451,6 +472,73 @@ class Driver(unittest.TestCase):
         record = json.loads((output / 'run.json').read_text())
         self.assertEqual((record['execution'], record['host']), ('host', 'H1'))
         self.assertEqual(record['local_output'], str(output))
+
+    def grid_cell(self, case_id='S3-A1-c2-native-cache0', count=50_000):
+        """One real grid spec and its ledger cell, for the window band rules."""
+        specs = self.root / 'stage3' / 'spec'
+        for stale in specs.glob('*.json'):
+            stale.unlink()
+        paths = stage3_specs.write(self.root,
+                                   counts=stage3_specs.operation_counts(count))
+        path = next(path for path in paths if path.stem == case_id)
+        return dict(id=case_id, stage='stage3', unit=case_id, arm='A', tier='native',
+                    path=str(path), config_hash=ledger_module.config_hash(
+                        spec=ledger_module.sha256_file(path), knobs={}, engine_rev='e',
+                        sui_rev='s', binary_ids={'kv': 'b'}))
+
+    def windowed(self, sequence, *, count=50_000):
+        """Run one cell whose attempts see `sequence` measurement windows."""
+        cell = self.grid_cell(count=count)
+        os.environ['WINDOW_NS_SEQ'] = ','.join(str(value) for value in sequence)
+        self.addCleanup(os.environ.pop, 'WINDOW_NS_SEQ', None)
+        results, _ = self.run_campaign(cells=[cell])
+        entry = self.ledger().load().entries[('stage3', cell['id'])]
+        out = self.root / 'stage3' / 'out' / cell['id']
+        record = (json.loads((out / 'rescale.json').read_text())
+                  if (out / 'rescale.json').is_file() else None)
+        return results[0], entry, record, cell
+
+    def test_a_window_inside_the_band_is_not_rescaled(self):
+        result, entry, record, cell = self.windowed([40_000_000_000])
+        self.assertEqual(result['status'], 'passed')
+        self.assertFalse(result['rescaled'])
+        self.assertIsNone(record)
+        self.assertEqual(entry['attempts'], 1)
+        self.assertEqual(entry['superseded'], [])
+
+    def test_a_low_window_is_rescaled_up_once(self):
+        result, entry, record, cell = self.windowed([10_000_000_000, 40_000_000_000])
+        self.assertEqual(result['status'], 'passed')
+        self.assertTrue(result['rescaled'])
+        self.assertEqual(entry['attempts'], 2)
+        self.assertEqual([row['status'] for row in entry['superseded']], ['superseded'])
+        self.assertEqual(entry['superseded'][0]['window'], 10.0)
+        self.assertEqual((record['count'], record['scaled']), (50_000, 200_000))
+        self.assertEqual(record['final_window_seconds'], 40.0)
+        self.assertTrue(record['final_in_band'])
+        # The rerun reads the rescaled spec; the frozen spec is untouched.
+        self.assertEqual(json.loads(Path(record['path']).read_text())['phases']
+                         ['measurement_operations'], 200_000)
+        self.assertEqual(json.loads(Path(cell['path']).read_text())['phases']
+                         ['measurement_operations'], 50_000)
+
+    def test_a_high_window_is_rescaled_down_once(self):
+        result, entry, record, cell = self.windowed([200_000_000_000, 40_000_000_000])
+        self.assertEqual(result['status'], 'passed')
+        self.assertTrue(result['rescaled'])
+        # 50,000 x 40 / 200 = 10,000, below the 20,000 floor.
+        self.assertEqual(record['scaled'], stage3_specs.FLOOR)
+        self.assertEqual(record['final_window_seconds'], 40.0)
+        self.assertEqual(entry['attempts'], 2)
+
+    def test_a_second_out_of_band_window_is_kept_with_the_reason(self):
+        result, entry, record, cell = self.windowed([10_000_000_000, 10_000_000_000])
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(entry['attempts'], 2)
+        self.assertFalse(record['final_in_band'])
+        self.assertIn('kept as measured', record['final_reason'])
+        self.assertIn('10.0 s window', entry['window_note'])
+        self.assertEqual([row['status'] for row in entry['superseded']], ['superseded'])
 
     def test_a_host_cell_that_exceeds_its_timeout_is_killed(self):
         class Hanging(FakeRemote):
