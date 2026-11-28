@@ -948,6 +948,11 @@ def is_reference(cell):
     return stage3_specs.declared_cache(cell['id']) >= stage3_specs.REFERENCE_CACHE_ENTRIES
 
 
+def cap_bound(rescale):
+    """The call ceiling is what binds this cell's count, not a floor or a byte cap."""
+    return max(rescale['count'], rescale['scaled']) >= stage3_specs.CEILING
+
+
 def measure_window(output):
     """The measurement window of one finished cell, from its own samples."""
     return proc_sampler.sample_totals(Path(output) / 'samples.csv')['window_seconds']
@@ -1024,10 +1029,9 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                     if not rescale['rerun']:
                         # The floor or a cap already binds: a second identical
                         # attempt measures the same cell. The cache-on reference
-                        # pair is the one labelled exception (plan 9.3): its rate
-                        # is bound by the call ceiling, not by a defect, and it
-                        # does not stop Stage 3.
-                        if not is_reference(cell):
+                        # pair is the one labelled exception (plan 9.3) when the
+                        # call ceiling is what binds; anything else is invalid.
+                        if not (is_reference(cell) and cap_bound(rescale)):
                             raise WindowOutOfBand(rescale['reason'])
                         rescale['band_exception'] = (
                             'cache-on reference, window below 20 s by the call ceiling')
@@ -1064,9 +1068,21 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                                 f'the one rescale kept a {final:.1f} s window outside '
                                 f'{stage3_specs.MIN_WINDOW_SECONDS}-'
                                 f'{stage3_specs.MAX_WINDOW_SECONDS} s')
-                            write_rescale(output, rescale)
-                            produced = artifacts(output)
-                            raise WindowOutOfBand(rescale['final_reason'])
+                            # The real cache-on path starts at the frozen read
+                            # count (~6.4M), corrects to the 8M ceiling and still
+                            # measures ~9 s: the same labelled exception, gated
+                            # on the ceiling being what binds, passes the pair.
+                            if is_reference(cell) and cap_bound(rescale):
+                                rescale['band_exception'] = (
+                                    'cache-on reference, window below 20 s by the '
+                                    'call ceiling')
+                                write_rescale(output, rescale)
+                                produced = artifacts(output)
+                                entry['band_exception'] = rescale['band_exception']
+                            else:
+                                write_rescale(output, rescale)
+                                produced = artifacts(output)
+                                raise WindowOutOfBand(rescale['final_reason'])
                         write_rescale(output, rescale)
                         produced = artifacts(output)
                 if bucket is not None:

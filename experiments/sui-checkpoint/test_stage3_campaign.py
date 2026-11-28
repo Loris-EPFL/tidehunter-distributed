@@ -556,27 +556,31 @@ class Driver(unittest.TestCase):
         self.assertEqual(entry['attempts'], 2)
 
     def test_a_cache_on_reference_cell_is_a_labelled_band_exception(self):
-        """S3-C1 at ~860k calls/s needs ~34M calls for 20 s; the cap is 8M."""
-        first = self.grid_cell('S3-C1-c16-native-cache1000', count=8_000_000)
+        """The frozen read count corrects to the 8M ceiling and still measures ~9 s."""
+        first = self.grid_cell('S3-C1-c16-native-cache1000', count=6_349_206)
         second_path = self.root / 'stage3' / 'spec' / 'S3-A1-c4-native-cache0.json'
         second = dict(id='S3-A1-c4-native-cache0', stage='stage3',
                       unit='S3-A1-c4-native-cache0', arm='A', tier='native',
                       path=str(second_path), config_hash=ledger_module.config_hash(
                           spec=ledger_module.sha256_file(second_path), knobs={},
                           engine_rev='e', sui_rev='s', binary_ids={'kv': 'b'}))
-        os.environ['WINDOW_NS_SEQ'] = '9000000000,40000000000'
+        os.environ['WINDOW_NS_SEQ'] = '7400000000,9300000000'
         self.addCleanup(os.environ.pop, 'WINDOW_NS_SEQ', None)
         results, _ = self.run_campaign(cells=[first, second])
         # The labelled exception passes and does not stop Stage 3: the next
-        # cell runs (its own 8M count is invalid here, which is the second
-        # attempt's business, not the reference exception).
+        # cell runs (its own count is not a reference, so it is not excepted).
         self.assertEqual(results[0]['status'], 'passed')
         self.assertEqual(len(results), 2)
         entry = self.ledger().load().entries[('stage3', first['id'])]
+        self.assertEqual(entry['attempts'], 2)
+        self.assertEqual([row['status'] for row in entry['superseded']], ['superseded'])
+        self.assertEqual(entry['superseded'][0]['scaled'], 8_000_000)
         self.assertIn('cache-on reference', entry['band_exception'])
         record = json.loads((self.root / 'stage3' / 'out' / first['id']
                              / 'rescale.json').read_text())
-        self.assertFalse(record['rerun'])
+        self.assertTrue(record['rerun'])
+        self.assertEqual(record['scaled'], 8_000_000)
+        self.assertFalse(record['final_in_band'])
         self.assertIn('by the call ceiling', record['band_exception'])
 
     def test_the_cli_exits_nonzero_when_stage_three_stops(self):
