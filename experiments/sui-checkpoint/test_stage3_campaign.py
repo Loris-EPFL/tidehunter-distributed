@@ -543,28 +543,60 @@ class Driver(unittest.TestCase):
         self.assertTrue((self.root / 'stage3' / 'out' / cell['id']
                          / 'rescale.json').is_file())
 
-    def test_a_floor_bound_count_is_invalid_and_stops_the_stage(self):
-        """20,000 calls at 165 calls/s is a 121 s cell: the count cannot move."""
-        first = self.grid_cell(count=20_000)
+    def test_a_floor_bound_cell_is_rescaled_into_the_band(self):
+        """20,000 calls at 165 calls/s is 121 s; the floor is lowered instead."""
+        result, entry, record, cell = self.windowed([121_000_000_000, 40_000_000_000],
+                                                    count=20_000)
+        self.assertEqual(result['status'], 'passed')
+        self.assertTrue(result['rescaled'])
+        self.assertTrue(record['floor_lowered'])
+        self.assertIn('floor lowered to keep the plan 9.1 band', record['floor_reason'])
+        self.assertEqual(record['scaled'], round(40 * 20_000 / 121.0))
+        self.assertTrue(record['final_in_band'])
+        self.assertEqual(entry['attempts'], 2)
+
+    def test_a_cache_on_reference_cell_is_a_labelled_band_exception(self):
+        """S3-C1 at ~860k calls/s needs ~34M calls for 20 s; the cap is 8M."""
+        first = self.grid_cell('S3-C1-c16-native-cache1000', count=8_000_000)
         second_path = self.root / 'stage3' / 'spec' / 'S3-A1-c4-native-cache0.json'
         second = dict(id='S3-A1-c4-native-cache0', stage='stage3',
                       unit='S3-A1-c4-native-cache0', arm='A', tier='native',
                       path=str(second_path), config_hash=ledger_module.config_hash(
                           spec=ledger_module.sha256_file(second_path), knobs={},
                           engine_rev='e', sui_rev='s', binary_ids={'kv': 'b'}))
-        os.environ['WINDOW_NS_SEQ'] = '121000000000,40000000000'
+        os.environ['WINDOW_NS_SEQ'] = '9000000000,40000000000'
         self.addCleanup(os.environ.pop, 'WINDOW_NS_SEQ', None)
-        results, planned = self.run_campaign(cells=[first, second])
-        self.assertEqual(len(planned), 2)
-        # Plan 9.9 stops after the first invalid cell.
-        self.assertEqual([row['status'] for row in results], ['invalid'])
-        self.assertIn('cannot reach the band', results[0]['failure'])
-        out = self.root / 'stage3' / 'out' / first['id']
-        record = json.loads((out / 'rescale.json').read_text())
+        results, _ = self.run_campaign(cells=[first, second])
+        # The labelled exception passes and does not stop Stage 3: the next
+        # cell runs (its own 8M count is invalid here, which is the second
+        # attempt's business, not the reference exception).
+        self.assertEqual(results[0]['status'], 'passed')
+        self.assertEqual(len(results), 2)
+        entry = self.ledger().load().entries[('stage3', first['id'])]
+        self.assertIn('cache-on reference', entry['band_exception'])
+        record = json.loads((self.root / 'stage3' / 'out' / first['id']
+                             / 'rescale.json').read_text())
         self.assertFalse(record['rerun'])
-        self.assertEqual(record['scaled'], record['count'])
-        # The record written after run_cell's scan is in the failure evidence.
-        self.assertTrue((out / 'rescale.json').is_file())
+        self.assertIn('by the call ceiling', record['band_exception'])
+
+    def test_the_cli_exits_nonzero_when_stage_three_stops(self):
+        """`runner.sh` writes main's rc into DONE; a stop must not read as 0."""
+        root = self.base / 'cli'
+        root.mkdir()
+        self.addCleanup(os.environ.pop, 'WINDOW_NS_SEQ', None)
+        command = [sys.executable, str(Path(stage3_campaign.__file__)),
+                   '--mode', 'rehearsal', '--root', str(root),
+                   '--binary', str(self.binary), '--allow-local-ledger',
+                   '--only', 'S3-A1-c2-native-cache0']
+        os.environ['WINDOW_NS_SEQ'] = '10000000000,10000000000'
+        stopped = subprocess.run(command, env=dict(os.environ),
+                                 capture_output=True, text=True)
+        self.assertEqual(stopped.returncode, 3, stopped.stderr[-500:])
+        self.assertIn('stage 3 stopped:', stopped.stderr)
+        os.environ['WINDOW_NS_SEQ'] = '40000000000'
+        passed = subprocess.run(command, env=dict(os.environ),
+                                capture_output=True, text=True)
+        self.assertEqual(passed.returncode, 0, passed.stderr[-500:])
 
     def test_an_arm_a_rescale_rerun_resets_the_owners_first(self):
         """A rerun mints a new database, so the one-slot owner must be empty.

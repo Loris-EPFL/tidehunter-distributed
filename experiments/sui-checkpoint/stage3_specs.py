@@ -190,7 +190,8 @@ def calibration_counts(rates):
             if not isinstance(rate, (int, float)) or not rate > 0:
                 raise ValueError(f'{tier} {family} has no measured rate from its '
                                  'calibration cell')
-            count = max(FLOOR, min(CEILING, round(WINDOW_SECONDS * rate)))
+            count = min(CEILING, round(WINDOW_SECONDS * rate))
+            count = max(count, band_floor(rate))
             cap = byte_cap(family)
             if cap is not None:
                 count = min(count, cap)
@@ -228,6 +229,16 @@ def window_in_band(window):
     return window is not None and MIN_WINDOW_SECONDS <= window <= MAX_WINDOW_SECONDS
 
 
+def band_floor(rate):
+    """The plan's 20,000 floor, kept only while its own window stays in band.
+
+    Plan 9.1 bounds a valid cell at 120 s, so a floor that would push a slow
+    family past it is lowered to 40 s of calls; the deviation travels in the
+    calibration and cell records as 'floor lowered to keep the plan 9.1 band'.
+    """
+    return FLOOR if FLOOR / rate <= MAX_WINDOW_SECONDS else round(WINDOW_SECONDS * rate)
+
+
 def family_of(document):
     """The family whose mix the spec's workload names."""
     mix = (document.get('workload') or {}).get('mix')
@@ -245,7 +256,8 @@ def rescale_count(count, window, family, value_size):
     more than the floor or the caps allow.
     """
     rate = count / window
-    scaled = max(FLOOR, min(CEILING, round(WINDOW_SECONDS * rate)))
+    scaled = min(CEILING, round(WINDOW_SECONDS * rate))
+    scaled = max(scaled, band_floor(rate))
     cap = byte_cap(family, value_size)
     if cap is not None:
         scaled = min(scaled, cap)
@@ -273,7 +285,10 @@ def rescale_for(cell, window):
     reason = (f'window {window:.1f} s outside {MIN_WINDOW_SECONDS}-'
               f'{MAX_WINDOW_SECONDS} s at {count} calls')
     record = dict(cell=cell['id'], family=family, count=count, window=window,
-                  scaled=scaled, rerun=scaled != count, source=str(source))
+                  scaled=scaled, rerun=scaled != count, source=str(source),
+                  floor_lowered=scaled < FLOOR)
+    if scaled < FLOOR:
+        record['floor_reason'] = 'floor lowered to keep the plan 9.1 band'
     if scaled == count:
         record['reason'] = (reason + '; the bounded count cannot move, so the cell '
                             'cannot reach the band and is invalid')

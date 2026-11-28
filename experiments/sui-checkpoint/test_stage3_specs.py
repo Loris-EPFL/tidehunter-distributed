@@ -204,7 +204,10 @@ class Counts(unittest.TestCase):
         counts = stage3_specs.calibration_counts(
             {tier: dict(measured) for tier in stage3_specs.TIERS})
         self.assertEqual(counts['native']['read'], 40_000)
-        self.assertEqual(counts['native']['mixed'], stage3_specs.FLOOR)
+        # 1 call/s: the 20,000 floor would be a 20,000 s cell, so the floor is
+        # lowered to 40 s of calls ('floor lowered to keep the plan 9.1 band').
+        self.assertEqual(counts['native']['mixed'], 40)
+        self.assertEqual(counts['native']['mixed'] / 1.0, stage3_specs.WINDOW_SECONDS)
         # 40 s of 8 KiB writes is over the 16 GiB harness byte ceiling.
         self.assertEqual(counts['native']['write'], (16 << 30) // 8_192)
         self.assertEqual(counts['native']['get_many'], 80_000)
@@ -237,6 +240,27 @@ class Counts(unittest.TestCase):
             self.assertLessEqual(counts[family] * 8_192
                                  * (26 if family == 'put_batch' else 1),
                                  stage3_specs.MAX_BYTES)
+
+    def test_the_floor_is_lowered_to_keep_the_band(self):
+        # 165 calls/s: the 20,000 floor is a 121 s cell; 40 s of calls is 6,600.
+        self.assertEqual(stage3_specs.band_floor(165), round(40 * 165))
+        # 216 calls/s: the floor is a 93 s cell, inside the band, so it stands.
+        self.assertEqual(stage3_specs.band_floor(216), stage3_specs.FLOOR)
+        self.assertEqual(
+            stage3_specs.rescale_count(20_000, 121.2, 'put_batch', 8_192),
+            round(40 * 20_000 / 121.2))
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = stage3_specs.write(
+                Path(tmp), counts=stage3_specs.operation_counts(20_000))
+            path = next(path for path in paths
+                        if path.stem == 'S3-A8-c4-synchronous-cache0')
+            record = stage3_specs.rescale_for({'id': path.stem, 'path': str(path)},
+                                              121.2)
+            self.assertTrue(record['floor_lowered'])
+            self.assertIn('floor lowered to keep the plan 9.1 band',
+                          record['floor_reason'])
+            self.assertTrue(record['rerun'])
+            self.assertEqual(record['scaled'], round(40 * 20_000 / 121.2))
 
     def test_the_call_ceiling_reaches_the_band_for_a_read_family(self):
         """Plan 9.1's band is binding: 40 s of 160k calls/s is 6.4M calls."""

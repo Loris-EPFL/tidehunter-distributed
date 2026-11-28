@@ -878,9 +878,15 @@ def calibrate(*, root, runner, owners, ledger, bucket, external, identity_for,
                           calls_per_second=rate,
                           expected_window_seconds=stage3_specs.WINDOW_SECONDS))
     counts = stage3_specs.calibration_counts(rates)
+    lowered = {tier: [family for family, count in families.items()
+                      if count < stage3_specs.FLOOR]
+               for tier, families in counts.items()}
     document = dict(schema=2, window_seconds=stage3_specs.WINDOW_SECONDS,
                     pilot_operations=stage3_specs.PILOT_OPERATIONS,
-                    family_rates=rates, counts=counts, cells=cells)
+                    family_rates=rates, counts=counts,
+                    floor_lowered=lowered,
+                    floor_reason='floor lowered to keep the plan 9.1 band',
+                    cells=cells)
     path = root / 'stage3' / 'calibration.json'
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n')
     if bucket is not None:
@@ -935,6 +941,11 @@ def write_rescale(output, record):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
     return path
+
+
+def is_reference(cell):
+    """The plan 9.3 cache-on reference pair (S3-C1, S3-C2, value cache 1,000)."""
+    return stage3_specs.declared_cache(cell['id']) >= stage3_specs.REFERENCE_CACHE_ENTRIES
 
 
 def measure_window(output):
@@ -1012,41 +1023,52 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                     produced = artifacts(output)
                     if not rescale['rerun']:
                         # The floor or a cap already binds: a second identical
-                        # attempt measures the same cell, so it never passes.
-                        raise WindowOutOfBand(rescale['reason'])
-                    if bucket is not None:
-                        bucket.publish(cell['id'], produced, output,
-                                       attempt=entry['attempts'])
-                    ledger.supersede(entry, rescale['reason'],
-                                     count=rescale['count'], window=rescale['window'],
-                                     scaled=rescale['scaled'])
-                    save(ledger, bucket)
-                    cell = dict(cell, path=rescale['path'])
-                    entry = ledger.begin(stage=cell['stage'], cell_id=cell['id'],
-                                         config_hash=cell['config_hash'],
-                                         unit=cell.get('unit'), start_from='fresh')
-                    save(ledger, bucket)
-                    watchers = gate_owners(cell)
-                    produced = run_cell(
-                        cell, runner, output=output, stale_root=stale_root,
-                        attempt=entry['attempts'], timeout=timeout,
-                        watchers=watchers,
-                        stops=owners.stops[before:] if owners is not None else (),
-                        cleanups=(owners.cleanups[cleanups_before:]
-                                  if owners is not None else ()))
-                    final = measure_window(output)
-                    rescale.update(final_window_seconds=final,
-                                   final_in_band=stage3_specs.window_in_band(final))
-                    if not rescale['final_in_band']:
-                        rescale['final_reason'] = (
-                            f'the one rescale kept a {final:.1f} s window outside '
-                            f'{stage3_specs.MIN_WINDOW_SECONDS}-'
-                            f'{stage3_specs.MAX_WINDOW_SECONDS} s')
+                        # attempt measures the same cell. The cache-on reference
+                        # pair is the one labelled exception (plan 9.3): its rate
+                        # is bound by the call ceiling, not by a defect, and it
+                        # does not stop Stage 3.
+                        if not is_reference(cell):
+                            raise WindowOutOfBand(rescale['reason'])
+                        rescale['band_exception'] = (
+                            'cache-on reference, window below 20 s by the call ceiling')
                         write_rescale(output, rescale)
                         produced = artifacts(output)
-                        raise WindowOutOfBand(rescale['final_reason'])
-                    write_rescale(output, rescale)
-                    produced = artifacts(output)
+                        entry['band_exception'] = rescale['band_exception']
+                        rescale = None
+                    if rescale is not None:
+                        if bucket is not None:
+                            bucket.publish(cell['id'], produced, output,
+                                           attempt=entry['attempts'])
+                        ledger.supersede(entry, rescale['reason'],
+                                         count=rescale['count'], window=rescale['window'],
+                                         scaled=rescale['scaled'])
+                        save(ledger, bucket)
+                        cell = dict(cell, path=rescale['path'])
+                        entry = ledger.begin(stage=cell['stage'], cell_id=cell['id'],
+                                             config_hash=cell['config_hash'],
+                                             unit=cell.get('unit'), start_from='fresh')
+                        save(ledger, bucket)
+                        watchers = gate_owners(cell)
+                        produced = run_cell(
+                            cell, runner, output=output, stale_root=stale_root,
+                            attempt=entry['attempts'], timeout=timeout,
+                            watchers=watchers,
+                            stops=owners.stops[before:] if owners is not None else (),
+                            cleanups=(owners.cleanups[cleanups_before:]
+                                      if owners is not None else ()))
+                        final = measure_window(output)
+                        rescale.update(final_window_seconds=final,
+                                       final_in_band=stage3_specs.window_in_band(final))
+                        if not rescale['final_in_band']:
+                            rescale['final_reason'] = (
+                                f'the one rescale kept a {final:.1f} s window outside '
+                                f'{stage3_specs.MIN_WINDOW_SECONDS}-'
+                                f'{stage3_specs.MAX_WINDOW_SECONDS} s')
+                            write_rescale(output, rescale)
+                            produced = artifacts(output)
+                            raise WindowOutOfBand(rescale['final_reason'])
+                        write_rescale(output, rescale)
+                        produced = artifacts(output)
                 if bucket is not None:
                     bucket.publish(cell['id'], produced, output, attempt=entry['attempts'])
                     ledger.mark_passed(entry, produced, store=bucket.ledger_store)
@@ -1481,6 +1503,13 @@ def main():
                           if measurements is not None else None,
                           probe_note=probe_note if cluster else None,
                           planned=[cell['id'] for cell in planned], results=results)))
+    # A terminal invalid or failed cell stops Stage 3 (plan 9.9); the runner
+    # records this rc in DONE-<phase>.json, so it must not read as success.
+    stopped = [row['id'] for row in results
+               if row['status'] in ('invalid', 'failed')]
+    if stopped:
+        sys.stderr.write('stage 3 stopped: ' + ', '.join(stopped) + '\n')
+    return 3 if stopped else 0
 
 
 if __name__ == '__main__':
