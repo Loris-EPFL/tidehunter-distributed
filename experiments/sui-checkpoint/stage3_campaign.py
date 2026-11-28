@@ -960,21 +960,34 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
             output = root / 'stage3' / 'out' / cell['id']
             before = len(owners.stops) if owners is not None else 0
             cleanups_before = len(owners.cleanups) if owners is not None else 0
-            try:
-                if runner is None:
-                    raise ValueError(f'arm {cell["arm"]} cell {cell["id"]} has no runner')
-                if cell['arm'] == 'B' and owners is not None:
+
+            def gate_owners(cell):
+                """The per-attempt owner gate: stop, wipe the root, start again.
+
+                Every arm-A attempt mints a new database identity and the
+                scenario owner admits one database, so a rescale's rerun needs
+                the same reset the first attempt got; a forced stop fails it.
+                """
+                if owners is None:
+                    return ()
+                if cell['arm'] == 'B':
                     owners.stop()
-                if cell['arm'] == 'A' and owners is not None:
+                else:
                     owners.reset(cell['tier'])
-                forced = owners.forced(before) if owners is not None else []
+                forced = owners.forced(before)
                 if forced:
                     raise ValueError('owner stop needed a forced kill on '
                                      + ', '.join(sorted(forced)))
+                return owners.watchers() if cell['arm'] == 'A' else ()
+
+            try:
+                if runner is None:
+                    raise ValueError(f'arm {cell["arm"]} cell {cell["id"]} has no runner')
+                watchers = gate_owners(cell)
                 produced = run_cell(
                     cell, runner, output=output, stale_root=stale_root,
                     attempt=entry['attempts'], timeout=timeout,
-                    watchers=owners.watchers() if (owners and cell['arm'] == 'A') else (),
+                    watchers=watchers,
                     stops=owners.stops[before:] if owners is not None else (),
                     cleanups=(owners.cleanups[cleanups_before:]
                               if owners is not None else ()))
@@ -997,11 +1010,11 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                                              config_hash=cell['config_hash'],
                                              unit=cell.get('unit'), start_from='fresh')
                         save(ledger, bucket)
+                        watchers = gate_owners(cell)
                         produced = run_cell(
                             cell, runner, output=output, stale_root=stale_root,
                             attempt=entry['attempts'], timeout=timeout,
-                            watchers=(owners.watchers()
-                                      if (owners and cell['arm'] == 'A') else ()),
+                            watchers=watchers,
                             stops=owners.stops[before:] if owners is not None else (),
                             cleanups=(owners.cleanups[cleanups_before:]
                                       if owners is not None else ()))

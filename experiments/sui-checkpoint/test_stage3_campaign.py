@@ -540,6 +540,41 @@ class Driver(unittest.TestCase):
         self.assertIn('10.0 s window', entry['window_note'])
         self.assertEqual([row['status'] for row in entry['superseded']], ['superseded'])
 
+    def test_an_arm_a_rescale_rerun_resets_the_owners_first(self):
+        """A rerun mints a new database, so the one-slot owner must be empty.
+
+        LocalRunner archives the coordinator database per attempt; without the
+        per-attempt owner reset the rerun would meet the first attempt's
+        provisioned database, which is the window-1 owner limit defect.
+        """
+        remote = FakeRemote()
+        preparations = self.external()
+        owners = stage3_campaign.Owners(remote, preparations, root=self.root,
+                                        guest_root=self.base / 'guest')
+        for tier in stage3_specs.TIERS:
+            self.seed_owner_files(remote, preparations[tier], tier)
+        start = owners.start
+
+        def start_on(tier):
+            remote.tier_for_next_start = tier
+            return start(tier)
+
+        owners.start = start_on
+        cell = self.grid_cell()
+        os.environ['WINDOW_NS_SEQ'] = '10000000000,40000000000'
+        self.addCleanup(os.environ.pop, 'WINDOW_NS_SEQ', None)
+        results, _ = self.run_campaign(cells=[cell], remote=remote, owners=owners)
+        self.assertEqual(results[0]['status'], 'passed')
+        self.assertTrue(results[0]['rescaled'])
+        guest = str(self.base / 'guest')
+        wipes = collections.Counter(host for host, command in remote.calls
+                                    if command.startswith(f'rm -rf {guest}'))
+        # One owner reset per attempt, on both owner hosts.
+        self.assertEqual(sorted(wipes.values()), [2, 2])
+        self.assertEqual(sorted(collections.Counter(
+            row['host'] for row in owners.stops).values()), [2, 2])
+        self.assertEqual(owners.forced(), [])
+
     def test_a_host_cell_that_exceeds_its_timeout_is_killed(self):
         class Hanging(FakeRemote):
             def shell(self, host, command, *, stdin=None, check=True):
