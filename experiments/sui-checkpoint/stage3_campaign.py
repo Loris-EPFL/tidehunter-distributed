@@ -809,19 +809,23 @@ def run_probe(*, path, identity, runner, owners, root, ledger, bucket, timeout,
 
 
 def projection(measurements, counts, *, counts_source):
-    """What one probe cell predicts for the synchronous arm-B grid cells."""
+    """What one probe cell predicts for the synchronous arm-B grid cells.
+
+    The probe is an arm-B `synchronous` write cell, so its projection uses the
+    `synchronous` write count; the Native count is a different freeze.
+    """
     rate = measurements['calls_per_second']
     value = dict(measurements, counts_source=counts_source,
-                 grid_measurement_operations=counts['native']['write'],
+                 grid_measurement_operations=counts['synchronous']['write'],
                  arm_b_synchronous_cells_in_plan=ARM_B_SYNCHRONOUS_CELLS,
                  note=('arm B is one in-process native database with a per-write WAL '
                        'barrier; the projection replaces the probe measurement window '
-                       'by 1.1 x the frozen write count at the measured rate and keeps '
-                       'the measured preload time'))
+                       'by 1.1 x the frozen synchronous write count at the measured rate '
+                       'and keeps the measured preload time'))
     if not rate:
         value['error'] = 'the probe measurement window was empty'
         return value
-    grid_calls = counts['native']['write'] * (1 + stage3_specs.WARMUP_FRACTION)
+    grid_calls = counts['synchronous']['write'] * (1 + stage3_specs.WARMUP_FRACTION)
     value['projected_grid_cell_seconds'] = (
         measurements['preload_seconds'] + grid_calls / rate)
     value['projected_arm_b_synchronous_seconds'] = (

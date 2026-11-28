@@ -720,11 +720,15 @@ class Phases(Driver):
         # The probe installed the native archive so arm B has its binary.
         self.assertEqual(owners.installed, 'native')
         self.assertIsNone(owners.active)
-        document = stage3_campaign.projection(
-            measurements, stage3_specs.operation_counts(50_000), counts_source='test')
-        self.assertEqual(document['grid_measurement_operations'], 50_000)
+        baseline = stage3_specs.operation_counts(50_000)
+        counts = {tier: dict(families, write=50_000 if tier == 'native' else 90_000)
+                  for tier, families in baseline.items()}
+        document = stage3_campaign.projection(measurements, counts, counts_source='test')
+        # The probe is an arm-B synchronous write cell: its projection names the
+        # synchronous freeze, not the native one.
+        self.assertEqual(document['grid_measurement_operations'], 90_000)
         self.assertAlmostEqual(document['projected_grid_cell_seconds'],
-                               measurements['preload_seconds'] + 55_000 / 1250.0)
+                               measurements['preload_seconds'] + 99_000 / 1250.0)
         path = stage3_campaign.write_projection(self.root, None, document)
         self.assertEqual(json.loads(path.read_text())['counts_source'], 'test')
 
