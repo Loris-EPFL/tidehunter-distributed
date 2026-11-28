@@ -1,6 +1,9 @@
 """Small, bounded Compute Engine and Cloud Storage JSON REST clients."""
+import base64
 import datetime
 import hashlib
+import http.client
+import io
 import ipaddress
 import json
 import os
@@ -18,6 +21,17 @@ STORAGE_ENDPOINT = 'https://storage.googleapis.com'
 # a long cell never sends an expired token.
 TOKEN_LIFETIME_SECONDS = 3600
 TOKEN_REFRESH_MARGIN_SECONDS = 60
+# A single multipart POST sends the whole body through one 30 s socket and has
+# no retry, so a 950 MB samples.csv failed after its cell had passed (28
+# November 2026). Bodies above this threshold use the resumable protocol.
+RESUMABLE_THRESHOLD = 32 * 1024 * 1024
+# GCS requires each resumable chunk to be a multiple of 256 KiB.
+RESUMABLE_CHUNK_SIZE = 32 * 1024 * 1024
+# Consecutive transient failures allowed before the upload is declared failed.
+RESUMABLE_ATTEMPTS = 5
+# Each chunk gets its own socket bound; no request covers the whole object.
+RESUMABLE_TIMEOUT_SECONDS = 300
+TRANSIENT_STATUS = (408, 429, 500, 502, 503, 504)
 
 
 class ApiError(RuntimeError):
@@ -25,6 +39,19 @@ class ApiError(RuntimeError):
         self.status = status
         self.message = message
         super().__init__(f'Google API {status}: {message}')
+
+
+class _TransientUploadError(RuntimeError):
+    """A resumable request that can be retried without losing committed bytes."""
+
+
+class _ExistingObject(Exception):
+    """The immutable object already exists; the caller decides if it matches."""
+
+
+class _ExpiredSession(Exception):
+    """The resumable session no longer exists; restart it from offset zero."""
+
 
 def local_token(project):
     # 120 s: a token refresh over a degraded workstation uplink exceeded 30 s (12 November 2026).
@@ -276,6 +303,10 @@ class ObjectStore:
         self.api, self.bucket = api, bucket
         self.base = api.endpoint + '/storage/v1/b/' + urllib.parse.quote(bucket, safe='') + '/o'
 
+    def _resumable_supported(self):
+        # The explicit local rehearsal store speaks multipart only.
+        return rehearsal_endpoint() != self.api.endpoint
+
     def _url(self, key, query=None):
         url = self.base + '/' + urllib.parse.quote(key, safe='')
         if query:
@@ -286,6 +317,12 @@ class ObjectStore:
         digest = hashlib.sha256(data).hexdigest()
         attrs = dict(metadata or {})
         attrs['sha256'] = digest
+        if len(data) > RESUMABLE_THRESHOLD and self._resumable_supported():
+            return self._resumable(
+                key, len(data), lambda offset, length: data[offset:offset + length],
+                content_type=content_type, if_generation_match=if_generation_match,
+                metadata=attrs, sha256=digest,
+                md5_base64=base64.b64encode(hashlib.md5(data).digest()).decode('ascii'))
         boundary = 'gcp-' + uuid.uuid4().hex
         description = json.dumps({'name': key, 'metadata': attrs}).encode()
         body = (b'--' + boundary.encode() + b'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + description + b'\r\n--' + boundary.encode() + b'\r\nContent-Type: ' + content_type.encode() + b'\r\n\r\n' + data + b'\r\n--' + boundary.encode() + b'--\r\n')
@@ -334,15 +371,35 @@ class ObjectStore:
 
     def upload(self, key, path, *, content_type='application/octet-stream', if_generation_match=None, metadata=None, deadline_check=None):
         path = Path(path)
-        size = path.stat().st_size
+        stat = path.stat()
+        size = stat.st_size
+        large = size > RESUMABLE_THRESHOLD and self._resumable_supported()
         digest = hashlib.sha256()
+        md5 = hashlib.md5() if large else None
         with path.open('rb') as source:
             for chunk in iter(lambda: source.read(1024 * 1024), b''):
                 if deadline_check:
                     deadline_check()
                 digest.update(chunk)
+                if md5 is not None:
+                    md5.update(chunk)
         attrs = dict(metadata or {})
         attrs['sha256'] = digest.hexdigest()
+        if large:
+            with path.open('rb') as source:
+                def read(offset, length):
+                    source.seek(offset)
+                    return source.read(length)
+                result = self._resumable(
+                    key, size, read, content_type=content_type,
+                    if_generation_match=if_generation_match, metadata=attrs,
+                    sha256=attrs['sha256'],
+                    md5_base64=base64.b64encode(md5.digest()).decode('ascii'),
+                    deadline_check=deadline_check)
+            after = path.stat()
+            if after.st_size != size or after.st_mtime_ns != stat.st_mtime_ns:
+                raise ValueError('file changed during upload')
+            return result
         boundary = 'gcp-' + uuid.uuid4().hex
         prefix = (b'--' + boundary.encode() + b'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
                   json.dumps({'name': key, 'metadata': attrs}).encode() +
@@ -386,6 +443,232 @@ class ObjectStore:
         if result.get('metadata', {}).get('sha256') != attrs['sha256'] or int(result.get('size', -1)) != size or not result.get('generation'):
             raise ValueError('GCS upload receipt mismatch')
         return result
+
+    def _resumable(self, key, size, read, *, content_type, if_generation_match,
+                   metadata, sha256, md5_base64, deadline_check=None):
+        """Upload one body in resumable chunks, resuming from the server offset.
+
+        Each chunk and each status query is its own bounded request. A lost
+        response is repaired by asking the session what it kept, never by
+        resending the whole object. Under `ifGenerationMatch=0` an object that
+        another attempt already published is accepted only when its bytes
+        match, which makes a retry after a lost final response a success.
+        """
+        session = self._open_session(
+            key, size, content_type=content_type,
+            if_generation_match=if_generation_match, metadata=metadata,
+            deadline_check=deadline_check)
+        if session is None:
+            return self._existing_object(key, size, sha256, md5_base64)
+        offset = 0
+        stalled = 0
+        restarted = False
+        query = False
+        while True:
+            if offset < size and not query:
+                if deadline_check:
+                    deadline_check()
+                length = min(RESUMABLE_CHUNK_SIZE, size - offset)
+                chunk = read(offset, length)
+                if len(chunk) != length:
+                    raise ValueError('file changed during upload')
+                try:
+                    status, headers, payload = self._resumable_request(
+                        'PUT', session, io.BytesIO(chunk),
+                        {'Content-Type': content_type,
+                         'Content-Length': str(len(chunk)),
+                         'Content-Range': f'bytes {offset}-{offset + length - 1}/{size}'},
+                        deadline_check)
+                except _TransientUploadError:
+                    query = True
+                else:
+                    if status in (200, 201):
+                        return self._resumable_receipt(payload, size, sha256)
+                    if status == 308:
+                        next_offset = self._range_offset(headers.get('range'), size)
+                        if next_offset > offset:
+                            stalled = 0
+                        else:
+                            stalled = self._stall(stalled)
+                        offset = next_offset
+                        continue
+                    if status in (409, 412) and if_generation_match in (0, '0'):
+                        return self._existing_object(key, size, sha256, md5_base64)
+                    if status is not None and status not in TRANSIENT_STATUS:
+                        raise ApiError(status, payload.decode('utf-8', 'replace'))
+                    query = True
+            # Never resend a chunk whose fate is unknown: ask the session
+            # which bytes it kept, then send from that offset.
+            previous = offset
+            try:
+                offset, receipt = self._session_status(session, size, deadline_check)
+            except _ExpiredSession as exc:
+                if restarted:
+                    raise ApiError(exc.args[0], 'resumable session expired') from None
+                restarted = True
+                session = self._open_session(
+                    key, size, content_type=content_type,
+                    if_generation_match=if_generation_match, metadata=metadata,
+                    deadline_check=deadline_check)
+                if session is None:
+                    return self._existing_object(key, size, sha256, md5_base64)
+                offset = 0
+                query = False
+                continue
+            except _TransientUploadError as exc:
+                query = True
+                stalled = self._stall(stalled, exc)
+                continue
+            query = False
+            if receipt is not None:
+                return self._resumable_receipt(receipt, size, sha256)
+            if offset > previous:
+                stalled = 0
+            else:
+                stalled = self._stall(stalled)
+
+    def _open_session(self, key, size, *, content_type, if_generation_match,
+                      metadata, deadline_check):
+        try:
+            return self._start_session(
+                key, size, content_type=content_type,
+                if_generation_match=if_generation_match, metadata=metadata,
+                deadline_check=deadline_check)
+        except _ExistingObject:
+            return None
+
+    def _stall(self, count, error=None):
+        count += 1
+        if count > RESUMABLE_ATTEMPTS:
+            raise ApiError(None, f'GCS resumable upload made no progress: {error}') from error
+        time.sleep(min(2 ** (count - 1), 8))
+        return count
+
+    def _start_session(self, key, size, *, content_type, if_generation_match,
+                       metadata, deadline_check):
+        query = {'uploadType': 'resumable', 'name': key}
+        if if_generation_match is not None:
+            query['ifGenerationMatch'] = str(if_generation_match)
+        url = (self.api.endpoint + '/upload/storage/v1/b/'
+               + urllib.parse.quote(self.bucket, safe='') + '/o?'
+               + urllib.parse.urlencode(query))
+        body = json.dumps({'name': key, 'metadata': metadata}).encode()
+        failures = 0
+        while True:
+            try:
+                status, headers, payload = self._resumable_request(
+                    'POST', url, io.BytesIO(body),
+                    {'Content-Type': 'application/json; charset=UTF-8',
+                     'Content-Length': str(len(body)),
+                     'X-Upload-Content-Type': content_type,
+                     'X-Upload-Content-Length': str(size)},
+                    deadline_check)
+            except _TransientUploadError as exc:
+                failures += 1
+                if failures > RESUMABLE_ATTEMPTS:
+                    raise ApiError(None, str(exc)) from exc
+                time.sleep(min(2 ** (failures - 1), 8))
+                continue
+            if status in (409, 412) and if_generation_match in (0, '0'):
+                raise _ExistingObject()
+            if status in (200, 201):
+                location = headers.get('location')
+                if not location:
+                    raise ValueError('GCS resumable session has no location')
+                return location
+            if status in TRANSIENT_STATUS:
+                failures += 1
+                if failures > RESUMABLE_ATTEMPTS:
+                    raise ApiError(status, payload.decode('utf-8', 'replace'))
+                time.sleep(min(2 ** (failures - 1), 8))
+                continue
+            raise ApiError(status, payload.decode('utf-8', 'replace'))
+
+    def _session_status(self, session, size, deadline_check):
+        status, headers, payload = self._resumable_request(
+            'PUT', session, io.BytesIO(b''),
+            {'Content-Length': '0', 'Content-Range': f'bytes */{size}'},
+            deadline_check)
+        if status in (200, 201):
+            return size, payload
+        if status == 308:
+            return self._range_offset(headers.get('range'), size), None
+        if status in (404, 410):
+            raise _ExpiredSession(status)
+        if status in TRANSIENT_STATUS:
+            raise _TransientUploadError(f'Google API {status}: '
+                                        + payload.decode('utf-8', 'replace'))
+        raise ApiError(status, payload.decode('utf-8', 'replace'))
+
+    def _resumable_request(self, method, url, data, headers, deadline_check):
+        headers = dict(headers)
+        headers['Authorization'] = 'Bearer ' + self.api.token_provider()
+        if deadline_check:
+            deadline_check()
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self.api.opener(request, timeout=RESUMABLE_TIMEOUT_SECONDS) as response:
+                payload = response.read()
+                return (getattr(response, 'status', 200), self._headers(response),
+                        payload)
+        except urllib.error.HTTPError as exc:
+            try:
+                payload = exc.read()
+            except (http.client.HTTPException, OSError) as read_error:
+                raise _TransientUploadError(str(read_error)) from read_error
+            finally:
+                exc.close()
+            return exc.code, self._headers(exc), payload
+        except (urllib.error.URLError, http.client.HTTPException,
+                TimeoutError, ConnectionError) as exc:
+            raise _TransientUploadError(str(exc)) from exc
+
+    @staticmethod
+    def _headers(response):
+        values = getattr(response, 'headers', None)
+        try:
+            return {name.lower(): value for name, value in values.items()}
+        except AttributeError:
+            return {}
+
+    @staticmethod
+    def _range_offset(value, size):
+        """Bytes the server has committed, from a 308 `Range` header."""
+        if not value:
+            return 0
+        try:
+            _, span = value.split('=', 1)
+            _, end = span.split('-', 1)
+            offset = int(end) + 1
+        except (ValueError, AttributeError):
+            raise ValueError('GCS resumable response has an invalid Range') from None
+        if not 0 <= offset <= size:
+            raise ValueError('GCS resumable response has an invalid Range')
+        return offset
+
+    @staticmethod
+    def _resumable_receipt(payload, size, sha256):
+        result = payload if isinstance(payload, dict) else json.loads(payload)
+        if (result.get('metadata', {}).get('sha256') != sha256
+                or int(result.get('size', -1)) != size
+                or not result.get('generation')):
+            raise ValueError('GCS upload receipt mismatch')
+        return result
+
+    def _existing_object(self, key, size, sha256, md5_base64):
+        """Accept the immutable object only when it holds the same bytes."""
+        head = self.head(key)
+        if int(head.get('size', -1)) != size:
+            raise ValueError(f'GCS object exists with different content: {key}')
+        stored_sha = (head.get('metadata') or {}).get('sha256')
+        stored_md5 = head.get('md5Hash')
+        if (stored_sha is not None and stored_sha != sha256
+                or stored_md5 is not None and md5_base64 is not None
+                and stored_md5 != md5_base64):
+            raise ValueError(f'GCS object exists with different content: {key}')
+        if stored_sha is None and stored_md5 is None:
+            raise ValueError(f'GCS object exists without a matching digest: {key}')
+        return head
 
     def download(self, key, path, *, generation=None, max_bytes=256 * 1024 * 1024, deadline_check=None):
         if deadline_check:
