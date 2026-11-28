@@ -225,21 +225,6 @@ class ResumableUpload(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different content'):
             self.store.put('evidence/samples.csv', body, if_generation_match=0)
 
-    def test_the_explicit_local_rehearsal_store_keeps_multipart(self):
-        transport = FakeTransport()
-        api = GoogleApi('project', token_provider=lambda: 'rehearsal',
-                        opener=transport, endpoint='http://127.0.0.1:9')
-        store = ObjectStore(api, 'bucket')
-        body = bytes(range(256)) * 8
-        with mock.patch.dict('os.environ',
-                             {gcp_api.REHEARSAL_ENDPOINT: 'http://127.0.0.1:9'}):
-            receipt = store.put('rehearsal/package.tar', body,
-                                if_generation_match=0)
-        self.assertEqual(len(transport.requests), 1)
-        self.assertIn('uploadType=multipart', transport.requests[0][1])
-        self.assertEqual(int(receipt['size']), len(body))
-        self.assertEqual(transport.objects['rehearsal/package.tar']['data'], body)
-
     def test_a_file_above_the_threshold_uses_resumable_chunks(self):
         body = b'z' * 2000
         with tempfile.TemporaryDirectory() as directory:

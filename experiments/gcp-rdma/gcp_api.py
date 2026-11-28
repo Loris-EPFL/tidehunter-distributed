@@ -303,10 +303,6 @@ class ObjectStore:
         self.api, self.bucket = api, bucket
         self.base = api.endpoint + '/storage/v1/b/' + urllib.parse.quote(bucket, safe='') + '/o'
 
-    def _resumable_supported(self):
-        # The explicit local rehearsal store speaks multipart only.
-        return rehearsal_endpoint() != self.api.endpoint
-
     def _url(self, key, query=None):
         url = self.base + '/' + urllib.parse.quote(key, safe='')
         if query:
@@ -317,7 +313,7 @@ class ObjectStore:
         digest = hashlib.sha256(data).hexdigest()
         attrs = dict(metadata or {})
         attrs['sha256'] = digest
-        if len(data) > RESUMABLE_THRESHOLD and self._resumable_supported():
+        if len(data) > RESUMABLE_THRESHOLD:
             return self._resumable(
                 key, len(data), lambda offset, length: data[offset:offset + length],
                 content_type=content_type, if_generation_match=if_generation_match,
@@ -373,7 +369,7 @@ class ObjectStore:
         path = Path(path)
         stat = path.stat()
         size = stat.st_size
-        large = size > RESUMABLE_THRESHOLD and self._resumable_supported()
+        large = size > RESUMABLE_THRESHOLD
         digest = hashlib.sha256()
         md5 = hashlib.md5() if large else None
         with path.open('rb') as source:

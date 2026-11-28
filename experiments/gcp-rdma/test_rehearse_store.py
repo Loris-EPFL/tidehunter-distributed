@@ -9,6 +9,8 @@ import hashlib
 import json
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -66,6 +68,73 @@ class LocalStore(unittest.TestCase):
         self.assertEqual(receipt['metadata']['sha256'],
                          hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertEqual(self.store.get('runs/a/package.tar'), path.read_bytes())
+
+    def test_a_body_above_the_threshold_uses_resumable_against_the_server(self):
+        payload = b'x' * (33 * 1024 * 1024)
+        path = Path(self.temp.name) / 'stage-tree.tar.gz'
+        path.write_bytes(payload)
+        receipt = self.store.upload('runs/a/stage-tree.tar.gz', path,
+                                    if_generation_match=0)
+        self.assertEqual(receipt['metadata']['sha256'],
+                         hashlib.sha256(payload).hexdigest())
+        self.assertEqual(int(receipt['size']), len(payload))
+        self.assertEqual(self.store.get('runs/a/stage-tree.tar.gz'), payload)
+        again = self.store.upload('runs/a/stage-tree.tar.gz', path,
+                                  if_generation_match=0)
+        self.assertEqual(again['generation'], receipt['generation'])
+
+    def test_a_dropped_chunk_response_resumes_on_the_server(self):
+        class Lossy:
+            def __init__(self):
+                self.dropped = 0
+                self.probes = []
+                self.chunks = []
+
+            def __call__(self, request, timeout):
+                headers = {key.lower(): value for key, value in request.headers.items()}
+                content_range = headers.get('content-range', '')
+                if content_range.startswith('bytes */'):
+                    self.probes.append(content_range)
+                chunk = (request.get_method() == 'PUT'
+                         and content_range.startswith('bytes ')
+                         and not content_range.startswith('bytes */'))
+                if chunk:
+                    self.chunks.append(content_range)
+                try:
+                    response = urllib.request.urlopen(request, timeout=timeout)
+                except urllib.error.HTTPError as error:
+                    if chunk and not self.dropped:
+                        error.read()
+                        error.close()
+                        self.dropped += 1
+                        raise TimeoutError('lost chunk response')
+                    raise
+                if chunk and not self.dropped:
+                    response.read()
+                    response.close()
+                    self.dropped += 1
+                    raise TimeoutError('lost chunk response')
+                return response
+
+        opener = Lossy()
+        client = gcp_api.GoogleApi(
+            'mysten-research', token_provider=lambda: 'rehearsal',
+            opener=opener, endpoint=self.endpoint).objects('bucket')
+        payload = b'y' * (3 * 262144)
+        path = Path(self.temp.name) / 'package.tar'
+        path.write_bytes(payload)
+        with mock.patch.object(gcp_api, 'RESUMABLE_THRESHOLD', 262144), \
+                mock.patch.object(gcp_api, 'RESUMABLE_CHUNK_SIZE', 262144), \
+                mock.patch.object(gcp_api, 'time'):
+            receipt = client.upload('runs/a/package.tar', path,
+                                    if_generation_match=0)
+        self.assertEqual(opener.dropped, 1)
+        self.assertEqual(opener.probes, ['bytes */786432'])
+        self.assertEqual(opener.chunks,
+                         ['bytes 0-262143/786432', 'bytes 262144-524287/786432',
+                          'bytes 524288-786431/786432'])
+        self.assertEqual(int(receipt['size']), len(payload))
+        self.assertEqual(client.get('runs/a/package.tar'), payload)
 
     def test_listing_returns_every_object_under_the_prefix(self):
         for name in ('runs/a/one.json', 'runs/a/two.json', 'runs/b/three.json'):

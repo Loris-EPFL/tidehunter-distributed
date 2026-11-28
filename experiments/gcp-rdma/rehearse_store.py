@@ -4,9 +4,9 @@
 The free fleet rehearsal runs the real `gcp_api.ObjectStore` client, the real
 mailbox, the real worker and the real drivers. Only the service behind those
 clients is local: this module keeps generations, `ifGenerationMatch`
-preconditions and SHA-256 metadata in one directory, and serves the five
-requests the client makes, including the server-side copy a staged tree uses.
-Nothing here talks to a cloud API.
+preconditions and SHA-256 metadata in one directory, and serves the client's
+requests, including resumable uploads and the server-side copy a staged tree
+uses. Nothing here talks to a cloud API.
 """
 import fcntl
 import hashlib
@@ -14,10 +14,13 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
+import shutil
 import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BYTES = 8 * 1024 * 1024 * 1024
@@ -128,6 +131,15 @@ class Store:
                 'size': record['size'], 'metadata': dict(record['metadata']),
                 'contentType': record['contentType'], 'bucket': self.root.name,
                 'timeCreated': record.get('timeCreated')}
+
+    def check(self, key, if_generation_match):
+        """Refuse a generation precondition before a session accepts bytes."""
+        descriptor = self._lock(False)
+        try:
+            record = self._index()['objects'].get(key)
+        finally:
+            self._unlock(descriptor)
+        self._check(record, if_generation_match)
 
     def read(self, key, generation=None, max_bytes=MAX_BYTES):
         descriptor = self._lock(False)
@@ -247,17 +259,24 @@ def _multipart(body_path, boundary, workdir):
 
 
 def serve_handler(store):
+    sessions = {}
+    sessions_lock = threading.Lock()
+    session_root = store.root / 'sessions'
+    session_root.mkdir(parents=True, exist_ok=True)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
         def log_message(self, *args):
             pass
 
-        def _reply(self, code, payload, content_type='application/json'):
+        def _reply(self, code, payload, content_type='application/json', headers=None):
             data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_response(code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(data)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
 
@@ -268,6 +287,110 @@ def serve_handler(store):
             parsed = urllib.parse.urlsplit(self.path)
             query = urllib.parse.parse_qs(parsed.query)
             return parsed.path, {key: values[-1] for key, values in query.items()}
+
+        def _incomplete(self, session):
+            headers = {}
+            if session['committed']:
+                headers['Range'] = 'bytes=0-' + str(session['committed'] - 1)
+            return self._reply(308, b'', headers=headers)
+
+        def _resumable_start(self, query):
+            length = int(self.headers.get('Content-Length', '0'))
+            body = self.rfile.read(length) if length else b''
+            try:
+                attributes = json.loads(body) if body else {}
+            except ValueError:
+                return self._error(400, 'resumable attributes are not JSON')
+            key = attributes.get('name') or query.get('name')
+            if not key:
+                return self._error(400, 'resumable upload has no object name')
+            declared = self.headers.get('X-Upload-Content-Length')
+            size = int(declared) if declared else None
+            if size is not None and size > MAX_BYTES:
+                return self._error(400, 'object exceeds the transfer bound')
+            try:
+                store.check(key, query.get('ifGenerationMatch'))
+            except Precondition:
+                return self._error(412, 'generation precondition failed')
+            session_id = uuid.uuid4().hex
+            handle, path = tempfile.mkstemp(dir=str(session_root))
+            os.close(handle)
+            session = dict(key=key, metadata=attributes.get('metadata'),
+                           size=size, committed=0, path=Path(path),
+                           content_type=self.headers.get(
+                               'X-Upload-Content-Type', 'application/octet-stream'),
+                           if_generation_match=query.get('ifGenerationMatch'),
+                           complete=False, record=None, lock=threading.Lock())
+            with sessions_lock:
+                sessions[session_id] = session
+            host = self.headers.get('Host') or (
+                '127.0.0.1:' + str(self.server.server_port))
+            return self._reply(200, b'', headers={
+                'Location': 'http://' + host + '/resumable/' + session_id})
+
+        def do_PUT(self):
+            path, _ = self._split()
+            marker = '/resumable/'
+            if marker not in path:
+                return self._error(501, 'unsupported method')
+            session_id = path.split(marker, 1)[1]
+            with sessions_lock:
+                session = sessions.get(session_id)
+            if session is None:
+                return self._error(404, 'no such upload session')
+            content_range = self.headers.get('Content-Range', '')
+            if content_range.startswith('bytes */'):
+                with session['lock']:
+                    if session['complete']:
+                        return self._reply(200, session['record'])
+                    return self._incomplete(session)
+            match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', content_range)
+            if match is None:
+                self.close_connection = True
+                return self._error(400, 'invalid Content-Range')
+            start, end, total = (int(value) for value in match.groups())
+            length = int(self.headers.get('Content-Length', '0'))
+            if (end < start or end >= total or total > MAX_BYTES
+                    or length != end - start + 1):
+                self.close_connection = True
+                return self._error(400, 'invalid chunk boundary')
+            with session['lock']:
+                if session['complete']:
+                    return self._reply(200, session['record'])
+                if session['size'] is None:
+                    session['size'] = total
+                elif session['size'] != total:
+                    self.close_connection = True
+                    return self._error(400, 'chunk total differs from the session')
+                if start != session['committed']:
+                    self.close_connection = True
+                    return self._error(400, 'chunk offset differs from the session')
+                with session['path'].open('r+b') as output:
+                    output.seek(start)
+                    remaining = length
+                    while remaining:
+                        chunk = self.rfile.read(min(1 << 20, remaining))
+                        if not chunk:
+                            return self._error(400, 'truncated chunk')
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                session['committed'] = end + 1
+                if session['committed'] < total:
+                    return self._incomplete(session)
+                try:
+                    record = store.put_path(
+                        session['key'], session['path'],
+                        if_generation_match=session['if_generation_match'],
+                        metadata=session['metadata'],
+                        content_type=session['content_type'])
+                except Precondition:
+                    return self._error(412, 'generation precondition failed')
+                if record['size'] != total:
+                    return self._error(500, 'stored object differs from the upload')
+                session['complete'] = True
+                session['record'] = record
+                session['path'].unlink(missing_ok=True)
+                return self._reply(200, record)
 
         def do_GET(self):
             path, query = self._split()
@@ -327,6 +450,8 @@ def serve_handler(store):
                     return self._error(412, 'generation precondition failed')
             if '/upload/storage/' not in path:
                 return self._error(404, 'unsupported upload path')
+            if query.get('uploadType') == 'resumable':
+                return self._resumable_start(query)
             length = int(self.headers.get('Content-Length', '0'))
             content_type = self.headers.get('Content-Type', '')
             if 'boundary=' not in content_type:
@@ -383,3 +508,4 @@ class Server:
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=10)
+        shutil.rmtree(self.store.root / 'sessions', ignore_errors=True)
