@@ -155,6 +155,8 @@ class FakeRemote:
         self.by_host = {}
         self.calls = []
         self.owner_ready = {}
+        self.owner_ready_by_tier = {}
+        self.tier_for_next_start = None
         self.alive = set()
         self.fail_cases = set()
 
@@ -249,6 +251,16 @@ class FakeRemote:
             files[pidfile] = b'4242\n'
             self.alive.add(4242)
             files.update(self.owner_ready.get(host, {}))
+            # Both tiers share one guest root and one launch path, so a start
+            # command cannot name the tier; the driver's start call can, and a
+            # one-tier fake falls back to every seeded incarnation of the host.
+            tier = self.tier_for_next_start
+            if tier is None:
+                for (seeded_host, _tier), entry in self.owner_ready_by_tier.items():
+                    if seeded_host == host:
+                        files.update(entry)
+            else:
+                files.update(self.owner_ready_by_tier.get((host, tier), {}))
             return 0, b'', b''
         code, out, err = self.run(host, command, stdin=stdin, check=False)
         if check and code != 0:
@@ -492,15 +504,19 @@ class Driver(unittest.TestCase):
         return preparations
 
     def seed_owner_files(self, remote, preparation_, tier, *, pid=4242, nonce=None):
-        """The next owner incarnation publishes its own ready and receipt files."""
+        """The next owner incarnation publishes its own ready and receipt files.
+
+        Both tiers' files are kept: a calibration visits every tier, and the
+        fake host re-adds whichever the next start asks for.
+        """
         for record in preparation_['manifest']['hosts']:
             ready = record['ready_files'][preparation_['index']]
             receipt = dict(partition=record['partition'],
                            durability=dict(tier=tier), pid=pid,
                            launch_nonce=('nonce-' + tier) if nonce is None else nonce)
-            remote.owner_ready[record['host']] = {
+            remote.owner_ready_by_tier.setdefault((record['host'], tier), {}).update({
                 ready: b'',
-                ready + '.durability.json': json.dumps(receipt).encode()}
+                ready + '.durability.json': json.dumps(receipt).encode()})
 
     def test_owners_start_the_tier_and_copy_the_receipts(self):
         remote = FakeRemote()
@@ -712,12 +728,21 @@ class Phases(Driver):
         path = stage3_campaign.write_projection(self.root, None, document)
         self.assertEqual(json.loads(path.read_text())['counts_source'], 'test')
 
-    def test_calibration_freezes_one_count_per_family(self):
+    def test_calibration_freezes_one_count_per_family_and_tier(self):
         remote = FakeRemote()
         preparations = self.external()
         owners = stage3_campaign.Owners(remote, preparations, root=self.root,
                                        guest_root=self.base / 'guest')
-        self.seed_owner_files(remote, preparations['native'], 'native')
+        for tier in stage3_specs.TIERS:
+            self.seed_owner_files(remote, preparations[tier], tier)
+        start = owners.start
+
+        def start_on(tier):
+            # The fake publishes the incarnation of the tier this start runs.
+            remote.tier_for_next_start = tier
+            return start(tier)
+
+        owners.start = start_on
         counts = stage3_campaign.calibrate(
             root=self.root, runner=self.local(remote=remote), owners=owners,
             ledger=self.ledger(), bucket=None, external=preparations,
@@ -725,16 +750,17 @@ class Phases(Driver):
                 path, knobs=knobs, engine_rev='e', sui_rev='s',
                 binary_ids={'kv': 'b'}),
             timeout=60, allow_local_ledger=True)
-        self.assertEqual(counts, {'read': 50_000, 'mixed': 50_000, 'write': 50_000,
-                                  'get_many': 50_000, 'put_batch': 50_000})
+        families = {family: 50_000 for family in stage3_specs.FAMILIES}
+        self.assertEqual(counts, {tier: families for tier in stage3_specs.TIERS})
         frozen = json.loads((self.root / 'stage3' / 'calibration.json').read_text())
         self.assertEqual(frozen['counts'], counts)
-        self.assertEqual(frozen['pilot_operations'],
-                         stage3_specs.CALIBRATION_OPERATIONS)
+        self.assertEqual(frozen['pilot_operations'], stage3_specs.PILOT_OPERATIONS)
         saved = self.ledger().load()
-        for family in ('read', 'mixed', 'write'):
-            self.assertEqual(saved.status('stage3', f'S3-CAL-{family}-c16-native'),
-                             'passed')
+        # The tier is calibrated too: a Native count cannot fit a Synchronous cell.
+        for tier in stage3_specs.TIERS:
+            for family in stage3_specs.FAMILIES:
+                self.assertEqual(saved.status('stage3', f'S3-CAL-{family}-c16-{tier}'),
+                                 'passed')
         # The frozen file drives the generated specs, and a different set is refused.
         spec_root = self.base / 'specroot'
         paths = stage3_specs.write(spec_root, counts=counts)
@@ -746,11 +772,15 @@ class Phases(Driver):
     def test_a_calibration_file_is_the_frozen_count_source(self):
         path = self.root / 'stage3' / 'calibration.json'
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(dict(counts=dict(
-            read=21_000, mixed=22_000, write=23_000, get_many=24_000,
-            put_batch=25_000))))
-        counts = stage3_specs.read_calibration(path)
-        paths = stage3_specs.write(self.base / 'specroot', counts=counts)
+        counts = {
+            'native': dict(read=21_000, mixed=22_000, write=23_000,
+                           get_many=24_000, put_batch=25_000),
+            'synchronous': dict(read=31_000, mixed=32_000, write=33_000,
+                                get_many=34_000, put_batch=35_000)}
+        path.write_text(json.dumps(dict(schema=2, counts=counts)))
+        frozen = stage3_specs.read_calibration(path)
+        self.assertEqual(frozen, counts)
+        paths = stage3_specs.write(self.base / 'specroot', counts=frozen)
         by_family = {}
         for spec in paths:
             document = json.loads(spec.read_text())
@@ -762,6 +792,12 @@ class Phases(Driver):
         self.assertEqual(by_family['S3-A8-c4-native-cache0'], 25_000)
         self.assertEqual(by_family['S3-B1-c1-native-cache0'], 21_000)
         self.assertEqual(by_family['S3-B2-c1-native-cache0'], 23_000)
+        self.assertEqual(by_family['S3-A1-c16-synchronous-cache0'], 31_000)
+        self.assertEqual(by_family['S3-B2-c8-synchronous-cache0'], 33_000)
+        # A schema-1 freeze has no tier and is refused, never half-applied.
+        path.write_text(json.dumps(dict(schema=1, counts=counts['native'])))
+        with self.assertRaisesRegex(ValueError, 'not schema 2'):
+            stage3_specs.read_calibration(path)
 
     def test_resource_rows_are_written_for_the_local_arm(self):
         self.run_campaign(cells=self.cells[:1])

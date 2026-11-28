@@ -695,26 +695,32 @@ class Owners:
 
 
 ARM_B_SYNCHRONOUS_CELLS = 8
-CALIBRATION_FAMILIES = ('read', 'mixed', 'write')
+CALIBRATION_FAMILIES = stage3_specs.FAMILIES
 
 
-def calibration_case(family):
-    """Plan section 9.4: a point cell of the family at total C=16, Native."""
-    return dict(case_id=f'S3-CAL-{family}-c16-native', arm='A', mix=family, size=8192,
-                distribution='uniform', tier='native', concurrency=16, batch=None,
+def calibration_case(family, tier):
+    """Plan section 9.4: one point cell of the family at total C=16 per tier.
+
+    The tier is calibrated, not assumed: Synchronous acknowledges on the disk,
+    so its rate is not the Native rate and a Native count would overrun the
+    cell bound on a Synchronous write family.
+    """
+    return dict(case_id=f'S3-CAL-{family}-c16-{tier}', arm='A', mix=family, size=8192,
+                distribution='uniform', tier=tier, concurrency=16, batch=None,
                 cache=stage3_specs.GRID_CACHE_ENTRIES, reference=False)
 
 
 def write_calibration_specs(root, *, external):
     root = Path(root)
     written = []
-    for family in CALIBRATION_FAMILIES:
-        case = calibration_case(family)
-        written.append(stage3_specs.write_one(
-            root / 'stage3' / 'calibration' / 'spec' / f'{case["case_id"]}.json',
-            stage3_specs.run_config(
-                case, root, external=external,
-                measurement_operations=stage3_specs.CALIBRATION_OPERATIONS)))
+    for tier in stage3_specs.TIERS:
+        for family in CALIBRATION_FAMILIES:
+            case = calibration_case(family, tier)
+            written.append((case, stage3_specs.write_one(
+                root / 'stage3' / 'calibration' / 'spec' / f'{case["case_id"]}.json',
+                stage3_specs.run_config(
+                    case, root, external=external,
+                    measurement_operations=stage3_specs.PILOT_OPERATIONS))))
     return written
 
 
@@ -806,7 +812,7 @@ def projection(measurements, counts, *, counts_source):
     """What one probe cell predicts for the synchronous arm-B grid cells."""
     rate = measurements['calls_per_second']
     value = dict(measurements, counts_source=counts_source,
-                 grid_measurement_operations=counts['write'],
+                 grid_measurement_operations=counts['native']['write'],
                  arm_b_synchronous_cells_in_plan=ARM_B_SYNCHRONOUS_CELLS,
                  note=('arm B is one in-process native database with a per-write WAL '
                        'barrier; the projection replaces the probe measurement window '
@@ -815,7 +821,7 @@ def projection(measurements, counts, *, counts_source):
     if not rate:
         value['error'] = 'the probe measurement window was empty'
         return value
-    grid_calls = counts['write'] * (1 + stage3_specs.WARMUP_FRACTION)
+    grid_calls = counts['native']['write'] * (1 + stage3_specs.WARMUP_FRACTION)
     value['projected_grid_cell_seconds'] = (
         measurements['preload_seconds'] + grid_calls / rate)
     value['projected_arm_b_synchronous_seconds'] = (
@@ -825,18 +831,18 @@ def projection(measurements, counts, *, counts_source):
 
 def calibrate(*, root, runner, owners, ledger, bucket, external, identity_for,
               timeout, allow_local_ledger=False):
-    """Phase B: three calibration cells, then the frozen per-family counts."""
+    """Phase B: one sustained pilot per family and tier, then the frozen counts."""
     root = Path(root)
     paths = write_calibration_specs(root, external=external)
     rates, cells = {}, []
-    for family, path in zip(CALIBRATION_FAMILIES, paths):
-        case = calibration_case(family)
+    for case, path in paths:
+        tier, family = case['tier'], case['mix']
         cell = phase_cell(path=path, case=case, group='calibration',
-                          identity=identity_for(path, dict(calibration=family)))
+                          identity=identity_for(path, dict(calibration=f'{tier}-{family}')))
         # One fresh database per cell on an owner set that admits one database.
         before = len(owners.stops)
         cleanups_before = len(owners.cleanups)
-        owners.reset('native')
+        owners.reset(tier)
         forced = owners.forced(before)
         if forced:
             raise ValueError('owner stop needed a forced kill on '
@@ -849,14 +855,19 @@ def calibrate(*, root, runner, owners, ledger, bucket, external, identity_for,
                                 allow_local_ledger=allow_local_ledger)
         preflight(output, cell=cell['id'])
         totals = proc_sampler.sample_totals(output / 'samples.csv')
-        rates[family] = totals['calls_per_second']
-        cells.append(dict(cell=cell['id'], measurement_calls=totals['calls'],
+        if not totals['calls'] or not totals['window_seconds']:
+            raise ValueError(f'{cell["id"]}: the pilot measured no calls')
+        rate = totals['calls'] / totals['window_seconds']
+        rates.setdefault(tier, {})[family] = rate
+        cells.append(dict(cell=cell['id'], tier=tier, family=family,
+                          keys_per_call=stage3_specs.KEYS_PER_CALL[family],
+                          measurement_calls=totals['calls'],
                           measurement_window_seconds=totals['window_seconds'],
-                          calls_per_second=totals['calls_per_second'],
+                          calls_per_second=rate,
                           expected_window_seconds=stage3_specs.WINDOW_SECONDS))
     counts = stage3_specs.calibration_counts(rates)
-    document = dict(schema=1, window_seconds=stage3_specs.WINDOW_SECONDS,
-                    pilot_operations=stage3_specs.CALIBRATION_OPERATIONS,
+    document = dict(schema=2, window_seconds=stage3_specs.WINDOW_SECONDS,
+                    pilot_operations=stage3_specs.PILOT_OPERATIONS,
                     family_rates=rates, counts=counts, cells=cells)
     path = root / 'stage3' / 'calibration.json'
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n')

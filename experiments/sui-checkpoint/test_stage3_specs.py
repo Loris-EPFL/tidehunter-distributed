@@ -159,8 +159,10 @@ class Counts(unittest.TestCase):
     def test_family_counts_drive_the_documents(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            counts = dict(read=21_000, mixed=22_000, write=23_000,
-                          get_many=24_000, put_batch=25_000)
+            counts = {tier: dict(read=21_000, mixed=22_000, write=23_000,
+                                 get_many=24_000, put_batch=25_000)
+                      for tier in stage3_specs.TIERS}
+            counts['synchronous'].update(read=31_000, write=33_000)
             by_family = {}
             for path in stage3_specs.write(root, counts=counts):
                 document = json.loads(path.read_text())
@@ -170,12 +172,15 @@ class Counts(unittest.TestCase):
             self.assertEqual(by_family['S3-A1-c2-native-cache0'], 21_000)
             self.assertEqual(by_family['S3-A9-get_many-c16-native-cache0'], 24_000)
             self.assertEqual(by_family['S3-A9-put_batch-c16-native-cache0'], 25_000)
+            self.assertEqual(by_family['S3-A1-c2-synchronous-cache0'], 31_000)
+            self.assertEqual(by_family['S3-A9-put_batch-c16-synchronous-cache0'], 25_000)
 
     def test_one_count_for_every_family_is_the_pre_calibration_default(self):
-        self.assertEqual(set(stage3_specs.operation_counts()),
-                         set(stage3_specs.FAMILIES))
-        self.assertEqual(set(stage3_specs.operation_counts() .values()),
-                         {stage3_specs.MEASUREMENT_OPERATIONS})
+        counts = stage3_specs.operation_counts()
+        self.assertEqual(set(counts), set(stage3_specs.TIERS))
+        for families in counts.values():
+            self.assertEqual(set(families), set(stage3_specs.FAMILIES))
+            self.assertEqual(set(families.values()), {stage3_specs.MEASUREMENT_OPERATIONS})
         with self.assertRaisesRegex(ValueError, 'unknown operation family'):
             stage3_specs.operation_counts(overrides={'delete': 20_000})
         with self.assertRaisesRegex(ValueError, 'out of range'):
@@ -193,16 +198,51 @@ class Counts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'out of range'):
             stage3_specs.operation_limit(0)
 
-    def test_calibration_is_forty_seconds_bounded(self):
+    def test_calibration_is_forty_seconds_per_family_and_tier(self):
+        measured = {'read': 1_000.0, 'mixed': 1.0, 'write': 100_000.0,
+                    'get_many': 2_000.0, 'put_batch': 100_000.0}
         counts = stage3_specs.calibration_counts(
-            {'read': 1_000, 'mixed': 1, 'write': 100_000})
-        self.assertEqual(counts['read'], 40_000)
-        self.assertEqual(counts['get_many'], 40_000)
-        self.assertEqual(counts['mixed'], stage3_specs.FLOOR)
-        self.assertEqual(counts['write'], stage3_specs.CEILING)
-        self.assertEqual(counts['put_batch'], stage3_specs.CEILING)
+            {tier: dict(measured) for tier in stage3_specs.TIERS})
+        self.assertEqual(counts['native']['read'], 40_000)
+        self.assertEqual(counts['native']['mixed'], stage3_specs.FLOOR)
+        # 40 s of 8 KiB writes is over the 16 GiB harness byte ceiling.
+        self.assertEqual(counts['native']['write'], (16 << 30) // 8_192)
+        self.assertEqual(counts['native']['get_many'], 80_000)
+        self.assertEqual(counts['native']['put_batch'], (16 << 30) // (26 * 8_192))
+        self.assertEqual(counts['synchronous'], counts['native'])
         with self.assertRaisesRegex(ValueError, 'no measured rate'):
-            stage3_specs.calibration_counts({'read': 1.0})
+            stage3_specs.calibration_counts({'native': {'read': 1.0}})
+
+    def test_calibration_reads_the_window_two_rates_and_caps(self):
+        """Window-2 rates: read 160,222/s, mixed 128,009/s, write 82,831/s."""
+        rates = {tier: {'read': 160_221.92, 'mixed': 128_008.85,
+                        'write': 82_831.08, 'get_many': 9_980.0,
+                        'put_batch': 82_831.08 / 26}
+                 for tier in stage3_specs.TIERS}
+        counts = stage3_specs.calibration_counts(rates)['native']
+        self.assertEqual(counts['read'], stage3_specs.CEILING)
+        self.assertEqual(counts['mixed'], stage3_specs.CEILING)
+        self.assertEqual(counts['write'], (16 << 30) // 8_192)
+        self.assertEqual(counts['put_batch'], (16 << 30) // (26 * 8_192))
+        self.assertEqual(counts['get_many'], 40 * 9_980)
+        # Every frozen count completes inside the 600 s cell bound at its own
+        # family rate, and a write-side count stays inside the byte ceiling.
+        for family, count in counts.items():
+            self.assertLessEqual(count / rates['native'][family],
+                                 stage3_specs.DEADLINE_SECONDS)
+        for family in ('write', 'put_batch'):
+            self.assertLessEqual(counts[family] * 8_192
+                                 * (26 if family == 'put_batch' else 1),
+                                 stage3_specs.MAX_BYTES)
+
+    def test_calibration_is_the_synchronous_rate_not_the_native_one(self):
+        rates = {'native': {family: 80_000.0 for family in stage3_specs.FAMILIES},
+                 'synchronous': {family: 2_000.0 for family in stage3_specs.FAMILIES}}
+        counts = stage3_specs.calibration_counts(rates)
+        self.assertEqual(counts['native']['write'], (16 << 30) // 8_192)
+        self.assertEqual(counts['synchronous']['write'], 80_000)
+        self.assertEqual(counts['synchronous']['put_batch'],
+                         min(80_000, (16 << 30) // (26 * 8_192)))
 
     def test_the_probe_is_one_arm_b_synchronous_write_cell(self):
         with tempfile.TemporaryDirectory() as tmp:

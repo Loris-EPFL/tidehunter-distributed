@@ -65,13 +65,22 @@ REFERENCE_CACHE_ENTRIES = 1_000
 CONTROL_TRANSPORT = {'kind': 'tcp'}
 LIVE_TRANSPORT = 'rdma'
 FAMILIES = ('read', 'mixed', 'write', 'get_many', 'put_batch')
-# A grouped call counts once per call, so it inherits the rate of its class.
-CALIBRATED_BY = {'get_many': 'read', 'put_batch': 'write'}
+# A grouped call is one call of this many keys (plan section 9.2). The frozen
+# count is a call count, so the rate and the byte ceiling both follow the width.
+KEYS_PER_CALL = {'read': 1, 'mixed': 1, 'write': 1, 'get_many': 26, 'put_batch': 26}
+# Written keys per call: only these families consume the harness byte ceiling.
+WRITTEN_KEYS = {'read': 0.0, 'mixed': 0.3, 'write': 1.0, 'get_many': 0.0,
+                'put_batch': 26.0}
 FLOOR = 20_000
 GROUPED_FLOOR = 5_000
 CEILING = 3_000_000
+MAX_BYTES = 16 << 30
 WINDOW_SECONDS = 40
-CALIBRATION_OPERATIONS = 20_000
+# Plan section 9.4: a 10 s calibration, not a burst. 200,000 calls reach 1.3 s
+# on a read family and 6 s or more on a write family at window-2 rates, so a
+# write family is measured sustained, which its 0.24 s pilot was not.
+PILOT_OPERATIONS = 200_000
+CALIBRATION_VALUE_SIZE = 8_192
 # The binary's own wait at a measurement marker; below the engine's 300 s limit.
 GATE_SECONDS = 240
 PROBE_CASE = 'S3-P1-armB-c8-synchronous-probe'
@@ -101,8 +110,13 @@ def declared_cache(case_id):
 
 
 def operation_counts(default=MEASUREMENT_OPERATIONS, overrides=None):
-    """One measurement operation count per family; `overrides` must be complete."""
-    counts = {family: default for family in FAMILIES}
+    """One measurement operation count per family and tier for every family.
+
+    A frozen calibration names a count per tier, because the Synchronous rate
+    is not the Native rate; a rehearsal or pre-calibration run uses one count
+    everywhere. `overrides` must be complete.
+    """
+    counts = {tier: {family: default for family in FAMILIES} for tier in TIERS}
     for family, count in (overrides or {}).items():
         if family not in FAMILIES:
             raise ValueError(f'unknown operation family: {family}')
@@ -110,12 +124,13 @@ def operation_counts(default=MEASUREMENT_OPERATIONS, overrides=None):
         # `calibration_counts` and in `read_calibration`.
         if type(count) is not int or not 1 <= count <= CEILING:
             raise ValueError(f'{family} measurement operations out of range: {count}')
-        counts[family] = count
+        for tier in TIERS:
+            counts[tier][family] = count
     return counts
 
 
 def count_for(case, counts):
-    return counts[case['mix']]
+    return counts[case['tier']][case['mix']]
 
 
 def operation_limit(measurement_operations):
@@ -141,28 +156,55 @@ def cell_timeout(path, *, grace=CELL_TIMEOUT_GRACE_SECONDS):
     return deadline + shutdown + grace
 
 
+def byte_cap(family, value_size=CALIBRATION_VALUE_SIZE):
+    """The harness `max_bytes` ceiling as a call count; None when nothing is written."""
+    written = WRITTEN_KEYS[family] * value_size
+    return None if written <= 0 else int(MAX_BYTES // written)
+
+
 def calibration_counts(rates):
-    """Plan section 9.4: 40 s of calls per family, bounded, from the measured rates."""
+    """Plan section 9.4: 40 s of calls per family and tier, capped.
+
+    `rates` maps tier -> family -> calls per second, each measured by that
+    family's own calibration cell at c16 in that tier. A grouped family is not
+    inherited from a point family: its rate is its call rate at 26 keys per
+    call, so 40 s of calls is already 40 s of 26-key work. The count is a hard
+    offered-call ceiling, so it is clipped to the call ceiling and to the
+    harness byte ceiling (`max_bytes` over the payload one call writes).
+    """
     frozen = {}
-    for family in FAMILIES:
-        source = CALIBRATED_BY.get(family, family)
-        rate = rates.get(source)
-        if not isinstance(rate, (int, float)) or not rate > 0:
-            raise ValueError(f'{family} has no measured rate from its calibration cell')
-        count = round(WINDOW_SECONDS * rate)
-        frozen[family] = min(CEILING, max(FLOOR, count))
+    for tier in TIERS:
+        measured = rates.get(tier) or {}
+        counts = {}
+        for family in FAMILIES:
+            rate = measured.get(family)
+            if not isinstance(rate, (int, float)) or not rate > 0:
+                raise ValueError(f'{tier} {family} has no measured rate from its '
+                                 'calibration cell')
+            count = max(FLOOR, min(CEILING, round(WINDOW_SECONDS * rate)))
+            cap = byte_cap(family)
+            if cap is not None:
+                count = min(count, cap)
+            counts[family] = count
+        frozen[tier] = counts
     return frozen
 
 
 def read_calibration(path):
-    """The frozen family counts of one phase-B calibration file."""
+    """The frozen per-tier family counts of one phase-B calibration file."""
     document = json.loads(Path(path).read_text())
+    if document.get('schema') != 2:
+        raise ValueError(f'calibration file is not schema 2: {path}')
     counts = document.get('counts')
-    if not isinstance(counts, dict) or set(counts) != set(FAMILIES):
-        raise ValueError(f'calibration file must name every family: {path}')
-    for family, count in counts.items():
-        if type(count) is not int or not GROUPED_FLOOR <= count <= CEILING:
-            raise ValueError(f'{family} measurement operations out of range: {count}')
+    if not isinstance(counts, dict) or set(counts) != set(TIERS):
+        raise ValueError(f'calibration file must name every tier: {path}')
+    for tier, families in counts.items():
+        if not isinstance(families, dict) or set(families) != set(FAMILIES):
+            raise ValueError(f'calibration file must name every family: {path}')
+        for family, count in families.items():
+            if type(count) is not int or not 1 <= count <= CEILING:
+                raise ValueError(f'{tier} {family} measurement operations '
+                                 f'out of range: {count}')
     return counts
 
 
@@ -397,7 +439,7 @@ def run_config(case, root, *, native_root=None, external=None,
         diagnostics=dict(write_profile_limit=0, read_profile_limit=0),
         qualification_only=False, source_revision=None,
         **gates,
-        limits=dict(max_keys=KEYS, max_bytes=16 << 30,
+        limits=dict(max_keys=KEYS, max_bytes=MAX_BYTES,
                     max_operations=operation_limit(measurement_operations),
                     deadline_seconds=DEADLINE_SECONDS,
                     shutdown_grace_seconds=SHUTDOWN_GRACE_SECONDS))
@@ -422,7 +464,7 @@ def write(root, measurement_operations=MEASUREMENT_OPERATIONS, *, counts=None,
         raise ValueError(f'the campaign root must be absolute: {root}')
     if native_root is not None and not Path(native_root).is_absolute():
         raise ValueError(f'the native store root must be absolute: {native_root}')
-    counts = operation_counts(measurement_operations, counts)
+    counts = operation_counts(measurement_operations) if counts is None else counts
     output = root / 'stage3' / 'spec'
     output.mkdir(parents=True, exist_ok=True)
     written = []
