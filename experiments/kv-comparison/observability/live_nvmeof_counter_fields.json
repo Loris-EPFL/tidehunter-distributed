@@ -7,6 +7,8 @@
     "adoption_async_exchanges",
     "adoption_async_ns",
     "adoption_async_samples",
+    "adoption_frontier_frames",
+    "adoption_frontier_samples",
     "adoption_history_full_settles",
     "adoption_queue_deferrals",
     "adoption_queue_wait_ns",

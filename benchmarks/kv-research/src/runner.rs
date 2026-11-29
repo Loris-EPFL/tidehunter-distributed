@@ -1070,6 +1070,8 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "adoption_queue_wait_ns",
     "adoption_queue_wait_samples",
     "adoption_queue_deferrals",
+    "adoption_frontier_frames",
+    "adoption_frontier_samples",
     "control_adoption_waits",
     "control_adoption_wait_ns",
     "wait_readable_ns",

@@ -86,6 +86,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "publisher_other_acquisitions", "publisher_other_contended",
     "adoption_queue_wait_ns",
     "adoption_queue_wait_samples", "adoption_queue_deferrals",
+    # Adoption coalescing: frames carried by a submitted `through` frontier and
+    # the number of such requests (monotonic counts in live_metrics.rs).
+    "adoption_frontier_frames", "adoption_frontier_samples",
     "control_adoption_waits", "control_adoption_wait_ns",
     "wait_readable_ns", "wait_readable_samples",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
