@@ -1,0 +1,120 @@
+"""Matrix selectors of the five-owner pairing run, exercised on the generator alone."""
+import unittest
+
+import cloud_campaign as campaign
+
+
+def spec(**overrides):
+    value = {
+        "schema_version": 1, "seed": 1775, "repeats": 1,
+        "value_sizes": [64, 256, 1024, 8192, 65536],
+        "backends": ["tidehunter_nvme_rdma"], "keys": 4096, "max_cases": 200,
+        "offered_rates": [1000, 10000, 50000], "offered_seconds": 8,
+        "case_deadline_seconds": 600, "hard_deadline_seconds": 21600,
+        "export_reserve_seconds": 900, "mode": "standard-with-live-nvmeof",
+    }
+    value.update(overrides)
+    return value
+
+
+class CellDimensionTests(unittest.TestCase):
+    def test_default_matrix_keeps_the_historical_cells(self):
+        jobs = campaign.make_matrix(spec())
+        self.assertEqual(len(jobs), 32)
+        for index, job in enumerate(jobs):
+            self.assertEqual(job["case_id"],
+                             f"{index:04d}-{job['backend']}-{job['value_size']}-"
+                             f"{job['profile']}-{job['cohort']}-r0-live-nvmeof")
+            for name in ("tiers", "cache", "client_shards", "oracle_presence", "value_cache_size"):
+                self.assertNotIn(name, job)
+
+    def test_tiers_repeat_every_cell_once_per_tier(self):
+        jobs = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                         cohorts=["primary_rf1", "cold_os_cache"]))
+        self.assertEqual(len(jobs), 60)
+        self.assertEqual([job["durability_tier"] for job in jobs], ["synchronous"] * 30 + ["native"] * 30)
+        self.assertEqual({job["value_size"] for job in jobs}, {64, 256, 1024, 8192, 65536})
+        self.assertNotIn("cache", jobs[0])
+        self.assertTrue(jobs[0]["case_id"].endswith("-primary_rf1-synchronous-r0-live-nvmeof"))
+
+    def test_cache_on_adds_only_the_read_families_at_the_selected_tier(self):
+        jobs = campaign.make_matrix(spec(tiers=["synchronous", "native"], cohorts=["primary_rf1", "cold_os_cache"],
+                                         cache=["off", "on"], cache_on_tiers=["native"]))
+        self.assertEqual(len(jobs), 76)
+        off = [job for job in jobs if job["cache"] == "off"]
+        on = [job for job in jobs if job["cache"] == "on"]
+        self.assertEqual((len(off), len(on)), (60, 16))
+        self.assertEqual({job["profile"] for job in on},
+                         {"point-mixed", "read-concurrent", "read-many32", "zipf-read"})
+        self.assertEqual({job["durability_tier"] for job in on}, {"native"})
+        for job in on:
+            self.assertEqual(job["value_cache_size"], 1000)
+            self.assertEqual(job["coordinator_cache_bytes"], 1024**3)
+            self.assertTrue(job["case_id"].endswith("-cache-on"))
+        for job in off:
+            self.assertNotIn("value_cache_size", job)
+            self.assertEqual(job["coordinator_cache_bytes"], 0)
+        only_on = campaign.make_matrix(spec(tiers=["synchronous", "native"], cache=["on"],
+                                            cache_on_tiers=["native"]))
+        self.assertEqual(len(only_on), 16)
+        self.assertEqual({job["cache"] for job in only_on}, {"on"})
+
+    def test_cache_on_can_cover_both_tiers(self):
+        jobs = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                         cohorts=["primary_rf1", "cold_os_cache"],
+                                         cache=["off", "on"],
+                                         cache_on_tiers=["synchronous", "native"]))
+        self.assertEqual(len(jobs), 92)
+        self.assertEqual({job["durability_tier"] for job in jobs if job["cache"] == "on"},
+                         {"synchronous", "native"})
+
+    def test_selectors_stamp_shards_and_presence(self):
+        jobs = campaign.make_matrix(spec(tiers=["synchronous"], cohorts=["primary_rf1", "cold_os_cache"],
+                                         client_shards=1, oracle_presence="legacy"))
+        self.assertEqual({job["client_shards"] for job in jobs}, {1})
+        for job in jobs:
+            self.assertEqual(job.get("oracle_presence"), "legacy" if job["mix"]["delete"] else None)
+        self.assertEqual(sum(job.get("oracle_presence") == "legacy" for job in jobs), 5)
+
+    def test_legacy_numbers_name_every_base_cell_once(self):
+        jobs = campaign.make_matrix(spec(tiers=["synchronous"], cohorts=["primary_rf1", "cold_os_cache"]))
+        numbers = {f"{job['backend']}-{job['value_size']}-{job['profile']}-{job['cohort']}-r0": 100 + index
+                   for index, job in enumerate(jobs)}
+        named = campaign.make_matrix(spec(tiers=["synchronous"], cohorts=["primary_rf1", "cold_os_cache"],
+                                          legacy_case_ids={"prefix": "5o-", "numbers": numbers}))
+        self.assertEqual([job["case_id"] for job in named],
+                         [f"5o-{100 + index:04d}-{job['backend']}-{job['value_size']}-"
+                          f"{job['profile']}-{job['cohort']}-synchronous-r0"
+                          for index, job in enumerate(jobs)])
+
+    def test_selectors_reject_inconsistent_specifications(self):
+        cases = (
+            {"tiers": ["synchronous"], "native_durability_cohort": True},
+            {"tiers": ["synchronous"], "durability_tier": "native"},
+            {"tiers": []},
+            {"tiers": ["durable"]},
+            {"cohorts": ["sealed"]},
+            {"cohorts": ["native_pagecache"], "tiers": ["synchronous"]},
+            {"cache": ["both"]},
+            {"cache": ["on"], "cache_on_tiers": ["synchronous"], "tiers": ["native"]},
+            {"client_shards": 0},
+            {"oracle_presence": "lenient"},
+            {"oracle_presence": "legacy", "tiers": ["synchronous"], "cohorts": ["primary_rf1"],
+             "backends": ["tidehunter_nvme_rdma"],
+             "legacy_case_ids": {"prefix": "5o-", "numbers": {}}},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                campaign.make_matrix(spec(**overrides))
+
+    def test_legacy_presence_is_labelled_in_the_case_id(self):
+        jobs = campaign.make_matrix(spec(tiers=["synchronous"], cohorts=["primary_rf1", "cold_os_cache"],
+                                         oracle_presence="legacy"))
+        legacy = [job["case_id"] for job in jobs if job.get("oracle_presence") == "legacy"]
+        self.assertEqual(len(legacy), 5)
+        self.assertTrue(all(name.endswith("-legacy-presence") for name in legacy))
+        self.assertTrue(all("point-mixed" in name for name in legacy))
+
+
+if __name__ == "__main__":
+    unittest.main()

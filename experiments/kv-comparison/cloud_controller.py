@@ -4031,6 +4031,8 @@ class Controller:
                 "external_remote_config": remote,
                 "durability_tier": tier,
                 "external_owner_durability_receipts": receipt_paths}
+        if job.get("value_cache_size"):
+            options["value_cache_size"] = job["value_cache_size"]
         if binary_seal is not None:
             options.update(owner_read_resident_first=prep["owner_read_resident_first"],
                            external_owner_read_config=json.loads(

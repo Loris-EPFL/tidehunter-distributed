@@ -246,6 +246,130 @@ def mix(**values):
     return {name: values.get(name, 0) for name in MIX_FIELDS}
 
 
+# Cell selectors of a reviewed matrix. The cache dimension is explicit: a
+# cache-on cell keeps 1000 value-cache entries per keyspace and enables the
+# coordinator read cache at 1 GiB, while a cache-off cell keeps both at zero.
+CACHE_CELL_PROFILES = ("point-mixed", "read-concurrent", "read-many32", "zipf-read")
+CACHE_ON_SUFFIX = "-cache-on"
+COORDINATOR_READ_CACHE_BYTES = 1024**3
+VALUE_CACHE_ENTRIES = 1000
+MATRIX_COHORTS = frozenset((
+    "primary_rf1", "cold_os_cache", "native_pagecache", "native_async_write",
+    "coordinator_cache_configured", "write_stage_diagnostics", "read_stage_diagnostics",
+    "write_timeline_diagnostics", "valkey_client_diagnostics", "sealed_read"))
+
+
+def _cell_dimensions(spec, backends):
+    """Read the optional cell selectors, or None, without changing an old matrix."""
+    tiers = spec.get("tiers")
+    if tiers is not None:
+        if (not isinstance(tiers, list) or not tiers or len(tiers) != len(set(tiers))
+                or any(tier not in DURABILITY_TIERS for tier in tiers)):
+            raise ValueError("tiers must name reviewed durability tiers without duplicates")
+        if "durability_tier" in spec:
+            raise ValueError("tiers replaces the single spec durability_tier")
+        if spec.get("native_durability_cohort"):
+            raise ValueError("tiers replaces the native durability twin block")
+    cohorts = spec.get("cohorts")
+    if cohorts is not None and (not isinstance(cohorts, list) or not cohorts
+                                or len(cohorts) != len(set(cohorts))
+                                or any(not isinstance(name, str) for name in cohorts)
+                                or set(cohorts) - MATRIX_COHORTS):
+        raise ValueError("cohorts must name distinct reviewed cohorts")
+    cache = spec.get("cache")
+    modes = cache if cache is not None else ["off"]
+    if (not isinstance(modes, list) or not modes or len(modes) != len(set(modes))
+            or set(modes) - {"off", "on"}):
+        raise ValueError("cache selects distinct off and on cells")
+    cache_tiers = spec.get("cache_on_tiers", ["native"])
+    if "on" in modes and (not isinstance(cache_tiers, list) or not cache_tiers
+                          or len(cache_tiers) != len(set(cache_tiers))
+                          or any(tier not in DURABILITY_TIERS for tier in cache_tiers)
+                          or (tiers is not None and not set(cache_tiers) <= set(tiers))):
+        raise ValueError("cache_on_tiers must name durability tiers of this matrix")
+    shards = spec.get("client_shards")
+    if shards is not None and (type(shards) is not int or shards < 1):
+        raise ValueError("client_shards must be a positive integer")
+    presence = spec.get("oracle_presence", "strict")
+    if presence not in ("strict", "legacy"):
+        raise ValueError("oracle_presence must be strict or legacy")
+    legacy = spec.get("legacy_case_ids")
+    if legacy is not None:
+        numbers = legacy.get("numbers") if isinstance(legacy, dict) else None
+        if (not isinstance(legacy, dict) or set(legacy) != {"prefix", "numbers"}
+                or not isinstance(legacy["prefix"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", legacy["prefix"])
+                or not isinstance(numbers, dict) or not numbers
+                or len(set(numbers.values())) != len(numbers)
+                or any(not isinstance(base, str) or type(number) is not int
+                       or not 0 <= number <= 9999 for base, number in numbers.items())):
+            raise ValueError("legacy_case_ids requires a prefix and one number per base cell")
+    selectors = (tiers is not None or "cache" in spec or legacy is not None or presence != "strict")
+    if selectors and not set(backends) <= NVME_BACKENDS:
+        raise ValueError("cell selectors require live NVMe-oF transports only")
+    return tiers, cohorts, cache, cache_tiers, shards, presence, legacy
+
+
+def _cell_base(job):
+    return (f"{job['backend']}-{job['value_size']}-{job['profile']}-"
+            f"{job['cohort']}-r{job['repeat']}")
+
+
+def _expand_cells(jobs, tiers, cache_spec, cache_tiers, shards, presence):
+    """Expand every base cell over its durability tiers and the cache dimension."""
+    cache = cache_spec or ["off"]
+
+    def finish(job):
+        if shards is not None:
+            job["client_shards"] = shards
+        if presence == "legacy" and job["mix"]["delete"]:
+            job["oracle_presence"] = "legacy"
+        return job
+
+    cells = []
+    if "off" in cache:
+        for tier in tiers if tiers is not None else (None,):
+            for job in jobs:
+                cell = dict(job) if tier is None else {**job, "durability_tier": tier}
+                if cache_spec is not None:
+                    cell["cache"] = "off"
+                cells.append(finish(cell))
+    if "on" in cache:
+        for tier in cache_tiers:
+            for job in jobs:
+                if job["cohort"] != "primary_rf1" or job["profile"] not in CACHE_CELL_PROFILES:
+                    continue
+                cells.append(finish({
+                    **job, "durability_tier": tier, "cache": "on",
+                    "coordinator_cache_bytes": COORDINATOR_READ_CACHE_BYTES,
+                    "coordinator_read_memory_allowance_bytes":
+                        512 * 1024**2 + COORDINATOR_READ_CACHE_BYTES,
+                    "value_cache_size": VALUE_CACHE_ENTRIES}))
+    return cells
+
+
+def _assign_case_ids(jobs, legacy, tiers):
+    """Name every cell; without a legacy map and tiers the historical ids stay byte for byte."""
+    numbers = legacy["numbers"] if legacy is not None else None
+    if numbers is not None and set(numbers) != {_cell_base(job) for job in jobs}:
+        raise ValueError("legacy_case_ids does not name the exact base cells")
+    for index, job in enumerate(jobs):
+        number = f"{index:04d}" if numbers is None else f"{legacy['prefix']}{numbers[_cell_base(job)]:04d}"
+        fields = [number, job["backend"], str(job["value_size"]), job["profile"], job["cohort"]]
+        if tiers is not None and job["backend"] in TRANSPORTS:
+            fields.append(job["durability_tier"])
+        fields.append(f"r{job['repeat']}")
+        case_id = "-".join(fields)
+        if numbers is None and job.get("nvmeof_route") == "live":
+            case_id += "-live-nvmeof"
+        if job.get("cache") == "on":
+            case_id += CACHE_ON_SUFFIX
+        if job.get("oracle_presence") == "legacy":
+            case_id += "-legacy-presence"
+        job["case_id"] = case_id
+    return jobs
+
+
 def make_matrix(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
     if spec.get("mode") == "focused":
@@ -268,7 +392,10 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
     required = {"schema_version", "seed", "repeats", "value_sizes", "backends",
                 "keys", "max_cases", "offered_rates", "offered_seconds",
                 "case_deadline_seconds", "hard_deadline_seconds", "export_reserve_seconds"}
-    if not required <= set(spec) or set(spec) - required - {"diagnostics", "mode", "valkey_reproduction_profiles", "native_durability_cohort", "shapes", "arms", "durability_tier"}:
+    optional = {"diagnostics", "mode", "valkey_reproduction_profiles", "native_durability_cohort",
+                "shapes", "arms", "durability_tier", "tiers", "cohorts", "cache",
+                "cache_on_tiers", "client_shards", "oracle_presence", "legacy_case_ids"}
+    if not required <= set(spec) or set(spec) - required - optional:
         raise ValueError("cloud matrix requires its explicit schema")
     if spec["schema_version"] != 1 or isinstance(spec["seed"], bool) or not isinstance(spec["seed"], int):
         raise ValueError("invalid cloud schema/seed")
@@ -299,6 +426,10 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
     live = _allow_live_nvme or spec.get("mode") == "standard-with-live-nvmeof"
     supported = set(BACKENDS) | PORTABLE_BACKENDS | (NVME_BACKENDS if live else set())
     backends = select_backends(None, backends, supported)
+    tiers, cohorts, cache_spec, cache_tiers, shards, presence, legacy = _cell_dimensions(spec, backends)
+    if spec.get("shapes") == "contract_core" and any(
+            value is not None for value in (tiers, cohorts, cache_spec, shards, legacy)):
+        raise ValueError("cell selectors require the standard matrix")
     if "shapes" in spec and spec["shapes"] != "contract_core":
         raise ValueError("shapes must be contract_core")
     if "arms" in spec:
@@ -460,12 +591,17 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
                     and job["cohort"] == "primary_rf1"
                     and job["value_size"] in (1024, 8192)
                     and job["profile"] in ("read-concurrent", "write-concurrent", "read-many32"))
+    if cohorts is not None:
+        absent = set(cohorts) - {job["cohort"] for job in jobs}
+        if absent:
+            raise ValueError("cohorts select no cells: " + ", ".join(sorted(absent)))
+        jobs = [job for job in jobs if job["cohort"] in cohorts]
+    jobs = _expand_cells(jobs, tiers, cache_spec, cache_tiers, shards, presence)
     if len(jobs) > spec["max_cases"]:
         raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
-    for number, job in enumerate(jobs):
-        route = "-live-nvmeof" if job.get("nvmeof_route") == "live" else ""
-        job["case_id"] = f"{number:04d}-{job['backend']}-{job['value_size']}-{job['profile']}-{job['cohort']}-r{job['repeat']}{route}"
-    return jobs
+    if presence == "legacy" and not any(job["mix"]["delete"] for job in jobs):
+        raise ValueError("oracle_presence=legacy requires a delete in the mix")
+    return _assign_case_ids(jobs, legacy, tiers)
 
 
 def _contract_core_matrix(spec, sources):
@@ -1929,6 +2065,14 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         for key, value in job["remote_config_overrides"].items():
             remote[key] = {**remote.get(key, {}), **value} if isinstance(value, dict) else value
         options["external_remote_config"] = remote
+    if job.get("value_cache_size"):
+        if options.get("value_cache_size", job["value_cache_size"]) != job["value_cache_size"]:
+            raise ValueError("value_cache_size differs from the planned case")
+        options["value_cache_size"] = job["value_cache_size"]
+    if job.get("cache") == "on":
+        if (job.get("coordinator_cache_bytes") != COORDINATOR_READ_CACHE_BYTES
+                or options.get("coordinator_read_cache_bytes") != job["coordinator_cache_bytes"]):
+            raise ValueError("coordinator read cache differs from the planned cache-on case")
     config = {"schema_version": 1, "backend": {"kind": "tidehunter" if job["backend"] in NVME_BACKENDS else runtime_backend(job["backend"]), "options": options},
         "seed": job.get("sealed_dataset", {}).get("seed", 1775 + job["repeat"]),
         "namespace": "cloud-" + hashlib.blake2b(job.get("sealed_dataset", job.get("read_tier", {})).get("data_id", job["case_id"]).encode(), digest_size=12).hexdigest(),
@@ -1947,6 +2091,10 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         "limits": {"max_keys": max(job["keys"], 1000000), "max_bytes": 16 * 1024**3,
             "max_operations": maximum, "deadline_seconds": max(deadline_seconds, 600 if job["keys"] > 65536 else deadline_seconds),
             "shutdown_grace_seconds": 20}}
+    if job.get("client_shards"):
+        config["execution"]["client_shards"] = job["client_shards"]
+    if job.get("oracle_presence"):
+        config["workload"]["oracle_presence"] = job["oracle_presence"]
     if "put_key_policy" in job:
         config["workload"]["put_key_policy"] = job["put_key_policy"]
     if "case_kind" in job:
@@ -3089,6 +3237,8 @@ def summarize_case(directory, *, local_mode=False):
              "ack_contract": ack_contract.selected(job["backend"], job.get("ack_contract", "synced")),
              "error": receipt.get("error"), "measurement_evidence": receipt.get("measurement_evidence"),
              "counter_evidence": receipt.get("counter_evidence")}
+    if job.get("oracle_presence") == "legacy":
+        value["presence_rule"] = "legacy_any_absent"
     if job.get("selection") == Q0_SELECTION:
         value["case_binary"] = receipt.get("case_binary")
         if receipt.get("q0_overhead", {}).get("available") is False:
