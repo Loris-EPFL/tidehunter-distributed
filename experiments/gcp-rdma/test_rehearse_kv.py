@@ -275,6 +275,39 @@ class ScopeTests(unittest.TestCase):
             self.assertFalse((configfs / "hosts" / own_host).exists())
             self.assertTrue((configfs / "hosts" / commission).is_dir())
 
+    def test_launch_hosts_record_a_commission_host_never_seen_linked(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            commission = own_host[:-len("host")] + "commission"
+            other = own_host.replace("p00000000", "p00000001")
+            self.assertEqual(rehearse_kv.launch_host_nqns(
+                {"node": {"live_target": {"host_nqn": own_host}}}), [own_host, commission])
+            (configfs / "hosts" / commission).mkdir()
+            (configfs / "hosts" / other).mkdir()
+            rehearse_kv.merge_recorded_hosts(
+                scope, rehearse_kv.launch_host_nqns(
+                    {"node": {"live_target": {"host_nqn": own_host}}}))
+            # The commissioning link is created and removed inside one publish,
+            # so no subsystem links the host when the cell ends.
+            self.assertNotIn(commission, rehearse_kv.scoped_linked_hosts(configfs, scope))
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertIn(commission, plan.recorded_hosts)
+            self.assertNotIn(other, plan.hosts)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            self.assertFalse((configfs / "hosts" / commission).exists())
+            self.assertTrue((configfs / "hosts" / other).is_dir())
+
+    def test_an_owner_launch_without_a_database_scope_is_refused(self):
+        for launch in ({"node": {"live_target": {"host_nqn": "nqn.other:uuid:1"}}},
+                       {"node": {"live_target": {"host_nqn": rehearse_kv.NQN_PREFIX + "abc"}}},
+                       {"node": {"live_target": []}},
+                       []):
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.launch_host_nqns(launch)
+        self.assertEqual(rehearse_kv.launch_host_nqns({"host": {"live_target_pool": {}}}), [])
+
     def test_owner_storage_outside_the_fixture_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)

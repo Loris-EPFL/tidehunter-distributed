@@ -26,10 +26,11 @@ Scoped cleanup cannot use the NQN prefix, because the coordinator chooses the
 database id at provisioning time. Ownership is proved from the ten fixed port
 ids and their bound addresses instead. Only subsystems linked from those ports
 and the hosts linked from those subsystems are removed. Owners create host
-objects that outlive the subsystems that allow them, so every host NQN linked
-from a scoped subsystem is recorded in the run's work directory before any
-owner teardown; cleanup removes a recorded host only when no subsystem links it
-anymore.
+objects that outlive the subsystems that allow them, so every host NQN a
+scoped subsystem links is recorded in the run's work directory, and each
+admitted owner launch contributes its own initiator and commissioning host
+NQNs, whose linkage exists only for the span of one commissioning publish.
+Cleanup removes a recorded host only when no subsystem links it anymore.
 
 The host invocation needs no `sudo`. It starts one privileged driver container
 with the source, binary, libraries, `/var/lib/th-reh`, `/dev`, configfs and the
@@ -476,17 +477,43 @@ def read_recorded_hosts(scope):
     return sorted(set(hosts))
 
 
-def record_owned_hosts(configfs, scope):
-    """Persist every host NQN a scoped subsystem links, before any removal.
+def launch_host_nqns(launch):
+    """Every host object one owner launch creates under its database scope.
 
-    A host object outlives the subsystem that allows it, so this list is the
-    only surviving proof that such a host belongs to the run. The write is
-    atomic and serialised: owner teardown runs on several threads at once.
+    `live_target.rs` mirrors this rule: the manager strips the trailing `host`
+    from the launch's initiator NQN to get its scope, then creates
+    `hosts/<scope>host` in `setup` and `hosts/<scope>commission` for the
+    commissioning controller. The commissioning link is created and removed
+    inside one publish, so only the launch identity proves that host object.
+    """
+    if not isinstance(launch, dict):
+        raise RehearsalError("owner launch is not a mapping")
+    target = launch.get("node", {}).get("live_target")
+    if target is None:
+        return []
+    if not isinstance(target, dict):
+        raise RehearsalError("owner launch carries an invalid live target")
+    host_nqn = target.get("host_nqn")
+    if (not isinstance(host_nqn, str) or not host_nqn.startswith(NQN_PREFIX)
+            or not host_nqn.endswith("host")):
+        raise RehearsalError("owner launch carries an invalid live initiator NQN")
+    scope = host_nqn[:-len("host")]
+    if not scope.endswith("-"):
+        raise RehearsalError("owner launch live initiator has no database scope")
+    return [host_nqn, scope + "commission"]
+
+
+def merge_recorded_hosts(scope, hosts):
+    """Persist host NQNs this run owns; the list outlives their links.
+
+    The write is atomic and serialised: owner teardown runs on several threads
+    at once. A host is never added from anything but the run's own ports or its
+    own admitted owner launches.
     """
     path = recorded_hosts_path(scope)
     with _RECORD_LOCK:
         known = set(read_recorded_hosts(scope))
-        merged = sorted(known | set(scoped_linked_hosts(configfs, scope)))
+        merged = sorted(known | set(hosts))
         if not path.is_file() or merged != sorted(known):
             path.parent.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(".json.tmp")
@@ -494,6 +521,11 @@ def record_owned_hosts(configfs, scope):
                                             indent=2, sort_keys=True) + "\n")
             temporary.replace(path)
     return merged
+
+
+def record_owned_hosts(configfs, scope):
+    """Persist every host NQN a scoped subsystem links, before any removal."""
+    return merge_recorded_hosts(scope, scoped_linked_hosts(configfs, scope))
 
 
 def leftover_recorded_hosts(configfs, scope):
@@ -1054,7 +1086,8 @@ class ManagedProcess:
 class ContainerMode:
     """Local controller adapter that executes every process in its container."""
 
-    def __init__(self, fleet, config, fixture, controller=None, record=None):
+    def __init__(self, fleet, config, fixture, controller=None, record=None,
+                 record_launch=None):
         import campaign
         import cloud_controller
         self.cloud = cloud_controller
@@ -1063,6 +1096,7 @@ class ContainerMode:
         self.fixture = Path(fixture)
         self.controller = controller
         self.record = record
+        self.record_launch = record_launch
         self.units = {}
         self.logs = {}
         self.owners = {}
@@ -1212,6 +1246,11 @@ class ContainerMode:
         self.cloud.bind_owner_wal_prewrite(job, launch)
         launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
         self.cloud.validate_launch(self.config, launch, case, index, planning_job=job)
+        if self.record_launch is not None:
+            # The owner creates these host objects in setup and links the
+            # commissioning one only for the span of one publish. Record them
+            # from the admitted launch identity before that span begins.
+            self.record_launch(launch)
         live = launch.get("node", {}).get("live_target")
         if live is not None:
             Path(live["state_dir"]).mkdir(mode=0o700)
@@ -1969,7 +2008,9 @@ def run_rehearsal(args, scope, spec, cells):
                               libs=libs, engine=engine, revision=revision,
                               deadline=deadline, source_sha256=source)
         mode = ContainerMode(fleet, config, fixture,
-                             record=lambda: record_owned_hosts(NVMET, scope))
+                             record=lambda: record_owned_hosts(NVMET, scope),
+                             record_launch=lambda launch: merge_recorded_hosts(
+                                 scope, launch_host_nqns(launch)))
         controller = cloud_controller.Controller(config, clients, local_mode=mode)
         mode.controller = controller
         controller.root.mkdir(mode=0o700)
