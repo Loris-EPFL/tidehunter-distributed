@@ -359,17 +359,53 @@ def owned_ports(configfs, scope, *, strict=True):
     return result
 
 
-def owned_subsystems(configfs, scope, *, strict=True):
-    """Subsystems linked from this run's ports and from nowhere else."""
+def subsystem_port_links(configfs):
+    """Every subsystem link, with the port ids that carry it."""
     configfs = Path(configfs)
-    result = []
-    for _port_id, links in owned_ports(configfs, scope, strict=strict):
-        for link in links:
-            path = configfs / "subsystems" / link
-            if not path.is_dir():
-                raise RehearsalError("a port names a subsystem that does not exist: " + link)
-            if link not in result:
-                result.append(link)
+    links = {}
+    ports = configfs / "ports"
+    if not ports.is_dir():
+        return links
+    for port in sorted(ports.iterdir(), key=lambda path: path.name):
+        try:
+            port_id = int(port.name)
+        except ValueError:
+            continue
+        group = port / "subsystems"
+        if not group.is_dir():
+            continue
+        for link in directory_entries(group):
+            links.setdefault(link, set()).add(port_id)
+    return {name: sorted(ports) for name, ports in links.items()}
+
+
+def foreign_subsystem_links(configfs, scope, candidates):
+    """Candidates that a port outside this run also links, by port id."""
+    ours = set(scope.port_ids())
+    links = subsystem_port_links(configfs)
+    return {name: [port for port in links.get(name, []) if port not in ours]
+            for name in candidates if any(port not in ours for port in links.get(name, []))}
+
+
+def owned_subsystems(configfs, scope, *, strict=True):
+    """Subsystems linked from this run's ports and from no other port.
+
+    A subsystem linked from any port outside 1000-1009 is refused: removing it
+    could tear down another run's target.
+    """
+    configfs = Path(configfs)
+    ours = set(scope.port_ids())
+    links = subsystem_port_links(configfs)
+    result = [name for name, ports in links.items() if ours & set(ports)]
+    foreign = foreign_subsystem_links(configfs, scope, result)
+    if foreign:
+        if strict:
+            raise RehearsalError("subsystem is linked from a foreign port: "
+                                 + json.dumps(foreign, sort_keys=True))
+        result = [name for name in result if name not in foreign]
+    for name in result:
+        if not (configfs / "subsystems" / name).is_dir():
+            raise RehearsalError("a port names a subsystem that does not exist: " + name)
     return sorted(result)
 
 
@@ -391,8 +427,20 @@ def owned_hosts(configfs, scope, *, strict=True):
     return sorted(result)
 
 
-def owned_controllers(sysfs_nvme, scope):
-    """Initiated controllers whose transport, target address, and NQN are ours."""
+def owned_service_map(scope):
+    return {(address, str(service)): port_id
+            for port_id, address, service in scope.ports()}
+
+
+def owned_controllers(configfs, sysfs_nvme, scope):
+    """Controllers whose NQN is ours and whose target address and service match.
+
+    A matching address alone is not ownership: every process on the host can
+    reach 127.0.0.11-15. The NQN must be one this run exported, and the port
+    service must be the one this run bound.
+    """
+    owned = set(owned_subsystems(configfs, scope, strict=False))
+    services = owned_service_map(scope)
     result = []
     for name in directory_entries(sysfs_nvme):
         path = Path(sysfs_nvme) / name
@@ -404,8 +452,10 @@ def owned_controllers(sysfs_nvme, scope):
             continue
         fields = dict(part.split("=", 1) for part in address.split(",") if "=" in part)
         target = fields.get("traddr", address)
+        service = fields.get("trsvcid", "")
         kind = fields.get("trtype", transport)
-        if kind == "tcp" and target in scope.addresses and nqn:
+        if (kind == "tcp" and nqn in owned
+                and (target, service) in services):
             result.append(name)
     return result
 
@@ -429,7 +479,7 @@ def cleanup_plan(configfs, sysfs_nvme, scope):
     plan.subsystems = owned_subsystems(configfs, scope)
     plan.hosts = owned_hosts(configfs, scope)
     plan.ports = owned_ports(configfs, scope)
-    plan.controllers = owned_controllers(sysfs_nvme, scope)
+    plan.controllers = owned_controllers(configfs, sysfs_nvme, scope)
     for name in plan.controllers:
         plan.steps.append(("write", Path(sysfs_nvme) / name / "delete_controller", "1"))
     for port_id, links in plan.ports:
@@ -483,11 +533,16 @@ def apply_cleanup(plan):
 
 
 def configfs_report(configfs, sysfs_nvme, scope, *, strict=False):
+    ours = set(scope.port_ids())
+    links = subsystem_port_links(configfs)
+    candidates = [name for name, ports in links.items() if ours & set(ports)]
+    foreign = foreign_subsystem_links(configfs, scope, candidates)
     return {
         "subsystems": owned_subsystems(configfs, scope, strict=strict),
         "ports": [f"{port_id}" for port_id, _ in owned_ports(configfs, scope, strict=strict)],
         "hosts": owned_hosts(configfs, scope, strict=strict),
-        "controllers": owned_controllers(sysfs_nvme, scope),
+        "controllers": owned_controllers(configfs, sysfs_nvme, scope),
+        "foreign_links": foreign,
     }
 
 
@@ -513,7 +568,7 @@ def assemble_teardown(scope, configfs_parts, owner_storage):
         "owner_storage": list(owner_storage),
     })
     report["empty"] = not any(report[key] for key in
-                              ("subsystems", "ports", "hosts", "controllers",
+                              ("subsystems", "ports", "hosts", "controllers", "foreign_links",
                                "containers", "images", "cells", "owner_storage"))
     return report
 
@@ -854,8 +909,9 @@ class ContainerMode:
                                    planning_job=self.planning_job(case))
         Path(launch["stop_file"]).touch(exist_ok=True)
         returned = process.wait(60)
-        graceful = returned == 0
-        if not graceful:
+        decision = self.stop_decision(returned)
+        graceful = decision == "graceful"
+        if decision == "kill":
             self.kill_in_container(index, process.pid)
             process.wait(10)
         status = self.owner_status(process, ready=False, graceful=graceful)
@@ -870,6 +926,12 @@ class ContainerMode:
         shutil.rmtree(database)
         result["database_removed"] = str(database)
         return result
+
+    @staticmethod
+    def stop_decision(returned):
+        if returned is None:
+            return "kill"
+        return "graceful" if returned == 0 else "exited"
 
     def kill_in_container(self, index, pid, signal_name="TERM"):
         if pid is None:
@@ -1062,6 +1124,14 @@ def catalogue_jobs(spec):
     return cloud_campaign.make_matrix(campaign_spec)
 
 
+def generation_spec(spec):
+    """The cloud spec used to build jobs; its backends and mode stay untouched."""
+    result = dict(spec)
+    for key in ("suite", "tiers", "cohorts"):
+        result.pop(key, None)
+    return result
+
+
 def normalise_spec(spec):
     """Bind the catalogue to the TCP live route the rehearsal can run."""
     if spec.get("mode") == "focused":
@@ -1079,14 +1149,15 @@ def normalise_spec(spec):
 
 
 def load_cells(args, tag):
-    spec = normalise_spec(catalogue_spec(args))
+    raw = catalogue_spec(args)
     if args.jobs is not None:
         payload = json.loads(Path(args.jobs).read_text())
         jobs = payload.get("jobs") if isinstance(payload, dict) else payload
         if not isinstance(jobs, list) or not jobs:
             raise RehearsalError("the jobs file must hold a nonempty job list")
     else:
-        jobs = catalogue_jobs(spec)
+        jobs = catalogue_jobs(generation_spec(raw))
+    spec = normalise_spec(raw)
     selected = select_cells(jobs)
     cells = [prepare_cell(job, tag, args.max_keys) for job in selected]
     if args.cells is not None:
@@ -1391,15 +1462,39 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
     return assert_host_command(argv)
 
 
+def strip_option(argv, name):
+    result, index = [], 0
+    while index < len(argv):
+        value = argv[index]
+        if value == name:
+            index += 2
+            continue
+        if value.startswith(name + "="):
+            index += 1
+            continue
+        result.append(value)
+        index += 1
+    return result
+
+
+def inner_driver_args(original, *, tag, binary, libs, spec, jobs):
+    inner = strip_option(list(original), "--inside-driver")
+    for name in ("--binary", "--libs", "--spec", "--jobs", "--work", "--tag"):
+        inner = strip_option(inner, name)
+    inner += ["--inside-driver", "--work", DRIVER_WORK, "--tag", tag]
+    for name, value in (("--binary", binary), ("--libs", libs),
+                        ("--spec", spec), ("--jobs", jobs)):
+        if value is not None:
+            inner += [name, str(Path(value).resolve())]
+    return inner
+
+
 def run_driver_container(args, argv):
     """Start the privileged driver container; the host stays unprivileged."""
     original = list(sys.argv[1:] if argv is None else argv)
     tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
-    inner = [part for part in original if part != "--inside-driver"]
-    while "--work" in inner:
-        index = inner.index("--work")
-        del inner[index:index + 2]
-    inner += ["--inside-driver", "--work", DRIVER_WORK, "--tag", tag]
+    inner = inner_driver_args(original, tag=tag, binary=args.binary,
+                              libs=args.libs, spec=args.spec, jobs=args.jobs)
     engine = Path(ENGINE).resolve(strict=True)
     binary = Path(args.binary).resolve(strict=True)
     libs = Path(args.libs).resolve(strict=True)

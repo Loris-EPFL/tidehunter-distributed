@@ -163,21 +163,34 @@ class ScopeTests(unittest.TestCase):
             self.assertTrue((configfs / "hosts" / foreign_host).exists())
             self.assertTrue((configfs / "ports" / "2000").exists())
 
-    def test_controllers_are_admitted_by_target_address(self):
+    def test_controllers_are_admitted_by_owned_nqn_address_and_service(self):
         with tempfile.TemporaryDirectory() as root:
             scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
-            for name, address, transport in (
-                    ("nvme0", "traddr=127.0.0.11,trsvcid=4420,trtype=tcp", "tcp"),
-                    ("nvme1", "traddr=10.0.0.9,trsvcid=4420,trtype=tcp", "tcp"),
-                    ("nvme2", "traddr=127.0.0.11,trsvcid=4420,trtype=rdma", "rdma")):
+            for name, address, transport, nqn in (
+                    ("nvme0", "traddr=127.0.0.11,trsvcid=4420,trtype=tcp", "tcp", own),
+                    ("nvme1", "traddr=10.0.0.9,trsvcid=4420,trtype=tcp", "tcp", own),
+                    ("nvme2", "traddr=127.0.0.11,trsvcid=4420,trtype=rdma", "rdma", own),
+                    ("nvme3", "traddr=127.0.0.11,trsvcid=4422,trtype=tcp", "tcp", own),
+                    ("nvme4", "traddr=127.0.0.11,trsvcid=4420,trtype=tcp", "tcp", foreign)):
                 (sysfs / name).mkdir()
                 (sysfs / name / "address").write_text(address)
                 (sysfs / name / "transport").write_text(transport)
-                (sysfs / name / "subsysnqn").write_text("nqn.test")
-            self.assertEqual(rehearse_kv.owned_controllers(sysfs, scope), ["nvme0"])
+                (sysfs / name / "subsysnqn").write_text(nqn)
+            self.assertEqual(rehearse_kv.owned_controllers(configfs, sysfs, scope), ["nvme0"])
             steps = rehearse_kv.cleanup_plan(configfs, sysfs, scope).steps
             self.assertEqual(len([step for step in steps if step[0] == "write"
                                   and step[1].name == "delete_controller"]), 1)
+
+    def test_a_subsystem_linked_from_a_foreign_port_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            (configfs / "ports" / "2000" / "subsystems" / own).symlink_to(
+                configfs / "subsystems" / own)
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertFalse(report["empty"])
+            self.assertIn(own, report["foreign_links"])
 
     def test_a_foreign_object_with_our_port_id_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
@@ -262,6 +275,55 @@ class HostPlanTests(unittest.TestCase):
                 source_sha256="ab" * 32)
             self.assertEqual(config["source_sha256"], "ab" * 32)
             self.assertIn("source_sha256", config)
+
+
+class StopTests(unittest.TestCase):
+    def test_only_a_timed_out_wait_is_killed(self):
+        self.assertEqual(rehearse_kv.ContainerMode.stop_decision(None), "kill")
+        self.assertEqual(rehearse_kv.ContainerMode.stop_decision(0), "graceful")
+        self.assertEqual(rehearse_kv.ContainerMode.stop_decision(1), "exited")
+
+
+class InnerArgsTests(unittest.TestCase):
+    def test_relative_inputs_are_resolved_for_the_driver(self):
+        inner = rehearse_kv.inner_driver_args(
+            ["--kv-matrix", "--binary", "./rel-bin", "--libs=./rel-lib",
+             "--spec", "./spec.json", "--jobs=./jobs.json", "--tag", "old"],
+            tag="t1", binary=Path("./rel-bin"), libs=Path("./rel-lib"),
+            spec=Path("./spec.json"), jobs=Path("./jobs.json"))
+        def last(name):
+            for index in range(len(inner) - 1, -1, -1):
+                if inner[index] == name:
+                    return inner[index + 1]
+            raise AssertionError(name)
+        for name, value in (("--binary", "./rel-bin"), ("--libs", "./rel-lib"),
+                            ("--spec", "./spec.json"), ("--jobs", "./jobs.json")):
+            self.assertEqual(last(name), str(Path(value).resolve()))
+        self.assertEqual(last("--work"), rehearse_kv.DRIVER_WORK)
+        self.assertEqual(last("--tag"), "t1")
+        self.assertIn("--inside-driver", inner)
+
+
+class SpecOrderTests(unittest.TestCase):
+    def test_generation_keeps_the_live_transport_before_the_tcp_rewrite(self):
+        live = {"schema_version": 1, "seed": 1775, "repeats": 1,
+                "value_sizes": [64, 256, 1024, 8192, 65536],
+                "backends": ["tidehunter_nvme_rdma"], "keys": 4096,
+                "max_cases": 2000, "offered_rates": [1000, 10000, 50000],
+                "offered_seconds": 10, "case_deadline_seconds": 300,
+                "hard_deadline_seconds": 14400, "export_reserve_seconds": 300,
+                "mode": "standard-with-live-nvmeof", "native_durability_cohort": False}
+        with tempfile.TemporaryDirectory() as root:
+            args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
+                             binary=Path(sys.executable), libs=Path(sys.executable).parent,
+                             work=Path(root), tag="t1")
+            with mock.patch.object(rehearse_kv, "catalogue_spec", return_value=live), \
+                    mock.patch.object(rehearse_kv, "catalogue_jobs",
+                                      return_value=matrix()) as build:
+                spec, cells = rehearse_kv.load_cells(args, "t1")
+        self.assertEqual(build.call_args[0][0]["backends"], ["tidehunter_nvme_rdma"])
+        self.assertEqual(spec["backends"], ["tidehunter_nvme_tcp"])
+        self.assertEqual(len(cells), 16)
 
 
 class CheckpointStoreTests(unittest.TestCase):
