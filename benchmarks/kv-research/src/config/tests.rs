@@ -73,6 +73,7 @@ fn config() -> RunConfig {
             },
             batch_size: 32,
             put_key_policy: PutKeyPolicy::Overwrite,
+            oracle_presence: OraclePresence::Strict,
         },
         execution: ExecutionConfig {
             mode: ExecutionMode::ClosedLoop,
@@ -106,6 +107,63 @@ fn config() -> RunConfig {
             shutdown_grace_seconds: 5,
         },
     }
+}
+
+#[test]
+fn oracle_presence_defaults_to_strict_and_keeps_the_serialized_config_unchanged() {
+    let strict = config();
+    let serialized = serde_json::to_value(&strict).unwrap();
+    assert!(
+        serialized["workload"].get("oracle_presence").is_none(),
+        "a strict workload must not add the presence field: {serialized}"
+    );
+    let decoded: RunConfig = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(
+        decoded.workload.oracle_presence,
+        OraclePresence::Strict,
+        "an absent field must decode as strict"
+    );
+    assert_eq!(
+        serde_json::to_value(&decoded).unwrap(),
+        serialized,
+        "a strict config must be a serialization fixed point"
+    );
+    assert!(decoded.validate().is_ok());
+
+    let example: RunConfig = serde_json::from_str(include_str!("../../example.json")).unwrap();
+    assert_eq!(example.workload.oracle_presence, OraclePresence::Strict);
+
+    let mut legacy = strict;
+    legacy.workload.mix.delete = 1;
+    legacy.workload.oracle_presence = OraclePresence::Legacy;
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(serialized["workload"]["oracle_presence"], "legacy");
+    let decoded: RunConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(decoded.workload.oracle_presence, OraclePresence::Legacy);
+    assert!(decoded.validate().is_ok());
+
+    let mut unknown = serde_json::to_value(config()).unwrap();
+    unknown["workload"]["oracle_presence"] = serde_json::json!("bogus");
+    assert!(
+        serde_json::from_value::<RunConfig>(unknown).is_err(),
+        "an unknown presence rule must be rejected"
+    );
+}
+
+#[test]
+fn legacy_oracle_presence_requires_a_delete_in_the_mix() {
+    let mut config = config();
+    config.workload.oracle_presence = OraclePresence::Legacy;
+    let error = config.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("workload.oracle_presence"),
+        "the error must name the field: {error}"
+    );
+    config.workload.mix.delete = 1;
+    assert!(config.validate().is_ok());
+    config.workload.mix.delete = 0;
+    config.workload.oracle_presence = OraclePresence::Strict;
+    assert!(config.validate().is_ok());
 }
 
 #[test]

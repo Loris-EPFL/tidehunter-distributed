@@ -77,6 +77,27 @@ pub enum SyntheticKind {
     Synthetic,
 }
 
+/// Presence rule for a read that returns no value.
+///
+/// `Strict` (the default) accepts absence only when a delete or put of the same
+/// key explains it. `Legacy` reproduces the historical rule for a delete-bearing
+/// mix: every absent read counts as success. A present value is always compared
+/// byte for byte in both rules.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OraclePresence {
+    #[default]
+    Strict,
+    Legacy,
+}
+
+impl OraclePresence {
+    /// Keeps a strict config byte-identical to a config written before this field existed.
+    fn is_strict(&self) -> bool {
+        *self == Self::Strict
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadConfig {
@@ -87,6 +108,9 @@ pub struct WorkloadConfig {
     pub batch_size: usize,
     #[serde(default)]
     pub put_key_policy: PutKeyPolicy,
+    /// Absent reads are strict unless a cell opts into the legacy mixed rule.
+    #[serde(default, skip_serializing_if = "OraclePresence::is_strict")]
+    pub oracle_presence: OraclePresence,
 }
 fn default_batch_size() -> usize {
     32
@@ -662,6 +686,10 @@ impl RunConfig {
         }
         if self.workload.mix.total_weight() == 0 {
             return invalid("workload.mix must include an operation");
+        }
+        if self.workload.oracle_presence == OraclePresence::Legacy && self.workload.mix.delete == 0
+        {
+            return invalid("workload.oracle_presence=legacy requires a delete in workload.mix");
         }
         if self.workload.batch_size < 2 || self.workload.batch_size > 1024 {
             return invalid("workload.batch_size must be between 2 and 1024");

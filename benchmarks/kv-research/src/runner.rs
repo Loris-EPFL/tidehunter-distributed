@@ -1,5 +1,5 @@
 use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend};
-use crate::config::{DurabilityTier, ExecutionMode, RunConfig};
+use crate::config::{DurabilityTier, ExecutionMode, OraclePresence, RunConfig};
 use crate::duration_ns;
 use crate::report::{InterferenceResult, Reporter, RunSummary, Sample, Stream, StreamCounts};
 use crate::workload::{
@@ -90,9 +90,14 @@ pub async fn run<B: KvBackend>(
     }
 
     let mut generators = client_generators(&config);
+    // The legacy rule accepts every absent read, so it disables the presence check while the
+    // caller still compares a returned value byte for byte. Validation requires a delete in the
+    // mix for that mode, so the default strict expression is unchanged.
+    let legacy_presence = config.workload.oracle_presence == OraclePresence::Legacy;
     // Presence checks need a baseline dataset; without one every key may legitimately be absent.
     let oracle = Arc::new(KeyOracle::new(
-        !config.qualification_only
+        !legacy_presence
+            && !config.qualification_only
             && (config.phases.preload || config.phases.verify_existing_dataset),
         config.dataset.keys,
         config.workload.mix.delete > 0
@@ -708,6 +713,28 @@ pub async fn run<B: KvBackend>(
         });
     }
     let durability = durability_receipt(&config, &info);
+    let read_oracle_limitation = if legacy_presence {
+        "Read oracle: workload.oracle_presence=legacy accepts every absent read as success and compares only present values byte for byte. This is not a linearizability check."
+    } else {
+        "Read oracle: a missing value is accepted only when a delete of that key completed without a later clean put, or a delete or put of that key was in flight during the read; present values are always compared byte for byte. This is not a linearizability check."
+    };
+    // The legacy label must not claim the per-key overlap rule that it replaces.
+    let read_oracle_mode = if legacy_presence {
+        "legacy_any_absent"
+    } else if !config.qualification_only
+        && (config.phases.preload || config.phases.verify_existing_dataset)
+    {
+        if config.workload.mix.delete > 0
+            || config.workload.mix.put > 0
+            || config.workload.mix.put_batch > 0
+        {
+            "per_key_overlap_aware"
+        } else {
+            "strict_present_after_baseline"
+        }
+    } else {
+        "disabled_no_baseline_dataset"
+    };
     let summary = RunSummary {
         status: if failed { "failed".to_owned() } else { "completed".to_owned() },
         started_unix_seconds: started_wall,
@@ -725,13 +752,14 @@ pub async fn run<B: KvBackend>(
             "realized_mix": reporter.realized_mix(),
         }),
         relocation_fuel,
+        oracle_presence: Some(config.workload.oracle_presence),
         distributions: reporter.distribution_summaries(),
         limitations: vec![
             "Finite local workload phases are not evidence of sustainable steady-state capacity.".to_owned(),
             "Owner physical-device independence is not inferred from configured topology; see backend topology evidence.".to_owned(),
             "Measured API latency ends when response bytes are materialized; byte verification is outside the API timer. The released_ns column and manifest worker_release aggregate carry the worker-release time that includes oracle cost.".to_owned(),
             "Batch latency is one complete backend API call; logical key counts are reported separately and no per-key latency is inferred.".to_owned(),
-            "Read oracle: a missing value is accepted only when a delete of that key completed without a later clean put, or a delete or put of that key was in flight during the read; present values are always compared byte for byte. This is not a linearizability check.".to_owned(),
+            read_oracle_limitation.to_owned(),
             "Synchronous adapters run on fixed dedicated workers; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
         ],
     };
@@ -745,7 +773,7 @@ pub async fn run<B: KvBackend>(
         "hardware": hardware_identity(),
         "timing": {"clock": "std::time::Instant monotonic", "timer_start": "backend API dispatch after bounded admission", "timer_end": "response materialized", "worker_release": "released_ns, after oracle verification; closed-loop cycle time is released_ns minus dispatched_ns"},
         "durability": summary.durability,
-        "read_oracle": {"mode": if !config.qualification_only && (config.phases.preload || config.phases.verify_existing_dataset) { if config.workload.mix.delete > 0 || config.workload.mix.put > 0 || config.workload.mix.put_batch > 0 { "per_key_overlap_aware" } else { "strict_present_after_baseline" } } else { "disabled_no_baseline_dataset" }},
+        "read_oracle": {"mode": read_oracle_mode},
         "client_pool_final": client_pool_final,
         "request_timeout_ms": config.execution.request_timeout_ms,
         "data_policy": {"key_bytes": 32, "key_derivation": "BLAKE2(namespace,seed,logical_key_id), all bits hashed",

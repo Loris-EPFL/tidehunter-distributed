@@ -347,6 +347,81 @@ async fn client_shards_sweeps_find_the_same_lost_baseline_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_presence_accepts_an_absent_read_that_strict_presence_rejects() {
+    // The mix keeps a delete weight so validation admits the legacy rule, and the single
+    // measured operation is a read, so no delete can explain the missing value. The key it
+    // reads is the one whose preload put the backend drops.
+    let mut config = read_test_config();
+    config.dataset.keys = 8;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 1;
+    config.execution.client_shards = Some(1);
+    config.workload.mix = crate::config::OperationMix {
+        read: 8,
+        delete: 1,
+        ..crate::config::OperationMix::default()
+    };
+    config.phases.measurement_operations = 1;
+    // The runner seeds one generator per client; prediction uses the same formula.
+    let mut predicted = WorkloadGenerator::new(
+        config.seed ^ 0x6b76_7265_7365_6172,
+        config.dataset.keys,
+        config.workload.mix.clone(),
+        config.workload.batch_size,
+        config.workload.distribution.clone(),
+        config.workload.put_key_policy,
+        Arc::new(AtomicU64::new(0)),
+    );
+    let item = predicted.next_item().unwrap();
+    assert_eq!(
+        item.operation,
+        OperationKind::Read,
+        "the first measured operation must be the read this test depends on"
+    );
+    // Qualification issues five puts (three scalar and one two-entry batch), then preload puts
+    // key 0 first with one worker, so the call that skips the read key is 5 plus its id.
+    let omit = 5 + usize::try_from(item.keys[0]).unwrap();
+    for (presence, expected_success) in [
+        (OraclePresence::Strict, false),
+        (OraclePresence::Legacy, true),
+    ] {
+        let guard = result_directory("presence-rule");
+        let output = guard.path().to_path_buf().join("result");
+        let mut config = config.clone();
+        config.workload.oracle_presence = presence;
+        let result = run(
+            MemoryBackend::omitting_put(omit),
+            config,
+            &output,
+            prometheus::Registry::new(),
+        )
+        .await;
+        assert_eq!(
+            result.is_ok(),
+            expected_success,
+            "presence {presence:?} must {} the absent read: {result:?}",
+            if expected_success { "accept" } else { "reject" },
+        );
+        assert_eq!(
+            measurement_outcomes(&output),
+            vec![if expected_success {
+                "success"
+            } else {
+                "wrong_value"
+            }],
+            "presence {presence:?} must label the absent read consistently",
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(
+            summary["oracle_presence"],
+            if expected_success { "legacy" } else { "strict" },
+            "the summary must echo the applied presence rule"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_shards_open_loop_keeps_global_due_times() {
     for clients in [1, 3] {
         let guard = result_directory("client-shards-arrivals");
@@ -1541,6 +1616,7 @@ async fn interference_catches_up_late_reads_but_bounds_scheduler_lateness_and_pu
             execution: serde_json::json!({}),
             phase_counts: serde_json::json!({}),
             relocation_fuel: None,
+            oracle_presence: None,
             distributions: reporter.distribution_summaries(),
             limitations: Vec::new(),
         };
@@ -1750,6 +1826,7 @@ async fn stalled_sample_writer_fails_interference_without_delaying_admission_or_
         execution: serde_json::json!({}),
         phase_counts: serde_json::json!({}),
         relocation_fuel: None,
+        oracle_presence: None,
         distributions: reporter.distribution_summaries(),
         limitations: Vec::new(),
     };
@@ -1838,6 +1915,7 @@ async fn interference_timeouts_cancel_async_calls_and_leave_no_pending_work() {
             execution: serde_json::json!({}),
             phase_counts: serde_json::json!({}),
             relocation_fuel: None,
+            oracle_presence: None,
             distributions: reporter.distribution_summaries(),
             limitations: Vec::new(),
         };

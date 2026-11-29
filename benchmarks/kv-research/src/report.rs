@@ -204,6 +204,10 @@ pub struct RunSummary {
     /// was requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relocation_fuel: Option<serde_json::Value>,
+    /// Presence rule the run applied to absent reads. `None` when the run has no
+    /// synthetic oracle (trace replay).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oracle_presence: Option<crate::config::OraclePresence>,
     pub distributions: serde_json::Value,
     pub limitations: Vec<String>,
 }
