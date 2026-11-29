@@ -253,6 +253,34 @@ class ScopeTests(unittest.TestCase):
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertTrue(report["empty"])
 
+    def test_a_commission_host_is_removed_after_its_service_host_is_gone(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            commission = own_host.replace("-host", "-commission")
+            (configfs / "hosts" / commission).mkdir()
+            rehearse_kv.merge_recorded_hosts(scope, [own_host])
+            # The service host and its subsystem are gone; only the
+            # commissioning host remains, and only the record proves it.
+            (configfs / "subsystems" / own / "allowed_hosts" / own_host).unlink()
+            (configfs / "hosts" / own_host).rmdir()
+            (configfs / "ports" / "1000" / "subsystems" / own).unlink()
+            shutil.rmtree(configfs / "subsystems" / own)
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertEqual(report["recorded_hosts"], [commission])
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.subsystems, [])
+            self.assertEqual(plan.recorded_hosts, [commission])
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            self.assertFalse((configfs / "hosts" / commission).exists())
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertTrue(report["empty"])
+
     def test_a_recorded_host_still_linked_elsewhere_is_kept(self):
         with tempfile.TemporaryDirectory() as root:
             scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
