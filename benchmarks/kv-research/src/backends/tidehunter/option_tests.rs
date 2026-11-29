@@ -222,19 +222,32 @@ fn perf_cell_knobs_reach_the_engine_configuration() {
         "external_remote_config": document,
     }));
     let options = parse_options(&value).expect("the perf document is admissible");
-    assert_eq!(options.value_cache_size, 1000, "value cache must reach the engine");
+    assert_eq!(
+        options.value_cache_size, 1000,
+        "value cache must reach the engine"
+    );
     let mut remote = options
         .external_remote_config
         .clone()
         .expect("the perf cell carries an external document");
     apply_read_cache_override(&mut remote, options.coordinator_read_cache_bytes);
-    assert_eq!(remote.read_cache_bytes, 4_294_967_296, "read cache override");
+    assert_eq!(
+        remote.read_cache_bytes, 4_294_967_296,
+        "read cache override"
+    );
     assert_eq!(remote.read_lanes, Some(8), "read lanes");
     assert!(remote.pin_read_lanes, "lane pinning");
-    assert_eq!(remote.read_memory_allowance_bytes, 4_362_076_160, "read allowance");
+    assert_eq!(
+        remote.read_memory_allowance_bytes, 4_362_076_160,
+        "read allowance"
+    );
     let geometry = remote.live_nvme.queue_geometry;
     assert_eq!(
-        (geometry.io_queues, geometry.queue_size, geometry.poll_queues),
+        (
+            geometry.io_queues,
+            geometry.queue_size,
+            geometry.poll_queues
+        ),
         (16, 128, 2),
         "queue geometry"
     );

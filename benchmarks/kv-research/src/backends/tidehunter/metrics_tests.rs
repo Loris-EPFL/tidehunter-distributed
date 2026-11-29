@@ -68,7 +68,10 @@ fn a_second_successful_open_replaces_the_first_forwarder() {
         !text.contains("first_probe"),
         "the replaced forwarder must not export: {text}"
     );
-    assert!(text.contains("index_size"), "latest engine families missing: {text}");
+    assert!(
+        text.contains("index_size"),
+        "latest engine families missing: {text}"
+    );
     assert_unique_series(&text);
 }
 
@@ -83,7 +86,10 @@ fn a_caller_family_with_an_engine_name_does_not_panic() {
     let (_metrics, private) = isolated_engine_metrics(true);
     assert!(forward_engine_registry(&registry, &private));
     let text = exposition(&registry);
-    assert!(text.contains("lookup_result 0"), "caller family missing: {text}");
+    assert!(
+        text.contains("lookup_result 0"),
+        "caller family missing: {text}"
+    );
 }
 
 #[test]

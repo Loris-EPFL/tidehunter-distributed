@@ -5,9 +5,9 @@ mod open_record;
 mod options;
 use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
+use options::parse_options;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
-use options::parse_options;
 // The replay and test siblings name the parsed option document.
 #[cfg_attr(not(test), allow(unused_imports))]
 use options::Options;
@@ -748,7 +748,10 @@ fn isolated_engine_metrics(
 /// can register. A later successful open replaces the previous forwarder: one
 /// engine family set per registry keeps every series unique and exports the
 /// latest open.
-fn forward_engine_registry(registry: &prometheus::Registry, private: &prometheus::Registry) -> bool {
+fn forward_engine_registry(
+    registry: &prometheus::Registry,
+    private: &prometheus::Registry,
+) -> bool {
     let Some(collector) = ForwardedRegistry::new(private.clone()) else {
         return false;
     };
