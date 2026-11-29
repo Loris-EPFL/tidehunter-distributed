@@ -80,6 +80,7 @@ OWNER_ADDRESSES = tuple(f"198.18.0.{11 + index}" for index in range(OWNER_COUNT)
 GLOBAL_LOCK = ".kv-rehearsal.lock"
 RECORDED_HOSTS = "recorded-hosts.json"
 CATALOG = "tcp-owner-host-v1"
+CATALOG_BYTES = 8 << 20
 OWNER_STOP_SECONDS = 60
 OWNER_CONTROL_PORT = 9400
 LIVE_SERVICE_BASE = 4420
@@ -589,18 +590,70 @@ def recorded_host_candidates(scope):
                             for host in recorded if host.endswith("-host")}
 
 
+def reject_symlinks(base, target, what):
+    """Refuse any symlink from `base` down to `target`; return the path.
+
+    Ownership evidence is read through this check, never through a resolved
+    path: resolving a symlinked work directory or fixture root would make an
+    outside tree look trusted, and a symlinked catalogue or launch would feed
+    foreign NQNs into the record that cleanup then removes.
+    """
+    base = Path(base)
+    target = Path(target)
+    try:
+        relative = target.relative_to(base)
+    except ValueError:
+        raise RehearsalError(f"{what} is outside this run's work directory: "
+                             + str(target)) from None
+    if not relative.parts or any(part in ("", "..") for part in relative.parts):
+        raise RehearsalError(f"{what} has an unsafe path: " + str(target))
+    if base.is_symlink():
+        raise RehearsalError(f"{what} path crosses a symlink: " + str(base))
+    current = base
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise RehearsalError(f"{what} path crosses a symlink: " + str(current))
+    return target
+
+
 def owner_storage_root(scope, root):
     """Validate one host-schema storage root against this run's fixture."""
-    fixture = (Path(scope.work) / "fixture").resolve()
+    fixture = Path(scope.work) / "fixture"
+    target = Path(root)
     try:
-        resolved = Path(root).resolve()
-    except OSError as error:
-        raise RehearsalError("cannot resolve an owner host storage root: "
-                             + str(error)) from error
-    if resolved != fixture and fixture not in resolved.parents:
+        target.relative_to(fixture)
+    except ValueError:
         raise RehearsalError("owner host storage is outside this run's fixture: "
-                             + str(root))
-    return resolved
+                             + str(root)) from None
+    return reject_symlinks(Path(scope.work), target, "owner host storage")
+
+
+def read_catalog_file(path):
+    """Read one catalogue through O_NOFOLLOW, bounded, or None when absent."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise RehearsalError("cannot open an owner host catalogue: "
+                             + str(error)) from error
+    try:
+        chunks = []
+        remaining = CATALOG_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(descriptor)
+    raw = b"".join(chunks)
+    if len(raw) > CATALOG_BYTES:
+        raise RehearsalError("an owner host catalogue exceeds its bound")
+    return raw
 
 
 def catalog_database_ids(scope, root):
@@ -612,13 +665,13 @@ def catalog_database_ids(scope, root):
     followed by YAML (`storage::read_metadata`, `crc::CrcFrame`).
     """
     import yaml
-    path = owner_storage_root(scope, root) / CATALOG
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
+    directory = owner_storage_root(scope, root)
+    if not directory.is_dir():
         return []
-    except OSError as error:
-        raise RehearsalError("cannot read an owner host catalogue: " + str(error)) from error
+    raw = read_catalog_file(reject_symlinks(Path(scope.work), directory / CATALOG,
+                                            "owner host catalogue"))
+    if raw is None:
+        return []
     if len(raw) < 8:
         raise RehearsalError("an owner host catalogue is truncated")
     length = int.from_bytes(raw[0:4], "big")
@@ -679,7 +732,8 @@ def host_launch_scopes(scope, launch):
     if (not isinstance(root, str) or not root or type(partition) is not int
             or not 0 <= partition <= 0xffffffff):
         raise RehearsalError("owner host launch carries no storage root or partition")
-    owner_storage_root(scope, root)
+    if not owner_storage_root(scope, root).is_dir():
+        raise RehearsalError("owner host storage is not a directory: " + root)
     return [{"root": root, "partition": partition}]
 
 
@@ -704,8 +758,11 @@ def owner_identity_hosts(scope):
     root = Path(scope.work) / "fixture" / "cells"
     result = set()
     for path in sorted(root.glob("*/node-*/launch.yaml")):
+        reject_symlinks(Path(scope.work), path, "owner launch")
         try:
-            launch = yaml.safe_load(path.read_text())
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+                launch = yaml.safe_load(stream)
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             continue
         try:
@@ -947,14 +1004,7 @@ def remove_owner_storage(fixture, path):
                              + str(target)) from None
     if not relative.parts or any(part in ("", "..") for part in relative.parts):
         raise RehearsalError("owner storage has an unsafe path: " + str(target))
-    if fixture.parent.is_symlink():
-        raise RehearsalError("owner storage path crosses a symlink: "
-                             + str(fixture.parent))
-    current = fixture.parent
-    for part in (fixture.name, *relative.parts):
-        current = current / part
-        if current.is_symlink():
-            raise RehearsalError("owner storage path crosses a symlink: " + str(current))
+    reject_symlinks(fixture.parent, target, "owner storage")
     if not target.is_dir():
         raise RehearsalError("owner storage is not a directory: " + str(target))
     shutil.rmtree(target)

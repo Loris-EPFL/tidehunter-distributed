@@ -506,6 +506,42 @@ class ScopeTests(unittest.TestCase):
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertTrue(report["empty"])
 
+    def test_a_symlinked_fixture_cannot_feed_a_foreign_catalogue(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            outside = Path(root) / "outside"
+            storage = outside / "cells" / "case-1" / "node-0" / "storage"
+            storage.mkdir(parents=True)
+            database = "fedcba9876543210fedcba9876543210"
+            self.write_catalog(storage, database, 0)
+            (storage.parent / "launch.yaml").write_text(
+                yaml.safe_dump(self.host_launch(storage, 0), sort_keys=False))
+            (scope.work / "fixture").symlink_to(outside)
+            foreign_entry = rehearse_kv.database_host_nqns(database, 0)[1]
+            (configfs / "hosts" / foreign_entry).mkdir()
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(rehearse_kv.read_recorded_hosts(scope), [])
+            self.assertTrue((configfs / "hosts" / foreign_entry).is_dir())
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertTrue((configfs / "hosts" / foreign_entry).is_dir())
+
+    def test_a_symlinked_catalogue_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            storage = scope.work / "fixture" / "cells" / "case-1" / "node-0" / "storage"
+            storage.mkdir(parents=True)
+            database = "00112233445566778899aabbccddeeff"
+            self.write_catalog(storage, database, 2)
+            (Path(root) / "real-catalogue").write_bytes(
+                (storage / rehearse_kv.CATALOG).read_bytes())
+            (storage / rehearse_kv.CATALOG).unlink()
+            (storage / rehearse_kv.CATALOG).symlink_to(Path(root) / "real-catalogue")
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.catalog_database_ids(scope, str(storage))
+
     def test_storage_removal_refuses_a_symlinked_fixture_root(self):
         with tempfile.TemporaryDirectory() as root:
             scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
