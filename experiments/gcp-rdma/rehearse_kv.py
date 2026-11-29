@@ -1,0 +1,1610 @@
+#!/usr/bin/env python3
+"""Whole-cell KV matrix rehearsal on one laptop kernel.
+
+Six privileged containers stand in for the six-VM fleet: one coordinator and
+five owners. They share the host network namespace, because `nvmet` creates its
+listen sockets in the initial network namespace. Each owner exports on its own
+loopback address, 127.0.0.11 to 127.0.0.15. The coordinator uses 127.0.0.10.
+
+The driver is the real campaign controller. `cloud_controller.Controller` runs
+with a local adapter, `ContainerMode`, that executes owner and client processes
+inside their containers. The owner process creates its own `nvmet` host, port,
+and subsystem objects through `live_target.rs`. The harness never pre-creates
+those objects, because `LiveTargetManager` refuses to share a `configfs` object
+that another owner wrote.
+
+Evidence goes to the real `Controller.checkpoint_case` and `Controller.export`
+paths. The client dictionary is the one the GCP platform makes
+(`gcp_api.campaign_client(...).objects(bucket)`), pointed at `rehearse_store`,
+so every upload, generation check, and head check is the production code path.
+
+The default selection is one cell for each of the eight workload families at
+both durability tiers: 16 whole cells. Each cell runs on all five owners.
+
+Scoped cleanup cannot use the NQN prefix, because the coordinator chooses the
+database id at provisioning time. Ownership is proved from the ten fixed port
+ids and their bound addresses instead. Only subsystems linked from those ports
+and the hosts linked from those subsystems are removed.
+
+The driver runs as the normal user and needs no `sudo`. Root-only work
+(configfs cleanup, configfs and controller reads, and removal of container-owned
+files) runs in one short-lived privileged helper container. The owner starts the
+modules once from `scratch/KvRehearsal/ROOT-SETUP.md` and confirms it. The
+driver refuses to start until that setup exists and the confirmation is passed.
+"""
+import argparse
+import base64
+import copy
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+HERE = Path(__file__).resolve().parent
+ENGINE = HERE.parents[1]
+KV = ENGINE / "experiments" / "kv-comparison"
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(KV))
+
+NVMET = Path("/sys/kernel/config/nvmet")
+NQN_PREFIX = "nqn.2026-01.local.tidehunter:db-"
+CONTAINER_PREFIX = "reh-"
+COORDINATOR = "coordinator"
+OWNER_COUNT = 5
+COORDINATOR_ADDRESS = "127.0.0.10"
+OWNER_ADDRESSES = tuple(f"127.0.0.{11 + index}" for index in range(OWNER_COUNT))
+OWNER_CONTROL_PORT = 9400
+LIVE_SERVICE_BASE = 4420
+LIVE_PORT_ID_BASE = 1000
+BUCKET = "reh-kv-matrix"
+PROJECT = "rehearsal"
+FAMILIES = ("point-mixed", "read-concurrent", "write-concurrent", "read-many32",
+            "write-batch32", "offered", "zipf-read", "cold-os-large")
+TIERS = ("synchronous", "native")
+CASE_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
+TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,11}")
+
+
+class RehearsalError(RuntimeError):
+    """A rehearsal precondition or step failed; the run must stop."""
+
+
+def run(argv, *, check=True, timeout=600, capture=True, env=None, errors="strict"):
+    result = subprocess.run([str(item) for item in argv], text=True, errors=errors,
+                            capture_output=capture, timeout=timeout, env=env)
+    if check and result.returncode != 0:
+        raise RehearsalError("command failed: " + " ".join(map(str, argv)) + "\n"
+                             + (result.stderr or "")[-4000:])
+    return result
+
+
+ROOT_ONLY_HOST_TOKENS = ("sudo", "mount", "umount", "modprobe", "rmmod", "systemctl")
+
+
+def assert_host_command(argv):
+    """Refuse a host-side command that would need root.
+
+    Root-only work is done in containers. The host may start containers, run
+    git, and run the unprivileged driver; nothing else.
+    """
+    for part in argv:
+        if Path(str(part)).name in ROOT_ONLY_HOST_TOKENS:
+            raise RehearsalError("host-side command needs root: " + " ".join(map(str, argv)))
+    return [str(part) for part in argv]
+
+
+def host(argv, *, check=True, timeout=600, env=None):
+    return run(assert_host_command(argv), check=check, timeout=timeout, env=env)
+
+
+def docker(*argv, check=True, timeout=600):
+    return host(["docker", *argv], check=check, timeout=timeout)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sanitize_tag(tag):
+    value = re.sub(r"[^a-z0-9-]", "-", str(tag).lower()).strip("-")
+    value = value[:12].strip("-")
+    if not value:
+        raise RehearsalError("a nonempty lowercase tag is required")
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Scope: the only `nvmet` names this run may ever remove.
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Scope:
+    """The exact container, file, and port surface this run may touch.
+
+    A kernel target's subsystem NQN carries the database id that the
+    coordinator chooses at provisioning time, so the NQN cannot carry the run
+    tag. Ownership is proved from the port side instead: the ten port ids,
+    their bound addresses, and their services are fixed for this rehearsal.
+    Only subsystems linked from those ports are ours.
+    """
+    tag: str
+    addresses: tuple
+    container_prefix: str
+    work: Path
+    image_root: Path
+
+    def ports(self):
+        values = []
+        for index in range(OWNER_COUNT):
+            values.append((LIVE_PORT_ID_BASE + 2 * index,
+                           self.addresses[index], LIVE_SERVICE_BASE + 2 * index))
+            values.append((LIVE_PORT_ID_BASE + 2 * index + 1,
+                           "127.0.0.1", LIVE_SERVICE_BASE + 2 * index + 1))
+        return tuple(values)
+
+    def port_ids(self):
+        return tuple(port for port, _, _ in self.ports())
+
+    def containers(self):
+        return tuple(self.container_prefix + name for name in
+                     (COORDINATOR, *(f"o{index}" for index in range(OWNER_COUNT))))
+
+
+def scope_for(tag, work, addresses=OWNER_ADDRESSES):
+    tag = sanitize_tag(tag)
+    if tuple(addresses) != tuple(OWNER_ADDRESSES):
+        raise RehearsalError("owner addresses must be 127.0.0.11..15")
+    return Scope(tag=tag, addresses=tuple(addresses),
+                 container_prefix=CONTAINER_PREFIX + tag + "-",
+                 work=Path(work), image_root=Path(work) / "images" / ("reh-" + tag))
+
+
+# ---------------------------------------------------------------------------
+# Cell selection.
+# ---------------------------------------------------------------------------
+
+def family_of(job):
+    profile = job.get("profile", "")
+    if profile.startswith("offered-"):
+        return "offered"
+    if profile in FAMILIES:
+        if job.get("cohort") == "cold_os_cache" and profile != "cold-os-large":
+            return None
+        return profile
+    return None
+
+
+def offered_rate(job):
+    value = job.get("offered_ops_per_second")
+    return value if type(value) is int else 1 << 30
+
+
+def family_sort_key(job):
+    family = family_of(job)
+    value = job.get("value_size")
+    size = value if type(value) is int else 1 << 30
+    rate = offered_rate(job) if family == "offered" else 0
+    return (size, rate, str(job.get("case_id", "")))
+
+
+def one_tier_clone(job, tier):
+    clone = copy.deepcopy(job)
+    clone["durability_tier"] = tier
+    suffix = "-" + tier
+    base = str(clone.get("case_id", clone.get("profile", "cell")))
+    if not base.endswith(suffix):
+        base += suffix
+    clone["case_id"] = base
+    return clone
+
+
+def with_both_tiers(jobs):
+    """Return each job plus a clone for the other tier, without duplicates."""
+    result, seen = [], set()
+    for job in jobs:
+        tier = job.get("durability_tier", "native")
+        if tier not in TIERS:
+            raise RehearsalError("invalid durability tier: " + str(tier))
+        for value in (job, one_tier_clone(job, "native" if tier == "synchronous" else "synchronous")):
+            key = (family_of(value), value["durability_tier"], value.get("profile"),
+                   value.get("value_size"), value.get("offered_ops_per_second"), value["case_id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(value)
+    return result
+
+
+def _choose_cells(jobs):
+    chosen = {}
+    for job in jobs:
+        family = family_of(job)
+        if family is None or job.get("backend") not in (
+                "tidehunter_nvme_tcp", "tidehunter_nvme_rdma"):
+            continue
+        key = (family, job["durability_tier"])
+        if key not in chosen or family_sort_key(job) < family_sort_key(chosen[key]):
+            chosen[key] = job
+    return chosen
+
+
+def select_cells(jobs):
+    """One cell per family and durability tier, deterministic and bounded.
+
+    A two-tier matrix is used as it is. A one-tier matrix gets a clone for the
+    other tier, so the rehearsal always covers both tiers.
+    """
+    chosen = _choose_cells(jobs)
+    missing = {(family, tier) for family in FAMILIES for tier in TIERS
+               if (family, tier) not in chosen}
+    if missing:
+        chosen = _choose_cells(with_both_tiers(jobs))
+        missing = {(family, tier) for family in FAMILIES for tier in TIERS
+                   if (family, tier) not in chosen}
+    if missing:
+        raise RehearsalError("matrix lacks a cell for "
+                             + ", ".join(f"{a}/{b}" for a, b in sorted(missing)))
+    return [chosen[(family, tier)] for family in FAMILIES for tier in TIERS]
+
+
+def rehearsal_case_id(job, tag):
+    tier = job["durability_tier"]
+    base = str(job["case_id"])
+    if not base.endswith("-" + tier):
+        base += "-" + tier
+    value = f"reh-{sanitize_tag(tag)}-{base}"
+    value = re.sub(r"[^A-Za-z0-9_-]", "-", value)[:160].strip("-")
+    if not CASE_ID.fullmatch(value):
+        raise RehearsalError("cannot derive a bounded rehearsal case id")
+    return value
+
+
+def prepare_cell(job, tag, max_keys):
+    """Bind a selected campaign cell to the TCP live route and the local budget."""
+    cell = copy.deepcopy(job)
+    cell["backend"] = "tidehunter_nvme_tcp"
+    cell["nvmeof_route"] = "live"
+    cell["nvmeof_target"] = cell.get("nvmeof_target", "kernel")
+    cell["target_io"] = cell.get("target_io", "buffered")
+    cell["owner_count"] = OWNER_COUNT
+    cell.setdefault("drop_os_caches", False)
+    cell.setdefault("coordinator_cache_bytes", 0)
+    cell.setdefault("owner_wal_file_bytes", 64 * 1024**2)
+    original = cell.get("keys")
+    if type(original) is int and original > max_keys:
+        cell["rehearsal_dataset_keys_from"] = original
+        cell["keys"] = max_keys
+    cell["case_id"] = rehearsal_case_id(job, tag)
+    return cell
+
+
+# ---------------------------------------------------------------------------
+# Root setup gate and scoped cleanup.
+# ---------------------------------------------------------------------------
+
+def root_setup_problems(configfs=NVMET, dev=Path("/dev/nvme-fabrics"),
+                        modules=("nvmet", "nvmet_tcp", "nvme_fabrics", "nvme_tcp")):
+    problems = []
+    if not Path(configfs).is_dir():
+        problems.append(f"{configfs} is absent: run scratch/KvRehearsal/ROOT-SETUP.md")
+    else:
+        mounts = Path("/proc/self/mountinfo").read_text()
+        covering = [line for line in mounts.splitlines()
+                    if " - " in line and "configfs" in line.split(" - ", 1)[1].split()[:1]
+                    and "/sys/kernel/config" in line.split(" - ")[0]]
+        if not covering:
+            problems.append(f"{configfs} exists but is not on mounted configfs")
+    for name in modules:
+        if not (Path("/sys/module") / name).is_dir():
+            problems.append(f"kernel module {name} is not loaded")
+    if not Path(dev).exists():
+        problems.append(f"{dev} is absent: load nvme-fabrics")
+    return problems
+
+
+def require_root_setup(confirmed, **kwargs):
+    problems = root_setup_problems(**kwargs)
+    if problems:
+        raise RehearsalError("; ".join(problems))
+    if not confirmed:
+        raise RehearsalError(
+            "the owner must confirm the root setup before any privileged container starts; "
+            "pass --root-setup-ok after running scratch/KvRehearsal/ROOT-SETUP.md")
+
+
+def directory_entries(path):
+    path = Path(path)
+    if not path.is_dir():
+        return []
+    return sorted(entry.name for entry in path.iterdir())
+
+
+def owned_ports(configfs, scope, *, strict=True):
+    """Ports this run may remove: exact id, address, and service.
+
+    In strict mode a mismatching object aborts cleanup. The teardown report is
+    not strict: a foreign object is simply not ours and stays out of the list.
+    """
+    configfs = Path(configfs)
+    result = []
+    for port_id, address, service in scope.ports():
+        port = configfs / "ports" / str(port_id)
+        if not port.is_dir():
+            continue
+        try:
+            actual_address = (port / "addr_traddr").read_text().strip()
+            actual_service = (port / "addr_trsvcid").read_text().strip()
+            links = directory_entries(port / "subsystems")
+        except OSError as error:
+            raise RehearsalError(f"cannot inspect nvmet port {port_id}: {error}") from error
+        if actual_address != address or actual_service != str(service):
+            if not strict:
+                continue
+            raise RehearsalError(
+                f"nvmet port {port_id} belongs to another run "
+                f"({actual_address}:{actual_service}); refusing to remove it")
+        result.append((port_id, links))
+    return result
+
+
+def owned_subsystems(configfs, scope, *, strict=True):
+    """Subsystems linked from this run's ports and from nowhere else."""
+    configfs = Path(configfs)
+    result = []
+    for _port_id, links in owned_ports(configfs, scope, strict=strict):
+        for link in links:
+            path = configfs / "subsystems" / link
+            if not path.is_dir():
+                raise RehearsalError("a port names a subsystem that does not exist: " + link)
+            if link not in result:
+                result.append(link)
+    return sorted(result)
+
+
+def owned_hosts(configfs, scope, *, strict=True):
+    """Host objects named by this run's subsystems."""
+    configfs = Path(configfs)
+    result = []
+    for name in owned_subsystems(configfs, scope, strict=strict):
+        subsystem = configfs / "subsystems" / name
+        try:
+            links = directory_entries(subsystem / "allowed_hosts")
+        except OSError as error:
+            raise RehearsalError(f"cannot inspect subsystem hosts: {error}") from error
+        for host in links:
+            if not (configfs / "hosts" / host).is_dir():
+                raise RehearsalError("a subsystem names a host that does not exist: " + host)
+            if host not in result:
+                result.append(host)
+    return sorted(result)
+
+
+def owned_controllers(sysfs_nvme, scope):
+    """Initiated controllers whose transport, target address, and NQN are ours."""
+    result = []
+    for name in directory_entries(sysfs_nvme):
+        path = Path(sysfs_nvme) / name
+        try:
+            transport = (path / "transport").read_text().strip()
+            address = (path / "address").read_text().strip()
+            nqn = (path / "subsysnqn").read_text().strip()
+        except OSError:
+            continue
+        fields = dict(part.split("=", 1) for part in address.split(",") if "=" in part)
+        target = fields.get("traddr", address)
+        kind = fields.get("trtype", transport)
+        if kind == "tcp" and target in scope.addresses and nqn:
+            result.append(name)
+    return result
+
+
+@dataclass
+class CleanupPlan:
+    subsystems: list = field(default_factory=list)
+    hosts: list = field(default_factory=list)
+    ports: list = field(default_factory=list)
+    controllers: list = field(default_factory=list)
+    steps: list = field(default_factory=list)
+
+    def empty(self):
+        return not (self.subsystems or self.hosts or self.ports or self.controllers)
+
+
+def cleanup_plan(configfs, sysfs_nvme, scope):
+    """Build the exact removal steps; every nvmet path is inside the scope."""
+    configfs = Path(configfs)
+    plan = CleanupPlan()
+    plan.subsystems = owned_subsystems(configfs, scope)
+    plan.hosts = owned_hosts(configfs, scope)
+    plan.ports = owned_ports(configfs, scope)
+    plan.controllers = owned_controllers(sysfs_nvme, scope)
+    for name in plan.controllers:
+        plan.steps.append(("write", Path(sysfs_nvme) / name / "delete_controller", "1"))
+    for port_id, links in plan.ports:
+        port = configfs / "ports" / str(port_id)
+        for link in links:
+            plan.steps.append(("unlink", port / "subsystems" / link))
+        plan.steps.append(("rmdir", port))
+    for name in plan.subsystems:
+        subsystem = configfs / "subsystems" / name
+        if not subsystem.is_dir():
+            raise RehearsalError("refusing to remove an unknown subsystem")
+        for host in directory_entries(subsystem / "allowed_hosts"):
+            plan.steps.append(("unlink", subsystem / "allowed_hosts" / host))
+        for namespace in directory_entries(subsystem / "namespaces"):
+            handle = subsystem / "namespaces" / namespace
+            plan.steps.append(("write", handle / "enable", "0"))
+            plan.steps.append(("rmdir", handle))
+        plan.steps.append(("rmdir", subsystem))
+    for name in plan.hosts:
+        plan.steps.append(("rmdir", configfs / "hosts" / name))
+    return plan
+
+
+def remove_configfs_dir(path):
+    """Remove one empty configfs object.
+
+    Attributes are not directory entries in configfs, so `rmdir` is the whole
+    operation. Named separately because a fixture filesystem needs another
+    removal primitive to model that rule.
+    """
+    Path(path).rmdir()
+
+
+def apply_cleanup(plan):
+    errors = []
+    for kind, path, *payload in plan.steps:
+        try:
+            if kind == "write":
+                Path(path).write_text(payload[0])
+            elif kind == "unlink":
+                Path(path).unlink()
+            elif kind == "rmdir":
+                remove_configfs_dir(path)
+            else:
+                raise RehearsalError("unknown cleanup step")
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f"{kind} {path}: {error}")
+    return errors
+
+
+def configfs_report(configfs, sysfs_nvme, scope, *, strict=False):
+    return {
+        "subsystems": owned_subsystems(configfs, scope, strict=strict),
+        "ports": [f"{port_id}" for port_id, _ in owned_ports(configfs, scope, strict=strict)],
+        "hosts": owned_hosts(configfs, scope, strict=strict),
+        "controllers": owned_controllers(sysfs_nvme, scope),
+    }
+
+
+def owner_storage_paths(scope):
+    root = scope.work / "fixture" / "cells"
+    if not root.is_dir():
+        return []
+    return sorted(str(path) for path in root.glob("*/node-*/storage") if path.is_dir())
+
+
+def assemble_teardown(scope, configfs_parts, owner_storage):
+    report = dict(configfs_parts)
+    report.update({
+        "containers": sorted(name for name in docker(
+            "ps", "-a", "--format", "{{.Names}}",
+            "--filter", "name=^" + scope.container_prefix).stdout.splitlines() if name),
+        "images": directory_entries(scope.image_root),
+        "cells": directory_entries(scope.work / "cells"),
+        "owner_storage": list(owner_storage),
+    })
+    report["empty"] = not any(report[key] for key in
+                              ("subsystems", "ports", "hosts", "controllers",
+                               "containers", "images", "cells", "owner_storage"))
+    return report
+
+
+def teardown_report(configfs, sysfs_nvme, scope):
+    return assemble_teardown(scope, configfs_report(configfs, sysfs_nvme, scope),
+                             owner_storage_paths(scope))
+
+
+def host_teardown(helper, scope):
+    """Configfs and owner-file reads happen in the helper; containers on the host."""
+    parts = helper.call({"action": "inspect"})
+    return assemble_teardown(scope, parts["configfs"], parts["owner_storage"])
+
+
+def chmod_readable(paths):
+    """Add read/traverse bits; container-root files stay host-readable."""
+    errors = []
+    for name in paths:
+        root = Path(name)
+        if not root.exists():
+            continue
+        for directory, children, names in os.walk(root):
+            try:
+                os.chmod(directory, os.stat(directory).st_mode | 0o555)
+            except OSError as error:
+                errors.append(f"chmod {directory}: {error}")
+            for child in names:
+                path = Path(directory) / child
+                try:
+                    mode = path.lstat().st_mode
+                    os.chmod(path, mode | (0o444 if not path.is_symlink() else 0))
+                except OSError as error:
+                    errors.append(f"chmod {path}: {error}")
+    return errors
+
+
+def remove_paths(paths, root):
+    """Remove exact files below one owned root; never accept another path."""
+    root = Path(root)
+    errors = []
+    for name in paths:
+        path = Path(name)
+        if path != root and root not in path.parents:
+            raise RehearsalError("removal escapes the rehearsal work tree: " + str(path))
+        if not path.exists():
+            continue
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except OSError as error:
+            errors.append(f"remove {path}: {error}")
+    return errors
+
+
+def helper_dispatch(payload):
+    action = payload.get("action")
+    scope = scope_for(payload["tag"], payload["work"])
+    if action == "inspect":
+        return {"configfs": configfs_report(NVMET, Path("/sys/class/nvme"), scope),
+                "owner_storage": owner_storage_paths(scope)}
+    if action == "cleanup":
+        plan = cleanup_plan(NVMET, Path("/sys/class/nvme"), scope)
+        errors = apply_cleanup(plan)
+        return {"errors": errors,
+                "subsystems": len(plan.subsystems), "hosts": len(plan.hosts),
+                "ports": len(plan.ports), "controllers": len(plan.controllers)}
+    if action == "chmod":
+        return {"errors": chmod_readable(payload.get("paths", []))}
+    if action == "remove":
+        return {"errors": remove_paths(payload.get("paths", []), scope.work)}
+    raise RehearsalError("unknown helper action: " + str(action))
+
+
+class PrivilegedHelper:
+    """One short-lived privileged container for configfs and root-owned files."""
+
+    def __init__(self, image, engine, work):
+        self.image = image
+        self.engine = Path(engine).resolve(strict=True)
+        self.work = Path(work).resolve()
+
+    def call(self, payload, *, timeout=300):
+        payload = dict(payload, work=str(self.work))
+        encoded = base64.b64encode(json.dumps(payload, sort_keys=True).encode()).decode()
+        argv = ["docker", "run", "--rm", "--privileged", "--network", "host",
+                "-v", f"{NVMET}:/sys/kernel/config",
+                "-v", "/sys/class/nvme:/sys/class/nvme",
+                "-v", "/dev:/dev",
+                "-v", f"{self.engine}:{self.engine}:ro",
+                "-v", f"{self.work}:{self.work}",
+                self.image, "/opt/tidehunter-python/bin/python3",
+                str(Path(__file__).resolve()), "--helper-json", encoded]
+        result = host(argv, timeout=timeout)
+        try:
+            return json.loads(result.stdout)
+        except ValueError as error:
+            raise RehearsalError("helper returned no JSON: " + (result.stdout or "")[-1000:]) from error
+
+
+def assert_teardown_empty(report):
+    if not report.get("empty"):
+        dirty = {key: value for key, value in report.items()
+                 if key != "empty" and value}
+        raise RehearsalError("teardown is not empty: " + json.dumps(dirty, sort_keys=True))
+
+
+# ---------------------------------------------------------------------------
+# Container fleet.
+# ---------------------------------------------------------------------------
+
+class ContainerFleet:
+    def __init__(self, scope, image, fixture, mounts, env):
+        self.scope = scope
+        self.image = image
+        self.fixture = Path(fixture)
+        self.mounts = [(Path(source), str(target), mode) for source, target, mode in mounts]
+        self.env = dict(env)
+        self.started = []
+
+    def name(self, role):
+        return self.scope.container_prefix + role
+
+    def start(self):
+        self.fixture.mkdir(parents=True, exist_ok=True)
+        for role in (COORDINATOR, *(f"o{index}" for index in range(OWNER_COUNT))):
+            name = self.name(role)
+            if docker("inspect", name, check=False).returncode == 0:
+                docker("rm", "-f", name, check=False, timeout=60)
+            memory = "1500m" if role == COORDINATOR else "900m"
+            argv = ["run", "-d", "--name", self.name(role),
+                    "--privileged", "--network", "host", "--pid", "host",
+                    "--cgroupns", "host", "--memory", memory,
+                    "--memory-swap", memory, "--cpus", "2",
+                    "--ulimit", "nofile=1048576:1048576",
+                    "-v", str(self.fixture) + ":" + str(self.fixture),
+                    "-v", "/sys/kernel/config:/sys/kernel/config",
+                    "-v", "/sys:/sys", "-v", "/dev:/dev"]
+            for source, target, mode in self.mounts:
+                argv += ["-v", f"{source}:{target}:{mode}"]
+            for key, value in self.env.items():
+                argv += ["-e", f"{key}={value}"]
+            argv += [self.image, "sleep", "infinity"]
+            docker(*argv)
+            self.started.append(self.name(role))
+
+    def container(self, index):
+        return self.name(COORDINATOR if index == -1 else f"o{index}")
+
+    def exec_argv(self, index, argv, pidfile=None, environment=None):
+        command = ["docker", "exec", "-i", "--workdir", str(self.fixture)]
+        for key, value in (environment or {}).items():
+            command += ["-e", f"{key}={value}"]
+        command.append(self.container(index))
+        if pidfile is None:
+            command += [str(item) for item in argv]
+        else:
+            command += ["sh", "-c", 'echo $$ > "$1"; shift; exec "$@"', "reh",
+                        str(pidfile), *(str(item) for item in argv)]
+        return command
+
+    def pid(self, index):
+        return int(docker("inspect", "-f", "{{.State.Pid}}", self.container(index)).stdout.strip())
+
+    def running(self):
+        for name in self.started:
+            if docker("inspect", "-f", "{{.State.Running}}", name,
+                      check=False).stdout.strip() != "true":
+                return False
+        return True
+
+    def stop(self):
+        for name in reversed(self.started):
+            docker("rm", "-f", name, check=False, timeout=60)
+        self.started = []
+
+
+class ManagedProcess:
+    def __init__(self, argv, pidfile, log):
+        self.pidfile = Path(pidfile)
+        self.log_path = Path(log)
+        self.log = self.log_path.open("ab")
+        self.process = subprocess.Popen(assert_host_command(argv),
+                                        stdin=subprocess.DEVNULL,
+                                        stdout=self.log, stderr=subprocess.STDOUT)
+        self.pid = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                value = int(self.pidfile.read_text().strip())
+            except (OSError, ValueError):
+                value = None
+            if value and value > 0:
+                self.pid = value
+                break
+            if self.process.poll() is not None and self.pid is None:
+                self.pid = None
+                break
+            time.sleep(0.05)
+
+    def poll(self):
+        return self.process.poll()
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def wait(self, timeout):
+        try:
+            return self.process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def close(self):
+        self.log.close()
+
+
+class ContainerMode:
+    """Local controller adapter that executes every process in its container."""
+
+    def __init__(self, fleet, config, fixture, helper=None, controller=None):
+        import campaign
+        import cloud_controller
+        self.cloud = cloud_controller
+        self.fleet = fleet
+        self.config = config
+        self.fixture = Path(fixture)
+        self.helper = helper
+        self.controller = controller
+        self.units = {}
+        self.logs = {}
+        self.owners = {}
+        self.qualification = None
+        self.original_unit_status = cloud_controller.unit_status
+        self.original_command = cloud_controller.command
+        self.original_admit = campaign.admit_config
+        cloud_controller.unit_status = self.unit_status
+        cloud_controller.command = self.command
+        campaign.admit_config = self.admit_config
+        self.layout_fleet = {
+            "schema_version": 1, "run_id": config["prefix"],
+            "data_root": str(self.fixture), "qualification_only": True,
+            "replication_factor": 1,
+            "coordinator": {"instance_id": "rehearsal-client", "address": COORDINATOR_ADDRESS},
+            "nodes": [{"index": index, "instance_id": f"rehearsal-{index}",
+                       "address": address, "rdma_address": address}
+                      for index, address in enumerate(OWNER_ADDRESSES)],
+            "client_cpus": config["fleet"]["client_cpus"],
+            "client_memory_mib": config["fleet"]["client_memory_mib"],
+            "server_cpus": config["fleet"]["server_cpus"],
+            "server_memory_mib": config["fleet"]["server_memory_mib"],
+        }
+
+    def close(self):
+        for entry in self.units.values():
+            if entry["process"].alive():
+                self.kill(entry["process"])
+            entry["process"].close()
+        for (case, index), entry in self.owners.items():
+            del case
+            if entry["process"].alive():
+                self.kill_in_container(index, entry["process"].pid)
+                if entry["process"].wait(5) is None:
+                    self.kill_in_container(index, entry["process"].pid, "KILL")
+            entry["process"].close()
+        self.units.clear()
+        self.owners.clear()
+        self.cloud.unit_status = self.original_unit_status
+        self.cloud.command = self.original_command
+        import campaign
+        campaign.admit_config = self.original_admit
+
+    def validate_config(self, config):
+        if config is not self.config:
+            raise RehearsalError("the rehearsal controller must use its exact config")
+        return config
+
+    def guard(self):
+        if not self.fleet.running():
+            raise RehearsalError("a rehearsal container is not running")
+        return {"scope": "six containers on one laptop kernel", "fixture": str(self.fixture)}
+
+    def identity(self, index):
+        return {"logical_guest": index,
+                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                "instanceId": (self.config["fleet"]["coordinator"]["instance_id"]
+                               if index == -1 else self.config["fleet"]["nodes"][index]["instance_id"]),
+                "scope": "container on one laptop kernel"}
+
+    def planning_job(self, case):
+        return next((job for job in self.config.get("jobs", [])
+                     if job.get("case_id") == case), None)
+
+    def monitor_spec(self, results):
+        return {"schema_version": 1, "run_id": self.config["prefix"],
+                "state_dir": str(self.fixture / "monitor-state"),
+                "results_root": str(results),
+                "deadline_utc": self.config["deadline_utc"],
+                "hosts": [], "ports": {}, "allow_loopback_hosts": True}
+
+    def request(self, index, request, *, case, timeout, export):
+        del export
+        action = request["action"]
+        if action == "tide_start":
+            return self.start_owner(index, request, case, timeout)
+        if action == "tide_stop":
+            return self.stop_owner(index, request, case)
+        if action == "snapshot":
+            return self.snapshot_host(index, request)
+        if action in ("monitor_start", "monitor_stop"):
+            return {"complete": True, "inactive": True,
+                    "reason": "the rehearsal does not start the monitoring stack"}
+        raise RehearsalError("unsupported rehearsal guest action: " + action)
+
+    def environment(self):
+        libs = self.config["fdb_library_dir"]
+        return {"LD_LIBRARY_PATH": libs + ":/opt/amazon/efa/lib",
+                "FDB_CLIENT_LIB_DIR": libs, "FDB_CLIENT_LIB_PATH": libs}
+
+    def exec_capture(self, argv, timeout, *, check=False, user=True):
+        command = ["docker", "exec", "-i"]
+        if user:
+            command += ["--user", f"{os.getuid()}:{os.getgid()}"]
+        for key, value in self.environment().items():
+            command += ["-e", f"{key}={value}"]
+        command += [self.fleet.container(-1), *(str(item) for item in argv)]
+        return host(command, check=check, timeout=timeout)
+
+    def command(self, argv, *, timeout=60, env=None):
+        argv = [str(item) for item in argv]
+        if len(argv) > 1 and argv[1] == "--prepare-external-case":
+            result = self.exec_capture(argv, timeout)
+            if result.returncode:
+                raise RehearsalError("container preparation failed: "
+                                     + (result.stderr or "")[-4000:])
+            return result.stdout
+        return self.original_command(argv, timeout=timeout, env=env)
+
+    def admit_config(self, binary, config_path, run_dir, environment=None, *, timeout=30):
+        del environment
+        result = self.exec_capture([str(binary), "--config", str(config_path),
+                                    "--validate-config"], timeout)
+        if len(result.stdout) + len(result.stderr) > 96 * 1024 * 1024:
+            raise RehearsalError("configuration admission output exceeds its bound")
+        (Path(run_dir) / "admission.log").write_text(result.stdout + result.stderr)
+        if result.returncode:
+            raise RuntimeError(f"configuration preflight failed ({result.returncode}); "
+                               "see admission.log")
+        envelope = json.loads(result.stdout)
+        normalized = envelope.get("admitted_config")
+        if not isinstance(normalized, dict):
+            raise RehearsalError("preflight omitted JSON admitted_config")
+        path = Path(run_dir) / "normalized-config.json"
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(normalized, sort_keys=True, separators=(",", ":")) + "\n")
+        temporary.replace(path)
+        return normalized
+
+    def chmod(self, paths):
+        if self.helper is None:
+            raise RehearsalError("the privileged helper is not configured")
+        reply = self.helper.call({"action": "chmod", "paths": [str(path) for path in paths]})
+        if reply.get("errors"):
+            raise RehearsalError("chmod failed: " + json.dumps(reply["errors"]))
+
+    def remove(self, paths):
+        if self.helper is None:
+            raise RehearsalError("the privileged helper is not configured")
+        reply = self.helper.call({"action": "remove", "paths": [str(path) for path in paths]})
+        if reply.get("errors"):
+            raise RehearsalError("removal failed: " + json.dumps(reply["errors"]))
+
+    def start_owner(self, index, request, case, timeout):
+        import nvme_campaign_owner
+        import yaml
+        job = self.planning_job(case) or self.cloud.case_owner_job(self.config, case)
+        if index not in range(OWNER_COUNT) or case != request["case_id"]:
+            raise RehearsalError("invalid rehearsal owner identity")
+        expected_key = f"{self.config['prefix']}/deploy/cells/{case}/storage-{index}.tar.gz"
+        if request["key"] != expected_key:
+            raise RehearsalError("capsule object identity differs")
+        guest = self.fixture / "cells" / case / f"node-{index}"
+        guest.parent.mkdir(parents=True, exist_ok=True)
+        archive = guest.parent / f"capsule-{index}.tar.gz"
+        self.cloud.download_object(self.controller.clients, self.config, expected_key, archive)
+        if self.cloud.digest(archive) != request["sha256"]:
+            raise RehearsalError("capsule checksum differs")
+        self.cloud.safe_extract_capsule(archive, guest, request["files"])
+        archive.unlink()
+        launch_path = guest / "launch.yaml"
+        launch = yaml.safe_load(launch_path.read_text())
+        self.cloud.bind_owner_wal_prewrite(job, launch)
+        launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
+        self.cloud.validate_launch(self.config, launch, case, index, planning_job=job)
+        live = launch.get("node", {}).get("live_target")
+        if live is not None:
+            Path(live["state_dir"]).mkdir(mode=0o700)
+        elif "host" not in launch:
+            raise RehearsalError("the owner launch carries no live target pool")
+        environment = self.environment()
+        if request.get("owner_history_diagnostics"):
+            environment["TIDEHUNTER_HISTORY_DIAGNOSTICS"] = "1"
+        if request.get("owner_trace"):
+            environment["TIDEHUNTER_OWNER_EVENTS"] = "1"
+        argv = self.fleet.exec_argv(
+            index, [self.config["binary"], "--experimental-storage-node", launch_path],
+            pidfile=guest / "owner.pid", environment=environment)
+        process = ManagedProcess(argv, guest / "owner.pid", guest / "owner.log")
+        if process.pid is None:
+            if process.alive():
+                process.process.kill()
+            process.close()
+            raise RehearsalError("owner process did not publish its identity")
+        self.owners[(case, index)] = {"process": process, "launch": launch,
+                                      "path": launch_path, "guest": guest}
+        seconds = max(1, min(request["timeout"], int(self.controller.remaining())))
+        deadline = time.monotonic() + min(90, seconds)
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RehearsalError("owner exited before readiness; see " + str(guest / "owner.log"))
+            marker = Path(launch["ready_file"])
+            if marker.is_file():
+                self.chmod([guest])
+                address = marker.read_text().strip()
+                if address != launch["listen"]:
+                    raise RehearsalError("owner readiness differs from the typed launch")
+                status = self.owner_status(process, ready=True)
+                result = {"ready": address,
+                          "launch_sha256": self.cloud.digest(launch_path),
+                          "unit": status,
+                          "durability_receipt": self.cloud.owner_durability_receipt(launch)}
+                if self.cloud.cloud_campaign.owner_launch_live(launch):
+                    result["live_owner_identity"] = nvme_campaign_owner.capture_live_owner_identity(
+                        guest, launch_path, status)
+                return result
+            time.sleep(0.1)
+        raise RehearsalError("owner readiness expired")
+
+    def stop_owner(self, index, request, case):
+        import nvme_campaign_owner
+        import yaml
+        entry = self.owners.pop((case, index), None)
+        if entry is None:
+            return {"complete": True, "already_stopped": True}
+        process, launch, launch_path, guest = (entry["process"], entry["launch"],
+                                               entry["path"], entry["guest"])
+        self.cloud.validate_launch(self.config, launch, case, index,
+                                   planning_job=self.planning_job(case))
+        Path(launch["stop_file"]).touch(exist_ok=True)
+        returned = process.wait(60)
+        graceful = returned == 0
+        if not graceful:
+            self.kill_in_container(index, process.pid)
+            process.wait(10)
+        self.chmod([guest])
+        status = self.owner_status(process, ready=False, graceful=graceful)
+        process.close()
+        result = {"after": status, "stop_command_completed": True,
+                  "logs": (guest / "owner.log").read_text(errors="replace")}
+        if self.cloud.cloud_campaign.owner_launch_live(launch):
+            result["live_target_shutdown"] = nvme_campaign_owner.admit_live_shutdown(
+                guest, launch_path, launch, index, status)
+        root = self.cloud.cloud_campaign.owner_launch_config(launch)["root"]
+        database = self.cloud.guarded(root, launch_path.parent, must_exist=True)
+        self.remove([database])
+        result["database_removed"] = str(database)
+        return result
+
+    def kill_in_container(self, index, pid, signal_name="TERM"):
+        if pid is None:
+            return
+        result = run(self.fleet.exec_argv(index, ["kill", "-s", signal_name, str(pid)]),
+                     check=False, timeout=15)
+        return result.returncode
+
+    def owner_status(self, process, *, ready, graceful=True):
+        pid = process.pid
+        if ready and process.alive():
+            return {"LoadState": "loaded", "MainPID": str(pid), "ActiveState": "active",
+                    "SubState": "running", "Result": "success", "ExecMainStatus": "0"}
+        if graceful:
+            return {"LoadState": "loaded", "MainPID": "0", "ActiveState": "inactive",
+                    "SubState": "exited", "Result": "success", "ExecMainStatus": "0"}
+        return {"LoadState": "loaded", "MainPID": "0", "ActiveState": "failed",
+                "SubState": "failed", "Result": "exit-code",
+                "ExecMainStatus": str(process.poll() if process.poll() is not None else -1)}
+
+    def start_client(self, name, executable, budget, seconds):
+        del budget
+        entry = self.units.get(name)
+        if entry is not None and not entry.get("stopped"):
+            raise RehearsalError("client unit already exists")
+        output = Path(executable[-1]).parent
+        argv = self.fleet.exec_argv(-1, executable, pidfile=output / "client.pid",
+                                    environment=self.environment())
+        process = ManagedProcess(argv, output / "client.pid", output / "container-client.log")
+        if process.pid is None:
+            raise RehearsalError("client process did not publish its identity")
+        self.units[name] = {"process": process, "deadline": time.monotonic() + seconds}
+        self.logs[name] = process.log_path
+
+    def unit_status(self, name):
+        entry = self.units.get(name)
+        if entry is None:
+            return self.original_unit_status(name)
+        process = entry["process"]
+        if process.alive():
+            return {"LoadState": "loaded", "MainPID": str(process.pid), "ActiveState": "active",
+                    "SubState": "running", "Result": "success", "ExecMainStatus": "0",
+                    "ControlGroup": ""}
+        code = process.poll()
+        return {"LoadState": "loaded", "MainPID": "0", "ActiveState": "inactive",
+                "SubState": "exited", "Result": "success" if code == 0 else "exit-code",
+                "ExecMainStatus": str(code), "ControlGroup": ""}
+
+    def stop_client(self, name):
+        entry = self.units.get(name)
+        if entry is None:
+            if name in self.logs:
+                return
+            raise RehearsalError("client unit is not owned")
+        if entry.get("stopped"):
+            return
+        process = entry["process"]
+        if process.alive():
+            self.kill_in_container(-1, process.pid)
+            if process.wait(5) is None:
+                self.kill_in_container(-1, process.pid, "KILL")
+                process.wait(5)
+            if process.alive():
+                self.kill(process)
+                process.wait(5)
+        entry["stopped"] = True
+        process.close()
+
+    def client_logs(self, name):
+        path = self.logs.get(name)
+        if path is None or not Path(path).is_file():
+            return ""
+        return Path(path).read_text(errors="replace")
+
+    def snapshot_client(self, name, *, completed=False):
+        entry = self.units.get(name)
+        if entry is None:
+            raise RehearsalError("client unit is not owned")
+        process = entry["process"]
+        pid = process.pid
+        result = {"unit": self.unit_status(name), "process_io": None, "cgroup": None}
+        if pid and not completed and process.alive():
+            try:
+                result["process_io"] = (Path("/proc") / str(pid) / "io").read_text()
+            except OSError:
+                pass
+            group = self.cgroup_of(pid)
+            if group:
+                directory = Path("/sys/fs/cgroup") / group.lstrip("/")
+                if directory.is_dir():
+                    result["cgroup"] = {field: (directory / field).read_text()
+                                        for field in ("cpu.stat", "memory.current", "memory.events",
+                                                      "io.stat", "cpu.max", "memory.max")
+                                        if (directory / field).is_file()}
+        return result
+
+    def snapshot_host(self, index, request):
+        import resource_accounting
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        role = "client" if index == -1 else f"storage-{index}"
+        group = self.cgroup_of(self.fleet.pid(index)) or ("/rehearsal-missing-" + self.fleet.scope.tag)
+        result = {"observed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  "monotonic_ns": time.monotonic_ns(),
+                  "nvme": {"host_identity": {"boot_id": boot},
+                           "scope": "local rehearsal kernel; no physical disk claim"},
+                  "drop_os_caches": False, "application_caches_evicted": False,
+                  "diskstats": Path("/proc/diskstats").read_text(),
+                  "vmstat": Path("/proc/vmstat").read_text(),
+                  "host_cpu_stat": Path("/proc/stat").read_text(),
+                  "host_cpu_hz": os.sysconf("SC_CLK_TCK")}
+        if request.get("drop"):
+            job = request["resource_job"]
+            case = request.get("resource_owner_case") or job["case_id"]
+            roots = []
+            if index == -1:
+                roots.append(Path(self.fixture) / "results" / "cases" / case / "database")
+            else:
+                roots.append(Path(self.fixture) / "cells" / case / f"node-{index}" / "storage")
+            paths = [path for root in roots if root.exists() for path in root.rglob("*")
+                     if path.is_file() and not path.is_symlink()]
+            if paths:
+                import local_dry_run
+                result["scoped_file_eviction"] = local_dry_run.scoped_file_eviction(
+                    self.fixture, paths)
+        if group:
+            result["resource_accounting"] = resource_accounting.capture(
+                index, boot, [{"role": role, "cgroup": group}])
+        return result
+
+    @staticmethod
+    def cgroup_of(pid):
+        try:
+            text = (Path("/proc") / str(pid) / "cgroup").read_text()
+        except OSError:
+            return None
+        for line in text.splitlines():
+            if line.startswith("0::"):
+                return line[3:].strip() or None
+        return None
+
+    @staticmethod
+    def kill(process):
+        try:
+            process.process.send_signal(signal.SIGTERM)
+            if process.wait(5) is None:
+                process.process.kill()
+        except (ProcessLookupError, OSError):
+            pass
+
+    def admit_live_qualification(self, job):
+        proof = self.qualification
+        if not isinstance(proof, dict) or proof.get("complete") is not True:
+            raise RehearsalError("the five-owner live qualification did not complete")
+        if proof.get("binary_sha256") != self.config["binary_sha256"]:
+            raise RehearsalError("the live qualification used another executable")
+        return proof
+
+
+# ---------------------------------------------------------------------------
+# Job loading and the controller cell loop.
+# ---------------------------------------------------------------------------
+
+def catalogue_spec(args):
+    if args.spec is not None:
+        spec = json.loads(Path(args.spec).read_text())
+    else:
+        spec = {"schema_version": 1, "seed": 1775, "repeats": 1,
+                "value_sizes": [64, 256, 1024, 8192, 65536],
+                "backends": ["tidehunter_nvme_tcp"], "keys": 4096, "max_cases": 2000,
+                "offered_rates": [1000, 10000, 50000], "offered_seconds": 10,
+                "case_deadline_seconds": 300, "hard_deadline_seconds": 14400,
+                "export_reserve_seconds": 300,
+                "mode": "standard-with-live-nvmeof",
+                "native_durability_cohort": False,
+                "durability_tier": "synchronous"}
+    if not isinstance(spec, dict):
+        raise RehearsalError("the matrix spec must be a JSON object")
+    return spec
+
+
+def catalogue_jobs(spec):
+    import cloud_campaign
+    campaign_spec = dict(spec)
+    campaign_spec.pop("suite", None)
+    if campaign_spec.get("mode") == "focused":
+        import manual_campaign
+        return manual_campaign._reviewed_jobs(campaign_spec)
+    # The rehearsal asks for the live route explicitly; the campaign spec that
+    # reaches this driver keeps its own mode.
+    return cloud_campaign.make_matrix(campaign_spec)
+
+
+def normalise_spec(spec):
+    """Bind the catalogue to the TCP live route the rehearsal can run."""
+    if spec.get("mode") == "focused":
+        raise RehearsalError("a focused selection cannot be rewritten to the rehearsal route")
+    result = dict(spec)
+    result.pop("tiers", None)
+    result.pop("cohorts", None)
+    result["mode"] = "standard-with-live-nvmeof"
+    result["backends"] = ["tidehunter_nvme_tcp"]
+    result["native_durability_cohort"] = False
+    result.setdefault("case_deadline_seconds", 300)
+    result.setdefault("hard_deadline_seconds", 14400)
+    result.setdefault("export_reserve_seconds", 300)
+    return result
+
+
+def load_cells(args, tag):
+    spec = normalise_spec(catalogue_spec(args))
+    if args.jobs is not None:
+        payload = json.loads(Path(args.jobs).read_text())
+        jobs = payload.get("jobs") if isinstance(payload, dict) else payload
+        if not isinstance(jobs, list) or not jobs:
+            raise RehearsalError("the jobs file must hold a nonempty job list")
+    else:
+        jobs = catalogue_jobs(spec)
+    selected = select_cells(jobs)
+    cells = [prepare_cell(job, tag, args.max_keys) for job in selected]
+    if args.cells is not None:
+        wanted = {name.strip() for name in args.cells.split(",") if name.strip()}
+        known = {cell["case_id"] for cell in cells}
+        if not wanted <= known:
+            raise RehearsalError("selected cells are unknown: "
+                                 + ", ".join(sorted(wanted - known)))
+        cells = [cell for cell in cells if cell["case_id"] in wanted]
+    return spec, cells
+
+
+def run_qualification(controller, mode, job):
+    """Start all five owners and run a tiny real client through the live route."""
+    import analyze
+    import campaign
+    import cloud_campaign
+    import cloud_controller
+    small = copy.deepcopy(job)
+    small["case_id"] = job["case_id"] + "-qualify"
+    small["keys"] = 16
+    small["warmup_operations"] = 16
+    small["measurement_operations"] = 32
+    small["coordinator_cache_bytes"] = 0
+    small["drop_os_caches"] = False
+    # A read-only mix preloads every key before the measurement, so the
+    # qualification never asks the strict oracle about an absent key.
+    small["mix"] = {"read": 100, "put": 0, "delete": 0, "missing_read": 0,
+                    "get_many": 0, "put_batch": 0}
+    small.pop("sealed_dataset", None)
+    directory = Path(controller.root) / "cases" / small["case_id"]
+    directory.mkdir(parents=True, exist_ok=False)
+    controller.config["jobs"] = [*controller.config["jobs"], small]
+    options = None
+    try:
+        options = controller.prepare_tide(small, directory)
+        revision = controller.config["source_revision"]
+        seconds = 180
+        config = cloud_campaign.make_run_config(small, directory, options, revision, seconds)
+        cloud_controller.apply_case_namespace(config, small, controller.config["prefix"])
+        config["limits"]["deadline_seconds"] = seconds
+        (directory / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True))
+        admitted = campaign.admit_config(Path(controller.config["binary"]),
+                                         directory / "config.json", directory,
+                                         cloud_controller.environment(controller.config),
+                                         timeout=120)
+        analyze.verify_normalization(config, admitted)
+        executable = [controller.config["binary"], "--config", directory / "config.json",
+                      "--output", directory / "result"]
+        mode.start_client("qualification-client", executable,
+                          {"cpus": 2, "memory_mib": 1024}, seconds)
+        ready = directory / "measurement.ready"
+        deadline = time.monotonic() + 120
+        while not ready.exists():
+            if time.monotonic() > deadline:
+                raise RehearsalError("qualification client never reached its gate")
+            if mode.unit_status("qualification-client").get("SubState") == "exited":
+                raise RehearsalError("qualification client exited before its gate")
+            time.sleep(0.1)
+        (directory / "measurement.release").touch(exist_ok=False)
+        complete = directory / "measurement.complete"
+        deadline = time.monotonic() + seconds
+        while not complete.exists():
+            if time.monotonic() > deadline:
+                raise RehearsalError("qualification client never completed")
+            if mode.unit_status("qualification-client").get("SubState") == "exited":
+                break
+            time.sleep(0.1)
+        # The client stops at the completion gate until the controller releases
+        # it. `run_case` releases it after its end snapshots; the qualification
+        # has no snapshots, so it releases immediately.
+        (directory / "measurement.observed").touch(exist_ok=False)
+        mode.units["qualification-client"]["process"].wait(30)
+        status = mode.unit_status("qualification-client")
+        mode.stop_client("qualification-client")
+        mode.chmod([directory])
+        summary = json.loads((directory / "result" / "summary.json").read_text())
+        if (summary.get("status") != "completed" or status.get("ExecMainStatus") != "0"
+                or status.get("SubState") != "exited"):
+            raise RehearsalError("qualification client did not complete: "
+                                 + json.dumps({"status": summary.get("status"),
+                                               "exit": status.get("ExecMainStatus")}))
+        prep = cloud_controller.live_nvme_preparation(controller.config, small["case_id"], "tcp")
+        identity = options["external_remote_config"]["live_nvme"]
+        expected = {"addresses": prep["addresses"], "transport": "tcp",
+                    "service": prep["service"], "host_nqn": identity["host_nqn"],
+                    "host_id": identity["host_id"], "identity_scope": "database",
+                    "owners": {str(index): {"address": address,
+                                            "service": prep["service"] + 2 * index,
+                                            **identity["owner_identities"][str(index)]}
+                               for index, address in enumerate(prep["addresses"])}}
+        evidence = json.loads((directory / "result" /
+                               "measurement-read-evidence.json").read_text())
+        qualification = cloud_campaign.qualify_live_nvme_route(
+            evidence, small, expected, summary["backend"])
+        if qualification.get("qualified") is not True:
+            raise RehearsalError("the live route did not qualify: "
+                                 + "; ".join(qualification.get("reasons", [])))
+        receipt = {"job": small, "status": "completed",
+                   "qualification": qualification,
+                   "artifacts_sha256": {"summary.json": sha256_file(directory / "result" / "summary.json")}}
+        (directory / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True))
+        controller.checkpoint_case(small, receipt)
+        return {"complete": True, "binary_sha256": controller.config["binary_sha256"],
+                "cell": small["case_id"], "route_qualified": True,
+                "summary_sha256": receipt["artifacts_sha256"]["summary.json"],
+                "scope": "five-owner kernel nvmet-tcp live qualification"}
+    finally:
+        if options is not None or controller.active_tide:
+            controller.stop_tide()
+        controller.config["jobs"] = [job for job in controller.config["jobs"]
+                                     if job["case_id"] != small["case_id"]]
+
+
+def failed_receipt(directory, job, error):
+    path = Path(directory) / "receipt.json"
+    if path.is_file():
+        try:
+            receipt = json.loads(path.read_text())
+            if isinstance(receipt, dict):
+                return receipt
+        except (OSError, ValueError):
+            pass
+    return {"job": job, "status": "failed",
+            "error": type(error).__name__ + ": " + str(error)}
+
+
+def run_cell(controller, mode, job, progress):
+    directory = Path(controller.root) / "cases" / job["case_id"]
+    receipt = {"job": job, "status": "failed"}
+    failure = None
+    try:
+        receipt = controller.run_case(job)
+    except Exception as error:
+        failure = error
+        receipt = failed_receipt(directory, job, error)
+    finally:
+        try:
+            controller.stop_tide()
+        except Exception as error:  # keep the receipt, but refuse later cells
+            controller.tide_cleanup_forbidden = True
+            receipt.setdefault("cleanup_errors", []).append(
+                {"phase": "stop_tide", "type": type(error).__name__, "message": str(error)})
+    mode.chmod([directory])
+    stored = controller.checkpoint_case(job, receipt)
+    key = stored.get("key") if isinstance(stored, dict) else None
+    progress.append({"case_id": job["case_id"], "status": receipt["status"],
+                     "checkpoint": key})
+    controller.persist("progress.json", {"schema_version": 1, "cells": progress})
+    if failure is not None:
+        raise RehearsalError(f"{job['case_id']} failed: {receipt.get('error')}") from failure
+    if receipt.get("status") != "completed":
+        raise RehearsalError(f"{job['case_id']} did not complete: {receipt.get('error')}")
+    if receipt.get("cleanup_errors"):
+        raise RehearsalError(f"{job['case_id']} left owner cleanup unconfirmed: "
+                             + json.dumps(receipt["cleanup_errors"]))
+    return receipt
+
+
+def verify_checkpoint(store, prefix, job):
+    key = f"{prefix}/results/case-checkpoints/{job['case_id']}.tar.gz"
+    head = store.head(key)
+    expected = f"{prefix}/results/case-checkpoints/{job['case_id']}.json"
+    manifest = json.loads(store.get(expected, generation=None, max_bytes=1 << 20))
+    if (manifest.get("case_id") != job["case_id"]
+            or manifest.get("archive", {}).get("key") != key
+            or manifest["archive"].get("bytes") != int(head["size"])
+            or manifest["archive"].get("sha256") != head.get("metadata", {}).get("sha256")):
+        raise RehearsalError("checkpoint head check differs for " + job["case_id"])
+    return {"key": key, "bytes": int(head["size"]),
+            "sha256": head["metadata"]["sha256"]}
+
+
+# ---------------------------------------------------------------------------
+# Driver.
+# ---------------------------------------------------------------------------
+
+def build_config(*, scope, spec, cells, binary, libs, engine, revision, deadline,
+                 source_sha256):
+    return {
+        "fleet": {"run_id": "reh-" + scope.tag, "data_root": str(scope.work / "fixture"),
+                  "coordinator": {"instance_id": "rehearsal-client",
+                                  "address": COORDINATOR_ADDRESS,
+                                  "rdma_address": COORDINATOR_ADDRESS},
+                  "nodes": [{"instance_id": f"rehearsal-{index}",
+                             "address": address, "rdma_address": address}
+                            for index, address in enumerate(OWNER_ADDRESSES)],
+                  "client_cpus": 2, "client_memory_mib": 1400,
+                  "server_cpus": 1, "server_memory_mib": 800},
+        "prefix": "reh-" + scope.tag, "binary": str(binary),
+        "binary_sha256": sha256_file(binary),
+        "binary_blake2b512": hashlib.blake2b(Path(binary).read_bytes()).hexdigest(),
+        "source_sha256": source_sha256,
+        "source_revision": revision, "repository_root": str(engine),
+        "fdb_library_dir": str(libs), "deadline_utc": deadline,
+        "spec": spec, "jobs": cells,
+    }
+
+
+def source_digest(engine, revision, explicit):
+    if explicit is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", explicit):
+            raise RehearsalError("--source-sha256 must be 64 lowercase hex digits")
+        return explicit
+    tree = host(["git", "-C", str(engine), "ls-tree", "-r", "--full-tree", revision]).stdout
+    return hashlib.sha256(tree.encode()).hexdigest()
+
+
+def preflight(args):
+    require_root_setup(args.root_setup_ok)
+    if args.binary is None or not Path(args.binary).is_file():
+        raise RehearsalError("the kv-research binary is missing: " + str(args.binary))
+    if args.libs is None or not Path(args.libs).is_dir():
+        raise RehearsalError("the runtime library directory is missing: " + str(args.libs))
+    docker("image", "inspect", args.image)
+
+
+def checklist(args, scope, cells):
+    print("rehearsal scope", flush=True)
+    print(f"  tag            {scope.tag}", flush=True)
+    ports = ", ".join(str(port) for port in scope.port_ids())
+    print(f"  owned ports    {ports}", flush=True)
+    print(f"  containers     {', '.join(scope.containers())}", flush=True)
+    print(f"  addresses      {', '.join(scope.addresses)}", flush=True)
+    print(f"  image root     {scope.image_root}", flush=True)
+    print(f"  cells          {len(cells)}", flush=True)
+    for cell in cells:
+        print(f"    {cell['case_id']} ({cell.get('value_size')} B, "
+              f"{cell['durability_tier']})", flush=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kv-matrix", action="store_true",
+                        help="accepted for the rehearse_fleet.py entry point")
+    parser.add_argument("--binary", type=Path, default=None,
+                        help="the kv-research executable the campaign would admit")
+    parser.add_argument("--libs", type=Path, default=None,
+                        help="the runtime library directory the campaign binds")
+    parser.add_argument("--source-sha256", default=None,
+                        help="the sealed source digest; defaults to the git tree manifest")
+    parser.add_argument("--helper-json", default=None,
+                        help="internal: one privileged helper request")
+    parser.add_argument("--spec", type=Path, default=None,
+                        help="the reviewed matrix spec; the default derives the 30-cell shape")
+    parser.add_argument("--jobs", type=Path, default=None,
+                        help="an explicit job list (JSON list or {jobs: [...]})")
+    parser.add_argument("--work", type=Path,
+                        default=Path("/home/hybr1d/Desktop/PDM/TideHunter/scratch/KvRehearsal/work"))
+    parser.add_argument("--tag", default=None,
+                        help="bounded lowercase scope tag; defaults to a new hex tag")
+    parser.add_argument("--image", default="tidehunter-rehearsal:latest")
+    parser.add_argument("--cells", default=None,
+                        help="comma-separated derived case ids; default is all selected cells")
+    parser.add_argument("--max-keys", type=int, default=4096,
+                        help="cap a cell's dataset keys to fit the local disk and memory")
+    parser.add_argument("--hours", type=float, default=4)
+    parser.add_argument("--root-setup-ok", action="store_true",
+                        help="the owner confirmed scratch/KvRehearsal/ROOT-SETUP.md ran")
+    parser.add_argument("--keep", action="store_true",
+                        help="keep containers and fixture for inspection")
+    args = parser.parse_args(argv)
+    if args.helper_json is not None:
+        payload = json.loads(base64.b64decode(args.helper_json).decode())
+        try:
+            reply = helper_dispatch(payload)
+        except Exception as error:
+            reply = {"error": type(error).__name__ + ": " + str(error), "complete": False}
+        print(json.dumps(reply, sort_keys=True))
+        return 0 if "error" not in reply else 1
+    if not 1024 <= args.max_keys <= 8192:
+        raise SystemExit("--max-keys must be 1024..8192")
+    try:
+        tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
+        scope = scope_for(tag, Path(args.work) / ("reh-" + tag))
+        preflight(args)
+        spec, cells = load_cells(args, tag)
+    except RehearsalError as error:
+        print("rehearsal refused: " + str(error), file=sys.stderr)
+        return 2
+    checklist(args, scope, cells)
+    return run_rehearsal(args, scope, spec, cells)
+
+
+def run_rehearsal(args, scope, spec, cells):
+    import cloud_controller
+    import gcp_api
+    import rehearse_store
+
+    work = Path(scope.work).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    fixture = work / "fixture"
+    store_dir = work / "store"
+    engine = Path(ENGINE).resolve(strict=True)
+    helper = PrivilegedHelper(args.image, engine, work)
+    for path in (fixture, store_dir):
+        if path.exists():
+            if path == store_dir:
+                shutil.rmtree(path)
+            else:
+                reply = helper.call({"action": "remove", "paths": [str(path)]})
+                if reply.get("errors"):
+                    raise RehearsalError("cannot clear the previous fixture: "
+                                         + json.dumps(reply["errors"]))
+    fixture.mkdir(parents=True)
+    work.joinpath("cells").mkdir(parents=True, exist_ok=True)
+    server = rehearse_store.Server(store_dir, BUCKET, host="127.0.0.1", port=0)
+    server.__enter__()
+    os.environ[gcp_api.REHEARSAL_ENDPOINT] = f"http://127.0.0.1:{server.port}"
+    prefix = "reh-" + scope.tag
+    fleet = None
+    mode = None
+    controller = None
+    result = {"schema_version": 1, "tag": scope.tag, "prefix": prefix,
+              "cells": [], "complete": False}
+    try:
+        binary = Path(args.binary).resolve(strict=True)
+        libs = Path(args.libs).resolve(strict=True)
+        env = {"LD_LIBRARY_PATH": str(libs) + ":/opt/amazon/efa/lib",
+               "FDB_CLIENT_LIB_DIR": str(libs), "FDB_CLIENT_LIB_PATH": str(libs)}
+        image = docker("image", "inspect", "-f", "{{.Id}}", args.image).stdout.strip()
+        fleet = ContainerFleet(scope, args.image, fixture,
+                               [(engine, str(engine), "ro"),
+                                (binary.parent, str(binary.parent), "ro"),
+                                (libs, str(libs), "ro")], env)
+        fleet.start()
+        clients = {"objects": gcp_api.campaign_client(
+            {"project_id": PROJECT}).objects(BUCKET)}
+        deadline = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                 time.gmtime(time.time() + args.hours * 3600))
+        revision = host(["git", "-C", str(engine), "rev-parse", "HEAD"]).stdout.strip()
+        config = build_config(scope=scope, spec=spec, cells=cells, binary=binary,
+                              libs=libs, engine=engine, revision=revision,
+                              deadline=deadline,
+                              source_sha256=source_digest(engine, revision,
+                                                          args.source_sha256))
+        mode = ContainerMode(fleet, config, fixture, helper=helper)
+        controller = cloud_controller.Controller(config, clients, local_mode=mode)
+        mode.controller = controller
+        controller.root.mkdir(mode=0o700)
+        controller.root_owned = True
+        controller.package = {}
+        controller.monitoring_attempted = False
+        (controller.root / "matrix.json").write_text(
+            json.dumps({"schema_version": 1, "spec": spec, "jobs": cells}, indent=2) + "\n")
+        (controller.root / "image-receipt.json").write_text(
+            json.dumps({"image": args.image, "id": image}, indent=2) + "\n")
+        print("[PASS] containers and store: " + ", ".join(fleet.started), flush=True)
+        mode.qualification = run_qualification(controller, mode, cells[0])
+        print("[PASS] five-owner live qualification: " + mode.qualification["cell"], flush=True)
+        progress = []
+        for job in cells:
+            print("$ cell " + job["case_id"], flush=True)
+            run_cell(controller, mode, job, progress)
+            result["cells"].append({"case_id": job["case_id"],
+                                    "status": "completed"})
+            print("[PASS] " + job["case_id"], flush=True)
+        mode.qualification = None
+        mode.chmod([controller.root / "cases"])
+        controller.export(None)
+        store = clients["objects"]
+        checkpoints = [verify_checkpoint(store, prefix, job) for job in cells]
+        result["checkpoints"] = checkpoints
+        result["progress"] = json.loads(store.get(prefix + "/results/progress.json",
+                                                  generation=None, max_bytes=1 << 20))
+        result["export"] = store.head(prefix + "/results/controller.tar.gz")
+        result["complete"] = True
+    except Exception as error:
+        result["error"] = type(error).__name__ + ": " + str(error)
+        print("rehearsal failed: " + result["error"], file=sys.stderr, flush=True)
+    finally:
+        if controller is not None:
+            try:
+                controller.stop_tide()
+            except Exception as error:
+                result["stop_tide_error"] = repr(error)
+        if mode is not None:
+            mode.close()
+        if fleet is not None and not args.keep:
+            fleet.stop()
+        server.__exit__(None, None, None)
+        cleanup_errors = []
+        if not args.keep and not root_setup_problems():
+            try:
+                reply = helper.call({"action": "cleanup"})
+                cleanup_errors = list(reply.get("errors") or [])
+            except Exception as error:
+                cleanup_errors = [type(error).__name__ + ": " + str(error)]
+        try:
+            report = host_teardown(helper, scope)
+        except Exception as error:
+            report = {"empty": False, "error": repr(error)}
+        report["cleanup_errors"] = cleanup_errors
+        if cleanup_errors:
+            report["empty"] = False
+        result["teardown"] = report
+        print("teardown: " + ("EMPTY" if report.get("empty") else json.dumps(
+            {key: value for key, value in report.items() if key != "empty"}, sort_keys=True)),
+            flush=True)
+        if not args.keep:
+            reply = helper.call({"action": "remove", "paths": [str(fixture)]})
+            if reply.get("errors"):
+                result["fixture_cleanup_error"] = reply["errors"]
+        work.joinpath("summary.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        print(json.dumps({"complete": result.get("complete"),
+                          "cells": len(result.get("cells", [])),
+                          "teardown_empty": report.get("empty"),
+                          "error": result.get("error")}, sort_keys=True), flush=True)
+    return 0 if result.get("complete") and result["teardown"].get("empty") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
