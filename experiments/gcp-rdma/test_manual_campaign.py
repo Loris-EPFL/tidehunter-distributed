@@ -2667,15 +2667,17 @@ class SyntheticOwnerHostPairTest(unittest.TestCase):
         return records
 
     def test_mismatched_tampered_or_missing_publication_is_refused(self):
-        mutations = [
-            ('foreign seed', lambda records: self.records(seed=self.other_seed())),
-            ('tampered publication', self.tamper),
-            ('missing publication', self.withhold),
+        cases = [
+            ('foreign seed', lambda: self.records(seed=self.other_seed()),
+             'effective initiator'),
+            ('tampered publication', lambda: self.tamper(self.records()),
+             'missing or altered'),
+            ('missing publication', lambda: self.withhold(self.records()),
+             'missing or altered'),
         ]
-        for name, mutate in mutations:
-            records = mutate(self.records())
-            with self.subTest(name), self.assertRaises(ValueError):
-                manual._admit_live_pair(records, self.HOSTS, self.SPEC, 'irdma0')
+        for name, build, message in cases:
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                manual._admit_live_pair(build(), self.HOSTS, self.SPEC, 'irdma0')
 
 
 if __name__ == '__main__':
