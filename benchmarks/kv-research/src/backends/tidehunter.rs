@@ -687,26 +687,32 @@ fn synthetic_shape(value_cache_size: usize, relocation_marker: bool) -> KeyShape
 
 /// Expose one private registry's families through the caller's registry.
 ///
-/// The collector carries a unique descriptor: with an empty descriptor every
-/// forwarder hashes to collector id 0, so a second attachment returns
-/// `AlreadyReg` and a retry's metrics are silently never exported.
+/// Every forwarder claims the same descriptor, so a caller registry holds at
+/// most one: two would append duplicate unlabeled engine series into one
+/// gathered family. A later successful open unregisters the previous forwarder
+/// so the latest open's values are the exported ones.
 struct ForwardedRegistry {
     private: prometheus::Registry,
     desc: prometheus::core::Desc,
 }
 
 impl ForwardedRegistry {
+    const NAME: &'static str = "tidehunter_engine_forward";
+
     fn new(private: prometheus::Registry) -> Option<Self> {
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let desc = prometheus::core::Desc::new(
-            format!("tidehunter_engine_forward_{id}"),
+            Self::NAME.to_owned(),
             "forwarded engine metric family".to_owned(),
             Vec::new(),
             std::collections::HashMap::new(),
         )
         .ok()?;
         Some(Self { private, desc })
+    }
+
+    /// A descriptor-only stand-in used to unregister the previous forwarder.
+    fn placeholder() -> Option<Self> {
+        Self::new(prometheus::Registry::new())
     }
 }
 
@@ -738,14 +744,18 @@ fn isolated_engine_metrics(
 
 /// Expose the private families on the caller's registry after the open succeeded.
 ///
-/// Attach only on success: a failed open must leave no forwarder, so the retry
-/// can take the registry's next id. The unique descriptor also lets a second
-/// successful open coexist instead of being discarded.
+/// Attach only on success, so a failed open leaves no forwarder and the retry
+/// can register. A later successful open replaces the previous forwarder: one
+/// engine family set per registry keeps every series unique and exports the
+/// latest open.
 fn forward_engine_registry(registry: &prometheus::Registry, private: &prometheus::Registry) -> bool {
-    match ForwardedRegistry::new(private.clone()) {
-        Some(collector) => registry.register(Box::new(collector)).is_ok(),
-        None => false,
+    let Some(collector) = ForwardedRegistry::new(private.clone()) else {
+        return false;
+    };
+    if let Some(previous) = ForwardedRegistry::placeholder() {
+        let _ = registry.unregister(Box::new(previous));
     }
+    registry.register(Box::new(collector)).is_ok()
 }
 
 /// Apply the benchmark's coordinator read-cache override to the prepared document.

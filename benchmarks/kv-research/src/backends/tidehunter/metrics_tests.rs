@@ -22,6 +22,19 @@ fn exposition(registry: &prometheus::Registry) -> String {
     text
 }
 
+fn sample_series(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.rsplit_once(' ').map(|(series, _)| series.to_owned()))
+        .collect()
+}
+
+fn assert_unique_series(text: &str) {
+    let series = sample_series(text);
+    let unique: std::collections::HashSet<&String> = series.iter().collect();
+    assert_eq!(series.len(), unique.len(), "duplicate series:\n{text}");
+}
+
 #[test]
 fn a_failed_open_then_a_successful_retry_exports_the_retry() {
     let registry = prometheus::Registry::new();
@@ -33,6 +46,7 @@ fn a_failed_open_then_a_successful_retry_exports_the_retry() {
     assert!(forward_engine_registry(&registry, &private));
     let text = exposition(&registry);
     assert!(text.contains("retry_probe 7"), "{text}");
+    assert_unique_series(&text);
     assert!(
         !text.contains("tidehunter_engine_forward_"),
         "the forwarder descriptor must stay out of the exposition: {text}"
@@ -40,20 +54,22 @@ fn a_failed_open_then_a_successful_retry_exports_the_retry() {
 }
 
 #[test]
-fn two_successful_opens_keep_both_forwarders() {
+fn a_second_successful_open_replaces_the_first_forwarder() {
     let registry = prometheus::Registry::new();
     let (_first, first_private) = isolated_engine_metrics(true);
     let (_second, second_private) = isolated_engine_metrics(true);
     probe(&first_private, "first_probe", 1);
     probe(&second_private, "second_probe", 2);
     assert!(forward_engine_registry(&registry, &first_private));
-    assert!(
-        forward_engine_registry(&registry, &second_private),
-        "a second forwarder with a unique descriptor must register"
-    );
+    assert!(forward_engine_registry(&registry, &second_private));
     let text = exposition(&registry);
-    assert!(text.contains("first_probe 1"), "{text}");
     assert!(text.contains("second_probe 2"), "{text}");
+    assert!(
+        !text.contains("first_probe"),
+        "the replaced forwarder must not export: {text}"
+    );
+    assert!(text.contains("index_size"), "latest engine families missing: {text}");
+    assert_unique_series(&text);
 }
 
 #[test]
