@@ -698,6 +698,9 @@ def perf_planned_knobs(job):
 
 def make_matrix(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
+    if spec.get("mode") == NATIVE_TWIN_MODE:
+        return native_twin_matrix(
+            {key: value for key, value in spec.items() if key not in ("suite", "reservation_hours")})
     if spec.get("perf_variant"):
         return perf_matrix(spec)
     if spec.get("mode") == "focused":
@@ -722,7 +725,8 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
                 "case_deadline_seconds", "hard_deadline_seconds", "export_reserve_seconds"}
     optional = {"diagnostics", "mode", "valkey_reproduction_profiles", "native_durability_cohort",
                 "shapes", "arms", "durability_tier", "tiers", "cohorts", "cache",
-                "cache_on_tiers", "client_shards", "oracle_presence", "legacy_case_ids"}
+                "cache_on_tiers", "client_shards", "oracle_presence", "legacy_case_ids",
+                "headline_repeats"}
     if not required <= set(spec) or set(spec) - required - optional:
         raise ValueError("cloud matrix requires its explicit schema")
     if spec["schema_version"] != 1 or isinstance(spec["seed"], bool) or not isinstance(spec["seed"], int):
@@ -925,11 +929,147 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
             raise ValueError("cohorts select no cells: " + ", ".join(sorted(absent)))
         jobs = [job for job in jobs if job["cohort"] in cohorts]
     jobs = _expand_cells(jobs, tiers, cache_spec, cache_tiers, shards, presence)
-    if len(jobs) > spec["max_cases"]:
-        raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
     if presence == "legacy" and not any(job["mix"]["delete"] for job in jobs):
         raise ValueError("oracle_presence=legacy requires a delete in the mix")
-    return _assign_case_ids(jobs, legacy, tiers)
+    jobs = _assign_case_ids(jobs, legacy, tiers)
+    if spec.get("headline_repeats") is not None:
+        jobs.extend(_headline_repeats(jobs, spec["headline_repeats"]))
+    if len(jobs) > spec["max_cases"]:
+        raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
+    return jobs
+
+
+HEADLINE_REPEAT_KEYS = frozenset(("profiles", "value_size", "concurrency", "repeats"))
+
+
+def _headline_repeats(jobs, selector):
+    """Append extra repeats of named r0 cells without touching the r0 cells.
+
+    Every clone keeps the reviewed workload and the r0 legacy case number; only
+    the repeat index and the repeat field of the case id change.
+    """
+    if not isinstance(selector, dict) or set(selector) != HEADLINE_REPEAT_KEYS:
+        raise ValueError("headline_repeats requires its exact schema")
+    profiles = selector["profiles"]
+    size, concurrency, repeats = selector["value_size"], selector["concurrency"], selector["repeats"]
+    if (not isinstance(profiles, list) or not profiles or len(set(profiles)) != len(profiles)
+            or any(not isinstance(name, str) for name in profiles)
+            or type(size) is not int or type(concurrency) is not int
+            or not isinstance(repeats, list) or not repeats or len(set(repeats)) != len(repeats)
+            or any(type(index) is not int or not 1 <= index <= 9 for index in repeats)):
+        raise ValueError("headline_repeats requires named profiles, a size, a concurrency and repeat indices")
+    selected = [job for job in jobs if job["profile"] in profiles
+                and job["value_size"] == size and job["concurrency"] == concurrency]
+    if ({job["profile"] for job in selected} != set(profiles)
+            or any(job["repeat"] != 0 for job in selected)
+            or len({(job["profile"], job.get("durability_tier"), job["cohort"]) for job in selected})
+            != len(selected)):
+        raise ValueError("headline_repeats must name distinct r0 cells")
+    clones = []
+    for index in repeats:
+        for job in selected:
+            fields = job["case_id"].split("-")
+            positions = [position for position, field in enumerate(fields)
+                         if field == f"r{job['repeat']}"]
+            if len(positions) != 1:
+                raise ValueError("headline r0 cell carries no unique repeat index")
+            fields[positions[0]] = f"r{index}"
+            clones.append({**copy.deepcopy(job), "repeat": index,
+                           "case_id": "-".join(fields)})
+    return clones
+
+
+# Native single-host twin of the five-owner two-tier matrix. Every reviewed
+# distributed cell becomes one native cell on one host with the same workload
+# fields. The durability mapping keeps the comparison fair: the distributed
+# `native` tier acknowledges before its sync, so its native twin uses
+# `page_cache`; the distributed `synchronous` tier persists once per covering
+# group, so its twin uses `value_wal_group_barrier` (one covering persist shared
+# by concurrent callers), never the per-call `value_wal_barrier`.
+NATIVE_TWIN_MODE = "native-twin"
+NATIVE_TWIN_TOPOLOGY = "one-host-in-process-client"
+NATIVE_TWIN_CELLS = 68
+NATIVE_TWIN_MACHINE = "z4m-highmem-16"
+NATIVE_TWIN_CASE_PREFIX = "5n-"
+NATIVE_TWIN_DURABILITY = {"synchronous": "value_wal_group_barrier", "native": "page_cache"}
+NATIVE_TWIN_CASE_LABELS = {"value_wal_group_barrier": "group_barrier", "page_cache": "page_cache"}
+NATIVE_TWIN_WAL_GEOMETRY = "native_default"
+NATIVE_TWIN_SPEC_KEYS = frozenset((
+    "schema_version", "mode", "seed", "repeats", "value_sizes", "backends", "keys",
+    "max_cases", "offered_rates", "offered_seconds", "case_deadline_seconds",
+    "hard_deadline_seconds", "export_reserve_seconds", "owner_hosts", "machine_type",
+    "topology", "native_twin"))
+NATIVE_TWIN_BLOCK_KEYS = frozenset((
+    "source_spec", "source_matrix_sha256", "matrix_sha256", "case_prefix",
+    "durability", "case_labels", "native_wal_geometry"))
+
+
+def matrix_digest(jobs):
+    return hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def native_twin_jobs(source_jobs, twin):
+    """Map each reviewed distributed cell to its native cell, workload unchanged."""
+    durability, labels = twin["durability"], twin["case_labels"]
+    source_prefix = twin["source_spec"]["legacy_case_ids"]["prefix"]
+    pattern = re.compile(re.escape(source_prefix) + r"(\d{4})-[A-Za-z0-9_-]+$")
+    jobs = []
+    for job in source_jobs:
+        if job["backend"] not in NVME_BACKENDS:
+            raise ValueError("native twin derives from live NVMe-oF cells only")
+        tier = job.get("durability_tier")
+        if tier not in durability:
+            raise ValueError("distributed cell carries no reviewed durability tier")
+        match = pattern.fullmatch(str(job.get("case_id")))
+        if match is None:
+            raise ValueError("distributed cell does not carry its legacy case number")
+        native = {**job, "backend": "native",
+                  "native_durability": durability[tier],
+                  "native_wal_geometry": twin["native_wal_geometry"]}
+        for name in ("durability_tier", "nvmeof_route", "owner_read_resident_first"):
+            native.pop(name, None)
+        native["case_id"] = "-".join((
+            twin["case_prefix"] + match.group(1), "native", str(native["value_size"]),
+            native["profile"], native["cohort"], labels[durability[tier]],
+            "r" + str(native["repeat"])))
+        jobs.append(native)
+    return jobs
+
+
+def native_twin_matrix(spec):
+    """Build the native twin from the embedded reviewed distributed matrix.
+
+    The spec carries the distributed source so the generator never keeps a
+    second copy of the reviewed matrix. Both digests bind the derivation: the
+    source digest names the five-owner cells, and the matrix digest names the
+    native cells in this exact order.
+    """
+    if not isinstance(spec, dict) or set(spec) != NATIVE_TWIN_SPEC_KEYS:
+        raise ValueError("native twin spec requires its exact schema")
+    twin = spec["native_twin"]
+    if not isinstance(twin, dict) or set(twin) != NATIVE_TWIN_BLOCK_KEYS:
+        raise ValueError("native twin block requires its exact schema")
+    if (spec["schema_version"] != 1 or spec["mode"] != NATIVE_TWIN_MODE
+            or spec["backends"] != ["native"] or spec["owner_hosts"] != 0
+            or spec["machine_type"] != NATIVE_TWIN_MACHINE
+            or spec["topology"] != NATIVE_TWIN_TOPOLOGY
+            or spec["max_cases"] != NATIVE_TWIN_CELLS):
+        raise ValueError("native twin requires its reviewed one-host layout")
+    if (twin["case_prefix"] != NATIVE_TWIN_CASE_PREFIX
+            or twin["durability"] != NATIVE_TWIN_DURABILITY
+            or twin["case_labels"] != NATIVE_TWIN_CASE_LABELS
+            or twin["native_wal_geometry"] != NATIVE_TWIN_WAL_GEOMETRY):
+        raise ValueError("native twin mapping differs from the reviewed mapping")
+    source_spec = dict(twin["source_spec"])
+    if "suite" in source_spec or "native_twin" in source_spec:
+        raise ValueError("native twin source must be the plain distributed matrix")
+    source = make_matrix(source_spec)
+    if matrix_digest(source) != twin["source_matrix_sha256"]:
+        raise ValueError("native twin source differs from the reviewed distributed matrix")
+    jobs = native_twin_jobs(source, twin)
+    if len(jobs) != NATIVE_TWIN_CELLS or matrix_digest(jobs) != twin["matrix_sha256"]:
+        raise ValueError("native twin differs from the reviewed matrix")
+    return jobs
 
 
 def _contract_core_matrix(spec, sources):

@@ -129,7 +129,7 @@ class PerfSpecTest(unittest.TestCase):
         two_tier = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
         self.assertEqual(manual.TWO_TIER_MATRIX_SHA256,
-                         '7ee91454ecc880a7f856afbafc3387a37583953eb917ac7b5e6043056fd60d40')
+                         '928cbc5b46cbf74d3221db6a90444f081ee05985fa4b501d721945a69b76d39a')
 
     def test_dry_run_prints_cells_window_and_gate(self):
         plan = manual.dry_run(manual.perf_spec())
@@ -229,10 +229,35 @@ class PreparedAdmissionTest(unittest.TestCase):
             self.assertEqual(self._admit(manual.perf_spec(), Path(temporary)), CELLS)
 
     def test_every_five_owner_cell_is_prepared_and_admitted(self):
-        """The 60-cell matrix shares this prepare path and its default limits."""
+        """The 68-cell matrix shares this prepare path and its default limits."""
         with tempfile.TemporaryDirectory() as temporary:
             self.assertEqual(self._admit(manual.two_tier_spec(), Path(temporary)),
                              manual.TWO_TIER_CELLS)
+
+    def test_every_native_twin_cell_is_admitted_locally(self):
+        """The native twin's 68 configs go through the real engine admission."""
+        jobs = manual._reviewed_jobs(manual.native_twin_spec())
+        self.assertEqual(len(jobs), manual.NATIVE_TWIN_CELLS)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for job in jobs:
+                case_dir = root / job['case_id']
+                case_dir.mkdir()
+                options = {'path': str(case_dir / 'database'),
+                           'key_count': max(1048576, job['keys']),
+                           'durability': job['native_durability']}
+                config = cloud.make_run_config(job, case_dir, options, 'a' * 40)
+                emitted = config['backend']['options']
+                self.assertEqual(emitted['durability'], job['native_durability'])
+                self.assertEqual(emitted['native_wal_geometry'], 'native_default')
+                path = case_dir / 'config.json'
+                path.write_text(json.dumps(config))
+                checked = subprocess.run(
+                    [str(BINARY), '--config', str(path), '--output', str(case_dir / 'run'),
+                     '--validate-config'],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(checked.returncode, 0,
+                                 f"{job['case_id']}: {checked.stderr[-800:]}")
 
     def test_five_owner_prepare_tide_runs_the_real_engine(self):
         """The controller's own prepare path admits the real 5-owner remote document."""

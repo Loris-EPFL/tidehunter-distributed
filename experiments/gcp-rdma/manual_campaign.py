@@ -98,15 +98,21 @@ REVIEWED_CONTRACT_SPEC = {
 REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_sizes': [512, 4096]}
 
 # Five-owner pairing matrix. The 30 Tidehunter cells the old GCP matrix ran at
-# the synchronous tier, each repeated for the native tier: 60 cells in one
-# four-hour window. The coordinator read cache and the value LRU stay disabled
-# in every cell by owner decision. `legacy_case_ids` keeps the old matrix
-# numbers traceable; the digest below binds the exact cell order, ids and
-# fields.
-TWO_TIER_CELLS = 60
+# the synchronous tier, each repeated for the native tier, plus two extra
+# repeats of the four headline cells (8 KiB read-concurrent c16 and 8 KiB
+# write-concurrent c16, at both tiers): 68 cells in one four-hour window. The
+# r0 cells keep their exact ids and bytes. The coordinator read cache and the
+# value LRU stay disabled in every cell by owner decision. `legacy_case_ids`
+# keeps the old matrix numbers traceable; the digest below binds the exact cell
+# order, ids and fields.
+TWO_TIER_CELLS = 68
+TWO_TIER_HEADLINE_REPEATS = {
+    'profiles': ['read-concurrent', 'write-concurrent'], 'value_size': 8192,
+    'concurrency': 16, 'repeats': [1, 2]}
 TWO_TIER_WINDOW_HOURS = 4
 TWO_TIER_CELL_MINUTES = 2.2
 TWO_TIER_FLEET_MINUTES = 45
+TWO_TIER_MARGIN_MINUTES = 15
 TWO_TIER_SPEC = {
     'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
     'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],
@@ -115,6 +121,7 @@ TWO_TIER_SPEC = {
     'max_cases': TWO_TIER_CELLS, 'offered_rates': [1000, 10000, 50000],
     'offered_seconds': 8, 'case_deadline_seconds': 600,
     'hard_deadline_seconds': FLEET_SECONDS, 'export_reserve_seconds': 900,
+    'headline_repeats': TWO_TIER_HEADLINE_REPEATS,
     'tiers': ['synchronous', 'native'],
     'cohorts': ['primary_rf1', 'cold_os_cache'],
     'cache': ['off'],
@@ -155,7 +162,58 @@ TWO_TIER_SPEC = {
         },
     },
 }
-TWO_TIER_MATRIX_SHA256 = '7ee91454ecc880a7f856afbafc3387a37583953eb917ac7b5e6043056fd60d40'
+TWO_TIER_MATRIX_SHA256 = '928cbc5b46cbf74d3221db6a90444f081ee05985fa4b501d721945a69b76d39a'
+
+# Native single-host twin. The 68 distributed cells map one to one onto 68
+# native cells on one z4m-highmem-16 host: the same profile, operation mix,
+# value size, keys, seed, concurrency, warmup and measurement counts, offered
+# rate and window, repeat index, oracle rule and one client shard, with both
+# caches off. The only differences are the backend, the case-id prefix and the
+# durability arm. The distributed `native` tier acknowledges before its sync,
+# so its native twin runs `page_cache`; the distributed `synchronous` tier
+# persists once per covering group, so its twin runs
+# `value_wal_group_barrier`. Native runs in one process on one host, which is
+# the topology difference this campaign labels.
+NATIVE_TWIN_CELLS = 68
+NATIVE_TWIN_WINDOW_HOURS = 4
+# Same reviewed per-cell workload model as the distributed cells. Native never
+# gets a shorter quote than the remote fleet it mirrors.
+NATIVE_TWIN_CELL_MINUTES = 2.2
+# One host: 900 s runtime preparation + 900 s export reserve + 720 s campaign
+# margin = 2520 s, rounded up to 45 minutes.
+NATIVE_TWIN_FLEET_MINUTES = 45
+# The whole-hour window must clear the model by this reviewed margin.
+NATIVE_TWIN_MARGIN_MINUTES = 15
+NATIVE_TWIN_MATRIX_SHA256 = 'd4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663'
+NATIVE_TWIN_SPEC = {
+    'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
+    'seed': 1775, 'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],
+    'backends': ['native'], 'keys': 4096, 'max_cases': NATIVE_TWIN_CELLS,
+    'offered_rates': [1000, 10000, 50000], 'offered_seconds': 8,
+    'case_deadline_seconds': 600, 'hard_deadline_seconds': FLEET_SECONDS,
+    'export_reserve_seconds': 900,
+    # One coordinator host and no owners: the native client runs in process.
+    'owner_hosts': 0, 'machine_type': workflow_input.cloud_campaign.NATIVE_TWIN_MACHINE,
+    'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
+    'native_twin': {
+        'source_spec': {key: copy.deepcopy(value) for key, value in TWO_TIER_SPEC.items()
+                        if key != 'suite'},
+        'source_matrix_sha256': TWO_TIER_MATRIX_SHA256,
+        'matrix_sha256': NATIVE_TWIN_MATRIX_SHA256,
+        'case_prefix': workflow_input.cloud_campaign.NATIVE_TWIN_CASE_PREFIX,
+        'durability': dict(workflow_input.cloud_campaign.NATIVE_TWIN_DURABILITY),
+        'case_labels': dict(workflow_input.cloud_campaign.NATIVE_TWIN_CASE_LABELS),
+        'native_wal_geometry': workflow_input.cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY,
+    },
+}
+# The cloud fleet path admits one to five owner hosts and qualifies a two-host
+# pair, so a coordinator-only fleet is not executable yet. The plan, digest,
+# window and gate stay reviewable; execution refuses before any allocation.
+SINGLE_HOST_CLOUD_BLOCKER = (
+    'the native twin needs a coordinator-only fleet; the cloud fleet path admits '
+    'one to five owner hosts (cloud_layout.OWNER_HOST_COUNTS, gcp_runtime._fleet) '
+    'and qualifies a two-host pair (gcp_qualify_bootstrap._fleet_guest), so it is '
+    'not executable until single-host fleets and the pair skip land')
 
 # Performance-plan experiment (checkpoint-work/research/PERF-PLAN-2026-11-29.md,
 # items 1, 2, 3 and 5). One base read cell and one-variable controls around it
@@ -508,6 +566,15 @@ def _reviewed_jobs(spec):
         if _json(spec) != _json(q0_spec(spec.get('case_binaries'))):
             raise ValueError('an exact reviewed Q0 specification is required')
         return workflow_input.cloud_campaign.q0_matrix(spec)
+    if isinstance(spec, dict) and spec.get('native_twin') is not None:
+        if _json(reviewed_window_spec(spec)) != _json(NATIVE_TWIN_SPEC):
+            raise ValueError('an exact reviewed native twin specification is required')
+        jobs = workflow_input.cloud_campaign.make_matrix(
+            {key: value for key, value in spec.items()
+             if key not in ('suite', 'reservation_hours')})
+        if len(jobs) != NATIVE_TWIN_CELLS or _digest(_json(jobs)) != NATIVE_TWIN_MATRIX_SHA256:
+            raise ValueError('native twin matrix differs from the reviewed specification')
+        return jobs
     # P13 and P16 pin the reservation as part of their exact reviews;
     # historical selections retain the legacy variable-window normalization.
     if not isinstance(spec, dict) or spec.get("selection") not in (
@@ -595,6 +662,9 @@ def _check_config(config, spec, surcharge_cents):
     if (spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']
             and reservation_seconds(spec) != TWO_TIER_WINDOW_HOURS * 3600):
         raise ValueError('five-owner matrix requires the reviewed four-hour window')
+    if (spec.get('native_twin') is not None
+            and reservation_seconds(spec) != NATIVE_TWIN_WINDOW_HOURS * 3600):
+        raise ValueError('native twin requires the reviewed four-hour window')
     if (spec.get('perf_variant') == PERF_SPEC['perf_variant']
             and reservation_seconds(spec) != PERF_WINDOW_HOURS * 3600):
         raise ValueError('perf matrix requires the reviewed four-hour window')
@@ -608,14 +678,59 @@ def two_tier_spec():
     return {**copy.deepcopy(TWO_TIER_SPEC), 'reservation_hours': TWO_TIER_WINDOW_HOURS}
 
 
+def native_twin_spec():
+    """The submitted native twin: the reviewed native matrix plus its window."""
+    return {**copy.deepcopy(NATIVE_TWIN_SPEC), 'reservation_hours': NATIVE_TWIN_WINDOW_HOURS}
+
+
 def perf_spec():
     """The submitted perf specification: the reviewed cells plus their window."""
     return {**copy.deepcopy(PERF_SPEC), 'reservation_hours': PERF_WINDOW_HOURS}
 
 
+def admit_planned_cap(spec, machine, *, value=None,
+                      watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD):
+    """The campaign-cap gate of a plan; the native twin carries its five-owner twin.
+
+    The native campaign is bought beside the five-owner fleet it mirrors, so
+    both reservations must fit the cap together. Any other plan reserves only
+    its own fleet.
+    """
+    if type(watch_stop_usd) not in (int, float) or watch_stop_usd < 0:
+        raise ValueError('watch_stop_usd must be a nonnegative USD amount')
+    ceilings = [reservation_quote(spec, machine)[2]]
+    if isinstance(spec, dict) and spec.get('native_twin') is not None:
+        ceilings.insert(0, reservation_quote(two_tier_spec(), machine)[2])
+    campaign = gcp_budget._campaign(value if value is not None else gcp_budget.load())
+    spent = gcp_budget._cents(campaign['spent_usd'])
+    cap = gcp_budget._cents(campaign['cap_usd'])
+    stop = gcp_budget._cents(watch_stop_usd)
+    limit = min(cap, stop)
+    total = spent + sum(ceilings)
+    line = ' + '.join(f'{cents / 100:.2f}' for cents in (spent, *ceilings))
+    line += f' = {total / 100:.2f} <= {limit / 100:.2f}'
+    if total > limit:
+        raise ValueError(
+            f'campaign cap: {line} exceeds ${limit / 100:.2f} '
+            f'(cap ${cap / 100:.2f}, watch stop ${stop / 100:.2f})')
+    return {'spent_cents': spent, 'ceiling_cents': ceilings[-1],
+            'ceilings_cents': ceilings, 'total_cents': total,
+            'cap_cents': cap, 'watch_stop_cents': stop, 'limit_cents': limit,
+            'line': line}
+
+
+def _window_quote(jobs, duration, cell_minutes, fleet_minutes):
+    """The reviewed per-cell time model and the window's spare minutes."""
+    minutes = round(len(jobs) * cell_minutes + fleet_minutes, 1)
+    spare = round(duration / 60 - minutes, 1)
+    return minutes, spare
+
+
 def dry_run(spec=None, *, machine='z4m-highmem-16'):
     """Plan a reviewed matrix without any cloud client, allocation or write."""
     submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
+    if isinstance(submitted, dict) and submitted.get('native_twin') is not None:
+        return native_twin_dry_run(submitted, machine)
     perf = submitted.get('perf_variant') == PERF_SPEC['perf_variant']
     hours = PERF_WINDOW_HOURS if perf else TWO_TIER_WINDOW_HOURS
     jobs = _reviewed_jobs(submitted)
@@ -623,10 +738,13 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
     if duration != hours * 3600:
         raise ValueError('reviewed reservation window changed')
     if perf:
-        minutes = round(len(jobs) * PERF_CELL_MINUTES + PERF_FLEET_MINUTES
-                        + PERF_DIAGNOSTIC_MINUTES, 1)
+        minutes, spare = _window_quote(jobs, duration, PERF_CELL_MINUTES,
+                                       PERF_FLEET_MINUTES + PERF_DIAGNOSTIC_MINUTES)
     else:
-        minutes = round(len(jobs) * TWO_TIER_CELL_MINUTES + TWO_TIER_FLEET_MINUTES, 1)
+        minutes, spare = _window_quote(jobs, duration, TWO_TIER_CELL_MINUTES,
+                                       TWO_TIER_FLEET_MINUTES)
+        if spare < TWO_TIER_MARGIN_MINUTES:
+            raise ValueError('reviewed cell count does not fit the reservation window with margin')
     if minutes > duration / 60:
         raise ValueError('reviewed cell count does not fit the reservation window')
     return {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
@@ -634,7 +752,29 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
             'matrix_sha256': _digest(_json(jobs)),
             'reservation_hours': duration / 3600, 'reservation_seconds': duration,
             'compute_cents': compute, 'ceiling_cents': ceiling,
-            'modeled_minutes': minutes, 'campaign': admit_campaign_cap(ceiling)}
+            'modeled_minutes': minutes, 'spare_minutes': spare,
+            'campaign': admit_planned_cap(submitted, machine)}
+
+
+def native_twin_dry_run(submitted, machine):
+    """Plan the native twin: 68 native cells on one host with the combined gate."""
+    jobs = _reviewed_jobs(submitted)
+    duration, compute, ceiling = reservation_quote(submitted, machine)
+    if duration != NATIVE_TWIN_WINDOW_HOURS * 3600:
+        raise ValueError('native twin reservation window changed')
+    minutes, spare = _window_quote(jobs, duration, NATIVE_TWIN_CELL_MINUTES,
+                                   NATIVE_TWIN_FLEET_MINUTES)
+    if spare < NATIVE_TWIN_MARGIN_MINUTES:
+        raise ValueError('native twin time model lacks the reviewed window margin')
+    plan = {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
+            'topology': submitted['topology'],
+            'spec_sha256': _digest(_json(submitted)),
+            'matrix_sha256': _digest(_json(jobs)),
+            'reservation_hours': duration / 3600, 'reservation_seconds': duration,
+            'compute_cents': compute, 'ceiling_cents': ceiling,
+            'modeled_minutes': minutes, 'spare_minutes': spare,
+            'campaign': admit_planned_cap(submitted, machine)}
+    return plan
 
 
 def main(argv=None):
@@ -645,10 +785,16 @@ def main(argv=None):
                         help='print the reviewed cells, window and ceiling')
     parser.add_argument('--perf', action='store_true',
                         help='plan the performance-plan matrix instead of the five-owner matrix')
+    parser.add_argument('--native-twin', action='store_true',
+                        help='plan the native single-host twin of the five-owner matrix')
     args = parser.parse_args(argv)
     if not args.dry_run:
         parser.error('the manual campaign only offers an offline --dry-run plan here')
-    print(json.dumps(dry_run(perf_spec() if args.perf else None), indent=2, sort_keys=True))
+    if args.perf and args.native_twin:
+        parser.error('choose one of --perf and --native-twin')
+    print(json.dumps(dry_run(native_twin_spec() if args.native_twin
+                             else perf_spec() if args.perf else None),
+                     indent=2, sort_keys=True))
     return 0
 
 
@@ -1661,7 +1807,13 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         seconds=QUALIFICATION_SECONDS if qualification_only else None)
     # Campaign cap and watch stop, before any output directory, lease or
     # reservation exists; the wrapper refuses earlier with the same function.
-    admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd)
+    # The native twin is bought beside the five-owner fleet it mirrors.
+    if spec.get('native_twin') is not None:
+        admit_planned_cap(spec, config['machine_type'], watch_stop_usd=watch_stop_usd)
+        if host_count == 1:
+            raise ValueError(SINGLE_HOST_CLOUD_BLOCKER)
+    else:
+        admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd)
     weekly_limit = json.loads(Path(__file__).with_name('budget.json').read_text()).get('weekly_limit_cents')
     if type(weekly_limit) is not int or weekly_limit <= 0:
         raise ValueError('budget.json requires a positive integer weekly_limit_cents')

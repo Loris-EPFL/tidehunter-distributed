@@ -147,8 +147,14 @@ def main():
     parser.add_argument('--generate', action='store_true', help='create a new order file without overwriting')
     parser.add_argument('--selection', choices=cloud_campaign.FOCUSED_SELECTIONS,
                         help='use a reviewed focused matrix instead of the original campaign')
+    parser.add_argument('--spec', type=Path,
+                        help='use a reviewed matrix specification file, for example the native twin')
     args = parser.parse_args()
-    if args.selection is None:
+    if args.selection is not None and args.spec is not None:
+        parser.error('choose one of --selection and --spec')
+    if args.spec is not None:
+        jobs = manual_campaign._reviewed_jobs(json.loads(args.spec.read_text()))
+    elif args.selection is None:
         spec = {key: value for key, value in manual_campaign.REVIEWED_SPEC.items() if key != 'suite'}
         jobs = cloud_campaign.make_matrix(spec)
     else:

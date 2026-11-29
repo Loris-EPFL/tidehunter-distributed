@@ -1454,5 +1454,41 @@ class PerfRehearsalSpecTest(unittest.TestCase):
                          manual_campaign.PERF_MATRIX_SHA256)
 
 
+class NativeTwinRehearsalTest(unittest.TestCase):
+    """The twin is rehearsed on the local perf-lab path, not the owner fleet."""
+
+    def test_the_owner_rehearsal_refuses_the_native_twin(self):
+        import manual_campaign
+        with tempfile.TemporaryDirectory() as root:
+            args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
+                             binary=Path(sys.executable), libs=Path(sys.executable).parent,
+                             work=Path(root), tag="t1")
+            with mock.patch.object(rehearse_kv, "catalogue_spec",
+                                   return_value=manual_campaign.native_twin_spec()):
+                with self.assertRaisesRegex(rehearse_kv.RehearsalError, "local_dry_run.py"):
+                    rehearse_kv.load_cells(args, "t1")
+
+    def test_the_catalogue_keeps_native_cells_native(self):
+        import manual_campaign
+        jobs = rehearse_kv.catalogue_jobs(
+            rehearse_kv.generation_spec(manual_campaign.native_twin_spec()))
+        self.assertEqual(len(jobs), manual_campaign.NATIVE_TWIN_CELLS)
+        self.assertEqual({job["backend"] for job in jobs}, {"native"})
+        self.assertEqual(manual_campaign._digest(manual_campaign._json(jobs)),
+                         manual_campaign.NATIVE_TWIN_MATRIX_SHA256)
+
+    def test_the_local_perf_lab_orders_every_native_cell(self):
+        import local_dry_run
+        import manual_campaign
+        import risk_order
+        spec = manual_campaign.native_twin_spec()
+        jobs = manual_campaign._reviewed_jobs(spec)
+        order = risk_order.generate_order(jobs)
+        self.assertEqual(order["planned_cases"], manual_campaign.NATIVE_TWIN_CELLS)
+        self.assertTrue(risk_order.validate_order(jobs, order))
+        self.assertEqual([job["case_id"] for job in local_dry_run.ordered_jobs(spec, order)],
+                         order["case_ids"])
+
+
 if __name__ == "__main__":
     unittest.main()

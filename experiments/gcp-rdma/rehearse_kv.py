@@ -2123,6 +2123,14 @@ def normalise_spec(spec):
 
 def load_cells(args, tag):
     raw = catalogue_spec(args)
+    if raw.get("mode") == "native-twin":
+        # The twin has no owners: its client runs in process on one host. This
+        # driver owns a five-owner live fleet and a live pair qualification, so
+        # it cannot run that topology. The local perf-lab driver can.
+        raise RehearsalError(
+            "the native twin runs in one process on one host; this driver owns a "
+            "five-owner live fleet. Rehearse it with local_dry_run.py and an order "
+            "from risk_order.py --spec")
     if args.jobs is not None:
         payload = json.loads(Path(args.jobs).read_text())
         jobs = payload.get("jobs") if isinstance(payload, dict) else payload

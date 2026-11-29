@@ -107,6 +107,51 @@ class CellDimensionTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 campaign.make_matrix(spec(**overrides))
 
+    def test_headline_repeats_append_without_moving_the_r0_cells(self):
+        base = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                         cohorts=["primary_rf1", "cold_os_cache"]))
+        selector = {"profiles": ["read-concurrent", "write-concurrent"],
+                    "value_size": 8192, "concurrency": 16, "repeats": [1, 2]}
+        jobs = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                         cohorts=["primary_rf1", "cold_os_cache"],
+                                         headline_repeats=selector))
+        self.assertEqual(len(base), 60)
+        self.assertEqual(len(jobs), 68)
+        self.assertEqual(jobs[:60], base)
+        self.assertEqual({job["repeat"] for job in jobs[60:]}, {1, 2})
+        self.assertEqual(len({job["case_id"] for job in jobs}), 68)
+        for job in jobs[60:]:
+            source = next(other for other in base
+                          if other["profile"] == job["profile"]
+                          and other["value_size"] == job["value_size"]
+                          and other["durability_tier"] == job["durability_tier"])
+            self.assertEqual(job["case_id"],
+                             source["case_id"].replace("-r0", f"-r{job['repeat']}", 1))
+
+    def test_headline_repeats_require_an_exact_r0_selection(self):
+        cases = (
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "repeats": [0]},
+            {"profiles": ["unknown"], "value_size": 8192,
+             "concurrency": 16, "repeats": [1]},
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "repeats": [1, 1]},
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16},
+        )
+        for selector in cases:
+            with self.subTest(selector=selector), self.assertRaises(ValueError):
+                campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                          cohorts=["primary_rf1", "cold_os_cache"],
+                                          headline_repeats=selector))
+        with self.assertRaises(ValueError):
+            campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                      cohorts=["primary_rf1", "cold_os_cache"],
+                                      max_cases=63,
+                                      headline_repeats={"profiles": ["read-concurrent"],
+                                                        "value_size": 8192,
+                                                        "concurrency": 16, "repeats": [1, 2]}))
+
     def test_legacy_presence_is_labelled_in_the_case_id(self):
         jobs = campaign.make_matrix(spec(tiers=["synchronous"], cohorts=["primary_rf1", "cold_os_cache"],
                                          oracle_presence="legacy"))
