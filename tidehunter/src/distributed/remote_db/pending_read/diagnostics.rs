@@ -78,6 +78,22 @@ read_diagnostics!(
     admission_wakes,
     completion_batches,
     completion_wakes,
+    // Batched reads. `batch_pages` counts a `ReadBatch` that has at least one
+    // member to fetch and `batch_waves` counts one admitted owner request, so
+    // `batch_waves / batch_pages` is the measured waves per page. The per-owner
+    // byte share refuses a reservation only while that owner retains bytes;
+    // every refusal is load, so it is counted separately from a global
+    // shortage.
+    batch_pages,
+    batch_waves,
+    admission_retry_owner_bytes,
+    // Batched decode. A page large enough to be worth one handoff is decoded by
+    // the fixed decode pool; a small page and every point read decode inline on
+    // the caller. `decode_pool_queue_wait_ns` is the sum, over the chunks of
+    // pooled batches, of the wait from submission to a worker starting them.
+    decode_pool_batches,
+    decode_inline_batches,
+    decode_pool_queue_wait_ns,
 );
 impl ReadDiagnostics {
     pub(super) fn inline_complete(&self, elapsed_ns: u64) {
@@ -148,6 +164,7 @@ impl ReadProfileMonitor {
                             | "read_profile_failed_owner_profile_not_applicable"
                             | "read_profile_read_timeouts"
                             | "read_profile_read_retries"
+                            | "read_profile_admission_retry_owner_bytes"
                     )
                 {
                     set(*partition, name, value);

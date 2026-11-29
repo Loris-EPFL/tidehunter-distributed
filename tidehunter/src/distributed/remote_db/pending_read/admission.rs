@@ -1,4 +1,5 @@
-//! Coordinator admission credit: one lock-free request and byte budget.
+//! Coordinator admission credit: one lock-free request and byte budget with a
+//! per-owner byte share.
 //!
 //! Design order: lock-free at a proven hot spot. The 2-owner campaign measured
 //! the global `retained` mutex and its per-completion `notify_all` as the
@@ -6,33 +7,55 @@
 //! by compare-and-exchange and a caller parks only while the pair is
 //! exhausted.
 //!
+//! The global byte cap stays the hard cap of coordinator read memory. The
+//! per-owner share is a fairness reservation on top of it: a page wave of one
+//! owner is admitted while that owner's own charge stays inside its share, so
+//! the bytes retained by other owners cannot split it into more waves. An
+//! owner that retains nothing may take up to the whole remaining global
+//! budget, so one page wider than the share still goes in one wave when the
+//! global budget allows it.
+//!
 //! Invariants:
 //! 1. `requests` never exceeds its limit and `bytes` never exceeds its limit.
 //!    Both are reserved against the limit and released by the last owner of
 //!    one `Credit`. A release below zero is accounting drift and fails closed.
-//! 2. A release adds to `generation` before it reads `waiters`, and a waiter
+//! 2. The sum of `owner_bytes` never exceeds `bytes`: an owner charge is taken
+//!    only after the global charge that it is part of, and released before it.
+//!    The sum may be smaller, because a reservation without an owner (the
+//!    caller-inline route) charges only the global pair.
+//! 3. An owner charge is admitted when its own share has room, or when that
+//!    owner holds nothing and the global charge succeeded. The second clause is
+//!    the progress rule: the global cap already bounds it, so it can never
+//!    overrun the hard cap.
+//! 4. A release adds to `generation` before it reads `waiters`, and a waiter
 //!    registers in `waiters` before it reads `generation`. This is a
 //!    store-then-load pattern on both sides (Dekker), so every one of those
 //!    four accesses is `SeqCst`: the two stores and two loads form one total
 //!    order, and at least one side observes the other. Weaker orderings let
 //!    both sides miss each other and strand a parked reader.
-//! 3. A waiter parks only while its observed generation is current.
-//! 4. A poisoned or closed authority wakes every registered waiter.
+//! 5. A waiter parks only while its observed generation is current.
+//! 6. A poisoned or closed authority wakes every registered waiter.
 use super::*;
 
-/// Bounded compare-and-exchange attempts for one pair reservation. A retry
-/// loses only a race with another reservation, so the bound keeps one call
-/// inside the caller's deadline. Exhausting it is backpressure, not failure.
+/// Bounded compare-and-exchange attempts for one reservation: the global pair
+/// and, when named, the owner's byte counter. A retry loses only a race with
+/// another reservation, so the bound keeps one call inside the caller's
+/// deadline. Exhausting it is backpressure, not failure.
 const MAX_RESERVE_ATTEMPTS: usize = 64;
 
-/// The one global read memory and request budget.
+/// The one global read memory and request budget, plus one byte counter per
+/// owner.
 ///
-/// The budget stays global whatever the owner count: it charges coordinator
-/// memory, not per-owner work. Owners get their own flight registries and
-/// submission handles, never their own byte budget.
+/// The global budget stays global whatever the owner count: it charges
+/// coordinator memory, not per-owner work. The owner counters are the fairness
+/// reservation that keeps one page wave from being split by others' retained
+/// bytes.
 pub(super) struct Admission {
     requests: AtomicUsize,
     bytes: AtomicUsize,
+    /// Byte charge held per owner, indexed by the owner's node index. A
+    /// reservation without an owner never touches these.
+    owner_bytes: Box<[AtomicUsize]>,
     /// Registered waiters. A producer locks `park` and wakes only when this is
     /// nonzero.
     waiters: AtomicUsize,
@@ -46,11 +69,25 @@ pub(super) struct Admission {
     changed: parking_lot::Condvar,
 }
 
+/// Why a reservation was refused.
+///
+/// Both classes are load, not failure: the caller retries against its own
+/// deadline. They are counted apart because a global shortage is real total
+/// pressure while an owner refusal is a larger wave than that owner's share.
+#[derive(Debug)]
+pub(super) enum ReserveRefusal {
+    /// The global byte cap or the request cap refused the reservation.
+    Global,
+    /// The owner's own share refused it while that owner retained bytes.
+    Owner,
+}
+
 impl Admission {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(owners: usize) -> Self {
         Self {
             requests: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
+            owner_bytes: (0..owners.max(1)).map(|_| AtomicUsize::new(0)).collect(),
             waiters: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             park: Mutex::new(()),
@@ -58,47 +95,81 @@ impl Admission {
         }
     }
 
-    /// Reserve `requests` request credits and `bytes` bytes together.
+    /// Reserve `requests` request credits and `bytes` bytes together, and
+    /// attribute the bytes to `owner` when one is named.
     ///
-    /// Returns false when the pair does not fit now. A false result is real
-    /// load: the counters were checked against their limits, not a snapshot.
+    /// Returns the refusal class when the reservation does not fit now. A
+    /// refusal is real load: the counters were checked against their limits,
+    /// not a snapshot.
     fn try_reserve(
         &self,
         requests: usize,
         bytes: usize,
         max_requests: usize,
         max_bytes: usize,
-    ) -> bool {
+        owner: Option<usize>,
+    ) -> Result<(), ReserveRefusal> {
         if requests > max_requests || bytes > max_bytes {
-            return false;
+            return Err(ReserveRefusal::Global);
         }
-        // Reserve the byte budget first. It is the larger shared limit, so a
-        // refused byte reservation holds no request credit to roll back.
+        // Reserve the global byte budget first. It is the larger shared limit,
+        // so a refused byte reservation holds no request credit to roll back.
         // SeqCst: the test-only admission pause sets `admission_paused` and
         // then reads both counters; one side of that handshake must observe
         // the other, and only a total order over the flag and the counters
         // gives that on every architecture.
         if !cas_add(&self.bytes, bytes, max_bytes) {
-            return false;
+            return Err(ReserveRefusal::Global);
+        }
+        if let Some(owner) = owner {
+            let Some(counter) = self.owner_bytes.get(owner) else {
+                // Cannot occur: `owners` is the endpoint count and a node
+                // index comes from the endpoint lookup. Refuse rather than
+                // index, because a panic here would take down a caller with
+                // live credits.
+                let _ = subtract(&self.bytes, bytes);
+                return Err(ReserveRefusal::Global);
+            };
+            if !cas_add_owner(counter, bytes, max_bytes / self.owner_bytes.len()) {
+                // Return the global reservation without a wake. This request
+                // published no availability, so no waiter made progress.
+                let _ = subtract(&self.bytes, bytes);
+                return Err(ReserveRefusal::Owner);
+            }
         }
         if !cas_add(&self.requests, requests, max_requests) {
-            // Return the byte reservation without a wake. This reservation
-            // never published availability, so no waiter made progress; a
-            // wake here would make the refusing caller retry at once.
+            if let Some(owner) = owner
+                && let Some(counter) = self.owner_bytes.get(owner)
+            {
+                let _ = subtract(counter, bytes);
+            }
             let _ = subtract(&self.bytes, bytes);
-            return false;
+            return Err(ReserveRefusal::Global);
         }
-        true
+        Ok(())
     }
 
-    /// Subtract a released pair. False means accounting drift: one counter
-    /// would have gone below zero.
-    fn subtract(&self, requests: usize, bytes: usize) -> bool {
+    /// Subtract a released pair and its owner attribution. False means
+    /// accounting drift: one counter would have gone below zero.
+    fn subtract(&self, requests: usize, bytes: usize, owner: Option<usize>) -> bool {
         // AcqRel: the release must be visible to `ensure_idle` and to the
         // pause handshake that read the counters with Acquire.
+        let owner_ok = match owner.and_then(|owner| self.owner_bytes.get(owner)) {
+            // Release the owner charge before the global charge it is part of,
+            // so the sum of owner charges never exceeds the global charge.
+            Some(counter) => subtract(counter, bytes),
+            None => true,
+        };
         let bytes_ok = subtract(&self.bytes, bytes);
         let requests_ok = subtract(&self.requests, requests);
-        bytes_ok && requests_ok
+        owner_ok && bytes_ok && requests_ok
+    }
+
+    /// Bytes charged to `owner` now. Acquire pairs with the release.
+    fn retained_owner_bytes(&self, owner: usize) -> usize {
+        self.owner_bytes
+            .get(owner)
+            .map_or(0, |counter| counter.load(Ordering::Acquire))
     }
 
     /// Publish admission progress and wake registered waiters.
@@ -158,6 +229,9 @@ pub(super) struct Credit {
     pub(super) state: Arc<State>,
     pub(super) bytes: usize,
     pub(super) requests: usize,
+    /// Owner attributed by a lane or batch reservation; `None` for the
+    /// caller-inline route, which charges only the global pair.
+    owner: Option<usize>,
 }
 
 /// A reserved pair that has not been published as an admission yet.
@@ -170,6 +244,7 @@ pub(super) struct Reservation {
     state: Arc<State>,
     requests: usize,
     bytes: usize,
+    owner: Option<usize>,
     committed: bool,
 }
 
@@ -181,6 +256,7 @@ impl Reservation {
             state: Arc::clone(&self.state),
             requests: self.requests,
             bytes: self.bytes,
+            owner: self.owner,
         })
     }
 }
@@ -190,7 +266,11 @@ impl Drop for Reservation {
         if self.committed {
             return;
         }
-        if !self.state.admission.subtract(self.requests, self.bytes) {
+        if !self
+            .state
+            .admission
+            .subtract(self.requests, self.bytes, self.owner)
+        {
             self.state
                 .fail_accounting_drift("read admission credit refunded below zero");
         }
@@ -199,7 +279,11 @@ impl Drop for Reservation {
 
 impl Drop for Credit {
     fn drop(&mut self) {
-        if !self.state.admission.subtract(self.requests, self.bytes) {
+        if !self
+            .state
+            .admission
+            .subtract(self.requests, self.bytes, self.owner)
+        {
             self.state
                 .fail_accounting_drift("read admission credit released below zero");
         }
@@ -242,6 +326,34 @@ fn subtract(counter: &AtomicUsize, amount: usize) -> bool {
         .is_ok()
 }
 
+/// Add `amount` to one owner's byte counter.
+///
+/// An owner that holds nothing may take up to the whole remaining global
+/// budget (the progress rule), because the global reservation already checked
+/// that budget. An owner that holds bytes is limited to its share.
+fn cas_add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
+    if amount == 0 {
+        return true;
+    }
+    let mut current = counter.load(Ordering::Relaxed);
+    for _ in 0..MAX_RESERVE_ATTEMPTS {
+        let limit = if current == 0 { usize::MAX } else { share };
+        let Some(next) = current.checked_add(amount) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        // SeqCst: the owner counter takes part in the same admission handshake
+        // as the global pair, so a pause that reads the counters observes it.
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
 impl State {
     /// Reserve one request credit and its byte charge together.
     ///
@@ -255,16 +367,41 @@ impl State {
         max_requests: usize,
         max_bytes: usize,
     ) -> Option<Reservation> {
-        if !self
-            .admission
-            .try_reserve(requests, bytes, max_requests, max_bytes)
-        {
-            return None;
-        }
-        Some(Reservation {
+        self.try_reserve(None, requests, bytes, max_requests, max_bytes)
+            .ok()
+    }
+
+    /// Reserve a pair and attribute its bytes to `owner`.
+    ///
+    /// The lane and batch submission path names its owner, so a page wave is
+    /// charged to the owner's share. The caller-inline route reserves without
+    /// an owner and charges the global pair only.
+    pub(super) fn reserve_for_owner(
+        self: &Arc<Self>,
+        owner: usize,
+        requests: usize,
+        bytes: usize,
+        max_requests: usize,
+        max_bytes: usize,
+    ) -> Result<Reservation, ReserveRefusal> {
+        self.try_reserve(Some(owner), requests, bytes, max_requests, max_bytes)
+    }
+
+    fn try_reserve(
+        self: &Arc<Self>,
+        owner: Option<usize>,
+        requests: usize,
+        bytes: usize,
+        max_requests: usize,
+        max_bytes: usize,
+    ) -> Result<Reservation, ReserveRefusal> {
+        self.admission
+            .try_reserve(requests, bytes, max_requests, max_bytes, owner)?;
+        Ok(Reservation {
             state: Arc::clone(self),
             requests,
             bytes,
+            owner,
             committed: false,
         })
     }
@@ -299,6 +436,18 @@ impl State {
     /// Byte charges reserved now. Acquire pairs with the release.
     pub(super) fn retained_bytes(&self) -> usize {
         self.admission.bytes.load(Ordering::Acquire)
+    }
+
+    /// Bytes charged to `owner` now. Acquire pairs with the release.
+    pub(super) fn retained_owner_bytes(&self, owner: usize) -> usize {
+        self.admission.retained_owner_bytes(owner)
+    }
+
+    /// Byte share of one owner: the global cap divided by the owner count,
+    /// rounded down. It is a fairness reservation, not a cap of its own; the
+    /// global cap remains the hard limit.
+    pub(super) fn owner_byte_share(&self, max_bytes: usize) -> usize {
+        max_bytes / self.admission.owner_bytes.len()
     }
 
     /// Both reserved counts with SeqCst loads, for the admission-pause

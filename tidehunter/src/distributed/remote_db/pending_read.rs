@@ -25,6 +25,7 @@ mod admission;
 // the one global budget.
 use self::admission::Admission;
 use self::admission::Credit;
+use self::admission::ReserveRefusal;
 mod live_inline;
 mod live_lane;
 mod read_trace;
@@ -72,11 +73,20 @@ struct FlightRegistry {
     free: Vec<usize>,
     next_slot: usize,
     hasher: std::collections::hash_map::RandomState,
+    /// Test-only: members coalesced through the hash index instead of the
+    /// scan, so a test can prove which side of the threshold ran.
+    #[cfg(test)]
+    indexed_coalesced: usize,
 }
 
 impl FlightRegistry {
     const ENTRY_BYTES: usize =
         std::mem::size_of::<Option<FlightIndexEntry>>() + 3 * std::mem::size_of::<usize>(); // free stack and two buckets
+
+    /// Members at or below which duplicate coalescing scans the distinct
+    /// prefix. The scan is cheaper than a preallocated hash index for a short
+    /// request, and a request holds at most [`MAX_REQUEST_MEMBERS`].
+    const SMALL_REQUEST_MEMBERS: usize = 32;
 
     fn new(base: usize, slots: usize, capacity: usize) -> Self {
         Self {
@@ -88,6 +98,8 @@ impl FlightRegistry {
             free: (0..capacity).rev().collect(),
             next_slot: 0,
             hasher: std::collections::hash_map::RandomState::new(),
+            #[cfg(test)]
+            indexed_coalesced: 0,
         }
     }
 
@@ -249,6 +261,10 @@ impl FlightRegistry {
     }
 }
 
+/// Most members one owner request may carry. A page is split into waves of at
+/// most this many members.
+const MAX_REQUEST_MEMBERS: usize = 256;
+
 const BACKPRESSURE: &str = "remote read admission is full";
 const BYTE_BUDGET: &str = "request exceeds pending read byte budget";
 const MIN_MEMBER_BYTES: usize = 3 * 256
@@ -350,6 +366,15 @@ impl ReadBatch {
             }
             planned.push_back((node, members));
         }
+        // A page with no member to fetch (all cache hits or all absent) costs
+        // no owner read; only a page with work counts toward waves per page.
+        if !planned.is_empty() {
+            service
+                .state
+                .diagnostics
+                .batch_pages
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Self {
             values,
             reads: VecDeque::new(),
@@ -396,14 +421,13 @@ impl ReadBatch {
         let mut skipped = 0;
         while skipped < self.groups.len() {
             let (node, group) = self.groups.front_mut().expect("nonempty groups");
-            // A snapshot only: `submit_until_planned` reserves the real pair
-            // and may still refuse this wave.
-            let available = service
-                .max_bytes()
-                .saturating_sub(service.state.retained_bytes());
+            // The owner's remaining share, or the whole global remainder when
+            // it retains nothing. A snapshot only: `submit_until_planned`
+            // reserves the real pair and may still refuse this wave.
+            let available = service.available_wave_bytes(*node);
             let mut bytes = 512usize;
             let mut count = 0;
-            for member in group.iter().take(256) {
+            for member in group.iter().take(MAX_REQUEST_MEMBERS) {
                 let charge = member.plan.charge;
                 if charge > available.saturating_sub(bytes) {
                     break;
@@ -462,6 +486,12 @@ impl ReadBatch {
             request.subscribe(signal);
             drop(group.drain(..count));
             skipped = 0;
+            // One admitted owner request is one wave of the page.
+            service
+                .state
+                .diagnostics
+                .batch_waves
+                .fetch_add(1, Ordering::Relaxed);
             self.reads.push_back((slots, request));
             if group.is_empty() {
                 self.groups.pop_front();
@@ -1555,6 +1585,64 @@ impl ReadService {
         LocalDbError::new(BACKPRESSURE)
     }
 
+    /// Backpressure from the per-owner byte share, counted on the owner whose
+    /// retained bytes split the wave.
+    fn owner_backpressure(&self, node: usize) -> LocalDbError {
+        self.state
+            .diagnostics
+            .admission_retry_owner_bytes
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some((_, owner)) = self.state.owner_diagnostics.get(node) {
+            owner
+                .admission_retry_owner_bytes
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        LocalDbError::new(BACKPRESSURE)
+    }
+
+    /// Byte charge this owner may take in one wave now.
+    ///
+    /// An owner that retains nothing may use the whole global remainder, so a
+    /// page wider than the share still goes in one wave. Otherwise the wave is
+    /// bounded by the owner's remaining share and by the global remainder.
+    fn available_wave_bytes(&self, node: usize) -> usize {
+        let max_bytes = self.max_bytes();
+        let global = max_bytes.saturating_sub(self.state.retained_bytes());
+        let owner = self.state.retained_owner_bytes(node);
+        if owner == 0 {
+            global
+        } else {
+            self.state
+                .owner_byte_share(max_bytes)
+                .saturating_sub(owner)
+                .min(global)
+        }
+    }
+
+    /// One batched page decoded by the fixed decode pool.
+    pub(crate) fn note_decode_pool_batch(&self) {
+        self.state
+            .diagnostics
+            .decode_pool_batches
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One batched page decoded inline on the caller.
+    pub(crate) fn note_decode_inline_batch(&self) {
+        self.state
+            .diagnostics
+            .decode_inline_batches
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Queue wait of one pooled batch, summed over its chunks.
+    pub(crate) fn note_decode_pool_wait(&self, nanos: u64) {
+        self.state
+            .diagnostics
+            .decode_pool_queue_wait_ns
+            .fetch_add(nanos, Ordering::Relaxed);
+    }
+
     const FLIGHT_SLOT_BYTES: usize = std::mem::size_of::<Weak<ReadFlight>>()
         + std::mem::size_of::<ReadFlight>()
         + std::mem::size_of::<FlightCompletion>()
@@ -1581,8 +1669,10 @@ impl ReadService {
     ) -> Result<Self, LocalDbError> {
         let owners = config.endpoints.len().max(1);
         // The index and slot allowances divide by owner because each owner
-        // owns its own registry. The byte budget below stays one global
-        // number: it charges coordinator memory, not per-owner work.
+        // owns its own registry. The byte cap below stays one global number:
+        // it charges coordinator memory, not per-owner work. Admission also
+        // keeps one byte counter per owner as a fairness reservation inside
+        // that cap, so one page wave is not split by another owner's charge.
         let index_capacity = config
             .max_pending_read_bytes
             .saturating_sub(std::mem::size_of::<FlightRegistry>() * owners)
@@ -1622,7 +1712,7 @@ impl ReadService {
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
-            admission: Admission::new(),
+            admission: Admission::new(owners),
             admission_paused: AtomicBool::new(false),
             #[cfg(test)]
             admission_wait_pause: Mutex::new(None),
@@ -2115,7 +2205,7 @@ impl ReadService {
         if self.failed() || self.state.stopped.load(Ordering::Acquire) {
             return Err(LocalDbError::new("read authority is poisoned or closed"));
         }
-        if positions.is_empty() || positions.len() > 256 {
+        if positions.is_empty() || positions.len() > MAX_REQUEST_MEMBERS {
             return Err(LocalDbError::new("read request count exceeds bound"));
         }
         // Each member's charge is computed once here, or by the batch that
@@ -2147,26 +2237,51 @@ impl ReadService {
         let mut missing = Vec::new();
         let mut parts: SmallVec<[(Option<Arc<ReadFlight>>, usize); 1]> =
             SmallVec::with_capacity(positions.len());
-        let mut missing_index = (positions.len() > 1).then(HashMap::new);
+        // Duplicate positions of one request coalesce onto one flight member,
+        // so the owner reads the position once and every slot answers from that
+        // frame. A short request scans its distinct prefix, which stops at the
+        // first differing field. A long request hashes instead: the scan is
+        // quadratic, 32,640 comparisons for a full 256-member wave, while the
+        // index stays linear. The index is preallocated to this wave's member
+        // count with the registry's hasher, so it never grows inside the
+        // admission; it is not retained past the wave, because the pending byte
+        // budget reserves only fixed metadata at open and the per-member charge
+        // already counts three hash buckets per member.
+        let mut dedupe: Option<HashMap<VersionPosition, usize>> = (positions.len()
+            > FlightRegistry::SMALL_REQUEST_MEMBERS)
+            .then(|| HashMap::with_capacity_and_hasher(positions.len(), flights.hasher.clone()));
         for position in positions {
-            let existing = flights.find_lane(node, position);
-            if let Some((flight, slot)) = existing {
+            if let Some((flight, slot)) = flights.find_lane(node, position) {
                 if let Some(trace) = &trace {
                     trace.event_io("coalesced_flight_slot", 0, flight.slot as u64);
                 }
                 parts.push((Some(flight), slot));
-            } else {
-                let slot = if let Some(index) = missing_index.as_mut() {
-                    *index.entry(*position).or_insert_with(|| {
+                continue;
+            }
+            let member = match dedupe.as_mut() {
+                Some(index) => {
+                    let member = missing.len();
+                    let member = *index.entry(*position).or_insert_with(|| {
+                        missing.push(*position);
+                        member
+                    });
+                    #[cfg(test)]
+                    {
+                        flights.indexed_coalesced += 1;
+                    }
+                    member
+                }
+                None => {
+                    let known = missing.iter().position(|known| known == position);
+                    if let Some(member) = known {
+                        member
+                    } else {
                         missing.push(*position);
                         missing.len() - 1
-                    })
-                } else {
-                    missing.push(*position);
-                    0
-                };
-                parts.push((None, slot));
-            }
+                    }
+                }
+            };
+            parts.push((None, member));
         }
         if let Some(trace) = &trace {
             trace.classify_members(
@@ -2238,12 +2353,23 @@ impl ReadService {
             };
             drop(lane_guard);
             // Any refusal below refunds this reservation silently, so it does
-            // not signal progress to the caller that is retrying.
-            let Some(reservation) =
-                self.state
-                    .reserve(new_request, bytes, self.max_requests, self.max_bytes())
-            else {
-                return Err(self.backpressure(&self.state.diagnostics.admission_retry_credit));
+            // not signal progress to the caller that is retrying. The owner
+            // share is charged with the global pair in one step, so a page
+            // wave is not split by another owner's retained bytes.
+            let reservation = match self.state.reserve_for_owner(
+                node,
+                new_request,
+                bytes,
+                self.max_requests,
+                self.max_bytes(),
+            ) {
+                Ok(reservation) => reservation,
+                Err(ReserveRefusal::Owner) => {
+                    return Err(self.owner_backpressure(node));
+                }
+                Err(ReserveRefusal::Global) => {
+                    return Err(self.backpressure(&self.state.diagnostics.admission_retry_credit));
+                }
             };
             // SeqCst: the pause sets its flag and then reads both counters, so
             // one side of this handshake always observes the other.

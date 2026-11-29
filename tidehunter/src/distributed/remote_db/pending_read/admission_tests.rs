@@ -30,7 +30,7 @@ impl State {
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
-            admission: super::admission::Admission::new(),
+            admission: super::admission::Admission::new(owners),
             admission_paused: AtomicBool::new(false),
             admission_wait_pause: Mutex::new(None),
             flight_ready: (0..slots_per_owner * owners)
@@ -516,5 +516,190 @@ fn byte_budget_is_never_over_reserved_under_contention() {
         state.retained_requests(),
         0,
         "every request credit is released"
+    );
+}
+
+/// Two owners against one tight budget: each owner is admitted up to its own
+/// byte share, a share overflow is refused as owner pressure, and the global
+/// cap still refuses every reservation that would exceed it.
+#[test]
+fn an_owner_is_admitted_up_to_its_share_under_one_budget() {
+    const UNIT: usize = 4096;
+    let state = State::for_test(2, 8);
+    let max_requests = 64;
+    let max_bytes = 8 * UNIT;
+    let unit = |units: usize, owner: usize| {
+        state.reserve_for_owner(owner, units, units * UNIT, max_requests, max_bytes)
+    };
+
+    // Owner 0 fills exactly its share of four units.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(unit(1, 0).expect("an owner is admitted up to its share"));
+    }
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        4 * UNIT,
+        "owner 0 holds exactly its share"
+    );
+    assert!(
+        matches!(unit(1, 0), Err(ReserveRefusal::Owner)),
+        "one unit above the owner share is refused as owner pressure"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        4 * UNIT,
+        "the refused owner reservation leaves the global charge unchanged"
+    );
+
+    // Owner 1 has its own share inside the remaining global budget.
+    for _ in 0..3 {
+        held.push(unit(1, 1).expect("owner 1 has its own share"));
+    }
+    assert!(
+        matches!(unit(2, 1), Err(ReserveRefusal::Global)),
+        "a reservation that would exceed the global cap is refused as global pressure"
+    );
+    held.push(unit(1, 1).expect("the last unit fits the share and the cap"));
+    assert_eq!(
+        state.retained_bytes(),
+        max_bytes,
+        "the global cap is exactly reached, never exceeded"
+    );
+    assert!(
+        matches!(unit(1, 0), Err(ReserveRefusal::Global)),
+        "a full global budget refuses even an owner that is under no share pressure"
+    );
+    drop(held);
+    assert_eq!(
+        (state.retained_bytes(), state.retained_requests()),
+        (0, 0),
+        "every credit releases both its owner charge and the global pair"
+    );
+    assert_eq!(
+        (state.retained_owner_bytes(0), state.retained_owner_bytes(1)),
+        (0, 0),
+        "every owner charge is released with its credit"
+    );
+}
+
+/// The progress rule: an owner that holds nothing may take more than its share
+/// in one reservation, bounded by the global cap, so one wide page goes in one
+/// wave. The next reservation for that owner is back under the share rule.
+#[test]
+fn an_empty_owner_may_exceed_its_share_once() {
+    const UNIT: usize = 4096;
+    let state = State::for_test(2, 8);
+    let max_requests = 64;
+    let max_bytes = 8 * UNIT;
+    let wide = state
+        .reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes)
+        .expect("an empty owner may take more than its share");
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        5 * UNIT,
+        "the wide page is charged to its owner"
+    );
+    assert!(
+        matches!(
+            state.reserve_for_owner(0, 1, UNIT, max_requests, max_bytes),
+            Err(ReserveRefusal::Owner)
+        ),
+        "the owner is back under its share rule while it retains bytes"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        5 * UNIT,
+        "the refused reservation holds nothing"
+    );
+    drop(wide);
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        0,
+        "dropping the wide page releases its owner charge"
+    );
+    assert!(
+        state
+            .reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes)
+            .is_ok(),
+        "the progress rule applies again once the owner holds nothing"
+    );
+}
+
+/// Both owners reserve and release concurrently under a tight budget: the
+/// global charge never exceeds the cap and neither owner's charge exceeds its
+/// share. Each thread holds one unit at a time, so the held charge is bounded
+/// by the thread count and the wait for a unit follows observed releases.
+#[test]
+fn two_owners_never_exceed_the_cap_or_their_share() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 64;
+    const UNIT: usize = 4096;
+    const MAX_REQUESTS: usize = 64;
+    const SHARE_UNITS: usize = 4;
+    // A thread that cannot reserve for this many attempts is not waiting on a
+    // release but is starved by an accounting bug.
+    const ATTEMPT_BOUND: usize = 1_000_000;
+    let max_bytes = 2 * SHARE_UNITS * UNIT;
+    let state = State::for_test(2, 8);
+    let observed_bytes = AtomicUsize::new(0);
+    let observed_owner = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let state = &state;
+            let observed_bytes = &observed_bytes;
+            let observed_owner = &observed_owner;
+            scope.spawn(move || {
+                let owner = thread % 2;
+                for round in 0..ROUNDS {
+                    let mut attempts = 0;
+                    let reservation = loop {
+                        match state.reserve_for_owner(owner, 1, UNIT, MAX_REQUESTS, max_bytes) {
+                            Ok(reservation) => break reservation,
+                            Err(_) => {
+                                attempts += 1;
+                                assert!(
+                                    attempts < ATTEMPT_BOUND,
+                                    "thread {thread} round {round} was starved of a released unit"
+                                );
+                                observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                                observed_owner[owner].fetch_max(
+                                    state.retained_owner_bytes(owner),
+                                    Ordering::Relaxed,
+                                );
+                                std::thread::yield_now();
+                            }
+                        }
+                    };
+                    let credit = reservation.into_credit();
+                    observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                    observed_owner[owner]
+                        .fetch_max(state.retained_owner_bytes(owner), Ordering::Relaxed);
+                    drop(credit);
+                }
+            });
+        }
+    });
+    assert!(
+        observed_bytes.load(Ordering::Relaxed) <= max_bytes,
+        "the observed global charge never exceeded the cap"
+    );
+    for (owner, observed) in observed_owner.iter().enumerate() {
+        assert!(
+            observed.load(Ordering::Relaxed) <= SHARE_UNITS * UNIT,
+            "owner {owner} never exceeded its share: {} > {}",
+            observed.load(Ordering::Relaxed),
+            SHARE_UNITS * UNIT
+        );
+    }
+    assert_eq!(
+        state.retained_bytes(),
+        0,
+        "every concurrent credit released its charge"
+    );
+    assert_eq!(
+        (state.retained_owner_bytes(0), state.retained_owner_bytes(1)),
+        (0, 0),
+        "every concurrent credit released its owner charge"
     );
 }
