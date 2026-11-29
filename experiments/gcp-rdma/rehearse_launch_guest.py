@@ -49,8 +49,8 @@ def fleet_members(api):
     # The cloud bootstrap receives its member list in the startup script. The
     # rehearsal lists the admitted fleet instead: one host for the native twin,
     # six for the five-owner campaign, never any other count.
-    if not isinstance(rows, list) or len(rows) not in (1, 6):
-        raise ValueError('the rehearsal fleet must name one or six instances')
+    if not isinstance(rows, list) or len(rows) not in (1, 2, 6):
+        raise ValueError('the rehearsal fleet must name one, two or six instances')
     members = []
     for row in sorted(rows, key=lambda item: item['name']):
         addresses = [nic.get('networkIP') for nic in row.get('networkInterfaces', [])
@@ -115,6 +115,12 @@ def main():
     deadline = gcp_runtime._deadline(identity['deadline_utc'])
     root = Path('/mnt/tidehunter') / identity['run_id']
     root.mkdir(parents=True, exist_ok=True)
+    if identity.get('create_rxe'):
+        import subprocess
+        subprocess.run(['ip', 'addr', 'add', identity['rdma_ip'] + '/24',
+                        'dev', 'eth0'], check=True)
+        subprocess.run(['rdma', 'link', 'add', identity['rdma_device'],
+                        'type', 'rxe', 'netdev', 'eth0'], check=True)
     try:
         prefix = 'runs/' + identity['run_id'] + '/qualification/' + identity['name'] + '/'
         rehearse_guest.wait_gate(store, prefix, identity, deadline)
@@ -131,8 +137,7 @@ def main():
                'members': fleet_members(api),
                'rdma_device': identity['rdma_device'],
                'machine_type': identity['machine_type'],
-               'live_transports': ['rdma'],
-               'rehearsal_live_transports': ['tcp'],
+               'live_transports': identity.get('rehearsal_live_transports', ['rdma']),
                'qualification_profile': 'full'}
         # The production bootstrap runs this exact module in fleet mode after
         # the gate and package install; only systemd-run wraps it there.

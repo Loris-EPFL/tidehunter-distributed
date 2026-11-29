@@ -655,6 +655,12 @@ def admit_nvmet_fix(runtime, host, package):
     candidate = package.get('nvmet_fix')
     rehearsal = runtime.get('rehearsal')
     if rehearsal is not None:
+        import gcp_api
+        if gcp_api.rehearsal_api() is None:
+            # A runtime carrying the rehearsal profile must come from the
+            # explicit local control plane, never from a cloud launch.
+            raise RuntimeSafetyError(
+                'a rehearsal runtime requires ' + gcp_api.REHEARSAL_API)
         # The rehearsal kernel already runs its own patched nvmet build. Record
         # that exact local identity; never load the cloud candidate here.
         srcversion = Path('/sys/module/nvmet/srcversion').read_text().strip()

@@ -2,9 +2,10 @@
 """Assemble the campaign-seal artifact from a completed seal directory.
 
 The artifact root holds SEAL.json and the seal directory. SEAL.json records the
-revision, the package digests, the binary digest and GLIBC ceiling, both matrix
-digests, both gate lines, the workflow identity and a SHA-256 for every file in
-the seal. fetch_seal.py verifies those digests before it trusts the download.
+revision, the package digests, the binary digest and GLIBC ceiling, every
+campaign's matrix digest, spec digest, id digest and gate line, the workflow
+identity and a SHA-256 for every file in the seal. fetch_seal.py verifies those
+digests before it trusts the download.
 
 This command fails when a gate did not pass, so the workflow job fails too.
 """
@@ -20,6 +21,7 @@ from pathlib import Path
 
 KIND = 'campaign-seal-artifact'
 SCHEMA_VERSION = 1
+CAMPAIGNS = ('five-owner', 'perf', 'native-twin')
 
 
 def sha256(path):
@@ -28,6 +30,10 @@ def sha256(path):
         for block in iter(lambda: stream.read(1 << 20), b''):
             digest.update(block)
     return digest.hexdigest()
+
+
+def ids_digest(ids):
+    return hashlib.sha256(json.dumps(ids, sort_keys=True).encode()).hexdigest()
 
 
 def safe_link(root, path):
@@ -102,11 +108,13 @@ def build_record(seal, revision, engine_root, workflow, created_at=None):
               key=lambda value: tuple(int(part) for part in value.split('.')))
     if abi != package['max_glibc'] or abi != '2.34':
         raise ValueError('unexpected runtime GLIBC ceiling: ' + abi)
-    for name in ('five-owner', 'perf'):
+    for name in CAMPAIGNS:
         campaign = manifest['campaigns'][name]
         plan = json.loads(Path(campaign['dry_run_file']).read_text())
         if plan['matrix_sha256'] != campaign['matrix_sha256']:
             raise ValueError('dry run matrix digest differs for ' + name)
+        if ids_digest(plan['ids']) != campaign['ids_sha256']:
+            raise ValueError('dry run id digest differs for ' + name)
         if not campaign.get('gate_line'):
             raise ValueError('missing gate line for ' + name)
         spec = json.loads(Path(campaign['spec_path']).read_text())
@@ -114,7 +122,7 @@ def build_record(seal, revision, engine_root, workflow, created_at=None):
         if hashlib.sha256(canonical).hexdigest() != campaign['spec_sha256']:
             raise ValueError('spec digest differs for ' + name)
     camps = {}
-    for name in ('five-owner', 'perf'):
+    for name in CAMPAIGNS:
         campaign = manifest['campaigns'][name]
         camps[name] = {
             'cell_count': campaign['cell_count'],

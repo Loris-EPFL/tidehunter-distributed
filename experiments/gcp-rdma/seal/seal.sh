@@ -294,9 +294,10 @@ def version_tuple(text):
     return tuple(int(part) for part in text.split('.'))
 
 def gate_line(campaign):
-    return ('$%.2f + $%.2f = $%.2f <= $%.2f (cap $%.2f, watch stop $%.2f)' % (
-        campaign['spent_cents'] / 100, campaign['ceiling_cents'] / 100,
-        campaign['total_cents'] / 100, campaign['limit_cents'] / 100,
+    ceilings = campaign.get('ceilings_cents') or [campaign['ceiling_cents']]
+    plan = ' + '.join('$%.2f' % (cents / 100) for cents in (campaign['spent_cents'], *ceilings))
+    return ('%s = $%.2f <= $%.2f (cap $%.2f, watch stop $%.2f)' % (
+        plan, campaign['total_cents'] / 100, campaign['limit_cents'] / 100,
         campaign['cap_cents'] / 100, campaign['watch_stop_cents'] / 100))
 
 specs = {'five-owner': manual_campaign.two_tier_spec(),

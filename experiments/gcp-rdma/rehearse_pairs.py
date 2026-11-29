@@ -41,11 +41,11 @@ class PairPlan:
         return [{'index': 0, 'name': self.coordinator_name,
                  'id': self.coordinator_id, 'zone': 'us-central1-a',
                  'internal_ip': self.coordinator_ip,
-                 'rdma_ip': self.coordinator_ip},
+                 'rdma_ip': self.subnet.rsplit('.', 1)[0] + '.20'},
                 {'index': 1, 'name': self.owner_name,
                  'id': self.owner_id, 'zone': 'us-central1-a',
                  'internal_ip': self.owner_ip,
-                 'rdma_ip': self.owner_ip}]
+                 'rdma_ip': self.subnet.rsplit('.', 1)[0] + '.21'}]
 
 
 def square(index):
@@ -121,6 +121,30 @@ def check_binding(records, package_manifest):
             raise ValueError('pair evidence binds another package: ' + str(bound))
     return {'manifest_sha256': package_manifest,
             'pairs': len(records)}
+
+
+def assert_native_no_nvmet(spec, jobs, *, configfs=Path('/sys/kernel/config/nvmet')):
+    """Native cells must not mutate nvmet, and must not read its port set.
+
+    A global before/after comparison would race S5 (which legitimately owns
+    nvmet ports) and fails on hosts without configfs. Assert the native path
+    has no nvmet/container/RDMA mutator instead; configfs is never opened.
+    """
+    import inspect
+    import rehearse_kv
+    if spec.get('mode') != 'native-twin':
+        raise ValueError('native guard requires the native-twin specification')
+    if any(backend.startswith('tidehunter_nvme_')
+           for backend in spec.get('backends', [])):
+        raise ValueError('native specification selects an NVMe backend')
+    source = inspect.getsource(rehearse_kv.run_native_cell)
+    for token in ('nvmet', 'configfs', 'rdma link', 'docker run', 'docker('):
+        if token in source:
+            raise ValueError('native cell source carries a mutator: ' + token)
+    if not jobs:
+        raise ValueError('native matrix is empty')
+    return {'nvmet_mutators': 'none', 'configfs_read': False,
+            'configfs_path': str(configfs)}
 
 
 def container_network_argv(plan, role):

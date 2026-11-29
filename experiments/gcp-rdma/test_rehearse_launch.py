@@ -393,5 +393,102 @@ class SealToolingTests(unittest.TestCase):
         self.assertIn("'native-twin': 'native-twin-' + stage_date", seal)
 
 
+class NativeStageTests(unittest.TestCase):
+    def setUp(self):
+        import manual_campaign
+        self.spec = manual_campaign.native_twin_spec()
+        self.jobs = manual_campaign._reviewed_jobs(self.spec)
+
+    def test_native_risk_order_puts_64k_write_and_cold_os_first(self):
+        ordered = rehearse_launch.native_cell_order(self.jobs)
+        self.assertEqual(len(ordered), 68)
+        self.assertEqual(set(ordered), {job['case_id'] for job in self.jobs})
+        by_id = {job['case_id']: job for job in self.jobs}
+        first = by_id[ordered[0]]
+        self.assertEqual((first['profile'], first['value_size'],
+                          first['native_durability']),
+                         ('write-concurrent', 65536, 'value_wal_group_barrier'))
+        cold = [case for case in ordered[1:3]]
+        self.assertEqual({by_id[case]['profile'] for case in cold}, {'cold-os-large'})
+        self.assertTrue(all(by_id[case]['cohort'] == 'cold_os_cache'
+                            for case in ordered[1:3]))
+
+    def test_native_prerequisites_do_not_require_the_five_owner_receipt(self):
+        import rehearse_stages
+        self.assertEqual(rehearse_stages.PREREQUISITES['N1'], ('S1',))
+        self.assertEqual(rehearse_stages.PREREQUISITES['N2'], ('N1',))
+        self.assertEqual(rehearse_stages.PREREQUISITES['N3'], ('N2',))
+
+    def test_stage_receipts_invalidate_dependents(self):
+        import rehearse_stages
+        with tempfile.TemporaryDirectory() as directory:
+            receipts = rehearse_stages.Receipts(Path(directory) / 'stage-receipts.json')
+            n1 = rehearse_stages.digest({'stage': 'N1', 'v': 1})
+            receipts.record('N1', n1, 'passed', {'run_id': 'bench-' + 'a' * 16})
+            self.assertIsNotNone(rehearse_launch._receipt_inputs(directory, 'N1'))
+            self.assertIsNone(rehearse_launch._receipt_inputs(directory, 'N2'))
+            n2 = rehearse_stages.digest({'stage': 'N2', 'n1': n1})
+            receipts.record('N2', n2, 'failed', error='boom')
+            self.assertIsNone(rehearse_launch._receipt_inputs(directory, 'N2'))
+            self.assertFalse(receipts.passed('N2', n2))
+            receipts.record('N2', n2, 'passed', {'output': '/tmp/n2'})
+            self.assertTrue(receipts.passed('N2', n2))
+            self.assertEqual(rehearse_launch._stage_outputs(directory, 'N2'),
+                             {'output': '/tmp/n2'})
+
+    def test_fallback_receipt_is_labelled_unadmitted(self):
+        document = rehearse_launch.native_fallback_receipt(
+            run_id='bench-' + 'a' * 16,
+            base_image=BASE_IMAGE, image_id='900000000000000001',
+            manifest='b' * 64, source_revision='c' * 40,
+            seal='/tmp/seal', reason='no pair evidence')
+        self.assertEqual(document['qualification_profile'], 'rehearsal')
+        self.assertIs(document['admissible_as_cloud_receipt'], False)
+        self.assertIs(document['cloud_receipt'], False)
+        self.assertEqual(document['admission'], 'not_attempted')
+        self.assertEqual(document['runtime_sha256'], 'b' * 64)
+        self.assertEqual(document['evidence'], [])
+        self.assertNotIn('recipes', document)
+
+    def test_fallback_is_pinned_without_image_admission(self):
+        import rehearse_store
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            server = rehearse_store.Server(work / 'store', rehearse_launch.BUCKET,
+                                           host='127.0.0.1', port=0)
+            with server:
+                api = gcp_api.GoogleApi(rehearse_launch.PROJECT,
+                                        token_provider=lambda: 'rehearsal',
+                                        endpoint=f'http://127.0.0.1:{server.port}')
+                store = api.objects(rehearse_launch.BUCKET)
+                receipt = {'manifest_sha256': 'b' * 64,
+                           'source_revision': 'c' * 40, 'abi': {}}
+                result = rehearse_launch.native_image_receipt(
+                    work=work, seal_dir=work / 'seal', receipt=receipt,
+                    run='bench-' + 'a' * 16, base_image=BASE_IMAGE,
+                    image_id='900000000000000001', store=store, api=api,
+                    image_info={})
+                self.assertEqual(result['source'], 'S1-fallback')
+                self.assertFalse(result['admitted'])
+                self.assertFalse(result['admissible_as_cloud_receipt'])
+                self.assertEqual(result['profile'], 'rehearsal')
+                raw = store.get(result['reference']['object'])
+                document = json.loads(raw)
+                self.assertEqual(document['kind'],
+                                 'native-solo-rehearsal-fallback-receipt')
+                self.assertIs(document['admissible_as_cloud_receipt'], False)
+
+    def test_native_no_nvmet_guard_accepts_native_and_rejects_nvme(self):
+        import rehearse_pairs
+        guard = rehearse_pairs.assert_native_no_nvmet(self.spec, self.jobs)
+        self.assertEqual(guard['nvmet_mutators'], 'none')
+        self.assertFalse(guard['configfs_read'])
+        with self.assertRaises(ValueError):
+            rehearse_pairs.assert_native_no_nvmet(
+                {**self.spec, 'backends': ['tidehunter_nvme_rdma']}, self.jobs)
+        with self.assertRaises(ValueError):
+            rehearse_pairs.assert_native_no_nvmet(self.spec, [])
+
+
 if __name__ == '__main__':
     unittest.main()

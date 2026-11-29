@@ -12,8 +12,8 @@ paths to this workstation, and lays the seal out like a local seal:
   <root>/worktrees/<sha>/          clean checkout for manual_campaign.run
 
 The package and every sealed file keep their digests. Only the recorded path
-fields in campaign-manifest.json, package-receipt.json and the two admission
-files change. The launch path then uses the seal unchanged.
+fields in campaign-manifest.json, package-receipt.json and the campaign
+admission files change. The launch path then uses the seal unchanged.
 """
 import argparse
 import hashlib
@@ -27,15 +27,19 @@ from pathlib import Path
 
 SEAL_ROOT = Path(__file__).resolve().parent
 KIND = 'campaign-seal-artifact'
+CAMPAIGNS = ('five-owner', 'perf', 'native-twin')
 REWRITE_FILES = (
     'campaign-manifest.json',
     'package-receipt.json',
     'admission-five-owner.json',
     'admission-perf.json',
+    'admission-native-twin.json',
     'dry-run-five-owner.json',
     'dry-run-perf.json',
+    'dry-run-native-twin.json',
     'campaigns/five-owner/package-root/package-receipt.json',
     'campaigns/perf/package-root/package-receipt.json',
+    'campaigns/native-twin/package-root/package-receipt.json',
 )
 REPO = 'Loris-EPFL/tidehunter-distributed'
 
@@ -151,7 +155,7 @@ def verify_record(seal, record, revision):
     if compiled != package.get('features'):
         raise ValueError('package features differ')
 
-    for name in ('five-owner', 'perf'):
+    for name in CAMPAIGNS:
         campaign = manifest['campaigns'][name]
         recorded = record['campaigns'][name]
         for key in ('matrix_sha256', 'spec_sha256', 'ids_sha256', 'gate_line'):
@@ -201,7 +205,7 @@ def bind_layout(seal, record):
              manifest['directories']['package'], receipt['archive_path']]
     for group in ('package_roots', 'specs', 'dry_runs'):
         paths.extend(manifest['directories'][group].values())
-    for name in ('five-owner', 'perf'):
+    for name in CAMPAIGNS:
         campaign = manifest['campaigns'][name]
         paths.extend([campaign['spec_path'], campaign['package_dir'], campaign['dry_run_file']])
         paths.extend(item['path'] for item in campaign['run_arguments']['wheels'])
@@ -210,17 +214,17 @@ def bind_layout(seal, record):
     for value in paths:
         if not Path(value).exists():
             raise ValueError('rewritten seal path does not exist: ' + value)
-    for name in ('five-owner', 'perf'):
+    for name in CAMPAIGNS:
         campaign = manifest['campaigns'][name]
         if campaign['matrix_sha256'] != record['campaigns'][name]['matrix_sha256']:
             raise ValueError('matrix digest changed while rewriting: ' + name)
         spec = json.loads(Path(campaign['spec_path']).read_text())
         if canonical(spec) != campaign['spec_sha256']:
             raise ValueError('spec digest changed while rewriting: ' + name)
-    for relative in ('admission-five-owner.json', 'admission-perf.json'):
-        admission = json.loads((seal / relative).read_text())
+    for name in CAMPAIGNS:
+        admission = json.loads((seal / ('admission-' + name + '.json')).read_text())
         if not Path(admission['package_dir']).is_dir():
-            raise ValueError('admission package root missing: ' + relative)
+            raise ValueError('admission package root missing: ' + name)
     return manifest
 
 
@@ -249,9 +253,9 @@ print(json.dumps({'package_dir': str(root),
 
 
 def admit_campaigns(seal, worktree, revision):
-    """Run the exact package admission the launch path runs, for both roots."""
+    """Run the exact package admission the launch path runs, for every root."""
     results = {}
-    for name in ('five-owner', 'perf'):
+    for name in CAMPAIGNS:
         root = Path(seal) / 'campaigns' / name / 'package-root'
         process = subprocess.run([sys.executable, '-B', '-c', ADMIT_SCRIPT,
                                   str(worktree), str(root), revision],

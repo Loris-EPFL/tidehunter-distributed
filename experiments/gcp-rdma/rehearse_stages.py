@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 ORDER = ('S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'N1', 'N2', 'N3')
 KERNEL_STAGES = {'S4', 'S5', 'S6'}
 PREREQUISITES = {'S2': ('S1',), 'S3': ('S1',), 'S4': ('S1', 'S3'),
-                 'S5': ('S4',), 'S6': ('S5',), 'N1': ('S1', 'S3'),
+                 'S5': ('S4',), 'S6': ('S5',), 'N1': ('S1',),
                  'N2': ('N1',), 'N3': ('N2',)}
 
 

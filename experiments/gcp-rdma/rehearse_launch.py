@@ -907,6 +907,7 @@ class GuestStarter:
         self.oom = []
         self.names = []
         self.extra_env = {}
+        self.extra_identity = {}
 
     def _container_id(self, name):
         return docker('inspect', '-f', '{{.Id}}', name, check=False).stdout.strip()
@@ -935,7 +936,7 @@ class GuestStarter:
         return self.guest_root / name / 'identity.json'
 
     def start(self, *, index, name, control_ip, rdma_ip, instance_id, owner_nonce,
-              network=None, gateway=None):
+              network=None, gateway=None, rdma_device=None):
         import rehearse_fakes
         directory = self.guest_root / name
         for leaf in ('mnt', 'data', 'units', 'gcp-control', 'kv-control',
@@ -947,7 +948,7 @@ class GuestStarter:
                     'project_id': PROJECT, 'project_number': '514867804006',
                     'bucket': BUCKET, 'service_account': SERVICE_ACCOUNT,
                     'machine_type': MACHINE_TYPE,
-                    'rdma_device': self.args.rdma_device,
+                    'rdma_device': rdma_device or self.args.rdma_device,
                     'nvmet_srcversion': self.nvmet['nvmet_srcversion'],
                     'nvmet_build_id': self.nvmet['nvmet_build_id'],
                     'metadata_ip': metadata_ip,
@@ -961,9 +962,12 @@ class GuestStarter:
         items = {item['key']: item['value'] for item in instance['metadata']['items']}
         identity.update(run_id=items['bench-run'], source_sha256=items['bench-source'],
                         deadline_utc=items['bench-expiry'])
+        identity.update(self.extra_identity)
         path = self.identity_path(name)
         path.write_text(json.dumps(identity, sort_keys=True) + '\n')
         self.metadata.add(metadata_ip, identity)
+        if network:
+            self.metadata.add(control_ip, identity)
         self.addresses.append(metadata_ip)
         fabric = self.seal / 'fabric'
         shim = self.engine / 'experiments/gcp-rdma/rehearse_systemd.py'
@@ -1244,6 +1248,19 @@ def _stage_work(args):
     return work, engine, seal, revision
 
 
+def _receipt_inputs(work, stage):
+    """Digest of an upstream stage's receipt, so a rerun invalidates dependents."""
+    import rehearse_stages
+    path = Path(work) / 'stage-receipts.json'
+    if not path.exists():
+        return None
+    row = json.loads(path.read_text()).get(stage) or {}
+    if row.get('status') != 'passed':
+        return None
+    return rehearse_stages.digest({'inputs': row.get('inputs_digest'),
+                                   'outputs': row.get('outputs') or {}})
+
+
 def stage_inputs(args, work, engine, seal, revision):
     import manual_campaign
 
@@ -1272,6 +1289,24 @@ def stage_inputs(args, work, engine, seal, revision):
         elif stage in ('N1', 'N2', 'N3'):
             base['native_spec'] = manual_campaign._digest(
                 manual_campaign._json(manual_campaign.native_twin_spec()))
+            base['image'] = args.image
+            base['harness_files'] = {
+                name: sha256_file(HERE / name) for name in (
+                    'rehearse_launch.py', 'rehearse_launch_guest.py',
+                    'rehearse_launch_site.py', 'rehearse_kv.py',
+                    'rehearse_pairs.py', 'rehearse_stages.py',
+                    'gcp_qualify_bootstrap.py', 'gcp_image.py')}
+            if (seal / 'package-receipt.json').exists():
+                sealed = json.loads((seal / 'package-receipt.json').read_text())
+                base['seal_manifest'] = sealed.get('manifest_sha256')
+                base['seal_revision'] = sealed.get('source_revision')
+            base['harness_revision'] = git('rev-parse', 'HEAD', cwd=HERE)
+            if stage == 'N1':
+                base['s3'] = _receipt_inputs(work, 'S3')
+            elif stage == 'N2':
+                base['n1'] = _receipt_inputs(work, 'N1')
+            elif stage == 'N3':
+                base['n2'] = _receipt_inputs(work, 'N2')
         return base
     return value
 
@@ -1341,51 +1376,189 @@ def _load_evidence(args):
 
 
 def stage_s2(args, work, engine, seal, revision):
-    """Prepare the five sequential local pair qualifications.
+    """Five sequential local pairs through the real driver admission.
 
-    Execution needs the kernel lock and the root steps below; until they are
-    taken this stage writes the plan and refuses to claim admission. No probe
-    is reduced: each pair runs the real guest pair + live qualification and
-    `_admit_live_pair`, and cleanup/empty check separates consecutive pairs.
+    Each pair runs in its own bridge/netns; RDMA is shared-mode rxe per guest
+    (unique device), pair probes use RDMA, live NVMe-oF uses TCP because
+    nvmet-rdma creates its CM id in init_net. Every pair publishes
+    prepared_live_client and is admitted by _admit_live_pair.
     """
+    import gcp_api
+    import rehearse_fakes
     import rehearse_pairs
+    import rehearse_store
+    import mailbox_exec
+    import manual_campaign
+    import gcp_runtime
     import uuid
-    receipt = json.loads((seal / 'package-receipt.json').read_text())
+    import time
+    seal_dir = work / 'S1' / 'seal'
+    receipt = json.loads((seal_dir / 'package-receipt.json').read_text())
     manifest = receipt['manifest_sha256']
+    ensure_image(HERE.parents[1], args.image)
     run = 'bench-' + uuid.uuid4().hex[:16]
+    deadline = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 7200))
     plans = rehearse_pairs.plan_pairs(run)
-    plan = []
-    for pair in plans:
-        plan.append({
-            'index': pair.index, 'network': pair.network,
-            'subnet': pair.subnet, 'gateway': pair.gateway,
-            'coordinator': {
-                'name': pair.coordinator_name, 'id': pair.coordinator_id,
-                'ip': pair.coordinator_ip,
-                'argv': rehearse_pairs.container_network_argv(pair, 'coordinator')},
-            'owner': {
-                'name': pair.owner_name, 'id': pair.owner_id,
-                'ip': pair.owner_ip,
-                'argv': rehearse_pairs.container_network_argv(pair, 'owner')},
-        })
-    document = {'run_id': run, 'package_manifest': manifest,
-                'pairs': plan, 'root_steps': rehearse_pairs.root_steps(),
-                'probes': ['pair qualification', 'live qualification',
-                           'prepared_live_client', '_admit_live_pair'],
-                'rdma_fallback': ('TCP live probe if rxe cannot be created in '
-                                  'the container network namespace; record the '
-                                  'RDMA gap instead of changing the probe')}
-    path = work / 'S2' / 'pair-plan.json'
+    spec = manual_campaign.m3_spec(1)
+    pair_spec = {**spec, 'backends': ['tidehunter_nvme_tcp']}
+    server = rehearse_store.Server(work / 'S2' / 'store', BUCKET,
+                                   host='0.0.0.0', port=0)
+    server.__enter__()
+    os.environ[gcp_api.REHEARSAL_ENDPOINT] = f'http://127.0.0.1:{server.port}'
+    os.environ['TIDEHUNTER_REHEARSAL_STORE'] = os.environ[gcp_api.REHEARSAL_ENDPOINT]
+    os.environ['REHEARSAL_STORE_PORT'] = str(server.port)
+    shim = rehearse_fakes.gcloud_shim(work / 'S2' / 'bin')
+    os.environ['PATH'] = str(shim) + ':' + os.environ['PATH']
+    store = gcp_api.GoogleApi(PROJECT, token_provider=lambda: 'rehearsal',
+                              endpoint=os.environ['TIDEHUNTER_REHEARSAL_STORE']).objects(BUCKET)
+    admitted = []
+    try:
+        for pair in plans:
+            run_id = 'bench-' + uuid.uuid4().hex[:16]
+            names = [run_id + '-0', run_id + '-1']
+            hosts = [{'index': 0, 'role': 'coordinator', 'name': names[0],
+                      'id': str(9100), 'zone': ZONE,
+                      'internal_ip': pair.coordinator_ip,
+                      'rdma_ip': pair.subnet.rsplit('.', 1)[0] + '.20'},
+                     {'index': 1, 'role': 'owner', 'name': names[1],
+                      'id': str(9101), 'zone': ZONE,
+                      'internal_ip': pair.owner_ip,
+                      'rdma_ip': pair.subnet.rsplit('.', 1)[0] + '.21'}]
+            network = pair.network + '-' + run_id[-8:]
+            docker('network', 'create', network, '--subnet', pair.subnet,
+                   '--gateway', pair.gateway)
+            fake = None
+            control = metadata = guests = None
+            try:
+                ref = {'bucket': BUCKET,
+                       'object': f'runs/{run_id}/qualification/image-receipt.json',
+                       'generation': '1', 'sha256': '0' * 64}
+                config = {'project_id': PROJECT, 'project_number': '514867804006',
+                          'bucket': BUCKET, 'service_account': SERVICE_ACCOUNT,
+                          'machine_type': MACHINE_TYPE, 'idle_stop_seconds': 1800,
+                          'image': f'projects/{PROJECT}/global/images/bench-img-rehearsal',
+                          'image_qualification': ref,
+                          'live_qualification': {
+                              'image': f'projects/{PROJECT}/global/images/bench-img-rehearsal',
+                              'image_qualification': ref,
+                              'pair_hosts': [{key: host[key] for key in
+                                              ('name', 'id', 'zone', 'internal_ip', 'rdma_ip')}
+                                             for host in hosts],
+                              'rdma_device': 'rxe0', 'service_account': SERVICE_ACCOUNT}}
+                state = {'run_id': run_id, 'campaign': 'rehearsal', 'role': 'campaign',
+                         'source_sha256': receipt['source_sha256'], 'deadline': deadline,
+                         'host_count': 2, 'bucket': BUCKET,
+                         'owner_nonce': uuid.uuid4().hex,
+                         'instances': [{'name': host['name'], 'fleet': host}
+                                       for host in hosts],
+                         'workers_released': []}
+                import prepare
+                prepare.ROOT = Path(engine)
+                prepare.cloud_package.ROOT = Path(engine)
+                entries = []
+                for item in sealed_wheels(seal_dir):
+                    key = 'runs/' + run_id + '/preparation/' + Path(item['path']).name
+                    meta = store.upload(key, item['path'],
+                                        content_type='application/octet-stream',
+                                        if_generation_match=0)
+                    entries.append({'path': Path(item['path']).name,
+                                    'sha256': item['sha256'], 'object_key': key,
+                                    'generation': str(meta['generation'])})
+                store.put('runs/' + run_id + '/preparation.json',
+                          json.dumps({'wheels': entries}, sort_keys=True).encode(),
+                          content_type='application/json', if_generation_match=0)
+                package_key = 'runs/' + run_id + '/package.tar'
+                meta = store.upload(package_key, receipt['archive_path'],
+                                    content_type='application/gzip',
+                                    if_generation_match=0)
+                package = dict(receipt, object_key=package_key,
+                               generation=str(meta['generation']))
+                store.put('runs/' + run_id + '/package.json',
+                          gcp_runtime._encode(package),
+                          content_type='application/json', if_generation_match=0)
+                runtime = gcp_runtime.build_runtime_config(
+                    dict(config, run_id=run_id), hosts, package, spec, deadline,
+                    run_id=run_id,
+                    guest_roots=['/mnt/tidehunter-kv-comparison/rehearsal'])
+                runtime['rehearsal'] = {**local_nvmet(),
+                                        'rdma_device': 'rxe0',
+                                        'machine_type': MACHINE_TYPE,
+                                        'owner_nonce': state['owner_nonce']}
+                store.put('runs/' + run_id + '/runtime.json',
+                          gcp_runtime_encode(runtime),
+                          content_type='application/json')
+                gate = mailbox_exec.gate_script(BUCKET, state)
+                for host in hosts:
+                    mailbox_exec.release(store, state, host, gate)
+                guests = GuestStarter(work / 'S2' / 'pairs' / str(pair.index),
+                                      work / 'S2' / 'pairs' / str(pair.index) / 'guests',
+                                      HERE.parents[1], seal_dir, args)
+                guests.extra_identity = {'rehearsal_live_transports': ['tcp'],
+                                         'create_rxe': True}
+                fake = rehearse_fakes.FakeCloud(
+                    start_guest=(lambda **kw: guests.start(
+                        **kw, network=network, gateway=pair.gateway,
+                        rdma_device='rx' + str(pair.index) + str(kw['index']))),
+                    stop_guest=guests.stop,
+                    image=f'projects/{PROJECT}/global/images/bench-img-rehearsal',
+                    image_id=IMAGE_ID, control_base=10, rdma_base=20)
+                fake.third_octet = 10 + pair.index
+                fake.create_policy(run_id + '-placement', '{}', 'us-central1')
+                control = rehearse_fakes.ControlPlane(fake, host='0.0.0.0', port=0)
+                control.__enter__()
+                os.environ[gcp_api.REHEARSAL_API] = control.endpoint
+                os.environ['REHEARSAL_API_PORT'] = str(control.server.server_address[1])
+                metadata = rehearse_fakes.MetadataBridge(pair.gateway)
+                metadata.__enter__()
+                guests.cloud = fake
+                guests.metadata = metadata
+                for host in hosts:
+                    fake.start(index=host['index'], name=host['name'], run_id=run_id,
+                               source=receipt['source_sha256'], deadline=deadline,
+                               owner_nonce=state['owner_nonce'], startup=gate)
+                records = []
+                for host in hosts:
+                    prefix = 'runs/' + run_id + '/qualification/' + host['name'] + '/'
+                    _wait_object(store, prefix + 'preparation.json', time.time() + 1800)
+                    _wait_object(store, prefix + 'diagnostic.json', time.time() + 1800)
+                    records.append(_wait_object(store, prefix + 'diagnostic.json',
+                                                time.time() + 1800))
+                manual_campaign._admit_live_pair(
+                    records, hosts, pair_spec, 'rx' + str(pair.index) + '0', run_id)
+                rehearse_pairs.check_binding(records, manifest)
+                admitted.append({'run_id': run_id, 'pair': pair.index,
+                                 'network': network, 'hosts': [h['name'] for h in hosts],
+                                 'diagnostic': [f'runs/{run_id}/qualification/{h["name"]}/diagnostic.json'
+                                                for h in hosts]})
+            finally:
+                if guests is not None:
+                    for host in hosts:
+                        docker('exec', host['name'], 'rdma', 'link', 'del',
+                               'rx' + str(pair.index) + str(host['index']),
+                               check=False)
+                        guests.stop(name=host['name'])
+                if metadata is not None:
+                    metadata.__exit__(None, None, None)
+                if control is not None:
+                    control.__exit__(None, None, None)
+                docker('network', 'rm', network, check=False)
+                if docker('network', 'inspect', network, check=False).returncode == 0:
+                    raise RehearsalError('pair network was not removed: ' + network)
+    finally:
+        server.__exit__(None, None, None)
+    report = {'run_id': run, 'pairs': admitted, 'package_manifest': manifest,
+              'rdma_netns_mode': 'shared',
+              'rdma_devices': ['rx' + str(p.index) + str(i)
+                               for p in plans for i in (0, 1)],
+              'rdma_live_target_gap': ('nvmet-rdma creates its CM id in init_net; '
+                                       'live NVMe-oF RDMA target was not rehearsed '
+                                       'locally, TCP live proof used')}
+    path = work / 'S2' / 'pair-receipt.json'
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n')
-    return {'prepared': True, 'executed': False, 'run_id': run,
-            'package_manifest': manifest, 'pairs': len(plans),
-            'plan': str(path), 'root_steps': rehearse_pairs.root_steps()}
-
-
-def files_run(evidence):
-    name = sorted(Path(evidence).glob('*-diagnostic.json'))[0].name
-    return name.split('-diagnostic')[0].rsplit('-', 1)[0].removeprefix('bench-')
+    path.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+    return {'report': str(path), 'pairs': len(admitted),
+            'package_manifest': manifest, 'admitted': True,
+            'rdma_netns_mode': 'shared'}
 
 
 def _wait_object(store, key, deadline):
@@ -1550,15 +1723,294 @@ def stage_s3(args, work, engine, seal, revision):
             server.__exit__(None, None, None)
 
 
+def _stage_outputs(work, stage):
+    """The outputs of one passed stage receipt, or an empty mapping."""
+    path = Path(work) / 'stage-receipts.json'
+    if not path.exists():
+        return {}
+    row = json.loads(path.read_text()).get(stage) or {}
+    return row.get('outputs') or {} if row.get('status') == 'passed' else {}
+
+
+def _offline_object(store_dir, key, generation):
+    """Read one generation-pinned object from a stopped rehearsal store."""
+    root = Path(store_dir) / BUCKET
+    index = json.loads((root / 'index.json').read_text())
+    row = (index.get('objects') or {}).get(key)
+    if not isinstance(row, dict) or str(row.get('generation')) != str(generation):
+        raise RehearsalError('staged store has no pinned object: ' + key
+                             + ' generation ' + str(generation))
+    data = (root / 'objects' / row['sha256']).read_bytes()
+    if (len(data) != row.get('size')
+            or hashlib.sha256(data).hexdigest() != row.get('sha256')):
+        raise RehearsalError('staged store object checksum mismatch: ' + key)
+    return data
+
+
+def native_cell_order(jobs):
+    """Risk-first native order: 64 KiB group-barrier write, then cold OS cache."""
+    def rank(job):
+        if (job.get('native_durability') == 'value_wal_group_barrier'
+                and job.get('profile') == 'write-concurrent'
+                and job.get('value_size') == 65536):
+            return 0
+        if job.get('profile') == 'cold-os-large':
+            return 1
+        return 2
+
+    ordered = sorted(jobs, key=rank)
+    original = [job['case_id'] for job in jobs]
+    cases = [job['case_id'] for job in ordered]
+    if len(cases) != len(original) or set(cases) != set(original):
+        raise RehearsalError('native risk order is not a matrix permutation')
+    return cases
+
+
+def native_fallback_receipt(*, run_id, base_image, image_id, manifest,
+                            source_revision, seal, reason):
+    """A pinned, clearly unadmitted receipt reference for the solo native run.
+
+    It is minted only because a one-host fleet cannot produce the two-guest
+    evidence a rehearsal image receipt requires. The document declares the
+    rehearsal profile and that it is never admissible as a cloud receipt; no
+    candidate image admission consumes it.
+    """
+    return {
+        'schema_version': 1,
+        'kind': 'native-solo-rehearsal-fallback-receipt',
+        'qualification_profile': 'rehearsal',
+        'admissible_as_cloud_receipt': False,
+        'cloud_receipt': False,
+        'admission': 'not_attempted',
+        'reason': reason,
+        'minted_for_run': run_id,
+        'image': {'path': base_image, 'id': str(image_id)},
+        'runtime_sha256': manifest,
+        'package_manifest': manifest,
+        'source_revision': source_revision,
+        'seal': str(seal),
+        'evidence': [],
+    }
+
+
+def native_image_receipt(*, work, seal_dir, receipt, run, base_image,
+                         image_id, store, api, image_info):
+    """Bind the S3 five-owner receipt when present; else mint the fallback.
+
+    A passed S3 receipt is re-admitted here against the fake image and the
+    sealed package, with the receipt's own qualification profile. Without it,
+    the fallback document is stored pinned but never passed to admit_image.
+    """
+    import gcp_image
+    outputs = _stage_outputs(work, 'S3')
+    reference = next((outputs[key] for key in
+                      ('image_qualification', 'receipt', 'pinned_receipt')
+                      if isinstance(outputs.get(key), dict)
+                      and set(outputs[key]) == {'bucket', 'object', 'generation', 'sha256'}), None)
+    if reference is not None:
+        store_dir = outputs.get('store') or (Path(work) / 'S3' / 'store')
+        raw = _offline_object(store_dir, reference['object'], reference['generation'])
+        key = 'runs/' + run + '/qualification/image-receipt.json'
+        meta = store.put(key, raw, content_type='application/json', if_generation_match=0)
+        bound = {'bucket': BUCKET, 'object': key,
+                 'generation': str(meta['generation']),
+                 'sha256': hashlib.sha256(raw).hexdigest()}
+        profile = json.loads(raw).get('qualification_profile', 'full')
+        config = {'project_id': PROJECT, 'bucket': BUCKET, 'image': base_image,
+                  'image_qualification': bound,
+                  'service_account': SERVICE_ACCOUNT,
+                  'qualification_profile': profile}
+        qualification = gcp_image.admit_image(api, config, image_info)
+        if (qualification.get('runtime_sha256') != receipt['manifest_sha256']
+                or qualification.get('image') != base_image):
+            raise RehearsalError('the S3 receipt does not bind the sealed package and image')
+        gcp_image.admit_nvme_transports(qualification, ['native'], live=False)
+        gcp_image.admit_abi(qualification, receipt['abi'])
+        return {'source': 'S3', 'admitted': True, 'profile': profile,
+                'reference': bound, 'admissible_as_cloud_receipt': True,
+                'source_reference': reference}
+    reason = ('no passed S3 five-owner receipt on this revision; a one-host '
+              'fleet cannot mint two-guest pair evidence')
+    document = native_fallback_receipt(
+        run_id=run, base_image=base_image, image_id=image_id,
+        manifest=receipt['manifest_sha256'],
+        source_revision=receipt['source_revision'], seal=seal_dir, reason=reason)
+    raw = json.dumps(document, indent=2, sort_keys=True).encode()
+    key = 'runs/' + run + '/qualification/native-rehearsal-receipt.json'
+    meta = store.put(key, raw, content_type='application/json', if_generation_match=0)
+    return {'source': 'S1-fallback', 'admitted': False,
+            'profile': 'rehearsal', 'admissible_as_cloud_receipt': False,
+            'reason': reason,
+            'reference': {'bucket': BUCKET, 'object': key,
+                          'generation': str(meta['generation']),
+                          'sha256': hashlib.sha256(raw).hexdigest()}}
+
+
+def stage_n1(args, work, engine, seal, revision):
+    """One privileged 2 GiB native guest through the real solo bootstrap.
+
+    No kernel lock, no nvmet target, no RDMA device, no pair probe. The guest
+    runs the same fake metadata/control plane and the real
+    `gcp_qualify_bootstrap.guest` solo path. It is left running for N3's
+    teardown; a failure removes it immediately.
+    """
+    import gcp_api
+    import mailbox_exec
+    import manual_campaign
+    import rehearse_fakes
+    import rehearse_pairs
+    import rehearse_store
+    import uuid
+
+    seal_dir = Path(seal)
+    receipt = json.loads((seal_dir / 'package-receipt.json').read_text())
+    if receipt.get('source_revision') != revision:
+        raise RehearsalError('N1 seal revision ' + str(receipt.get('source_revision'))
+                             + ' differs from the staged engine ' + revision)
+    package_root = seal_dir / 'campaigns' / 'native-twin' / 'package-root'
+    spec = manual_campaign.native_twin_spec()
+    if json.loads((package_root / 'spec.json').read_text()) != spec:
+        raise RehearsalError('the native package root names another matrix')
+    if args.cells not in ('all', '68'):
+        raise RehearsalError('the native twin runs the full reviewed 68-cell matrix')
+    jobs = manual_campaign._reviewed_jobs(spec)
+    guard = rehearse_pairs.assert_native_no_nvmet(spec, jobs)
+    ensure_image(HERE.parents[1], args.image)
+
+    run = 'bench-' + uuid.uuid4().hex[:16]
+    base_image = f'projects/{PROJECT}/global/images/bench-img-rehearsal'
+    deadline = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 7200))
+    host = {'index': 0, 'role': 'coordinator', 'name': run + '-0',
+            'id': str(9100), 'zone': ZONE,
+            'internal_ip': '198.18.0.10', 'rdma_ip': '198.19.0.10'}
+    state = {'run_id': run, 'campaign': 'rehearsal', 'role': 'campaign',
+             'source_sha256': receipt['source_sha256'], 'deadline': deadline,
+             'host_count': 1, 'bucket': BUCKET, 'owner_nonce': uuid.uuid4().hex,
+             'instances': [{'name': host['name'], 'fleet': host}],
+             'workers_released': []}
+    config = {'project_id': PROJECT, 'project_number': '514867804006',
+              'bucket': BUCKET, 'service_account': SERVICE_ACCOUNT,
+              'machine_type': MACHINE_TYPE, 'idle_stop_seconds': 1800,
+              'image': base_image}
+    server = control = metadata = None
+    guests = None
+    try:
+        server = rehearse_store.Server(work / 'N1' / 'store', BUCKET,
+                                       host='127.0.0.1', port=0)
+        server.__enter__()
+        os.environ[gcp_api.REHEARSAL_ENDPOINT] = f'http://127.0.0.1:{server.port}'
+        os.environ['TIDEHUNTER_REHEARSAL_STORE'] = os.environ[gcp_api.REHEARSAL_ENDPOINT]
+        shim = rehearse_fakes.gcloud_shim(work / 'N1' / 'bin')
+        os.environ['PATH'] = str(shim) + ':' + os.environ['PATH']
+        api = gcp_api.GoogleApi(PROJECT, token_provider=lambda: 'rehearsal',
+                                endpoint=os.environ['TIDEHUNTER_REHEARSAL_STORE'])
+        store = api.objects(BUCKET)
+        import prepare
+        prepare.ROOT = Path(engine)
+        prepare.cloud_package.ROOT = Path(engine)
+        entries = []
+        for item in sealed_wheels(seal_dir):
+            key = 'runs/' + run + '/preparation/' + Path(item['path']).name
+            meta = store.upload(key, item['path'],
+                                content_type='application/octet-stream',
+                                if_generation_match=0)
+            entries.append({'path': Path(item['path']).name,
+                            'sha256': item['sha256'], 'object_key': key,
+                            'generation': str(meta['generation'])})
+        store.put('runs/' + run + '/preparation.json',
+                  json.dumps({'wheels': entries}, sort_keys=True).encode(),
+                  content_type='application/json', if_generation_match=0)
+        runtime, runtime_ref = mailbox_exec.publish(
+            store, config, state, package_root, revision, spec, [host],
+            guest_roots=['/mnt/tidehunter-kv-comparison/native'])
+        runtime['rehearsal'] = {**local_nvmet(), 'rdma_device': 'none',
+                                'machine_type': MACHINE_TYPE,
+                                'owner_nonce': state['owner_nonce']}
+        store.put('runs/' + run + '/runtime.json',
+                  gcp_runtime_encode(runtime), content_type='application/json')
+        gate = mailbox_exec.gate_script(BUCKET, state)
+        mailbox_exec.release(store, state, host, gate)
+        guests = GuestStarter(work / 'N1', work / 'N1' / 'guests',
+                              HERE.parents[1], seal_dir, args)
+        fake = rehearse_fakes.FakeCloud(
+            start_guest=lambda **kw: guests.start(**kw, rdma_device='none'),
+            stop_guest=guests.stop, image=base_image, image_id=IMAGE_ID)
+        fake.create_policy(run + '-placement', '{}', 'us-central1')
+        control = rehearse_fakes.ControlPlane(fake)
+        control.__enter__()
+        os.environ[gcp_api.REHEARSAL_API] = control.endpoint
+        metadata = rehearse_fakes.MetadataFleet([])
+        metadata.__enter__()
+        guests.cloud = fake
+        guests.metadata = metadata
+        fake.start(index=0, name=host['name'], run_id=run,
+                   source=receipt['source_sha256'], deadline=deadline,
+                   owner_nonce=state['owner_nonce'], startup=gate)
+        prefix = 'runs/' + run + '/qualification/' + host['name'] + '/'
+        preparation = _wait_object(store, prefix + 'preparation.json', time.time() + 1800)
+        status = _wait_object(store, prefix + 'status.json', time.time() + 1800)
+        if (status.get('complete') is not True
+                or status.get('cleanup_complete') is not True
+                or status.get('pair') is not False):
+            raise RehearsalError('the solo guest did not prove pair-free cleanup: '
+                                 + json.dumps(status, sort_keys=True))
+        ready = _wait_object(store, prefix + 'worker-ready.json', time.time() + 900)
+        manual_campaign._admit_nvmet_proof(
+            ready.get('nvmet_fix'), receipt.get('nvmet_fix'), host,
+            {**state, 'rehearsal': runtime['rehearsal']})
+        guest_runtime = json.loads(
+            (work / 'N1' / 'guests' / host['name'] / 'mnt' / run
+             / 'runtime.json').read_text())
+        if guest_runtime != runtime:
+            raise RehearsalError('the guest runtime differs from the admitted runtime')
+        image_info = fake.describe_image(base_image.rsplit('/', 1)[-1])
+        pinned = native_image_receipt(
+            work=work, seal_dir=seal_dir, receipt=receipt, run=run,
+            base_image=base_image, image_id=IMAGE_ID, store=store, api=api,
+            image_info=image_info)
+        # Stop, never remove, the guest: N3's teardown owns the removal. The
+        # driver's store server ends with this stage, so the worker must not
+        # keep polling it; worker-ready above already proves the bootstrap.
+        docker('stop', '-t', '5', host['name'], check=False)
+        stopped = guests.record_state(host['name'])
+        if stopped['oom_killed']:
+            raise RehearsalError('the native guest was OOM-killed: '
+                                 + json.dumps(stopped, sort_keys=True))
+        return {'run_id': run, 'guest': host['name'], 'guest_names': [host['name']],
+                'guest_stopped': stopped,
+                'store': str(work / 'N1' / 'store'),
+                'bootstrap': True, 'pair': False, 'worker_ready': True,
+                'lock': 'none', 'package_manifest': receipt['manifest_sha256'],
+                'seal_revision': revision,
+                'harness_revision': git('rev-parse', 'HEAD', cwd=HERE),
+                'preparation': {'complete': preparation.get('complete'),
+                                'proof_kind': (preparation.get('proof') or {}).get('kind')},
+                'status': status, 'runtime_object': runtime_ref,
+                'nvmet_guard': guard, 'image_receipt': pinned}
+    except BaseException:
+        if guests is not None:
+            for name in guests.names:
+                guests.stop(name=name)
+        raise
+    finally:
+        if control is not None:
+            control.__exit__(None, None, None)
+        if metadata is not None:
+            metadata.__exit__(None, None, None)
+        if server is not None:
+            server.__exit__(None, None, None)
+
+
 def gcp_runtime_encode(value):
     import gcp_runtime
     return gcp_runtime._encode(value)
 
 
 def stage_n2(args, work, engine, seal, revision):
-    """Run the reviewed native cells on this host; no lock, no nvmet, no RDMA."""
+    """Run the reviewed native cells risk-first; no lock, no nvmet, no RDMA."""
     import manual_campaign
     import rehearse_kv
+    import rehearse_pairs
     import uuid
     spec = manual_campaign.native_twin_spec()
     root = seal / 'campaigns' / 'native-twin' / 'package-root'
@@ -1569,26 +2021,139 @@ def stage_n2(args, work, engine, seal, revision):
     if not binary.is_file() or not libs.is_dir():
         raise RehearsalError('native sealed binary or libraries are missing')
     jobs = manual_campaign._reviewed_jobs(spec)
-    cells = [job['case_id'] for job in jobs]
+    guard = rehearse_pairs.assert_native_no_nvmet(spec, jobs)
+    ordered = native_cell_order(jobs)
+    by_id = {job['case_id']: job for job in jobs}
+    n1 = _stage_outputs(work, 'N1')
     tag = 'n2-' + uuid.uuid4().hex[:8]
     out = work / 'N2' / 'native' / tag
     out.mkdir(parents=True, exist_ok=False)
-    ports_before = sorted(p.name for p in Path('/sys/kernel/config/nvmet/ports').iterdir())
-    receipts = [rehearse_kv.run_native_cell(
-        binary, job, out, revision=revision,
-        seconds=int(spec.get('case_deadline_seconds', 600))) for job in jobs]
-    ports_after = sorted(p.name for p in Path('/sys/kernel/config/nvmet/ports').iterdir())
-    if ports_after != ports_before:
-        raise RehearsalError('native stage changed nvmet ports')
+    receipts = []
+    library_path = ':'.join((str(libs), str(seal / 'fabric' / 'lib')))
+    previous = os.environ.get('LD_LIBRARY_PATH')
+    os.environ['LD_LIBRARY_PATH'] = (library_path + ':' + previous
+                                     if previous else library_path)
+    try:
+        for index, case in enumerate(ordered, 1):
+            print(f'[N2] cell {index}/{len(ordered)} {case}', flush=True)
+            receipts.append(rehearse_kv.run_native_cell(
+                binary, by_id[case], out, revision=revision,
+                seconds=int(spec.get('case_deadline_seconds', 600))))
+    finally:
+        if previous is None:
+            os.environ.pop('LD_LIBRARY_PATH', None)
+        else:
+            os.environ['LD_LIBRARY_PATH'] = previous
     result = {'schema_version': 1, 'kind': 'native-twin-rehearsal', 'tag': tag,
-              'matrix_sha256': manual_campaign.NATIVE_TWIN_MATRIX_SHA256,
-              'cells': receipts, 'complete': True,
-              'nvmet_ports_before': ports_before,
-              'nvmet_ports_after': ports_after}
+              'run_id': n1.get('run_id'), 'matrix_sha256': manual_campaign.NATIVE_TWIN_MATRIX_SHA256,
+              'risk_order': ordered, 'cells': receipts, 'complete': True,
+              **guard}
     (out / 'native-rehearsal.json').write_text(
         json.dumps(result, indent=2, sort_keys=True) + '\n')
     return {'complete': True, 'cells': len(receipts), 'output': str(out),
-            'lock': 'none', 'nvmet_ports': ports_after}
+            'run_id': n1.get('run_id'), 'risk_order': ordered,
+            'lock': 'none', **guard}
+
+
+def stage_n3(args, work, engine, seal, revision):
+    """Export and checkpoint the native cells, then remove the guest.
+
+    Every cell is archived independently under
+    `runs/<run>/results/case-checkpoints/`, the terminal report is exported,
+    the same distinct guest N1 started is removed, and teardown must be empty.
+    No kernel lock is taken and nvmet is neither read nor written.
+    """
+    import cloud_controller
+    import gcp_api
+    import mailbox_exec
+    import manual_campaign
+    import rehearse_pairs
+    import rehearse_store
+
+    n1 = _stage_outputs(work, 'N1')
+    n2 = _stage_outputs(work, 'N2')
+    if not n1 or not n2:
+        raise RehearsalError('N3 needs passed N1 and N2 receipts')
+    run = n1['run_id']
+    out = Path(n2['output'])
+    native = json.loads((out / 'native-rehearsal.json').read_text())
+    spec = manual_campaign.native_twin_spec()
+    jobs = manual_campaign._reviewed_jobs(spec)
+    guard = rehearse_pairs.assert_native_no_nvmet(spec, jobs)
+    if native.get('run_id') != run or native.get('complete') is not True:
+        raise RehearsalError('N2 output does not bind the N1 run or is incomplete')
+    export = work / 'N3' / 'export'
+    checkpoints_dir = work / 'N3' / 'checkpoints'
+    export.mkdir(parents=True, exist_ok=True)
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    server = rehearse_store.Server(Path(n1['store']), BUCKET,
+                                   host='127.0.0.1', port=0)
+    server.__enter__()
+    refs = []
+    try:
+        api = gcp_api.GoogleApi(PROJECT, token_provider=lambda: 'rehearsal',
+                                endpoint=f'http://127.0.0.1:{server.port}')
+        store = api.objects(BUCKET)
+        for cell in native['cells']:
+            case = cell['case_id']
+            directory = out / case
+            if not directory.is_dir():
+                raise RehearsalError('native case directory is missing: ' + str(directory))
+            archive = checkpoints_dir / (case + '.tar.gz')
+            if archive.exists():
+                archive.unlink()
+            files = cloud_controller.archive_results(directory, archive)
+            key = 'runs/' + run + '/results/case-checkpoints/' + case + '.tar.gz'
+            meta = mailbox_exec.replace_object(
+                store, key, archive.read_bytes(), content_type='application/gzip')
+            manifest = {'schema_version': 1, 'case_id': case,
+                        'status': cell.get('status'),
+                        'source_sha256': n1.get('package_manifest'),
+                        'archive': {'key': key, 'generation': str(meta['generation']),
+                                    'size': archive.stat().st_size,
+                                    'sha256': sha256_file(archive)},
+                        'files': files}
+            raw = json.dumps(manifest, indent=2, sort_keys=True).encode()
+            manifest_key = key.removesuffix('.tar.gz') + '.json'
+            manifest_meta = mailbox_exec.replace_object(
+                store, manifest_key, raw, content_type='application/json')
+            refs.append({'case_id': case, 'archive': manifest['archive'],
+                         'manifest': {'key': manifest_key,
+                                      'generation': str(manifest_meta['generation']),
+                                      'sha256': hashlib.sha256(raw).hexdigest()}})
+        (export / 'native-rehearsal.json').write_bytes(
+            (out / 'native-rehearsal.json').read_bytes())
+        inventory = {'schema_version': 1, 'run_id': run,
+                     'package_manifest': n1.get('package_manifest'),
+                     'cells': len(native['cells']), 'checkpoints': refs,
+                     'exported_cases': len(refs)}
+        (export / 'controller-inventory.json').write_text(
+            json.dumps(inventory, indent=2, sort_keys=True) + '\n')
+        receipt = {'schema_version': 1, 'kind': 'native-twin-terminal-export',
+                   'status': 'completed', 'run_id': run,
+                   'package_manifest': n1.get('package_manifest'),
+                   'cells': len(native['cells']),
+                   'checkpoints': len(refs),
+                   'inventory_sha256': sha256_file(export / 'controller-inventory.json'),
+                   'native_rehearsal_sha256': sha256_file(export / 'native-rehearsal.json')}
+        (export / 'receipt.json').write_text(
+            json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+        for name in ('native-rehearsal.json', 'controller-inventory.json', 'receipt.json'):
+            key = 'runs/' + run + '/results/' + name
+            mailbox_exec.replace_object(store, key, (export / name).read_bytes(),
+                                        content_type='application/json')
+    finally:
+        server.__exit__(None, None, None)
+    teardown = NativeTeardown(work / 'N3')
+    teardown.guest_names = list(n1.get('guest_names') or [n1['guest']])
+    report = teardown.teardown()
+    if not report.get('empty'):
+        raise RehearsalError('native teardown is not empty')
+    (export / 'teardown.json').write_text(
+        json.dumps(report, indent=2, sort_keys=True) + '\n')
+    return {'run_id': run, 'cells': len(native['cells']),
+            'checkpoints': len(refs), 'export': str(export),
+            'teardown': report, 'lock': 'none', **guard}
 
 
 def _kernel_stage(args, stage):
@@ -1613,10 +2178,9 @@ def staged(args):
         'S4': lambda _d: _kernel_stage(args, 'S4'),
         'S5': lambda _d: _kernel_stage(args, 'S5'),
         'S6': lambda _d: _kernel_stage(args, 'S6'),
-        'N1': lambda _d: (_ for _ in ()).throw(RehearsalError(
-            'N1: the solo native bootstrap is not implemented in this staged port')),
+        'N1': lambda _d: stage_n1(args, work, engine, seal, revision),
         'N2': lambda _d: stage_n2(args, work, engine, seal, revision),
-        'N3': lambda _d: _kernel_stage(args, 'N3'),
+        'N3': lambda _d: stage_n3(args, work, engine, seal, revision),
     }
     return rehearse_stages.run(args, inputs=inputs, handlers=handlers)
 

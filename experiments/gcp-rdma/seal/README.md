@@ -10,13 +10,13 @@ Cloud permissions.
 The seal builds one guest-ABI package at one commit and then runs these gates:
 
 - the 7-backend same-build qualification,
-- `manual_campaign._admit_package` for the five-owner campaign,
-- `manual_campaign._admit_package` for the perf campaign,
+- `manual_campaign._admit_package` for the five-owner, perf and native-twin
+  campaigns,
 - `gcp_image_qualify.admit_package(manifest, proof, 'full')` and `ldd` of every
   runtime binary,
-- the five-owner offline matrix plan,
-- the perf offline matrix plan,
-- the campaign cap and watch-stop gate.
+- the five-owner, perf and native-twin offline matrix plans,
+- the campaign cap and watch-stop gate (the native twin carries every ceiling of
+  its combined plan).
 
 The job stops on the first failed gate.
 
@@ -34,7 +34,7 @@ seal/                     the seal directory
   qualification/          the 7-backend evidence
   preparation-assets/     the three PyYAML wheels
   fabric/                 libfabric 2.6.0, for the local gate re-run
-  campaigns/{five-owner,perf}/package-root/{package,...,spec.json}
+  campaigns/{five-owner,perf,native-twin}/package-root/{package,...,spec.json}
   admission-*.json dry-run-*.json
   full-profile-gate.json full-profile-ldd.txt
   campaign-manifest.json
@@ -97,19 +97,19 @@ The command does these steps:
 
 1. Finds the successful `campaign-seal.yaml` run for the commit.
 2. Downloads the `campaign-seal-<full-sha>` artifact.
-3. Verifies every digest in `SEAL.json`, the package receipt, both dry-run
-   matrix digests, both spec digests, and the gate binding.
+3. Verifies every digest in `SEAL.json`, the package receipt, every dry-run
+   matrix digest, every spec digest, and the gate binding.
 4. Rewrites the recorded absolute paths to this workstation. Only
-   `campaign-manifest.json`, `package-receipt.json`, and the two admission files
-   change. Package files keep their digests.
+   `campaign-manifest.json`, `package-receipt.json`, and the campaign admission
+   and dry-run files change. Package files keep their digests.
 5. Creates the clean worktree `scratch/SealKV/worktrees/<full-sha>`.
 6. Reruns the full-profile gate in the guest-ABI container. It builds
    `tidehunter-gcp-build` from the sealed source if the image is absent.
 7. Writes the seal to `<project>/scratch/SealKV/seal-<sha8>/`.
-8. Runs `manual_campaign._admit_package` for both campaign roots, with the
+8. Runs `manual_campaign._admit_package` for every campaign root, with the
    worktree code, exactly as the launch path does.
 9. Writes `<project>/scratch/SealKV/seal-<sha8>.fetch.json` with the rewritten
-   file digests and both admissions.
+   file digests and every admission.
 
 The default root is derived from the git common directory. It is
 `<project>/scratch/SealKV` for the bare-repository layout. Use `--root` to set

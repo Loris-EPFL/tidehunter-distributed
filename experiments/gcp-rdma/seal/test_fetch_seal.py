@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -66,7 +67,7 @@ def make_seal(root, engine):
     (root / 'fabric/lib/libfabric.so.1.32.0').write_bytes(b'fabric')
     (root / 'fabric/lib/libfabric.so.1').symlink_to('libfabric.so.1.32.0')
     campaigns = {}
-    for name in ('five-owner', 'perf'):
+    for name in ('five-owner', 'perf', 'native-twin'):
         spec = {'suite': 'kv', 'name': name}
         write(root / 'campaigns' / name / 'package-root/spec.json', spec)
         ids = [name + '-one', name + '-two']
@@ -186,6 +187,41 @@ class FetchSealTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             fetch_seal.verify_record(self.seal, self.record, 'd' * 40)
 
+    def test_record_names_every_campaign_with_its_digests(self):
+        campaigns = self.record['campaigns']
+        self.assertEqual(set(campaigns), {'five-owner', 'perf', 'native-twin'})
+        native = campaigns['native-twin']
+        self.assertEqual(native['ids_sha256'],
+                         fetch_seal.ids_digest(['native-twin-one', 'native-twin-two']))
+        self.assertTrue(native['gate_line'])
+
+    def test_verification_rejects_a_tampered_native_twin_dry_run(self):
+        path = self.seal / 'dry-run-native-twin.json'
+        path.write_text(path.read_text().replace('native-twin-two', 'native-twin-xxx'))
+        with self.assertRaises(ValueError):
+            fetch_seal.verify_record(self.seal, self.record, REVISION)
+
+    def test_assembly_rejects_a_changed_native_twin_spec(self):
+        path = self.seal / 'campaigns/native-twin/package-root/spec.json'
+        write(path, {'suite': 'kv', 'name': 'changed'})
+        with self.assertRaises(ValueError):
+            assemble_artifact.build_record(self.seal, REVISION, self.engine, {'run_id': '1'})
+
+    def test_admit_campaigns_covers_every_campaign_root(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            result = {'source_revision': REVISION, 'dirty': False}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result) + '\n', stderr='')
+
+        with mock.patch.object(fetch_seal.subprocess, 'run', side_effect=run):
+            results = fetch_seal.admit_campaigns(self.seal, self.engine, REVISION)
+        self.assertEqual(set(results), {'five-owner', 'perf', 'native-twin'})
+        roots = {Path(argv[5]).name + '/' + Path(argv[5]).parent.name for argv in calls}
+        self.assertEqual(roots, {'package-root/five-owner', 'package-root/perf',
+                                 'package-root/native-twin'})
+
     def test_finalize_accepts_with_skips(self):
         admissions, gate = fetch_seal.finalize(
             self.seal, self.record, self.engine, REVISION, 'image',
@@ -241,6 +277,11 @@ class FetchSealTest(unittest.TestCase):
                                            (str(self.seal), str(dest))])
         receipt = json.loads((dest / 'package-receipt.json').read_text())
         self.assertEqual(receipt['archive_path'], str(dest / 'package/bundle.tar.gz'))
+        native_receipt = json.loads(
+            (dest / 'campaigns/native-twin/package-root/package-receipt.json').read_text())
+        self.assertEqual(native_receipt['archive_path'], str(dest / 'package/bundle.tar.gz'))
+        admission = json.loads((dest / 'admission-native-twin.json').read_text())
+        self.assertEqual(admission['package_dir'], str(dest / 'campaigns/native-twin/package-root'))
         self.assertEqual((dest / 'package/build.json').read_bytes(), package_before)
         manifest = fetch_seal.bind_layout(dest, self.record)
         self.assertEqual(manifest['directories']['worktree'], str(worktree))

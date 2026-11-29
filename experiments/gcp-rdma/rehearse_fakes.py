@@ -97,12 +97,16 @@ class FakeCloud:
         self.policies = {}
         self.operations = {}
         self.next_id = 9100
+        self.third_octet = 0
+        self.same_ip = False
         self.calls = []
 
     # ---- deterministic guest addresses ---------------------------------
     def addresses(self, index):
-        return (f'198.18.0.{self.control_base + index}',
-                f'198.19.0.{self.rdma_base + index}')
+        third = self.third_octet
+        rdma = (f'198.18.{third}.{self.rdma_base + index}'
+                if self.same_ip else f'198.19.0.{self.rdma_base + index}')
+        return (f'198.18.{third}.{self.control_base + index}', rdma)
 
     def install(self, index, name, run_id, source, deadline, owner_nonce, startup,
                 *, metadata_items, disk_description, disk_name, policy_name):
@@ -141,7 +145,7 @@ class FakeCloud:
                 ],
                 'disks': [{'boot': True, 'autoDelete': True, 'interface': 'NVME',
                            'mode': 'READ_WRITE', 'deviceName': name,
-                           'source': f'projects/{PROJECT}/zones/{ZONE}/disks/{disk_name}'},
+                           'source': f'/projects/{PROJECT}/zones/{ZONE}/disks/{disk_name}'},
                           {'boot': False, 'autoDelete': True, 'interface': 'NVME',
                            'mode': 'READ_WRITE', 'type': 'SCRATCH',
                            'deviceName': name + '-scratch'}],
@@ -671,8 +675,6 @@ class MetadataBridge:
         self.thread = None
 
     def add(self, address, identity):
-        if address != self.gateway:
-            raise ValueError('bridge metadata address must be the gateway')
         self.tables[address] = MetadataTable(identity)
 
     def __enter__(self):

@@ -1820,6 +1820,11 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     """
     from gcp_manual_compute import Compute, _json_response
 
+    if rehearsal is not None and gcp_api.rehearsal_api() is None:
+        # The explicit kwarg bypasses the refusal of a rehearsal key in the
+        # spec. Only the local control plane may admit it, so a cloud process
+        # without that endpoint cannot start a patched-kernel campaign.
+        raise ValueError('a rehearsal run requires ' + gcp_api.REHEARSAL_API)
     _check_config(config, spec, surcharge_cents)
     spec = copy.deepcopy(spec)
     host_count = spec.get('owner_hosts', 5) + 1
