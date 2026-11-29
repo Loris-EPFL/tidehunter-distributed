@@ -1555,6 +1555,42 @@ def gcp_runtime_encode(value):
     return gcp_runtime._encode(value)
 
 
+def stage_n2(args, work, engine, seal, revision):
+    """Run the reviewed native cells on this host; no lock, no nvmet, no RDMA."""
+    import manual_campaign
+    import rehearse_kv
+    import uuid
+    spec = manual_campaign.native_twin_spec()
+    root = seal / 'campaigns' / 'native-twin' / 'package-root'
+    if json.loads((root / 'spec.json').read_text()) != spec:
+        raise RehearsalError('native seal spec differs from the reviewed matrix')
+    binary = root / 'package' / 'runtime' / 'bin' / 'kv-research'
+    libs = root / 'package' / 'runtime' / 'lib'
+    if not binary.is_file() or not libs.is_dir():
+        raise RehearsalError('native sealed binary or libraries are missing')
+    jobs = manual_campaign._reviewed_jobs(spec)
+    cells = [job['case_id'] for job in jobs]
+    tag = 'n2-' + uuid.uuid4().hex[:8]
+    out = work / 'N2' / 'native' / tag
+    out.mkdir(parents=True, exist_ok=False)
+    ports_before = sorted(p.name for p in Path('/sys/kernel/config/nvmet/ports').iterdir())
+    receipts = [rehearse_kv.run_native_cell(
+        binary, job, out, revision=revision,
+        seconds=int(spec.get('case_deadline_seconds', 600))) for job in jobs]
+    ports_after = sorted(p.name for p in Path('/sys/kernel/config/nvmet/ports').iterdir())
+    if ports_after != ports_before:
+        raise RehearsalError('native stage changed nvmet ports')
+    result = {'schema_version': 1, 'kind': 'native-twin-rehearsal', 'tag': tag,
+              'matrix_sha256': manual_campaign.NATIVE_TWIN_MATRIX_SHA256,
+              'cells': receipts, 'complete': True,
+              'nvmet_ports_before': ports_before,
+              'nvmet_ports_after': ports_after}
+    (out / 'native-rehearsal.json').write_text(
+        json.dumps(result, indent=2, sort_keys=True) + '\n')
+    return {'complete': True, 'cells': len(receipts), 'output': str(out),
+            'lock': 'none', 'nvmet_ports': ports_after}
+
+
 def _kernel_stage(args, stage):
     import rehearse_kv
     lock = rehearse_kv.acquire_global_lock(DRIVER_WORK)
@@ -1579,7 +1615,7 @@ def staged(args):
         'S6': lambda _d: _kernel_stage(args, 'S6'),
         'N1': lambda _d: (_ for _ in ()).throw(RehearsalError(
             'N1: the solo native bootstrap is not implemented in this staged port')),
-        'N2': lambda _d: _kernel_stage(args, 'N2'),
+        'N2': lambda _d: stage_n2(args, work, engine, seal, revision),
         'N3': lambda _d: _kernel_stage(args, 'N3'),
     }
     return rehearse_stages.run(args, inputs=inputs, handlers=handlers)
