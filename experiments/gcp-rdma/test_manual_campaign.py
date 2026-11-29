@@ -801,6 +801,13 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
             return_value={'schema_version': 1, 'step': 'campaign', 'issued_epoch': 0})
         self.credentials.start()
         self.addCleanup(self.credentials.stop)
+        self.budget = patch.object(
+            manual.gcp_budget, 'load',
+            return_value={'campaign': {'cap_usd': 500.0, 'spent_usd': 0.0, 'hosts': 3,
+                                       'nanodollars_per_host_hour': 3287109973,
+                                       'ceiling_numer': 14500, 'ceiling_denom': 11834}})
+        self.budget.start()
+        self.addCleanup(self.budget.stop)
 
     async def test_status_poll_retries_credentials_until_success(self):
         state = parent()

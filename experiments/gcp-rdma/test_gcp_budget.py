@@ -42,7 +42,7 @@ class CampaignCap(unittest.TestCase):
     def test_the_reviewed_cap_and_spent_total_are_in_the_document(self):
         campaign = gcp_budget.load()['campaign']
         self.assertEqual(campaign['cap_usd'], 500.0)
-        self.assertEqual(campaign['spent_usd'], 76.4)
+        self.assertEqual(campaign['spent_usd'], 371.63)
         self.assertEqual(campaign['hosts'], 3)
 
     def test_a_fleet_ceiling_is_the_price_based_rounded_up_bound(self):
@@ -61,10 +61,10 @@ class CampaignCap(unittest.TestCase):
         for hours, ceiling in ((5, 60.42), (6, 72.50), (2, 24.17)):
             admitted = gcp_budget.admit_campaign(hours, 3)
             self.assertEqual(admitted['fleet_ceiling_usd'], ceiling)
-            self.assertEqual(admitted['spent_usd'], 76.40)
+            self.assertEqual(admitted['spent_usd'], 371.63)
             self.assertEqual(admitted['cap_usd'], 500.00)
             self.assertAlmostEqual(
-                admitted['remaining_after_usd'], 423.60 - ceiling, places=2)
+                admitted['remaining_after_usd'], 128.37 - ceiling, places=2)
 
     def test_a_window_that_crosses_the_cap_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'campaign cap'):
@@ -79,15 +79,19 @@ class CampaignCap(unittest.TestCase):
 
     def test_a_window_receipt_is_immutable_and_counted_by_the_next_admission(self):
         store = Store()
+        # The accounting case needs room for two windows; the live spend has its
+        # own check above.
+        value = json.loads(Path(__file__).with_name('budget.json').read_text())
+        value['campaign']['spent_usd'] = 76.4
         entry = gcp_budget.reserve_window(store, 'bench-1', 'stage1', 5, 3)
         self.assertEqual(entry['ceiling_cents'], 6042)
         # A retry of the same run and stage reuses its own receipt, not a second one.
-        admitted = gcp_budget.admit_campaign(5, 3, store=store,
+        admitted = gcp_budget.admit_campaign(5, 3, value, store=store,
                                              run_id='bench-1', stage='stage1')
         self.assertEqual(admitted['committed_usd'], 60.42)
         self.assertAlmostEqual(admitted['remaining_after_usd'], 423.60 - 60.42, places=2)
         # Another stage sums on top of the first.
-        admitted = gcp_budget.admit_campaign(6, 3, store=store,
+        admitted = gcp_budget.admit_campaign(6, 3, value, store=store,
                                              run_id='bench-1', stage='stage2')
         self.assertEqual(admitted['committed_usd'], 60.42)
         self.assertAlmostEqual(admitted['remaining_after_usd'], 423.60 - 60.42 - 72.50, places=2)
