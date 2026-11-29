@@ -844,6 +844,7 @@ class ContainerFleet:
                     "--privileged", "--network", "host", "--pid", "host",
                     "--cgroupns", "host", "--memory", memory,
                     "--memory-swap", memory, "--cpus", "2",
+                    "--tmpfs", "/run/lock:rw,mode=1777,size=16m",
                     "--ulimit", "nofile=1048576:1048576",
                     "-v", str(self.fixture) + ":" + str(self.fixture),
                     "-v", "/sys/kernel/config:/sys/kernel/config",
