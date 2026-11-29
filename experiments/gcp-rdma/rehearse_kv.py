@@ -540,6 +540,42 @@ def recorded_host_candidates(scope):
                             for host in recorded if host.endswith("-host")}
 
 
+def owner_identity_hosts(scope):
+    """Host NQNs of every admitted owner launch persisted in this run's fixture.
+
+    Launch documents are written before the owner starts, so they identify a
+    host object even when no snapshot or record ever saw the transient
+    commissioning link. They are evidence only: removal still needs the record.
+    """
+    import yaml
+    root = Path(scope.work) / "fixture" / "cells"
+    if not root.is_dir():
+        return []
+    result = set()
+    for path in sorted(root.glob("*/node-*/launch.yaml")):
+        try:
+            launch = yaml.safe_load(path.read_text())
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        try:
+            result.update(launch_host_nqns(launch))
+        except RehearsalError:
+            continue
+    return sorted(result)
+
+
+def owner_host_candidates(scope):
+    """Host NQNs this run identifies, whether or not a link was recorded."""
+    return recorded_host_candidates(scope) | set(owner_identity_hosts(scope))
+
+
+def leftover_owner_hosts(configfs, scope):
+    """Owner host objects that still exist in configfs, by identity or record."""
+    configfs = Path(configfs)
+    return sorted(host for host in owner_host_candidates(scope)
+                  if (configfs / "hosts" / host).is_dir())
+
+
 def leftover_recorded_hosts(configfs, scope):
     """Recorded host candidates that still exist in configfs."""
     configfs = Path(configfs)
@@ -793,7 +829,7 @@ def configfs_report(configfs, sysfs_nvme, scope, *, strict=False):
         "subsystems": owned_subsystems(configfs, scope, strict=strict),
         "ports": [f"{port_id}" for port_id, _ in owned_ports(configfs, scope, strict=strict)],
         "hosts": owned_hosts(configfs, scope, strict=strict),
-        "recorded_hosts": leftover_recorded_hosts(configfs, scope),
+        "owner_hosts": leftover_owner_hosts(configfs, scope),
         "controllers": owned_controllers(configfs, sysfs_nvme, scope, strict=strict),
         "foreign_links": foreign,
     }
@@ -822,7 +858,7 @@ def assemble_teardown(scope, configfs_parts, owner_storage, interfaces=()):
         "owner_storage": list(owner_storage),
     })
     report["empty"] = not any(report[key] for key in
-                              ("subsystems", "ports", "hosts", "recorded_hosts",
+                              ("subsystems", "ports", "hosts", "owner_hosts",
                                "controllers", "foreign_links", "interfaces", "containers",
                                "images", "cells", "owner_storage"))
     return report
@@ -1560,8 +1596,11 @@ def normalise_spec(spec):
     result.pop("cohorts", None)
     result["mode"] = "standard-with-live-nvmeof"
     if result.get("perf_variant"):
-        # A perf spec is admitted against its live RDMA backend; each prepared
-        # cell is rebound to the TCP route below.
+        # The reviewed perf spec names the RDMA route; the local rehearsal has
+        # only TCP targets. The explicit flag admits TCP and keeps the reviewed
+        # cell table, which the cloud path refuses.
+        result["backends"] = ["tidehunter_nvme_tcp"]
+        result["rehearsal"] = True
         result["native_durability_cohort"] = False
         result.setdefault("case_deadline_seconds", 300)
         result.setdefault("hard_deadline_seconds", 14400)

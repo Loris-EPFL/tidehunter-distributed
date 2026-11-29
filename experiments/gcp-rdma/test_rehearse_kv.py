@@ -237,7 +237,7 @@ class ScopeTests(unittest.TestCase):
                 docker.return_value.stdout = ""
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertFalse(report["empty"])
-            self.assertEqual(report["recorded_hosts"], expected)
+            self.assertEqual(report["owner_hosts"], expected)
             plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
             self.assertEqual(plan.subsystems, [])
             self.assertEqual(plan.recorded_hosts, expected)
@@ -268,7 +268,7 @@ class ScopeTests(unittest.TestCase):
             with mock.patch.object(rehearse_kv, "docker") as docker:
                 docker.return_value.stdout = ""
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
-            self.assertEqual(report["recorded_hosts"], [commission])
+            self.assertEqual(report["owner_hosts"], [commission])
             plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
             self.assertEqual(plan.subsystems, [])
             self.assertEqual(plan.recorded_hosts, [commission])
@@ -335,6 +335,42 @@ class ScopeTests(unittest.TestCase):
             with self.assertRaises(rehearse_kv.RehearsalError):
                 rehearse_kv.launch_host_nqns(launch)
         self.assertEqual(rehearse_kv.launch_host_nqns({"host": {"live_target_pool": {}}}), [])
+
+    def test_teardown_reports_owner_hosts_without_the_record_file(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            commission = own_host[:-len("host")] + "commission"
+            cells = scope.work / "fixture" / "cells"
+            launch = cells / "case-1" / "node-0" / "launch.yaml"
+            launch.parent.mkdir(parents=True)
+            launch.write_text(yaml.safe_dump({"node": {"live_target": {"host_nqn": own_host}}}))
+            broken = cells / "case-1" / "node-1" / "launch.yaml"
+            broken.parent.mkdir(parents=True)
+            broken.write_text(": not a launch")
+            other = cells / "case-1" / "node-2" / "launch.yaml"
+            other.parent.mkdir(parents=True)
+            other.write_text(yaml.safe_dump({"node": {"live_target": {"host_nqn": "nqn.other:1"}}}))
+            (configfs / "hosts" / commission).mkdir()
+            self.assertEqual(rehearse_kv.read_recorded_hosts(scope), [])
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertFalse(report["empty"])
+            self.assertEqual(report["owner_hosts"], [commission, own_host])
+            # The launch identity is evidence only: removal needs the record.
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertNotIn(commission, plan.recorded_hosts)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            self.assertTrue((configfs / "hosts" / commission).is_dir())
+            self.assertFalse((configfs / "hosts" / own_host).exists())
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertEqual(report["owner_hosts"], [commission])
+            self.assertFalse(report["empty"])
 
     def test_owner_storage_outside_the_fixture_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
