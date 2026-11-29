@@ -489,6 +489,45 @@ class NativeStageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rehearse_pairs.assert_native_no_nvmet(self.spec, [])
 
+    def test_stage_n3_exports_checkpoints_and_empty_teardown(self):
+        import rehearse_stages
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            run = 'bench-' + 'a' * 16
+            n2_out = work / 'N2' / 'native' / 'n2-test'
+            case = n2_out / 'cell-1'
+            (case / 'result').mkdir(parents=True)
+            (case / 'client.log').write_text('cell log\n')
+            (case / 'result' / 'summary.json').write_text(
+                json.dumps({'status': 'completed'}) + '\n')
+            (n2_out / 'native-rehearsal.json').write_text(json.dumps({
+                'schema_version': 1, 'kind': 'native-twin-rehearsal',
+                'run_id': run, 'complete': True,
+                'cells': [{'case_id': 'cell-1', 'status': 'completed'}]}) + '\n')
+            receipts = rehearse_stages.Receipts(work / 'stage-receipts.json')
+            receipts.record('N1', 'd1', 'passed', {
+                'run_id': run, 'store': str(work / 'N1' / 'store'),
+                'guest_names': [run + '-0'], 'package_manifest': 'b' * 64})
+            receipts.record('N2', 'd2', 'passed', {'output': str(n2_out),
+                                                   'run_id': run})
+            args = type('Args', (), {'cells': 'all'})()
+            result = rehearse_launch.stage_n3(args, work, None, None, 'c' * 40)
+            self.assertEqual(result['cells'], 1)
+            self.assertEqual(result['checkpoints'], 1)
+            self.assertTrue(result['teardown']['empty'])
+            export = Path(result['export'])
+            self.assertTrue((export / 'receipt.json').is_file())
+            self.assertTrue((export / 'controller-inventory.json').is_file())
+            inventory = json.loads((export / 'controller-inventory.json').read_text())
+            self.assertEqual(inventory['cells'], 1)
+            self.assertEqual(inventory['checkpoints'][0]['case_id'], 'cell-1')
+            store = rehearse_launch._offline_object
+            raw = store(work / 'N1' / 'store', f'runs/{run}/results/receipt.json',
+                        json.loads((work / 'N1' / 'store' / rehearse_launch.BUCKET
+                                    / 'index.json').read_text())['objects']
+                        [f'runs/{run}/results/receipt.json']['generation'])
+            self.assertEqual(json.loads(raw)['status'], 'completed')
+
 
 if __name__ == '__main__':
     unittest.main()

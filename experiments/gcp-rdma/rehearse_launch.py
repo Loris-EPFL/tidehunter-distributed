@@ -1392,6 +1392,21 @@ def stage_s2(args, work, engine, seal, revision):
     import gcp_runtime
     import uuid
     import time
+    import subprocess
+    ports = Path('/sys/kernel/config/nvmet/ports')
+    if ports.exists() and any(ports.iterdir()):
+        raise RehearsalError('S2 refuses a non-empty nvmet target: ' + str(ports))
+    links = subprocess.run(['rdma', 'link', 'show'], capture_output=True, text=True)
+    if links.returncode != 0 or 'rxe' in links.stdout:
+        raise RehearsalError('S2 refuses existing rxe links')
+    names = subprocess.run(['docker', 'ps', '-a', '--format', '{{.Names}}'],
+                          capture_output=True, text=True).stdout.split()
+    if any(name.startswith('bench-') for name in names):
+        raise RehearsalError('S2 refuses existing bench containers')
+    nets = subprocess.run(['docker', 'network', 'ls', '--format', '{{.Name}}'],
+                          capture_output=True, text=True).stdout.split()
+    if any(name.startswith('reh-pair') for name in nets):
+        raise RehearsalError('S2 refuses existing pair networks')
     seal_dir = work / 'S1' / 'seal'
     receipt = json.loads((seal_dir / 'package-receipt.json').read_text())
     manifest = receipt['manifest_sha256']
@@ -1528,6 +1543,7 @@ def stage_s2(args, work, engine, seal, revision):
                 rehearse_pairs.check_binding(records, manifest)
                 admitted.append({'run_id': run_id, 'pair': pair.index,
                                  'network': network, 'hosts': [h['name'] for h in hosts],
+                                 'hosts_data': hosts,
                                  'diagnostic': [f'runs/{run_id}/qualification/{h["name"]}/diagnostic.json'
                                                 for h in hosts]})
             finally:
@@ -1576,6 +1592,24 @@ def _wait_object(store, key, deadline):
     raise RehearsalError('stage object not published before deadline: ' + key)
 
 
+def _s2_records(work):
+    """The two diagnostics of the first admitted S2 pair, from the S2 store."""
+    import rehearse_store
+    path = work / 'S2' / 'pair-receipt.json'
+    if not path.exists():
+        raise RehearsalError('S3 needs the S2 pair receipt: ' + str(path))
+    receipt = json.loads(path.read_text())
+    pairs = receipt.get('pairs') or []
+    if not pairs:
+        raise RehearsalError('S2 admitted no pair')
+    store = rehearse_store.Store(work / 'S2' / 'store', BUCKET)
+    records = []
+    for key in pairs[0]['diagnostic']:
+        raw = store.read(key, max_bytes=4 * 1024 * 1024)
+        records.append(json.loads(raw))
+    return receipt, records
+
+
 def stage_s3(args, work, engine, seal, revision):
     """Six real guest bootstraps with the pair probe skipped."""
     import gcp_api
@@ -1607,13 +1641,10 @@ def stage_s3(args, work, engine, seal, revision):
         os.environ['PATH'] = str(shim) + ':' + os.environ['PATH']
         store = gcp_api.GoogleApi(PROJECT, token_provider=lambda: 'rehearsal',
                                   endpoint=os.environ['TIDEHUNTER_REHEARSAL_STORE']).objects(BUCKET)
-        evidence, records = _load_evidence(args)
-        pair = [{'name': run + '-0', 'id': str(records[0]['instance_id']),
-                 'zone': records[0]['zone'], 'internal_ip': '10.128.0.1',
-                 'rdma_ip': records[0]['local_rdma']},
-                {'name': run + '-1', 'id': str(records[1]['instance_id']),
-                 'zone': records[1]['zone'], 'internal_ip': '10.128.0.2',
-                 'rdma_ip': records[1]['local_rdma']}]
+        s2_receipt, records = _s2_records(work)
+        pair = [{key: host[key] for key in
+                 ('name', 'id', 'zone', 'internal_ip', 'rdma_ip')}
+                for host in s2_receipt['pairs'][0]['hosts_data']]
         # Synthetic runtime reference: the object is not written and is not a
         # pinned pair receipt. It only satisfies validate_runtime's shape so the
         # six bootstraps can run; it is never treated as live runtime gate
@@ -1694,10 +1725,9 @@ def stage_s3(args, work, engine, seal, revision):
                          + '/worker-ready.json', time.time() + 600)
         for host in hosts:
             guests.stop(name=host['name'])
-        # Receipt mint/admit: the launch #2 pair evidence must bind the S1
-        # package. A new seal with another manifest is the expected failure.
-        evidence, records = _load_evidence(args)
-        evidence_manifest = records[0]['outputs']['package']['manifest_sha256']
+        # Receipt admission against the new S2 pair evidence.
+        s2_receipt, records = _s2_records(work)
+        evidence_manifest = records[0]['package']['manifest_sha256']
         if evidence_manifest != receipt['manifest_sha256']:
             import rehearse_stages
             raise rehearse_stages.StageFailure(
