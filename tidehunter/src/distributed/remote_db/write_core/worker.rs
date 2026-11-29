@@ -298,7 +298,7 @@ impl ClientWorker {
                             if matches!(queued.front(), Some(WorkerItem::Append(..)) | None) {
                                 client.leased_step(
                                     crate::distributed::tcp::BreakKind::Session,
-                                    |client| client.submit_leased_adoption(),
+                                    |client| client.submit_leased_adoption(false),
                                 )?;
                             }
                             Ok::<(), crate::distributed::tcp::TcpError>(())

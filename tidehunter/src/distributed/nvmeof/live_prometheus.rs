@@ -151,6 +151,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Adoption intents that found the control slot busy",
         ),
         (
+            "adoption_frontier_frames_total",
+            c.adoption_frontier_frames,
+            false,
+            "Frames covered by submitted asynchronous adoption frontiers",
+        ),
+        (
+            "adoption_frontier_samples_total",
+            c.adoption_frontier_samples,
+            false,
+            "Submitted asynchronous adoption requests carrying a frame count",
+        ),
+        (
             "control_adoption_waits_total",
             c.control_adoption_waits,
             false,

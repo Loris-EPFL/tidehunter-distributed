@@ -102,6 +102,14 @@ fn default_inline_reads() -> bool {
 const RESUME_RETAIN_WINDOWS: usize = 2;
 /// Hard cap on retained frame bytes per owner worker.
 const RESUME_RETAIN_CAP: usize = 64 * 1024 * 1024;
+/// Frames one asynchronous adoption request coalesces before submission. One
+/// owner round validates and publishes this many, so the request and the round
+/// have the same bound.
+const ADOPTION_COALESCE_FRAMES: usize = crate::distributed::storage::ADOPTION_ROUND_FRAMES;
+/// Bytes one asynchronous adoption request coalesces before submission. Seals,
+/// fences, closes and checkpoints adopt synchronously (`adopt_leased_sync`), so
+/// a lifecycle event never waits for this threshold.
+const ADOPTION_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
 
 impl LiveClientConfig {
     /// Physical frame threshold selected from the F6b large/small-frame crossover.
@@ -504,6 +512,10 @@ pub(super) struct LeasedWriter {
     corrupt_next_digest: bool,
     #[cfg(test)]
     invalidate_adoption_token: bool,
+    /// A test may pin the periodic coalescing trigger to one frame, so tests of
+    /// the harvest, failure and close machinery keep one request per frame.
+    #[cfg(test)]
+    adoption_coalesce_frames: Option<usize>,
     #[cfg(test)]
     drain_pause: Option<WriteDrainPause>,
     #[cfg(test)]
@@ -834,6 +846,24 @@ impl LeasedWriter {
 }
 
 impl ExtentState {
+    /// Completed writes past the frontier of the last adoption request: the
+    /// frames a coalesced request would cover and the bytes from that frontier
+    /// to the written end. Frames still owing a receipt are not counted; they
+    /// lie beyond `written_end` and the owner cannot adopt them yet.
+    fn adoption_backlog(&self) -> (usize, u64) {
+        let frames = self
+            .prefixes
+            .iter()
+            .rev()
+            .take_while(|prefix| prefix.end > self.declared_through)
+            .filter(|prefix| prefix.end <= self.written_end)
+            .count();
+        (
+            frames,
+            self.written_end.saturating_sub(self.declared_through),
+        )
+    }
+
     fn validate_adoption(
         &mut self,
         pending: PendingAdoption,
@@ -923,7 +953,7 @@ impl super::Client {
         }
         self.live_leased.install(leased, &self.expected);
         if self.lease_ahead() {
-            self.submit_leased_adoption()?;
+            self.submit_leased_adoption(true)?;
         }
         Ok(())
     }
@@ -1099,9 +1129,12 @@ impl super::Client {
 
     /// Called after delivering the frame receipts. A busy control slot is not an
     /// error: the next pass submits the accumulated prefix when it becomes free.
-    pub(crate) fn submit_leased_adoption(&mut self) -> Result<(), super::TcpError> {
+    /// `flush` submits the whole written prefix now; a lifecycle event (seal,
+    /// fence, close, checkpoint) uses it so adoption never lags that event. The
+    /// periodic write path passes `false` and coalesces a bounded prefix.
+    pub(crate) fn submit_leased_adoption(&mut self, flush: bool) -> Result<(), super::TcpError> {
         self.ensure_leased_healthy()?;
-        let Some(target) = self.adoption_target() else {
+        let Some(target) = self.adoption_target(flush) else {
             // Nothing is unadopted, so a queued intent is stale.
             self.live_leased.pending_intent = None;
             return Ok(());
@@ -1126,6 +1159,11 @@ impl super::Client {
             extent.lease.extent.token,
             extent.written_end,
         );
+        let frames = if target == PendingTarget::Current {
+            extent.adoption_backlog().0
+        } else {
+            0
+        };
         let result = if target == PendingTarget::Prelease {
             self.submit_prelease_live_extent(epoch, token)
         } else {
@@ -1160,6 +1198,9 @@ impl super::Client {
                     if target != PendingTarget::Prelease {
                         counters.record_adoption(false);
                     }
+                    if frames != 0 {
+                        counters.record_adoption_frontier(frames);
+                    }
                 }
                 Ok(())
             }
@@ -1181,8 +1222,10 @@ impl super::Client {
 
     /// The adoption this writer owes now: a closing extent first, then frames
     /// written past the declared frontier. `None` when nothing is unadopted, so
-    /// an armed queue-wait intent is stale.
-    fn adoption_target(&self) -> Option<PendingTarget> {
+    /// an armed queue-wait intent is stale. A periodic request waits for
+    /// `ADOPTION_COALESCE_FRAMES` frames or `ADOPTION_COALESCE_BYTES` bytes;
+    /// `flush` drops that threshold for a lifecycle event.
+    fn adoption_target(&self, flush: bool) -> Option<PendingTarget> {
         if self.live_leased.closing.is_some() {
             return Some(PendingTarget::Closing);
         }
@@ -1190,7 +1233,29 @@ impl super::Client {
         if self.lease_ahead() && self.live_leased.next.is_none() {
             return Some(PendingTarget::Prelease);
         }
-        (current.written_end > current.declared_through).then_some(PendingTarget::Current)
+        let (frames, bytes) = current.adoption_backlog();
+        if bytes == 0 {
+            return None;
+        }
+        // Retained frames free only on adoption, and a full retention budget
+        // defers submission, so the byte trigger stays below that budget: half
+        // of it leaves one window admissible while the adoption runs.
+        let byte_trigger = if self.resume_writes {
+            ADOPTION_COALESCE_BYTES.min((self.resume_retain_bytes() / 2) as u64)
+        } else {
+            ADOPTION_COALESCE_BYTES
+        };
+        (flush || frames >= self.adoption_coalesce_frames() || bytes >= byte_trigger)
+            .then_some(PendingTarget::Current)
+    }
+
+    /// Frames a periodic adoption request waits for. Test builds may pin it.
+    fn adoption_coalesce_frames(&self) -> usize {
+        #[cfg(test)]
+        if let Some(frames) = self.live_leased.adoption_coalesce_frames {
+            return frames;
+        }
+        ADOPTION_COALESCE_FRAMES
     }
 
     /// Starts the queue wait of one adoption request at its first refusal,
@@ -1223,7 +1288,7 @@ impl super::Client {
         while self.live_leased.closing.is_some()
             || (require_next && self.live_leased.next.is_none())
         {
-            self.submit_leased_adoption()?;
+            self.submit_leased_adoption(true)?;
             self.progress_session()?;
             self.harvest_leased_adoption()?;
             if self.live_leased.closing.is_some()
@@ -2909,6 +2974,12 @@ impl super::Client {
         self.live_config.as_mut().unwrap().leased_write_window = Some(window);
         self.live_leased.flights.reserve(window);
         self.live_leased.completions.reserve(window);
+    }
+    /// Pin the periodic adoption trigger to one frame. Tests of the worker's
+    /// harvest, failure and close machinery then see one request per frame, as
+    /// before coalescing; the policy itself has its own test.
+    pub(crate) fn leased_test_coalesce_every_frame(&mut self) {
+        self.live_leased.adoption_coalesce_frames = Some(1);
     }
     pub(crate) fn leased_test_no_window(&mut self, max_inflight_requests: usize) {
         let mut config = self.live_config.clone().unwrap();

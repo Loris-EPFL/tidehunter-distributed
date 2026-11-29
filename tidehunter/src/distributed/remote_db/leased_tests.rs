@@ -339,7 +339,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
         .node
         .log_for_test(1)
         .pause_live(LivePausePoint::FrameProbe);
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
     let (worker, failure) = worker_with_capacity(&fixture, client, 1);
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
     let guard = worker.client.lock();
@@ -498,7 +498,10 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
 #[test]
 fn leased_worker_harvests_last_adoption_while_idle() {
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
-    let (worker, failure) = worker(&fixture, fixture.writer());
+    let mut client = fixture.writer();
+    // One request per frame: this test covers the idle harvest, not coalescing.
+    client.leased_test_coalesce_every_frame();
+    let (worker, failure) = worker(&fixture, client);
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     // Progress wait on adoption counters.
     let deadline = Instant::now() + PROGRESS_CAP;
@@ -521,6 +524,7 @@ fn leased_worker_failed_adoption_and_digest_mismatch_poison_while_idle() {
     for bad_token in [false, true] {
         let fixture = Fixture::new(DurabilityTier::Native, 16384);
         let mut client = fixture.writer();
+        client.leased_test_coalesce_every_frame();
         client.leased_test_corrupt_adoption(bad_token);
         let (worker, failure) = worker(&fixture, client);
         receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
@@ -559,7 +563,7 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
             .unwrap()[0];
         // Complete the warmup driver's prelease and adoption before the gate.
         for _ in 0..2 {
-            client.submit_leased_adoption().unwrap();
+            client.submit_leased_adoption(true).unwrap();
             client.wait_leased_control(&mut Vec::new(), None).unwrap();
         }
         let (worker, failure) = worker(&fixture, client);
@@ -756,6 +760,8 @@ fn leased_worker_completes_flight_while_adoption_pending_without_timer_wait() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
     let mut client = fixture.writer();
     client.leased_test_set_window(1);
+    // An adoption per frame keeps one request pending for the whole test.
+    client.leased_test_coalesce_every_frame();
     let (entered, release) = fixture
         .node
         .log_for_test(1)
@@ -827,6 +833,9 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
         );
         let database = fixture.open();
         let client = database.core.clients[0].client.clone();
+        // One request per frame: the wait below covers the shutdown close, not
+        // the coalescing threshold.
+        client.lock().leased_test_coalesce_every_frame();
         let operation = fixture.operation(0, 0);
         database
             .write_batch(
@@ -1072,7 +1081,10 @@ fn leased_rotation_profile_native_geometry() {
 fn leased_worker_closes_old_extent_and_preleases_while_appends_continue() {
     use crate::distributed::storage::LivePausePoint;
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
-    let (worker, failure) = worker(&fixture, fixture.writer());
+    let mut client = fixture.writer();
+    // Per-frame adoption keeps the receipt count an exact frame count.
+    client.leased_test_coalesce_every_frame();
+    let (worker, failure) = worker(&fixture, client);
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     // Progress wait on the prelease state.
     let deadline = Instant::now() + PROGRESS_CAP;

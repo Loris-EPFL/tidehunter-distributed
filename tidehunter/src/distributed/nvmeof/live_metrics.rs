@@ -261,6 +261,10 @@ counter_fields!(
     adoption_queue_wait_samples,
     /// Adoption intents whose first submission was refused.
     adoption_queue_deferrals,
+    /// Frames one asynchronous adoption request's `through` frontier covers, and
+    /// the number of such requests: the coalescing proof.
+    adoption_frontier_frames,
+    adoption_frontier_samples,
     /// Checkpoint or lifecycle control requests that waited for a pending
     /// asynchronous adoption, and that wait (closing-extent plus round).
     control_adoption_waits,
@@ -690,6 +694,17 @@ impl LiveNvmeCounters {
     pub(crate) fn record_adoption_queue_deferral(&self) {
         // Relaxed: evidence only, not control-slot synchronization.
         self.adoption_queue_deferrals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One submitted asynchronous adoption request and the frames its `through`
+    /// frontier covers. The ratio proves the request coalesces a bounded prefix
+    /// instead of one request per frame.
+    pub(crate) fn record_adoption_frontier(&self, frames: usize) {
+        // Relaxed: evidence only, not control-slot synchronization.
+        self.adoption_frontier_frames
+            .fetch_add(frames as u64, Ordering::Relaxed);
+        self.adoption_frontier_samples
             .fetch_add(1, Ordering::Relaxed);
     }
 
