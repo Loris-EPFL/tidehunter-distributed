@@ -7,6 +7,9 @@ RUN python3 -m venv --system-site-packages /opt/tidehunter-python && \
     /opt/tidehunter-python/bin/python3 -c \
       'import sys, yaml; assert yaml.__version__ == "6.0.2"; assert sys.executable == "/opt/tidehunter-python/bin/python3"'
 
+# iproute2 for the driver's scoped dummy link.
+RUN dnf -y install iproute && dnf clean all
+
 # Static Docker CLI for the privileged driver container. The driver starts the
 # owner and coordinator containers through the mounted daemon socket.
 RUN curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.3.1.tgz \

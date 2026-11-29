@@ -3,8 +3,9 @@
 
 Six privileged containers stand in for the six-VM fleet: one coordinator and
 five owners. They share the host network namespace, because `nvmet` creates its
-listen sockets in the initial network namespace. Each owner exports on its own
-loopback address, 127.0.0.11 to 127.0.0.15. The coordinator uses 127.0.0.10.
+listen sockets in the initial network namespace. The driver creates one scoped
+dummy link in that namespace; each owner exports on 198.18.0.11 to 198.18.0.15
+and the coordinator uses 198.18.0.10.
 
 The driver is the real campaign controller. `cloud_controller.Controller` runs
 with a local adapter, `ContainerMode`, that executes owner and client processes
@@ -36,6 +37,7 @@ scoped configfs cleanup are unchanged. The owner starts the modules once from
 import argparse
 import copy
 from dataclasses import dataclass, field
+import fcntl
 import hashlib
 import json
 import os
@@ -59,8 +61,11 @@ NQN_PREFIX = "nqn.2026-01.local.tidehunter:db-"
 CONTAINER_PREFIX = "reh-"
 COORDINATOR = "coordinator"
 OWNER_COUNT = 5
-COORDINATOR_ADDRESS = "127.0.0.10"
-OWNER_ADDRESSES = tuple(f"127.0.0.{11 + index}" for index in range(OWNER_COUNT))
+# RFC 2544 benchmarking space: private, not loopback, so the production live
+# route validator admits it. The driver creates these on a scoped dummy link.
+COORDINATOR_ADDRESS = "198.18.0.10"
+OWNER_ADDRESSES = tuple(f"198.18.0.{11 + index}" for index in range(OWNER_COUNT))
+GLOBAL_LOCK = ".kv-rehearsal.lock"
 OWNER_CONTROL_PORT = 9400
 LIVE_SERVICE_BASE = 4420
 LIVE_PORT_ID_BASE = 1000
@@ -142,6 +147,7 @@ class Scope:
     tag: str
     addresses: tuple
     container_prefix: str
+    interface: str
     work: Path
     image_root: Path
 
@@ -165,9 +171,10 @@ class Scope:
 def scope_for(tag, work, addresses=OWNER_ADDRESSES):
     tag = sanitize_tag(tag)
     if tuple(addresses) != tuple(OWNER_ADDRESSES):
-        raise RehearsalError("owner addresses must be 127.0.0.11..15")
+        raise RehearsalError("owner addresses must be 198.18.0.11..15")
     return Scope(tag=tag, addresses=tuple(addresses),
                  container_prefix=CONTAINER_PREFIX + tag + "-",
+                 interface=("reh" + re.sub(r"[^a-z0-9]", "", tag))[:15],
                  work=Path(work), image_root=Path(work) / "images" / ("reh-" + tag))
 
 
@@ -445,7 +452,7 @@ def owned_controllers(configfs, sysfs_nvme, scope, *, strict=False):
     """Controllers bound to one exact (NQN, address, service) triple we published.
 
     A matching address alone is not ownership: every process on the host can
-    reach 127.0.0.11-15. NQN and service must belong to the same owned port.
+    reach the owner subnet. NQN and service must belong to the same owned port.
     """
     triples = owned_endpoints(configfs, scope, strict=strict)
     result = []
@@ -563,9 +570,10 @@ def container_filter(scope):
     return "^" + re.escape(scope.container_prefix) + r"(coordinator|o[0-4])$"
 
 
-def assemble_teardown(scope, configfs_parts, owner_storage):
+def assemble_teardown(scope, configfs_parts, owner_storage, interfaces=()):
     report = dict(configfs_parts)
     report.update({
+        "interfaces": sorted(interfaces),
         "containers": sorted(name for name in docker(
             "ps", "-a", "--format", "{{.Names}}",
             "--filter", "name=" + container_filter(scope)).stdout.splitlines() if name),
@@ -575,13 +583,13 @@ def assemble_teardown(scope, configfs_parts, owner_storage):
     })
     report["empty"] = not any(report[key] for key in
                               ("subsystems", "ports", "hosts", "controllers", "foreign_links",
-                               "containers", "images", "cells", "owner_storage"))
+                               "interfaces", "containers", "images", "cells", "owner_storage"))
     return report
 
 
-def teardown_report(configfs, sysfs_nvme, scope):
+def teardown_report(configfs, sysfs_nvme, scope, *, interfaces=()):
     return assemble_teardown(scope, configfs_report(configfs, sysfs_nvme, scope),
-                             owner_storage_paths(scope))
+                             owner_storage_paths(scope), interfaces)
 
 
 def assert_teardown_empty(report):
@@ -594,6 +602,71 @@ def assert_teardown_empty(report):
 # ---------------------------------------------------------------------------
 # Container fleet.
 # ---------------------------------------------------------------------------
+
+def interface_present(name):
+    return run(["ip", "link", "show", name], check=False, timeout=10).returncode == 0
+
+
+def host_ipv4_addresses():
+    output = run(["ip", "-o", "-4", "addr", "show"], timeout=10).stdout
+    result = set()
+    for line in output.splitlines():
+        parts = line.split()
+        if "inet" in parts:
+            result.add(parts[parts.index("inet") + 1].split("/", 1)[0])
+    return result
+
+
+def create_dummy_interface(scope):
+    """Create the scoped dummy link and its six /32 addresses."""
+    if interface_present(scope.interface):
+        raise RehearsalError("interface already exists: " + scope.interface)
+    present = host_ipv4_addresses()
+    conflict = [address for address in (COORDINATOR_ADDRESS, *scope.addresses)
+                if address in present]
+    if conflict:
+        raise RehearsalError("rehearsal addresses already exist on the host: "
+                             + ", ".join(conflict))
+    created = False
+    try:
+        run(["ip", "link", "add", scope.interface, "type", "dummy"], timeout=15)
+        created = True
+        for address in (COORDINATOR_ADDRESS, *scope.addresses):
+            run(["ip", "addr", "add", address + "/32", "dev", scope.interface], timeout=15)
+        run(["ip", "link", "set", scope.interface, "up"], timeout=15)
+    except Exception:
+        if created:
+            run(["ip", "link", "del", scope.interface], check=False, timeout=15)
+        raise
+    return scope.interface
+
+
+def remove_dummy_interface(name):
+    if interface_present(name):
+        run(["ip", "link", "del", name], check=False, timeout=15)
+    return name if interface_present(name) else None
+
+
+def acquire_global_lock(root):
+    path = Path(root) / GLOBAL_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise RehearsalError("another KV rehearsal holds " + str(path)) from None
+    return handle
+
+
+def release_global_lock(handle):
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
 
 class ContainerFleet:
     def __init__(self, scope, image, fixture, mounts, env):
@@ -1442,7 +1515,11 @@ def main(argv=None):
     checklist(args, scope, cells)
     if not args.inside_driver:
         return run_driver_container(args, argv)
-    return run_rehearsal(args, scope, spec, cells)
+    try:
+        return run_rehearsal(args, scope, spec, cells)
+    except RehearsalError as error:
+        print("rehearsal failed: " + str(error), file=sys.stderr)
+        return 1
 
 
 DRIVER_WORK = "/var/lib/th-reh"
@@ -1528,6 +1605,7 @@ def run_rehearsal(args, scope, spec, cells):
 
     work = Path(scope.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
+    lock = acquire_global_lock(work.parent)
     fixture = work / "fixture"
     store_dir = work / "store"
     engine = Path(ENGINE).resolve(strict=True)
@@ -1536,9 +1614,8 @@ def run_rehearsal(args, scope, spec, cells):
             shutil.rmtree(path)
     fixture.mkdir(parents=True)
     work.joinpath("cells").mkdir(parents=True, exist_ok=True)
-    server = rehearse_store.Server(store_dir, BUCKET, host="127.0.0.1", port=0)
-    server.__enter__()
-    os.environ[gcp_api.REHEARSAL_ENDPOINT] = f"http://127.0.0.1:{server.port}"
+    server = None
+    interface_created = None
     prefix = "reh-" + scope.tag
     fleet = None
     mode = None
@@ -1546,11 +1623,15 @@ def run_rehearsal(args, scope, spec, cells):
     result = {"schema_version": 1, "tag": scope.tag, "prefix": prefix,
               "cells": [], "complete": False}
     try:
+        server = rehearse_store.Server(store_dir, BUCKET, host="127.0.0.1", port=0)
+        server.__enter__()
+        os.environ[gcp_api.REHEARSAL_ENDPOINT] = f"http://127.0.0.1:{server.port}"
         binary = Path(args.binary).resolve(strict=True)
         libs = Path(args.libs).resolve(strict=True)
         env = {"LD_LIBRARY_PATH": str(libs) + ":/opt/amazon/efa/lib",
                "FDB_CLIENT_LIB_DIR": str(libs), "FDB_CLIENT_LIB_PATH": str(libs)}
         image = docker("image", "inspect", "-f", "{{.Id}}", args.image).stdout.strip()
+        interface_created = create_dummy_interface(scope)
         fleet = ContainerFleet(scope, args.image, fixture,
                                [(engine, str(engine), "ro"),
                                 (binary.parent, str(binary.parent), "ro"),
@@ -1609,15 +1690,20 @@ def run_rehearsal(args, scope, spec, cells):
             mode.close()
         if fleet is not None and not args.keep:
             fleet.stop()
-        server.__exit__(None, None, None)
+        if server is not None:
+            server.__exit__(None, None, None)
         cleanup_errors = []
         if not args.keep and not root_setup_problems():
             try:
                 cleanup_errors = apply_cleanup(cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
             except Exception as error:
                 cleanup_errors = [type(error).__name__ + ": " + str(error)]
+        leftover_interface = (remove_dummy_interface(scope.interface)
+                              if interface_created is not None else None)
         try:
-            report = teardown_report(NVMET, Path("/sys/class/nvme"), scope)
+            report = teardown_report(NVMET, Path("/sys/class/nvme"), scope,
+                                     interfaces=([leftover_interface]
+                                                 if leftover_interface else ()))
         except Exception as error:
             report = {"empty": False, "error": repr(error)}
         report["cleanup_errors"] = cleanup_errors
@@ -1629,6 +1715,7 @@ def run_rehearsal(args, scope, spec, cells):
             flush=True)
         if not args.keep:
             shutil.rmtree(fixture, ignore_errors=True)
+        release_global_lock(lock)
         work.joinpath("summary.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
         print(json.dumps({"complete": result.get("complete"),
                           "cells": len(result.get("cells", [])),
