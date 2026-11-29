@@ -775,8 +775,10 @@ def host_launch_scopes(scope, launch):
     if (not isinstance(root, str) or not root or type(partition) is not int
             or not 0 <= partition <= 0xffffffff):
         raise RehearsalError("owner host launch carries no storage root or partition")
-    if not owner_storage_root(scope, root).is_dir():
-        raise RehearsalError("owner host storage is not a directory: " + root)
+    # The capsule carries only launch.yaml and TLS: the owner creates
+    # `host.root` when it opens the host, after this record is written. Check
+    # containment and symlinks without requiring the directory to exist.
+    owner_storage_root(scope, root)
     return [{"root": root, "partition": partition}]
 
 

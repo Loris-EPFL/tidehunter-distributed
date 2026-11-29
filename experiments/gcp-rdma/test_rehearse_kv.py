@@ -516,6 +516,34 @@ class ScopeTests(unittest.TestCase):
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertTrue(report["empty"])
 
+    def test_a_host_capsule_records_before_its_storage_root_exists(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            guest = scope.work / "fixture" / "cells" / "case-1" / "node-0"
+            guest.mkdir(parents=True)
+            (guest / "tls").mkdir()
+            launch = self.host_launch(guest / "storage", 4)
+            launch_path = guest / "launch.yaml"
+            launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
+            self.assertFalse((guest / "storage").exists())
+            # start_owner records after extraction and before the owner runs.
+            launch = yaml.safe_load(launch_path.read_text())
+            self.assertEqual(rehearse_kv.host_launch_scopes(scope, launch),
+                             [{"root": str(guest / "storage"), "partition": 4}])
+            self.assertEqual(rehearse_kv.record_launch_identity(scope, launch), [])
+            self.assertEqual(rehearse_kv.read_recorded_scopes(scope),
+                             [{"root": str(guest / "storage"), "partition": 4}])
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertEqual(report["catalogue_rejected"], [])
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(
+                    rehearse_kv.apply_cleanup(
+                        rehearse_kv.cleanup_plan(configfs, sysfs, scope)), [])
+
     def test_a_symlinked_fixture_cannot_feed_a_foreign_catalogue(self):
         import yaml
         with tempfile.TemporaryDirectory() as root:
