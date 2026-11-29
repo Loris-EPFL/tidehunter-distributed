@@ -652,6 +652,85 @@ class ScopeTests(unittest.TestCase):
                     self.assertTrue((configfs / "hosts" / host).is_dir())
                 self.assertTrue(storage.is_dir())
 
+    @staticmethod
+    def write_dropping_catalog(storage, database, partition, generation=3):
+        """A catalogue whose entry carries serde_yaml's `!Dropping` struct tag."""
+        import yaml
+        import zlib
+        text = yaml.safe_dump({
+            "format": 1,
+            "target_pool": {"address": "198.18.0.15", "transport": "tcp",
+                            "public_port_base": 1000, "public_service_base": 4420,
+                            "commissioning_port_base": 1001,
+                            "commissioning_service_base": 4421},
+            "entries": [{
+                "database": list(bytes.fromhex(database)),
+                "principal": [1] * 32,
+                "slot": 0,
+                "spec": {
+                    "partition": {"partition": partition,
+                                  "inventory": {
+                                      "partitions": [partition],
+                                      "database": list(bytes.fromhex(database))}},
+                    "shape_yaml": "",
+                    "live_target": {
+                        "initiator_nqn": "nqn.2026-01.local.tidehunter:db-"
+                                         + "0" * 32 + "-p%08x-host" % partition,
+                        "initiator_id": [2] * 16,
+                        "durability_tier": "synchronous"}},
+                "state": "STATE"}]}, sort_keys=False)
+        text = text.replace(
+            "state: STATE\n",
+            "state: !Dropping\n"
+            "    final_generation: %d\n"
+            "    phase: TargetCleanup\n" % generation)
+        assert "!Dropping" in text
+        payload = text.encode()
+        (storage / rehearse_kv.CATALOG).write_bytes(
+            len(payload).to_bytes(4, "big")
+            + zlib.crc32(payload).to_bytes(4, "big") + payload)
+
+    def test_a_dropping_catalogue_state_is_accepted(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            storage = scope.work / "fixture" / "cells" / "case-1" / "node-0" / "storage"
+            storage.mkdir(parents=True)
+            launch = self.host_launch(storage, 4)
+            (storage.parent / "launch.yaml").write_text(
+                yaml.safe_dump(launch, sort_keys=False))
+            rehearse_kv.record_launch_identity(scope, launch)
+            database = "0123456789abcdef0123456789abcdef"
+            self.write_dropping_catalog(storage, database, 4)
+            raw = (storage / rehearse_kv.CATALOG).read_bytes()
+            with self.assertRaises(yaml.YAMLError):
+                yaml.safe_load(raw[8:])
+            loaded = yaml.load(raw[8:], Loader=rehearse_kv.catalog_loader())
+            self.assertEqual(loaded["entries"][0]["state"],
+                             {"tag": "Dropping",
+                              "value": {"final_generation": 3,
+                                        "phase": "TargetCleanup"}})
+            expected = sorted(rehearse_kv.database_host_nqns(database, 4))
+            self.assertEqual(rehearse_kv.catalog_entries(scope, str(storage), 4),
+                             [(database, 4)])
+            (configfs / "ports" / "1000" / "subsystems" / own).unlink()
+            shutil.rmtree(configfs / "subsystems" / own)
+            (configfs / "hosts" / own_host).rmdir()
+            for name in expected:
+                (configfs / "hosts" / name).mkdir()
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertEqual(report["owner_hosts"], expected)
+            self.assertEqual(report["catalogue_rejected"], [])
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.recorded_hosts, expected)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            for name in expected:
+                self.assertFalse((configfs / "hosts" / name).exists())
+
     def test_a_fifo_catalogue_is_rejected_without_blocking(self):
         with tempfile.TemporaryDirectory() as root:
             scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)

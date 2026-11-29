@@ -686,6 +686,39 @@ def read_catalog_file(path):
     return raw
 
 
+_CATALOG_LOADER = None
+
+
+def catalog_loader():
+    """A SafeLoader that accepts serde_yaml's `!Variant` enum tags.
+
+    The engine writes a struct-valued `HostState` variant as
+    `!Dropping {final_generation, phase}` (serde_yaml 0.9); a plain
+    SafeLoader refuses the tag and would discard a valid catalogue. The tag is
+    kept as data, and every engine state variant stays valid for identity
+    derivation. The subclass is local: the global SafeLoader is untouched.
+    """
+    global _CATALOG_LOADER
+    if _CATALOG_LOADER is None:
+        import yaml
+
+        class Loader(yaml.SafeLoader):
+            pass
+
+        def construct_tagged(loader, suffix, node):
+            if isinstance(node, yaml.MappingNode):
+                value = loader.construct_mapping(node, deep=True)
+            elif isinstance(node, yaml.SequenceNode):
+                value = loader.construct_sequence(node, deep=True)
+            else:
+                value = loader.construct_scalar(node)
+            return {"tag": suffix, "value": value}
+
+        Loader.add_multi_constructor("!", construct_tagged)
+        _CATALOG_LOADER = Loader
+    return _CATALOG_LOADER
+
+
 def catalog_entries(scope, root, partition):
     """Verified (database hex, partition) pairs of one owner host catalogue.
 
@@ -722,7 +755,7 @@ def catalog_entries(scope, root, partition):
     if zlib.crc32(payload) != checksum:
         raise CatalogueRejected("an owner host catalogue CRC differs")
     try:
-        value = yaml.safe_load(payload)
+        value = yaml.load(payload, Loader=catalog_loader())
     except yaml.YAMLError as error:
         raise CatalogueRejected("an owner host catalogue is not YAML: "
                                 + str(error)) from error
