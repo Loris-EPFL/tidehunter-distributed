@@ -171,7 +171,8 @@ class ScopeTests(unittest.TestCase):
                     ("nvme1", "traddr=10.0.0.9,trsvcid=4420,trtype=tcp", "tcp", own),
                     ("nvme2", "traddr=127.0.0.11,trsvcid=4420,trtype=rdma", "rdma", own),
                     ("nvme3", "traddr=127.0.0.11,trsvcid=4422,trtype=tcp", "tcp", own),
-                    ("nvme4", "traddr=127.0.0.11,trsvcid=4420,trtype=tcp", "tcp", foreign)):
+                    ("nvme4", "traddr=127.0.0.11,trsvcid=4420,trtype=tcp", "tcp", foreign),
+                    ("nvme5", "traddr=127.0.0.12,trsvcid=4422,trtype=tcp", "tcp", own)):
                 (sysfs / name).mkdir()
                 (sysfs / name / "address").write_text(address)
                 (sysfs / name / "transport").write_text(transport)

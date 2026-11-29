@@ -427,20 +427,27 @@ def owned_hosts(configfs, scope, *, strict=True):
     return sorted(result)
 
 
-def owned_service_map(scope):
-    return {(address, str(service)): port_id
-            for port_id, address, service in scope.ports()}
+def owned_endpoints(configfs, scope, *, strict=False):
+    """Exact (NQN, target address, service) triples published by our ports."""
+    owned = set(owned_subsystems(configfs, scope, strict=strict))
+    services = {port_id: (address, str(service))
+                for port_id, address, service in scope.ports()}
+    triples = set()
+    for port_id, links in owned_ports(configfs, scope, strict=strict):
+        address, service = services[port_id]
+        for link in links:
+            if link in owned:
+                triples.add((link, address, service))
+    return triples
 
 
-def owned_controllers(configfs, sysfs_nvme, scope):
-    """Controllers whose NQN is ours and whose target address and service match.
+def owned_controllers(configfs, sysfs_nvme, scope, *, strict=False):
+    """Controllers bound to one exact (NQN, address, service) triple we published.
 
     A matching address alone is not ownership: every process on the host can
-    reach 127.0.0.11-15. The NQN must be one this run exported, and the port
-    service must be the one this run bound.
+    reach 127.0.0.11-15. NQN and service must belong to the same owned port.
     """
-    owned = set(owned_subsystems(configfs, scope, strict=False))
-    services = owned_service_map(scope)
+    triples = owned_endpoints(configfs, scope, strict=strict)
     result = []
     for name in directory_entries(sysfs_nvme):
         path = Path(sysfs_nvme) / name
@@ -454,8 +461,7 @@ def owned_controllers(configfs, sysfs_nvme, scope):
         target = fields.get("traddr", address)
         service = fields.get("trsvcid", "")
         kind = fields.get("trtype", transport)
-        if (kind == "tcp" and nqn in owned
-                and (target, service) in services):
+        if kind == "tcp" and (nqn, target, service) in triples:
             result.append(name)
     return result
 
@@ -479,7 +485,7 @@ def cleanup_plan(configfs, sysfs_nvme, scope):
     plan.subsystems = owned_subsystems(configfs, scope)
     plan.hosts = owned_hosts(configfs, scope)
     plan.ports = owned_ports(configfs, scope)
-    plan.controllers = owned_controllers(configfs, sysfs_nvme, scope)
+    plan.controllers = owned_controllers(configfs, sysfs_nvme, scope, strict=True)
     for name in plan.controllers:
         plan.steps.append(("write", Path(sysfs_nvme) / name / "delete_controller", "1"))
     for port_id, links in plan.ports:
@@ -541,7 +547,7 @@ def configfs_report(configfs, sysfs_nvme, scope, *, strict=False):
         "subsystems": owned_subsystems(configfs, scope, strict=strict),
         "ports": [f"{port_id}" for port_id, _ in owned_ports(configfs, scope, strict=strict)],
         "hosts": owned_hosts(configfs, scope, strict=strict),
-        "controllers": owned_controllers(configfs, sysfs_nvme, scope),
+        "controllers": owned_controllers(configfs, sysfs_nvme, scope, strict=strict),
         "foreign_links": foreign,
     }
 
