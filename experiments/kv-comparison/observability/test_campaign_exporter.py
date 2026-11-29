@@ -275,6 +275,46 @@ class CaseIdentityTests(unittest.TestCase):
         del owner["partitions"]["0"]["counters"]["async_read_submissions"]
         self.assertNotIn("async_read_submissions", campaign.measurement_read_metrics(evidence, {}))
 
+    def test_declared_retired_group_is_admitted_as_unavailable(self):
+        evidence = {"schema_version": 1, "scope": "measurement_boundary",
+                    "retired_groups": ["owner_executor"],
+                    "deltas": {"coordinator": {"available": True, "counters": {"hits": 3}}}}
+        text = campaign.measurement_read_metrics(evidence, {})
+        self.assertIn('component="coordinator",path="hits"} 3', text)
+        self.assertIn('component="owner_executor"} 0', text)
+
+    def test_undeclared_or_malformed_retired_groups_still_reject(self):
+        base = {"schema_version": 1, "scope": "measurement_boundary",
+                "retired_groups": ["owner_executor"],
+                "deltas": {"coordinator": {"available": True, "counters": {"hits": 0}}}}
+        undeclared = copy.deepcopy(base)
+        del undeclared["retired_groups"]
+        with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
+            campaign.measurement_read_metrics(undeclared, {})
+        for declared in ("owner_executor", ["owner_executor", "owner_executor"],
+                         ["coordinator"], ["unknown"], [1]):
+            with self.subTest(declared=declared), \
+                    self.assertRaisesRegex(ValueError, "invalid retired measurement groups"):
+                campaign.measurement_read_metrics(base | {"retired_groups": declared}, {})
+        malformed = base | {"deltas": {"coordinator": {"available": True, "counters": {"hits": 0}},
+                                       "owner_executor": {"available": "yes"}}}
+        with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
+            campaign.measurement_read_metrics(malformed, {})
+        contradictory = base | {"deltas": {
+            "coordinator": {"available": True, "counters": {"hits": 0}},
+            "owner_executor": {"available": True, "partitions": {}}}}
+        with self.assertRaisesRegex(ValueError, "retired measurement group"):
+            campaign.measurement_read_metrics(contradictory, {})
+
+    def test_archived_owner_executor_group_without_declaration_still_admits(self):
+        owner = {"available": True,
+                 "partitions": {"0": {"available": True, "counters": {"wal_reads": 4}}}}
+        evidence = {"schema_version": 1, "scope": "measurement_boundary",
+                    "deltas": {"coordinator": {"available": True, "counters": {"hits": 0}},
+                               "owner_executor": owner}}
+        text = campaign.measurement_read_metrics(evidence, {})
+        self.assertIn('component="owner_executor",partition="0",path="wal_reads"} 4', text)
+
     def test_requested_route_labels_do_not_invent_live_measurements(self):
         selected = job() | {"backend": "tidehunter_nvme_tcp", "nvmeof_route": "live"}
         labels = campaign.context("run", selected)

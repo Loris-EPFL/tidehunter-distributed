@@ -1056,6 +1056,10 @@ const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
     "lane_inflight_op_max",
     "max_leased_in_flight",
 ];
+/// Component groups this binary no longer samples. Readers admit a listed group
+/// as explicitly unavailable and still reject an absent group that is not listed,
+/// so an accidental omission stays a failure instead of becoming missing data.
+const RETIRED_MEASUREMENT_GROUPS: &[&str] = &["owner_executor"];
 
 pub(crate) fn measurement_read_evidence(
     start: &serde_json::Value,
@@ -1136,6 +1140,9 @@ pub(crate) fn measurement_read_evidence(
         .collect::<serde_json::Map<_, _>>();
     serde_json::json!({
         "schema_version": 1, "scope": "measurement_boundary",
+        // Additive to schema 1: older readers ignore it and stay strict, while
+        // readers that know it admit the listed groups as unavailable.
+        "retired_groups": RETIRED_MEASUREMENT_GROUPS,
         "start_boundary": "after warmup, aging and measurement gate; before measurement run_phase",
         "end_boundary": "after measurement run_phase and worker drain; before completion gate, profile finalization and postqualification",
         "measurement_attempted": attempted, "measurement_drained": drained,

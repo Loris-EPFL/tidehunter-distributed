@@ -339,6 +339,31 @@ class CloudMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "advertised measurement read evidence"):
                 cloud.admit_measurement_read_evidence(directory)
 
+    def test_retired_owner_executor_group_is_admitted_from_its_declaration(self):
+        evidence = {"schema_version": 1, "scope": "measurement_boundary",
+                    "measurement_attempted": True, "measurement_drained": True,
+                    "retired_groups": ["owner_executor"], "start": {}, "end": {},
+                    "deltas": {"coordinator": {"available": True, "counters": {"hits": 0}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "result"
+            result.mkdir()
+            (result / "manifest.json").write_text(json.dumps(
+                {"run": {"measurement_read_evidence_schema_version": 1}}))
+            path = result / "measurement-read-evidence.json"
+            path.write_text(json.dumps(evidence))
+            self.assertEqual(cloud.admit_measurement_read_evidence(directory)["observed"], evidence)
+            owner = {"available": True,
+                     "partitions": {"0": {"available": True, "counters": {"wal_reads": 0}}}}
+            archived = evidence | {"retired_groups": [], "deltas": {
+                "coordinator": {"available": True, "counters": {"hits": 0}},
+                "owner_executor": owner}}
+            path.write_text(json.dumps(archived))
+            self.assertEqual(cloud.admit_measurement_read_evidence(directory)["observed"], archived)
+            del evidence["retired_groups"]
+            path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
+                cloud.admit_measurement_read_evidence(directory)
+
     def spec(self, repeats):
         return {
             "schema_version": 1, "seed": 1775, "repeats": repeats,

@@ -278,6 +278,29 @@ def read_path_metrics(evidence, labels):
     return result
 
 
+# Non-coordinator component groups a producer may declare retired. Coordinator
+# reads are the measurement itself and can never be retired.
+RETIRED_MEASUREMENT_GROUPS = frozenset({
+    "owner_executor", "client_resident", "owner_grants",
+    "owner_output_abandoned", "owner_response", "client_resident_lanes"})
+
+
+def retired_measurement_groups(evidence):
+    """Groups the producing binary declares it no longer samples.
+
+    The declaration is additive to schema 1 so archived evidence stays strict:
+    an absent group is admitted as explicitly unavailable only when the producer
+    lists it, and an undeclared absent or malformed group still rejects admission.
+    """
+    declared = evidence.get("retired_groups")
+    if declared is None:
+        return frozenset()
+    if (not isinstance(declared, list) or any(not isinstance(name, str) for name in declared)
+            or len(set(declared)) != len(declared) or not set(declared) <= RETIRED_MEASUREMENT_GROUPS):
+        raise ValueError("invalid retired measurement groups")
+    return frozenset(declared)
+
+
 def measurement_read_metrics(evidence, labels):
     if evidence is None:
         return ""
@@ -286,6 +309,7 @@ def measurement_read_metrics(evidence, labels):
     deltas = evidence.get("deltas")
     if not isinstance(deltas, dict):
         raise ValueError("measurement read deltas missing")
+    retired = retired_measurement_groups(evidence)
     labels = labels | {"scope": "measurement_boundary"}
     overhead = evidence.get("q0_overhead")
     supplemental = client_pool_metrics(evidence.get("client_pool"), labels)
@@ -337,8 +361,16 @@ def measurement_read_metrics(evidence, labels):
         components += ("owner_output_abandoned",)
     for component in components:
         group = deltas.get(component)
+        if group is None and component in retired:
+            # The producer declared the group retired, so the partition record is
+            # explicitly unavailable rather than silently absent.
+            result += sample("kv_case_read_evidence_available", 0,
+                             labels | {"component": component})
+            continue
         if not isinstance(group, dict) or type(group.get("available")) is not bool:
             raise ValueError("invalid measurement partition group")
+        if component in retired and group["available"]:
+            raise ValueError("retired measurement group reports availability")
         local = labels | {"component": component}
         result += sample("kv_case_read_evidence_available", int(group["available"]), local)
         if group["available"]:

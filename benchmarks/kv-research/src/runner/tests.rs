@@ -3514,6 +3514,23 @@ fn read_boundary() -> serde_json::Value {
 }
 
 #[test]
+fn retired_owner_executor_group_is_declared_in_the_artifact() {
+    let start = read_boundary();
+    let measured = measurement_read_evidence(&start, &start, true, true);
+    assert_eq!(
+        measured["retired_groups"],
+        serde_json::json!(["owner_executor"])
+    );
+    assert!(measured["deltas"].get("owner_executor").is_none());
+    let unavailable = measurement_read_evidence(&start, &start, false, false);
+    assert_eq!(
+        unavailable["retired_groups"],
+        serde_json::json!(["owner_executor"])
+    );
+    assert_eq!(unavailable["deltas"]["available"], false);
+}
+
+#[test]
 fn live_inline_boundaries_require_complete_monotone_route_counts() {
     let start = read_boundary();
     let mut end = start.clone();

@@ -169,8 +169,11 @@ The runner and backends produce `result/measurement-read-evidence.json` with
 start and end observations around the measured workload: start is quiescent after
 warmup/aging and the measurement gate; end is after measured requests drain,
 before postqualification and the completion gate. Attempt and drain status are
-explicit when a phase fails. Tidehunter collects fresh authenticated per-owner
-snapshots sequentially, not as one globally atomic cross-owner instant.
+explicit when a phase fails. Tidehunter no longer samples per-owner read-executor
+counters: the producer lists the `owner_executor` group in the top-level
+`retired_groups` field, a reader records a declared absent group as explicitly
+unavailable, and an undeclared absent or malformed group still fails admission.
+Archived evidence that carries `owner_executor` counters remains admissible.
 Monotone per-counter deltas and nonmonotone gauges are reported separately;
 availability and resets are explicit and missing values are never filled with
 zero. Logical WAL reads are not evidence of physical NVMe access.
