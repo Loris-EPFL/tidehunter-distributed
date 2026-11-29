@@ -1154,9 +1154,11 @@ class ContainerMode:
             result["live_target_shutdown"] = nvme_campaign_owner.admit_live_shutdown(
                 guest, launch_path, launch, index, status)
         root = self.cloud.cloud_campaign.owner_launch_config(launch)["root"]
-        database = self.cloud.guarded(root, launch_path.parent, must_exist=True)
-        shutil.rmtree(database)
-        result["database_removed"] = str(database)
+        database = self.cloud.guarded(root, launch_path.parent)
+        result["database_removed"] = None
+        if database.exists():
+            shutil.rmtree(database)
+            result["database_removed"] = str(database)
         return result
 
     @staticmethod
