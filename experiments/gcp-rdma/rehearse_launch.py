@@ -934,13 +934,14 @@ class GuestStarter:
     def identity_path(self, name):
         return self.guest_root / name / 'identity.json'
 
-    def start(self, *, index, name, control_ip, rdma_ip, instance_id, owner_nonce):
+    def start(self, *, index, name, control_ip, rdma_ip, instance_id, owner_nonce,
+              network=None, gateway=None):
         import rehearse_fakes
         directory = self.guest_root / name
         for leaf in ('mnt', 'data', 'units', 'gcp-control', 'kv-control',
                      'observation', 'headroom'):
             (directory / leaf).mkdir(parents=True, exist_ok=True)
-        metadata_ip = f'127.0.0.{2 + index}'
+        metadata_ip = gateway or f'127.0.0.{2 + index}'
         identity = {'index': index, 'name': name, 'id': str(instance_id),
                     'zone': ZONE, 'internal_ip': control_ip, 'rdma_ip': rdma_ip,
                     'project_id': PROJECT, 'project_number': '514867804006',
@@ -985,8 +986,11 @@ class GuestStarter:
                       '-v', f'{directory}/gcp-control:/var/lib/tidehunter-gcp-control',
                       '-v', f'{directory}/kv-control:/var/lib/tidehunter-kv-control',
                       '-v', f'{directory}/observation:/var/lib/tidehunter-observation']
+        network_argv = (['--network', network, '--ip', control_ip,
+                         '--cap-add', 'NET_ADMIN']
+                        if network else ['--network', 'host'])
         command = ['docker', 'run', '-d', '--name', name,
-                   '--network', 'host', '--privileged',
+                   *network_argv, '--privileged',
                    '--init',
                    '--memory', NODE_MEMORY, '--memory-swap', NODE_MEMORY,
                    '--cap-drop=SYS_BOOT', '--cap-drop=SYS_MODULE',
@@ -1001,8 +1005,12 @@ class GuestStarter:
                    '-v', '/var/run/docker.sock:/var/run/docker.sock',
                    '-e', 'TIDEHUNTER_REHEARSAL=1',
                    '-e', 'TIDEHUNTER_REHEARSAL_GUEST=/rehearsal/work/identity.json',
-                   '-e', 'TIDEHUNTER_REHEARSAL_STORE=' + os.environ['TIDEHUNTER_REHEARSAL_STORE'],
-                   '-e', 'TIDEHUNTER_REHEARSAL_API=' + os.environ['TIDEHUNTER_REHEARSAL_API'],
+                   '-e', 'TIDEHUNTER_REHEARSAL_STORE=' + (
+                       ('http://' + gateway + ':' + os.environ['REHEARSAL_STORE_PORT'])
+                       if gateway else os.environ['TIDEHUNTER_REHEARSAL_STORE']),
+                   '-e', 'TIDEHUNTER_REHEARSAL_API=' + (
+                       ('http://' + gateway + ':' + os.environ['REHEARSAL_API_PORT'])
+                       if gateway else os.environ['TIDEHUNTER_REHEARSAL_API']),
                    '-e', 'TIDEHUNTER_REHEARSAL_UNITS=/run/tidehunter-rehearsal-units',
                    '-e', 'PYTHONPATH=/rehearsal/harness',
                    '-e', 'TIDEHUNTER_REHEARSAL_SOURCE='
@@ -1252,19 +1260,16 @@ def stage_inputs(args, work, engine, seal, revision):
                                  else sorted(p.name for p in Path(path).iterdir())
                                  if Path(path).is_dir() else sha256_file(path))
         elif stage == 'S2':
-            evidence = Path(args.evidence or EVIDENCE_DEFAULT)
-            files = sorted(evidence.glob('*-diagnostic.json'))
-            base.update(evidence_dir=str(evidence),
-                        diagnostics=[sha256_file(path) for path in files])
-            if (seal / 'package-receipt.json').exists():
-                base['package_manifest'] = json.loads(
-                    (seal / 'package-receipt.json').read_text())['manifest_sha256']
+            base['package_manifest'] = (json.loads(
+                (seal / 'package-receipt.json').read_text())['manifest_sha256']
+                if (seal / 'package-receipt.json').exists() else None)
+            base['pairs'] = 5
         elif stage == 'S3':
             base.update(evidence_dir=str(Path(args.evidence or EVIDENCE_DEFAULT)),
                         package_manifest=(json.loads(
                             (seal / 'package-receipt.json').read_text())['manifest_sha256']
                             if (seal / 'package-receipt.json').exists() else None))
-        elif stage == 'N1':
+        elif stage in ('N1', 'N2', 'N3'):
             base['native_spec'] = manual_campaign._digest(
                 manual_campaign._json(manual_campaign.native_twin_spec()))
         return base

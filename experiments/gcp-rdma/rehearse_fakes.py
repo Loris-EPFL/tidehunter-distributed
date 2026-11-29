@@ -649,6 +649,47 @@ class MetadataFleet:
             thread.join(timeout=5)
 
 
+class _BridgeHandler(_MetadataHandler):
+    """One metadata endpoint on a bridge gateway, keyed by source address."""
+    tables = {}
+
+    def do_GET(self):
+        self.table = self.tables.get(self.client_address[0])
+        if self.table is None:
+            self.send_error(404)
+            return
+        return super().do_GET()
+
+
+class MetadataBridge:
+    """One metadata endpoint per pair bridge; the source IP selects identity."""
+
+    def __init__(self, gateway):
+        self.gateway = gateway
+        self.tables = {}
+        self.server = None
+        self.thread = None
+
+    def add(self, address, identity):
+        if address != self.gateway:
+            raise ValueError('bridge metadata address must be the gateway')
+        self.tables[address] = MetadataTable(identity)
+
+    def __enter__(self):
+        handler = type('_Handler', (_BridgeHandler,), {'tables': self.tables})
+        self.server = ThreadingHTTPServer((self.gateway, 80), handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+
+
 def metadata_addresses(count, *, base=2):
     return [f'127.0.0.{base + index}' for index in range(count)]
 

@@ -6,8 +6,9 @@ passed stage when the inputs digest is unchanged; it never reruns a passed
 stage merely because the command was repeated. Stages run in risk order and
 stop at the first failure.
 
-S1-S3 are cloud-free. S4-S6/N2 are kernel stages: they take the machine-wide
-kv rehearsal lock and refuse a non-empty target before doing anything. They are
+S1-S3 are cloud-free. N1-N3 are native stages: no nvmet, no RDMA target, no
+kernel lock, so they may run alongside S4-S6. S4-S6 take the machine-wide kv
+rehearsal lock and refuse a non-empty target before doing anything; they are
 deliberately not executed by this task.
 """
 import hashlib
@@ -20,7 +21,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ORDER = ('S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'N1', 'N2', 'N3')
-KERNEL_STAGES = {'S4', 'S5', 'S6', 'N2'}
+KERNEL_STAGES = {'S4', 'S5', 'S6'}
 PREREQUISITES = {'S2': ('S1',), 'S3': ('S1',), 'S4': ('S1', 'S3'),
                  'S5': ('S4',), 'S6': ('S5',), 'N1': ('S1', 'S3'),
                  'N2': ('N1',), 'N3': ('N2',)}
