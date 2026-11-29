@@ -437,11 +437,14 @@ class ScopeTests(unittest.TestCase):
         }
 
     @staticmethod
-    def write_catalog(storage, database, partition):
+    def write_catalog(storage, database, partition, *, crc=True, frame_format=1,
+                      inventory_database=None, entry_partition=None):
         """A durable host catalogue in its real CRC frame and YAML payload."""
         import yaml
+        import zlib
+        entry_partition = partition if entry_partition is None else entry_partition
         payload = yaml.safe_dump({
-            "format": 1,
+            "format": frame_format,
             "target_pool": {"address": "198.18.0.15", "transport": "tcp",
                             "public_port_base": 1000, "public_service_base": 4420,
                             "commissioning_port_base": 1001,
@@ -451,16 +454,23 @@ class ScopeTests(unittest.TestCase):
                 "principal": [1] * 32,
                 "slot": 0,
                 "spec": {
-                    "partition": {"partition": partition,
-                                  "inventory": {"partitions": [partition]}},
+                    "partition": {"partition": entry_partition,
+                                  "inventory": {
+                                      "partitions": [entry_partition],
+                                      "database": list(bytes.fromhex(
+                                          inventory_database or database))}},
                     "shape_yaml": "",
                     "live_target": {
                         "initiator_nqn": "nqn.2026-01.local.tidehunter:db-"
-                                         + "0" * 32 + "-p%08x-host" % partition,
+                                         + "0" * 32 + "-p%08x-host" % entry_partition,
                         "initiator_id": [2] * 16,
                         "durability_tier": "synchronous"}},
                 "state": "Preparing"}]}).encode()
-        frame = len(payload).to_bytes(4, "big") + (0).to_bytes(4, "big") + payload
+        checksum = zlib.crc32(payload)
+        if not crc:
+            checksum ^= 0xffffffff
+        frame = (len(payload).to_bytes(4, "big")
+                 + checksum.to_bytes(4, "big") + payload)
         (storage / rehearse_kv.CATALOG).write_bytes(frame)
 
     def test_a_host_schema_launch_names_its_crashed_setup_hosts(self):
@@ -539,8 +549,49 @@ class ScopeTests(unittest.TestCase):
                 (storage / rehearse_kv.CATALOG).read_bytes())
             (storage / rehearse_kv.CATALOG).unlink()
             (storage / rehearse_kv.CATALOG).symlink_to(Path(root) / "real-catalogue")
-            with self.assertRaises(rehearse_kv.RehearsalError):
-                rehearse_kv.catalog_database_ids(scope, str(storage))
+            with self.assertRaises(rehearse_kv.CatalogueRejected):
+                rehearse_kv.catalog_entries(scope, str(storage), 2)
+
+    def test_a_rejected_catalogue_contributes_no_hosts(self):
+        import yaml
+        cases = {"crc": {"crc": False},
+                 "partition": {"entry_partition": 3},
+                 "database": {"inventory_database": "ff" * 16},
+                 "format": {"frame_format": 2}}
+        for name, options in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as root:
+                scope, configfs, sysfs, own, foreign, own_host, foreign_host = \
+                    self.tree(root)
+                storage = scope.work / "fixture" / "cells" / "case-1" / "node-0" / "storage"
+                storage.mkdir(parents=True)
+                launch = self.host_launch(storage, 4)
+                (storage.parent / "launch.yaml").write_text(
+                    yaml.safe_dump(launch, sort_keys=False))
+                database = "0123456789abcdef0123456789abcdef"
+                self.write_catalog(storage, database, 4, **options)
+                rehearse_kv.record_launch_identity(scope, launch)
+                names = rehearse_kv.database_host_nqns(database, 4)
+                (configfs / "ports" / "1000" / "subsystems" / own).unlink()
+                shutil.rmtree(configfs / "subsystems" / own)
+                (configfs / "hosts" / own_host).rmdir()
+                for host in names:
+                    (configfs / "hosts" / host).mkdir()
+                with mock.patch.object(rehearse_kv, "docker") as docker:
+                    docker.return_value.stdout = ""
+                    report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+                self.assertFalse(report["empty"])
+                self.assertEqual(report["owner_hosts"], [])
+                self.assertEqual([item["root"] for item in
+                                  report["catalogue_rejected"]], [str(storage)])
+                plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+                self.assertEqual(plan.recorded_hosts, [])
+                self.assertEqual(plan.storage, [])
+                with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                       side_effect=lambda path: shutil.rmtree(path)):
+                    self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+                for host in names:
+                    self.assertTrue((configfs / "hosts" / host).is_dir())
+                self.assertTrue(storage.is_dir())
 
     def test_storage_removal_refuses_a_symlinked_fixture_root(self):
         with tempfile.TemporaryDirectory() as root:

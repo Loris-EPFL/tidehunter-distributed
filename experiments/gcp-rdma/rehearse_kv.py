@@ -56,11 +56,13 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE.parents[1]
@@ -81,6 +83,7 @@ GLOBAL_LOCK = ".kv-rehearsal.lock"
 RECORDED_HOSTS = "recorded-hosts.json"
 CATALOG = "tcp-owner-host-v1"
 CATALOG_BYTES = 8 << 20
+CATALOG_FORMAT = 1
 OWNER_STOP_SECONDS = 60
 OWNER_CONTROL_PORT = 9400
 LIVE_SERVICE_BASE = 4420
@@ -100,6 +103,10 @@ class RehearsalError(RuntimeError):
 
 class RehearsalStopped(Exception):
     """The operator stopped the run; owners must be reaped before cleanup."""
+
+
+class CatalogueRejected(RehearsalError):
+    """An owner host catalogue failed verification; it contributes no hosts."""
 
 
 # Owner teardown runs on several threads; the recorded host list is one file.
@@ -574,7 +581,7 @@ def merge_recorded_hosts(scope, hosts):
 def record_owned_hosts(configfs, scope):
     """Persist every host NQN this run can prove, before any removal."""
     hosts = set(scoped_linked_hosts(configfs, scope))
-    hosts.update(owner_identity_hosts(scope))
+    hosts.update(owner_evidence(scope)[0])
     return merge_recorded_identity(scope, hosts=hosts)
 
 
@@ -630,9 +637,9 @@ def owner_storage_root(scope, root):
 
 
 def read_catalog_file(path):
-    """Read one catalogue through O_NOFOLLOW, bounded, or None when absent."""
+    """Read one catalogue through O_NOFOLLOW; regular files only, bounded."""
     path = Path(path)
-    if not path.exists():
+    if not os.path.lexists(path):
         return None
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -640,6 +647,8 @@ def read_catalog_file(path):
         raise RehearsalError("cannot open an owner host catalogue: "
                              + str(error)) from error
     try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise RehearsalError("an owner host catalogue is not a regular file")
         chunks = []
         remaining = CATALOG_BYTES + 1
         while remaining > 0:
@@ -656,46 +665,80 @@ def read_catalog_file(path):
     return raw
 
 
-def catalog_database_ids(scope, root):
-    """(database hex, partition) pairs of one durable owner host catalogue.
+def catalog_entries(scope, root, partition):
+    """Verified (database hex, partition) pairs of one owner host catalogue.
 
-    The host schema carries only the partition and the storage root; the
-    database id is chosen at provisioning, so the owner's own catalogue under
-    that root is the durable proof. Its frame is an 8-byte length/CRC header
-    followed by YAML (`storage::read_metadata`, `crc::CrcFrame`).
+    Mirrors `storage::read_metadata` and `HostCatalog::load`/`validate`: an
+    8-byte big-endian length then CRC-32 (`crc32fast`) header, YAML payload,
+    format 1, strictly sorted unique databases, unique slots, no zero
+    database, `spec.partition.inventory.database` equal to the entry database,
+    and every partition equal to the recorded scope partition. Anything else
+    raises `CatalogueRejected`; the catalogue then contributes no hosts.
     """
     import yaml
-    directory = owner_storage_root(scope, root)
-    if not directory.is_dir():
-        return []
-    raw = read_catalog_file(reject_symlinks(Path(scope.work), directory / CATALOG,
-                                            "owner host catalogue"))
+    try:
+        directory = owner_storage_root(scope, root)
+        if not directory.is_dir():
+            return []
+        path = reject_symlinks(Path(scope.work), directory / CATALOG,
+                               "owner host catalogue")
+        raw = read_catalog_file(path)
+    except CatalogueRejected:
+        raise
+    except RehearsalError as error:
+        raise CatalogueRejected(str(error)) from error
     if raw is None:
         return []
     if len(raw) < 8:
-        raise RehearsalError("an owner host catalogue is truncated")
+        raise CatalogueRejected("an owner host catalogue is truncated")
     length = int.from_bytes(raw[0:4], "big")
+    checksum = int.from_bytes(raw[4:8], "big")
+    if length in (0, 0xffffffff) or checksum == 0xffffffff:
+        raise CatalogueRejected("an owner host catalogue has no metadata frame")
     if length + 8 != len(raw):
-        raise RehearsalError("an owner host catalogue frame length differs")
+        raise CatalogueRejected("an owner host catalogue frame length differs")
+    payload = raw[8:]
+    if zlib.crc32(payload) != checksum:
+        raise CatalogueRejected("an owner host catalogue CRC differs")
     try:
-        value = yaml.safe_load(raw[8:])
+        value = yaml.safe_load(payload)
     except yaml.YAMLError as error:
-        raise RehearsalError("an owner host catalogue is not YAML: " + str(error)) from error
-    entries = value.get("entries") if isinstance(value, dict) else None
+        raise CatalogueRejected("an owner host catalogue is not YAML: "
+                                + str(error)) from error
+    if not isinstance(value, dict) or value.get("format") != CATALOG_FORMAT:
+        raise CatalogueRejected("an owner host catalogue format differs")
+    entries = value.get("entries")
     if not isinstance(entries, list):
-        raise RehearsalError("an owner host catalogue has no entry list")
+        raise CatalogueRejected("an owner host catalogue has no entry list")
     result = set()
+    previous = None
+    slots = set()
     for entry in entries:
         database = entry.get("database") if isinstance(entry, dict) else None
         spec = entry.get("spec") if isinstance(entry, dict) else None
-        partition = spec.get("partition") if isinstance(spec, dict) else None
-        index = partition.get("partition") if isinstance(partition, dict) else None
+        config = spec.get("partition") if isinstance(spec, dict) else None
+        inventory = config.get("inventory") if isinstance(config, dict) else None
+        index = config.get("partition") if isinstance(config, dict) else None
+        slot = entry.get("slot") if isinstance(entry, dict) else None
         if (not isinstance(database, list) or len(database) != 16
                 or any(type(byte) is not int or not 0 <= byte <= 255
-                       for byte in database)
-                or type(index) is not int or not 0 <= index <= 0xffffffff):
-            raise RehearsalError("an owner host catalogue entry is invalid")
-        result.add((bytes(database).hex(), index))
+                       for byte in database)):
+            raise CatalogueRejected("an owner host catalogue entry is invalid")
+        identifier = bytes(database)
+        if identifier == bytes(16):
+            raise CatalogueRejected("an owner host catalogue entry has no database")
+        if previous is not None and previous >= identifier:
+            raise CatalogueRejected("an owner host catalogue is not strictly sorted")
+        previous = identifier
+        if (type(slot) is not int or slot < 0 or slot in slots
+                or not isinstance(inventory, dict)
+                or inventory.get("database") != database):
+            raise CatalogueRejected("an owner host catalogue entry identity differs")
+        slots.add(slot)
+        if type(index) is not int or index != partition:
+            raise CatalogueRejected(
+                "an owner host catalogue partition differs from the recorded scope")
+        result.add((identifier.hex(), index))
     return sorted(result)
 
 
@@ -705,11 +748,11 @@ def database_host_nqns(database, partition):
     return [scope + "host", scope + "commission"]
 
 
-def scope_host_nqns(scope, root):
+def scope_host_nqns(scope, root, partition):
     """Host NQNs named by one host-schema storage root's catalogue."""
     result = []
-    for database, partition in catalog_database_ids(scope, root):
-        result.extend(database_host_nqns(database, partition))
+    for database, index in catalog_entries(scope, root, partition):
+        result.extend(database_host_nqns(database, index))
     return result
 
 
@@ -742,21 +785,34 @@ def record_launch_identity(scope, launch):
     scopes = host_launch_scopes(scope, launch)
     hosts = list(launch_host_nqns(launch))
     for entry in scopes:
-        hosts.extend(scope_host_nqns(scope, entry["root"]))
+        try:
+            hosts.extend(scope_host_nqns(scope, entry["root"], entry["partition"]))
+        except CatalogueRejected:
+            continue
     return merge_recorded_identity(scope, hosts=hosts, scopes=scopes)
 
 
-def owner_identity_hosts(scope):
-    """Host NQNs of every admitted owner launch in this run's fixture.
+def owner_evidence(scope):
+    """(host NQNs, catalogue rejections) of this run's fixture and record.
 
     Launch documents are written before the owner starts and the owner's own
     catalogue is durable before a host is created, so both identify a host
     object even when the owner crashed between setup and export and no link
-    was ever recorded. They are evidence only: removal records them first.
+    was ever recorded. A catalogue that fails verification contributes no
+    hosts; the rejection is reported instead. Evidence only: removal records
+    it first.
     """
     import yaml
     root = Path(scope.work) / "fixture" / "cells"
-    result = set()
+    hosts = set()
+    rejected = []
+
+    def resolve(entry):
+        try:
+            hosts.update(scope_host_nqns(scope, entry["root"], entry["partition"]))
+        except CatalogueRejected as error:
+            rejected.append({"root": entry["root"], "reason": str(error)})
+
     for path in sorted(root.glob("*/node-*/launch.yaml")):
         reject_symlinks(Path(scope.work), path, "owner launch")
         try:
@@ -766,15 +822,20 @@ def owner_identity_hosts(scope):
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             continue
         try:
-            result.update(launch_host_nqns(launch))
+            hosts.update(launch_host_nqns(launch))
             scopes = host_launch_scopes(scope, launch)
         except RehearsalError:
             continue
         for entry in scopes:
-            result.update(scope_host_nqns(scope, entry["root"]))
+            resolve(entry)
     for entry in read_recorded_scopes(scope):
-        result.update(scope_host_nqns(scope, entry["root"]))
-    return sorted(result)
+        resolve(entry)
+    unique = {(item["root"], item["reason"]): item for item in rejected}
+    return sorted(hosts), [unique[key] for key in sorted(unique)]
+
+
+def owner_identity_hosts(scope):
+    return owner_evidence(scope)[0]
 
 
 def owner_host_candidates(scope):
@@ -782,11 +843,19 @@ def owner_host_candidates(scope):
     return recorded_host_candidates(scope) | set(owner_identity_hosts(scope))
 
 
+def owner_host_report(configfs, scope):
+    """(existing owner host objects, catalogue rejections) for the teardown."""
+    configfs = Path(configfs)
+    hosts, rejected = owner_evidence(scope)
+    candidates = recorded_host_candidates(scope) | set(hosts)
+    existing = sorted(host for host in candidates
+                      if (configfs / "hosts" / host).is_dir())
+    return existing, rejected
+
+
 def leftover_owner_hosts(configfs, scope):
     """Owner host objects that still exist in configfs, by identity or record."""
-    configfs = Path(configfs)
-    return sorted(host for host in owner_host_candidates(scope)
-                  if (configfs / "hosts" / host).is_dir())
+    return owner_host_report(configfs, scope)[0]
 
 
 def leftover_recorded_hosts(configfs, scope):
@@ -946,7 +1015,11 @@ def cleanup_plan(configfs, sysfs_nvme, scope):
     plan.ports = owned_ports(configfs, scope)
     plan.sysfs_nvme = Path(sysfs_nvme)
     plan.fixture = Path(scope.work) / "fixture"
-    plan.storage = owner_storage_paths(scope)
+    # A rejected catalogue contributes no hosts, so its storage root is the
+    # only remaining evidence of the database it names. Keep it rather than
+    # delete the reason the teardown is not empty.
+    plan.storage = ([] if owner_evidence(scope)[1]
+                    else owner_storage_paths(scope))
     plan.controller_identities = owned_controller_identities(
         configfs, sysfs_nvme, scope, strict=True)
     plan.controllers = sorted(plan.controller_identities)
@@ -1042,11 +1115,13 @@ def configfs_report(configfs, sysfs_nvme, scope, *, strict=False):
     links = subsystem_port_links(configfs)
     candidates = [name for name, ports in links.items() if ours & set(ports)]
     foreign = foreign_subsystem_links(configfs, scope, candidates)
+    owner_hosts, catalogue_rejected = owner_host_report(configfs, scope)
     return {
         "subsystems": owned_subsystems(configfs, scope, strict=strict),
         "ports": [f"{port_id}" for port_id, _ in owned_ports(configfs, scope, strict=strict)],
         "hosts": owned_hosts(configfs, scope, strict=strict),
-        "owner_hosts": leftover_owner_hosts(configfs, scope),
+        "owner_hosts": owner_hosts,
+        "catalogue_rejected": catalogue_rejected,
         "controllers": owned_controllers(configfs, sysfs_nvme, scope, strict=strict),
         "foreign_links": foreign,
     }
@@ -1066,6 +1141,7 @@ def container_filter(scope):
 def assemble_teardown(scope, configfs_parts, owner_storage, interfaces=(),
                       live_owners=()):
     report = dict(configfs_parts)
+    report.setdefault("catalogue_rejected", [])
     report.update({
         "interfaces": sorted(interfaces),
         "containers": sorted(name for name in docker(
@@ -1078,8 +1154,9 @@ def assemble_teardown(scope, configfs_parts, owner_storage, interfaces=(),
     })
     report["empty"] = not any(report[key] for key in
                               ("subsystems", "ports", "hosts", "owner_hosts",
-                               "controllers", "foreign_links", "interfaces", "containers",
-                               "images", "cells", "owner_storage", "live_owners"))
+                               "catalogue_rejected", "controllers", "foreign_links",
+                               "interfaces", "containers", "images", "cells",
+                               "owner_storage", "live_owners"))
     return report
 
 
