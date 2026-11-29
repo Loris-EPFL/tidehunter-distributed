@@ -6,3 +6,9 @@ RUN python3 -m venv --system-site-packages /opt/tidehunter-python && \
     /opt/tidehunter-python/bin/python3 -m pip install --no-cache-dir 'pyyaml==6.0.2' && \
     /opt/tidehunter-python/bin/python3 -c \
       'import sys, yaml; assert yaml.__version__ == "6.0.2"; assert sys.executable == "/opt/tidehunter-python/bin/python3"'
+
+# Static Docker CLI for the privileged driver container. The driver starts the
+# owner and coordinator containers through the mounted daemon socket.
+RUN curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.3.1.tgz \
+    | tar -xz -C /usr/local/bin --strip-components=1 docker/docker && \
+    docker --version

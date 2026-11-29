@@ -227,6 +227,26 @@ class HostPlanTests(unittest.TestCase):
         self.assertNotIn("os.geteuid", source)
         self.assertNotIn("sudo python3", source)
 
+    def test_the_outer_command_is_unprivileged_and_mounts_the_driver_surface(self):
+        argv = rehearse_kv.driver_argv(
+            image="rehearsal:test", engine=Path(rehearse_kv.ENGINE),
+            binary=Path(sys.executable), libs=Path(sys.executable).parent,
+            tag="t1", inner=["--inside-driver", "--work", rehearse_kv.DRIVER_WORK])
+        self.assertEqual(argv[:2], ["docker", "run"])
+        self.assertIn("--privileged", argv)
+        self.assertIn("/var/run/docker.sock:/var/run/docker.sock", argv)
+        self.assertIn(rehearse_kv.DRIVER_WORK + ":" + rehearse_kv.DRIVER_WORK, argv)
+        self.assertIn("--inside-driver", argv)
+        self.assertNotIn("sudo", argv)
+
+    def test_the_teardown_filter_excludes_the_driver_container(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope = rehearse_kv.scope_for("t1", Path(root))
+            pattern = rehearse_kv.container_filter(scope)
+            self.assertNotRegex("reh-t1-driver", pattern)
+            self.assertRegex("reh-t1-coordinator", pattern)
+            self.assertRegex("reh-t1-o4", pattern)
+
     def test_the_driver_config_carries_source_sha256(self):
         with tempfile.TemporaryDirectory() as root:
             scope = rehearse_kv.scope_for("cfg", Path(root))

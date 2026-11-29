@@ -26,14 +26,14 @@ database id at provisioning time. Ownership is proved from the ten fixed port
 ids and their bound addresses instead. Only subsystems linked from those ports
 and the hosts linked from those subsystems are removed.
 
-The driver runs as the normal user and needs no `sudo`. Root-only work
-(configfs cleanup, configfs and controller reads, and removal of container-owned
-files) runs in one short-lived privileged helper container. The owner starts the
-modules once from `scratch/KvRehearsal/ROOT-SETUP.md` and confirms it. The
-driver refuses to start until that setup exists and the confirmation is passed.
+The host invocation needs no `sudo`. It starts one privileged driver container
+with the source, binary, libraries, `/var/lib/th-reh`, `/dev`, configfs and the
+Docker socket mounted. The whole matrix runs as root inside that container, so
+the production owner-trust checks, owner identity capture, database removal and
+scoped configfs cleanup are unchanged. The owner starts the modules once from
+`scratch/KvRehearsal/ROOT-SETUP.md` and confirms it.
 """
 import argparse
-import base64
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -498,12 +498,16 @@ def owner_storage_paths(scope):
     return sorted(str(path) for path in root.glob("*/node-*/storage") if path.is_dir())
 
 
+def container_filter(scope):
+    return "^" + re.escape(scope.container_prefix) + r"(coordinator|o[0-4])$"
+
+
 def assemble_teardown(scope, configfs_parts, owner_storage):
     report = dict(configfs_parts)
     report.update({
         "containers": sorted(name for name in docker(
             "ps", "-a", "--format", "{{.Names}}",
-            "--filter", "name=^" + scope.container_prefix).stdout.splitlines() if name),
+            "--filter", "name=" + container_filter(scope)).stdout.splitlines() if name),
         "images": directory_entries(scope.image_root),
         "cells": directory_entries(scope.work / "cells"),
         "owner_storage": list(owner_storage),
@@ -517,99 +521,6 @@ def assemble_teardown(scope, configfs_parts, owner_storage):
 def teardown_report(configfs, sysfs_nvme, scope):
     return assemble_teardown(scope, configfs_report(configfs, sysfs_nvme, scope),
                              owner_storage_paths(scope))
-
-
-def host_teardown(helper, scope):
-    """Configfs and owner-file reads happen in the helper; containers on the host."""
-    parts = helper.call({"action": "inspect"})
-    return assemble_teardown(scope, parts["configfs"], parts["owner_storage"])
-
-
-def chmod_readable(paths):
-    """Add read/traverse bits; container-root files stay host-readable."""
-    errors = []
-    for name in paths:
-        root = Path(name)
-        if not root.exists():
-            continue
-        for directory, children, names in os.walk(root):
-            try:
-                os.chmod(directory, os.stat(directory).st_mode | 0o555)
-            except OSError as error:
-                errors.append(f"chmod {directory}: {error}")
-            for child in names:
-                path = Path(directory) / child
-                try:
-                    mode = path.lstat().st_mode
-                    os.chmod(path, mode | (0o444 if not path.is_symlink() else 0))
-                except OSError as error:
-                    errors.append(f"chmod {path}: {error}")
-    return errors
-
-
-def remove_paths(paths, root):
-    """Remove exact files below one owned root; never accept another path."""
-    root = Path(root)
-    errors = []
-    for name in paths:
-        path = Path(name)
-        if path != root and root not in path.parents:
-            raise RehearsalError("removal escapes the rehearsal work tree: " + str(path))
-        if not path.exists():
-            continue
-        try:
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
-        except OSError as error:
-            errors.append(f"remove {path}: {error}")
-    return errors
-
-
-def helper_dispatch(payload):
-    action = payload.get("action")
-    scope = scope_for(payload["tag"], payload["work"])
-    if action == "inspect":
-        return {"configfs": configfs_report(NVMET, Path("/sys/class/nvme"), scope),
-                "owner_storage": owner_storage_paths(scope)}
-    if action == "cleanup":
-        plan = cleanup_plan(NVMET, Path("/sys/class/nvme"), scope)
-        errors = apply_cleanup(plan)
-        return {"errors": errors,
-                "subsystems": len(plan.subsystems), "hosts": len(plan.hosts),
-                "ports": len(plan.ports), "controllers": len(plan.controllers)}
-    if action == "chmod":
-        return {"errors": chmod_readable(payload.get("paths", []))}
-    if action == "remove":
-        return {"errors": remove_paths(payload.get("paths", []), scope.work)}
-    raise RehearsalError("unknown helper action: " + str(action))
-
-
-class PrivilegedHelper:
-    """One short-lived privileged container for configfs and root-owned files."""
-
-    def __init__(self, image, engine, work):
-        self.image = image
-        self.engine = Path(engine).resolve(strict=True)
-        self.work = Path(work).resolve()
-
-    def call(self, payload, *, timeout=300):
-        payload = dict(payload, work=str(self.work))
-        encoded = base64.b64encode(json.dumps(payload, sort_keys=True).encode()).decode()
-        argv = ["docker", "run", "--rm", "--privileged", "--network", "host",
-                "-v", f"{NVMET}:/sys/kernel/config",
-                "-v", "/sys/class/nvme:/sys/class/nvme",
-                "-v", "/dev:/dev",
-                "-v", f"{self.engine}:{self.engine}:ro",
-                "-v", f"{self.work}:{self.work}",
-                self.image, "/opt/tidehunter-python/bin/python3",
-                str(Path(__file__).resolve()), "--helper-json", encoded]
-        result = host(argv, timeout=timeout)
-        try:
-            return json.loads(result.stdout)
-        except ValueError as error:
-            raise RehearsalError("helper returned no JSON: " + (result.stdout or "")[-1000:]) from error
 
 
 def assert_teardown_empty(report):
@@ -731,14 +642,13 @@ class ManagedProcess:
 class ContainerMode:
     """Local controller adapter that executes every process in its container."""
 
-    def __init__(self, fleet, config, fixture, helper=None, controller=None):
+    def __init__(self, fleet, config, fixture, controller=None):
         import campaign
         import cloud_controller
         self.cloud = cloud_controller
         self.fleet = fleet
         self.config = config
         self.fixture = Path(fixture)
-        self.helper = helper
         self.controller = controller
         self.units = {}
         self.logs = {}
@@ -830,10 +740,8 @@ class ContainerMode:
         return {"LD_LIBRARY_PATH": libs + ":/opt/amazon/efa/lib",
                 "FDB_CLIENT_LIB_DIR": libs, "FDB_CLIENT_LIB_PATH": libs}
 
-    def exec_capture(self, argv, timeout, *, check=False, user=True):
+    def exec_capture(self, argv, timeout, *, check=False):
         command = ["docker", "exec", "-i"]
-        if user:
-            command += ["--user", f"{os.getuid()}:{os.getgid()}"]
         for key, value in self.environment().items():
             command += ["-e", f"{key}={value}"]
         command += [self.fleet.container(-1), *(str(item) for item in argv)]
@@ -868,20 +776,6 @@ class ContainerMode:
         temporary.write_text(json.dumps(normalized, sort_keys=True, separators=(",", ":")) + "\n")
         temporary.replace(path)
         return normalized
-
-    def chmod(self, paths):
-        if self.helper is None:
-            raise RehearsalError("the privileged helper is not configured")
-        reply = self.helper.call({"action": "chmod", "paths": [str(path) for path in paths]})
-        if reply.get("errors"):
-            raise RehearsalError("chmod failed: " + json.dumps(reply["errors"]))
-
-    def remove(self, paths):
-        if self.helper is None:
-            raise RehearsalError("the privileged helper is not configured")
-        reply = self.helper.call({"action": "remove", "paths": [str(path) for path in paths]})
-        if reply.get("errors"):
-            raise RehearsalError("removal failed: " + json.dumps(reply["errors"]))
 
     def start_owner(self, index, request, case, timeout):
         import nvme_campaign_owner
@@ -933,7 +827,6 @@ class ContainerMode:
                 raise RehearsalError("owner exited before readiness; see " + str(guest / "owner.log"))
             marker = Path(launch["ready_file"])
             if marker.is_file():
-                self.chmod([guest])
                 address = marker.read_text().strip()
                 if address != launch["listen"]:
                     raise RehearsalError("owner readiness differs from the typed launch")
@@ -965,7 +858,6 @@ class ContainerMode:
         if not graceful:
             self.kill_in_container(index, process.pid)
             process.wait(10)
-        self.chmod([guest])
         status = self.owner_status(process, ready=False, graceful=graceful)
         process.close()
         result = {"after": status, "stop_command_completed": True,
@@ -975,7 +867,7 @@ class ContainerMode:
                 guest, launch_path, launch, index, status)
         root = self.cloud.cloud_campaign.owner_launch_config(launch)["root"]
         database = self.cloud.guarded(root, launch_path.parent, must_exist=True)
-        self.remove([database])
+        shutil.rmtree(database)
         result["database_removed"] = str(database)
         return result
 
@@ -1270,7 +1162,6 @@ def run_qualification(controller, mode, job):
         mode.units["qualification-client"]["process"].wait(30)
         status = mode.unit_status("qualification-client")
         mode.stop_client("qualification-client")
-        mode.chmod([directory])
         summary = json.loads((directory / "result" / "summary.json").read_text())
         if (summary.get("status") != "completed" or status.get("ExecMainStatus") != "0"
                 or status.get("SubState") != "exited"):
@@ -1338,7 +1229,6 @@ def run_cell(controller, mode, job, progress):
             controller.tide_cleanup_forbidden = True
             receipt.setdefault("cleanup_errors", []).append(
                 {"phase": "stop_tide", "type": type(error).__name__, "message": str(error)})
-    mode.chmod([directory])
     stored = controller.checkpoint_case(job, receipt)
     key = stored.get("key") if isinstance(stored, dict) else None
     progress.append({"case_id": job["case_id"], "status": receipt["status"],
@@ -1436,8 +1326,12 @@ def main(argv=None):
                         help="the runtime library directory the campaign binds")
     parser.add_argument("--source-sha256", default=None,
                         help="the sealed source digest; defaults to the git tree manifest")
-    parser.add_argument("--helper-json", default=None,
-                        help="internal: one privileged helper request")
+    parser.add_argument("--source-revision", default=None,
+                        help="internal: revision resolved on the host")
+    parser.add_argument("--inside-driver", action="store_true",
+                        help="internal: run the matrix inside the privileged driver container")
+    parser.add_argument("--driver-image", default=None,
+                        help="image for the privileged driver container; defaults to --image")
     parser.add_argument("--spec", type=Path, default=None,
                         help="the reviewed matrix spec; the default derives the 30-cell shape")
     parser.add_argument("--jobs", type=Path, default=None,
@@ -1457,18 +1351,11 @@ def main(argv=None):
     parser.add_argument("--keep", action="store_true",
                         help="keep containers and fixture for inspection")
     args = parser.parse_args(argv)
-    if args.helper_json is not None:
-        payload = json.loads(base64.b64decode(args.helper_json).decode())
-        try:
-            reply = helper_dispatch(payload)
-        except Exception as error:
-            reply = {"error": type(error).__name__ + ": " + str(error), "complete": False}
-        print(json.dumps(reply, sort_keys=True))
-        return 0 if "error" not in reply else 1
     if not 1024 <= args.max_keys <= 8192:
         raise SystemExit("--max-keys must be 1024..8192")
     try:
         tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
+        args.tag = tag
         scope = scope_for(tag, Path(args.work) / ("reh-" + tag))
         preflight(args)
         spec, cells = load_cells(args, tag)
@@ -1476,7 +1363,61 @@ def main(argv=None):
         print("rehearsal refused: " + str(error), file=sys.stderr)
         return 2
     checklist(args, scope, cells)
+    if not args.inside_driver:
+        return run_driver_container(args, argv)
     return run_rehearsal(args, scope, spec, cells)
+
+
+DRIVER_WORK = "/var/lib/th-reh"
+
+
+def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
+    name = CONTAINER_PREFIX + sanitize_tag(tag) + "-driver"
+    argv = ["docker", "run", "--rm", "-i", "--name", name,
+            "--privileged", "--network", "host", "--pid", "host", "--cgroupns", "host",
+            "-v", f"{NVMET}:/sys/kernel/config",
+            "-v", "/sys/class/nvme:/sys/class/nvme",
+            "-v", "/dev:/dev",
+            "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro",
+            "-v", "/var/run/docker.sock:/var/run/docker.sock",
+            "-v", f"{DRIVER_WORK}:{DRIVER_WORK}",
+            "-v", f"{engine}:{engine}:ro",
+            "-v", f"{binary.parent}:{binary.parent}:ro",
+            "-v", f"{libs}:{libs}:ro",
+            *[item for path in extra_mounts
+              for item in ("-v", f"{path}:{path}:ro")],
+            image, "/opt/tidehunter-python/bin/python3",
+            str(Path(__file__).resolve()), *inner]
+    return assert_host_command(argv)
+
+
+def run_driver_container(args, argv):
+    """Start the privileged driver container; the host stays unprivileged."""
+    original = list(sys.argv[1:] if argv is None else argv)
+    tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
+    inner = [part for part in original if part != "--inside-driver"]
+    while "--work" in inner:
+        index = inner.index("--work")
+        del inner[index:index + 2]
+    inner += ["--inside-driver", "--work", DRIVER_WORK, "--tag", tag]
+    engine = Path(ENGINE).resolve(strict=True)
+    binary = Path(args.binary).resolve(strict=True)
+    libs = Path(args.libs).resolve(strict=True)
+    revision = host(["git", "-C", str(engine), "rev-parse", "HEAD"]).stdout.strip()
+    source = source_digest(engine, revision, args.source_sha256)
+    inner += ["--source-revision", revision, "--source-sha256", source]
+    image = args.driver_image or args.image
+    docker("image", "inspect", image)
+    extra = [str(Path(path).resolve().parent) for path in (args.spec, args.jobs)
+             if path is not None]
+    command = driver_argv(image=image, engine=engine, binary=binary, libs=libs,
+                          tag=tag, inner=inner, extra_mounts=extra)
+    name = CONTAINER_PREFIX + tag + "-driver"
+    if docker("inspect", name, check=False).returncode == 0:
+        docker("rm", "-f", name, check=False, timeout=60)
+    print("driver: " + " ".join(command), flush=True)
+    result = subprocess.run(command)
+    return result.returncode
 
 
 def run_rehearsal(args, scope, spec, cells):
@@ -1489,16 +1430,9 @@ def run_rehearsal(args, scope, spec, cells):
     fixture = work / "fixture"
     store_dir = work / "store"
     engine = Path(ENGINE).resolve(strict=True)
-    helper = PrivilegedHelper(args.image, engine, work)
     for path in (fixture, store_dir):
         if path.exists():
-            if path == store_dir:
-                shutil.rmtree(path)
-            else:
-                reply = helper.call({"action": "remove", "paths": [str(path)]})
-                if reply.get("errors"):
-                    raise RehearsalError("cannot clear the previous fixture: "
-                                         + json.dumps(reply["errors"]))
+            shutil.rmtree(path)
     fixture.mkdir(parents=True)
     work.joinpath("cells").mkdir(parents=True, exist_ok=True)
     server = rehearse_store.Server(store_dir, BUCKET, host="127.0.0.1", port=0)
@@ -1525,13 +1459,13 @@ def run_rehearsal(args, scope, spec, cells):
             {"project_id": PROJECT}).objects(BUCKET)}
         deadline = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                  time.gmtime(time.time() + args.hours * 3600))
-        revision = host(["git", "-C", str(engine), "rev-parse", "HEAD"]).stdout.strip()
+        revision = args.source_revision or host(
+            ["git", "-C", str(engine), "rev-parse", "HEAD"]).stdout.strip()
+        source = args.source_sha256 or source_digest(engine, revision, None)
         config = build_config(scope=scope, spec=spec, cells=cells, binary=binary,
                               libs=libs, engine=engine, revision=revision,
-                              deadline=deadline,
-                              source_sha256=source_digest(engine, revision,
-                                                          args.source_sha256))
-        mode = ContainerMode(fleet, config, fixture, helper=helper)
+                              deadline=deadline, source_sha256=source)
+        mode = ContainerMode(fleet, config, fixture)
         controller = cloud_controller.Controller(config, clients, local_mode=mode)
         mode.controller = controller
         controller.root.mkdir(mode=0o700)
@@ -1553,7 +1487,6 @@ def run_rehearsal(args, scope, spec, cells):
                                     "status": "completed"})
             print("[PASS] " + job["case_id"], flush=True)
         mode.qualification = None
-        mode.chmod([controller.root / "cases"])
         controller.export(None)
         store = clients["objects"]
         checkpoints = [verify_checkpoint(store, prefix, job) for job in cells]
@@ -1579,12 +1512,11 @@ def run_rehearsal(args, scope, spec, cells):
         cleanup_errors = []
         if not args.keep and not root_setup_problems():
             try:
-                reply = helper.call({"action": "cleanup"})
-                cleanup_errors = list(reply.get("errors") or [])
+                cleanup_errors = apply_cleanup(cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
             except Exception as error:
                 cleanup_errors = [type(error).__name__ + ": " + str(error)]
         try:
-            report = host_teardown(helper, scope)
+            report = teardown_report(NVMET, Path("/sys/class/nvme"), scope)
         except Exception as error:
             report = {"empty": False, "error": repr(error)}
         report["cleanup_errors"] = cleanup_errors
@@ -1595,9 +1527,7 @@ def run_rehearsal(args, scope, spec, cells):
             {key: value for key, value in report.items() if key != "empty"}, sort_keys=True)),
             flush=True)
         if not args.keep:
-            reply = helper.call({"action": "remove", "paths": [str(fixture)]})
-            if reply.get("errors"):
-                result["fixture_cleanup_error"] = reply["errors"]
+            shutil.rmtree(fixture, ignore_errors=True)
         work.joinpath("summary.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
         print(json.dumps({"complete": result.get("complete"),
                           "cells": len(result.get("cells", [])),
