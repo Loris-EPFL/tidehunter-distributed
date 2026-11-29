@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
+sys.path.insert(0, str(ROOT / "experiments"))
+import read_allowance
 import kernel_nvme_tcp_ci as kernel
 
 
@@ -116,6 +118,39 @@ class NegativeSpecs(unittest.TestCase):
                     self.assertEqual(spec["backend"]["options"]["path"],
                                      str(root / ("negative-" + name) / "stage3" / "db"
                                          / f"owner-layout-{index}" / "coordinator"))
+
+
+class ReadAllowanceBudget(unittest.TestCase):
+    """The prepared layout budgets the engine's whole read-lane charge."""
+
+    def test_the_two_owner_layout_covers_its_lane_charge(self):
+        deployment, _specs = kernel.campaign_modules()
+        name = kernel.LAYOUT_NAMESPACES[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(deployment, "certificates",
+                              lambda path, owners: path.mkdir()):
+                config, _nodes = deployment.prepare(
+                    root / "deployment", {name: {"key_spaces": []}}, root / "remote",
+                    shape_yamls={name: "key_spaces: []\n"},
+                    hosts=["127.0.0.1"] * kernel.LAYOUT_OWNERS,
+                    owners=kernel.LAYOUT_OWNERS, port=kernel.LAYOUT_PORT,
+                    transport="tcp", coordinator_cache=0, live_transport="tcp")
+        document = config["databases"][name]
+        live = document["live_nvme"]
+        rings = 2 if live["queue_geometry"]["poll_queues"] else 1
+        charge = (document["read_lanes"] * len(document["endpoints"])
+                  * read_allowance.LIVE_READ_CACHE_CAPACITY * rings
+                  * live["max_inflight_bytes"]
+                  + document["read_cache_bytes"] + document["max_pending_read_bytes"])
+        self.assertGreaterEqual(document["read_memory_allowance_bytes"], charge)
+
+    def test_the_helper_budgets_the_prepared_ring_size(self):
+        allowance = read_allowance.coordinator_read_allowance_bytes(
+            owners=2, read_lanes=2, coordinator_cpus=4, requests=32,
+            poll_queues=0, cache_bytes=0, ring_bytes=16793600)
+        self.assertEqual(allowance, 2 * 2 * read_allowance.LIVE_READ_CACHE_CAPACITY
+                         * 16793600 + read_allowance.READ_PENDING_BYTES)
 
 
 class RestartReopen(unittest.TestCase):

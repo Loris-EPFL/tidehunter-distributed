@@ -406,9 +406,8 @@ def one_run(args, *, label, stop_by):
         identity = owner_identity(owner.pid, launch_path)
         kernel.copy_receipts(nodes, specs, prepared_root, namespace, owners=1)
         document = config['databases'][namespace]
-        # The prepared document's 128 MiB allowance predates the benchmark
-        # client's 16 MiB ring charge; one lane and 512 MiB admit the run.
-        document['read_memory_allowance_bytes'] = 512 * 1024 * 1024
+        # One lane is the proof's controller pose; the prepared document's
+        # derived allowance already covers it.
         document['read_lanes'] = 1
         spec = kernel.layout_spec(specs, document,
                                   prepared_root, 0, reopen=False)

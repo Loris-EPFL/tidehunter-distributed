@@ -25,6 +25,10 @@ import q0_campaign
 from q0_campaign import SELECTION as Q0_SELECTION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from read_allowance import (LIVE_READ_CACHE_CAPACITY, MAX_AUTO_READ_LANES,
+                            MAX_COORDINATOR_READ_ALLOWANCE_BYTES, READ_PENDING_BYTES,
+                            coordinator_read_allowance_bytes, live_inflight_bytes,
+                            resolved_read_lanes)
 from portable_transport import runtime_backend, transport_for_case, validate_transport, protocol_key, select_backends
 from nvmeof import spdk_measurement
 
@@ -388,21 +392,6 @@ PERF_PROFILE_MIX = {
 GIB = 1024**3
 MIB = 1024**2
 
-# Coordinator live read memory, mirrored from the engine
-# (`tidehunter/src/distributed/remote_db.rs` `validate_lane_memory` and
-# `tcp/live_read.rs` `LIVE_READ_CACHE_CAPACITY`): one lane keeps this many grant
-# rings, each ring retains up to `max_inflight_bytes`, and a poll queue adds a
-# second ring per grant. The read cache and the pending-read window are charged
-# once, not per lane. A coordinator that omits `read_lanes` shares the host
-# CPUs between its owners, at least one and at most `MAX_AUTO_READ_LANES`.
-LIVE_READ_CACHE_CAPACITY = 8
-MAX_AUTO_READ_LANES = 16
-READ_PENDING_BYTES = 64 * MIB
-MIN_COORDINATOR_READ_ALLOWANCE_BYTES = 512 * MIB
-MAX_COORDINATOR_READ_ALLOWANCE_BYTES = 16 * GIB
-# The read slice never exceeds three quarters of the coordinator host memory,
-# the same bound `validate_read_tier_memory` applies to a read-tier job.
-COORDINATOR_READ_ALLOWANCE_RAM = (3, 4)
 DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS = 32
 PERF_OWNER_COUNT = 5
 # The admitted GCP machine types and their vCPU counts. A planner resolves
@@ -411,56 +400,6 @@ PERF_OWNER_COUNT = 5
 MACHINE_VCPUS = {'z4m-highmem-16': 16, 'z4m-highmem-32': 32, 'h4d-highmem-192-lssd': 192}
 PERF_COORDINATOR_MACHINE = 'z4m-highmem-16'
 PERF_COORDINATOR_VCPUS = MACHINE_VCPUS[PERF_COORDINATOR_MACHINE]
-
-
-def live_inflight_bytes(requests):
-    """The engine's `max_inflight_bytes` for a live request bound."""
-    if type(requests) is not int or not 1 <= requests <= 1024:
-        raise ValueError("live_max_inflight_requests must be an integer in 1..1024")
-    return min(1024**3, requests * 512 * 1024)
-
-
-def resolved_read_lanes(read_lanes, coordinator_cpus, owners):
-    """The engine's per-owner lane count; auto shares the coordinator host CPUs."""
-    if type(owners) is not int or owners < 1:
-        raise ValueError("read lanes need a positive owner count")
-    if read_lanes is not None:
-        if type(read_lanes) is not int or not 1 <= read_lanes <= 1024:
-            raise ValueError("read_lanes must be an integer in 1..1024")
-        return read_lanes
-    if type(coordinator_cpus) is not int or coordinator_cpus < 1:
-        raise ValueError("automatic read lanes need the coordinator host CPU count")
-    return max(1, min(MAX_AUTO_READ_LANES, coordinator_cpus // owners))
-
-
-def coordinator_read_allowance_bytes(*, owners, read_lanes, coordinator_cpus,
-                                     requests, poll_queues, cache_bytes,
-                                     coordinator_memory_mib=None):
-    """The allowance that covers the engine's worst-case lane charge.
-
-    The charge is `lanes x owners x LIVE_READ_CACHE_CAPACITY grants x one or two
-    rings x max_inflight_bytes`, plus the cache and the pending window. The
-    result is at least the reviewed minimum and never above the coordinator
-    host memory cap, which a plan must refuse rather than prepare.
-    """
-    lanes = resolved_read_lanes(read_lanes, coordinator_cpus, owners)
-    rings = 2 if poll_queues else 1
-    need = (lanes * owners * LIVE_READ_CACHE_CAPACITY * rings * live_inflight_bytes(requests)
-            + cache_bytes + READ_PENDING_BYTES)
-    allowance = max(MIN_COORDINATOR_READ_ALLOWANCE_BYTES, need)
-    if allowance > MAX_COORDINATOR_READ_ALLOWANCE_BYTES:
-        raise ValueError(
-            f"coordinator read allowance {allowance} exceeds the "
-            f"{MAX_COORDINATOR_READ_ALLOWANCE_BYTES} byte campaign cap")
-    if coordinator_memory_mib is not None:
-        numerator, denominator = COORDINATOR_READ_ALLOWANCE_RAM
-        cap = int(coordinator_memory_mib) * MIB * numerator // denominator
-        if allowance > cap:
-            raise ValueError(
-                f"coordinator read allowance {allowance} exceeds "
-                f"{numerator}/{denominator} of the coordinator host memory ({cap} bytes)")
-    return allowance
-
 
 
 def _perf_cell(cell_id, family, **changes):
