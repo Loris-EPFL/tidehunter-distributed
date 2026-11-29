@@ -764,7 +764,12 @@ impl LiveReadCache {
     ///
     /// `Err` means the ring failed. Every flight on the grant is then given a
     /// copy of the error before it returns, so no waiter is left without one.
-    /// Drain every available CQE on the flight's grant and route it.
+    ///
+    /// This call holds the lane for the whole inline-active epoch: the lane
+    /// worker waits while any inline flight is registered and never polls.
+    /// Reap the abandoned residue of every *other* grant here, or a CQE left
+    /// by a deadline would keep its ring slot, buffer and owner pin until the
+    /// last inline flight of the lane ends.
     pub(crate) fn inline_progress(
         &mut self,
         handle: &InlineHandle,
@@ -775,6 +780,7 @@ impl LiveReadCache {
                 "inline live grant disappeared",
             )));
         };
+        self.reap_inline_residue(counters);
         let grant = &mut self.grants[index];
         let result = grant.inline_io_mut().progress();
         fold_stats(counters, grant);

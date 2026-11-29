@@ -1960,6 +1960,9 @@ fn a_force_failed_inline_flight_keeps_its_id_until_the_cqe() {
 /// flight exists on another ring. Only the grant with a live flight defers to
 /// its leader; without this, the abandoned ring keeps its slot, DMA buffer and
 /// owner pin until every inline flight of the lane ends.
+///
+/// The lane worker does not poll while an inline flight holds the lane, so the
+/// live flight's leader turn is the only reaper. This test drives that turn.
 #[test]
 fn abandoned_inline_residue_is_reaped_beside_a_live_flight() {
     let mut lane = lane(4);
@@ -1982,22 +1985,22 @@ fn abandoned_inline_residue_is_reaped_beside_a_live_flight() {
         .begin_inline(&lane.b, deadline, None)
         .expect("the second grant starts a live inline flight");
     let live_id = live.flight.id();
+    // Keep the live flight pending, so its leader turn cannot finish it and
+    // the lane stays in the inline-active epoch.
+    lane.cache.hold_inline_completions(&[live_id]);
     assert!(
         !lane.cache.inline_grants.is_empty(),
-        "the live flight is registered while the residue is polled"
+        "the live flight is registered while the residue is reaped"
     );
     let bound = Instant::now() + PROGRESS_CAP;
     loop {
-        let mut done = Vec::new();
-        lane.cache
-            .poll(&mut lane.client, 1, &mut done)
-            .expect("the residue poll succeeds beside a live flight");
+        let _ = lane.cache.inline_progress(&live, None);
         if !lane.cache.inline_pending_ids.contains(&abandoned_id) {
             break;
         }
         assert!(
             Instant::now() < bound,
-            "the abandoned ring was not reaped beside a live flight"
+            "the abandoned ring was not reaped on the leader turn"
         );
         let _ = lane.cache.wait(Duration::from_millis(10));
     }
@@ -2034,6 +2037,7 @@ fn abandoned_inline_residue_is_reaped_beside_a_live_flight() {
         "the abandoned grant is released"
     );
     // Harvest the live flight so the cache owns no DMA at drop.
+    lane.cache.release_inline_held();
     let bound = Instant::now() + PROGRESS_CAP;
     loop {
         let _ = lane.cache.inline_progress(&live, None);
