@@ -1,47 +1,35 @@
 """Offline admission of the reviewed performance-plan campaign.
 
-The tests bind three properties the plan needs: the reviewed cell set is exact,
-the campaign-cap gate passes at the declared spend, and every per-cell knob
-reaches the generated RunConfig.
+Three properties the plan needs: the reviewed cell set is exact, the campaign-cap
+gate passes at the declared spend, and every generated RunConfig is admitted by
+the real engine prepare and validate commands (not a prepared-document stub).
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'experiments/gcp-rdma'), str(ROOT / 'experiments/kv-comparison')]
 
 import manual_campaign as manual  # noqa: E402
+import cloud_campaign as cloud  # noqa: E402
+import cloud_controller as controller  # noqa: E402
 
-cloud = manual.workflow_input.cloud_campaign
 CELLS = cloud.PERF_CELL_COUNT
 CEILING_CENTS = 9668
+BINARY = Path(os.environ.get('KV_RESEARCH_BIN', ROOT / 'target' / 'debug' / 'kv-research'))
 
 
-def _prepared_remote():
-    """A structurally valid prepared document; the builder owns the read knobs."""
-    return {
-        'storage': {'partitions': [0] * 5,
-                    'batch_limits': {'max_operations': 519, 'max_encoded_bytes': 500000}},
-        'endpoints': [], 'tls': {}, 'timeout': {'secs': 30, 'nanos': 0},
-        'max_admitted_batches': 8192, 'max_pending_batches': 64,
-        'max_pending_bytes': 33554432, 'max_pending_reads': 256,
-        'max_pending_read_bytes': 67108864,
-        'live_nvme': {'host_nqn': 'nqn.2026-11.test:perf',
-                      'host_id': [1] * 16, 'max_inflight_requests': 32,
-                      'max_inflight_bytes': 4194304, 'connect_timeout_ms': 10000,
-                      'io_timeout_ms': 30000, 'leased_durability': 'native'},
-    }
-
-
-def _prepared_options():
-    return {'path': '/tmp/perf-case/database', 'owners': 5,
-            'coordinator_read_cache_bytes': 0,
-            'external_remote_config': _prepared_remote(),
-            'durability_tier': 'native',
-            'external_owner_durability_receipts': []}
+def _offline_config():
+    """The controller fields the prepare document needs; no cloud client is read."""
+    return {'spec': {'mode': 'standard-with-live-nvmeof',
+                     'backends': ['tidehunter_nvme_rdma']},
+            'fleet': {'coordinator': {'address': '127.0.0.10'},
+                      'nodes': [{'address': f'127.0.0.1{index + 1}'} for index in range(5)]}}
 
 
 class PerfSpecTest(unittest.TestCase):
@@ -102,30 +90,73 @@ class PerfSpecTest(unittest.TestCase):
             manual.admit_campaign_cap(CEILING_CENTS, value=refused)
 
 
-class PerfRunConfigTest(unittest.TestCase):
-    def test_every_cell_knob_reaches_the_run_config(self):
-        for job in manual._reviewed_jobs(manual.perf_spec()):
-            config = cloud.make_run_config(job, '/tmp/perf-case', _prepared_options(), 'a' * 40)
-            options = config['backend']['options']
-            remote = options['external_remote_config']
-            planned = cloud.perf_planned_knobs(job)
-            self.assertEqual(options['coordinator_read_cache_bytes'], planned['read_cache_bytes'],
-                             job['case_id'])
-            self.assertEqual(options['value_cache_size'], planned['value_cache_size'],
-                             job['case_id'])
-            self.assertEqual(remote['read_cache_bytes'], planned['read_cache_bytes'])
-            self.assertEqual(remote['read_memory_allowance_bytes'],
-                             planned['read_memory_allowance_bytes'])
-            self.assertEqual(remote['read_lanes'], planned['read_lanes'])
-            self.assertEqual(remote['pin_read_lanes'], planned['pin_read_lanes'])
-            self.assertEqual(remote['live_nvme']['queue_geometry'], planned['queue_geometry'])
-            if job.get('batch_size'):
-                self.assertEqual(config['workload']['batch_size'], job['batch_size'])
-            expected_mode = 'open_loop' if job['offered_ops_per_second'] else 'closed_loop'
-            self.assertEqual(config['execution']['mode'], expected_mode)
-            if job['offered_ops_per_second']:
-                self.assertEqual(config['execution']['offered_ops_per_second'],
-                                 job['offered_ops_per_second'])
+class PreparedAdmissionTest(unittest.TestCase):
+    """Every generated config goes through the real prepare and validate CLI."""
+
+    def setUp(self):
+        if not BINARY.is_file():
+            self.skipTest(f'build {BINARY} (cargo build -p kv-research) to admit generated configs')
+
+    def _prepare(self, job, case_dir):
+        batch_rows = controller.planned_write_batches_per_partition(dict(job, owner_count=5))
+        prep = controller.external_prepare_input(
+            _offline_config(), job, str(case_dir / 'guest'), storage_batches=batch_rows)
+        source = case_dir / 'prepare-input.json'
+        source.write_text(json.dumps(prep))
+        prepared = case_dir / 'prepared'
+        result = subprocess.run([str(BINARY), '--prepare-external-case', str(source),
+                                 '--output', str(prepared)],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, f"{job['case_id']}: {result.stderr[-800:]}")
+        return prep, json.loads((prepared / 'remote.json').read_text()), prepared
+
+    def test_every_cell_is_prepared_and_admitted(self):
+        jobs = manual._reviewed_jobs(manual.perf_spec())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for job in jobs:
+                case_dir = root / job['case_id']
+                case_dir.mkdir()
+                prep, remote, prepared = self._prepare(job, case_dir)
+                options = {'path': str(prepared / 'database'),
+                           'evidence': str(case_dir / 'read-evidence'), 'owners': 5,
+                           'key_count': max(1048576, job['keys']),
+                           'max_batches_per_partition': prep['max_batches_per_partition'],
+                           'coordinator_read_cache_bytes': job['coordinator_cache_bytes'],
+                           'external_remote_config': remote, 'durability_tier': 'native',
+                           'external_owner_durability_receipts': []}
+                if job.get('value_cache_size'):
+                    options['value_cache_size'] = job['value_cache_size']
+                config = cloud.make_run_config(job, case_dir, options, 'a' * 40)
+                planned = cloud.perf_planned_knobs(job)
+                emitted = config['backend']['options']
+                actual = emitted['external_remote_config']
+                self.assertEqual(emitted['coordinator_read_cache_bytes'],
+                                 planned['read_cache_bytes'], job['case_id'])
+                self.assertEqual(emitted['value_cache_size'],
+                                 planned['value_cache_size'], job['case_id'])
+                self.assertEqual(actual['read_lanes'], planned['read_lanes'], job['case_id'])
+                self.assertEqual(actual['pin_read_lanes'], planned['pin_read_lanes'], job['case_id'])
+                self.assertEqual(actual['live_nvme']['queue_geometry'],
+                                 planned['queue_geometry'], job['case_id'])
+                self.assertEqual(actual['read_memory_allowance_bytes'],
+                                 planned['read_memory_allowance_bytes'], job['case_id'])
+                if job.get('batch_limits') is not None:
+                    self.assertEqual(actual['storage']['batch_limits']['max_operations'],
+                                     job['batch_limits']['max_operations'], job['case_id'])
+                if job.get('batch_size'):
+                    self.assertEqual(config['workload']['batch_size'],
+                                     job['batch_size'], job['case_id'])
+                expected_mode = 'open_loop' if job['offered_ops_per_second'] else 'closed_loop'
+                self.assertEqual(config['execution']['mode'], expected_mode, job['case_id'])
+                path = case_dir / 'config.json'
+                path.write_text(json.dumps(config))
+                checked = subprocess.run(
+                    [str(BINARY), '--config', str(path), '--output', str(case_dir / 'run'),
+                     '--validate-config'],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(checked.returncode, 0,
+                                 f"{job['case_id']}: {checked.stderr[-800:]}")
 
     def test_perf_cell_without_prepared_document_is_refused(self):
         job = manual._reviewed_jobs(manual.perf_spec())[0]
