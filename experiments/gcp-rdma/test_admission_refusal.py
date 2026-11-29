@@ -28,6 +28,13 @@ class AdmissionRefusalTests(unittest.IsolatedAsyncioTestCase):
             return_value={'schema_version': 1, 'step': 'campaign', 'issued_epoch': 0})
         credentials.start()
         self.addCleanup(credentials.stop)
+        budget = mock.patch.object(
+            manual_campaign.gcp_budget, 'load',
+            return_value={'campaign': {'cap_usd': 500.0, 'spent_usd': 0.0, 'hosts': 3,
+                                       'nanodollars_per_host_hour': 3287109973,
+                                       'ceiling_numer': 14500, 'ceiling_denom': 11834}})
+        budget.start()
+        self.addCleanup(budget.stop)
 
     async def test_manual_admission_failures_are_terminal_and_recover_without_compute(self):
         image = 'projects/mysten-research/global/images/base-image'
