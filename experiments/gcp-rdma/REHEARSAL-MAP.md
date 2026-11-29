@@ -113,12 +113,16 @@ Current findings (run against dcf14765):
   ids, RDMA addresses, owner launch/receipt, live proof and counters. Not
   re-derivable: the owner's prepared live client; it must be published by a
   new qualification guest. S2 cannot be made to pass by re-hashing evidence.
-- **S3 bootstrap PASSED; receipt FAILED.** Six 2g guests ran the real gate,
-  package unpack, preparation/bake, runtime install and worker-ready with the
-  pair probe skipped. Receipt admission then failed because launch #2 evidence
-  binds package `cc22f7d6...` while S1 sealed `06d8d1dc...`; a new seal needs a
-  new pair qualification. S3 records `bootstrap: true` plus both package
-  digests.
+- **S3 bootstrap/worker-ready under a synthetic reference; receipt FAILED.**
+  Six 2g guests ran the real gate, package unpack, preparation/bake, runtime
+  install and worker-ready with the pair probe skipped. The runtime reference
+  is a synthetic, unwritten object (generation `1`, zero SHA), not a pinned
+  pair receipt; worker-ready therefore does not verify the live runtime gate.
+  Receipt admission then failed because launch #2 evidence binds package
+  `cc22f7d6...` while S1 sealed `06d8d1dc...`; a new seal needs a new pair
+  qualification. S3 records `bootstrap: true`,
+  `synthetic_runtime_reference: true`, `live_runtime_gate_verified: false` and
+  both package digests.
 
 S2 replacement (prepared, not run): five sequential pairs, each coordinator
 + owner in its own network namespace on a dedicated 198.18.<10+k>.0/24 bridge
