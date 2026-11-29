@@ -39,6 +39,7 @@ import copy
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -687,30 +688,48 @@ def host_ipv4_addresses():
     return result
 
 
-def route_is_proxy(output):
-    """Reject any exact route that is not the permitted default route.
+ALLOWED_ROUTE_TYPES = ("local", "broadcast", "unreachable")
 
-    `ip route get fibmatch` returns the specific route for the address. A
-    default route may carry a gateway; any other match, including a direct
-    `dev tun` route, means a proxy owns the range.
+
+def route_blocks_fleet(routes, addresses):
+    """True when a non-default route prefix covers one of the addresses.
+
+    `ip -j -4 route show table all` is the input. Gateway presence is not the
+    test: a device route such as `198.18.0.0/16 dev tun0` also owns the range.
     """
-    for line in (output or "").splitlines():
-        line = line.strip()
-        if not line:
+    targets = [ipaddress.ip_address(address) for address in addresses]
+    for route in routes:
+        if not isinstance(route, dict):
+            raise RehearsalError("invalid route entry")
+        destination = route.get("dst", "")
+        if destination == "default":
             continue
-        if line.startswith("default "):
+        if route.get("type") in ALLOWED_ROUTE_TYPES:
             continue
-        return True
+        try:
+            network = ipaddress.ip_network(destination, strict=False)
+        except ValueError as error:
+            raise RehearsalError("unreadable route destination: "
+                                 + repr(destination)) from error
+        if any(target in network for target in targets):
+            return True
     return False
 
 
 def require_no_proxy_route(addresses):
-    for address in addresses:
-        result = run(["ip", "route", "get", "fibmatch", address],
-                     check=False, timeout=10)
-        if result.returncode == 0 and route_is_proxy(result.stdout):
-            raise RehearsalError("proxy route owns " + address + ": "
-                                 + result.stdout.strip()[:300])
+    result = run(["ip", "-4", "-j", "route", "show", "table", "all"],
+                 check=False, timeout=10)
+    if result.returncode != 0:
+        raise RehearsalError("cannot inspect the host route table: "
+                             + (result.stderr or "")[-1000:])
+    try:
+        routes = json.loads(result.stdout or "[]")
+    except ValueError as error:
+        raise RehearsalError("host route table is not JSON") from error
+    if not isinstance(routes, list):
+        raise RehearsalError("host route table has an unexpected shape")
+    if route_blocks_fleet(routes, addresses):
+        raise RehearsalError("a non-default route covers the rehearsal address range")
 
 
 def may_clear(report, cleanup_errors):

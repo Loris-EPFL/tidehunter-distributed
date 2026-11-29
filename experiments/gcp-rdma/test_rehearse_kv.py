@@ -396,16 +396,32 @@ class HostPlanTests(unittest.TestCase):
 
 
 class FixtureAndRouteTests(unittest.TestCase):
-    def test_only_the_default_route_is_permitted(self):
-        self.assertFalse(rehearse_kv.route_is_proxy(
-            "default via 192.168.1.1 dev wlp0s20f3 proto dhcp src 192.168.1.4 metric 600"))
-        self.assertFalse(rehearse_kv.route_is_proxy(
-            "default dev wlp0s20f3 scope link"))
-        self.assertFalse(rehearse_kv.route_is_proxy(""))
-        self.assertTrue(rehearse_kv.route_is_proxy(
-            "198.18.0.0/15 via 10.75.76.77 dev obscuravpn src 10.75.76.78"))
-        self.assertTrue(rehearse_kv.route_is_proxy(
-            "198.18.0.10 dev tun0 table 100 scope link"))
+    def test_route_prefixes_own_the_range_regardless_of_gateway(self):
+        import json
+        default_host = json.loads("""
+            [{"dst": "default", "gateway": "192.168.1.1", "dev": "wlp0s20f3"},
+             {"dst": "192.168.1.0/24", "dev": "wlp0s20f3", "type": "unicast"},
+             {"dst": "172.17.0.0/16", "dev": "docker0", "type": "unicast"},
+             {"dst": "100.64.0.0/10", "dev": "tailscale0", "type": "unicast"},
+             {"dst": "192.168.1.4", "dev": "wlp0s20f3", "type": "local"}]
+        """)
+        self.assertFalse(rehearse_kv.route_blocks_fleet(
+            default_host, rehearse_kv.OWNER_ADDRESSES + (rehearse_kv.COORDINATOR_ADDRESS,)))
+        device_route = json.loads(
+            '[{"dst": "198.18.0.0/16", "dev": "tun0", "type": "unicast"}]')
+        self.assertTrue(rehearse_kv.route_blocks_fleet(
+            device_route, (rehearse_kv.COORDINATOR_ADDRESS,)))
+        gateway_route = json.loads(
+            '[{"dst": "198.18.0.0/15", "gateway": "10.75.76.77", "dev": "obscuravpn"}]')
+        self.assertTrue(rehearse_kv.route_blocks_fleet(
+            gateway_route, rehearse_kv.OWNER_ADDRESSES))
+        allowed = json.loads("""
+            [{"dst": "198.18.0.0/15", "type": "unreachable"},
+             {"dst": "198.18.0.10", "type": "local"},
+             {"dst": "198.18.0.255", "type": "broadcast"}]
+        """)
+        self.assertFalse(rehearse_kv.route_blocks_fleet(
+            allowed, (rehearse_kv.COORDINATOR_ADDRESS,)))
 
     def test_fixture_survives_a_dirty_cleanup(self):
         clean = {"empty": True}
