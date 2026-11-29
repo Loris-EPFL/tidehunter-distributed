@@ -1972,8 +1972,16 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             "polling": polling, "owner_wal_geometry": job.get("owner_wal_geometry", "research")}
     if "owner_wal_file_bytes" in job:
         prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
-    if job.get("batch_limits") is not None:
-        prep["batch_limits"] = copy.deepcopy(job["batch_limits"])
+    limits = job.get("batch_limits")
+    if limits is None and type(job.get("batch_size")) is int and job["batch_size"] > 32:
+        # The owner's complete-batch admission defaults to 32 operations. Any
+        # wider put_batch must raise it in the prepared owner and coordinator
+        # documents, or the coordinator rejects the case at admission.
+        encoded = (job["value_size"] + 32 + 32) * job["batch_size"] + 96
+        limits = {"max_operations": job["batch_size"],
+                  "max_encoded_bytes": max(3 * 1024**2, encoded + 4096)}
+    if limits is not None:
+        prep["batch_limits"] = copy.deepcopy(limits)
     prep["durability_tier"] = cloud_campaign.durability_tier(job)
     if job.get("case_kind") == "mainnet_replay":
         prep.update(replay_node_db_id=0,
@@ -2525,6 +2533,84 @@ def store_owner_ftrace(directory, traces):
         (target / "owner-ftrace.txt").write_text(text)
         dump(target / "owner-cpu.json", cpu)
         dump(target / "owner-ftrace.json", trace)
+
+
+PERF_DIAGNOSTIC_FIELDS = {
+    "probe": frozenset(),
+    "fabric-serve": frozenset(("tool", "device", "port", "size", "iterations", "timeout")),
+    "fabric-run": frozenset(("tool", "device", "port", "size", "iterations", "timeout", "peer")),
+    "fabric-stop": frozenset(),
+    "fio": frozenset(("device", "seconds", "timeout")),
+    "nvmet-start": frozenset(),
+    "nvmet-stop": frozenset(),
+}
+# Per-argument bounds; one shared 0..600 bound would refuse a normal NVMe-oF
+# port (4420) and allow an 8 GiB fio block size.
+PERF_DIAGNOSTIC_BOUNDS = {"port": (1, 65535), "size": (1, 1024**2),
+                          "iterations": (1, 1_000_000), "timeout": (1, 600),
+                          "seconds": (1, 600)}
+PERF_DIAGNOSTIC_STATE_FAMILIES = ("fabric", "nvmet")
+
+
+def perf_diagnostic_state(root, case, mode):
+    """The state directory of one activity family, so start and stop agree.
+
+    A per-mode key gives `nvmet-start` and `nvmet-stop` different directories;
+    the stop then finds no tracer and the process keeps running into later
+    measured cells. Key by the family before the first hyphen instead.
+    """
+    family = mode.split("-", 1)[0]
+    if family not in PERF_DIAGNOSTIC_STATE_FAMILIES:
+        return None
+    root = Path(root)
+    return guarded(root / "perf-diagnostics" / hashlib.sha256(
+        (case + "-" + family).encode()).hexdigest()[:16], root)
+
+
+def admit_perf_diagnostic(index, request):
+    """Admit one guest diagnostic request; return its mode and typed parameters."""
+    mode = request.get("mode")
+    params = request.get("params", {})
+    if (mode not in PERF_DIAGNOSTIC_FIELDS or not isinstance(params, dict)
+            or set(params) - PERF_DIAGNOSTIC_FIELDS[mode]):
+        raise SafetyError("invalid perf diagnostic request")
+    if mode == "fabric-run" and index != -1:
+        raise SafetyError("fabric-run requires the coordinator")
+    if mode in ("fabric-serve", "fabric-stop", "nvmet-start", "nvmet-stop", "fio") and index < 0:
+        raise SafetyError("perf owner diagnostic requires an owner host")
+    for key, value in params.items():
+        if key in PERF_DIAGNOSTIC_BOUNDS:
+            low, high = PERF_DIAGNOSTIC_BOUNDS[key]
+            if type(value) is not int or not low <= value <= high:
+                raise SafetyError("perf diagnostic " + key + " out of bounds")
+        elif key in ("device", "peer"):
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", value):
+                raise SafetyError("unsafe perf diagnostic argument")
+        elif key == "tool":
+            if value not in ("ib_read_lat", "ib_send_lat"):
+                raise SafetyError("unsupported perftest tool")
+    return mode, params
+
+
+def perf_diagnostic_plan(config, case):
+    """The exact fabric requests the controller sends; shared with the tests."""
+    rdma = (config.get("live_qualification") or {}).get("rdma_device") or "irdma0"
+    coordinator = config["fleet"]["coordinator"]
+    owner = config["fleet"]["nodes"][0]
+    field = ("rdma_address" if coordinator.get("rdma_address") and owner.get("rdma_address")
+             else "address")
+    requests = []
+    for tool in ("ib_read_lat", "ib_send_lat"):
+        port = 18700 + int(hashlib.sha256((case + tool).encode()).hexdigest()[:4], 16) % 200
+        params = {"tool": tool, "device": rdma, "port": port, "size": 4096,
+                  "iterations": 2000, "timeout": 30}
+        requests.append({"index": 0, "mode": "fabric-serve", "tool": tool,
+                         "params": params, "timeout": 60})
+        requests.append({"index": -1, "mode": "fabric-run", "tool": tool,
+                         "params": {**params, "peer": owner[field]}, "timeout": 90})
+        requests.append({"index": 0, "mode": "fabric-stop", "tool": tool,
+                         "params": None, "timeout": 60})
+    return {"rdma_device": rdma, "peer_field": field, "requests": requests}
 
 
 def guest_operation(config, request, clients, *, local_mode=None):
@@ -3205,39 +3291,11 @@ def guest_operation(config, request, clients, *, local_mode=None):
     if action == "perf_diagnostic":
         if config["spec"].get("perf_diagnostics") is not True:
             raise SafetyError("perf diagnostics require the reviewed perf spec")
-        mode = request.get("mode")
-        params = request.get("params", {})
-        allowed = {
-            "probe": set(),
-            "fabric-serve": {"tool", "device", "port", "size", "iterations", "timeout"},
-            "fabric-run": {"tool", "device", "port", "size", "iterations", "timeout", "peer"},
-            "fabric-stop": set(),
-            "fio": {"device", "seconds", "timeout"},
-            "nvmet-start": set(),
-            "nvmet-stop": set(),
-        }
-        if mode not in allowed or not isinstance(params, dict) or set(params) - allowed[mode]:
-            raise SafetyError("invalid perf diagnostic request")
-        if mode == "fabric-run" and index != -1:
-            raise SafetyError("fabric-run requires the coordinator")
-        if mode in ("fabric-serve", "fabric-stop", "nvmet-start", "nvmet-stop", "fio") and index < 0:
-            raise SafetyError("perf owner diagnostic requires an owner host")
-        integers = {"port", "size", "iterations", "timeout", "seconds"}
-        for key, value in params.items():
-            if key in integers:
-                if type(value) is not int or not 0 < value <= 600:
-                    raise SafetyError("perf diagnostic integer out of bounds")
-            elif key in ("device", "peer"):
-                if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", value):
-                    raise SafetyError("unsafe perf diagnostic argument")
-            elif key == "tool":
-                if value not in ("ib_read_lat", "ib_send_lat"):
-                    raise SafetyError("unsupported perftest tool")
+        mode, params = admit_perf_diagnostic(index, request)
         script = Path(config["repository_root"]) / "experiments/kv-comparison/perf_diagnostics.py"
-        state = guarded(root / "perf-diagnostics" /
-                        hashlib.sha256((case + "-" + mode).encode()).hexdigest()[:16], root)
+        state = perf_diagnostic_state(root, case, mode)
         argv = [sys.executable, "-B", str(script), mode]
-        if mode not in ("probe", "fio"):
+        if state is not None:
             argv += ["--state-dir", str(state)]
         for key in ("tool", "device", "port", "size", "iterations", "peer", "timeout", "seconds"):
             if key in params:
@@ -3440,6 +3498,7 @@ class Controller:
         self.monitoring_complete = True
         self.perf_diagnostics_done = False
         self.perf_trace_case = None
+        self.perf_fio_attempted = False
         self.resource_io_complete = None
 
     def remaining(self, *, export=False):
@@ -5315,6 +5374,14 @@ class Controller:
                 if self.clock() >= end:
                     raise DeadlineError("measurement ready deadline exceeded")
                 time.sleep(0.1)
+            # The armed nvmet histogram covered owner start, preload and warmup;
+            # stop it before the pre-measurement snapshot so it never overlaps
+            # the measured interval.
+            if self.perf_trace_case is not None and ready.exists():
+                try:
+                    self.perf_nvmet_stop(self.perf_trace_case)
+                finally:
+                    self.perf_trace_case = None
             status = unit_status(client)
             if ready.exists() and status.get("SubState") != "exited" and status.get("ActiveState") not in ("failed", "inactive"):
                 before = self.all_hosts({"action": "snapshot", "drop": job["drop_os_caches"] and
@@ -5458,6 +5525,12 @@ class Controller:
                         receipt["measurement_evidence"].update({"completion_gate_observed": True,
                             "end": "measurement-end.json", "end_sha256": digest(directory / "measurement-end.json")})
                         completion_observed = True
+                        try:
+                            self.post_measurement_diagnostics(job, directory)
+                        except BaseException as exc:
+                            # A diagnostic never fails the cell.
+                            dump(directory / "perf-fio-diagnostic.json",
+                                 {"status": "failed", "error": repr(exc)[:512]})
                         (directory / "measurement.observed").touch(exist_ok=False)
                     status = unit_status(client)
                     if status.get("SubState") == "exited" or status.get("ActiveState") in ("failed", "inactive"):
@@ -6017,21 +6090,20 @@ class Controller:
                             case=case, timeout=timeout + 15)
 
     def run_perf_diagnostics(self, case):
-        """Record the fabric floor, the read-only block floor and tool presence.
+        """Record tool presence and the fabric floor between two cells.
 
-        It runs once, after the first live case, so a namespace exists and the
-        owners are quiescent. A missing tool or a failed step is recorded; the
-        campaign never fails a cell because a diagnostic is unavailable.
+        It runs once, after the first completed live case and outside every
+        measurement window. A missing tool or a refused step is recorded; the
+        campaign never fails a cell because a diagnostic is unavailable. The
+        read-only block floor runs on the coordinator's live namespace inside
+        the case's parked post-measurement window
+        (`post_measurement_diagnostics`), not here.
         """
-        rdma = (self.config.get("live_qualification") or {}).get("rdma_device") or "irdma0"
-        coordinator = self.config["fleet"]["coordinator"]
-        owner = self.config["fleet"]["nodes"][0]
-        field = ("rdma_address" if coordinator.get("rdma_address") and owner.get("rdma_address")
-                 else "address")
+        plan = perf_diagnostic_plan(self.config, case)
         evidence = {"schema_version": 1, "case_id": case,
                     "scope": "guest tools only; an absent tool or a refused step is recorded and never fails a cell",
-                    "rdma_device": rdma, "peer_field": field, "probes": [],
-                    "fabric": [], "fio": None}
+                    "rdma_device": plan["rdma_device"], "peer_field": plan["peer_field"],
+                    "probes": [], "fabric": [], "fio": "post-measurement case window"}
         for index in range(-1, len(self.config["fleet"]["nodes"])):
             try:
                 evidence["probes"].append({"index": index,
@@ -6039,33 +6111,53 @@ class Controller:
                                                                           timeout=60)})
             except Exception as exc:
                 evidence["probes"].append({"index": index, "error": repr(exc)[:512]})
-        for tool in ("ib_read_lat", "ib_send_lat"):
-            port = 18700 + int(hashlib.sha256((case + tool).encode()).hexdigest()[:4], 16) % 200
-            params = {"tool": tool, "device": rdma, "port": port, "size": 4096,
-                      "iterations": 2000, "timeout": 30}
-            row = {"tool": tool}
+        rows = {}
+        for request in plan["requests"]:
+            mode = request["mode"]
+            params = request["params"]
+            tool = request["tool"]
             try:
-                row["serve"] = self.perf_diagnostic(0, case, "fabric-serve", params, timeout=60)
-                if row["serve"].get("status") == "started":
-                    try:
-                        row["run"] = self.perf_diagnostic(
-                            -1, case, "fabric-run", {**params, "peer": owner[field]}, timeout=90)
-                    finally:
-                        row["stop"] = self.perf_diagnostic(0, case, "fabric-stop",
-                                                           None, timeout=60)
+                result = self.perf_diagnostic(request["index"], case, mode, params,
+                                              timeout=request["timeout"])
             except Exception as exc:
-                row["error"] = repr(exc)[:512]
-            evidence["fabric"].append(row)
-        try:
-            evidence["fio"] = self.perf_diagnostic(0, case, "fio",
-                                                   {"seconds": 2, "timeout": 60}, timeout=120)
-        except Exception as exc:
-            evidence["fio"] = {"status": "failed", "error": repr(exc)[:512]}
+                result = {"status": "failed", "error": repr(exc)[:512]}
+            if mode == "fabric-serve":
+                rows[tool] = {"tool": tool, "serve": result}
+            elif mode == "fabric-run":
+                rows[tool]["run"] = result
+            else:
+                rows[tool]["stop"] = result
+        evidence["fabric"] = list(rows.values())
         dump(self.root / "perf-diagnostics.json", evidence)
         try:
             self.persist("perf-diagnostics.json", evidence)
         except Exception:
             pass
+        return evidence
+
+    def post_measurement_diagnostics(self, job, directory):
+        """Read-only block floor on the coordinator's live namespace.
+
+        The client is parked on its completion gate, so the fabrics namespace is
+        still connected and the measured interval is already closed. The step is
+        bounded and read-only; a missing tool or namespace is recorded and never
+        fails the cell.
+        """
+        if (self.config["spec"].get("perf_diagnostics") is not True
+                or job.get("nvmeof_route") != "live" or self.perf_fio_attempted):
+            return None
+        self.perf_fio_attempted = True
+        script = Path(self.config["repository_root"]) / "experiments/kv-comparison/perf_diagnostics.py"
+        evidence = None
+        try:
+            timeout = max(1, min(25, int(self.remaining())))
+            raw = command([sys.executable, "-B", str(script), "fio", "--seconds", "2",
+                           "--timeout", str(min(15, timeout - 2))],
+                          timeout=timeout, env=environment(self.config))
+            evidence = json.loads(raw)
+        except (OSError, TypeError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            evidence = {"status": "failed", "reason": type(exc).__name__ + ": " + str(exc)[:512]}
+        dump(directory / "perf-fio-diagnostic.json", evidence)
         return evidence
 
     def perf_nvmet_start(self, case):
@@ -6198,6 +6290,12 @@ class Controller:
             if case_finalization_error:
                 error += "; case finalization: " + case_finalization_error
         finally:
+            if self.perf_trace_case is not None:
+                try:
+                    self.perf_nvmet_stop(self.perf_trace_case)
+                except BaseException as exc:
+                    error = (error + "; " if error else "") + "perf trace cleanup: " + repr(exc)
+                self.perf_trace_case = None
             for cleanup in (self.stop_tide, self.stop_backend):
                 try:
                     cleanup()
