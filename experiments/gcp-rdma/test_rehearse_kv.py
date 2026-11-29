@@ -339,7 +339,7 @@ class ScopeTests(unittest.TestCase):
                 rehearse_kv.launch_host_nqns(launch)
         self.assertEqual(rehearse_kv.launch_host_nqns({"host": {"live_target_pool": {}}}), [])
 
-    def test_teardown_reports_owner_hosts_without_the_record_file(self):
+    def test_teardown_reports_and_removes_a_launch_identified_host(self):
         import yaml
         with tempfile.TemporaryDirectory() as root:
             scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
@@ -355,6 +355,8 @@ class ScopeTests(unittest.TestCase):
             other.parent.mkdir(parents=True)
             other.write_text(yaml.safe_dump({"node": {"live_target": {"host_nqn": "nqn.other:1"}}}))
             (configfs / "hosts" / commission).mkdir()
+            stray = own_host.replace("p00000000", "p00000001")
+            (configfs / "hosts" / stray).mkdir()
             # The owner stopped: its subsystem and service host are gone, so no
             # scoped link can prove the commissioning host any more.
             (configfs / "ports" / "1000" / "subsystems" / own).unlink()
@@ -366,18 +368,19 @@ class ScopeTests(unittest.TestCase):
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertFalse(report["empty"])
             self.assertEqual(report["owner_hosts"], [commission])
-            # The launch identity is evidence only: removal needs the record.
             plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
-            self.assertEqual(plan.recorded_hosts, [])
+            self.assertEqual(plan.recorded_hosts, [commission])
+            self.assertIn(commission, rehearse_kv.read_recorded_hosts(scope))
             with mock.patch.object(rehearse_kv, "remove_configfs_dir",
                                    side_effect=lambda path: shutil.rmtree(path)):
                 self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
-            self.assertTrue((configfs / "hosts" / commission).is_dir())
+            self.assertFalse((configfs / "hosts" / commission).exists())
+            self.assertTrue((configfs / "hosts" / stray).is_dir())
+            self.assertTrue((configfs / "hosts" / foreign_host).is_dir())
             with mock.patch.object(rehearse_kv, "docker") as docker:
                 docker.return_value.stdout = ""
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
-            self.assertEqual(report["owner_hosts"], [commission])
-            self.assertFalse(report["empty"])
+            self.assertTrue(report["empty"])
 
     def test_planning_persists_a_scoped_link_before_removing_its_host(self):
         with tempfile.TemporaryDirectory() as root:
@@ -394,6 +397,168 @@ class ScopeTests(unittest.TestCase):
             self.assertFalse((configfs / "hosts" / own_host).exists())
             self.assertTrue((configfs / "hosts" / stray).is_dir())
             self.assertTrue((configfs / "hosts" / foreign_host).is_dir())
+
+    @staticmethod
+    def host_launch(storage, partition):
+        """The real host-schema launch.yaml shape: partition, host, no node."""
+        parent = storage.parent
+        return {
+            "partition": partition,
+            "host": {
+                "root": str(storage),
+                "max_databases": 1,
+                "live_target_pool": {
+                    "address": "198.18.0.15", "transport": "tcp",
+                    "public_port_base": 1000, "public_service_base": 4420,
+                    "commissioning_port_base": 1001,
+                    "commissioning_service_base": 4421},
+                "trusted_coordinator_id": [125] * 32,
+                "wal_member_read_policy": "async",
+                "wal_prewrite": False,
+                "max_device_reads_per_status": 128,
+                "durability": {"max_unsynced_age_ms": None,
+                               "max_pending_completions": 4096},
+            },
+            "tls": {"transport": {"kind": "tcp"},
+                    "ca": str(parent / "tls" / "ca.der"),
+                    "cert": str(parent / "tls" / "tidehunter-node-4.der"),
+                    "key": str(parent / "tls" / "tidehunter-node-4.pk8"),
+                    "server_name": "tidehunter-node-4"},
+            "limits": {"max_frame_bytes": 16777216, "max_connections": 134,
+                       "max_reads": 256, "recovery_page_batches": 128,
+                       "io_timeout": {"secs": 60, "nanos": 0}, "polling": "adaptive"},
+            "listen": "198.18.0.15:9400",
+            "ready_file": str(parent / "ready"),
+            "stop_file": str(parent / "stop"),
+            "r1_events": None,
+            "durability": {"tier": "synchronous", "max_unsynced_age_ms": None,
+                           "max_pending_completions": 4096},
+            "launch_nonce": "ab" * 16,
+        }
+
+    @staticmethod
+    def write_catalog(storage, database, partition):
+        """A durable host catalogue in its real CRC frame and YAML payload."""
+        import yaml
+        payload = yaml.safe_dump({
+            "format": 1,
+            "target_pool": {"address": "198.18.0.15", "transport": "tcp",
+                            "public_port_base": 1000, "public_service_base": 4420,
+                            "commissioning_port_base": 1001,
+                            "commissioning_service_base": 4421},
+            "entries": [{
+                "database": list(bytes.fromhex(database)),
+                "principal": [1] * 32,
+                "slot": 0,
+                "spec": {
+                    "partition": {"partition": partition,
+                                  "inventory": {"partitions": [partition]}},
+                    "shape_yaml": "",
+                    "live_target": {
+                        "initiator_nqn": "nqn.2026-01.local.tidehunter:db-"
+                                         + "0" * 32 + "-p%08x-host" % partition,
+                        "initiator_id": [2] * 16,
+                        "durability_tier": "synchronous"}},
+                "state": "Preparing"}]}).encode()
+        frame = len(payload).to_bytes(4, "big") + (0).to_bytes(4, "big") + payload
+        (storage / rehearse_kv.CATALOG).write_bytes(frame)
+
+    def test_a_host_schema_launch_names_its_crashed_setup_hosts(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            storage = scope.work / "fixture" / "cells" / "case-9" / "node-4" / "storage"
+            storage.mkdir(parents=True)
+            launch = self.host_launch(storage, 4)
+            (storage.parent / "launch.yaml").write_text(yaml.safe_dump(launch, sort_keys=False))
+            database = "0123456789abcdef0123456789abcdef"
+            expected = sorted([rehearse_kv.NQN_PREFIX + database + "-p00000004-host",
+                               rehearse_kv.NQN_PREFIX + database + "-p00000004-commission"])
+            self.assertEqual(sorted(rehearse_kv.database_host_nqns(database, 4)), expected)
+            self.assertEqual(rehearse_kv.host_launch_scopes(scope, launch),
+                             [{"root": str(storage), "partition": 4}])
+            # Recorded before the owner starts, when no database exists yet.
+            self.assertEqual(rehearse_kv.record_launch_identity(scope, launch), [])
+            self.assertEqual(rehearse_kv.read_recorded_scopes(scope),
+                             [{"root": str(storage), "partition": 4}])
+            self.write_catalog(storage, database, 4)
+            # setup created both hosts, then the owner crashed before export.
+            (configfs / "ports" / "1000" / "subsystems" / own).unlink()
+            shutil.rmtree(configfs / "subsystems" / own)
+            (configfs / "hosts" / own_host).rmdir()
+            for name in expected:
+                (configfs / "hosts" / name).mkdir()
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertFalse(report["empty"])
+            self.assertEqual(report["owner_hosts"], expected)
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.recorded_hosts, expected)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            for name in expected:
+                self.assertFalse((configfs / "hosts" / name).exists())
+            self.assertTrue((configfs / "hosts" / foreign_host).is_dir())
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertTrue(report["empty"])
+
+    def test_storage_removal_refuses_a_symlinked_fixture_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            outside = Path(root) / "outside"
+            storage = outside / "cells" / "case-1" / "node-0" / "storage"
+            (storage / "wal").mkdir(parents=True)
+            (storage / "wal" / "segment").write_text("keep")
+            fixture = scope.work / "fixture"
+            fixture.symlink_to(outside)
+            target = fixture / "cells" / "case-1" / "node-0" / "storage"
+            self.assertEqual(rehearse_kv.owner_storage_paths(scope), [str(target)])
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                errors = rehearse_kv.apply_cleanup(plan)
+            self.assertTrue(any("symlink" in error for error in errors), errors)
+            self.assertTrue((storage / "wal" / "segment").is_file())
+
+    def test_storage_removal_refuses_a_symlinked_storage_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            outside = Path(root) / "outside-storage"
+            (outside / "wal").mkdir(parents=True)
+            (outside / "wal" / "segment").write_text("keep")
+            node = scope.work / "fixture" / "cells" / "case-1" / "node-0"
+            node.mkdir(parents=True)
+            (node / "storage").symlink_to(outside)
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(len(plan.storage), 1)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                errors = rehearse_kv.apply_cleanup(plan)
+            self.assertTrue(any("symlink" in error for error in errors), errors)
+            self.assertTrue((outside / "wal" / "segment").is_file())
+
+    def test_storage_removal_refuses_a_symlinked_work_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            real = Path(root) / "real-work"
+            storage = real / "fixture" / "cells" / "case-1" / "node-0" / "storage"
+            (storage / "wal").mkdir(parents=True)
+            (storage / "wal" / "segment").write_text("keep")
+            work = Path(root) / "work-link"
+            work.symlink_to(real)
+            fixture = work / "fixture"
+            target = fixture / "cells" / "case-1" / "node-0" / "storage"
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                errors = rehearse_kv.apply_cleanup(
+                    rehearse_kv.CleanupPlan(fixture=fixture,
+                                            steps=[("storage", target)]))
+            self.assertTrue(any("symlink" in error for error in errors), errors)
+            self.assertTrue((storage / "wal" / "segment").is_file())
 
     def test_owner_storage_outside_the_fixture_is_refused(self):
         with tempfile.TemporaryDirectory() as root:

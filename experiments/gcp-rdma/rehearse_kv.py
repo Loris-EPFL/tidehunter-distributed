@@ -29,8 +29,12 @@ and the hosts linked from those subsystems are removed. Owners create host
 objects that outlive the subsystems that allow them, so every host NQN a
 scoped subsystem links is recorded in the run's work directory, and each
 admitted owner launch contributes its own initiator and commissioning host
-NQNs, whose linkage exists only for the span of one commissioning publish.
-Cleanup removes a recorded host only when no subsystem links it anymore.
+NQNs, whose linkage exists only for the span of one commissioning publish. A
+host-schema launch carries only its partition and storage root, so the durable
+per-database identities come from the owner's own catalogue under that root;
+`setup` creates those host objects before any export. Cleanup removes a
+recorded host only when no subsystem links it anymore, and owner storage only
+when every component from the work directory down is a real directory.
 
 The host invocation needs no `sudo`. It starts one privileged driver container
 with the source, binary, libraries, `/var/lib/th-reh`, `/dev`, configfs and the
@@ -75,6 +79,7 @@ COORDINATOR_ADDRESS = "198.18.0.10"
 OWNER_ADDRESSES = tuple(f"198.18.0.{11 + index}" for index in range(OWNER_COUNT))
 GLOBAL_LOCK = ".kv-rehearsal.lock"
 RECORDED_HOSTS = "recorded-hosts.json"
+CATALOG = "tcp-owner-host-v1"
 OWNER_STOP_SECONDS = 60
 OWNER_CONTROL_PORT = 9400
 LIVE_SERVICE_BASE = 4420
@@ -467,20 +472,46 @@ def recorded_hosts_path(scope):
     return Path(scope.work) / RECORDED_HOSTS
 
 
-def read_recorded_hosts(scope):
-    """The host NQNs this run has proven ownership of, oldest run first."""
+def valid_recorded_scope(entry):
+    return (isinstance(entry, dict)
+            and isinstance(entry.get("root"), str) and bool(entry["root"])
+            and type(entry.get("partition")) is int
+            and 0 <= entry["partition"] <= 0xffffffff)
+
+
+def read_record(scope):
+    """The hosts and host-launch scopes this run has proven ownership of."""
     path = recorded_hosts_path(scope)
     if not path.is_file():
-        return []
+        return {"hosts": [], "scopes": []}
     try:
         value = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise RehearsalError("cannot read the recorded host list: " + str(error)) from error
-    hosts = value.get("hosts") if isinstance(value, dict) else None
-    if not isinstance(hosts, list) or any(not isinstance(host, str) or not host
-                                          for host in hosts):
+    if not isinstance(value, dict):
         raise RehearsalError("the recorded host list has an unexpected shape")
-    return sorted(set(hosts))
+    hosts = value.get("hosts", [])
+    scopes = value.get("scopes", [])
+    if (not isinstance(hosts, list)
+            or any(not isinstance(host, str) or not host for host in hosts)):
+        raise RehearsalError("the recorded host list has an unexpected shape")
+    if not isinstance(scopes, list) or any(not valid_recorded_scope(entry)
+                                           for entry in scopes):
+        raise RehearsalError("the recorded host scope list has an unexpected shape")
+    pairs = sorted({(entry["root"], entry["partition"]) for entry in scopes})
+    return {"hosts": sorted(set(hosts)),
+            "scopes": [{"root": root, "partition": partition}
+                       for root, partition in pairs]}
+
+
+def read_recorded_hosts(scope):
+    """The host NQNs this run has proven ownership of, oldest run first."""
+    return read_record(scope)["hosts"]
+
+
+def read_recorded_scopes(scope):
+    """Host-schema storage roots this run recorded before their owners started."""
+    return read_record(scope)["scopes"]
 
 
 def launch_host_nqns(launch):
@@ -509,29 +540,41 @@ def launch_host_nqns(launch):
     return [host_nqn, scope + "commission"]
 
 
-def merge_recorded_hosts(scope, hosts):
-    """Persist host NQNs this run owns; the list outlives their links.
+def merge_recorded_identity(scope, *, hosts=(), scopes=()):
+    """Persist host NQNs and host-launch scopes; the record outlives links.
 
     The write is atomic and serialised: owner teardown runs on several threads
-    at once. A host is never added from anything but the run's own ports or its
-    own admitted owner launches.
+    at once. Nothing is added except the run's own ports, its admitted owner
+    launches, and the durable catalogues under its own fixture.
     """
     path = recorded_hosts_path(scope)
     with _RECORD_LOCK:
-        known = set(read_recorded_hosts(scope))
-        merged = sorted(known | set(hosts))
-        if not path.is_file() or merged != sorted(known):
+        current = read_record(scope)
+        merged_hosts = sorted(set(current["hosts"]) | set(hosts))
+        pairs = {(entry["root"], entry["partition"]) for entry in current["scopes"]}
+        pairs |= {(entry["root"], entry["partition"]) for entry in scopes}
+        merged_scopes = [{"root": root, "partition": partition}
+                         for root, partition in sorted(pairs)]
+        if (not path.is_file() or merged_hosts != current["hosts"]
+                or merged_scopes != current["scopes"]):
             path.parent.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps({"schema_version": 1, "hosts": merged},
-                                            indent=2, sort_keys=True) + "\n")
+            temporary.write_text(json.dumps(
+                {"schema_version": 1, "hosts": merged_hosts, "scopes": merged_scopes},
+                indent=2, sort_keys=True) + "\n")
             temporary.replace(path)
-    return merged
+    return merged_hosts
+
+
+def merge_recorded_hosts(scope, hosts):
+    return merge_recorded_identity(scope, hosts=hosts)
 
 
 def record_owned_hosts(configfs, scope):
-    """Persist every host NQN a scoped subsystem links, before any removal."""
-    return merge_recorded_hosts(scope, scoped_linked_hosts(configfs, scope))
+    """Persist every host NQN this run can prove, before any removal."""
+    hosts = set(scoped_linked_hosts(configfs, scope))
+    hosts.update(owner_identity_hosts(scope))
+    return merge_recorded_identity(scope, hosts=hosts)
 
 
 def recorded_host_candidates(scope):
@@ -546,17 +589,119 @@ def recorded_host_candidates(scope):
                             for host in recorded if host.endswith("-host")}
 
 
-def owner_identity_hosts(scope):
-    """Host NQNs of every admitted owner launch persisted in this run's fixture.
+def owner_storage_root(scope, root):
+    """Validate one host-schema storage root against this run's fixture."""
+    fixture = (Path(scope.work) / "fixture").resolve()
+    try:
+        resolved = Path(root).resolve()
+    except OSError as error:
+        raise RehearsalError("cannot resolve an owner host storage root: "
+                             + str(error)) from error
+    if resolved != fixture and fixture not in resolved.parents:
+        raise RehearsalError("owner host storage is outside this run's fixture: "
+                             + str(root))
+    return resolved
 
-    Launch documents are written before the owner starts, so they identify a
-    host object even when no snapshot or record ever saw the transient
-    commissioning link. They are evidence only: removal still needs the record.
+
+def catalog_database_ids(scope, root):
+    """(database hex, partition) pairs of one durable owner host catalogue.
+
+    The host schema carries only the partition and the storage root; the
+    database id is chosen at provisioning, so the owner's own catalogue under
+    that root is the durable proof. Its frame is an 8-byte length/CRC header
+    followed by YAML (`storage::read_metadata`, `crc::CrcFrame`).
+    """
+    import yaml
+    path = owner_storage_root(scope, root) / CATALOG
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise RehearsalError("cannot read an owner host catalogue: " + str(error)) from error
+    if len(raw) < 8:
+        raise RehearsalError("an owner host catalogue is truncated")
+    length = int.from_bytes(raw[0:4], "big")
+    if length + 8 != len(raw):
+        raise RehearsalError("an owner host catalogue frame length differs")
+    try:
+        value = yaml.safe_load(raw[8:])
+    except yaml.YAMLError as error:
+        raise RehearsalError("an owner host catalogue is not YAML: " + str(error)) from error
+    entries = value.get("entries") if isinstance(value, dict) else None
+    if not isinstance(entries, list):
+        raise RehearsalError("an owner host catalogue has no entry list")
+    result = set()
+    for entry in entries:
+        database = entry.get("database") if isinstance(entry, dict) else None
+        spec = entry.get("spec") if isinstance(entry, dict) else None
+        partition = spec.get("partition") if isinstance(spec, dict) else None
+        index = partition.get("partition") if isinstance(partition, dict) else None
+        if (not isinstance(database, list) or len(database) != 16
+                or any(type(byte) is not int or not 0 <= byte <= 255
+                       for byte in database)
+                or type(index) is not int or not 0 <= index <= 0xffffffff):
+            raise RehearsalError("an owner host catalogue entry is invalid")
+        result.add((bytes(database).hex(), index))
+    return sorted(result)
+
+
+def database_host_nqns(database, partition):
+    """The service and commissioning host NQNs of one provisioned database."""
+    scope = NQN_PREFIX + f"{database}-p{partition:08x}-"
+    return [scope + "host", scope + "commission"]
+
+
+def scope_host_nqns(scope, root):
+    """Host NQNs named by one host-schema storage root's catalogue."""
+    result = []
+    for database, partition in catalog_database_ids(scope, root):
+        result.extend(database_host_nqns(database, partition))
+    return result
+
+
+def host_launch_scopes(scope, launch):
+    """Per-database scopes of a host-schema launch (partition plus storage root).
+
+    The real prepared launch has `partition` and `host.root` and no `node`
+    block: the coordinator chooses the database id at provisioning, so the
+    durable catalogue under `host.root` supplies it.
+    """
+    if not isinstance(launch, dict):
+        raise RehearsalError("owner launch is not a mapping")
+    host = launch.get("host")
+    if host is None:
+        return []
+    if not isinstance(host, dict):
+        raise RehearsalError("owner launch carries an invalid host block")
+    root = host.get("root")
+    partition = launch.get("partition")
+    if (not isinstance(root, str) or not root or type(partition) is not int
+            or not 0 <= partition <= 0xffffffff):
+        raise RehearsalError("owner host launch carries no storage root or partition")
+    owner_storage_root(scope, root)
+    return [{"root": root, "partition": partition}]
+
+
+def record_launch_identity(scope, launch):
+    """Record one admitted owner launch's hosts and host-schema scopes."""
+    scopes = host_launch_scopes(scope, launch)
+    hosts = list(launch_host_nqns(launch))
+    for entry in scopes:
+        hosts.extend(scope_host_nqns(scope, entry["root"]))
+    return merge_recorded_identity(scope, hosts=hosts, scopes=scopes)
+
+
+def owner_identity_hosts(scope):
+    """Host NQNs of every admitted owner launch in this run's fixture.
+
+    Launch documents are written before the owner starts and the owner's own
+    catalogue is durable before a host is created, so both identify a host
+    object even when the owner crashed between setup and export and no link
+    was ever recorded. They are evidence only: removal records them first.
     """
     import yaml
     root = Path(scope.work) / "fixture" / "cells"
-    if not root.is_dir():
-        return []
     result = set()
     for path in sorted(root.glob("*/node-*/launch.yaml")):
         try:
@@ -565,8 +710,13 @@ def owner_identity_hosts(scope):
             continue
         try:
             result.update(launch_host_nqns(launch))
+            scopes = host_launch_scopes(scope, launch)
         except RehearsalError:
             continue
+        for entry in scopes:
+            result.update(scope_host_nqns(scope, entry["root"]))
+    for entry in read_recorded_scopes(scope):
+        result.update(scope_host_nqns(scope, entry["root"]))
     return sorted(result)
 
 
@@ -733,7 +883,7 @@ def cleanup_plan(configfs, sysfs_nvme, scope):
     configfs = Path(configfs)
     plan = CleanupPlan()
     plan.subsystems = owned_subsystems(configfs, scope)
-    merge_recorded_hosts(scope, scoped_linked_hosts(configfs, scope))
+    record_owned_hosts(configfs, scope)
     plan.recorded_hosts = removable_recorded_hosts(configfs, scope, plan.subsystems)
     plan.hosts = list(plan.recorded_hosts)
     plan.ports = owned_ports(configfs, scope)
@@ -781,8 +931,10 @@ def remove_configfs_dir(path):
 def remove_owner_storage(fixture, path):
     """Remove one owner storage tree this run created inside its fixture.
 
-    The path must stay under the run's fixture and cross no symlink, so a
-    crafted or reused capsule cannot make cleanup delete another run's data.
+    Every component from the run's work directory down to the storage
+    directory is lstat-checked: a symlink at the work directory, the fixture
+    root, or any descendant would otherwise let `--clean-previous` delete a
+    tree outside this run.
     """
     fixture = Path(fixture)
     target = Path(path)
@@ -795,8 +947,11 @@ def remove_owner_storage(fixture, path):
                              + str(target)) from None
     if not relative.parts or any(part in ("", "..") for part in relative.parts):
         raise RehearsalError("owner storage has an unsafe path: " + str(target))
-    current = fixture
-    for part in relative.parts:
+    if fixture.parent.is_symlink():
+        raise RehearsalError("owner storage path crosses a symlink: "
+                             + str(fixture.parent))
+    current = fixture.parent
+    for part in (fixture.name, *relative.parts):
         current = current / part
         if current.is_symlink():
             raise RehearsalError("owner storage path crosses a symlink: " + str(current))
@@ -2245,8 +2400,8 @@ def run_rehearsal(args, scope, spec, cells):
                               deadline=deadline, source_sha256=source)
         mode = ContainerMode(fleet, config, fixture,
                              record=lambda: record_owned_hosts(NVMET, scope),
-                             record_launch=lambda launch: merge_recorded_hosts(
-                                 scope, launch_host_nqns(launch)))
+                             record_launch=lambda launch: record_launch_identity(
+                                 scope, launch))
         controller = cloud_controller.Controller(config, clients, local_mode=mode)
         mode.controller = controller
         controller.root.mkdir(mode=0o700)
