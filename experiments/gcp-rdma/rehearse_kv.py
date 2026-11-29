@@ -625,15 +625,31 @@ def reject_symlinks(base, target, what):
 
 
 def owner_storage_root(scope, root):
-    """Validate one host-schema storage root against this run's fixture."""
-    fixture = Path(scope.work) / "fixture"
+    """Validate one host-schema storage root against this run's fixture.
+
+    The capsule carries only launch.yaml and TLS, and the owner creates
+    `host.root` after this record is written. A missing tail is therefore
+    valid: every existing component from the work directory down must be a
+    real directory, and the whole path must stay inside the fixture. Whether
+    the root exists is checked only when a catalogue is read.
+    """
+    work = Path(scope.work)
+    fixture = work / "fixture"
     target = Path(root)
     try:
         target.relative_to(fixture)
     except ValueError:
         raise RehearsalError("owner host storage is outside this run's fixture: "
                              + str(root)) from None
-    return reject_symlinks(Path(scope.work), target, "owner host storage")
+    reject_symlinks(work, target, "owner host storage")
+    current = work
+    for part in target.relative_to(work).parts:
+        current = current / part
+        if current.exists() and not current.is_dir():
+            raise RehearsalError(
+                "owner host storage path has a non-directory component: "
+                + str(current))
+    return target
 
 
 def read_catalog_file(path):

@@ -523,26 +523,56 @@ class ScopeTests(unittest.TestCase):
             guest = scope.work / "fixture" / "cells" / "case-1" / "node-0"
             guest.mkdir(parents=True)
             (guest / "tls").mkdir()
-            launch = self.host_launch(guest / "storage", 4)
+            storage = guest / "storage"
+            launch = self.host_launch(storage, 4)
             launch_path = guest / "launch.yaml"
             launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
-            self.assertFalse((guest / "storage").exists())
+            self.assertFalse(storage.exists())
             # start_owner records after extraction and before the owner runs.
             launch = yaml.safe_load(launch_path.read_text())
             self.assertEqual(rehearse_kv.host_launch_scopes(scope, launch),
-                             [{"root": str(guest / "storage"), "partition": 4}])
+                             [{"root": str(storage), "partition": 4}])
             self.assertEqual(rehearse_kv.record_launch_identity(scope, launch), [])
             self.assertEqual(rehearse_kv.read_recorded_scopes(scope),
-                             [{"root": str(guest / "storage"), "partition": 4}])
+                             [{"root": str(storage), "partition": 4}])
             with mock.patch.object(rehearse_kv, "docker") as docker:
                 docker.return_value.stdout = ""
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertEqual(report["catalogue_rejected"], [])
+            # The owner starts, creates the root and its durable catalogue.
+            storage.mkdir()
+            database = "0123456789abcdef0123456789abcdef"
+            self.write_catalog(storage, database, 4)
+            expected = sorted(rehearse_kv.database_host_nqns(database, 4))
+            (configfs / "ports" / "1000" / "subsystems" / own).unlink()
+            shutil.rmtree(configfs / "subsystems" / own)
+            (configfs / "hosts" / own_host).rmdir()
+            for name in expected:
+                (configfs / "hosts" / name).mkdir()
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertFalse(report["empty"])
+            self.assertEqual(report["owner_hosts"], expected)
+            self.assertEqual(report["catalogue_rejected"], [])
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.recorded_hosts, expected)
             with mock.patch.object(rehearse_kv, "remove_configfs_dir",
                                    side_effect=lambda path: shutil.rmtree(path)):
-                self.assertEqual(
-                    rehearse_kv.apply_cleanup(
-                        rehearse_kv.cleanup_plan(configfs, sysfs, scope)), [])
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            for name in expected:
+                self.assertFalse((configfs / "hosts" / name).exists())
+
+    def test_a_storage_path_component_that_is_a_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            guest = scope.work / "fixture" / "cells" / "case-1" / "node-0"
+            guest.mkdir(parents=True)
+            (guest / "storage").write_text("not a directory")
+            launch = self.host_launch(guest / "storage", 4)
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.host_launch_scopes(scope, launch)
+            self.assertEqual(rehearse_kv.read_recorded_scopes(scope), [])
 
     def test_a_symlinked_fixture_cannot_feed_a_foreign_catalogue(self):
         import yaml
