@@ -458,6 +458,13 @@ fn byte_budget_is_never_over_reserved_under_contention() {
     let state = State::for_test(1, THREADS);
     let observed_bytes = AtomicUsize::new(0);
     let observed_requests = AtomicUsize::new(0);
+    let admitted = AtomicUsize::new(0);
+    // Live credits the test itself holds. The engine releases a credit's bytes
+    // before its request slot, so a paired read of the two counters can show a
+    // larger request count than the byte charge supports; the credit count is
+    // the consistent measure of concurrent reservations.
+    let live = AtomicUsize::new(0);
+    let observed_live = AtomicUsize::new(0);
     let start = Barrier::new(THREADS);
     std::thread::scope(|scope| {
         for _ in 0..THREADS {
@@ -472,8 +479,12 @@ fn byte_budget_is_never_over_reserved_under_contention() {
                         continue;
                     };
                     let credit = reservation.into_credit();
+                    admitted.fetch_add(1, Ordering::Relaxed);
+                    let held = live.fetch_add(1, Ordering::AcqRel) + 1;
+                    observed_live.fetch_max(held, Ordering::Relaxed);
                     observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
                     observed_requests.fetch_max(state.retained_requests(), Ordering::Relaxed);
+                    live.fetch_sub(1, Ordering::AcqRel);
                     drop(credit);
                 }
             });
@@ -482,6 +493,15 @@ fn byte_budget_is_never_over_reserved_under_contention() {
     assert!(
         observed_bytes.load(Ordering::Relaxed) <= max_bytes,
         "the observed live byte charge never exceeds the budget"
+    );
+    assert!(
+        admitted.load(Ordering::Relaxed) > 0,
+        "the contended pair must admit at least one reservation"
+    );
+    assert!(
+        observed_live.load(Ordering::Relaxed) <= 2,
+        "a three-of-eight charge holds at most two credits at once, saw {}",
+        observed_live.load(Ordering::Relaxed)
     );
     assert!(
         observed_requests.load(Ordering::Relaxed) <= THREADS,
