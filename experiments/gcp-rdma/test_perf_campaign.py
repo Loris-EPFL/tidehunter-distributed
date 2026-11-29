@@ -172,7 +172,7 @@ class PreparedAdmissionTest(unittest.TestCase):
             self.assertEqual(self._admit(manual.perf_spec(), Path(temporary)), CELLS)
 
     def test_every_five_owner_cell_is_prepared_and_admitted(self):
-        """The 76-cell matrix shares this prepare path and its default limits."""
+        """The 60-cell matrix shares this prepare path and its default limits."""
         with tempfile.TemporaryDirectory() as temporary:
             self.assertEqual(self._admit(manual.two_tier_spec(), Path(temporary)),
                              manual.TWO_TIER_CELLS)
