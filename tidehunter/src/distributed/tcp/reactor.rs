@@ -1676,22 +1676,30 @@ fn revalidate_client_peer(
 
 /// Hand the adoption lane to the dispatch loop.
 ///
-/// Adoption and checkpoint have no ordering dependency at the owner. A position
-/// proof syncs WAL bytes the target already wrote and names a cut bounded by
-/// the allocation frontier (or, with an open lease, by completed owner writes);
-/// it never reads the adopted frontier. Adoption publishes receipts only for
+/// The checkpoint-before-adoption order is enforced by the **coordinator**, not
+/// here: `close_leased_extent_for_control` settles the leased route with the
+/// synchronous `adopt_leased_sync` flush before it sends the checkpoint, seal or
+/// fence operation, and `exchange_position` uses its own position slot, so a
+/// pending position exchange never queues behind an adoption request. The owner
+/// cannot rely on that order for requests that arrive from different sessions,
+/// so this lane keeps an adoption request from holding a dispatch slot ahead of
+/// a control request that has already arrived.
+///
+/// Adoption and checkpoint remain independent at the owner: a position proof
+/// syncs WAL bytes the target already wrote and names a cut bounded by the
+/// allocation frontier (or, with an open lease, by completed owner writes); it
+/// never reads the adopted frontier. Adoption publishes receipts only for
 /// validated bytes below `appended_end`; it never syncs. Recovery replays from
 /// the checkpoint position and re-adopts any suffix adoption had not reached, so
 /// neither order can lose or invent a frame. The only shared wait is the state
 /// lock: a proof captures its snapshot under it, so it waits at most one
 /// bounded publish (32 frames / 8 MiB), never a validation or a file read.
 ///
-/// An adoption request must therefore never hold a dispatch slot ahead of a
-/// checkpoint, seal or fence. Controls present in this sweep dispatch first:
-/// with no control waiting, every queued adoption is offered; while a control
-/// waits, exactly one adoption is offered after the controls, so a continuous
-/// control stream cannot starve it. A full lane already stopped the read loop,
-/// so this never drops a decoded request.
+/// Controls present in this sweep dispatch first: with no control waiting,
+/// every queued adoption is offered; while a control waits, exactly one
+/// adoption is offered after the controls, so a continuous control stream
+/// cannot starve it. A full lane already stopped the read loop, so this never
+/// drops a decoded request.
 fn merge_adoption_lane(
     controls: &mut VecDeque<(u64, Request)>,
     adoptions: &mut VecDeque<(u64, Request)>,
@@ -1716,8 +1724,9 @@ pub(super) fn serve_session(
     let mut pending = HashMap::<u64, ServerPending>::new();
     let mut replay_stages = replay_page::ReplayStages::new();
     let mut controls = VecDeque::<(u64, Request)>::new();
-    // Live extent adoptions wait in their own bounded lane so a checkpoint or
-    // lifecycle control never queues behind one (see `merge_adoption_lane`).
+    // Live extent adoptions wait in their own bounded lane, so an adoption
+    // request never takes a dispatch slot ahead of a control request that has
+    // already arrived (see `merge_adoption_lane`).
     let mut adoptions = VecDeque::<(u64, Request)>::new();
     // One decoded input frame may await byte credits; never drain more input
     // behind it. Its original deadline and the negotiated frame bound apply.
