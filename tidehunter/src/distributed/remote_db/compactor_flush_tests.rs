@@ -59,7 +59,11 @@ fn a_flushed_objects_cell_keeps_only_the_newest_version() {
     // Force every dirty cell into the next snapshot pass; the default
     // threshold admits only cells that are many gigabytes behind.
     fixture.config.index.snapshot_unload_threshold = 0;
-    let mut db = fixture.open();
+    // The stored region covers only the durable prefix. The synchronous tier
+    // makes each acknowledgement durable, so the pass covers every version and
+    // the reopen has no older WAL entry to replay over the compacted cell.
+    let fixture = fixture.synchronous();
+    let db = fixture.open();
     for version in 1..=VERSIONS {
         db.write_batch(fixture.operation(0, version), vec![put(version, version as u8)])
             .expect("write one object version");
@@ -77,6 +81,7 @@ fn a_flushed_objects_cell_keeps_only_the_newest_version() {
     }
     db.flush_index().expect("run one index snapshot pass");
     db.shutdown().expect("shut the coordinator down cleanly");
+    drop(db);
 
     // A reopen loads the flushed cell index; the dirty overlay is gone.
     let mut db = fixture.open();
@@ -103,4 +108,5 @@ fn a_flushed_objects_cell_keeps_only_the_newest_version() {
         "a read must serve the newest version"
     );
     db.shutdown().expect("shut the reopened coordinator down cleanly");
+    drop(db);
 }
