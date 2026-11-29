@@ -290,6 +290,24 @@ class FleetIdentityTests(unittest.TestCase):
                 "host_id": list(host.bytes), "identity_scope": "database",
                 "owners": owners}
 
+    def test_class_symlink_controllers_are_admitted_and_pinned(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = \
+                ScopeTests().tree(root)
+            real = Path(root) / "devices" / "nvme0"
+            real.mkdir(parents=True)
+            (real / "address").write_text(
+                f"traddr={scope.addresses[0]},trsvcid=4420,trtype=tcp")
+            (real / "transport").write_text("tcp")
+            (real / "subsysnqn").write_text(own)
+            (real / "cntlid").write_text("9")
+            (real / "delete_controller").write_text("")
+            (sysfs / "nvme0").symlink_to(real)
+            expected = rehearse_kv.owned_controller_identities(
+                configfs, sysfs, scope)["nvme0"]
+            rehearse_kv.delete_pinned_controller(sysfs, "nvme0", expected)
+            self.assertEqual((real / "delete_controller").read_text(), "1")
+
     def test_the_benchmark_range_is_admitted_and_loopback_is_not(self):
         job = {"backend": "tidehunter_nvme_tcp", "owner_count": 5,
                "selection": None, "durability_tier": "synchronous"}
@@ -378,13 +396,16 @@ class HostPlanTests(unittest.TestCase):
 
 
 class FixtureAndRouteTests(unittest.TestCase):
-    def test_route_with_a_gateway_is_a_proxy(self):
+    def test_only_the_default_route_is_permitted(self):
+        self.assertFalse(rehearse_kv.route_is_proxy(
+            "default via 192.168.1.1 dev wlp0s20f3 proto dhcp src 192.168.1.4 metric 600"))
+        self.assertFalse(rehearse_kv.route_is_proxy(
+            "default dev wlp0s20f3 scope link"))
+        self.assertFalse(rehearse_kv.route_is_proxy(""))
         self.assertTrue(rehearse_kv.route_is_proxy(
-            "198.18.0.10 via 10.75.76.77 dev obscuravpn src 10.75.76.78 uid 1000"))
-        self.assertFalse(rehearse_kv.route_is_proxy(
-            "local 198.18.0.10 dev lo table local src 198.18.0.10 uid 0"))
-        self.assertFalse(rehearse_kv.route_is_proxy(
-            "198.18.0.10 dev wlp0s20f3 src 192.168.1.2 uid 0"))
+            "198.18.0.0/15 via 10.75.76.77 dev obscuravpn src 10.75.76.78"))
+        self.assertTrue(rehearse_kv.route_is_proxy(
+            "198.18.0.10 dev tun0 table 100 scope link"))
 
     def test_fixture_survives_a_dirty_cleanup(self):
         clean = {"empty": True}

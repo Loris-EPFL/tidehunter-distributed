@@ -483,8 +483,9 @@ def owned_controller_identities(configfs, sysfs_nvme, scope, *, strict=False):
     for name in directory_entries(sysfs_nvme):
         path = Path(sysfs_nvme) / name
         try:
-            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY
-                                 | os.O_NOFOLLOW | os.O_CLOEXEC)
+            # /sys/class/nvme/nvmeN is a class symlink. Follow only this
+            # final link; every attribute below is opened with O_NOFOLLOW.
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError:
             continue
         try:
@@ -514,8 +515,9 @@ def delete_pinned_controller(sysfs_nvme, name, expected):
     """
     path = Path(sysfs_nvme) / name
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY
-                             | os.O_NOFOLLOW | os.O_CLOEXEC)
+        # Follow the class symlink once; the open fd then pins the object and
+        # every attribute open below refuses a nested symlink.
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as error:
         raise RehearsalError(f"cannot open controller {name}: {error}") from error
     try:
@@ -686,13 +688,26 @@ def host_ipv4_addresses():
 
 
 def route_is_proxy(output):
-    """A resolved route with a gateway means a proxy TUN owns this range."""
-    return " via " in " " + (output or "").strip() + " "
+    """Reject any exact route that is not the permitted default route.
+
+    `ip route get fibmatch` returns the specific route for the address. A
+    default route may carry a gateway; any other match, including a direct
+    `dev tun` route, means a proxy owns the range.
+    """
+    for line in (output or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("default "):
+            continue
+        return True
+    return False
 
 
 def require_no_proxy_route(addresses):
     for address in addresses:
-        result = run(["ip", "route", "get", address], check=False, timeout=10)
+        result = run(["ip", "route", "get", "fibmatch", address],
+                     check=False, timeout=10)
         if result.returncode == 0 and route_is_proxy(result.stdout):
             raise RehearsalError("proxy route owns " + address + ": "
                                  + result.stdout.strip()[:300])
