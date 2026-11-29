@@ -1,15 +1,17 @@
 import asyncio
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 import copy
 from decimal import Decimal
 import hashlib
 import http.client
+import io
 import json
 import shutil
 import ssl
 import subprocess
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -2245,6 +2247,136 @@ class ReviewedKvMatrixRegressionTests(unittest.TestCase):
                                                  if k not in ('suite', 'durability_tier')})
                 # Without the explicit tier, the standard spec would plan the native default.
                 self.assertEqual(jobs != unpinned, relies_on_spec_tier)
+
+
+class FiveOwnerCampaignTest(unittest.TestCase):
+    OPS = {"point-mixed": 8192, "read-concurrent": 8192, "write-concurrent": 4096,
+           "read-many32": 2048, "write-batch32": 2048, "offered-1000": 8000,
+           "offered-10000": 80000, "offered-50000": 400000, "zipf-read": 8192,
+           "cold-os-large": 4096}
+
+    @staticmethod
+    def budget(spent):
+        return {'weekly_limit_cents': 319300, 'campaign': {
+            'cap_usd': 500.0, 'spent_usd': spent, 'hosts': 3,
+            'nanodollars_per_host_hour': 3287109973,
+            'ceiling_numer': 14500, 'ceiling_denom': 11834}}
+
+    def test_reviewed_two_tier_matrix_is_exactly_76_cells(self):
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        self.assertEqual(len(jobs), manual.TWO_TIER_CELLS)
+        digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
+                                 separators=(',', ':')).encode()).hexdigest()
+        self.assertEqual(digest, manual.TWO_TIER_MATRIX_SHA256)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 76)
+        self.assertTrue(all(job['case_id'].startswith('5o-') for job in jobs))
+        self.assertEqual(Counter(job['durability_tier'] for job in jobs),
+                         {'synchronous': 30, 'native': 46})
+        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 60, 'on': 16})
+        self.assertIn('5o-0310-tidehunter_nvme_rdma-1024-point-mixed-primary_rf1-'
+                      'synchronous-r0-legacy-presence', [job['case_id'] for job in jobs])
+        self.assertEqual(len([job for job in jobs if job['profile'] == 'write-batch32']), 10)
+        self.assertEqual(len([job for job in jobs if job['profile'] == 'cold-os-large']), 2)
+
+    def test_every_cell_plans_its_reviewed_run_config(self):
+        for job in manual._reviewed_jobs(manual.two_tier_spec()):
+            options = {"path": "/case/database", "evidence": "/case/read-evidence",
+                       "owners": 5, "key_count": 1048576, "max_batches_per_partition": 8,
+                       "coordinator_read_cache_bytes": job["coordinator_cache_bytes"]}
+            config = manual.workflow_input.cloud_campaign.make_run_config(
+                job, "/case", options, "a" * 40)
+            with self.subTest(case=job['case_id']):
+                self.assertEqual(job['keys'], 131072 if job['profile'] == 'cold-os-large' else 4096)
+                expected = (1 if job['profile'] == 'point-mixed'
+                            else 32 if job['profile'].startswith('offered-') else 16)
+                self.assertEqual(job['concurrency'], expected)
+                self.assertEqual(job['measurement_operations'], self.OPS[job['profile']])
+                self.assertIn(job['value_size'], {64, 256, 1024, 8192, 65536})
+                self.assertEqual(config['execution']['client_shards'], 1)
+                self.assertEqual(config['execution']['queue_capacity'], 128)
+                self.assertEqual(config['execution']['request_timeout_ms'], 10000)
+                self.assertEqual(config['limits']['deadline_seconds'],
+                                 600 if job['profile'] == 'cold-os-large' else 180)
+                self.assertEqual(config['workload'].get('oracle_presence'),
+                                 'legacy' if job['profile'] == 'point-mixed' else None)
+                if job['cache'] == 'on':
+                    self.assertEqual(config['backend']['options']['value_cache_size'], 1000)
+                    self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'],
+                                     1024**3)
+                    self.assertEqual(job['coordinator_read_memory_allowance_bytes'],
+                                     512 * 1024**2 + 1024**3)
+                else:
+                    self.assertNotIn('value_cache_size', config['backend']['options'])
+                    self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'], 0)
+                    self.assertNotIn('coordinator_read_memory_allowance_bytes', job)
+
+    def test_reviewed_window_is_four_hours(self):
+        spec = manual.two_tier_spec()
+        manual._check_config(CONFIG, spec, 1000)
+        self.assertEqual(manual.reservation_quote(spec, 'z4m-highmem-16'), (14400, 7890, 9668))
+        for hours in (3, 5, 6):
+            changed = {**spec, 'reservation_hours': hours}
+            with self.subTest(hours=hours), self.assertRaisesRegex(ValueError, 'four-hour'):
+                manual._check_config(CONFIG, changed, 1000)
+
+    def test_dry_run_prints_the_reviewed_plan(self):
+        plan = manual.dry_run()
+        self.assertEqual(plan['cells'], 76)
+        self.assertEqual(len(plan['ids']), 76)
+        self.assertEqual(plan['ids'][0],
+                         '5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0')
+        self.assertEqual(plan['reservation_hours'], 4)
+        self.assertEqual(plan['reservation_seconds'], 14400)
+        self.assertEqual(plan['compute_cents'], 7890)
+        self.assertEqual(plan['ceiling_cents'], 9668)
+        self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
+        self.assertEqual(plan['modeled_minutes'], 212.2)
+        self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(manual.main(['--dry-run']), 0)
+        printed = output.getvalue()
+        self.assertIn('"cells": 76', printed)
+        self.assertIn('"reservation_seconds": 14400', printed)
+        self.assertIn('"ceiling_cents": 9668', printed)
+
+    def test_campaign_cap_gate_arithmetic(self):
+        admitted = manual.admit_campaign_cap(9666, value=self.budget(371.63))
+        self.assertEqual((admitted['total_cents'], admitted['limit_cents']), (46829, 49500))
+        for spent in (398.35, 403.35):
+            with self.subTest(spent=spent), self.assertRaisesRegex(ValueError, 'campaign cap'):
+                manual.admit_campaign_cap(9666, value=self.budget(spent))
+        with self.assertRaisesRegex(ValueError, 'watch stop'):
+            manual.admit_campaign_cap(9666, value=self.budget(371.63), watch_stop_usd=400.0)
+
+    def test_run_refuses_before_any_write(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(398.35)):
+            with self.assertRaisesRegex(ValueError, 'campaign cap'):
+                asyncio.run(manual.run(CONFIG, package_dir=str(root / 'package'), revision='b' * 40,
+                                       spec=manual.two_tier_spec(), wheels=[],
+                                       base_image='projects/mysten-research/global/images/img',
+                                       base_image_id='42', rdma_device='irdma0',
+                                       output=root / 'out', execute=None, surcharge_cents=1000))
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_wrapper_refuses_before_creating_any_directory(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        repo = Path(manual.__file__).resolve().parents[2]
+        go = root / 'go.json'
+        go.write_text(json.dumps({'execution_status': 'AUTHORIZED', 'repo': str(repo),
+                                  'watch_stop_usd': 100.0,
+                                  'arguments': {'config': CONFIG,
+                                                'spec': manual.two_tier_spec(),
+                                                'output': str(root / 'out')}}))
+        process = subprocess.run(
+            [sys.executable, str(repo / 'experiments/gcp-rdma/run-focused-gcp-campaign.py'),
+             '--go', str(go)], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn('campaign cap', process.stderr)
+        self.assertEqual(list(root.iterdir()), [go])
 
 
 if __name__ == '__main__':
