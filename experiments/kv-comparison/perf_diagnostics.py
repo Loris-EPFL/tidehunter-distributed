@@ -377,8 +377,18 @@ def nvmet_start(args):
     (state / "trace.json").write_text(json.dumps(
         {"pid": process.pid, "start": start, "seconds": args.seconds, "argv": argv},
         sort_keys=True))
-    return _emit({"status": "started", "pid": process.pid, "seconds": args.seconds,
-                  "bounded_by_timeout": _tool("timeout") is not None})
+    return _emit({"status": "started", "pid": process.pid, "start": start,
+                  "seconds": args.seconds, "bounded_by_timeout": _tool("timeout") is not None})
+
+
+def nvmet_kill(args):
+    """Signal one recorded tracer identity without reading its state directory."""
+    if type(args.pid) is not int or args.pid <= 0 or type(args.start) is not int or args.start <= 0:
+        return _emit({"status": "failed", "confirmed": False,
+                      "reason": "invalid tracer identity"})
+    alive, confirmed = _signal_owned_group(args.pid, args.start)
+    return _emit({"status": "stopped" if confirmed else "failed",
+                  "confirmed": confirmed, "alive": alive})
 
 
 def nvmet_stop(args):
@@ -431,6 +441,9 @@ def main(argv=None):
         sub.add_argument("--state-dir", required=True)
         if name == "nvmet-start":
             sub.add_argument("--seconds", type=int, default=300)
+    kill = commands.add_parser("nvmet-kill")
+    kill.add_argument("--pid", type=int, required=True)
+    kill.add_argument("--start", type=int, required=True)
     args = parser.parse_args(argv)
     handler = {
         "probe": probe,
@@ -440,6 +453,7 @@ def main(argv=None):
         "fio": fio,
         "nvmet-start": nvmet_start,
         "nvmet-stop": nvmet_stop,
+        "nvmet-kill": nvmet_kill,
     }[args.command]
     return handler(args)
 
