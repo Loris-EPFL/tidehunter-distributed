@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -650,6 +651,35 @@ class ScopeTests(unittest.TestCase):
                 for host in names:
                     self.assertTrue((configfs / "hosts" / host).is_dir())
                 self.assertTrue(storage.is_dir())
+
+    def test_a_fifo_catalogue_is_rejected_without_blocking(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            storage = scope.work / "fixture" / "cells" / "case-1" / "node-0" / "storage"
+            storage.mkdir(parents=True)
+            os.mkfifo(storage / rehearse_kv.CATALOG)
+            outcome = {}
+
+            def attempt():
+                try:
+                    rehearse_kv.catalog_entries(scope, str(storage), 2)
+                except rehearse_kv.CatalogueRejected as error:
+                    outcome["reason"] = str(error)
+
+            worker = threading.Thread(target=attempt, daemon=True)
+            worker.start()
+            worker.join(5)
+            self.assertFalse(worker.is_alive(), "the catalogue read blocked on a FIFO")
+            self.assertIn("regular", outcome.get("reason", ""))
+            # The teardown reports it instead of waiting for a writer.
+            rehearse_kv.merge_recorded_identity(
+                scope, scopes=[{"root": str(storage), "partition": 2}])
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertFalse(report["empty"])
+            self.assertEqual([item["root"] for item in report["catalogue_rejected"]],
+                             [str(storage)])
 
     def test_storage_removal_refuses_a_symlinked_fixture_root(self):
         with tempfile.TemporaryDirectory() as root:

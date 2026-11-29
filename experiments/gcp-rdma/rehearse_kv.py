@@ -653,12 +653,17 @@ def owner_storage_root(scope, root):
 
 
 def read_catalog_file(path):
-    """Read one catalogue through O_NOFOLLOW; regular files only, bounded."""
+    """Read one catalogue through O_NOFOLLOW; regular files only, bounded.
+
+    O_NONBLOCK keeps a FIFO from blocking the open before the regular-file
+    check can reject it; it has no effect on a regular file.
+    """
     path = Path(path)
     if not os.path.lexists(path):
         return None
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+                             | os.O_NONBLOCK)
     except OSError as error:
         raise RehearsalError("cannot open an owner host catalogue: "
                              + str(error)) from error
