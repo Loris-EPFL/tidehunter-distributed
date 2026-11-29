@@ -1336,39 +1336,46 @@ def _load_evidence(args):
 
 
 def stage_s2(args, work, engine, seal, revision):
-    import manual_campaign
-    evidence, records = _load_evidence(args)
-    run = 'bench-' + files_run(evidence)
-    ordered = records
-    owner = ordered[1]
-    launch = owner.get('live_nvmeof', {}).get('rdma', {}).get('native', {}).get('owner_launch', {})
-    listen = launch.get('listen', '10.128.0.1:9400')
-    hosts = [
-        {'name': run + '-0', 'id': str(ordered[0]['instance_id']),
-         'zone': ordered[0]['zone'], 'internal_ip': listen.rsplit(':', 1)[0],
-         'rdma_ip': ordered[0]['local_rdma']},
-        {'name': run + '-1', 'id': str(ordered[1]['instance_id']),
-         'zone': ordered[1]['zone'], 'internal_ip': listen.rsplit(':', 1)[0],
-         'rdma_ip': ordered[1]['local_rdma']},
-    ]
-    reused = ['instance_id', 'peer_instance_id', 'local_rdma', 'peer', 'owner_launch',
-              'owner_receipt', 'live_nvmeof proof/counters', 'target_reuse']
-    rederived = ['package manifest/runtime binding is not part of _admit_live_pair',
-                 'image identity is not part of _admit_live_pair']
-    report = {'evidence': str(evidence), 'hosts': hosts, 'reused': reused,
-              're_derived': rederived, 'package_manifest': None}
-    if (seal / 'package-receipt.json').exists():
-        report['package_manifest'] = json.loads(
-            (seal / 'package-receipt.json').read_text())['manifest_sha256']
-    (work / 'S2' / 'report.json').parent.mkdir(parents=True, exist_ok=True)
-    (work / 'S2' / 'report.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
-    try:
-        manual_campaign._admit_live_pair(records, hosts,
-                                         manual_campaign.two_tier_spec(), 'irdma0', run)
-    except Exception as error:
-        raise RehearsalError('launch #2 evidence cannot pass current live admission: '
-                             + type(error).__name__ + ': ' + str(error)) from error
-    return {'report': str(work / 'S2' / 'report.json'), 'admitted': True}
+    """Prepare the five sequential local pair qualifications.
+
+    Execution needs the kernel lock and the root steps below; until they are
+    taken this stage writes the plan and refuses to claim admission. No probe
+    is reduced: each pair runs the real guest pair + live qualification and
+    `_admit_live_pair`, and cleanup/empty check separates consecutive pairs.
+    """
+    import rehearse_pairs
+    import uuid
+    receipt = json.loads((seal / 'package-receipt.json').read_text())
+    manifest = receipt['manifest_sha256']
+    run = 'bench-' + uuid.uuid4().hex[:16]
+    plans = rehearse_pairs.plan_pairs(run)
+    plan = []
+    for pair in plans:
+        plan.append({
+            'index': pair.index, 'network': pair.network,
+            'subnet': pair.subnet, 'gateway': pair.gateway,
+            'coordinator': {
+                'name': pair.coordinator_name, 'id': pair.coordinator_id,
+                'ip': pair.coordinator_ip,
+                'argv': rehearse_pairs.container_network_argv(pair, 'coordinator')},
+            'owner': {
+                'name': pair.owner_name, 'id': pair.owner_id,
+                'ip': pair.owner_ip,
+                'argv': rehearse_pairs.container_network_argv(pair, 'owner')},
+        })
+    document = {'run_id': run, 'package_manifest': manifest,
+                'pairs': plan, 'root_steps': rehearse_pairs.root_steps(),
+                'probes': ['pair qualification', 'live qualification',
+                           'prepared_live_client', '_admit_live_pair'],
+                'rdma_fallback': ('TCP live probe if rxe cannot be created in '
+                                  'the container network namespace; record the '
+                                  'RDMA gap instead of changing the probe')}
+    path = work / 'S2' / 'pair-plan.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n')
+    return {'prepared': True, 'executed': False, 'run_id': run,
+            'package_manifest': manifest, 'pairs': len(plans),
+            'plan': str(path), 'root_steps': rehearse_pairs.root_steps()}
 
 
 def files_run(evidence):
@@ -1429,6 +1436,10 @@ def stage_s3(args, work, engine, seal, revision):
                 {'name': run + '-1', 'id': str(records[1]['instance_id']),
                  'zone': records[1]['zone'], 'internal_ip': '10.128.0.2',
                  'rdma_ip': records[1]['local_rdma']}]
+        # Synthetic runtime reference: the object is not written and is not a
+        # pinned pair receipt. It only satisfies validate_runtime's shape so the
+        # six bootstraps can run; it is never treated as live runtime gate
+        # verification.
         receipt_ref = {'bucket': BUCKET,
                        'object': 'runs/' + run + '/qualification/image-receipt.json',
                        'generation': '1', 'sha256': '0' * 64}
@@ -1516,11 +1527,15 @@ def stage_s3(args, work, engine, seal, revision):
                 'launch #2 pair evidence binds package ' + evidence_manifest
                 + ' but S1 sealed ' + receipt['manifest_sha256']
                 + '; the receipt cannot be admitted against a different package',
-                {'bootstrap': True, 'run': run,
+                {'bootstrap': True, 'worker_ready': True, 'run': run,
+                 'synthetic_runtime_reference': True,
+                 'live_runtime_gate_verified': False,
                  'evidence_package': evidence_manifest,
                  'sealed_package': receipt['manifest_sha256']})
         return {'run': run, 'guests': [host['name'] for host in hosts],
-                'pair_skipped': True}
+                'pair_skipped': True, 'bootstrap': True,
+                'worker_ready': True, 'synthetic_runtime_reference': True,
+                'live_runtime_gate_verified': False}
     finally:
         if control is not None:
             control.__exit__(None, None, None)

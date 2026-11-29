@@ -120,6 +120,18 @@ Current findings (run against dcf14765):
   new pair qualification. S3 records `bootstrap: true` plus both package
   digests.
 
+S2 replacement (prepared, not run): five sequential pairs, each coordinator
++ owner in its own network namespace on a dedicated 198.18.<10+k>.0/24 bridge
+with static .10/.11 addresses, so `ip route get <peer> from <source>` is a
+unicast non-loopback route. `rehearse_pairs.sequence` runs the real pair + live
+qualification, requires `prepared_live_client` for both transports/tiers,
+calls `_admit_live_pair`, cleans all targets/controllers/hosts/ports, checks
+the target is empty, then starts the next pair. `stage_s2` writes
+`S2/pair-plan.json` and root steps; execution is deferred until the kernel
+lock is free. RDMA uses rxe in each container namespace after
+`rdma system set netns exclusive`; if that is not workable the executor uses
+the TCP live probe and records the RDMA gap without changing the probe.
+
 Consequence: S4 is blocked until a new pair qualification publishes
 `prepared_live_client` and binds the S1 package. The staged harness stops at S2
 in the ordered run; `--only S3` was run separately to exercise the bootstrap.
