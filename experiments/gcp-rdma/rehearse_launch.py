@@ -1963,10 +1963,12 @@ def stage_n1(args, work, engine, seal, revision):
                   gcp_runtime_encode(runtime), content_type='application/json')
         gate = mailbox_exec.gate_script(BUCKET, state)
         mailbox_exec.release(store, state, host, gate)
+        native_args = type(args)(**vars(args))
+        native_args.rdma_device = 'none'
         guests = GuestStarter(work / 'N1', work / 'N1' / 'guests',
-                              HERE.parents[1], seal_dir, args)
+                              HERE.parents[1], seal_dir, native_args)
         fake = rehearse_fakes.FakeCloud(
-            start_guest=lambda **kw: guests.start(**kw, rdma_device='none'),
+            start_guest=guests.start,
             stop_guest=guests.stop, image=base_image, image_id=IMAGE_ID)
         fake.create_policy(run + '-placement', '{}', 'us-central1')
         control = rehearse_fakes.ControlPlane(fake)
