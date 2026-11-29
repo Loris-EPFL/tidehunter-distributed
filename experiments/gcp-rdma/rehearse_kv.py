@@ -1372,6 +1372,14 @@ def normalise_spec(spec):
     result.pop("tiers", None)
     result.pop("cohorts", None)
     result["mode"] = "standard-with-live-nvmeof"
+    if result.get("perf_variant"):
+        # A perf spec is admitted against its live RDMA backend; each prepared
+        # cell is rebound to the TCP route below.
+        result["native_durability_cohort"] = False
+        result.setdefault("case_deadline_seconds", 300)
+        result.setdefault("hard_deadline_seconds", 14400)
+        result.setdefault("export_reserve_seconds", 300)
+        return result
     result["backends"] = ["tidehunter_nvme_tcp"]
     result["native_durability_cohort"] = False
     result.setdefault("case_deadline_seconds", 300)
@@ -1390,6 +1398,19 @@ def load_cells(args, tag):
     else:
         jobs = catalogue_jobs(generation_spec(raw))
     spec = normalise_spec(raw)
+    if raw.get("perf_variant"):
+        # Perf cells carry no workload-family tier, so an explicit set names
+        # them by the reviewed cell id instead of the family selection.
+        if args.cells is None:
+            raise RehearsalError("a perf spec requires an explicit --cells set")
+        wanted = {name.strip() for name in args.cells.split(",") if name.strip()}
+        by_id = {job.get("perf_cell"): job for job in jobs}
+        unknown = wanted - set(by_id)
+        if unknown:
+            raise RehearsalError("selected perf cells are unknown: "
+                                 + ", ".join(sorted(str(name) for name in unknown)))
+        return spec, [prepare_cell(by_id[name], tag, args.max_keys)
+                      for name in sorted(wanted)]
     selected = select_cells(jobs)
     cells = [prepare_cell(job, tag, args.max_keys) for job in selected]
     if args.cells is not None:
