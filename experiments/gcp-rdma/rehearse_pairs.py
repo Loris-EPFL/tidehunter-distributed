@@ -111,12 +111,26 @@ def sequence(plans, *, start, wait, admit, cleanup, empty):
     return results
 
 
+def record_package(record):
+    """The package proof, accepting the real diagnostic envelope or the flat one."""
+    if not isinstance(record, dict):
+        raise ValueError('invalid diagnostic record')
+    package = record.get('package')
+    if not isinstance(package, dict):
+        outputs = record.get('outputs')
+        package = outputs.get('package') if isinstance(outputs, dict) else None
+    if not isinstance(package, dict) or not re.fullmatch(
+            r'[0-9a-f]{64}', str(package.get('manifest_sha256'))):
+        raise ValueError('diagnostic package proof missing')
+    return package
+
+
 def check_binding(records, package_manifest):
     """Every new pair diagnostic must bind the S1 sealed package."""
     if not re.fullmatch(r'[0-9a-f]{64}', str(package_manifest)):
         raise ValueError('invalid package manifest')
     for record in records:
-        bound = record.get('package', {}).get('manifest_sha256')
+        bound = record_package(record)['manifest_sha256']
         if bound != package_manifest:
             raise ValueError('pair evidence binds another package: ' + str(bound))
     return {'manifest_sha256': package_manifest,

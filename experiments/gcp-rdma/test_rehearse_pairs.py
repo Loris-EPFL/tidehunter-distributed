@@ -152,6 +152,14 @@ class BindingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'another package'):
             rehearse_pairs.check_binding([_record()], 'f' * 64)
 
+    def test_real_diagnostic_envelope_binds_package(self):
+        envelope = {'outputs': {'package': {'manifest_sha256': PACKAGE}}}
+        summary = rehearse_pairs.check_binding([envelope, envelope], PACKAGE)
+        self.assertEqual(summary['pairs'], 2)
+        with self.assertRaises(ValueError):
+            rehearse_pairs.check_binding(
+                [{'outputs': {'package': {'manifest_sha256': 'f' * 64}}}], PACKAGE)
+
     def test_root_steps_are_sequential_and_scoped(self):
         steps = rehearse_pairs.root_steps()
         self.assertTrue(any('rdma system set netns exclusive' in line for line in steps))

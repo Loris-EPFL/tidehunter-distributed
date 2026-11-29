@@ -1726,8 +1726,9 @@ def stage_s3(args, work, engine, seal, revision):
         for host in hosts:
             guests.stop(name=host['name'])
         # Receipt admission against the new S2 pair evidence.
+        import rehearse_pairs
         s2_receipt, records = _s2_records(work)
-        evidence_manifest = records[0]['package']['manifest_sha256']
+        evidence_manifest = rehearse_pairs.record_package(records[0])['manifest_sha256']
         if evidence_manifest != receipt['manifest_sha256']:
             import rehearse_stages
             raise rehearse_stages.StageFailure(
