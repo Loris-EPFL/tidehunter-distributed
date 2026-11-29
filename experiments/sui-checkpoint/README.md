@@ -717,8 +717,10 @@ The harness then writes `output/deployment/config.json`. That file is the exact
 A local namespace gets no `databases` row and no owner process. After the
 replay the harness requires the export to say `native` for
 `live/store/epoch_<N>` and `sharded-wal` for the other two. The audit opens the
-local epoch database as a native database in the remote root, and the adapter
-and cell checks cover only the distributed subset. A non-consensus replay does
+local epoch database as a native database in the remote root. The adapter
+coverage check drops the local namespaces from the remote scrape and refuses a
+local store that reports remote timing; the cell checks iterate the distributed
+subset. A non-consensus replay does
 not open the consensus store; the pattern stays because a validator does.
 
 The harness changes were checked with its Python unit tests only. **No replay

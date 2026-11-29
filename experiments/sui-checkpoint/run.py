@@ -758,18 +758,36 @@ def adapter_population_error(counters, schema, read_limit, write_limit):
     return None
 
 
+def remote_adapter_counters(counters, local_schema):
+    """Drop locally owned stores from the remote adapter population.
+
+    The adapter registers `tidehunter_adapter` metrics for every Tidehunter
+    store, native included, so a local epoch store appears in the remote
+    scrape. It is not a remote database and must not join the remote coverage
+    check. A local store that reports remote timing is refused: the policy
+    keeps it native.
+    """
+    local_schema = set(local_schema)
+    for name in sorted(local_schema & set(counters)):
+        if counters[name].get('remote_timing_available'):
+            raise ValueError(f'{name}: a locally owned store reports remote timing')
+    return {name: stats for name, stats in counters.items() if name not in local_schema}
+
+
 def validate_final_metrics(remote_values, native_values, foreground_values, *,
                            schema, databases, read_limit, write_limit,
-                           native_write_limit, native_schema=None):
+                           native_write_limit, native_schema=None, local_schema=()):
     """Validate both final scrapes and the foreground checkpoint counters.
 
     `remote_values` and `native_values` are the parsed final scrapes of each
     measured node; `foreground_values` maps `native` and `remote` to the
     parsed foreground scrape. The remote scrape is the measured node, so a
-    selected database that publishes no adapter counters there fails the cell.
+    selected distributed database that publishes no adapter counters there
+    fails the cell. `local_schema` names the stores that the per-store policy
+    keeps local; their adapter counters are dropped from the remote check.
     """
     from analyze import adapter_stats, checkpoint_sequence_cache_stats
-    counters = adapter_stats(remote_values)
+    counters = remote_adapter_counters(adapter_stats(remote_values), local_schema)
     if counters:
         error = adapter_population_error(counters, schema, read_limit, write_limit)
         if error is not None:
@@ -1844,13 +1862,15 @@ def main():
         if not short_run:
             metric_cut(metrics(output/'remote-final.prom'),
                        result['remote']['final_metrics_freshness']['required_namespaces'], remote=True)
-        counters = adapter_stats(metrics(output/'remote-final.prom'))
+        counters = remote_adapter_counters(
+            adapter_stats(metrics(output/'remote-final.prom')), set(local))
         result['adapter_metrics_available'] = bool(counters)
         validate_final_metrics(
             metrics(output/'remote-final.prom'), metrics(output/'native-final.prom'),
             {mode: metrics(output / f'{mode}-foreground.prom')
              for mode in ('native', 'remote')},
             schema=distributed, databases=config['databases'], native_schema=schema,
+            local_schema=set(local),
             read_limit=args.read_profile_limit, write_limit=args.write_profile_limit,
             native_write_limit=args.native_write_profile_limit)
         result['audit']=audit(root,output,bins,schema,native_root,remote_root,config_path,env,

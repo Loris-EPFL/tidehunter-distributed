@@ -2011,6 +2011,26 @@ class EvidenceBoundaries(unittest.TestCase):
                 analyze.summarize(root)
 
 
+class PerStoreAdapterPopulation(unittest.TestCase):
+    def test_local_stores_leave_the_remote_adapter_population(self):
+        counters = {
+            'live/store/perpetual': {'remote_timing_available': 1},
+            'live/checkpoints': {'remote_timing_available': 1},
+            'live/store/epoch_0': {'remote_timing_available': 0},
+        }
+        remote = run.remote_adapter_counters(counters, {'live/store/epoch_0'})
+        self.assertEqual(set(remote), {'live/store/perpetual', 'live/checkpoints'})
+
+    def test_a_local_store_with_remote_timing_is_refused(self):
+        counters = {'live/store/epoch_0': {'remote_timing_available': 1}}
+        with self.assertRaisesRegex(ValueError, 'locally owned store reports remote timing'):
+            run.remote_adapter_counters(counters, {'live/store/epoch_0'})
+
+    def test_the_policy_off_drops_nothing(self):
+        counters = {'live/checkpoints': {'remote_timing_available': 1}}
+        self.assertEqual(run.remote_adapter_counters(counters, ()), counters)
+
+
 class ExternalResourceBoundaries(unittest.TestCase):
     def setUp(self):
         self.binding = dict(config_sha256='config', build_manifest_sha256='build', checkpoint_digest='tip')
