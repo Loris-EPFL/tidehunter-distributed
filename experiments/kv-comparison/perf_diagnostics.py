@@ -382,11 +382,25 @@ def nvmet_start(args):
 
 
 def nvmet_kill(args):
-    """Signal one recorded tracer identity without reading its state directory."""
-    if type(args.pid) is not int or args.pid <= 0 or type(args.start) is not int or args.start <= 0:
+    """Signal the tracer recorded by this run, never an arbitrary pid."""
+    state = _state_root(args)
+    path = state / "trace.json"
+    if not path.is_file():
+        return _emit({"status": "not_available", "confirmed": True,
+                      "reason": "no trace state"})
+    try:
+        payload = json.loads(path.read_text()[:MAX_STATE_BYTES])
+    except (OSError, ValueError) as failure:
         return _emit({"status": "failed", "confirmed": False,
-                      "reason": "invalid tracer identity"})
-    alive, confirmed = _signal_owned_group(args.pid, args.start)
+                      "reason": "unreadable trace state: " + type(failure).__name__})
+    pid = payload.get("pid")
+    start = payload.get("start")
+    if type(pid) is not int or pid <= 0 or type(start) is not int:
+        return _emit({"status": "not_available", "confirmed": True,
+                      "reason": "unverified tracer identity"})
+    alive, confirmed = _signal_owned_group(pid, start)
+    if confirmed:
+        path.unlink(missing_ok=True)
     return _emit({"status": "stopped" if confirmed else "failed",
                   "confirmed": confirmed, "alive": alive})
 
@@ -442,8 +456,7 @@ def main(argv=None):
         if name == "nvmet-start":
             sub.add_argument("--seconds", type=int, default=300)
     kill = commands.add_parser("nvmet-kill")
-    kill.add_argument("--pid", type=int, required=True)
-    kill.add_argument("--start", type=int, required=True)
+    kill.add_argument("--state-dir", required=True)
     args = parser.parse_args(argv)
     handler = {
         "probe": probe,

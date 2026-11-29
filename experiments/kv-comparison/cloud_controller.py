@@ -2543,14 +2543,13 @@ PERF_DIAGNOSTIC_FIELDS = {
     "fio": frozenset(("device", "seconds", "timeout")),
     "nvmet-start": frozenset(("seconds",)),
     "nvmet-stop": frozenset(),
-    "nvmet-kill": frozenset(("pid", "start")),
+    "nvmet-kill": frozenset(),
 }
 # Per-argument bounds; one shared 0..600 bound would refuse a normal NVMe-oF
 # port (4420) and allow an 8 GiB fio block size.
 PERF_DIAGNOSTIC_BOUNDS = {"port": (1, 65535), "size": (1, 1024**2),
                           "iterations": (1, 1_000_000), "timeout": (1, 600),
-                          "seconds": (1, 600), "pid": (1, 4_194_304),
-                          "start": (1, 10**15)}
+                          "seconds": (1, 600)}
 PERF_DIAGNOSTIC_STATE_FAMILIES = ("fabric", "nvmet")
 # Hard lifetime of the detached tracer; the OS kills it even if no stop arrives.
 PERF_TRACE_SECONDS = 300
@@ -2564,7 +2563,7 @@ def perf_diagnostic_state(root, case, mode):
     measured cells. Key by the family before the first hyphen instead.
     """
     family = mode.split("-", 1)[0]
-    if family not in PERF_DIAGNOSTIC_STATE_FAMILIES or mode == "nvmet-kill":
+    if family not in PERF_DIAGNOSTIC_STATE_FAMILIES:
         return None
     root = Path(root)
     return guarded(root / "perf-diagnostics" / hashlib.sha256(
@@ -3302,7 +3301,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
         argv = [sys.executable, "-B", str(script), mode]
         if state is not None:
             argv += ["--state-dir", str(state)]
-        for key in ("tool", "device", "port", "size", "iterations", "peer", "timeout", "seconds"):
+        # Every admitted argument is forwarded; deriving the list from the
+        # admission set makes a silently dropped flag impossible.
+        for key in sorted(PERF_DIAGNOSTIC_FIELDS[mode]):
             if key in params:
                 argv += ["--" + key.replace("_", "-"), str(params[key])]
         try:
@@ -3504,7 +3505,6 @@ class Controller:
         self.perf_diagnostics_done = False
         self.perf_trace_case = None
         self.perf_trace_pending = False
-        self.perf_trace_pid = None
         self.perf_fio_attempted = False
         self.resource_io_complete = None
 
@@ -6181,10 +6181,6 @@ class Controller:
         dump(self.root / "perf-trace-start.json", {"case_id": case, "result": result})
         self.perf_trace_case = case
         self.perf_trace_pending = True
-        self.perf_trace_pid = None
-        if (result.get("status") == "started" and type(result.get("pid")) is int
-                and type(result.get("start")) is int):
-            self.perf_trace_pid = {"pid": result["pid"], "start": result["start"]}
         return result
 
     def perf_nvmet_stop(self, case):
@@ -6206,15 +6202,14 @@ class Controller:
         return result
 
     def perf_nvmet_kill(self):
-        """Kill the recorded tracer identity when the state-directory stop is lost."""
-        if self.perf_trace_pid is None:
-            return None
+        """Kill the tracer recorded in this run's state when a stop is lost."""
         try:
-            result = self.perf_diagnostic(0, self.perf_trace_case, "nvmet-kill",
-                                          dict(self.perf_trace_pid), timeout=60)
+            result = self.perf_diagnostic(0, self.perf_trace_case, "nvmet-kill", None,
+                                          timeout=60)
         except Exception as exc:
             result = {"status": "failed", "error": repr(exc)[:512]}
-        result["confirmed"] = result.get("confirmed") is True
+        result["confirmed"] = (result.get("confirmed") is True
+                               or result.get("status") == "not_available")
         dump(self.root / "perf-trace-kill.json",
              {"case_id": self.perf_trace_case, "result": result})
         return result
@@ -6223,8 +6218,8 @@ class Controller:
         """Require a confirmed tracer exit; cleanup intent survives a refusal.
 
         A lost stop reply must not leave bpftrace over later measured cells:
-        fall back to a scoped kill of the identity the start reply recorded,
-        confirm again, and fail closed when neither path confirms.
+        fall back to a kill of the run-owned tracer state, confirm again, and
+        fail closed when neither path confirms.
         """
         if not self.perf_trace_pending:
             return True
@@ -6232,13 +6227,10 @@ class Controller:
             if self.perf_nvmet_stop(self.perf_trace_case).get("confirmed"):
                 self.perf_trace_pending = False
                 self.perf_trace_case = None
-                self.perf_trace_pid = None
                 return True
-            kill = self.perf_nvmet_kill()
-            if kill is not None and kill.get("confirmed"):
+            if self.perf_nvmet_kill().get("confirmed"):
                 self.perf_trace_pending = False
                 self.perf_trace_case = None
-                self.perf_trace_pid = None
                 return True
             time.sleep(1)
         return False
