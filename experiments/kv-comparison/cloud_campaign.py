@@ -2609,27 +2609,42 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
             if read_metadata < 0 or read_metadata > metadata_bound:
                 reasons.append("permanent export sent owner requests for reads")
     mix = job.get("mix", {})
+    # A cell that declares either cache may serve every measured read from the
+    # coordinator. The live route is still proven by the write, owner and route
+    # checks; zero measured live reads are recorded, not rejected. Cache-off
+    # cells keep the strict rule.
+    cache_declared = (int(job.get("value_cache_size") or 0) > 0
+                      or int(job.get("coordinator_cache_bytes") or 0) > 0)
+    cache_served_all_reads = False
     if any(mix.get(name, 0) for name in ("put", "put_batch", "delete")):
         if counters["completed_write_ops"] <= 0 or counters["completed_write_bytes"] <= 0:
             reasons.append("no completed live NVMe writes observed")
     if any(mix.get(name, 0) for name in ("read", "get_many")):
         if counters["completed_read_ops"] <= 0 or counters["completed_read_bytes"] <= 0:
-            if not job.get("coordinator_cache_bytes"):
+            if not cache_declared:
                 reasons.append("no completed live NVMe reads observed")
             else:
-                first = (data.get("start") or {}).get("coordinator") or {}
-                last = (data.get("end") or {}).get("coordinator") or {}
-                hits = (data.get("deltas") or {}).get("coordinator") or {}
-                values = hits.get("counters") if isinstance(hits, dict) else None
-                values = values if isinstance(values, dict) else {}
-                a = first.get("hits") if isinstance(first, dict) else None
-                b = last.get("hits") if isinstance(last, dict) else None
-                count = values.get("hits")
-                if (not isinstance(hits, dict) or hits.get("available") is not True
-                        or type(a) is not int or type(b) is not int or type(count) is not int
-                        or a < 0 or b < a or count != b - a
-                        or count < job.get("measurement_operations", 0)):
-                    reasons.append("cache hits do not account for the measured read calls")
+                cache_served_all_reads = True
+                if job.get("coordinator_cache_bytes"):
+                    first = (data.get("start") or {}).get("coordinator") or {}
+                    last = (data.get("end") or {}).get("coordinator") or {}
+                    hits = (data.get("deltas") or {}).get("coordinator") or {}
+                    values = hits.get("counters") if isinstance(hits, dict) else None
+                    values = values if isinstance(values, dict) else {}
+                    a = first.get("hits") if isinstance(first, dict) else None
+                    b = last.get("hits") if isinstance(last, dict) else None
+                    count = values.get("hits")
+                    if (not isinstance(hits, dict) or hits.get("available") is not True
+                            or type(a) is not int or type(b) is not int or type(count) is not int
+                            or a < 0 or b < a or count != b - a
+                            or count < job.get("measurement_operations", 0)):
+                        reasons.append("cache hits do not account for the measured read calls")
+    read_sources = {
+        "completed_read_ops": counters["completed_read_ops"],
+        "completed_read_bytes": counters["completed_read_bytes"],
+        "value_cache_size": job.get("value_cache_size", 0),
+        "coordinator_cache_bytes": job.get("coordinator_cache_bytes", 0),
+    }
     if f8_default and (executed_sync != "group_flush" or executed_minimum != 65536
                        or executed_configuration.get("live_polled_writes") is not False):
         reasons.append("F8 default arm did not run the engine default")
@@ -2637,7 +2652,8 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
             and job.get("live_leased_sync") == "per_frame_fua"
             and executed_configuration.get("live_leased_sync") != "per_frame_fua"):
         reasons.append("F8 explicit FUA arm did not export per_frame_fua")
-    return {"qualified": not reasons, "reasons": reasons}
+    return {"qualified": not reasons, "reasons": reasons,
+            "cache_served_all_reads": cache_served_all_reads, "read_sources": read_sources}
 
 
 def admit_live_write_contract(job, backend_info):
@@ -2850,7 +2866,9 @@ def qualify_live_nvme_route(evidence, job, expected, backend_info=None):
             observed = {route.get("host_nqn") for route in routes if isinstance(route, dict)}
             if observed != {owner["host_nqn"] for owner in owners.values()}:
                 reasons.append("verified namespace route missing for an owner")
-    return {"qualified": not reasons, "reasons": reasons}
+    return {"qualified": not reasons, "reasons": reasons,
+            "cache_served_all_reads": result.get("cache_served_all_reads", False),
+            "read_sources": result.get("read_sources")}
 
 
 def comparison_backend(job):
