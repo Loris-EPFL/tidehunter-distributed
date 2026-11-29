@@ -6,7 +6,7 @@ chain the cloud uses:
 
     seal -> package admission -> manual_campaign.run -> Compute create
     -> guest fleet bootstrap -> pair + live NVMe-oF qualification
-    -> image receipt mint/admit -> gcp_runtime -> Controller.run (60 cells)
+    -> image receipt mint/admit -> gcp_runtime -> Controller.run (68 cells)
     -> terminal export -> fleet delete -> scoped kernel teardown
 
 Only the cloud boundary is faked: the GCE metadata identity and JSON API, the
@@ -176,7 +176,7 @@ def ensure_image(engine, image):
 
 def outer(argv):
     args = parse_args(argv)
-    if not args.dry_run:
+    if args.campaign == 'five-owner' and not args.dry_run:
         raise RehearsalError(NON_RUNNABLE)
     args.tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
     revision = args.revision or git('rev-parse', 'HEAD')
@@ -197,19 +197,26 @@ def outer(argv):
     inner = [str(Path(engine) / 'experiments/gcp-rdma/rehearse_launch.py'),
              '--inside', '--work', str(args.work), '--engine', str(engine),
              '--tag', args.tag, '--revision', revision, '--seal', str(seal),
+             '--campaign', args.campaign,
              '--image', args.image, '--driver-image', image,
              '--build-image', args.build_image,
              '--rdma-device', args.rdma_device,
              '--cells', str(args.cells), '--keep' if args.keep else '--no-keep']
+    if args.image_receipt is not None:
+        inner += ['--image-receipt', str(args.image_receipt)]
     if args.dry_run:
         inner.append('--dry-run')
+    extra = ([str(Path(args.image_receipt).resolve())]
+             if args.image_receipt is not None else [])
     command = driver_argv(image=image, engine=engine, work=args.work, tag=args.tag,
-                          inner=inner, docker_socket=True, git_dirs=git_dirs)
+                          inner=inner, docker_socket=True, git_dirs=git_dirs,
+                          extra_mounts=extra)
     print('driver: ' + ' '.join(command), flush=True)
     return subprocess.run(command).returncode
 
 
-def driver_argv(*, image, engine, work, tag, inner, docker_socket, git_dirs=()):
+def driver_argv(*, image, engine, work, tag, inner, docker_socket, git_dirs=(),
+                extra_mounts=()):
     name = CONTAINER_PREFIX + tag + '-driver'
     mounts = [
         '-v', '/sys/kernel/config:/sys/kernel/config',
@@ -222,6 +229,8 @@ def driver_argv(*, image, engine, work, tag, inner, docker_socket, git_dirs=()):
         '-v', f'{work}:{work}',
     ]
     for path in git_dirs:
+        mounts += ['-v', f'{path}:{path}:ro']
+    for path in extra_mounts:
         mounts += ['-v', f'{path}:{path}:ro']
     if docker_socket:
         mounts += ['-v', '/var/run/docker.sock:/var/run/docker.sock']
@@ -254,6 +263,10 @@ def parse_args(argv):
     parser.add_argument('--driver-image', default=None)
     parser.add_argument('--build-image', default=DEFAULT_BUILD_IMAGE)
     parser.add_argument('--engine', type=Path, default=None)
+    parser.add_argument('--campaign', choices=('five-owner', 'native-twin'),
+                        default='five-owner')
+    parser.add_argument('--image-receipt', type=Path, default=None,
+                        help='five-owner rehearsal output tree carrying pair diagnostics')
     parser.add_argument('--rdma-device', default='rxe0')
     parser.add_argument('--cells', default='all')
     parser.add_argument('--keep', dest='keep', action='store_true')
@@ -280,6 +293,8 @@ def main(argv=None):
 
 def plan(args, revision):
     import manual_campaign
+    if args.campaign == 'native-twin':
+        return native_plan(revision)
     matrix = manual_campaign.dry_run(None)
     spec = {'suite': 'kv', 'owners': 5, 'cells': matrix['cells'],
             'tiers': ['synchronous', 'native'],
@@ -299,9 +314,240 @@ def plan(args, revision):
             'confirm /sys/kernel/config/nvmet, /dev/nvme-fabrics and /dev/infiniband/rdma_cm',
         ],
         'fakes': ['GCE metadata + JSON API', 'IAM/CRM permissions', 'GCS object store'],
-        'expected_wall_time': '4-7 h (seal 20-40 min, pair/live 30-50 min, 60 cells)',
+        'expected_wall_time': '5-8 h (seal 20-40 min, pair/live 30-50 min, 68 cells)',
         'expected_resources': '20 CPUs, 24-31 GiB RAM, 60-100 GiB free disk, one rxe device',
     }
+
+
+def native_plan(revision):
+    import manual_campaign
+    matrix = manual_campaign.dry_run(manual_campaign.native_twin_spec())
+    return {
+        'schema_version': 1,
+        'campaign': 'native-twin',
+        'revision': revision,
+        'cells': matrix['cells'],
+        'matrix_sha256': matrix['matrix_sha256'],
+        'spec_sha256': matrix['spec_sha256'],
+        'modeled_minutes': matrix['modeled_minutes'],
+        'reservation_hours': matrix['reservation_hours'],
+        'ceiling_cents': matrix['ceiling_cents'],
+        'compute_cents': matrix['compute_cents'],
+        'expected_wall_time': '3-5 h (194.6 min modelled, one host)',
+        'expected_resources': '1 guest container 2g, 10-20 GiB RAM, 40-60 GiB disk',
+        'root_steps': [],
+        'root_note': ('none: the native twin selects no RDMA backend, starts no '
+                      'nvmet target, and needs no kernel module or rxe device'),
+    }
+
+
+def require_native_surface():
+    problems = []
+    for tool in ('docker', 'ip', 'git'):
+        if shutil.which(tool) is None:
+            problems.append('missing tool: ' + tool)
+    if problems:
+        raise RehearsalError('; '.join(problems))
+
+
+def pinned_receipt(seal, base_image, source, store, work):
+    """Re-mint a rehearsal image receipt from a five-owner pair's diagnostics.
+
+    The native twin boots the same image and reuses the pair receipt; it does
+    not run a pair qualification of its own. The cloud campaign also consumes a
+    pinned receipt. The two diagnostic files are re-uploaded into this run's
+    store, then the rehearsal receipt is minted and pinned at a fresh run key.
+    """
+    import gcp_image_receipt
+    source = Path(source)
+    diagnostics = sorted(source.glob('*-diagnostic.json'))
+    if len(diagnostics) != 2:
+        diagnostics = sorted(source.glob('qualification/*/*/diagnostic.json'))
+    if len(diagnostics) != 2:
+        raise RehearsalError(
+            'the native twin needs the two pair diagnostics from a five-owner '
+            'rehearsal output tree under --image-receipt: ' + str(source))
+    package_receipt = json.loads((seal / 'package-receipt.json').read_text())
+    receipt_run = 'bench-' + uuid.uuid4().hex[:16]
+    entries = []
+    for index, path in enumerate(diagnostics):
+        data = path.read_bytes()
+        record = json.loads(data)
+        if record.get('image') != base_image:
+            raise RehearsalError('image receipt diagnostics name another image: ' + str(path))
+        key = f'runs/{receipt_run}/qualification/rehearsal-evidence-{index}.json'
+        meta = store.put(key, data, content_type='application/json', if_generation_match=0)
+        entries.append({'file': str(path),
+                        'reference': {'bucket': BUCKET, 'object': key,
+                                      'generation': str(meta['generation']),
+                                      'sha256': hashlib.sha256(data).hexdigest()}})
+    receipt = gcp_image_receipt.make_receipt(
+        {'image': {'path': base_image, 'id': IMAGE_ID},
+         'runtime_sha256': package_receipt['manifest_sha256'],
+         'service_account': SERVICE_ACCOUNT, 'evidence': entries},
+        qualification_profile='rehearsal')
+    raw = json.dumps(receipt, indent=2, sort_keys=True).encode()
+    key = f'runs/{receipt_run}/qualification/image-receipt.json'
+    meta = store.put(key, raw, content_type='application/json', if_generation_match=0)
+    reference = {'bucket': BUCKET, 'object': key,
+                 'generation': str(meta['generation']),
+                 'sha256': hashlib.sha256(raw).hexdigest()}
+    (work / 'native-pinned-receipt.json').write_text(
+        json.dumps({'reference': reference, 'receipt': receipt}, indent=2,
+                   sort_keys=True) + '\n')
+    return reference
+
+
+class NativeTeardown:
+    """The native twin owns containers only; no nvmet, link or rxe object."""
+
+    def __init__(self, work):
+        self.work = Path(work)
+        self.guest_names = []
+
+    def teardown(self):
+        container_peaks = {}
+        for name in list(dict.fromkeys(name for name in self.guest_names if name)):
+            if docker('inspect', '-f', '{{.Id}}', name, check=False).returncode != 0:
+                continue
+            container = docker('inspect', '-f', '{{.Id}}', name,
+                               check=False).stdout.strip()
+            oom = docker('inspect', '-f', '{{.State.OOMKilled}}', name,
+                         check=False).stdout.strip() == 'true'
+            peak = None
+            if container:
+                try:
+                    peak = int((Path('/sys/fs/cgroup/system.slice',
+                                     'docker-' + container + '.scope',
+                                     'memory.peak').read_text()).strip())
+                except (OSError, ValueError):
+                    peak = None
+            container_peaks[name] = {'memory_peak_bytes': peak, 'oom_killed': oom}
+            docker('rm', '-f', name, check=False)
+        remaining = sorted(name for name in self.guest_names
+                           if docker('inspect', '-f', '{{.Id}}', name,
+                                     check=False).returncode == 0)
+        report = {'campaign': 'native-twin', 'containers': remaining,
+                  'memory_peaks': container_peaks, 'interfaces': [],
+                  'rxe_device': None, 'nvmet': 'not admitted for native-twin',
+                  'empty': not remaining and not any(
+                      row.get('oom_killed') for row in container_peaks.values())}
+        (self.work / 'teardown.json').write_text(
+            json.dumps(report, indent=2, sort_keys=True) + '\n')
+        if not report['empty']:
+            raise RehearsalError('native teardown is not empty: '
+                                 + json.dumps(report, sort_keys=True))
+        return report
+
+
+def native_inner(args, work, engine, seal, revision, output, guest_root, store_dir):
+    import manual_campaign
+    import gcp_api
+    import rehearse_store
+    import rehearse_fakes
+    spec = manual_campaign.native_twin_spec()
+    package_root = seal / 'campaigns' / 'native-twin' / 'package-root'
+    if not (package_root / 'spec.json').exists():
+        raise RehearsalError('the seal has no native-twin package root: ' + str(package_root))
+    if json.loads((package_root / 'spec.json').read_text()) != spec:
+        raise RehearsalError('sealed spec differs from the reviewed native-twin matrix')
+    if args.cells not in ('all', '68'):
+        raise RehearsalError('the native twin runs the full reviewed 68-cell matrix')
+    base_image = f'projects/{PROJECT}/global/images/bench-img-rehearsal'
+    if args.dry_run:
+        print(json.dumps({'plan': native_plan(revision)}, indent=2, sort_keys=True))
+        return 0
+    require_native_surface()
+    gates = static_gates(work, seal, engine, args, live=False)
+    (work / 'gates.json').write_text(json.dumps(gates, indent=2, sort_keys=True) + '\n')
+    if not all(row['ok'] for row in gates.values()):
+        raise RehearsalError('a static rehearsal gate failed: '
+                             + ', '.join(name for name, row in gates.items() if not row['ok']))
+    config = json.loads((engine / 'experiments/gcp-rdma/config.json').read_text())
+    config.update(image=base_image, image_qualification=None,
+                  machine_type=MACHINE_TYPE, max_distance=3,
+                  qualification_profile='full',
+                  candidates=[{
+                      'zone': ZONE,
+                      'ordinary_subnet': f'projects/{PROJECT}/regions/us-central1/subnetworks/default',
+                      'rdma_subnet': f'projects/{PROJECT}/regions/us-central1/subnetworks/falcon-rdma-us-central1-a',
+                      'network_profile': f'projects/{PROJECT}/global/networkProfiles/us-central1-a-vpc-falcon'}])
+    nvmet = local_nvmet()
+    rehearsal = {'nvmet_srcversion': nvmet['nvmet_srcversion'],
+                 'nvmet_build_id': nvmet['nvmet_build_id'],
+                 'rdma_device': args.rdma_device, 'machine_type': MACHINE_TYPE}
+    server = control = guests = metadata = None
+    teardown = NativeTeardown(work)
+    try:
+        server = rehearse_store.Server(store_dir, BUCKET, host='127.0.0.1', port=0)
+        server.__enter__()
+        os.environ[gcp_api.REHEARSAL_ENDPOINT] = f'http://127.0.0.1:{server.port}'
+        os.environ['TIDEHUNTER_REHEARSAL_STORE'] = f'http://127.0.0.1:{server.port}'
+        shim = rehearse_fakes.gcloud_shim(work / 'bin')
+        os.environ['PATH'] = str(shim) + ':' + os.environ['PATH']
+        store = gcp_api.GoogleApi(PROJECT, token_provider=lambda: 'rehearsal',
+                                  endpoint=os.environ['TIDEHUNTER_REHEARSAL_STORE']).objects(BUCKET)
+        source = args.image_receipt
+        if source is None:
+            raise RehearsalError(
+                'the native twin reuses the five-owner pair receipt; pass '
+                '--image-receipt <five-owner output tree> (it contains '
+                'qualification/*/*-diagnostic.json)')
+        config['image_qualification'] = pinned_receipt(seal, base_image, source, store, work)
+        guests = GuestStarter(work, guest_root, engine, seal, args)
+        teardown.guest_names = guests.names
+        fake = rehearse_fakes.FakeCloud(
+            start_guest=guests.start, stop_guest=guests.stop,
+            image=base_image, image_id=IMAGE_ID)
+        control = rehearse_fakes.ControlPlane(fake)
+        control.__enter__()
+        os.environ[gcp_api.REHEARSAL_API] = control.endpoint
+        metadata = rehearse_fakes.MetadataFleet([])
+        metadata.__enter__()
+        guests.metadata = metadata
+        guests.cloud = fake
+
+        async def execute(argv):
+            return await asyncio.to_thread(fake.execute, argv)
+
+        result = asyncio.run(manual_campaign.run(
+            config, package_dir=package_root, revision=revision, spec=spec,
+            wheels=sealed_wheels(seal), base_image=base_image, base_image_id=IMAGE_ID,
+            rdma_device=args.rdma_device, output=output,
+            execute=execute, artifacts=store, surcharge_cents=297,
+            rehearsal=rehearsal))
+        (work / 'full-result.json').write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
+        peaks = guests.write_peaks(work / 'memory-peaks.json')
+        if peaks['oom']:
+            raise RehearsalError('a native container was OOM-killed: '
+                                 + json.dumps(peaks['oom'], sort_keys=True))
+        print(json.dumps({'complete': True, 'campaign': 'native-twin',
+                          'output': str(output)}, sort_keys=True), flush=True)
+        return 0
+    finally:
+        failures = []
+        if guests is not None:
+            try:
+                guests.write_peaks(work / 'memory-peaks.json')
+            except Exception as error:
+                failures.append(error)
+        if control is not None:
+            try:
+                control.__exit__(None, None, None)
+            except Exception as error:
+                failures.append(error)
+        if not args.keep:
+            try:
+                teardown.teardown()
+            except Exception as error:
+                failures.append(error)
+        if server is not None:
+            try:
+                server.__exit__(None, None, None)
+            except Exception as error:
+                failures.append(error)
+        if failures and sys.exc_info()[0] is None:
+            raise failures[0]
 
 
 def inner(args):
@@ -319,6 +565,8 @@ def inner(args):
     store_dir = work / 'store'
     tag = sanitize_tag(args.tag)
     revision = args.revision or git('rev-parse', 'HEAD', cwd=engine)
+    if args.campaign == 'native-twin':
+        return native_inner(args, work, engine, seal, revision, output, guest_root, store_dir)
     # Config and package root come from the seal's own five-owner campaign.
     package_root = seal / 'campaigns' / 'five-owner' / 'package-root'
     if not (package_root / 'spec.json').exists():

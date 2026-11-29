@@ -289,18 +289,33 @@ class LaunchPlanTests(unittest.TestCase):
         with self.assertRaises(rehearse_launch.RehearsalError):
             rehearse_launch.outer(['--tag', 'x'])
 
-    def test_plan_declares_sixty_cells(self):
+    def test_plan_declares_the_five_owner_matrix(self):
         args = rehearse_launch.parse_args(['--dry-run'])
         document = rehearse_launch.plan(args, 'f' * 40)
-        self.assertEqual(document['spec']['cells'], 60)
+        self.assertEqual(document['spec']['cells'], 68)
         self.assertEqual(document['fleet'], 6)
         self.assertTrue(document['root_steps'])
+
+    def test_native_twin_plan_is_solo_and_needs_no_rdma(self):
+        args = rehearse_launch.parse_args(['--dry-run', '--campaign', 'native-twin'])
+        document = rehearse_launch.plan(args, 'f' * 40)
+        self.assertEqual(document['campaign'], 'native-twin')
+        self.assertEqual(document['cells'], 68)
+        self.assertEqual(document['matrix_sha256'],
+                         'd4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663')
+        self.assertEqual(document['ceiling_cents'], 1612)
+        self.assertEqual(document['root_steps'], [])
+        self.assertIn('no kernel module', document['root_note'])
 
 
 class SealToolingTests(unittest.TestCase):
     def test_tracked_seal_is_present(self):
         self.assertTrue((ROOT / 'seal' / 'seal.sh').is_file())
         self.assertTrue((ROOT / 'Dockerfile.launch-rehearsal').is_file())
+        seal = (ROOT / 'seal' / 'seal.sh').read_text()
+        self.assertIn("'native-twin', manual_campaign.native_twin_spec()", seal)
+        self.assertIn('SEAL_NATIVE_SURCHARGE_CENTS', seal)
+        self.assertIn("'native-twin': 'native-twin-' + stage_date", seal)
 
 
 if __name__ == '__main__':

@@ -6,15 +6,16 @@
 # The engine checkout that holds this script is used directly when it is clean
 # at <revision>. Otherwise the script creates a detached worktree from that
 # checkout. The package is built in the guest-ABI Rocky 9 container, staged,
-# qualified, admitted for both reviewed KV campaigns, and both offline matrix
-# plans are written. It never calls gcloud and never writes to a bucket.
+# qualified, admitted for all three reviewed KV campaigns, and every offline
+# matrix plan is written. It never calls gcloud and never writes to a bucket.
 #
 # Output layout under <outdir>:
 #   package/ package-receipt.json qualification/ preparation-assets/ fabric/
 #   campaigns/five-owner/package-root/{package,package-receipt.json,spec.json}
 #   campaigns/perf/package-root/{package,package-receipt.json,spec.json}
-#   admission-five-owner.json admission-perf.json
-#   dry-run-five-owner.json dry-run-perf.json
+#   campaigns/native-twin/package-root/{package,package-receipt.json,spec.json}
+#   admission-five-owner.json admission-perf.json admission-native-twin.json
+#   dry-run-five-owner.json dry-run-perf.json dry-run-native-twin.json
 #   full-profile-gate.json full-profile-ldd.txt
 #   campaign-manifest.json
 #
@@ -32,6 +33,8 @@
 #                        clones the pinned public commit inside the container
 #   SEAL_SURCHARGE_CENTS reviewed non-compute surcharge in the GO arguments
 #                        (default 889, the six-host KV precedent)
+#   SEAL_NATIVE_SURCHARGE_CENTS native-twin surcharge (default 297; must be
+#                        <= 1612 ceiling - 1315 compute)
 #   SEAL_DEADLINE        prepare.py absolute deadline in seconds (default 10800)
 #   SEAL_WORKTREE        existing clean checkout at <revision>
 #   SEAL_STATE_DIR       cache and worktree root for this seal
@@ -53,6 +56,7 @@ ENGINE=$(git -C "$SEAL_ROOT" rev-parse --show-toplevel)
 BUILD_IMAGE=${SEAL_BUILD_IMAGE:-tidehunter-gcp-build:latest}
 STAGE_DATE=${SEAL_STAGE_DATE:-2026-11-30}
 SURCHARGE=${SEAL_SURCHARGE_CENTS:-889}
+NATIVE_SURCHARGE=${SEAL_NATIVE_SURCHARGE_CENTS:-297}
 DEADLINE=${SEAL_DEADLINE:-10800}
 MIN_FREE_BYTES=${SEAL_MIN_FREE_BYTES:-100000000000}
 NVMET_FIX=${SEAL_NVMET_FIX:-}
@@ -62,6 +66,8 @@ WHEELS_PIN=$SEAL_ROOT/preparation-wheels.json
 
 [[ $REV =~ ^[0-9a-f]{40}$ ]] || { echo "a full lowercase commit SHA is required" >&2; exit 2; }
 [[ $SURCHARGE =~ ^[0-9]+$ ]] || { echo "SEAL_SURCHARGE_CENTS must be an integer" >&2; exit 2; }
+[[ $NATIVE_SURCHARGE =~ ^[0-9]+$ ]] || { echo "SEAL_NATIVE_SURCHARGE_CENTS must be an integer" >&2; exit 2; }
+(( NATIVE_SURCHARGE <= 297 )) || { echo "SEAL_NATIVE_SURCHARGE_CENTS must be <= 297 (ceiling 1612 - compute 1315)" >&2; exit 2; }
 [[ $MIN_FREE_BYTES =~ ^[0-9]+$ ]] || { echo "SEAL_MIN_FREE_BYTES must be an integer" >&2; exit 2; }
 [[ -n $NVMET_FIX ]] || { echo "SEAL_NVMET_FIX must name the pinned nvmet-fix prefix" >&2; exit 2; }
 [[ -n $WHEELS_SOURCE ]] || { echo "SEAL_WHEELS_DIR must name the pinned PyYAML wheel directory" >&2; exit 2; }
@@ -147,7 +153,8 @@ sys.dont_write_bytecode = True
 import manual_campaign
 
 for name, spec in (('five-owner', manual_campaign.two_tier_spec()),
-                   ('perf', manual_campaign.perf_spec())):
+                   ('perf', manual_campaign.perf_spec()),
+                   ('native-twin', manual_campaign.native_twin_spec())):
     (stage / (name + '.json')).write_text(json.dumps(spec, indent=2, sort_keys=True) + '\n')
 # The full qualification profile starts a Valkey RDMA server, so the package
 # build spec requests the valkey_rdma backend. The campaign specs stay exact.
@@ -248,10 +255,10 @@ for name, digest in sorted(pin['files'].items()):
 print('wheels_staged', sorted(path.name for path in destination.iterdir()))
 PYWHEELS
 
-# 4. Two campaign package roots. run() refuses unless package_dir/spec.json is
-#    byte-equal to the submitted spec, so each campaign gets its own root; the
-#    sealed package is hardlinked, never copied.
-for name in five-owner perf; do
+# 4. Three campaign package roots. run() refuses unless package_dir/spec.json
+#    is byte-equal to the submitted spec, so each campaign gets its own root;
+#    the sealed package is hardlinked, never copied.
+for name in five-owner perf native-twin; do
     root=$OUT/campaigns/$name/package-root
     rm -rf "$OUT/campaigns/$name"
     mkdir -p "$root"
@@ -262,14 +269,16 @@ for name in five-owner perf; do
     cp "$STAGE/$name.json" "$root/spec.json"
 done
 
-# 5. Package admission plus both offline plans; write the seal manifest.
-python3 - "$WT" "$REV" "$OUT" "$SURCHARGE" "$STAGE_DATE" <<'PY'
+# 5. Package admission plus all offline plans; write the seal manifest.
+python3 - "$WT" "$REV" "$OUT" "$SURCHARGE" "$NATIVE_SURCHARGE" "$STAGE_DATE" <<'PY'
 import hashlib
 import json
 import sys
 from pathlib import Path
 
-worktree, revision, out, surcharge, stage_date = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+worktree, revision, out, surcharge, native_surcharge, stage_date = (
+    Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), int(sys.argv[4]),
+    int(sys.argv[5]), sys.argv[6])
 sys.path[:0] = [str(worktree / 'experiments/gcp-rdma'), str(worktree / 'experiments/kv-comparison')]
 sys.dont_write_bytecode = True
 import manual_campaign
@@ -291,10 +300,16 @@ def gate_line(campaign):
         campaign['cap_cents'] / 100, campaign['watch_stop_cents'] / 100))
 
 specs = {'five-owner': manual_campaign.two_tier_spec(),
-         'perf': manual_campaign.perf_spec()}
+         'perf': manual_campaign.perf_spec(),
+         'native-twin': manual_campaign.native_twin_spec()}
 plans = {'five-owner': manual_campaign.dry_run(None),
-         'perf': manual_campaign.dry_run(manual_campaign.perf_spec())}
-stage_keys = {'five-owner': 'five-owner-' + stage_date, 'perf': 'perf-' + stage_date}
+         'perf': manual_campaign.dry_run(manual_campaign.perf_spec()),
+         'native-twin': manual_campaign.dry_run(manual_campaign.native_twin_spec())}
+surcharges = {'five-owner': surcharge, 'perf': surcharge,
+              'native-twin': native_surcharge}
+stage_keys = {'five-owner': 'five-owner-' + stage_date,
+              'perf': 'perf-' + stage_date,
+              'native-twin': 'native-twin-' + stage_date}
 
 receipt = json.loads((out / 'package-receipt.json').read_text())
 manifest = json.loads((out / 'package' / 'manifest.json').read_text())
@@ -315,8 +330,14 @@ config = json.loads((worktree / 'experiments/gcp-rdma/config.json').read_text())
 config['image'] = ''
 config['image_qualification'] = None
 config.pop('qualification_profile', None)
+base_image = 'projects/mysten-research/global/images/bench-img-3012611b9ce24218-image'
+configs = {name: dict(config) for name in specs}
+# The native twin boots the already-qualified image; its GO injects the
+# five-owner campaign's pinned image_qualification, which the seal cannot mint.
+configs['native-twin'] = dict(config, image=base_image,
+                              qualification_profile='full')
 for name, spec in specs.items():
-    manual_campaign._check_config(config, spec, surcharge)
+    manual_campaign._check_config(configs[name], spec, surcharges[name])
     root = out / 'campaigns' / name / 'package-root'
     assert json.loads((root / 'spec.json').read_text()) == spec
     admitted, source = manual_campaign._admit_package(root, revision, spec)
@@ -339,7 +360,7 @@ for wheel in sorted((out / 'preparation-assets').glob('PyYAML-6.0.2-*.whl')):
 assert len(wheels) == 3, wheels
 
 campaigns = {}
-for name in ('five-owner', 'perf'):
+for name in ('five-owner', 'perf', 'native-twin'):
     plan = plans[name]
     root = out / 'campaigns' / name / 'package-root'
     ids = plan['ids']
@@ -359,19 +380,24 @@ for name in ('five-owner', 'perf'):
         'gate_line': gate_line(plan['campaign']),
         'gate': plan['campaign'],
         'dry_run_file': str(out / ('dry-run-' + name + '.json')),
+        **({'pinned_image_qualification_required': True}
+           if name == 'native-twin' else {}),
         'run_arguments': {
-            'config': config,
+            'config': configs[name],
             'spec_path': str(root / 'spec.json'),
             'package_dir': str(root),
             'revision': revision,
             'output': str(out / ('launch-' + name)),
-            'surcharge_cents': surcharge,
+            'surcharge_cents': surcharges[name],
             'wheels': wheels,
-            'base_image': 'projects/mysten-research/global/images/bench-img-3012611b9ce24218-image',
+            'base_image': base_image,
             'base_image_id': '1937849582956621267',
             'rdma_device': 'irdma0',
         },
     }
+
+print('campaign_gates', json.dumps(
+    {name: campaigns[name]['gate_line'] for name in campaigns}, sort_keys=True))
 
 document = {
     'schema_version': 1,
@@ -423,7 +449,7 @@ document = {
     },
     'launch_time_checks': [
         'confirm no object exists under the freshly minted runs/<run-id>/ prefix in gs://mysten-research-bench-artifacts',
-        'confirm the chosen stage keys %s and %s have no budget reservation or spend object for that run id' % (stage_keys['five-owner'], stage_keys['perf']),
+        'confirm the chosen stage keys five-owner-%s, perf-%s and native-twin-%s have no budget reservation or spend object for that run id' % (stage_date, stage_date, stage_date),
         'confirm no instance, disk or placement policy remains for the campaign label before create',
         'gcloud compute images describe bench-img-3012611b9ce24218-image: READY, numeric id 1937849582956621267',
         're-run manual_campaign.admit_campaign_cap against the live budget.json spent_usd (the seal recorded the spent value it read)',

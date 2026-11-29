@@ -36,23 +36,38 @@ stays marked non-runnable:
 
 ## Command
 
-`--dry-run` prints the plan, the 60-cell matrix digest and the intended root
+`--dry-run` prints the plan, the 68-cell matrix digest and the intended root
 steps without touching a kernel object:
 
 ```
 python3 experiments/gcp-rdma/rehearse_launch.py --dry-run --tag <tag>
 ```
 
-The live command is refused before the engine worktree, seal or any container:
+The five-owner live command is refused before the engine worktree, seal or any
+container:
 
 ```
 python3 experiments/gcp-rdma/rehearse_launch.py --tag <tag>
 # RehearsalError: this container launch rehearsal is marked NON-RUNNABLE: ...
 ```
 
+The native twin is a separate, single-host campaign with no RDMA backend, no
+pair qualification and no nvmet target. Its live path is implemented (one 2g
+guest container, real fleet bootstrap, 68 native cells) but must not be run
+from this task:
+
+```
+python3 experiments/gcp-rdma/rehearse_launch.py --campaign native-twin \
+    --image-receipt <five-owner-rehearsal-output> --tag <tag>
+```
+
+`--image-receipt` points at the five-owner rehearsal output tree; its two
+`*-diagnostic.json` pair records are re-uploaded and minted into a pinned
+rehearsal receipt, mirroring the cloud native twin's pinned image receipt.
+
 The intended (KVM) live sequence remains: detached engine worktree, tracked
 seal at that commit, fake metadata/control plane, six isolated guests, real
-`manual_campaign.run` through the 60-cell matrix, export, fleet delete and
+`manual_campaign.run` through the 68-cell matrix, export, fleet delete and
 scoped teardown.
 
 ## Cloud boundary and fakes
@@ -70,7 +85,7 @@ scoped teardown.
 
 | Step | Production code | What runs in the rehearsal |
 |---|---|---|
-| Seal | `seal/seal.sh` -> `seal_prepare.py` -> `prepare.py`/`cloud_package.py` | real, at the detached engine commit; the same receipt, qualification and campaign roots |
+| Seal | `seal/seal.sh` -> `seal_prepare.py` -> `prepare.py`/`cloud_package.py` | real, at the detached engine commit; three campaign roots (`five-owner`, `perf`, `native-twin`), admission and dry-run maps, per-campaign surcharge (native <= 297) |
 | Package admission | `manual_campaign._admit_package`, `prepare.cloud_package.admit_source`, `_check_snapshot` | real; the engine worktree is detached and clean at the seal revision |
 | Budget/lease/quota | `gcp_budget`, `gcp_lease`, `gcp_manual_preflight.quota_preflight` | real against the store and the fake region quota |
 | Placement | `Compute.create_policy`, `gcp_campaign.policy_body` | real `Compute` path against the fake policy API; the fake stores COLLOCATED/maxDistance=3 |
@@ -81,7 +96,7 @@ scoped teardown.
 | Live qualification | `gcp_live_qualification.run` for rdma and tcp at `native` and `synchronous` | real kernel nvmet target and nvme initiator over rxe/tcp; real counters from `/sys/class/infiniband/rxe0` and `/sys/class/net/<dummy>`; real TLS capsule, owner receipt, crash recovery, fence and member transition |
 | Receipt | `_admit_live_pair`, `gcp_image_receipt.make_receipt`, `gcp_image.admit_image`, `admit_nvme_transports`, `admit_abi` | real, with the `rehearsal` qualification profile: every reproducible `validate_pair` check remains; the declared gaps are exact and the receipt can never qualify a cloud image |
 | Runtime | `_fleet_runtime`, `gcp_runtime.build_runtime_config`, `validate_runtime`, `serve`, `worker-ready` | real; the runtime carries the rehearsal nvmet identity |
-| Campaign | `_suite`, `RemoteMailbox`, `gcp_runtime.execute_campaign`, `cloud_controller.Controller.run`, `_headroom` | real 60-cell matrix on five owners; the controller's transient units run through the local supervisor shim |
+| Campaign | `_suite`, `RemoteMailbox`, `gcp_runtime.execute_campaign`, `cloud_controller.Controller.run`, `_headroom` | real 68-cell matrix on five owners; the controller's transient units run through the local supervisor shim |
 | Uploads/export | `Controller.checkpoint_case`, `Controller.export`, `_terminal_export`, `_collect` | real GCS JSON API path into the local store; exported tree lands in `output/` |
 | Deletion | `manual_campaign._cleanup`, `Compute.cleanup`, `_cleanup_live_capsules` | real; fake instance/disk/policy delete stops the containers and proves absence |
 | Teardown | `rehearse_kv.cleanup_plan`/`apply_cleanup`/`teardown_report` | scoped nvmet ports 1000-1009 and 19001, linked subsystems and hosts, containers, dummy link and rxe device; `teardown.json.empty` must be true |
@@ -132,6 +147,21 @@ Changes to production modules are narrow seams:
   rehearsal nvmet proof branch.
 - `gcp_runtime.py`: the guest-side rehearsal nvmet proof.
 
+## Native twin
+
+- Spec: `manual_campaign.native_twin_spec()`, 68 native cells, digest
+  `d4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663`,
+  one-host `z4m-highmem-16` fleet, ceiling 1612 cents, compute 1315, surcharge
+  <= 297.
+- One privileged guest container at 2g, same metadata/control fakes and local
+  store, real `gcp_qualify_bootstrap.guest` solo preparation (no pair), real
+  `Controller` solo physical proofs and solo CPU intervals
+  (`native_twin_fleet` marker), 68 native cells, export, cleanup, teardown.
+- No RDMA modules, no dummy link, no rxe device, no nvmet ports, no kernel
+  lock. Teardown owns only the guest container.
+- The pinned receipt comes from the five-owner pair because the cloud native
+  twin also boots an already-qualified image; it does not mint a new pair.
+
 ## Host safety
 
 - One machine-wide lock: `/var/lib/th-reh/.kv-rehearsal.lock`, acquired inside
@@ -151,9 +181,14 @@ Changes to production modules are narrow seams:
 
 ## Root steps (KVM design only; not authorized on this branch)
 
+Five-owner (currently non-runnable; KVM design only):
+
 ```
 modprobe nvmet nvmet_tcp nvmet_rdma nvme_fabrics nvme_tcp nvme_rdma rdma_cm rdma_rxe
 ```
+
+Native twin: **none**. It selects no RDMA backend, starts no nvmet target and
+needs no module, dummy link or rxe device.
 
 These are retained for the future isolated-kernel design. Confirm, before any KVM run:
 
@@ -175,9 +210,10 @@ The driver does the rest as root inside its own container: dummy link, /32s,
 | Seal (clean Cargo cache) | 20-40 min |
 | Six guest preparations + reciprocal pair + live rdma/tcp at two tiers | 30-50 min |
 | Headroom probe (135 controllers, five owners) | 5-10 min |
-| 60 cells | 2.2 min/cell modelled = 132 min; expect 2.5-4 h over soft-RoCE |
+| 68 cells | 2.2 min/cell modelled = 149.6 min; expect 3-5 h over soft-RoCE |
 | Export and teardown | 10-20 min |
-| **Total** | **4-7 h** |
+| **Five-owner total** | **5-8 h** |
+| **Native twin total** | **3-5 h** (194.6 min modelled, one host) |
 
 Resources: 20 CPUs, 24-31 GiB RAM, 60-100 GiB free disk (the package, store,
 guest data roots and exports), one `rxe` device, and the campaign images already
@@ -239,13 +275,13 @@ Non-reproduced behaviours, explicitly listed:
 - Six VMs' independent memory/CPU budgets; the single host runs all roles.
 - The TCP live qualification is recorded under
   `qualification/rehearsal-live-tcp/` and is deliberately excluded from
-  `live_nvmeof`, because the reviewed 60-cell spec selects RDMA only and
+  `live_nvmeof`, because the reviewed 68-cell spec selects RDMA only and
   `_admit_live_pair` requires the receipt to name exactly the selected
   transports.
 
 ## What is unit-tested without kernel objects
 
-`test_rehearse_launch.py` covers:
+`test_rehearse_launch.py` (17 tests) covers:
 
 - the fake `gcloud` dict-flag round trip against `gcp_manual_compute._dict_flag`;
 - a real `launch_spec` create parsed by the fake, with the exact instance,
@@ -257,7 +293,7 @@ Non-reproduced behaviours, explicitly listed:
 - the unset-env cloud URLs and the refusal of a public rehearsal endpoint;
 - the exact rehearsal annotation and its refusal when tampered;
 - the systemd shim's exit, NOFILE, stop, runtime bound and poweroff refusal;
-- the 60-cell plan and the teardown scope for all ports and both transports.
+- the 68-cell plan and the teardown scope for all ports and both transports.
 
 `test_rehearse_guest`, `test_rehearse_store`, `test_gcp_live_qualification`,
 `test_runtime`, `test_gcp_lifecycle` and `test_manual_campaign` still pass.
