@@ -394,6 +394,34 @@ def metadata_features(relative, fabric):
     return ['fabric'] if fabric else []
 
 
+def consensus_role(sui_root):
+    """Source-bound: can this Sui tree run a consensus node on `sharded-wal`?
+
+    `crates/typed-store/src/lib.rs` publishes `validate_distributed_node_role`
+    and `crates/sui-node/src/lib.rs` calls it at node startup. The current gate
+    refuses `runs_consensus` under `sharded-wal`, and a live validator is a
+    consensus node, so such a bundle cannot run the distributed phases. The
+    answer is derived from the staged source and recorded in the plan; it is
+    not an operator flag.
+    """
+    path = Path(sui_root) / 'crates/typed-store/src/lib.rs'
+    try:
+        text = path.read_text()
+    except OSError:
+        return False, 'the staged Sui source has no crates/typed-store/src/lib.rs'
+    match = re.search(r'pub fn validate_distributed_node_role\b', text)
+    if match is None:
+        return False, 'the role handshake is absent; consensus use is not proven'
+    end = text.find('\n}', match.end())
+    if end < 0:
+        return False, 'the role handshake body is unterminated'
+    body = text[match.end():end]
+    if re.search(r'if\s+[^{]*runs_consensus', body):
+        return False, ('crates/typed-store/src/lib.rs rejects runs_consensus under '
+                       'sharded-wal; crates/sui-node/src/lib.rs calls it at startup')
+    return True, 'the role handshake admits a consensus node'
+
+
 def prepare(args):
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -423,11 +451,13 @@ def prepare(args):
     save(output / 'source-manifest.json', identities)
     with tarfile.open(output / 'sources.tar.gz', 'w:gz') as archive:
         archive.add(sources, arcname='sources')
+    consensus, consensus_reason = consensus_role(sources / 'sui')
     save(output / 'plan.json', {'schema': 1, 'source_archive_sha256': digest(output / 'sources.tar.gz'),
           'source_manifest_sha256': digest(output / 'source-manifest.json'), 'fabric': args.fabric,
           'jobs': args.jobs, 'profile': 'release', 'protocol': 9,
           'native_features': ['typed-store/tidehunter'], 'remote_features': ['sui-node/sharded-wal' + ('-fabric' if args.fabric else '')],
-          'validator_bench': getattr(args, 'validator_bench', False)})
+          'validator_bench': getattr(args, 'validator_bench', False),
+          'consensus': consensus, 'consensus_reason': consensus_reason})
     print(output / 'plan.json')
 
 
@@ -504,6 +534,10 @@ def build(args):
     plan = json.loads((root / 'plan.json').read_text())
     if digest(root / 'sources.tar.gz') != plan['source_archive_sha256'] or digest(root / 'source-manifest.json') != plan['source_manifest_sha256']:
         raise ValueError('source archive/manifest binding differs')
+    if plan.get('validator_bench') and not plan.get('consensus'):
+        raise ValueError('validator-bench bundle refused: '
+                         + plan.get('consensus_reason', 'the Sui source is not proven '
+                                                        'able to run a consensus node'))
     identities = json.loads((root / 'source-manifest.json').read_text())
     verify_staged(root, identities)
     bins = root / 'binaries'

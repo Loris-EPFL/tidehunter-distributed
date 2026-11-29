@@ -5,12 +5,14 @@ No cloud import and no cloud call: every case runs the pure half of
 `validator_bench.py`, plus the dry-run printer with a captured stdout.
 """
 import contextlib
+import hashlib
 import io
 import json
 import math
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -370,6 +372,139 @@ class Deadline(unittest.TestCase):
             bench.fleet_deadline(0)
 
 
+class BuildGate(unittest.TestCase):
+    NAMES = ('sui', 'stress', 'sui-node-native', 'sui-node-remote', 'storage-node')
+
+    def write(self, root, *, consensus=True, reason='the source admits consensus',
+              missing=(), corrupt=()):
+        (root / 'binaries').mkdir(parents=True)
+        binaries = {}
+        for name in self.NAMES:
+            if name in missing:
+                continue
+            path = root / 'binaries' / name
+            path.write_bytes(b'x')
+            binaries[name] = ('0' * 64 if name in corrupt
+                              else hashlib.sha256(b'x').hexdigest())
+        (root / 'build-manifest.json').write_text(json.dumps(
+            dict(binaries=binaries, consensus=consensus,
+                 consensus_reason=reason)))
+        return root
+
+    def test_a_capable_complete_build_is_launchable(self):
+        with TemporaryDirectory() as temp:
+            root = self.write(Path(temp))
+            row = bench.build_status(root, verify_files=True)
+            self.assertTrue(row['launchable'])
+            self.assertIsNone(row['refusal'])
+            self.assertTrue(row['consensus'])
+            self.assertEqual(row['missing'], [])
+            self.assertEqual(bench.admit_validator_build(root, verify_files=True)['build'],
+                             str(root))
+
+    def test_the_consensus_refusal_is_the_hard_blocker(self):
+        with TemporaryDirectory() as temp:
+            reason = ('crates/typed-store/src/lib.rs rejects runs_consensus under '
+                      'sharded-wal; crates/sui-node/src/lib.rs calls it at startup')
+            root = self.write(Path(temp), consensus=False, reason=reason)
+            row = bench.build_status(root)
+            self.assertFalse(row['launchable'])
+            self.assertIn('rejects a live consensus node', row['refusal'])
+            self.assertIn('runs_consensus', row['refusal'])
+            with self.assertRaisesRegex(ValueError, 'before any cloud call'):
+                bench.admit_validator_build(root)
+
+    def test_a_missing_load_binary_is_refused(self):
+        with TemporaryDirectory() as temp:
+            root = self.write(Path(temp), missing=('stress',))
+            row = bench.build_status(root)
+            self.assertFalse(row['launchable'])
+            self.assertEqual(row['missing'], ['stress'])
+            self.assertIn('stress', row['refusal'])
+
+    def test_a_corrupt_binary_is_refused(self):
+        with TemporaryDirectory() as temp:
+            root = self.write(Path(temp), corrupt=('sui',))
+            self.assertFalse(bench.build_status(root, verify_files=True)['launchable'])
+            self.assertTrue(bench.build_status(root, verify_files=False)['launchable'])
+
+    def test_an_absent_manifest_is_refused(self):
+        with TemporaryDirectory() as temp:
+            row = bench.build_status(Path(temp))
+            self.assertFalse(row['launchable'])
+            self.assertIn('no manifest', row['refusal'])
+
+    def test_the_source_check_reads_the_role_handshake(self):
+        import build
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / 'crates/typed-store/src/lib.rs'
+            path.parent.mkdir(parents=True)
+            path.write_text('''pub fn validate_distributed_node_role(
+    runs_consensus: bool,
+) -> std::io::Result<()> {
+    if cfg!(feature = "sharded-wal") && (runs_consensus || !bounded) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no"));
+    }
+    Ok(())
+}
+''')
+            capable, reason = build.consensus_role(root)
+            self.assertFalse(capable)
+            self.assertIn('rejects runs_consensus', reason)
+            path.write_text('''pub fn validate_distributed_node_role(
+    runs_consensus: bool,
+) -> std::io::Result<()> {
+    Ok(())
+}
+''')
+            self.assertTrue(build.consensus_role(root)[0])
+            path.unlink()
+            self.assertFalse(build.consensus_role(root)[0])
+
+
+class FiveOwnerGate(unittest.TestCase):
+    def gate(self, error=None, spent=371.63):
+        class Fake:
+            def __init__(self):
+                self.calls = []
+
+            def admit_campaign_cap(self, ceiling, *, value=None, watch_stop_usd=None):
+                self.calls.append((ceiling, value['campaign']['spent_usd'], watch_stop_usd))
+                if error:
+                    raise ValueError(error)
+                return {}
+
+        module = Fake()
+        row = bench.five_owner_gate(ceiling_cents=12889, budget=gcp_budget.load(),
+                                    stop_usd=495.0, spent_usd=spent, module=module)
+        return row, module
+
+    def test_a_present_gate_is_the_decision(self):
+        row, module = self.gate(error='campaign cap: refused')
+        self.assertEqual(row, dict(admitted=False, refusal='campaign cap: refused'))
+        self.assertEqual(module.calls, [(12889, 371.63, 495.0)])
+
+    def test_a_present_gate_admits_and_receives_the_override(self):
+        row, module = self.gate()
+        self.assertTrue(row['admitted'])
+        self.assertEqual(module.calls[0][1], 371.63)
+
+    def test_an_absent_gate_falls_back_to_the_local_rule(self):
+        class Fake:
+            pass
+
+        self.assertIsNone(bench.five_owner_gate(
+            ceiling_cents=12889, budget=gcp_budget.load(), stop_usd=495.0,
+            module=Fake()))
+
+    def test_the_report_names_the_local_mirror_today(self):
+        result = bench.gate_from_inputs(window_hours=8, spent_usd=371.63,
+                                        budget=gcp_budget.load())
+        self.assertEqual(result['gate']['source'],
+                         'local mirror of manual_campaign.admit_campaign_cap')
+
+
 class DryRun(unittest.TestCase):
     def run_main(self, argv):
         out = io.StringIO()
@@ -377,9 +512,24 @@ class DryRun(unittest.TestCase):
             code = bench.main(argv)
         return code, json.loads(out.getvalue())
 
-    def test_the_default_window_is_refused(self):
-        code, out = self.run_main(['--dry-run', '--spent-usd', '371.63',
-                                   '--window-hours', '8'])
+    def build(self, root, *, consensus=True):
+        (root / 'binaries').mkdir(parents=True)
+        binaries = {}
+        for name in BuildGate.NAMES:
+            path = root / 'binaries' / name
+            path.write_bytes(b'x')
+            binaries[name] = hashlib.sha256(b'x').hexdigest()
+        (root / 'build-manifest.json').write_text(json.dumps(
+            dict(binaries=binaries, consensus=consensus,
+                 consensus_reason=('the role handshake rejects runs_consensus'
+                                   if not consensus else 'the role handshake admits a consensus node'))))
+        return root
+
+    def test_the_default_window_is_refused_by_both_gates(self):
+        with TemporaryDirectory() as temp:
+            build = self.build(Path(temp), consensus=False)
+            code, out = self.run_main(['--dry-run', '--spent-usd', '371.63',
+                                       '--window-hours', '8', '--build', str(build)])
         self.assertEqual(code, 1)
         self.assertFalse(out['gate']['admitted'])
         self.assertEqual(out['window']['ceiling_usd'], 128.89)
@@ -387,20 +537,50 @@ class DryRun(unittest.TestCase):
         self.assertEqual(out['alternative']['window_hours'], 6)
         self.assertEqual(out['planned_minutes'], 177)
         self.assertEqual([row['id'] for row in out['phases']], ['P1', 'P2', 'P3'])
+        self.assertFalse(out['build']['launchable'])
+        self.assertEqual(len(out['refusals']), 2)
 
-    def test_the_six_hour_window_is_admitted(self):
-        code, out = self.run_main(['--dry-run', '--spent-usd', '371.63',
-                                   '--window-hours', '6'])
-        self.assertEqual(code, 0)
+    def test_the_six_hour_window_passes_the_gate_but_the_build_blocks(self):
+        with TemporaryDirectory() as temp:
+            build = self.build(Path(temp), consensus=False)
+            code, out = self.run_main(['--dry-run', '--spent-usd', '371.63',
+                                       '--window-hours', '6', '--build', str(build)])
+        self.assertEqual(code, 1)
         self.assertTrue(out['gate']['admitted'])
         self.assertEqual(out['gate']['headroom_usd'], 26.7)
+        self.assertEqual(len(out['refusals']), 1)
+        self.assertIn('consensus', out['refusals'][0])
+
+    def test_a_capable_build_and_the_six_hour_window_exit_zero(self):
+        with TemporaryDirectory() as temp:
+            build = self.build(Path(temp))
+            code, out = self.run_main(['--dry-run', '--spent-usd', '371.63',
+                                       '--window-hours', '6', '--build', str(build)])
+        self.assertEqual(code, 0)
+        self.assertTrue(out['build']['launchable'])
+        self.assertEqual(out['refusals'], [])
+
+    def test_a_capable_build_and_the_eight_hour_window_still_refuses_money(self):
+        with TemporaryDirectory() as temp:
+            build = self.build(Path(temp))
+            code, out = self.run_main(['--dry-run', '--spent-usd', '371.63',
+                                       '--window-hours', '8', '--build', str(build)])
+        self.assertEqual(code, 1)
+        self.assertTrue(out['build']['launchable'])
+        self.assertFalse(out['gate']['admitted'])
+        self.assertEqual(len(out['refusals']), 1)
 
     def test_the_file_spend_is_reported_when_no_override_is_given(self):
-        code, out = self.run_main(['--dry-run', '--window-hours', '8'])
+        with TemporaryDirectory() as temp:
+            build = self.build(Path(temp))
+            code, out = self.run_main(['--dry-run', '--window-hours', '8',
+                                       '--build', str(build)])
         self.assertEqual(out['budget']['spent_source'], 'budget.json')
         self.assertEqual(out['budget']['spent_usd'], 76.4)
+        self.assertTrue(out['gate']['admitted'])
         self.assertEqual(code, 0)
 
 
 if __name__ == '__main__':
     unittest.main()
+

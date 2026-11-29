@@ -457,6 +457,14 @@ def gate_from_inputs(*, window_hours, spent_usd=None, stop_usd=WATCH_STOP_USD,
                                              - candidate['ceiling_cents']) / 100,
                                source='largest launcher-hour window that admits today')
             break
+    decision = five_owner_gate(ceiling_cents=window['ceiling_cents'], budget=budget,
+                               stop_usd=stop_usd, spent_usd=spent_usd)
+    if decision is None:
+        gate['source'] = 'local mirror of manual_campaign.admit_campaign_cap'
+    else:
+        gate['source'] = 'manual_campaign.admit_campaign_cap'
+        gate['admitted'] = decision['admitted']
+        gate['refusal'] = decision['refusal']
     return dict(gate=gate, window=window,
                 budget=dict(file_spent_usd=file_spent, spent_usd=spent,
                             spent_source=('budget.json' if spent_usd is None
@@ -465,9 +473,107 @@ def gate_from_inputs(*, window_hours, spent_usd=None, stop_usd=WATCH_STOP_USD,
                 alternative=alternative)
 
 
+def five_owner_gate(*, ceiling_cents, budget, stop_usd, spent_usd=None, module=None):
+    """Delegate to `manual_campaign.admit_campaign_cap` when it is present.
+
+    That function (`land/five-owner-matrix`, `dd26b8fd`) is the reviewed gate:
+    it reads `budget.json` `campaign.spent_usd` and the watch stop. It is not
+    in this base, so the local predicate mirrors it and this returns None. When
+    the branch lands, the same call becomes the only decision.
+    """
+    if module is None:
+        try:
+            import manual_campaign as module
+        except Exception:
+            return None
+    admit = getattr(module, 'admit_campaign_cap', None)
+    if admit is None:
+        return None
+    value = json.loads(json.dumps(budget))
+    if spent_usd is not None:
+        value['campaign']['spent_usd'] = spent_usd
+    try:
+        admit(ceiling_cents, value=value, watch_stop_usd=stop_usd)
+    except ValueError as exc:
+        return dict(admitted=False, refusal=str(exc))
+    return dict(admitted=True, refusal=None)
+
+
+# ---- pure: build capability ---------------------------------------------
+REQUIRED_BINARIES = ('sui', 'stress', 'sui-node-native', 'sui-node-remote',
+                     'storage-node')
+
+
+def _sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def build_status(build, *, verify_files=False):
+    """Whether one frozen build can run the live distributed phases.
+
+    The Sui source decides this, not the harness: `crates/typed-store/src/lib.rs`
+    rejects `runs_consensus` under `sharded-wal`, and `crates/sui-node/src/lib.rs`
+    calls that gate at startup. `build.py` records the source-bound answer as
+    `consensus` in `build-manifest.json`. A bundle with `consensus: false` can
+    never start P2 or P3, so it is refused before any cloud call.
+    """
+    build = Path(build)
+    manifest_path = build / 'build-manifest.json'
+    row = dict(build=str(build), consensus=None, reason=None, binaries=[],
+               missing=[], launchable=False, refusal=None)
+    if not build.is_dir():
+        row['refusal'] = f'{build}: the build bundle does not exist'
+        return row
+    if not manifest_path.is_file():
+        row['refusal'] = f'{manifest_path}: the build bundle has no manifest'
+        return row
+    manifest = json.loads(manifest_path.read_text())
+    binaries = manifest.get('binaries')
+    if not isinstance(binaries, dict):
+        row['refusal'] = f'{manifest_path}: the manifest carries no binary hashes'
+        return row
+    row['consensus'] = manifest.get('consensus') is True
+    row['reason'] = manifest.get('consensus_reason')
+    row['binaries'] = sorted(binaries)
+    row['missing'] = sorted(set(REQUIRED_BINARIES) - set(binaries))
+    if verify_files:
+        for name in REQUIRED_BINARIES:
+            if name not in binaries:
+                continue
+            path = build / 'binaries' / name
+            if not path.is_file():
+                row['refusal'] = f'{path}: missing'
+                return row
+            if _sha256(path) != binaries[name]:
+                row['refusal'] = f'{path}: digest differs from the manifest'
+                return row
+    if not row['consensus']:
+        row['refusal'] = ('the frozen Sui build rejects a live consensus node: '
+                          + (row['reason'] or
+                             'the manifest records no consensus capability'))
+    elif row['missing']:
+        row['refusal'] = 'the build lacks ' + ', '.join(row['missing'])
+    row['launchable'] = row['refusal'] is None
+    return row
+
+
+def admit_validator_build(build, *, verify_files=False):
+    row = build_status(build, verify_files=verify_files)
+    if not row['launchable']:
+        raise ValueError('refusing before any cloud call: ' + row['refusal'])
+    return row
+
+
+def _require_build(args):
+    try:
+        return admit_validator_build(args.build, verify_files=True)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
+
 # ---- CLI and dry run -----------------------------------------------------
 def dry_run(args):
-    """Print the plan, the window and the gate. No cloud import, no cloud call."""
+    """Print the plan, the window and both gates. No cloud import, no cloud call."""
     budget = gcp_budget.load(args.budget) if args.budget else None
     plan = phase_plan(levels=args.levels)
     minutes = plan_minutes(plan)
@@ -476,9 +582,11 @@ def dry_run(args):
     result = gate_from_inputs(window_hours=args.window_hours,
                               spent_usd=args.spent_usd, stop_usd=args.stop_usd,
                               budget=budget)
+    build = build_status(args.build)
     window = result['window']
     rate = window['ceiling_cents'] / 100 / (window['hosts'] * window['window_hours'])
     estimated = round((minutes + setup + close) * window['hosts'] * rate / 60, 2)
+    refusals = [text for text in (build['refusal'], result['gate']['refusal']) if text]
     out = dict(
         action='dry-run', campaign=args.campaign, fleet=dict(hosts=list(HOSTS),
                                                              names=dict(zip(HOSTS, ('measured validator', 'owner 1', 'owner 2', 'reference committee, fullnode, load')))),
@@ -487,11 +595,10 @@ def dry_run(args):
         total_minutes=minutes + setup + close,
         estimated_spend_usd=estimated,
         window=window, budget=result['budget'], gate=result['gate'],
-        alternative=result['alternative'],
-        refusal=result['gate']['refusal'],
+        alternative=result['alternative'], build=build, refusals=refusals,
     )
     print(json.dumps(out, indent=2, sort_keys=True))
-    return 0 if result['gate']['admitted'] else 1
+    return 0 if not refusals else 1
 
 
 def _run(argv, *, timeout=None):
@@ -514,7 +621,8 @@ def fleet_deadline(window_hours, now=None):
 
 
 def create(args):
-    """Apply the gate, then create the four-host fleet with the validator role."""
+    """Refuse an incapable build, then apply the budget gate, then create."""
+    _require_build(args)
     result = gate_from_inputs(window_hours=args.window_hours,
                               spent_usd=args.spent_usd, stop_usd=args.stop_usd,
                               budget=gcp_budget.load(args.budget) if args.budget else None)
@@ -815,10 +923,6 @@ def _gas_owner(remote, root):
     if not keys or not isinstance(keys[0], dict) or 'sui_address' not in keys[0]:
         raise ValueError('benchmark.keystore carries no address')
     return keys[0]['sui_address']
-
-
-def _sha256(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def _artifacts(directory):
@@ -1129,6 +1233,7 @@ def close_out(args, remote, fleet, root):
 
 def run(args):
     """Install the bundle, run the three phases, upload and close out."""
+    _require_build(args)
     remote, state, fleet = _remote(args)
     args.run_id = state['run_id']
     root = _root(args)
