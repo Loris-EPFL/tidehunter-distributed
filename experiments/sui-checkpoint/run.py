@@ -321,7 +321,8 @@ def hold_node(owned, child, shards, *, address, seconds, disk_sample,
 
 def replay(owned, binary, root, mode, tip, digest, extra, shards, deadline,
            disk_sample=None, disk_interval_seconds=10, bound=None,
-           short_run=False, certified_epoch=None, hold_seconds=0, record=None):
+           short_run=False, certified_epoch=None, hold_seconds=0, record=None,
+           local_paths=()):
     if bound is None:
         bound = tip
     summary = {} if record is None else record
@@ -391,8 +392,21 @@ def replay(owned, binary, root, mode, tip, digest, extra, shards, deadline,
             raise
     elapsed = time.monotonic()-start
     (owned.root / f'{mode}-foreground.prom').write_text(metrics)
-    schema = deployment.schemas(Path(extra['SUI_SHARDED_WAL_SCHEMA_OUTPUT']),
-                                'sharded-wal' if mode == 'remote' else 'native')
+    export = Path(extra['SUI_SHARDED_WAL_SCHEMA_OUTPUT'])
+    exported = deployment.schemas(export)
+    if mode == 'remote' and local_paths:
+        schema, local = deployment.split_schema(exported, local_paths)
+        backends = deployment.schema_backends(export)
+        for name in schema:
+            if backends.get(name) != 'sharded-wal':
+                raise ValueError(f'{name}: the policy is distributed, but the export says '
+                                 f'{backends.get(name)!r}')
+        for name in local:
+            if backends.get(name) != 'native':
+                raise ValueError(f'{name}: the policy is local, but the export says '
+                                 f'{backends.get(name)!r}')
+    else:
+        schema = deployment.schemas(export, 'sharded-wal' if mode == 'remote' else 'native')
     if short_run:
         # The node exits 0 after the inclusive bound. Its RPC and final-metrics
         # path are gone, so keep the last live scrape and use the producer's
@@ -481,15 +495,20 @@ def command_json(command, destination, env, deadline=600):
     return read_json(destination)
 
 
-def audit(root, output, bins, schemas, native_root, remote_root, config, env, label=''):
+def audit(root, output, bins, schemas, native_root, remote_root, config, env, label='',
+          local=()):
     from checkpoint_support import local_rocksdb_paths, compare_local_store
     result = dict(databases={}, rocksdb={}, all_equal=True)
+    local = set(local)
     for index, namespace in enumerate(schemas):
         shape = output / 'native-schema' / namespace / 'shape.json'
         reports = []
         for mode, db_root in [('native', native_root), ('remote', remote_root)]:
-            args = [bins / 'state-audit', mode, db_root / namespace, shape]
-            if mode == 'remote':
+            # A namespace that the per-store policy keeps local is a native
+            # Tidehunter database in the remote root, not a remote authority.
+            open_mode = 'native' if mode == 'remote' and namespace in local else mode
+            args = [bins / 'state-audit', open_mode, db_root / namespace, shape]
+            if open_mode == 'remote':
                 args += [config, namespace]
             reports.append(command_json(args, output / f'audit{label}-{index}-{mode}.json', env))
         if reports[0]['tables'] != reports[1]['tables']:
@@ -741,7 +760,7 @@ def adapter_population_error(counters, schema, read_limit, write_limit):
 
 def validate_final_metrics(remote_values, native_values, foreground_values, *,
                            schema, databases, read_limit, write_limit,
-                           native_write_limit):
+                           native_write_limit, native_schema=None):
     """Validate both final scrapes and the foreground checkpoint counters.
 
     `remote_values` and `native_values` are the parsed final scrapes of each
@@ -763,7 +782,8 @@ def validate_final_metrics(remote_values, native_values, foreground_values, *,
     if counters:
         validate_profiles(counters, databases, read_limit, write_limit)
     native_counters = adapter_stats(native_values)
-    if native_counters and (set(native_counters) != set(schema) or any(
+    native_schema = schema if native_schema is None else native_schema
+    if native_counters and (set(native_counters) != set(native_schema) or any(
             stats.get('remote_timing_available') != 0 or 'write_gate_wait_calls' not in stats
             for stats in native_counters.values())):
         raise ValueError('native write-gate timing instrumentation is unavailable')
@@ -1486,11 +1506,17 @@ def main():
     parser.add_argument('--external-config', type=Path)
     parser.add_argument('--external-resources', type=Path, help='controller-owned final per-host resource evidence')
     parser.add_argument('--external-stage-dir', type=Path, help='controller handshake directory, required in external mode')
+    parser.add_argument('--local-paths', default='',
+                        help='comma-separated native Tidehunter pattern list; a listed namespace '
+                             'opens on the local disk and is removed from the remote databases map')
     parser.add_argument('--cell-id',
                         help='campaign cell identity; a reviewed id (see '
                              'campaign_ledger.MANUAL_SUI_CELLS) fixes the cell knobs '
                              'and the criteria it must prove')
     args = parser.parse_args()
+    local_paths = [value for value in args.local_paths.split(',') if value]
+    if local_paths and args.lifecycle_checks:
+        raise ValueError('--local-paths is not supported with --lifecycle-checks yet')
     if any((args.external_config, args.external_resources, args.external_stage_dir)) and not all(
             (args.external_config, args.external_resources, args.external_stage_dir)):
         raise ValueError('external config, resources and stage directory must be supplied together')
@@ -1713,12 +1739,15 @@ def main():
             bound=bound, short_run=short_run, certified_epoch=prefix_epoch,
             record=result['native'])
         schema=deployment.schemas(output/'native-schema', 'native')
+        distributed, local = deployment.split_schema(schema, local_paths)
         shards=[]
         if args.external_config:
             config_path=args.external_config.resolve(strict=True)
             config=read_json(config_path)
-            if Path(config['root']) != remote_root or set(config['databases']) != set(schema):
-                raise ValueError('external namespace/root coverage differs')
+            if (Path(config['root']) != remote_root
+                    or set(config['databases']) != set(distributed)
+                    or list(config.get('local_paths', [])) != local_paths):
+                raise ValueError('external namespace/root/local-policy coverage differs')
             mismatch = external_durability_error(config, args.durability_tier)
             if mismatch is not None:
                 raise ValueError(mismatch)
@@ -1748,13 +1777,13 @@ def main():
             result['external_manifest']=external_manifest
         else:
             config_path=output/'deployment/config.json'
-            config,nodes=deployment.prepare(config_path.parent,schema,remote_root,
-                shape_yamls={name:(output/'native-schema'/name/'shape.yaml').read_text() for name in schema},
+            config,nodes=deployment.prepare(config_path.parent,distributed,remote_root,
+                shape_yamls={name:(output/'native-schema'/name/'shape.yaml').read_text() for name in distributed},
                 hosts=['127.0.0.1']*args.owners, owners=args.owners,
                 port=args.port,transport=args.local_transport,coordinator_cache=result['cache']['coordinator_bytes'],
                 shard_cache=result['cache']['shard_bytes'],write_profile_limit=args.write_profile_limit,
                 resident_reads=resident, owner_tier=args.durability_tier,
-                live_transport='tcp')
+                live_transport='tcp', local_paths=local_paths)
             for index,node in enumerate(nodes):
                 child=owned.start(f'storage-{index}',[bins/'storage-node','--experimental-storage-node',node['launch']])
                 shards.append(child)
@@ -1778,7 +1807,7 @@ def main():
         disk_sample = None
         if args.disk_sample_seconds:
             fragment_bytes = args.fragment_mib * deployment.MIB
-            namespaces = sorted(schema)
+            namespaces = sorted(distributed)
             def disk_sample():
                 return disk.sample(remote_root, namespaces, fragment_bytes=fragment_bytes)
         result['disk_geometry'] = dict(fragment_bytes=args.fragment_mib*deployment.MIB,
@@ -1788,7 +1817,8 @@ def main():
         replay(owned,bins/'sui-node-remote',root,'remote',tip,replay_digest,remote_extra,shards,args.deadline,
             bound=bound, short_run=short_run, certified_epoch=prefix_epoch,
             disk_sample=disk_sample, disk_interval_seconds=args.disk_sample_seconds,
-            hold_seconds=args.hold_seconds, record=result['remote'])
+            hold_seconds=args.hold_seconds, record=result['remote'],
+            local_paths=local_paths)
         result['hold'] = result['remote']['hold']
         result['live_transport'] = (
             (result.get('external_manifest') or {}).get('live_transport') or 'tcp')
@@ -1799,8 +1829,17 @@ def main():
             raise RuntimeError('coordinator disk projection exceeds the configured free-space share')
         if args.external_config:
             result['external_stages'].append(publish_stage(args.external_stage_dir, 'remote-finished', binding))
-        if deployment.schemas(output/'remote-schema', 'sharded-wal') != schema:
+        exported = deployment.schemas(output/'remote-schema')
+        backends = deployment.schema_backends(output/'remote-schema')
+        if set(exported) != set(schema):
             raise ValueError('remote selected schema differs from native')
+        for name, shape in exported.items():
+            expected = 'native' if name in local else 'sharded-wal'
+            if backends.get(name) != expected:
+                raise ValueError(f'{name}: remote backend is {backends.get(name)!r}, '
+                                 f'but the policy requires {expected!r}')
+            if shape != schema[name]:
+                raise ValueError(f'{name}: remote key shape differs from native')
         from analyze import adapter_stats, checkpoint_sequence_cache_stats, metric_cut, metrics
         if not short_run:
             metric_cut(metrics(output/'remote-final.prom'),
@@ -1811,10 +1850,11 @@ def main():
             metrics(output/'remote-final.prom'), metrics(output/'native-final.prom'),
             {mode: metrics(output / f'{mode}-foreground.prom')
              for mode in ('native', 'remote')},
-            schema=schema, databases=config['databases'],
+            schema=distributed, databases=config['databases'], native_schema=schema,
             read_limit=args.read_profile_limit, write_limit=args.write_profile_limit,
             native_write_limit=args.native_write_profile_limit)
-        result['audit']=audit(root,output,bins,schema,native_root,remote_root,config_path,env)
+        result['audit']=audit(root,output,bins,schema,native_root,remote_root,config_path,env,
+                              local=set(local))
         result['audit_scope'] = ('re-open of both stopped stores after a short bound; shards stayed live'
                                  if short_run else 're-open of both stopped stores; shards stayed live')
         if args.lifecycle_checks:
@@ -1843,7 +1883,7 @@ def main():
         from analyze import cell_checks, metrics as read_metrics
         final_by_mode = {mode: read_metrics(output / f'{mode}-final.prom')
                          for mode in ('native', 'remote')}
-        checks = cell_checks(result, final_by_mode, sorted(schema),
+        checks = cell_checks(result, final_by_mode, sorted(distributed),
                              checkpoint_count=tip + 1)
         result['cell_checks'] = checks
         if checks['failures']:

@@ -54,7 +54,9 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
 
     def assert_documents(self, directory, config, nodes, *, transport, owners, tier, wal):
         config = json.loads((directory / 'config.json').read_text())
-        self.assertEqual(set(config), CONFIG_FIELDS)
+        # `local_paths` is written only when the per-store policy names one.
+        self.assertEqual(set(config), CONFIG_FIELDS | (
+            {'local_paths'} if 'local_paths' in config else set()))
         canonical = deployment.canonical_transport(transport)
         for namespace, database in config['databases'].items():
             self.assertEqual(set(database), DATABASE_FIELDS, namespace)
@@ -245,6 +247,88 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                     shape_yamls={'db': 'key_spaces: []\n'},
                     hosts=['127.0.0.1', '127.0.0.1', '127.0.0.1'], owners=2,
                     port=24000, transport='tcp', coordinator_cache=0)
+
+
+class PerStorePolicyTests(unittest.TestCase):
+    def test_a_local_pattern_owns_one_store_family(self):
+        schema = {name: {} for name in CAMPAIGN_NAMESPACES}
+        distributed, local = deployment.split_schema(
+            schema, ['live/store/epoch_*', 'consensus_db/*'])
+        self.assertEqual(set(distributed), {'live/checkpoints', 'live/store/perpetual'})
+        self.assertEqual(set(local), {'live/store/epoch_0'})
+        self.assertEqual(set(distributed) | set(local), set(schema))
+
+    def test_a_star_never_crosses_a_directory_separator(self):
+        self.assertTrue(deployment.path_matches('live/store/epoch_*', 'live/store/epoch_10'))
+        self.assertTrue(deployment.path_matches('consensus_db/*', 'consensus_db/7'))
+        self.assertFalse(deployment.path_matches('consensus_db/*', 'consensus_db/7/cell'))
+        self.assertFalse(deployment.path_matches('live/store/epoch_*', 'live/store/perpetual'))
+
+    def test_prepare_writes_the_local_policy_and_only_distributed_rows(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(deployment, 'certificates',
+                                  lambda path, owners: path.mkdir()):
+            root = Path(tmp)
+            schema = {name: {} for name in CAMPAIGN_NAMESPACES}
+            distributed, _local = deployment.split_schema(
+                schema, ['live/store/epoch_*', 'consensus_db/*'])
+            config, nodes = deployment.prepare(
+                root / 'deployment', distributed, root / 'remote',
+                shape_yamls={name: 'key_spaces: []\n' for name in distributed},
+                hosts=['127.0.0.1'] * 2, owners=2, port=24000, transport='tcp',
+                coordinator_cache=0, local_paths=['live/store/epoch_*', 'consensus_db/*'])
+            self.assertEqual(list(config['local_paths']),
+                             ['live/store/epoch_*', 'consensus_db/*'])
+            self.assertEqual(set(config['databases']),
+                             {'live/checkpoints', 'live/store/perpetual'})
+            self.assertEqual({node['namespace'] for node in nodes},
+                             {'live/checkpoints', 'live/store/perpetual'})
+
+    def test_prepare_refuses_a_namespace_the_local_policy_owns(self):
+        schema = {'live/store/perpetual': {}, 'live/store/epoch_0': {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, 'must not be a distributed row'):
+                deployment.prepare(
+                    root / 'deployment', schema, root / 'remote',
+                    shape_yamls={name: 'key_spaces: []\n' for name in schema},
+                    hosts=['127.0.0.1'], port=24000, transport='tcp',
+                    coordinator_cache=0, local_paths=['live/store/epoch_*'])
+
+    def test_prepare_refuses_a_schema_with_no_distributed_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, 'no store on the distributed backend'):
+                deployment.prepare(
+                    root / 'deployment', {'live/store/epoch_0': {}}, root / 'remote',
+                    shape_yamls={'live/store/epoch_0': 'key_spaces: []\n'},
+                    hosts=['127.0.0.1'], port=24000, transport='tcp',
+                    coordinator_cache=0, local_paths=['live/store/epoch_*'])
+
+    def test_a_database_offset_moves_control_ports_and_live_pools(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(deployment, 'certificates',
+                                  lambda path, owners: path.mkdir()):
+            root = Path(tmp)
+            schema = {'live/checkpoints': {}, 'live/store/perpetual': {}}
+            config, nodes = deployment.prepare(
+                root / 'deployment', schema, root / 'remote',
+                shape_yamls={name: 'key_spaces: []\n' for name in schema},
+                hosts=['127.0.0.1'] * 2, owners=2, port=24000, transport='tcp',
+                coordinator_cache=0, database_offset=2)
+            listen = sorted(database['endpoints'][0]['address']
+                            for database in config['databases'].values())
+            self.assertEqual(listen, ['127.0.0.1:24004', '127.0.0.1:24006'])
+            pool = yaml.safe_load(Path(nodes[0]['launch']).read_text())['host']['live_target_pool']
+            self.assertEqual(pool['public_port_base'],
+                             1000 + deployment.LIVE_TARGET_STRIDE * 2)
+            with self.assertRaisesRegex(ValueError, 'two-port stride'):
+                deployment.prepare(
+                    root / 'edge', schema, root / 'remote-edge',
+                    shape_yamls={name: 'key_spaces: []\n' for name in schema},
+                    hosts=['127.0.0.1'] * 2, owners=2, port=24000, transport='tcp',
+                    coordinator_cache=0,
+                    database_offset=deployment.MAX_DATABASES_PER_PARTITION - 1)
 
 
 if __name__ == '__main__':

@@ -1,6 +1,7 @@
 """Exact per-database RF1 deployment, using the engine's existing node YAML protocol."""
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import uuid
@@ -104,6 +105,51 @@ def schemas(directory, expected_backend=None):
         raise ValueError('schema must describe 1..16 selected Tidehunter databases')
     return result
 
+def path_matches(pattern, namespace):
+    """One policy pattern: `*` matches zero or more characters, never `/`."""
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError('a local path pattern must be a non-empty string')
+    if pattern.startswith('/') or '..' in pattern.split('/'):
+        raise ValueError(f'unsafe local path pattern {pattern!r}')
+    expression = ''.join('[^/]*' if character == '*' else re.escape(character)
+                         for character in pattern)
+    return re.fullmatch(expression, namespace) is not None
+
+
+def split_schema(schema, local_paths):
+    """Split selected namespaces into the distributed map and the local set.
+
+    A namespace that matches a local pattern opens as native Tidehunter on the
+    node's own disk. A namespace that matches no pattern opens on the
+    distributed backend. A pattern may match no namespace (a per-epoch or
+    consensus family need not be open in a replay).
+    """
+    local_paths = list(local_paths or ())
+    for pattern in local_paths:
+        path_matches(pattern, '')
+    distributed, local = {}, {}
+    for name, shape in schema.items():
+        if any(path_matches(pattern, name) for pattern in local_paths):
+            local[name] = shape
+        else:
+            distributed[name] = shape
+    if not distributed and schema:
+        raise ValueError('the policy keeps no store on the distributed backend')
+    return distributed, local
+
+
+def schema_backends(directory):
+    """Namespace to exported backend label, from each schema manifest."""
+    result = {}
+    for manifest in sorted(Path(directory).rglob('manifest.json')):
+        entry = json.loads(manifest.read_text())
+        namespace = entry['namespace']
+        if namespace in result:
+            raise ValueError('duplicate namespace in the schema export')
+        result[namespace] = entry.get('backend')
+    return result
+
+
 def live_owner_identity(live, namespace, database, partition):
     """One stable initiator identity per database/partition, not per VM."""
     base = uuid.UUID(bytes=bytes(live['host_id']))
@@ -201,7 +247,8 @@ def check_live_target_pools(pools):
 def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, coordinator_cache,
             shard_cache=0, guest_root=None, write_profile_limit=0, resident_reads=None,
             owners=None, owner_transports=None, owner_tier=None, owner_wal='harness',
-            live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None):
+            live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
+            local_paths=(), database_offset=0):
     if owner_tier not in (None, 'native', 'synchronous'):
         raise ValueError('owner tier must be native or synchronous')
     if owner_wal not in ('harness', 'engine_default'):
@@ -213,6 +260,11 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         raise ValueError('owner count must be an integer 1..16')
     if len(hosts) != owners:
         raise ValueError(f'exactly {owners} owner hosts are required')
+    if type(database_offset) is not int or database_offset < 0:
+        raise ValueError('database offset must be a non-negative integer')
+    _distributed, local = split_schema(schema, local_paths)
+    if local:
+        raise ValueError('a namespace that a local pattern owns must not be a distributed row')
     if type(port) is not int or not 1024 <= port or port + 16 * owners > 65535:
         raise ValueError('control port and sixteen namespace blocks must fit u16')
     live_ceiling = 4420 + 64 * owners
@@ -237,7 +289,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         raise ValueError(f'exactly {owners} distinct live target addresses are required')
     if set(shape_yamls) != set(schema):
         raise ValueError('canonical engine YAML must cover every selected namespace')
-    if len(schema) > MAX_DATABASES_PER_PARTITION:
+    if database_offset + len(schema) > MAX_DATABASES_PER_PARTITION:
         raise ValueError(
             f'the 64-port partition window holds at most '
             f'{MAX_DATABASES_PER_PARTITION} databases at a two-port stride')
@@ -266,13 +318,15 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
     # disjoint from every other database's pool on the same host. Check this
     # before the first directory or launch file exists.
     pools = [(host, partition,
-              live_target_pool(live_host, live_transport, partition, number))
+              live_target_pool(live_host, live_transport, partition,
+                               database_offset + number))
              for number in range(len(schema))
              for partition, (host, live_host) in enumerate(zip(hosts, live_addresses))]
     check_live_target_pools(pools)
 
     databases, nodes = {}, []
     for number, (namespace, shape) in enumerate(schema.items()):
+        slot = database_offset + number
         database = uuid.uuid4()
         slug = hashlib.sha256(namespace.encode()).hexdigest()[:16]
         storage = dict(partitions=list(range(owners)),
@@ -286,14 +340,14 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                             for partition in range(owners)}
         endpoints = []
         for partition, (host, live_host) in enumerate(zip(hosts, live_addresses)):
-            address = f'{host}:{port + number * owners + partition}'
+            address = f'{host}:{port + slot * owners + partition}'
             node_dir = directory / slug / f'node-{partition}'
             node_dir.mkdir(parents=True)
             runtime_node = runtime / slug / f'node-{partition}'
             host_config = dict(
                 root=str(runtime_node / 'storage'), max_databases=1,
                 live_target_pool=live_target_pool(
-                    live_host, live_transport, partition, number),
+                    live_host, live_transport, partition, slot),
                 wal_member_read_policy='async', wal_prewrite=True,
                 max_device_reads_per_status=128,
                 durability=dict(max_unsynced_age_ms=None,
@@ -336,7 +390,10 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 connect_timeout_ms=30000, io_timeout_ms=30000,
                 leased_durability=tier, inline_reads=True,
                 queue_geometry=live['queue_geometry']))
-    config = dict(root=str(db_root), databases=databases)
+    config = dict(root=str(db_root))
+    if local_paths:
+        config['local_paths'] = list(local_paths)
+    config['databases'] = databases
     (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')
     (directory / 'nodes.json').write_text(json.dumps(nodes, indent=2)+'\n')
     return config, nodes
