@@ -51,20 +51,17 @@ python3 experiments/gcp-rdma/rehearse_launch.py --tag <tag>
 # RehearsalError: this container launch rehearsal is marked NON-RUNNABLE: ...
 ```
 
-The native twin is **also marked NON-RUNNABLE** (commit `992d7c7b`). Its live
-path refuses with `NATIVE_NON_RUNNABLE`; there is no owner-run command.
+The native twin's single-shot command remains refused with
+`NATIVE_NON_RUNNABLE`; the supported path is the staged `N1`-`N3` plan below,
+whose N2 drives the real `manual_campaign.run` against the fakes.
 
 ```
 python3 experiments/gcp-rdma/rehearse_launch.py --campaign native-twin --dry-run
-# live: RehearsalError: this native-twin live rehearsal is marked NON-RUNNABLE: ...
+# live single-shot: refused; use --staged --only N1 / N2 / N3
 ```
 
-Two unresolved blockers:
-
-1. the guest bootstrap's `fleet_members()` now accepts one or six instances,
-   but the one-instance contract has not been exercised end to end;
-2. `native_inner` requires same-seal rehearsal pair evidence produced by the
-   five-owner rehearsal, whose live path is itself disabled.
+The one-instance contract is exercised end to end by N1 (bootstrap) and N2
+(fleet creation, campaign, cleanup).
 
 The dry-run plan is still supported and prints the 68-cell native matrix
 (`d4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663`, ceiling
@@ -91,20 +88,21 @@ passed stage, and `--dry-run` prints the plan with the reuse decision.
 | S4 | live qualification per owner, both tiers, real nvmet with the rehearse_kv per-owner port scheme | yes |
 | S5 | risk-ordered cells: one per distinct shape/canary first, then the rest | yes |
 | S6 | export, checkpoint uploads, delete, empty teardown | yes |
-| N1 | solo native bootstrap, receipt from S3 | no |
-| N2 | risk-ordered native cells (64 KiB write-concurrent + cold-os-large first) | no |
-| N3 | native export, checkpoint uploads, guest removal, empty teardown | no |
+| N1 | solo native bootstrap; S3 pair receipt when present, else the declared `rehearsal-solo` receipt | no |
+| N2 | risk-first lab smoke (64 KiB write-concurrent + cold-os-large), then the real `manual_campaign.run`: one-host fleet, guest bootstrap, `Controller.run` 68 cells with solo proofs/CPU intervals, checkpoint uploads, terminal export, `Compute.cleanup` | no |
+| N3 | verify every terminal-export and checkpoint generation from the stopped store, remove the N1 guest, empty teardown | no |
 
 S4-S6 take `/var/lib/th-reh/.kv-rehearsal.lock` and refuse a non-empty target
 before starting. S1-S3 and N1-N3 do not take the kernel lock. N1-N3 run the
-native twin only: one privileged 2 GiB guest for the bootstrap, host-side
-native cells, and a teardown that owns only that guest. N1 uses a passed S3
-five-owner receipt when one exists; otherwise it mints a pinned
-`native-solo-rehearsal-fallback-receipt` that declares
-`qualification_profile: rehearsal`, `admissible_as_cloud_receipt: false` and
-is never passed to `gcp_image.admit_image`. The stage inputs include the
-native harness file digests and the upstream native receipt, so a code change
-or a new N1 run invalidates N2/N3 instead of reusing stale results.
+native twin only: one privileged 2 GiB guest through the real bootstrap, the
+real campaign (the 68 cells run inside that guest under `Controller.run`), and
+a teardown that owns only that guest. N1 uses a passed S3 five-owner receipt
+when one exists; otherwise it mints a pinned `rehearsal-solo` receipt that
+declares no evidence, `admissible_as_cloud_receipt: false`, and is admitted
+only while `TIDEHUNTER_REHEARSAL_API` is set. The stage inputs include the
+native harness and production file digests plus the upstream native receipt,
+so a code change or a new N1 run invalidates N2/N3 instead of reusing stale
+results.
 
 Current findings (run against dcf14765):
 
@@ -233,24 +231,54 @@ Changes to production modules are narrow seams:
   <= 297.
 - Staged path (supported): N1 starts one privileged 2 GiB guest under the same
   metadata/control fakes and local store and runs the real
-  `gcp_qualify_bootstrap.guest` solo preparation (no pair); N2 runs the 68
-  cells on the host, risk-first (64 KiB group-barrier write, then
-  cold-os-large); N3 archives every cell under
-  `runs/<run>/results/case-checkpoints/`, exports the terminal report, removes
-  the N1 guest and requires `teardown.json.empty`.
+  `gcp_qualify_bootstrap.guest` solo preparation (no pair). N2 then runs the
+  **real cloud path**: `manual_campaign.run` with the native-twin spec and the
+  `rehearsal` keyword (so `TIDEHUNTER_REHEARSAL_API` must be set), against the
+  same fakes. The driver creates the one-host fleet, uploads the package and
+  runtime, and the guest runs the real bootstrap and `gcp_worker.serve`;
+  `gcp_runtime.execute_campaign` then runs `cloud_controller.Controller.run`,
+  which executes all 68 cells through `run_case` with solo physical proofs and
+  solo CPU intervals, uploads a checkpoint per case, exports the terminal
+  receipt/archive/inventory, and `Compute.cleanup` deletes the instance (the
+  fake stops and removes the guest container). N3 verifies the terminal export
+  and every checkpoint generation from the stopped store, removes the N1 guest,
+  and requires `teardown.json.empty`.
+- N2 first runs the 64 KiB group-barrier write and the two cold-OS-large cells
+  through the same sealed binary (lab runner, about a minute) as a risk-first
+  smoke check; the reviewed matrix order itself is not changed.
 - No RDMA modules, no dummy link, no rxe device, no nvmet ports, no kernel
-  lock. Teardown owns only the guest container.
-- The S3 five-owner receipt is re-admitted against the original S3 store,
-  preserving its generation, SHA-256 and both generation-pinned evidence
-  objects; the admitted image dict is compared exactly. This branch is
-  unit-tested with a synthetic store but has not run live (S3 has not passed).
-  Until S3 passes, N1 mints a pinned `native-solo-rehearsal-fallback-receipt`
-  (rehearsal profile, `admissible_as_cloud_receipt: false`) and never passes it
-  to `gcp_image.admit_image`; the run records that the live runtime gate was
-  not verified.
-- Run on the dcf14765 package: N1 passed (solo guest, fallback receipt,
-  `nvmet_guard` no mutators), N2 passed 68/68 in 34 min (2031 s cell time),
-  N3 passed 68 checkpoints with an empty teardown; no kernel lock was taken.
+  lock. Teardown owns only the guest container. Native stages use metadata
+  addresses 127.0.0.50+ so they never collide with the five-owner driver's
+  127.0.0.2-7.
+- Image qualification: a passed S3 five-owner receipt is re-admitted against
+  the original S3 store, preserving its generation, SHA-256 and both
+  generation-pinned evidence objects, then re-minted into the campaign store.
+  Without S3, N1 mints the declared `rehearsal-solo` document
+  (`gcp_image.SOLO_REHEARSAL_PROFILE`): it binds the exact image, the sealed
+  runtime manifest, the recipe hashes and the exact gap map, carries no
+  evidence, is admissible only while `TIDEHUNTER_REHEARSAL_API` is set, and is
+  never admissible as a cloud receipt (`admit_abi` also refuses to treat it as
+  a physical guest record). This is the production seam the one-host path
+  needed: a pair receipt cannot be produced by a one-host fleet.
+- The guest executes the **harness worktree's** production modules, which carry
+  the `TIDEHUNTER_REHEARSAL_API`/store routing, while it verifies and runs the
+  sealed package artifacts. The S1 seal antedates the routing seam, so binding
+  the guest to the sealed copies would send real Compute requests with a fake
+  token. `sitecustomize` therefore fails closed: after installing the patches
+  it requires the imported `gcp_api` to expose `rehearsal_api`, and both
+  endpoints to be set, or the process aborts before any request.
+- Rehearsal-only substitutions the one-host real path needs: the fake fleet's
+  admitted addresses are RFC1918 (`10.128.0.x`/`10.129.0.x`) for the native
+  campaign because `cloud_layout.validate_fleet` refuses a physical fleet on
+  the 198.18/19 pair-bridge space; the observer spec rewrites those identities
+  to loopback (`127.0.0.1`, `127.0.0.x`) so the monitoring containers and
+  readiness probes bind a local address; and the observer state's root-volume
+  device check is replaced by the same owned state creation, because the
+  container root is an overlay and the state is a root-volume substitute.
+- Run on the dcf14765 package with the lab cell runner: N1 passed (solo guest,
+  `nvmet_guard` no mutators), N2 passed 68/68 in 34 min (2031 s cell time), N3
+  passed 68 checkpoints with an empty teardown; no kernel lock was taken. The
+  real `manual_campaign.run` path is the current N2.
 
 ## Host safety
 

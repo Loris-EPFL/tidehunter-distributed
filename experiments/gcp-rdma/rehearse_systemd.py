@@ -124,6 +124,8 @@ def run_unit(argv):
         seconds = float(runtime) if runtime else 0.0
     except ValueError:
         seconds = 0.0
+    # The child writes its log before the record, so the state root must exist.
+    STATE.mkdir(parents=True, exist_ok=True)
     # Double-fork so the unit outlives this CLI, exactly like a transient unit.
     # The supervisor is the child's parent, so it can record the real exit code.
     read_fd, write_fd = os.pipe()
@@ -133,8 +135,9 @@ def run_unit(argv):
             os.close(read_fd)
             os.setsid()
             devnull = open(os.devnull, 'rb')
+            default_log = STATE / (_key(name) + '.log')
             stdout = (open(stdout_path[5:], 'ab') if stdout_path.startswith('file:')
-                      else open(os.devnull, 'wb'))
+                      else open(default_log, 'ab'))
             stderr = (open(stderr_path[5:], 'ab') if stderr_path.startswith('file:')
                       else stdout)
             os.dup2(devnull.fileno(), 0)
@@ -172,13 +175,23 @@ def run_unit(argv):
             os._exit(0)
     os.close(write_fd)
     try:
-        os.read(read_fd, 1)
+        started = os.read(read_fd, 1)
     finally:
         os.close(read_fd)
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
+    if started != b'1':
+        return 1
+    # The supervisor was detached with setsid; the CLI must return as soon as
+    # the unit exists, exactly like `systemd-run` without `--wait`. Waiting for
+    # the supervisor here would hold the caller for the whole unit lifetime.
+    if wait:
+        while True:
+            record = _read(name)
+            if record is None:
+                return 1
+            if record.get('active') is False or _stopped(name):
+                code = record.get('exit')
+                return int(code) if isinstance(code, int) else 1
+            time.sleep(0.05)
     return 0
 
 
@@ -285,6 +298,33 @@ def stop(name):
     return 0
 
 
+def journalctl(argv):
+    """Serve `journalctl --unit NAME` from the unit's captured output.
+
+    The container has no journal. The supervisor keeps each unit's stdout and
+    stderr in `<unit>.log`, so the controller's evidence read is the unit's
+    real output, not a fabricated line.
+    """
+    name = None
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        if value == '--unit' and index + 1 < len(argv):
+            name = argv[index + 1]
+            index += 2
+            continue
+        if value.startswith('--unit='):
+            name = value[len('--unit='):]
+        index += 1
+    if not name:
+        print('journalctl: --unit is required', file=sys.stderr)
+        return 2
+    path = STATE / (_key(name) + '.log')
+    if path.is_file():
+        sys.stdout.write(path.read_text(errors='replace'))
+    return 0
+
+
 def systemctl(argv):
     if not argv:
         return 2
@@ -327,6 +367,8 @@ def systemctl(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     invoked = Path(sys.argv[0]).name
+    if invoked == 'journalctl':
+        return journalctl(argv)
     if invoked == 'systemctl':
         return systemctl(argv)
     return run_unit(argv)

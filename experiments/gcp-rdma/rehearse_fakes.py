@@ -84,13 +84,19 @@ class FakeCloud:
     """The one mutable state behind both the CLI callback and the HTTP API."""
 
     def __init__(self, *, start_guest, stop_guest, image, image_id,
-                 control_base=CONTROL_BASE, rdma_base=RDMA_BASE):
+                 control_base=CONTROL_BASE, rdma_base=RDMA_BASE,
+                 control_prefix='198.18', rdma_prefix='198.19'):
         self.start_guest = start_guest
         self.stop_guest = stop_guest
         self.image = image
         self.image_id = str(image_id)
         self.control_base = control_base
         self.rdma_base = rdma_base
+        # The five-owner rehearsal runs the pair probes on 198.18/19; the
+        # native campaign exercises the production one-host controller, whose
+        # fleet validation requires RFC1918 addresses, so it overrides both.
+        self.control_prefix = control_prefix
+        self.rdma_prefix = rdma_prefix
         self.lock = threading.RLock()
         self.instances = {}
         self.disks = {}
@@ -104,9 +110,9 @@ class FakeCloud:
     # ---- deterministic guest addresses ---------------------------------
     def addresses(self, index):
         third = self.third_octet
-        rdma = (f'198.18.{third}.{self.rdma_base + index}'
-                if self.same_ip else f'198.19.0.{self.rdma_base + index}')
-        return (f'198.18.{third}.{self.control_base + index}', rdma)
+        rdma = (f'{self.control_prefix}.{third}.{self.rdma_base + index}'
+                if self.same_ip else f'{self.rdma_prefix}.0.{self.rdma_base + index}')
+        return (f'{self.control_prefix}.{third}.{self.control_base + index}', rdma)
 
     def install(self, index, name, run_id, source, deadline, owner_nonce, startup,
                 *, metadata_items, disk_description, disk_name, policy_name):
@@ -298,7 +304,15 @@ class FakeCloud:
         if positional[:2] == ['beta', 'compute']:
             positional = ['compute'] + positional[2:]
         if positional[:2] == ['compute', 'resource-policies']:
-            return self._resource_policy(positional[2], positional[3], flags)
+            # `create` names the policy type before the name; `list` carries no
+            # name at all; describe/delete take the name directly.
+            action = positional[2]
+            if action == 'create':
+                if len(positional) != 5 or positional[3] != 'group-placement':
+                    raise ValueError('create requires the reviewed group-placement type')
+                return self._resource_policy(action, positional[4], flags)
+            name = positional[3] if len(positional) > 3 else None
+            return self._resource_policy(action, name, flags)
         if positional[:3] == ['compute', 'instances', 'create']:
             return self._create_instance(positional[3], flags)
         if positional[:3] == ['compute', 'instances', 'describe']:
@@ -339,7 +353,9 @@ class FakeCloud:
                 raise KeyError(name)
             value = {'name': name,
                      'selfLink': f'https://www.googleapis.com/compute/v1/{subnetwork}',
-                     'network': NETWORK}
+                     # The real Compute API returns the parent network as a full
+                     # selfLink; the preflight's identity check depends on it.
+                     'network': f'https://www.googleapis.com/compute/v1/{NETWORK}'}
             if name == 'default':
                 value['privateIpGoogleAccess'] = True
             return value
@@ -348,7 +364,8 @@ class FakeCloud:
             if name != 'falcon-rdma-us-central1':
                 raise KeyError(name)
             return {'name': name, 'selfLink': f'https://www.googleapis.com/compute/v1/{NETWORK}',
-                    'networkProfile': NETWORK_PROFILE, 'mtu': 8896}
+                    'networkProfile': f'https://www.googleapis.com/compute/v1/{NETWORK_PROFILE}',
+                    'mtu': 8896}
         if positional[:3] == ['compute', 'network-profiles', 'describe']:
             name = positional[3]
             if name != 'us-central1-a-vpc-falcon':
@@ -399,6 +416,8 @@ class FakeCloud:
             f'projects/{PROJECT}/zones/{ZONE}/instances/{name}', installed['id'])
 
     def _resource_policy(self, action, name, flags):
+        if action == 'list' and name is not None:
+            raise ValueError('resource-policy list carries no name')
         if action == 'create':
             description = flags.get('--description', [''])[0]
             region = flags.get('--region', [REGION])[0]

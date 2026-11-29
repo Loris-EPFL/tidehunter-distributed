@@ -990,6 +990,7 @@ class GuestStarter:
                       '-v', f'{fabric}/lib/libfabric.so.1:/usr/local/lib/libfabric.so.1:ro',
                       '-v', f'{shim}:/usr/local/sbin/systemd-run:ro',
                       '-v', f'{shim}:/usr/local/sbin/systemctl:ro',
+                      '-v', f'{shim}:/usr/local/sbin/journalctl:ro',
                       '-v', f'{directory}/gcp-control:/var/lib/tidehunter-gcp-control',
                       '-v', f'{directory}/kv-control:/var/lib/tidehunter-kv-control',
                       '-v', f'{directory}/observation:/var/lib/tidehunter-observation']
@@ -1300,7 +1301,10 @@ def stage_inputs(args, work, engine, seal, revision):
                     'rehearse_launch_site.py', 'rehearse_kv.py',
                     'rehearse_pairs.py', 'rehearse_stages.py',
                     'gcp_qualify_bootstrap.py', 'gcp_image.py',
-                    'gcp_image_receipt.py', 'manual_campaign.py')}
+                    'gcp_image_receipt.py', 'manual_campaign.py',
+                    'rehearse_fakes.py', 'rehearse_guest.py',
+                    'rehearse_systemd.py',
+                    'rehearsal-harness/sitecustomize.py')}
             if (seal / 'package-receipt.json').exists():
                 sealed = json.loads((seal / 'package-receipt.json').read_text())
                 base['seal_manifest'] = sealed.get('manifest_sha256')
@@ -2224,7 +2228,8 @@ def stage_n2(args, work, engine, seal, revision):
         teardown.guest_names = guests.names
         fake = rehearse_fakes.FakeCloud(
             start_guest=guests.start, stop_guest=guests.stop,
-            image=base_name, image_id=IMAGE_ID)
+            image=base_name, image_id=IMAGE_ID,
+            control_prefix='10.128', rdma_prefix='10.129')
         control = rehearse_fakes.ControlPlane(fake)
         control.__enter__()
         os.environ[gcp_api.REHEARSAL_API] = control.endpoint

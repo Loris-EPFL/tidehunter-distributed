@@ -35,6 +35,11 @@ REHEARSAL_GAPS = (
     'cgroup_accounting', # no systemd slice cgroup per guest
 )
 REHEARSAL_SCHEMA = 1
+# A one-host native-twin rehearsal cannot mint the two-guest pair evidence a
+# physical image receipt requires. This profile admits a declared, pinned
+# document that binds the image and the sealed package, carries no evidence and
+# is never admissible as a cloud receipt.
+SOLO_REHEARSAL_PROFILE = 'rehearsal-solo'
 # The static gate each declared gap must have passed. The rehearsal driver
 # writes the gate results beside the run; a record naming any other gate, or a
 # gate that did not pass, is refused.
@@ -206,6 +211,13 @@ def admit_abi(qualification, abi):
     """Check SONAMEs and four version families, not full symbol ABI or hardware execution."""
     needed, required = _abi(abi)
     records = qualification.get('_records') if isinstance(qualification, dict) else None
+    if isinstance(qualification, dict) and qualification.get('qualification_profile') == SOLO_REHEARSAL_PROFILE:
+        # A solo rehearsal carries no physical guest record. The sealed package
+        # admission and the guest's own runtime resolution are the only ABI
+        # proofs; the profile can never qualify a cloud image.
+        if records != []:
+            raise ValueError('solo rehearsal qualification carries no guest records')
+        return
     if not isinstance(records, list) or len(records) != 2:
         raise ValueError('validated physical qualification records required')
     envelopes = [_envelope(record) for record in records]
@@ -218,6 +230,22 @@ def admit_abi(qualification, abi):
         missing = set(required[family]) - versions[family]
         if missing:
             raise ValueError(f'{family} versions absent from qualified guest: ' + ', '.join(sorted(missing)))
+
+
+def rehearsal_gap_problems(gaps):
+    """Every reason a declared gap map is not the exact rehearsal declaration."""
+    if not isinstance(gaps, dict) or set(gaps) != set(REHEARSAL_GAPS):
+        return ['rehearsal gaps must name exactly: ' + ', '.join(sorted(REHEARSAL_GAPS))]
+    problems = []
+    for name in REHEARSAL_GAPS:
+        gap = gaps[name]
+        if (not isinstance(gap, dict) or set(gap) != {'reproduced', 'substitute', 'gate'}
+                or gap.get('reproduced') is not False
+                or not isinstance(gap.get('substitute'), str) or not gap['substitute'].strip()
+                or gap.get('gate') != REHEARSAL_GATES[name]
+                or len(gap['substitute']) > 512):
+            problems.append('rehearsal gap ' + name + ' is not declared absent with substitute and gate')
+    return problems
 
 
 def rehearsal_annotation_problems(record):
@@ -233,19 +261,7 @@ def rehearsal_annotation_problems(record):
     if (not isinstance(annotation, dict) or set(annotation) != {'schema_version', 'gaps'}
             or annotation.get('schema_version') != REHEARSAL_SCHEMA):
         return ['rehearsal annotation requires schema_version and gaps']
-    gaps = annotation.get('gaps')
-    if not isinstance(gaps, dict) or set(gaps) != set(REHEARSAL_GAPS):
-        return ['rehearsal gaps must name exactly: ' + ', '.join(sorted(REHEARSAL_GAPS))]
-    problems = []
-    for name in REHEARSAL_GAPS:
-        gap = gaps[name]
-        if (not isinstance(gap, dict) or set(gap) != {'reproduced', 'substitute', 'gate'}
-                or gap.get('reproduced') is not False
-                or not isinstance(gap.get('substitute'), str) or not gap['substitute'].strip()
-                or gap.get('gate') != REHEARSAL_GATES[name]
-                or len(gap['substitute']) > 512):
-            problems.append('rehearsal gap ' + name + ' is not declared absent with substitute and gate')
-    return problems
+    return rehearsal_gap_problems(annotation.get('gaps'))
 
 
 def validate_pair(records, image, runtime_sha, service_account, *, qualification_profile='full'):
@@ -475,7 +491,7 @@ def admit_image(api, config, image_info):
     receipt = _load(api, ref, config.get('bucket'), 1024 * 1024)
     identity = {'path': image, 'id': image_id}
     profile = config.get('qualification_profile', 'full')
-    if profile not in ('full', 'focused', 'rehearsal'):
+    if profile not in ('full', 'focused', 'rehearsal', SOLO_REHEARSAL_PROFILE):
         raise ValueError('unknown qualification profile')
     if profile == 'focused':
         if (receipt.get('qualification_profile') != 'focused'
@@ -486,12 +502,32 @@ def admit_image(api, config, image_info):
                 or not isinstance(receipt.get('rehearsal_gaps'), dict)
                 or set(receipt['rehearsal_gaps']) != set(REHEARSAL_GAPS)):
             raise ValueError('rehearsal receipt proof list mismatch')
+    elif profile == SOLO_REHEARSAL_PROFILE:
+        import gcp_api
+        if gcp_api.rehearsal_api() is None:
+            # The document carries no image evidence; it is admissible only
+            # inside the explicit local control plane, never in a cloud launch.
+            raise ValueError('solo rehearsal qualification requires ' + gcp_api.REHEARSAL_API)
+        if (receipt.get('qualification_profile') != SOLO_REHEARSAL_PROFILE
+                or receipt.get('admissible_as_cloud_receipt') is not False
+                or receipt.get('cloud_receipt') is not False
+                or receipt.get('admission') != 'not_attempted'
+                or receipt.get('evidence') != []
+                or not isinstance(receipt.get('reason'), str)
+                or not receipt['reason'].strip()):
+            raise ValueError('solo rehearsal receipt declaration mismatch')
+        problems = rehearsal_gap_problems(receipt.get('rehearsal_gaps'))
+        if problems:
+            raise ValueError(problems[0])
     elif 'qualification_profile' in receipt or 'qualification_proofs' in receipt:
         raise ValueError('focused receipt cannot qualify a full campaign')
     if receipt.get('schema_version') != 1 or receipt.get('image') != identity:
         raise ValueError('qualification does not bind this exact image and numeric ID')
     if receipt.get('recipes') != recipe_hashes():
         raise ValueError('qualification recipe hashes do not match reviewed code')
+    if profile == SOLO_REHEARSAL_PROFILE:
+        _digest(receipt.get('runtime_sha256'), 'runtime manifest')
+        return {**receipt, '_records': []}
     evidence = receipt.get('evidence')
     if not isinstance(evidence, list) or len(evidence) != 2:
         raise ValueError('two generation-pinned hardware evidence objects required')
