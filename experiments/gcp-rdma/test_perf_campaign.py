@@ -432,15 +432,18 @@ class PerfDiagnosticTest(unittest.TestCase):
                            'fdb_library_dir': str(ROOT)}
         instance.perf_fio_attempted = False
         instance.clock = lambda: now
-        # The unit has 30 s left but the runner's own limit has only 8 s.
-        deadline = controller.perf_fio_deadline(now, now + 30, now + 8)
+        # The campaign clamp left the RunConfig limit at 8 s while the unit
+        # still runs limit + 30 s: the runner gives up 30 s before the unit.
+        runner_limit = 8
+        unit_deadline = now + runner_limit + 30
+        deadline = controller.perf_fio_deadline(now, unit_deadline, now + runner_limit)
         with tempfile.TemporaryDirectory() as temporary, \
                 mock.patch.object(controller, 'command',
                                   side_effect=AssertionError('fio must not run')):
             evidence = instance.post_measurement_diagnostics(
                 {'nvmeof_route': 'live'}, Path(temporary), deadline)
             self.assertEqual(evidence['status'], 'skipped')
-            self.assertEqual(evidence['slack_seconds'], 8)
+            self.assertEqual(evidence['slack_seconds'], runner_limit)
             self.assertLess(evidence['slack_seconds'], controller.PERF_FIO_RESERVE_SECONDS)
 
     def test_gate_expiry_can_be_the_earliest_bound(self):
