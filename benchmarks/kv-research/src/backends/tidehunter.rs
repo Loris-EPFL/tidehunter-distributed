@@ -7,7 +7,10 @@ use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
-use options::{Options, parse_options};
+use options::parse_options;
+// The replay and test siblings name the parsed option document.
+#[cfg_attr(not(test), allow(unused_imports))]
+use options::Options;
 pub mod replay;
 #[allow(clippy::too_many_lines)]
 // Its TLS setup is inherited and outside timed calls; do not restyle the shared engine helper.
@@ -682,6 +685,15 @@ fn synthetic_shape(value_cache_size: usize, relocation_marker: bool) -> KeyShape
     builder.build()
 }
 
+/// Apply the benchmark's coordinator read-cache override to the prepared document.
+/// Every other read knob belongs to the prepared document; this row has a
+/// top-level option so a campaign can change the budget without a re-prepare.
+fn apply_read_cache_override(remote_config: &mut RemoteDatabaseConfig, cache_bytes: Option<usize>) {
+    if let Some(cache_bytes) = cache_bytes {
+        remote_config.read_cache_bytes = cache_bytes;
+    }
+}
+
 // Shared async factory interface; the existing owner harness opens synchronously.
 #[allow(clippy::unused_async)]
 #[allow(clippy::too_many_lines)]
@@ -788,6 +800,7 @@ async fn open_with_shape(
     if let Some(occupancy) = options.owner_append_occupancy {
         remote_config.owner_append_occupancy = occupancy;
     }
+    apply_read_cache_override(&mut remote_config, options.coordinator_read_cache_bytes);
     // Top-level diagnostics are armed only after warm-up; never consume samples
     // in startup qualification, preload or warm-up via open-time configuration.
     remote_config.write_profile_limit = 0;
@@ -930,7 +943,16 @@ async fn open_with_shape(
         #[cfg(not(all(feature = "test-utils", target_os = "linux")))]
         return Err("ordinary-file leased fixture is not compiled".into());
     } else {
-        sui::Db::open_remote(&coordinator_path, shape, remote_config).map_err(native_error)?
+        // Share the benchmark's registry so the index counters (per-keyspace
+        // `lookup_result` including the value-LRU hit source, `value_cache_size`)
+        // land in the case `metrics.prom`. `open_remote` builds a private
+        // registry and would hide them.
+        let metrics = tidehunter::metrics::Metrics::new_in_enabled(
+            registry,
+            remote_config.index.metrics_enabled,
+        );
+        sui::Db::open_remote_with_metrics(&coordinator_path, shape, remote_config, metrics)
+            .map_err(native_error)?
     };
     let open_record = OpenRecord::new(open_kind, open_start_ns, &db);
     if db.live_nvmeof_stats().is_some() {
