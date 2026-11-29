@@ -396,6 +396,12 @@ pub(super) struct LeasedWriter {
     /// busy. Cleared by the successful submit that records the wait, and by a
     /// synchronous settle that closes the extent itself.
     pending_intent: Option<Instant>,
+    /// A retained-frame deferral asked the next adoption to flush the written
+    /// prefix. Retained frames free only on adoption, and a legal frame above
+    /// the remaining retention budget would otherwise defer forever below the
+    /// coalescing trigger. Cleared by the submission that serves it, or when no
+    /// written prefix is unadopted.
+    flush_requested: bool,
     /// Two deques, allocated at configuration and recycled after validated close.
     prefix_buffers: [std::collections::VecDeque<LeasedPrefix>; 2],
     flights: std::collections::VecDeque<LeasedFlight>,
@@ -1130,13 +1136,17 @@ impl super::Client {
     /// Called after delivering the frame receipts. A busy control slot is not an
     /// error: the next pass submits the accumulated prefix when it becomes free.
     /// `flush` submits the whole written prefix now; a lifecycle event (seal,
-    /// fence, close, checkpoint) uses it so adoption never lags that event. The
-    /// periodic write path passes `false` and coalesces a bounded prefix.
+    /// fence, close, checkpoint) uses it so adoption never lags that event, and
+    /// a retained-frame deferral sets [`LeasedWriter::flush_requested`] to ask
+    /// for the same. The periodic write path passes `false` and coalesces a
+    /// bounded prefix.
     pub(crate) fn submit_leased_adoption(&mut self, flush: bool) -> Result<(), super::TcpError> {
         self.ensure_leased_healthy()?;
         let Some(target) = self.adoption_target(flush) else {
-            // Nothing is unadopted, so a queued intent is stale.
+            // Nothing is unadopted, so a queued intent and a flush request are
+            // stale: the retained prefix that could block a frame is gone.
             self.live_leased.pending_intent = None;
+            self.live_leased.flush_requested = false;
             return Ok(());
         };
         if self.live_leased.pending.is_some() {
@@ -1176,6 +1186,11 @@ impl super::Client {
                 let intent = self.live_leased.pending_intent.take();
                 if let (Some(intent), Some(counters)) = (intent, &self.live_counters) {
                     counters.record_adoption_queue_wait(super::elapsed_ns(intent));
+                }
+                if target != PendingTarget::Prelease {
+                    // The submitted frontier covers the retained frames the
+                    // deferral asked about; a later deferral asks again.
+                    self.live_leased.flush_requested = false;
                 }
                 self.live_leased.pending_started = Some(Instant::now());
                 self.live_leased.pending = Some(PendingAdoption {
@@ -1224,7 +1239,8 @@ impl super::Client {
     /// written past the declared frontier. `None` when nothing is unadopted, so
     /// an armed queue-wait intent is stale. A periodic request waits for
     /// `ADOPTION_COALESCE_FRAMES` frames or `ADOPTION_COALESCE_BYTES` bytes;
-    /// `flush` drops that threshold for a lifecycle event.
+    /// `flush` drops that threshold for a lifecycle event, and a retained-frame
+    /// deferral asks for the same flush so it can never wait forever.
     fn adoption_target(&self, flush: bool) -> Option<PendingTarget> {
         if self.live_leased.closing.is_some() {
             return Some(PendingTarget::Closing);
@@ -1245,7 +1261,10 @@ impl super::Client {
         } else {
             ADOPTION_COALESCE_BYTES
         };
-        (flush || frames >= self.adoption_coalesce_frames() || bytes >= byte_trigger)
+        (flush
+            || self.live_leased.flush_requested
+            || frames >= self.adoption_coalesce_frames()
+            || bytes >= byte_trigger)
             .then_some(PendingTarget::Current)
     }
 
@@ -2611,8 +2630,9 @@ impl super::Client {
                 "leased frame exceeds queue, fragment or live frame budget",
             ));
         }
+        let retention_full = self.retention_full(frame_len);
         if self.live_leased.flights.len() == self.leased_write_window()
-            || self.retention_full(frame_len)
+            || retention_full
             || (!self.live_leased.flights.is_empty()
                 && (self
                     .live_writer
@@ -2623,6 +2643,13 @@ impl super::Client {
                             || current.prefixes.len() == 1024
                     })))
         {
+            if retention_full {
+                // Retained frames free only on adoption. A legal frame that no
+                // longer fits the retention budget must not wait for the
+                // coalescing trigger, which a small retained prefix never
+                // reaches: ask the next adoption submission to flush.
+                self.live_leased.flush_requested = true;
+            }
             return Ok(LeasedSubmit::Deferred(group.into_batches()));
         }
         // Deferred attempts do not consume timeline membership or group capacity.

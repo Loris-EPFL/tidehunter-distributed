@@ -1267,3 +1267,22 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         );
     }
 }
+
+#[test]
+fn leased_worker_flushes_a_retained_prefix_to_admit_a_legal_large_frame() {
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer_without_ahead();
+    // The production client resumes writes; shrink only the retained budget so
+    // a 4 KiB prefix blocks the next legal 8 KiB frame.
+    client.set_resume_writes(true, None);
+    client.leased_test_set_resume_retention(10 * 1024);
+    let (worker, failure) = worker(&fixture, client);
+    receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
+    // Normally this frame defers below both coalescing triggers. The deferral
+    // must ask the worker for the flush that frees the retained prefix; before
+    // that request this reply never arrived.
+    receive(worker.enqueue(1, vec![fixture.big_batch(1)]).unwrap()).unwrap();
+    assert!(!failure.load(Ordering::Acquire));
+    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 2);
+    drop(worker);
+}
