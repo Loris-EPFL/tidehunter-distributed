@@ -2023,6 +2023,13 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         prep["pin_read_lanes"] = job["live_pin_read_lanes"]
     if "read_lanes" in job:
         prep["read_lanes"] = job["read_lanes"]
+    if job.get("perf_family") and prep.get("read_lanes") is None:
+        # A perf cell runs on the reviewed six-host layout. Name its automatic
+        # count in the prepared document so the engine validates the same
+        # count on any host; the RunConfig keeps the arm automatic.
+        prep["read_lanes"] = cloud_campaign.resolved_read_lanes(
+            None, cloud_campaign.PERF_COORDINATOR_VCPUS,
+            len(owner_hosts))
     if "coordinator_read_memory_allowance_bytes" in job:
         memory = job["coordinator_read_memory_allowance_bytes"]
         if (job.get("selection") in cloud_campaign.NVMEOF_PATH_SELECTIONS
@@ -2040,7 +2047,10 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         # A fleet that names no client CPU count budgets the automatic worst
         # case: MAX_AUTO_READ_LANES lanes per owner.
         cpus = fleet.get("client_cpus")
-        if type(cpus) is not int or cpus < 1:
+        if job.get("perf_family"):
+            # The perf campaign's coordinator is the reviewed machine.
+            cpus = cloud_campaign.PERF_COORDINATOR_VCPUS
+        elif type(cpus) is not int or cpus < 1:
             cpus = cloud_campaign.MAX_AUTO_READ_LANES * len(owner_hosts)
         derived = cloud_campaign.coordinator_read_allowance_bytes(
             owners=len(owner_hosts), read_lanes=prep.get("read_lanes"),

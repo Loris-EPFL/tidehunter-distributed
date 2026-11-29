@@ -178,7 +178,7 @@ PERF_SPEC = {
     'perf_variant': workflow_input.cloud_campaign.PERF_VARIANT,
     'perf_diagnostics': True, 'owner_hosts': 5,
 }
-PERF_MATRIX_SHA256 = '3f12ff24e41e37f4ffe179af6fc98cb7a3157c75a3018d439909686f41cc83c3'
+PERF_MATRIX_SHA256 = '8663cdd1f6c1f75f56c5e3bfb007f2dc130f4589981c93a7182a97ce200fe958'
 
 # Matrix digests bind the exact reviewed job order and content.
 FOCUSED_MATRIX_SHA256 = {

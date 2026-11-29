@@ -650,8 +650,7 @@ def perf_matrix(spec):
             "coordinator_read_memory_allowance_bytes": knobs["read_memory_allowance_bytes"],
             "drop_os_caches": False,
             "nvmeof_route": "live", "durability_tier": "native",
-            "read_lanes": resolved_read_lanes(cell["read_lanes"], PERF_COORDINATOR_VCPUS,
-                                              PERF_OWNER_COUNT),
+            "read_lanes": cell["read_lanes"],
             "live_pin_read_lanes": cell["pin_read_lanes"],
             "live_io_queues": cell["io_queues"], "live_io_queue_size": 128,
             "live_poll_queues": cell["poll_queues"],
@@ -678,11 +677,18 @@ def perf_matrix(spec):
 
 
 def perf_planned_knobs(job):
-    """The knob rows a perf job must carry into the generated RunConfig."""
+    """The knob rows a perf job must carry into the generated RunConfig.
+
+    `read_lanes` stays as the cell states it, so an automatic arm keeps
+    resolving on the coordinator. `read_lanes_resolved` is the count the
+    reviewed layout yields, and it sizes the allowance and the evidence.
+    """
     return {
         "read_cache_bytes": job["coordinator_cache_bytes"],
         "value_cache_size": job["value_cache_size"],
         "read_lanes": job["read_lanes"],
+        "read_lanes_resolved": resolved_read_lanes(
+            job["read_lanes"], PERF_COORDINATOR_VCPUS, job.get("owner_count", PERF_OWNER_COUNT)),
         "pin_read_lanes": job["live_pin_read_lanes"],
         "queue_geometry": {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"],
                            "poll_queues": job["live_poll_queues"]},
