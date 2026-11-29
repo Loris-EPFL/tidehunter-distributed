@@ -1375,7 +1375,7 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
     name = CONTAINER_PREFIX + sanitize_tag(tag) + "-driver"
     argv = ["docker", "run", "--rm", "-i", "--name", name,
             "--privileged", "--network", "host", "--pid", "host", "--cgroupns", "host",
-            "-v", f"{NVMET}:/sys/kernel/config",
+            "-v", f"{NVMET.parent}:/sys/kernel/config",
             "-v", "/sys/class/nvme:/sys/class/nvme",
             "-v", "/dev:/dev",
             "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro",

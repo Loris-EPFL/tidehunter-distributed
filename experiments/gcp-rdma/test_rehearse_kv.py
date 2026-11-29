@@ -235,6 +235,8 @@ class HostPlanTests(unittest.TestCase):
         self.assertEqual(argv[:2], ["docker", "run"])
         self.assertIn("--privileged", argv)
         self.assertIn("/var/run/docker.sock:/var/run/docker.sock", argv)
+        self.assertIn(f"{rehearse_kv.NVMET.parent}:/sys/kernel/config", argv)
+        self.assertNotIn(f"{rehearse_kv.NVMET}:/sys/kernel/config", argv)
         self.assertIn(rehearse_kv.DRIVER_WORK + ":" + rehearse_kv.DRIVER_WORK, argv)
         self.assertIn("--inside-driver", argv)
         self.assertNotIn("sudo", argv)
