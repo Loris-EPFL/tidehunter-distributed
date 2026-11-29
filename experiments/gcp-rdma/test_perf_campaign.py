@@ -4,12 +4,14 @@ Three properties the plan needs: the reviewed cell set is exact, the campaign-ca
 gate passes at the declared spend, and every generated RunConfig is admitted by
 the real engine prepare and validate commands (not a prepared-document stub).
 """
+import inspect
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -110,27 +112,27 @@ class PreparedAdmissionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{job['case_id']}: {result.stderr[-800:]}")
         return prep, json.loads((prepared / 'remote.json').read_text()), prepared
 
-    def test_every_cell_is_prepared_and_admitted(self):
-        jobs = manual._reviewed_jobs(manual.perf_spec())
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for job in jobs:
-                case_dir = root / job['case_id']
-                case_dir.mkdir()
-                prep, remote, prepared = self._prepare(job, case_dir)
-                options = {'path': str(prepared / 'database'),
-                           'evidence': str(case_dir / 'read-evidence'), 'owners': 5,
-                           'key_count': max(1048576, job['keys']),
-                           'max_batches_per_partition': prep['max_batches_per_partition'],
-                           'coordinator_read_cache_bytes': job['coordinator_cache_bytes'],
-                           'external_remote_config': remote, 'durability_tier': 'native',
-                           'external_owner_durability_receipts': []}
-                if job.get('value_cache_size'):
-                    options['value_cache_size'] = job['value_cache_size']
-                config = cloud.make_run_config(job, case_dir, options, 'a' * 40)
+    def _admit(self, submitted, root):
+        jobs = manual._reviewed_jobs(submitted)
+        for job in jobs:
+            case_dir = root / job['case_id']
+            case_dir.mkdir()
+            prep, remote, prepared = self._prepare(job, case_dir)
+            tier = cloud.durability_tier(job)
+            options = {'path': str(prepared / 'database'),
+                       'evidence': str(case_dir / 'read-evidence'), 'owners': 5,
+                       'key_count': max(1048576, job['keys']),
+                       'max_batches_per_partition': prep['max_batches_per_partition'],
+                       'coordinator_read_cache_bytes': job['coordinator_cache_bytes'],
+                       'external_remote_config': remote, 'durability_tier': tier,
+                       'external_owner_durability_receipts': []}
+            if job.get('value_cache_size'):
+                options['value_cache_size'] = job['value_cache_size']
+            config = cloud.make_run_config(job, case_dir, options, 'a' * 40)
+            emitted = config['backend']['options']
+            actual = emitted['external_remote_config']
+            if job.get('perf_family'):
                 planned = cloud.perf_planned_knobs(job)
-                emitted = config['backend']['options']
-                actual = emitted['external_remote_config']
                 self.assertEqual(emitted['coordinator_read_cache_bytes'],
                                  planned['read_cache_bytes'], job['case_id'])
                 self.assertEqual(emitted['value_cache_size'],
@@ -147,21 +149,126 @@ class PreparedAdmissionTest(unittest.TestCase):
                 if job.get('batch_size'):
                     self.assertEqual(config['workload']['batch_size'],
                                      job['batch_size'], job['case_id'])
-                expected_mode = 'open_loop' if job['offered_ops_per_second'] else 'closed_loop'
-                self.assertEqual(config['execution']['mode'], expected_mode, job['case_id'])
-                path = case_dir / 'config.json'
-                path.write_text(json.dumps(config))
-                checked = subprocess.run(
-                    [str(BINARY), '--config', str(path), '--output', str(case_dir / 'run'),
-                     '--validate-config'],
-                    capture_output=True, text=True, timeout=60)
-                self.assertEqual(checked.returncode, 0,
-                                 f"{job['case_id']}: {checked.stderr[-800:]}")
+            expected_mode = 'open_loop' if job['offered_ops_per_second'] else 'closed_loop'
+            self.assertEqual(config['execution']['mode'], expected_mode, job['case_id'])
+            path = case_dir / 'config.json'
+            path.write_text(json.dumps(config))
+            checked = subprocess.run(
+                [str(BINARY), '--config', str(path), '--output', str(case_dir / 'run'),
+                 '--validate-config'],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(checked.returncode, 0,
+                             f"{job['case_id']}: {checked.stderr[-800:]}")
+        return len(jobs)
+
+    def test_every_perf_cell_is_prepared_and_admitted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            self.assertEqual(self._admit(manual.perf_spec(), Path(temporary)), CELLS)
+
+    def test_every_five_owner_cell_is_prepared_and_admitted(self):
+        """The 76-cell matrix shares this prepare path and its default limits."""
+        with tempfile.TemporaryDirectory() as temporary:
+            self.assertEqual(self._admit(manual.two_tier_spec(), Path(temporary)),
+                             manual.TWO_TIER_CELLS)
 
     def test_perf_cell_without_prepared_document_is_refused(self):
         job = manual._reviewed_jobs(manual.perf_spec())[0]
         with self.assertRaises(ValueError):
             cloud.make_run_config(job, '/tmp/perf-case', {}, 'a' * 40)
+
+
+class PerfDiagnosticTest(unittest.TestCase):
+    def test_start_and_stop_share_one_state_directory(self):
+        case = 'pf-00-base-read-8k-c16'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assertEqual(controller.perf_diagnostic_state(root, case, 'nvmet-start'),
+                             controller.perf_diagnostic_state(root, case, 'nvmet-stop'))
+            self.assertEqual(controller.perf_diagnostic_state(root, case, 'fabric-serve'),
+                             controller.perf_diagnostic_state(root, case, 'fabric-stop'))
+            self.assertNotEqual(controller.perf_diagnostic_state(root, case, 'fabric-start'),
+                                controller.perf_diagnostic_state(root, case, 'nvmet-start'))
+            self.assertIsNone(controller.perf_diagnostic_state(root, case, 'probe'))
+            self.assertIsNone(controller.perf_diagnostic_state(root, case, 'fio'))
+
+    def test_stop_signals_the_tracer(self):
+        script = ROOT / 'experiments/kv-comparison/perf_diagnostics.py'
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            sleeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                       start_new_session=True, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            try:
+                (state / 'trace.json').write_text(json.dumps({'pid': sleeper.pid}))
+                (state / 'nvmet-trace.out').write_bytes(b'histogram-rows\n')
+                result = subprocess.run([sys.executable, '-B', str(script), 'nvmet-stop',
+                                         '--state-dir', str(state)],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                value = json.loads(result.stdout)
+                self.assertEqual(value['status'], 'stopped')
+                self.assertEqual(value['histogram'], 'histogram-rows\n')
+                self.assertEqual(sleeper.wait(timeout=10), -15)
+            finally:
+                if sleeper.poll() is None:
+                    sleeper.kill()
+                    sleeper.wait(timeout=10)
+
+    def test_real_diagnostic_arguments_pass_admission(self):
+        plan = controller.perf_diagnostic_plan(_offline_config(), 'pf-00-base-read-8k-c16')
+        seen = set()
+        for request in plan['requests']:
+            mode, params = controller.admit_perf_diagnostic(
+                request['index'], {'mode': request['mode'],
+                                   'params': request['params'] or {}})
+            seen.add(mode)
+            if params:
+                self.assertIn('port', params)
+                self.assertTrue(1 <= params['port'] <= 65535)
+        self.assertEqual(seen, {'fabric-serve', 'fabric-run', 'fabric-stop'})
+        # The parked-window fio request and a real NVMe-oF port.
+        controller.admit_perf_diagnostic(0, {'mode': 'fio',
+                                             'params': {'seconds': 2, 'timeout': 15}})
+        controller.admit_perf_diagnostic(0, {'mode': 'fabric-serve',
+                                             'params': {'tool': 'ib_read_lat',
+                                                        'device': 'irdma0', 'port': 4420,
+                                                        'size': 4096, 'iterations': 2000,
+                                                        'timeout': 30}})
+        for key, value in (('port', 0), ('port', 70000), ('size', 2 * 1024**2),
+                           ('iterations', 2_000_000), ('timeout', 601)):
+            mode = 'fio' if key in ('seconds', 'timeout') else 'fabric-serve'
+            params = {'seconds': 2, 'timeout': 15} if mode == 'fio' else {
+                'tool': 'ib_read_lat', 'device': 'irdma0', 'port': 4420,
+                'size': 4096, 'iterations': 2000, 'timeout': 30}
+            params[key] = value
+            with self.assertRaises(controller.SafetyError):
+                controller.admit_perf_diagnostic(0, {'mode': mode, 'params': params})
+
+    def test_fio_runs_in_the_parked_post_measurement_window(self):
+        source = inspect.getsource(controller.Controller.run_case)
+        self.assertLess(source.index('measurement-end.json'),
+                        source.index('post_measurement_diagnostics'))
+        self.assertLess(source.index('post_measurement_diagnostics'),
+                        source.index('measurement.observed'))
+        self.assertLess(source.index('perf_nvmet_stop(self.perf_trace_case)'),
+                        source.index('measurement-before.json'))
+        diagnostics = inspect.getsource(controller.Controller.run_perf_diagnostics)
+        self.assertNotIn('perf_diagnostic(0, case, "fio"', diagnostics)
+
+    def test_post_measurement_diagnostics_records_without_raising(self):
+        instance = object.__new__(controller.Controller)
+        instance.config = {'spec': {'perf_diagnostics': True},
+                           'repository_root': str(ROOT),
+                           'fdb_library_dir': str(ROOT)}
+        instance.perf_fio_attempted = False
+        instance.remaining = lambda **_: 20
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            job = {'nvmeof_route': 'live'}
+            instance.post_measurement_diagnostics(job, directory)
+            evidence = json.loads((directory / 'perf-fio-diagnostic.json').read_text())
+            self.assertIn(evidence['status'], {'completed', 'not_available', 'failed'})
+            self.assertIsNone(instance.post_measurement_diagnostics(job, directory))
 
 
 class DiagnosticToolTest(unittest.TestCase):
