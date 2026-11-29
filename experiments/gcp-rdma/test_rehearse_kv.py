@@ -1,0 +1,316 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import rehearse_kv
+
+import cloud_controller
+import gcp_api
+import rehearse_store
+
+
+def job(number, profile, size, tier, *, backend="tidehunter_nvme_rdma",
+        cohort="primary_rf1", rate=None):
+    value = {"case_id": f"{number:04d}-{backend}-{size}-{profile}-{cohort}-r0",
+             "backend": backend, "profile": profile, "value_size": size,
+             "durability_tier": tier, "cohort": cohort, "keys": 4096}
+    if rate is not None:
+        value["offered_ops_per_second"] = rate
+    return value
+
+
+def matrix():
+    jobs = []
+    number = 0
+    for size in (64, 256, 1024, 8192, 65536):
+        for profile in ("point-mixed", "read-concurrent", "write-concurrent", "read-many32"):
+            jobs.append(job(number, profile, size, "synchronous"))
+            number += 1
+        jobs.append(job(number, "write-batch32", size, "synchronous"))
+        number += 1
+    for rate in (1000, 10000, 50000):
+        jobs.append(job(number, f"offered-{rate}", 1024, "synchronous", rate=rate))
+        number += 1
+    jobs.append(job(number, "zipf-read", 1024, "synchronous"))
+    number += 1
+    jobs.append(job(number, "cold-os-large", 65536, "synchronous", cohort="cold_os_cache"))
+    return jobs
+
+
+class SelectionTests(unittest.TestCase):
+    def test_one_cell_for_every_family_and_tier(self):
+        cells = rehearse_kv.select_cells(matrix())
+        self.assertEqual(len(cells), 16)
+        seen = {(rehearse_kv.family_of(cell), cell["durability_tier"]) for cell in cells}
+        self.assertEqual(seen, {(family, tier) for family in rehearse_kv.FAMILIES
+                               for tier in rehearse_kv.TIERS})
+
+    def test_selection_is_deterministic_and_smallest(self):
+        first = rehearse_kv.select_cells(matrix())
+        second = rehearse_kv.select_cells(list(reversed(matrix())))
+        self.assertEqual([cell["case_id"] for cell in first],
+                         [cell["case_id"] for cell in second])
+        synchronous = {rehearse_kv.family_of(cell): cell for cell in first
+                       if cell["durability_tier"] == "synchronous"}
+        for family in ("point-mixed", "read-concurrent", "write-concurrent",
+                       "read-many32", "write-batch32"):
+            self.assertEqual(synchronous[family]["value_size"], 64)
+        self.assertEqual(synchronous["offered"]["offered_ops_per_second"], 1000)
+        self.assertEqual(synchronous["cold-os-large"]["cohort"], "cold_os_cache")
+
+    def test_other_backends_and_diagnostics_are_ignored(self):
+        jobs = matrix()
+        jobs.append(job(999, "read-concurrent", 1024, "synchronous", backend="native"))
+        jobs.append(job(998, "coordinator-cache", 256, "synchronous",
+                        cohort="coordinator_cache_configured"))
+        cells = rehearse_kv.select_cells(jobs)
+        self.assertEqual(len(cells), 16)
+        self.assertTrue(all(cell["backend"].startswith("tidehunter_nvme_") for cell in cells))
+        self.assertNotIn("coordinator-cache", {cell["profile"] for cell in cells})
+
+    def test_a_missing_family_is_refused(self):
+        jobs = [cell for cell in matrix() if cell["profile"] != "zipf-read"]
+        with self.assertRaises(rehearse_kv.RehearsalError):
+            rehearse_kv.select_cells(jobs)
+
+    def test_prepare_cell_binds_the_tcp_route_and_the_local_budget(self):
+        cell = rehearse_kv.prepare_cell(rehearse_kv.select_cells(matrix())[0], "abc123", 1024)
+        self.assertEqual(cell["backend"], "tidehunter_nvme_tcp")
+        self.assertTrue(cell["case_id"].startswith("reh-abc123-"))
+        self.assertLessEqual(len(cell["case_id"]), 160)
+        self.assertEqual(cell["keys"], 1024)
+        self.assertEqual(cell["rehearsal_dataset_keys_from"], 4096)
+        self.assertTrue(rehearse_kv.CASE_ID.fullmatch(cell["case_id"]))
+
+
+class ScopeTests(unittest.TestCase):
+    def scope(self, root):
+        return rehearse_kv.scope_for("t1", Path(root))
+
+    def tree(self, root):
+        configfs = Path(root) / "configfs"
+        sysfs = Path(root) / "sys-class-nvme"
+        scope = self.scope(root)
+        (configfs / "subsystems").mkdir(parents=True)
+        (configfs / "hosts").mkdir()
+        (configfs / "ports").mkdir()
+        sysfs.mkdir()
+        own = "nqn.2026-01.local.tidehunter:db-" + "a" * 32 + "-p00000000-sub-own"
+        foreign = "nqn.2026-01.local.tidehunter:db-" + "f" * 32 + "-p00000000-sub-foreign"
+        own_host = "nqn.2026-01.local.tidehunter:db-" + "a" * 32 + "-p00000000-host"
+        foreign_host = "nqn.2026-01.local.tidehunter:db-" + "f" * 32 + "-p00000000-host"
+        (configfs / "subsystems" / own / "allowed_hosts").mkdir(parents=True)
+        (configfs / "subsystems" / foreign / "allowed_hosts").mkdir(parents=True)
+        (configfs / "hosts" / own_host).mkdir()
+        (configfs / "hosts" / foreign_host).mkdir()
+        (configfs / "subsystems" / own / "allowed_hosts" / own_host).symlink_to(
+            configfs / "hosts" / own_host)
+        (configfs / "subsystems" / foreign / "allowed_hosts" / foreign_host).symlink_to(
+            configfs / "hosts" / foreign_host)
+        port = configfs / "ports" / "1000"
+        (port / "subsystems").mkdir(parents=True)
+        (port / "addr_traddr").write_text("127.0.0.11\n")
+        (port / "addr_trsvcid").write_text("4420\n")
+        (port / "subsystems" / own).symlink_to(configfs / "subsystems" / own)
+        foreign_port = configfs / "ports" / "2000"
+        (foreign_port / "subsystems").mkdir(parents=True)
+        (foreign_port / "addr_traddr").write_text("10.0.0.9\n")
+        (foreign_port / "addr_trsvcid").write_text("4420\n")
+        (foreign_port / "subsystems" / foreign).symlink_to(configfs / "subsystems" / foreign)
+        return scope, configfs, sysfs, own, foreign, own_host, foreign_host
+
+    def test_every_removal_path_is_scoped(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.subsystems, [own])
+            self.assertEqual(plan.hosts, [own_host])
+            self.assertEqual([port for port, _ in plan.ports], [1000])
+            for kind, path, *payload in plan.steps:
+                path = Path(path)
+                self.assertNotIn("*", str(path))
+                self.assertNotIn("..", path.parts)
+                self.assertTrue(str(path).startswith(str(configfs)))
+                if kind == "rmdir":
+                    if path.parent == configfs / "ports":
+                        self.assertIn(path.name, {"1000"})
+                    elif path.parent == configfs / "hosts":
+                        self.assertIn(path.name, plan.hosts)
+                    elif path.parent == configfs / "subsystems":
+                        self.assertIn(path.name, plan.subsystems)
+                    elif path.parent.name == "namespaces":
+                        self.assertIn(path.parent.parent.name, plan.subsystems)
+                if kind == "unlink":
+                    self.assertIn(path.parent.name, ("subsystems", "allowed_hosts"))
+                    owner = path.parent.parent
+                    self.assertTrue(owner in (configfs / "ports" / "1000",
+                                              configfs / "subsystems" / own))
+                if kind == "write":
+                    self.assertEqual(path.name, "enable")
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            self.assertFalse((configfs / "subsystems" / own).exists())
+            self.assertFalse((configfs / "hosts" / own_host).exists())
+            self.assertFalse((configfs / "ports" / "1000").exists())
+            self.assertNotEqual(Path(configfs), Path(configfs) / "subsystems")
+            self.assertTrue((configfs / "subsystems" / foreign).exists())
+            self.assertTrue((configfs / "hosts" / foreign_host).exists())
+            self.assertTrue((configfs / "ports" / "2000").exists())
+
+    def test_controllers_are_admitted_by_target_address(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            for name, address, transport in (
+                    ("nvme0", "traddr=127.0.0.11,trsvcid=4420,trtype=tcp", "tcp"),
+                    ("nvme1", "traddr=10.0.0.9,trsvcid=4420,trtype=tcp", "tcp"),
+                    ("nvme2", "traddr=127.0.0.11,trsvcid=4420,trtype=rdma", "rdma")):
+                (sysfs / name).mkdir()
+                (sysfs / name / "address").write_text(address)
+                (sysfs / name / "transport").write_text(transport)
+                (sysfs / name / "subsysnqn").write_text("nqn.test")
+            self.assertEqual(rehearse_kv.owned_controllers(sysfs, scope), ["nvme0"])
+            steps = rehearse_kv.cleanup_plan(configfs, sysfs, scope).steps
+            self.assertEqual(len([step for step in steps if step[0] == "write"
+                                  and step[1].name == "delete_controller"]), 1)
+
+    def test_a_foreign_object_with_our_port_id_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            (configfs / "ports" / "1000" / "addr_traddr").write_text("10.0.0.7\n")
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+
+    def test_teardown_report_is_empty_only_when_every_surface_is_clean(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            clean = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                rehearse_kv.apply_cleanup(clean)
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertTrue(report["empty"])
+            rehearse_kv.assert_teardown_empty(report)
+            report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertTrue(report["empty"])  # a foreign target is not ours
+            (configfs / "ports" / "1000").mkdir()
+            (configfs / "ports" / "1000" / "addr_traddr").write_text("127.0.0.11\n")
+            (configfs / "ports" / "1000" / "addr_trsvcid").write_text("4420\n")
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = "reh-t1-coordinator\n"
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertFalse(report["empty"])
+            self.assertEqual(report["ports"], ["1000"])
+            self.assertEqual(report["containers"], ["reh-t1-coordinator"])
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.assert_teardown_empty(report)
+
+
+class HostPlanTests(unittest.TestCase):
+    def test_a_host_command_may_not_need_root(self):
+        rehearse_kv.assert_host_command(["docker", "ps"])
+        rehearse_kv.assert_host_command(["git", "-C", "/repo", "rev-parse", "HEAD"])
+        for command in (["sudo", "true"], ["mount", "-t", "configfs", "none", "/x"],
+                        ["modprobe", "nvmet"], ["systemctl", "stop", "x"]):
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.assert_host_command(command)
+
+    def test_the_driver_has_no_host_root_check(self):
+        source = Path(rehearse_kv.__file__).read_text()
+        self.assertNotIn("os.geteuid", source)
+        self.assertNotIn("sudo python3", source)
+
+    def test_the_driver_config_carries_source_sha256(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope = rehearse_kv.scope_for("cfg", Path(root))
+            config = rehearse_kv.build_config(
+                scope=scope, spec={"hard_deadline_seconds": 60,
+                                   "export_reserve_seconds": 10,
+                                   "case_deadline_seconds": 10},
+                cells=[], binary=Path(sys.executable),
+                libs=Path(sys.executable).parent, engine=Path(rehearse_kv.ENGINE),
+                revision="0" * 40, deadline="2030-01-01T00:00:00Z",
+                source_sha256="ab" * 32)
+            self.assertEqual(config["source_sha256"], "ab" * 32)
+            self.assertIn("source_sha256", config)
+
+
+class CheckpointStoreTests(unittest.TestCase):
+    """The real checkpoint path against the real local store, no kernel."""
+
+    def test_checkpoint_case_uploads_and_head_checks_driver_config(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope = rehearse_kv.scope_for("ckpt", Path(root))
+            config = rehearse_kv.build_config(
+                scope=scope, spec={"hard_deadline_seconds": 3600,
+                                   "export_reserve_seconds": 60,
+                                   "case_deadline_seconds": 60},
+                cells=[], binary=Path(sys.executable),
+                libs=Path(sys.executable).parent, engine=Path(rehearse_kv.ENGINE),
+                revision="0" * 40, deadline="2030-01-01T00:00:00Z",
+                source_sha256="cd" * 32)
+            server = rehearse_store.Server(Path(root) / "store", rehearse_kv.BUCKET,
+                                           host="127.0.0.1", port=0)
+            server.__enter__()
+            try:
+                with mock.patch.dict(os.environ,
+                                     {gcp_api.REHEARSAL_ENDPOINT:
+                                      f"http://127.0.0.1:{server.port}"}):
+                    clients = {"objects": gcp_api.campaign_client(
+                        {"project_id": rehearse_kv.PROJECT}).objects(rehearse_kv.BUCKET)}
+                    mode = mock.Mock()
+                    mode.validate_config.side_effect = lambda value: value
+                    controller = cloud_controller.Controller(config, clients, local_mode=mode)
+                    controller.root.mkdir(parents=True)
+                    controller.root_owned = True
+                    job = {"case_id": "reh-ckpt-cell"}
+                    case = controller.root / "cases" / job["case_id"]
+                    (case / "result").mkdir(parents=True)
+                    (case / "receipt.json").write_text('{"status": "completed"}\n')
+                    (case / "result" / "summary.json").write_text('{"status": "completed"}\n')
+                    stored = controller.checkpoint_case(job, {"status": "completed"})
+                    self.assertEqual(stored["key"], config["prefix"] +
+                                     "/results/case-checkpoints/reh-ckpt-cell.json")
+                    manifest = json.loads(clients["objects"].get(
+                        config["prefix"] + "/results/case-checkpoints/reh-ckpt-cell.json",
+                        max_bytes=1 << 20))
+                    self.assertEqual(manifest["source_sha256"], "cd" * 32)
+                    verified = rehearse_kv.verify_checkpoint(clients["objects"],
+                                                             config["prefix"], job)
+                    self.assertEqual(verified["key"], config["prefix"] +
+                                     "/results/case-checkpoints/reh-ckpt-cell.tar.gz")
+            finally:
+                server.__exit__(None, None, None)
+
+
+class RootGateTests(unittest.TestCase):
+    def test_the_driver_refuses_without_nvmet_configfs(self):
+        with tempfile.TemporaryDirectory() as root:
+            missing = Path(root) / "nvmet"
+            problems = rehearse_kv.root_setup_problems(configfs=missing,
+                                                       dev=missing,
+                                                       modules=())
+            self.assertTrue(any("ROOT-SETUP.md" in item for item in problems))
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.require_root_setup(True, configfs=missing, dev=missing, modules=())
+
+    def test_confirmation_is_required_after_a_present_kernel_surface(self):
+        with tempfile.TemporaryDirectory() as root:
+            configfs = Path(root)
+            mountinfo = "36 30 0:32 / /sys/kernel/config rw - configfs configfs rw\n"
+            with mock.patch.object(rehearse_kv.Path, "read_text", return_value=mountinfo):
+                with self.assertRaises(rehearse_kv.RehearsalError) as caught:
+                    rehearse_kv.require_root_setup(False, configfs=configfs,
+                                                   dev=Path("/dev/null"), modules=())
+            self.assertIn("--root-setup-ok", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -833,6 +833,11 @@ class Rehearsal:
 
 
 def main():
+    if "--kv-matrix" in sys.argv[1:]:
+        # The KV matrix is a sibling rehearsal with its own flags and its own
+        # root gate; the Sui steps above stay untouched.
+        import rehearse_kv
+        return rehearse_kv.main(sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path,
                         default=Path(os.environ.get(
