@@ -363,6 +363,11 @@ class CloudMatrixTests(unittest.TestCase):
             path.write_text(json.dumps(evidence))
             with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
                 cloud.admit_measurement_read_evidence(directory)
+            evidence["retired_groups"] = ["owner_executor"]
+            evidence["deltas"]["owner_executor"] = None
+            path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
+                cloud.admit_measurement_read_evidence(directory)
 
     def spec(self, repeats):
         return {

@@ -300,6 +300,10 @@ class CaseIdentityTests(unittest.TestCase):
                                        "owner_executor": {"available": "yes"}}}
         with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
             campaign.measurement_read_metrics(malformed, {})
+        null_group = base | {"deltas": {"coordinator": {"available": True, "counters": {"hits": 0}},
+                                        "owner_executor": None}}
+        with self.assertRaisesRegex(ValueError, "invalid measurement partition group"):
+            campaign.measurement_read_metrics(null_group, {})
         contradictory = base | {"deltas": {
             "coordinator": {"available": True, "counters": {"hits": 0}},
             "owner_executor": {"available": True, "partitions": {}}}}

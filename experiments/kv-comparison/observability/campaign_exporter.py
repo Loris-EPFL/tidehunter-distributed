@@ -360,13 +360,14 @@ def measurement_read_metrics(evidence, labels):
     if "owner_output_abandoned" in deltas:
         components += ("owner_output_abandoned",)
     for component in components:
-        group = deltas.get(component)
-        if group is None and component in retired:
+        if component not in deltas and component in retired:
             # The producer declared the group retired, so the partition record is
-            # explicitly unavailable rather than silently absent.
+            # explicitly unavailable rather than silently absent. A present key
+            # still needs a valid record even when it is declared retired.
             result += sample("kv_case_read_evidence_available", 0,
                              labels | {"component": component})
             continue
+        group = deltas.get(component)
         if not isinstance(group, dict) or type(group.get("available")) is not bool:
             raise ValueError("invalid measurement partition group")
         if component in retired and group["available"]:
