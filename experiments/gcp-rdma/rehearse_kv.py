@@ -25,7 +25,11 @@ both durability tiers: 16 whole cells. Each cell runs on all five owners.
 Scoped cleanup cannot use the NQN prefix, because the coordinator chooses the
 database id at provisioning time. Ownership is proved from the ten fixed port
 ids and their bound addresses instead. Only subsystems linked from those ports
-and the hosts linked from those subsystems are removed.
+and the hosts linked from those subsystems are removed. Owners create host
+objects that outlive the subsystems that allow them, so every host NQN linked
+from a scoped subsystem is recorded in the run's work directory before any
+owner teardown; cleanup removes a recorded host only when no subsystem links it
+anymore.
 
 The host invocation needs no `sudo`. It starts one privileged driver container
 with the source, binary, libraries, `/var/lib/th-reh`, `/dev`, configfs and the
@@ -48,6 +52,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -67,6 +72,7 @@ OWNER_COUNT = 5
 COORDINATOR_ADDRESS = "198.18.0.10"
 OWNER_ADDRESSES = tuple(f"198.18.0.{11 + index}" for index in range(OWNER_COUNT))
 GLOBAL_LOCK = ".kv-rehearsal.lock"
+RECORDED_HOSTS = "recorded-hosts.json"
 OWNER_CONTROL_PORT = 9400
 LIVE_SERVICE_BASE = 4420
 LIVE_PORT_ID_BASE = 1000
@@ -81,6 +87,10 @@ TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,11}")
 
 class RehearsalError(RuntimeError):
     """A rehearsal precondition or step failed; the run must stop."""
+
+
+# Owner teardown runs on several threads; the recorded host list is one file.
+_RECORD_LOCK = threading.Lock()
 
 
 def run(argv, *, check=True, timeout=600, capture=True, env=None, errors="strict"):
@@ -435,6 +445,76 @@ def owned_hosts(configfs, scope, *, strict=True):
     return sorted(result)
 
 
+def scoped_linked_hosts(configfs, scope):
+    """Host NQNs that a subsystem linked from this run's ports allows."""
+    configfs = Path(configfs)
+    result = set()
+    for _, links in owned_ports(configfs, scope, strict=False):
+        for name in links:
+            group = configfs / "subsystems" / name / "allowed_hosts"
+            result.update(directory_entries(group))
+    return sorted(result)
+
+
+def recorded_hosts_path(scope):
+    return Path(scope.work) / RECORDED_HOSTS
+
+
+def read_recorded_hosts(scope):
+    """The host NQNs this run has proven ownership of, oldest run first."""
+    path = recorded_hosts_path(scope)
+    if not path.is_file():
+        return []
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise RehearsalError("cannot read the recorded host list: " + str(error)) from error
+    hosts = value.get("hosts") if isinstance(value, dict) else None
+    if not isinstance(hosts, list) or any(not isinstance(host, str) or not host
+                                          for host in hosts):
+        raise RehearsalError("the recorded host list has an unexpected shape")
+    return sorted(set(hosts))
+
+
+def record_owned_hosts(configfs, scope):
+    """Persist every host NQN a scoped subsystem links, before any removal.
+
+    A host object outlives the subsystem that allows it, so this list is the
+    only surviving proof that such a host belongs to the run. The write is
+    atomic and serialised: owner teardown runs on several threads at once.
+    """
+    path = recorded_hosts_path(scope)
+    with _RECORD_LOCK:
+        known = set(read_recorded_hosts(scope))
+        merged = sorted(known | set(scoped_linked_hosts(configfs, scope)))
+        if not path.is_file() or merged != sorted(known):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps({"schema_version": 1, "hosts": merged},
+                                            indent=2, sort_keys=True) + "\n")
+            temporary.replace(path)
+    return merged
+
+
+def leftover_recorded_hosts(configfs, scope):
+    """Recorded host objects that still exist in configfs."""
+    configfs = Path(configfs)
+    return sorted(host for host in read_recorded_hosts(scope)
+                  if (configfs / "hosts" / host).is_dir())
+
+
+def removable_recorded_hosts(configfs, scope, subsystems):
+    """Recorded hosts that no subsystem outside this plan still links."""
+    configfs = Path(configfs)
+    linked = {}
+    for name in directory_entries(configfs / "subsystems"):
+        for host in directory_entries(configfs / "subsystems" / name / "allowed_hosts"):
+            linked.setdefault(host, set()).add(name)
+    ours = set(subsystems)
+    return sorted(host for host in leftover_recorded_hosts(configfs, scope)
+                  if not linked.get(host, set()) - ours)
+
+
 def owned_endpoints(configfs, scope, *, strict=False):
     """Exact (NQN, target address, service) triples published by our ports."""
     owned = set(owned_subsystems(configfs, scope, strict=strict))
@@ -540,14 +620,18 @@ def delete_pinned_controller(sysfs_nvme, name, expected):
 class CleanupPlan:
     subsystems: list = field(default_factory=list)
     hosts: list = field(default_factory=list)
+    recorded_hosts: list = field(default_factory=list)
     ports: list = field(default_factory=list)
     controllers: list = field(default_factory=list)
     controller_identities: dict = field(default_factory=dict)
+    storage: list = field(default_factory=list)
+    fixture: Path = None
     sysfs_nvme: Path = None
     steps: list = field(default_factory=list)
 
     def empty(self):
-        return not (self.subsystems or self.hosts or self.ports or self.controllers)
+        return not (self.subsystems or self.hosts or self.ports or self.controllers
+                    or self.storage)
 
 
 def cleanup_plan(configfs, sysfs_nvme, scope):
@@ -556,8 +640,12 @@ def cleanup_plan(configfs, sysfs_nvme, scope):
     plan = CleanupPlan()
     plan.subsystems = owned_subsystems(configfs, scope)
     plan.hosts = owned_hosts(configfs, scope)
+    plan.recorded_hosts = removable_recorded_hosts(configfs, scope, plan.subsystems)
+    plan.hosts = sorted(set(plan.hosts) | set(plan.recorded_hosts))
     plan.ports = owned_ports(configfs, scope)
     plan.sysfs_nvme = Path(sysfs_nvme)
+    plan.fixture = Path(scope.work) / "fixture"
+    plan.storage = owner_storage_paths(scope)
     plan.controller_identities = owned_controller_identities(
         configfs, sysfs_nvme, scope, strict=True)
     plan.controllers = sorted(plan.controller_identities)
@@ -581,6 +669,8 @@ def cleanup_plan(configfs, sysfs_nvme, scope):
         plan.steps.append(("rmdir", subsystem))
     for name in plan.hosts:
         plan.steps.append(("rmdir", configfs / "hosts" / name))
+    for path in plan.storage:
+        plan.steps.append(("storage", Path(path)))
     return plan
 
 
@@ -594,6 +684,33 @@ def remove_configfs_dir(path):
     Path(path).rmdir()
 
 
+def remove_owner_storage(fixture, path):
+    """Remove one owner storage tree this run created inside its fixture.
+
+    The path must stay under the run's fixture and cross no symlink, so a
+    crafted or reused capsule cannot make cleanup delete another run's data.
+    """
+    fixture = Path(fixture)
+    target = Path(path)
+    if not os.path.lexists(target):
+        return
+    try:
+        relative = target.relative_to(fixture)
+    except ValueError:
+        raise RehearsalError("owner storage is outside this run's fixture: "
+                             + str(target)) from None
+    if not relative.parts or any(part in ("", "..") for part in relative.parts):
+        raise RehearsalError("owner storage has an unsafe path: " + str(target))
+    current = fixture
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise RehearsalError("owner storage path crosses a symlink: " + str(current))
+    if not target.is_dir():
+        raise RehearsalError("owner storage is not a directory: " + str(target))
+    shutil.rmtree(target)
+
+
 def apply_cleanup(plan):
     errors = []
     for kind, path, *payload in plan.steps:
@@ -604,6 +721,11 @@ def apply_cleanup(plan):
                 Path(path).unlink()
             elif kind == "rmdir":
                 remove_configfs_dir(path)
+            elif kind == "storage":
+                try:
+                    remove_owner_storage(plan.fixture, path)
+                except RehearsalError as error:
+                    errors.append(f"{kind} {path}: {error}")
             elif kind == "delete_controller":
                 delete_pinned_controller(plan.sysfs_nvme, path.name,
                                          plan.controller_identities[path.name])
@@ -625,6 +747,7 @@ def configfs_report(configfs, sysfs_nvme, scope, *, strict=False):
         "subsystems": owned_subsystems(configfs, scope, strict=strict),
         "ports": [f"{port_id}" for port_id, _ in owned_ports(configfs, scope, strict=strict)],
         "hosts": owned_hosts(configfs, scope, strict=strict),
+        "recorded_hosts": leftover_recorded_hosts(configfs, scope),
         "controllers": owned_controllers(configfs, sysfs_nvme, scope, strict=strict),
         "foreign_links": foreign,
     }
@@ -653,8 +776,9 @@ def assemble_teardown(scope, configfs_parts, owner_storage, interfaces=()):
         "owner_storage": list(owner_storage),
     })
     report["empty"] = not any(report[key] for key in
-                              ("subsystems", "ports", "hosts", "controllers", "foreign_links",
-                               "interfaces", "containers", "images", "cells", "owner_storage"))
+                              ("subsystems", "ports", "hosts", "recorded_hosts",
+                               "controllers", "foreign_links", "interfaces", "containers",
+                               "images", "cells", "owner_storage"))
     return report
 
 
@@ -930,7 +1054,7 @@ class ManagedProcess:
 class ContainerMode:
     """Local controller adapter that executes every process in its container."""
 
-    def __init__(self, fleet, config, fixture, controller=None):
+    def __init__(self, fleet, config, fixture, controller=None, record=None):
         import campaign
         import cloud_controller
         self.cloud = cloud_controller
@@ -938,6 +1062,7 @@ class ContainerMode:
         self.config = config
         self.fixture = Path(fixture)
         self.controller = controller
+        self.record = record
         self.units = {}
         self.logs = {}
         self.owners = {}
@@ -1126,6 +1251,8 @@ class ContainerMode:
                 if self.cloud.cloud_campaign.owner_launch_live(launch):
                     result["live_owner_identity"] = nvme_campaign_owner.capture_live_owner_identity(
                         guest, launch_path, status)
+                if self.record is not None:
+                    self.record()
                 return result
             time.sleep(0.1)
         raise RehearsalError("owner readiness expired")
@@ -1138,6 +1265,10 @@ class ContainerMode:
             return {"complete": True, "already_stopped": True}
         process, launch, launch_path, guest = (entry["process"], entry["launch"],
                                                entry["path"], entry["guest"])
+        if self.record is not None:
+            # The owner removes its nvmet objects on stop; record the host NQNs
+            # its scoped subsystems allow while they still exist.
+            self.record()
         self.cloud.validate_launch(self.config, launch, case, index,
                                    planning_job=self.planning_job(case))
         Path(launch["stop_file"]).touch(exist_ok=True)
@@ -1837,7 +1968,8 @@ def run_rehearsal(args, scope, spec, cells):
         config = build_config(scope=scope, spec=spec, cells=cells, binary=binary,
                               libs=libs, engine=engine, revision=revision,
                               deadline=deadline, source_sha256=source)
-        mode = ContainerMode(fleet, config, fixture)
+        mode = ContainerMode(fleet, config, fixture,
+                             record=lambda: record_owned_hosts(NVMET, scope))
         controller = cloud_controller.Controller(config, clients, local_mode=mode)
         mode.controller = controller
         controller.root.mkdir(mode=0o700)
@@ -1883,11 +2015,17 @@ def run_rehearsal(args, scope, spec, cells):
         if server is not None:
             server.__exit__(None, None, None)
         cleanup_errors = []
+        if not args.keep:
+            try:
+                record_owned_hosts(NVMET, scope)
+            except Exception as error:
+                cleanup_errors.append(type(error).__name__ + ": " + str(error))
         if not args.keep and not root_setup_problems():
             try:
-                cleanup_errors = apply_cleanup(cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
+                cleanup_errors += apply_cleanup(
+                    cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
             except Exception as error:
-                cleanup_errors = [type(error).__name__ + ": " + str(error)]
+                cleanup_errors.append(type(error).__name__ + ": " + str(error))
         leftover_interface = (remove_dummy_interface(scope.interface)
                               if interface_created is not None else None)
         try:

@@ -166,6 +166,125 @@ class ScopeTests(unittest.TestCase):
             self.assertTrue((configfs / "hosts" / foreign_host).exists())
             self.assertTrue((configfs / "ports" / "2000").exists())
 
+    def test_cleanup_removes_this_tags_owner_storage_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            storage = scope.work / "fixture" / "cells" / "case-1" / "node-0" / "storage"
+            (storage / "wal").mkdir(parents=True)
+            (storage / "wal" / "segment-0").write_text("data")
+            other = rehearse_kv.scope_for("t2", Path(root) / "other")
+            foreign_storage = (other.work / "fixture" / "cells" / "case-1"
+                               / "node-0" / "storage")
+            (foreign_storage / "wal").mkdir(parents=True)
+            (foreign_storage / "wal" / "segment-0").write_text("other")
+            self.assertEqual(rehearse_kv.owner_storage_paths(scope), [str(storage)])
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.storage, [str(storage)])
+            self.assertEqual([step[1] for step in plan.steps
+                              if step[0] == "storage"], [Path(storage)])
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            self.assertFalse(storage.exists())
+            self.assertTrue((foreign_storage / "wal" / "segment-0").is_file())
+
+    def test_clean_previous_clears_this_tags_storage_and_recorded_hosts(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            commission = own_host.replace("-host", "-commission")
+            (configfs / "hosts" / commission).mkdir()
+            (configfs / "subsystems" / own / "allowed_hosts" / commission).symlink_to(
+                configfs / "hosts" / commission)
+            rehearse_kv.record_owned_hosts(configfs, scope)
+            storage = scope.work / "fixture" / "cells" / "case-1" / "node-0" / "storage"
+            (storage / "wal").mkdir(parents=True)
+            other = rehearse_kv.scope_for("t2", Path(root) / "other")
+            foreign_storage = (other.work / "fixture" / "cells" / "case-1"
+                               / "node-0" / "storage")
+            (foreign_storage / "wal").mkdir(parents=True)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)), \
+                    mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                state, errors, decision = rehearse_kv.settle_previous(
+                    scope, True,
+                    report=lambda: rehearse_kv.teardown_report(configfs, sysfs, scope),
+                    plan=lambda: rehearse_kv.cleanup_plan(configfs, sysfs, scope))
+            self.assertEqual((errors, decision), ([], "clear"))
+            self.assertTrue(state["empty"])
+            self.assertFalse(storage.exists())
+            self.assertFalse((configfs / "hosts" / commission).exists())
+            self.assertTrue(foreign_storage.is_dir())
+
+    def test_recorded_hosts_outlive_their_subsystem_and_are_removed(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            commission = own_host.replace("-host", "-commission")
+            (configfs / "hosts" / commission).mkdir()
+            (configfs / "subsystems" / own / "allowed_hosts" / commission).symlink_to(
+                configfs / "hosts" / commission)
+            stray = own_host.replace("-host", "-stray")
+            (configfs / "hosts" / stray).mkdir()
+            expected = sorted([commission, own_host])
+            self.assertEqual(rehearse_kv.record_owned_hosts(configfs, scope), expected)
+            record = json.loads((scope.work / rehearse_kv.RECORDED_HOSTS).read_text())
+            self.assertEqual(record["hosts"], expected)
+            # The owner removes its subsystem; only the record proves the host.
+            (configfs / "ports" / "1000" / "subsystems" / own).unlink()
+            shutil.rmtree(configfs / "subsystems" / own)
+            self.assertEqual(rehearse_kv.record_owned_hosts(configfs, scope), expected)
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertFalse(report["empty"])
+            self.assertEqual(report["recorded_hosts"], expected)
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.subsystems, [])
+            self.assertEqual(plan.recorded_hosts, expected)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            for name in (own_host, commission):
+                self.assertFalse((configfs / "hosts" / name).exists())
+            self.assertTrue((configfs / "hosts" / stray).is_dir())
+            self.assertTrue((configfs / "hosts" / foreign_host).is_dir())
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.teardown_report(configfs, sysfs, scope)
+            self.assertTrue(report["empty"])
+
+    def test_a_recorded_host_still_linked_elsewhere_is_kept(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            commission = own_host.replace("-host", "-commission")
+            (configfs / "hosts" / commission).mkdir()
+            ours = configfs / "subsystems" / own / "allowed_hosts" / commission
+            ours.symlink_to(configfs / "hosts" / commission)
+            rehearse_kv.record_owned_hosts(configfs, scope)
+            (configfs / "subsystems" / foreign / "allowed_hosts" / commission).symlink_to(
+                configfs / "hosts" / commission)
+            (configfs / "ports" / "1000" / "subsystems" / own).unlink()
+            ours.unlink()
+            shutil.rmtree(configfs / "subsystems" / own)
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.recorded_hosts, [own_host])
+            self.assertNotIn(commission, plan.hosts)
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            self.assertFalse((configfs / "hosts" / own_host).exists())
+            self.assertTrue((configfs / "hosts" / commission).is_dir())
+
+    def test_owner_storage_outside_the_fixture_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            fixture = scope.work / "fixture"
+            outside = scope.work / "other" / "storage"
+            outside.mkdir(parents=True)
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.remove_owner_storage(fixture, outside)
+            self.assertTrue(outside.is_dir())
+
     def test_controllers_are_admitted_by_owned_nqn_address_and_service(self):
         with tempfile.TemporaryDirectory() as root:
             scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
