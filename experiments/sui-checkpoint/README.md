@@ -637,8 +637,8 @@ mode remain Unsupported/errors. No HA, failover or unbounded-epoch claim is made
 `SUI_SHARDED_WAL_CONFIG` names the backend of each Tidehunter store. A store
 path in `databases` uses the distributed backend. A store path that matches a
 pattern in `local_paths` uses native Tidehunter on the node's own disk. The name
-is the exact path relative to `root`. A store path in both lists, or in neither
-list, fails the load.
+is the exact path relative to `root`. A store path in both lists fails the
+load. A store path in neither list fails its open.
 
 A `local_paths` pattern uses `*` for zero or more characters. One `*` never
 matches `/`.
