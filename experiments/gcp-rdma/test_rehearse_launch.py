@@ -350,6 +350,76 @@ class SystemdShimTests(unittest.TestCase):
         self.assertIn('refuses host', result.stderr)
 
 
+class SiteCustomizeGuardTests(unittest.TestCase):
+    """The guest guard must terminate, not raise, and must block egress."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix='rehearse-guard-'))
+        self.addCleanup(shutil.rmtree, self.directory)
+        identity = self.directory / 'identity.json'
+        identity.write_text(json.dumps({
+            'index': 0, 'name': 'bench-' + 'a' * 16 + '-0', 'id': '9100',
+            'zone': 'us-central1-a', 'internal_ip': '10.128.0.10',
+            'rdma_ip': '10.129.0.10', 'project_id': 'mysten-research',
+            'project_number': '514867804006',
+            'bucket': 'mysten-research-bench-artifacts',
+            'service_account': 'bench-guest@mysten-research.iam.gserviceaccount.com',
+            'machine_type': 'z4m-highmem-16', 'rdma_device': 'none',
+            'nvmet_srcversion': 'X', 'nvmet_build_id': '00',
+            'metadata_ip': '127.0.0.60', 'host_observation_root': str(self.directory),
+            'host_mnt_root': str(self.directory), 'host_data_root': str(self.directory),
+            'owner_nonce': 'abc', 'run_id': 'bench-' + 'a' * 16,
+            'source_sha256': 'c' * 64, 'deadline_utc': '2030-01-01T00:00:00Z'}))
+        self.environment = dict(
+            os.environ, PYTHONPATH=str(ROOT / 'rehearsal-harness'),
+            TIDEHUNTER_REHEARSAL='1',
+            TIDEHUNTER_REHEARSAL_SOURCE=str(ROOT),
+            TIDEHUNTER_REHEARSAL_GUEST=str(identity),
+            TIDEHUNTER_REHEARSAL_API='http://127.0.0.1:9',
+            TIDEHUNTER_REHEARSAL_STORE='http://127.0.0.1:9',
+            PYTHONDONTWRITEBYTECODE='1')
+
+    def run_python(self, code, environment=None):
+        return subprocess.run([sys.executable, '-c', code], cwd=self.directory,
+                              env=environment or self.environment,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_valid_environment_loads_the_patches(self):
+        result = self.run_python('print("patched")')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'patched')
+
+    def test_a_missing_endpoint_terminates_the_process(self):
+        environment = dict(self.environment)
+        environment.pop('TIDEHUNTER_REHEARSAL_API')
+        result = self.run_python('print("should not run")', environment)
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertNotIn('should not run', result.stdout)
+        self.assertIn('rehearsal API or store endpoint is not set', result.stderr)
+
+    def test_https_egress_is_blocked(self):
+        result = self.run_python(
+            'import urllib.request\n'
+            'urllib.request.urlopen("https://example.com", timeout=1)')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('rehearsal egress blocked', result.stderr)
+
+    def test_public_http_egress_is_blocked(self):
+        result = self.run_python(
+            'import urllib.request\n'
+            'urllib.request.urlopen("http://93.184.216.34/", timeout=1)')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('rehearsal egress blocked', result.stderr)
+
+    def test_loopback_http_is_not_egress_blocked(self):
+        result = self.run_python(
+            'import urllib.request\n'
+            'urllib.request.urlopen("http://127.0.0.1:9/", timeout=1)')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('rehearsal egress blocked', result.stderr)
+        self.assertIn('Connection refused', result.stderr)
+
+
 class LaunchPlanTests(unittest.TestCase):
     def test_scope_covers_both_transports(self):
         scope = rehearse_launch.LaunchScope(

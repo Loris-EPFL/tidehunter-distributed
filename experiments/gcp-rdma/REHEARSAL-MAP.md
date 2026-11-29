@@ -265,8 +265,14 @@ Changes to production modules are narrow seams:
   sealed package artifacts. The S1 seal antedates the routing seam, so binding
   the guest to the sealed copies would send real Compute requests with a fake
   token. `sitecustomize` therefore fails closed: after installing the patches
-  it requires the imported `gcp_api` to expose `rehearsal_api`, and both
-  endpoints to be set, or the process aborts before any request.
+  it requires the imported `gcp_api` to expose `rehearsal_api` and both
+  endpoints to be set, and on any failure it terminates the process with
+  `os._exit(97)` (a raised `RuntimeError` is swallowed by CPython's site
+  machinery and would not stop the process). It also blocks egress in every
+  patched Python process: `OpenerDirector.open` refuses any scheme other than
+  `http` to loopback, a private address, `localhost` or
+  `metadata.google.internal`. Negative tests cover the hard exit, blocked
+  HTTPS, blocked public HTTP and permitted loopback.
 - Rehearsal-only substitutions the one-host real path needs: the fake fleet's
   admitted addresses are RFC1918 (`10.128.0.x`/`10.129.0.x`) for the native
   campaign because `cloud_layout.validate_fleet` refuses a physical fleet on
