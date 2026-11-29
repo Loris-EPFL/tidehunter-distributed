@@ -742,6 +742,33 @@ def fixture_decision(report, cleanup_errors, keep):
     return "clear" if may_clear(report, cleanup_errors) else "retain"
 
 
+def dirty_action(report, clean_previous):
+    if report.get("empty"):
+        return "proceed"
+    return "clean" if clean_previous else "refuse"
+
+
+def settle_previous(scope, clean_previous, *, interfaces=(), report=None,
+                    plan=None, cleanup=None):
+    """Inspect a previous run before touching it; cleanup is opt-in."""
+    report = report or (lambda: teardown_report(
+        NVMET, Path("/sys/class/nvme"), scope, interfaces=interfaces))
+    plan = plan or (lambda: cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
+    cleanup = cleanup or apply_cleanup
+    current = report()
+    action = dirty_action(current, clean_previous)
+    if action == "refuse":
+        return current, [], "refuse"
+    errors = []
+    if action == "clean":
+        try:
+            errors = cleanup(plan())
+        except Exception as error:
+            errors = [type(error).__name__ + ": " + str(error)]
+        current = report()
+    return current, errors, fixture_decision(current, errors, False)
+
+
 def create_dummy_interface(scope):
     """Create the scoped dummy link and its six /32 addresses."""
     if interface_present(scope.interface):
@@ -1604,6 +1631,8 @@ def main(argv=None):
                         help="the sealed source digest; defaults to the git tree manifest")
     parser.add_argument("--source-revision", default=None,
                         help="internal: revision resolved on the host")
+    parser.add_argument("--clean-previous", action="store_true",
+                        help="clean a previous run's scoped state after operator quiescence")
     parser.add_argument("--inside-driver", action="store_true",
                         help="internal: run the matrix inside the privileged driver container")
     parser.add_argument("--driver-image", default=None,
@@ -1734,22 +1763,18 @@ def run_rehearsal(args, scope, spec, cells):
     fixture = work / "fixture"
     store_dir = work / "store"
     engine = Path(ENGINE).resolve(strict=True)
-    previous = teardown_report(
-        NVMET, Path("/sys/class/nvme"), scope,
+    previous, previous_errors, previous_decision = settle_previous(
+        scope, args.clean_previous,
         interfaces=([scope.interface] if interface_present(scope.interface) else ()))
-    previous_errors = []
-    if not previous["empty"]:
-        try:
-            previous_errors = apply_cleanup(cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
-        except Exception as error:
-            previous_errors = [type(error).__name__ + ": " + str(error)]
-        previous = teardown_report(
-            NVMET, Path("/sys/class/nvme"), scope,
-            interfaces=([scope.interface] if interface_present(scope.interface) else ()))
-    if fixture_decision(previous, previous_errors, False) != "clear":
-        raise RehearsalError("previous rehearsal state is not clean; evidence retained at "
-                             + str(work) + ": " + json.dumps(
-                                 {"report": previous, "errors": previous_errors}, sort_keys=True))
+    if previous_decision != "clear":
+        print("previous rehearsal state retained: " + json.dumps(previous, sort_keys=True),
+              file=sys.stderr, flush=True)
+        raise RehearsalError(
+            ("previous rehearsal state is not clean; evidence retained at " + str(work)
+             + ". Inspect it, stop any leftover object, then rerun with --clean-previous.")
+            if previous_decision == "retain" else
+            ("previous rehearsal state is not clean; evidence retained at " + str(work)
+             + ". Rerun with --clean-previous after confirming nothing is active."))
     for path in (fixture, store_dir):
         if path.exists():
             shutil.rmtree(path)
