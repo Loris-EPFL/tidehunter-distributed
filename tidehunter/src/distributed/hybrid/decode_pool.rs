@@ -12,6 +12,16 @@
 //! batch and waits for that batch anyway, so waiting here is backpressure, not
 //! a lost wake-up.
 //!
+//! Bounds: each worker queue holds the chunks of two full-width batches
+//! ([`QUEUED_BATCHES_PER_POOL_SIZE`] times the pool size in chunks), and a full
+//! queue blocks its producer (`Wait`). The queues bound queued work, not the
+//! number of live batches: a wide batch can keep chunks queued at one worker
+//! after another worker took its chunk, so one-member batches can take the
+//! freed slots. Live batches are bounded by concurrent callers instead, because
+//! every pooled batch belongs to a caller that blocks until that batch
+//! completes, and their frames are already charged to the pending-read byte
+//! budget, so the pool holds no memory that budget does not cover.
+//!
 //! A batch is split into at most one contiguous chunk per worker. A chunk
 //! writes only its own range, and the caller concatenates the chunks in order,
 //! so results publish in slot order whatever the completion order is. A chunk
@@ -46,12 +56,10 @@ const POOL_MIN_PAYLOAD_BYTES: usize = 64 * 1024;
 /// thread cost predictable.
 const MAX_WORKERS: usize = 4;
 
-/// Batches the input queue holds per unit of pool size: `2 * workers` batches.
-///
-/// Each worker's chunk queue holds that many chunks. Every batch places its
-/// first chunk in the first worker's queue, so that one queue bounds the whole
-/// pool's queued batches; a full-width batch places one chunk in every worker
-/// queue, so each worker queues two of them.
+/// Chunks one worker queue holds per unit of pool size: `2 * workers`, the
+/// chunks of two full-width batches. This bounds queued work, not the number of
+/// live batches (see the module docs); a full queue blocks the producer
+/// (`Wait`).
 const QUEUED_BATCHES_PER_POOL_SIZE: usize = 2;
 
 /// One member to decode: the index key, the position that must match it, and
@@ -79,12 +87,12 @@ pub(super) fn worth_pooling(members: usize, payload_bytes: usize) -> bool {
 
 /// The fixed pool. Dropping it closes every queue and joins every worker.
 pub(super) struct DecodePool {
-    /// One bounded queue per worker, in worker order. Capacity is
-    /// `QUEUED_BATCHES_PER_POOL_SIZE * workers` chunks; a full queue blocks the
-    /// producer (`Wait`), because the producer is the caller of the batch and
-    /// waits for that batch anyway. Clearing this vector on drop ends every
-    /// worker loop. Empty when no worker could be spawned; the owner then
-    /// decodes inline.
+    /// One bounded queue per worker, in worker order. Per-worker capacity is
+    /// two full-width batches (`QUEUED_BATCHES_PER_POOL_SIZE * workers`
+    /// chunks); a full queue blocks the producer (`Wait`), because the producer
+    /// is the caller of the batch and waits for that batch anyway. Clearing
+    /// this vector on drop ends every worker loop. Empty when no worker could be
+    /// spawned; the owner then decodes inline.
     senders: Vec<mpsc::SyncSender<Chunk>>,
     workers: Vec<JoinHandle<()>>,
     /// Test-only hold on the worker loop, so a test can fill the queue and
