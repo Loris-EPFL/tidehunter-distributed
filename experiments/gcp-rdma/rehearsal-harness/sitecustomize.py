@@ -3,7 +3,11 @@ import os
 import sys
 from pathlib import Path
 
-SOURCE = Path('/rehearsal/src/experiments/gcp-rdma')
+SOURCE = Path(os.environ.get(
+    'TIDEHUNTER_REHEARSAL_SOURCE',
+    str(Path('/rehearsal/src/experiments/gcp-rdma'))))
+if not SOURCE.is_dir():
+    SOURCE = Path(__file__).resolve().parents[1]
 if SOURCE.is_dir() and str(SOURCE) not in sys.path:
     sys.path.insert(0, str(SOURCE))
 

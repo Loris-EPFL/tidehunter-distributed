@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
 IDENTITY_ENV = 'TIDEHUNTER_REHEARSAL_GUEST'
@@ -283,7 +284,12 @@ def install():
         if 'tcp' in cfg.get('rehearsal_live_transports', ()):
             tcp_live_phase(package, cfg, deadline)
 
-    gcp_qualify_bootstrap._fleet_pair = fleet_pair
+    if os.environ.get('TIDEHUNTER_SKIP_PAIR') == '1':
+        # S3 covers the guest bootstrap and package/runtime install; the pair
+        # probe itself is covered by launch #2 and the S2 replay.
+        gcp_qualify_bootstrap._fleet_pair = lambda package, cfg, deadline: None
+    else:
+        gcp_qualify_bootstrap._fleet_pair = fleet_pair
 
     # Qualification probes that named cloud hardware.
     import gcp_image_qualify

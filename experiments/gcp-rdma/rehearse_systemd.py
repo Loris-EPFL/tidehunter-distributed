@@ -140,6 +140,13 @@ def run_unit(argv):
             os.dup2(devnull.fileno(), 0)
             os.dup2(stdout.fileno(), 1)
             os.dup2(stderr.fileno(), 2)
+            import resource
+            if 'LimitNOFILE' in properties:
+                limit = int(properties['LimitNOFILE'])
+                resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
+            if properties.get('LimitMEMLOCK') == 'infinity':
+                resource.setrlimit(resource.RLIMIT_MEMLOCK,
+                                   (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
             process = subprocess.Popen(command, cwd=cwd, env=child_env,
                                        stdin=subprocess.DEVNULL, stdout=stdout,
                                        stderr=stderr, start_new_session=True)

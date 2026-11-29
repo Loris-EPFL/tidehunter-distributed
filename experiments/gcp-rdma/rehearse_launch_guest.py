@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 
-SRC = Path('/rehearsal/src')
+SRC = Path(__file__).resolve().parents[2]
 for relative in ('', 'experiments/gcp-rdma', 'experiments/kv-comparison',
                  'experiments/sui-checkpoint'):
     sys.path.insert(0, str(SRC / relative) if relative else str(SRC))
@@ -110,6 +110,7 @@ def recorded_poweroff(reason):
 
 
 def main():
+    os.environ['PATH'] = gcp_runtime.GUEST_PATH
     api, store = store_client()
     deadline = gcp_runtime._deadline(identity['deadline_utc'])
     root = Path('/mnt/tidehunter') / identity['run_id']

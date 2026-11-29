@@ -337,6 +337,52 @@ class LaunchPlanTests(unittest.TestCase):
         self.assertIn('no kernel module', document['root_note'])
 
 
+class StageReceiptTests(unittest.TestCase):
+    def test_receipts_reuse_only_unchanged_inputs(self):
+        import tempfile
+        import rehearse_stages
+        with tempfile.TemporaryDirectory() as directory:
+            receipts = rehearse_stages.Receipts(Path(directory) / 'receipts.json')
+            first = rehearse_stages.digest({'a': 1})
+            changed = rehearse_stages.digest({'a': 2})
+            self.assertFalse(receipts.passed('S1', first))
+            receipts.record('S1', first, 'passed', {'x': 1})
+            self.assertTrue(receipts.passed('S1', first))
+            self.assertFalse(receipts.passed('S1', changed))
+            receipts.record('S2', first, 'failed', error='boom')
+            self.assertFalse(receipts.passed('S2', first))
+
+    def test_run_reuses_passed_and_stops_on_failure(self):
+        import tempfile
+        import rehearse_stages
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            args = type('Args', (), {'work': Path(directory), 'from_stage': None,
+                                     'only': None, 'dry_run': False, 'force': False})()
+            inputs = lambda stage: {'stage': stage, 'v': 1}
+
+            def ok(_digest):
+                calls.append('S1')
+                return {'ok': True}
+
+            def fail(_digest):
+                calls.append('S2')
+                raise rehearse_stages.StageFailure('S2', 'expected')
+
+            self.assertEqual(rehearse_stages.run(
+                args, inputs=inputs,
+                handlers={'S1': ok, 'S2': fail, 'S3': ok}), 1)
+            self.assertEqual(calls, ['S1', 'S2'])
+            # Re-running with the same inputs reuses S1 and fails S2 again,
+            # without rerunning S1.
+            calls.clear()
+            args.from_stage = 'S1'
+            self.assertEqual(rehearse_stages.run(
+                args, inputs=inputs,
+                handlers={'S1': ok, 'S2': fail, 'S3': ok}), 1)
+            self.assertEqual(calls, ['S2'])
+
+
 class SealToolingTests(unittest.TestCase):
     def test_tracked_seal_is_present(self):
         self.assertTrue((ROOT / 'seal' / 'seal.sh').is_file())

@@ -75,6 +75,55 @@ seal at that commit, fake metadata/control plane, six isolated guests, real
 `manual_campaign.run` through the 68-cell matrix, export, fleet delete and
 scoped teardown.
 
+## Staged, resumable plan
+
+`--staged` runs risk-ordered stages, stops at the first failure, and writes a
+receipt per stage (inputs digest + outputs) to `<work>/stage-receipts.json`.
+A rerun reuses a passed stage only while its inputs digest is unchanged;
+`--from <stage>` resumes, `--only <stage>` runs one stage, `--force` reruns a
+passed stage, and `--dry-run` prints the plan with the reuse decision.
+
+| Stage | Content | Kernel lock |
+|---|---|---|
+| S1 | seal all three campaigns; `admit_package(..., 'full')`; package/runtime inventory (`valkey-server`, Valkey RDMA linkage, `kv-research`, libs, `ib_read_lat`, `fio`) | no (build under `/tmp/th-cargo.lock`, 10g) |
+| S2 | replay launch #2 pair diagnostics through `_admit_live_pair` and the PR #191 `prepared_live_client` binding; report reused vs re-derived fields | no |
+| S3 | six real guest bootstraps in 2g containers with the fakes, package unpack, runtime install, pair probe skipped, receipt mint/admit against the S1 package | no |
+| S4 | live qualification per owner, both tiers, real nvmet with the rehearse_kv per-owner port scheme | yes |
+| S5 | risk-ordered cells: one per distinct shape/canary first, then the rest | yes |
+| S6 | export, checkpoint uploads, delete, empty teardown | yes |
+| N1 | solo native bootstrap, receipt from S3 | no |
+| N2 | risk-ordered native cells (64 KiB write-concurrent + cold-os-large first) | yes |
+| N3 | native export and teardown | no |
+
+S4-S6/N2 take `/var/lib/th-reh/.kv-rehearsal.lock` and refuse a non-empty
+target before starting. S1-S3 do not take the kernel lock.
+
+Current findings (run against dcf14765):
+
+- **S1 PASSED.** Seal at dcf built all three campaign roots; full-profile gate
+  admitted the Valkey RDMA runtime; package manifest
+  `06d8d1dc1191671568ab55b6a49d70fd401216d2e42d55dd2f1c61958ce1711f`.
+  `valkey-server`, `valkey-cli`, `valkey-benchmark`, `kv-research`,
+  `runtime/valkey-rdma.json` and the sealed libfabric are present; the launch
+  image provides `ib_read_lat`, `ib_send_lat`, `fio`, `nvme` and `rdma`.
+- **S2 FAILED as expected.** Launch #2 evidence
+  (`bench-328ca80343ce475f`) predates PR #191 and contains no
+  `prepared_live_client`; `_admit_live_pair` refuses with
+  `prepared live owner identity missing or altered`. Reused fields: instance
+  ids, RDMA addresses, owner launch/receipt, live proof and counters. Not
+  re-derivable: the owner's prepared live client; it must be published by a
+  new qualification guest. S2 cannot be made to pass by re-hashing evidence.
+- **S3 bootstrap PASSED; receipt FAILED.** Six 2g guests ran the real gate,
+  package unpack, preparation/bake, runtime install and worker-ready with the
+  pair probe skipped. Receipt admission then failed because launch #2 evidence
+  binds package `cc22f7d6...` while S1 sealed `06d8d1dc...`; a new seal needs a
+  new pair qualification. S3 records `bootstrap: true` plus both package
+  digests.
+
+Consequence: S4 is blocked until a new pair qualification publishes
+`prepared_live_client` and binds the S1 package. The staged harness stops at S2
+in the ordered run; `--only S3` was run separately to exercise the bootstrap.
+
 ## Cloud boundary and fakes
 
 | Cloud surface | Production caller | Rehearsal answer | Static gate |

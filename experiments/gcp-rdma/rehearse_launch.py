@@ -273,6 +273,13 @@ def parse_args(argv):
     parser.add_argument('--engine', type=Path, default=None)
     parser.add_argument('--campaign', choices=('five-owner', 'native-twin'),
                         default='five-owner')
+    parser.add_argument('--staged', action='store_true',
+                        help='run the risk-ordered resumable stage plan')
+    parser.add_argument('--from', dest='from_stage', default=None)
+    parser.add_argument('--only', default=None)
+    parser.add_argument('--force', action='store_true')
+    parser.add_argument('--evidence', type=Path, default=None,
+                        help='launch #2 diagnostic directory for S2')
     parser.add_argument('--image-receipt', type=Path, default=None,
                         help='five-owner rehearsal output tree carrying pair diagnostics')
     parser.add_argument('--rdma-device', default='rxe0')
@@ -288,6 +295,8 @@ def parse_args(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
+    if args.staged or args.from_stage or args.only:
+        return staged(args)
     if args.dry_run and not args.inside:
         # Dry run stays on the host: no kernel object, no container.
         args.tag = sanitize_tag(args.tag or 'dryrun')
@@ -897,6 +906,7 @@ class GuestStarter:
         self.peaks = {}
         self.oom = []
         self.names = []
+        self.extra_env = {}
 
     def _container_id(self, name):
         return docker('inspect', '-f', '{{.Id}}', name, check=False).stdout.strip()
@@ -995,6 +1005,10 @@ class GuestStarter:
                    '-e', 'TIDEHUNTER_REHEARSAL_API=' + os.environ['TIDEHUNTER_REHEARSAL_API'],
                    '-e', 'TIDEHUNTER_REHEARSAL_UNITS=/run/tidehunter-rehearsal-units',
                    '-e', 'PYTHONPATH=/rehearsal/harness',
+                   '-e', 'TIDEHUNTER_REHEARSAL_SOURCE='
+                   + str(Path(self.engine) / 'experiments' / 'gcp-rdma'),
+                   *[item for key, value in self.extra_env.items()
+                     for item in ('-e', key + '=' + value)],
                    self.args.image,
                    '/opt/tidehunter-python/bin/python3',
                    str(Path(self.engine) / 'experiments/gcp-rdma/rehearse_launch_guest.py')]
@@ -1205,6 +1219,350 @@ def static_gates(work, seal, engine, args, *, live):
     gate('gate_rdma_cm_listener', rdma_cm_listener)
     gate('gate_monitoring_images', images)
     return gates
+
+# ---------------------------------------------------------------------------
+# Staged rehearsal (S1-S6, N1-N3).
+# ---------------------------------------------------------------------------
+
+EVIDENCE_DEFAULT = Path('/home/hybr1d/Desktop/PDM/TideHunter/checkpoint-work/'
+                        'cluster-campaign-2026-11-25/five-owner-2026-11-30b/evidence')
+
+
+def _stage_work(args):
+    work = Path(args.work).resolve()
+    engine = Path(args.engine or work / 'engine').resolve()
+    seal = Path(args.seal or work / 'S1' / 'seal').resolve()
+    revision = args.revision or git('rev-parse', 'HEAD', cwd=engine)
+    return work, engine, seal, revision
+
+
+def stage_inputs(args, work, engine, seal, revision):
+    import manual_campaign
+
+    def value(stage):
+        base = {'stage': stage, 'revision': revision}
+        if stage == 'S1':
+            base.update(seal_script=sha256_file(HERE / 'seal' / 'seal.sh'),
+                        image=args.image)
+            for path, key in ((args.nvmet_fix, 'nvmet_fix'),
+                              (args.wheels, 'wheels')):
+                if path is not None and Path(path).exists():
+                    base[key] = (sha256_file(Path(path) / 'nvmet.ko')
+                                 if Path(path).is_dir() and (Path(path) / 'nvmet.ko').exists()
+                                 else sorted(p.name for p in Path(path).iterdir())
+                                 if Path(path).is_dir() else sha256_file(path))
+        elif stage == 'S2':
+            evidence = Path(args.evidence or EVIDENCE_DEFAULT)
+            files = sorted(evidence.glob('*-diagnostic.json'))
+            base.update(evidence_dir=str(evidence),
+                        diagnostics=[sha256_file(path) for path in files])
+            if (seal / 'package-receipt.json').exists():
+                base['package_manifest'] = json.loads(
+                    (seal / 'package-receipt.json').read_text())['manifest_sha256']
+        elif stage == 'S3':
+            base.update(evidence_dir=str(Path(args.evidence or EVIDENCE_DEFAULT)),
+                        package_manifest=(json.loads(
+                            (seal / 'package-receipt.json').read_text())['manifest_sha256']
+                            if (seal / 'package-receipt.json').exists() else None))
+        elif stage == 'N1':
+            base['native_spec'] = manual_campaign._digest(
+                manual_campaign._json(manual_campaign.native_twin_spec()))
+        return base
+    return value
+
+
+def stage_s1(args, work, engine, seal, revision):
+    import gcp_image_qualify
+    import cloud_package
+    seal_dir = work / 'S1' / 'seal'
+    if not (seal_dir / 'package-receipt.json').exists():
+        old = (args.package, args.work)
+        args.package, args.work = seal_dir, work / 'S1'
+        try:
+            seal_dir = seal_package(args, engine, revision)
+        finally:
+            args.package, args.work = old
+    receipt = json.loads((seal_dir / 'package-receipt.json').read_text())
+    if receipt.get('source_revision') != revision:
+        raise RehearsalError('seal revision differs from the staged revision')
+    package = seal_dir / 'package'
+    manifest = json.loads((package / 'manifest.json').read_text())
+    gcp_image_qualify.admit_package(manifest, {}, 'full')
+    gate = json.loads((seal_dir / 'full-profile-gate.json').read_text())
+    if gate.get('admit_package_full') != 'pass' or 'valkey-rdma' not in gate.get('features', []):
+        raise RehearsalError('full-profile gate did not admit the Valkey RDMA runtime')
+    files = manifest.get('files', {})
+    required = ('runtime/bin/kv-research', 'runtime/bin/valkey-server',
+                'runtime/bin/valkey-cli', 'runtime/bin/valkey-benchmark',
+                'runtime/valkey-rdma.json')
+    missing = [name for name in required if name not in files]
+    if missing:
+        raise RehearsalError('sealed package lacks required runtime files: '
+                             + ', '.join(missing))
+    valkey = json.loads((package / 'runtime/valkey-rdma.json').read_text())
+    artifacts = valkey.get('artifacts', {})
+    if not isinstance(artifacts, dict) or any(
+            'src/' + name not in artifacts for name in
+            ('valkey-server', 'valkey-cli', 'valkey-benchmark')):
+        raise RehearsalError('sealed Valkey RDMA runtime inventory is incomplete')
+    fabric = seal_dir / 'fabric' / 'lib' / 'libfabric.so.1'
+    if not fabric.is_file():
+        raise RehearsalError('sealed libfabric is absent')
+    ensure_image(HERE.parents[1], args.image)
+    tools = run(['docker', 'run', '--rm', '--network', 'none',
+                 '--memory', NODE_MEMORY, '--memory-swap', NODE_MEMORY,
+                 args.image, 'sh', '-c',
+                 'command -v ib_read_lat ib_send_lat fio nvme rdma'],
+                timeout=120)
+    inventory = {'manifest_sha256': receipt['manifest_sha256'],
+                 'features': manifest['features'],
+                 'required_files': {name: files[name]['sha256'] for name in required},
+                 'valkey_linkage': sorted(artifacts),
+                 'gate_runtime': gate.get('runtime'),
+                 'fabric_sha256': sha256_file(fabric),
+                 'tools': tools.stdout.split()}
+    (work / 'S1' / 'inventory.json').write_text(
+        json.dumps(inventory, indent=2, sort_keys=True) + '\n')
+    return {'seal': str(seal_dir), 'package_manifest': receipt['manifest_sha256'],
+            'inventory': str(work / 'S1' / 'inventory.json')}
+
+
+def _load_evidence(args):
+    evidence = Path(args.evidence or EVIDENCE_DEFAULT)
+    files = sorted(evidence.glob('*-diagnostic.json'))
+    if len(files) != 2:
+        raise RehearsalError('S2 needs two launch #2 diagnostics under ' + str(evidence))
+    return evidence, [json.loads(path.read_text()) for path in files]
+
+
+def stage_s2(args, work, engine, seal, revision):
+    import manual_campaign
+    evidence, records = _load_evidence(args)
+    run = 'bench-' + files_run(evidence)
+    ordered = records
+    owner = ordered[1]
+    launch = owner.get('live_nvmeof', {}).get('rdma', {}).get('native', {}).get('owner_launch', {})
+    listen = launch.get('listen', '10.128.0.1:9400')
+    hosts = [
+        {'name': run + '-0', 'id': str(ordered[0]['instance_id']),
+         'zone': ordered[0]['zone'], 'internal_ip': listen.rsplit(':', 1)[0],
+         'rdma_ip': ordered[0]['local_rdma']},
+        {'name': run + '-1', 'id': str(ordered[1]['instance_id']),
+         'zone': ordered[1]['zone'], 'internal_ip': listen.rsplit(':', 1)[0],
+         'rdma_ip': ordered[1]['local_rdma']},
+    ]
+    reused = ['instance_id', 'peer_instance_id', 'local_rdma', 'peer', 'owner_launch',
+              'owner_receipt', 'live_nvmeof proof/counters', 'target_reuse']
+    rederived = ['package manifest/runtime binding is not part of _admit_live_pair',
+                 'image identity is not part of _admit_live_pair']
+    report = {'evidence': str(evidence), 'hosts': hosts, 'reused': reused,
+              're_derived': rederived, 'package_manifest': None}
+    if (seal / 'package-receipt.json').exists():
+        report['package_manifest'] = json.loads(
+            (seal / 'package-receipt.json').read_text())['manifest_sha256']
+    (work / 'S2' / 'report.json').parent.mkdir(parents=True, exist_ok=True)
+    (work / 'S2' / 'report.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+    try:
+        manual_campaign._admit_live_pair(records, hosts,
+                                         manual_campaign.two_tier_spec(), 'irdma0', run)
+    except Exception as error:
+        raise RehearsalError('launch #2 evidence cannot pass current live admission: '
+                             + type(error).__name__ + ': ' + str(error)) from error
+    return {'report': str(work / 'S2' / 'report.json'), 'admitted': True}
+
+
+def files_run(evidence):
+    name = sorted(Path(evidence).glob('*-diagnostic.json'))[0].name
+    return name.split('-diagnostic')[0].rsplit('-', 1)[0].removeprefix('bench-')
+
+
+def _wait_object(store, key, deadline):
+    import gcp_api
+    import time
+    while time.time() < deadline:
+        try:
+            meta = store.head(key)
+            return json.loads(store.get(key, generation=meta['generation'],
+                                        max_bytes=4 * 1024 * 1024))
+        except gcp_api.ApiError as error:
+            if error.status != 404:
+                raise
+            time.sleep(1)
+    raise RehearsalError('stage object not published before deadline: ' + key)
+
+
+def stage_s3(args, work, engine, seal, revision):
+    """Six real guest bootstraps with the pair probe skipped."""
+    import gcp_api
+    import rehearse_fakes
+    import rehearse_store
+    import mailbox_exec
+    import uuid
+    import time
+    import manual_campaign
+    seal_dir = work / 'S1' / 'seal'
+    receipt = json.loads((seal_dir / 'package-receipt.json').read_text())
+    ensure_image(HERE.parents[1], args.image)
+    run = 'bench-' + uuid.uuid4().hex[:16]
+    deadline = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 7200))
+    hosts = [{'index': i, 'role': 'coordinator' if i == 0 else 'owner',
+              'name': run + '-' + str(i), 'id': str(9100 + i), 'zone': ZONE,
+              'internal_ip': f'198.18.0.{10 + i}', 'rdma_ip': f'198.19.0.{10 + i}'}
+             for i in range(6)]
+    spec = manual_campaign.two_tier_spec()
+    server = control = metadata = None
+    guests = None
+    try:
+        server = rehearse_store.Server(work / 'S3' / 'store', BUCKET,
+                                       host='127.0.0.1', port=0)
+        server.__enter__()
+        os.environ[gcp_api.REHEARSAL_ENDPOINT] = f'http://127.0.0.1:{server.port}'
+        os.environ['TIDEHUNTER_REHEARSAL_STORE'] = os.environ[gcp_api.REHEARSAL_ENDPOINT]
+        shim = rehearse_fakes.gcloud_shim(work / 'S3' / 'bin')
+        os.environ['PATH'] = str(shim) + ':' + os.environ['PATH']
+        store = gcp_api.GoogleApi(PROJECT, token_provider=lambda: 'rehearsal',
+                                  endpoint=os.environ['TIDEHUNTER_REHEARSAL_STORE']).objects(BUCKET)
+        evidence, records = _load_evidence(args)
+        pair = [{'name': run + '-0', 'id': str(records[0]['instance_id']),
+                 'zone': records[0]['zone'], 'internal_ip': '10.128.0.1',
+                 'rdma_ip': records[0]['local_rdma']},
+                {'name': run + '-1', 'id': str(records[1]['instance_id']),
+                 'zone': records[1]['zone'], 'internal_ip': '10.128.0.2',
+                 'rdma_ip': records[1]['local_rdma']}]
+        receipt_ref = {'bucket': BUCKET,
+                       'object': 'runs/' + run + '/qualification/image-receipt.json',
+                       'generation': '1', 'sha256': '0' * 64}
+        config = {'project_id': PROJECT, 'project_number': '514867804006',
+                  'bucket': BUCKET, 'service_account': SERVICE_ACCOUNT,
+                  'machine_type': MACHINE_TYPE, 'idle_stop_seconds': 1800,
+                  'image': f'projects/{PROJECT}/global/images/bench-img-rehearsal',
+                  'image_qualification': receipt_ref,
+                  'live_qualification': {
+                      'image': f'projects/{PROJECT}/global/images/bench-img-rehearsal',
+                      'image_qualification': receipt_ref, 'pair_hosts': pair,
+                      'rdma_device': 'irdma0', 'service_account': SERVICE_ACCOUNT}}
+        state = {'run_id': run, 'campaign': 'rehearsal', 'role': 'campaign',
+                 'source_sha256': receipt['source_sha256'], 'deadline': deadline,
+                 'host_count': 6, 'bucket': BUCKET, 'owner_nonce': uuid.uuid4().hex,
+                 'instances': [{'name': host['name'], 'fleet': host} for host in hosts],
+                 'workers_released': []}
+        import prepare
+        prepare.ROOT = Path(engine)
+        prepare.cloud_package.ROOT = Path(engine)
+        entries = []
+        for item in sealed_wheels(seal_dir):
+            key = 'runs/' + run + '/preparation/' + Path(item['path']).name
+            meta = store.upload(key, item['path'],
+                                content_type='application/octet-stream',
+                                if_generation_match=0)
+            entries.append({'path': Path(item['path']).name,
+                            'sha256': item['sha256'], 'object_key': key,
+                            'generation': str(meta['generation'])})
+        store.put('runs/' + run + '/preparation.json',
+                  json.dumps({'wheels': entries}, sort_keys=True).encode(),
+                  content_type='application/json', if_generation_match=0)
+        runtime, _ref = mailbox_exec.publish(store, config, state, seal_dir, revision,
+                                            spec, hosts,
+                                            guest_roots=['/mnt/tidehunter-kv-comparison/rehearsal'])
+        runtime['rehearsal'] = {**local_nvmet(), 'rdma_device': args.rdma_device,
+                                'machine_type': MACHINE_TYPE,
+                                'owner_nonce': state['owner_nonce']}
+        store.put('runs/' + run + '/runtime.json',
+                  gcp_runtime_encode(runtime), content_type='application/json')
+        gate = mailbox_exec.gate_script(BUCKET, state)
+        for host in hosts:
+            mailbox_exec.release(store, state, host, gate)
+        # The guest harness comes from this branch (the staged entrypoint and
+        # site patches); the sealed package is built from the dcf engine.
+        guests = GuestStarter(work / 'S3', work / 'S3' / 'guests',
+                              HERE.parents[1], seal_dir, args)
+        guests.extra_env = {'TIDEHUNTER_SKIP_PAIR': '1'}
+        fake = rehearse_fakes.FakeCloud(start_guest=guests.start,
+                                        stop_guest=guests.stop,
+                                        image=args.image if args.image.startswith('projects/')
+                                        else f'projects/{PROJECT}/global/images/bench-img-rehearsal',
+                                        image_id=IMAGE_ID)
+        fake.create_policy(run + '-placement', '{}', 'us-central1')
+        control = rehearse_fakes.ControlPlane(fake)
+        control.__enter__()
+        os.environ[gcp_api.REHEARSAL_API] = control.endpoint
+        metadata = rehearse_fakes.MetadataFleet([])
+        metadata.__enter__()
+        guests.cloud = fake
+        guests.metadata = metadata
+        for host in hosts:
+            fake.start(index=host['index'], name=host['name'], run_id=run,
+                       source=receipt['source_sha256'], deadline=deadline,
+                       owner_nonce=state['owner_nonce'], startup=gate)
+        for host in hosts:
+            prefix = 'runs/' + run + '/qualification/' + host['name'] + '/'
+            _wait_object(store, prefix + 'preparation.json', time.time() + 1800)
+            _wait_object(store, prefix + 'status.json', time.time() + 1800)
+        # Worker readiness proves the runtime install and the rehearsal nvmet
+        # branch; the pair probe itself was skipped.
+        for host in hosts:
+            _wait_object(store, 'runs/' + run + '/qualification/' + host['name']
+                         + '/worker-ready.json', time.time() + 600)
+        for host in hosts:
+            guests.stop(name=host['name'])
+        # Receipt mint/admit: the launch #2 pair evidence must bind the S1
+        # package. A new seal with another manifest is the expected failure.
+        evidence, records = _load_evidence(args)
+        evidence_manifest = records[0]['outputs']['package']['manifest_sha256']
+        if evidence_manifest != receipt['manifest_sha256']:
+            import rehearse_stages
+            raise rehearse_stages.StageFailure(
+                'S3',
+                'launch #2 pair evidence binds package ' + evidence_manifest
+                + ' but S1 sealed ' + receipt['manifest_sha256']
+                + '; the receipt cannot be admitted against a different package',
+                {'bootstrap': True, 'run': run,
+                 'evidence_package': evidence_manifest,
+                 'sealed_package': receipt['manifest_sha256']})
+        return {'run': run, 'guests': [host['name'] for host in hosts],
+                'pair_skipped': True}
+    finally:
+        if control is not None:
+            control.__exit__(None, None, None)
+        if metadata is not None:
+            metadata.__exit__(None, None, None)
+        if server is not None:
+            server.__exit__(None, None, None)
+
+
+def gcp_runtime_encode(value):
+    import gcp_runtime
+    return gcp_runtime._encode(value)
+
+
+def _kernel_stage(args, stage):
+    import rehearse_kv
+    lock = rehearse_kv.acquire_global_lock(DRIVER_WORK)
+    try:
+        rehearse_kv.require_root_setup(True)
+        raise RehearsalError(stage + ': the kernel live engine is not implemented in '
+                            'this staged port; run this stage only after S3 passes')
+    finally:
+        rehearse_kv.release_global_lock(lock)
+
+
+def staged(args):
+    import rehearse_stages
+    work, engine, seal, revision = _stage_work(args)
+    inputs = stage_inputs(args, work, engine, seal, revision)
+    handlers = {
+        'S1': lambda _d: stage_s1(args, work, engine, seal, revision),
+        'S2': lambda _d: stage_s2(args, work, engine, seal, revision),
+        'S3': lambda _d: stage_s3(args, work, engine, seal, revision),
+        'S4': lambda _d: _kernel_stage(args, 'S4'),
+        'S5': lambda _d: _kernel_stage(args, 'S5'),
+        'S6': lambda _d: _kernel_stage(args, 'S6'),
+        'N1': lambda _d: (_ for _ in ()).throw(RehearsalError(
+            'N1: the solo native bootstrap is not implemented in this staged port')),
+        'N2': lambda _d: _kernel_stage(args, 'N2'),
+        'N3': lambda _d: _kernel_stage(args, 'N3'),
+    }
+    return rehearse_stages.run(args, inputs=inputs, handlers=handlers)
 
 
 if __name__ == '__main__':
