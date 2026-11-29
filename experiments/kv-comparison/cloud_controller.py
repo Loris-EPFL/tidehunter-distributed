@@ -1084,6 +1084,9 @@ def validate_config(config):
     if isinstance(config, dict) and ("local_mode" in config
             or isinstance(config.get("spec"), dict) and "local_mode" in config["spec"]):
         raise SafetyError("local mode is never selectable from a cloud configuration")
+    if (isinstance(config, dict) and isinstance(config.get("spec"), dict)
+            and "rehearsal" in config["spec"]):
+        raise SafetyError("the local rehearsal flag is never selectable from a cloud configuration")
     platform = platform_module(config)
     if platform:
         return platform.validate_runtime(config)

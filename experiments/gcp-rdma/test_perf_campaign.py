@@ -187,11 +187,16 @@ class PreparedAdmissionTest(unittest.TestCase):
         self.assertEqual(len(prep['addresses']), 5)
 
     def test_cloud_refuses_the_rehearsal_flag(self):
-        rehearsal = dict(manual.perf_spec(), backends=['tidehunter_nvme_tcp'], rehearsal=True)
-        with self.assertRaises(ValueError):
-            manual._reviewed_jobs(rehearsal)
-        with self.assertRaises(ValueError):
-            manual.dry_run(rehearsal)
+        for flag in (True, None):
+            rehearsal = dict(manual.perf_spec(), backends=['tidehunter_nvme_tcp'],
+                             rehearsal=flag)
+            with self.assertRaises(ValueError):
+                manual._reviewed_jobs(rehearsal)
+            with self.assertRaises(ValueError):
+                manual.dry_run(rehearsal)
+            with self.assertRaises(controller.SafetyError):
+                # Rejected before the platform or matrix dispatch.
+                controller.validate_config({'spec': {'rehearsal': flag}})
 
     def test_rehearsal_requires_tcp_and_the_reviewed_spec_requires_rdma(self):
         # The flag admits TCP only, and TCP without the flag is refused.
