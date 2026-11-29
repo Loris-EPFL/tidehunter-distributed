@@ -364,6 +364,8 @@ def _assign_case_ids(jobs, legacy, tiers):
             case_id += "-live-nvmeof"
         if job.get("cache") == "on":
             case_id += CACHE_ON_SUFFIX
+        if job.get("read_lanes") is not None:
+            case_id += f"-lanes{job['read_lanes']}"
         if job.get("oracle_presence") == "legacy":
             case_id += "-legacy-presence"
         job["case_id"] = case_id
@@ -881,8 +883,9 @@ def _contract_core_matrix(spec, sources):
                 if backend in TRANSPORTS:
                     job["durability_tier"] = arm
                     job["history_persistence"] = "wal_replay"
-                    # Standard one-caller point-mixed uses RemoteDatabaseConfig's default.
-                    job["read_lanes"] = 2
+                    # No cell here names read lanes, so the engine resolves the
+                    # automatic count instead of a pinned 2.
+                    job.pop("read_lanes", None)
                 elif backend == "native":
                     job["native_durability"] = arm
                 elif arm != "synced":
@@ -890,8 +893,11 @@ def _contract_core_matrix(spec, sources):
                 if backend == "tidehunter_nvme_rdma":
                     job.update(live_settings)
                 route = "-live-nvmeof" if job.get("nvmeof_route") == "live" else ""
+                lanes = job.get("read_lanes")
+                lane_field = ("" if backend not in TRANSPORTS else
+                              "-lanesauto" if lanes is None else f"-lanes{lanes}")
                 job["case_id"] = (f"{len(jobs):04d}-{backend}-{job['value_size']}-{job['profile']}-"
-                                  f"{job['cohort']}-r{job['repeat']}-{arm}{route}")
+                                  f"{job['cohort']}-r{job['repeat']}-{arm}{route}{lane_field}")
                 jobs.append(job)
     if len(jobs) > spec["max_cases"]:
         raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
@@ -922,7 +928,7 @@ NVMEOF_PATH_LIVE_SETTING_KEYS = (*NVMEOF_PATH_REMOTE_SETTING_KEYS, "nvmeof_route
                                 "live_lease_ahead", "live_polled_writes")
 NVMEOF_PATH_OPTIONAL_LIVE_SETTING_KEYS = ("live_leased_write_window", "live_max_inflight_requests",
                                         "coordinator_read_memory_allowance_bytes", "live_leased_sync",
-                                        "live_pin_read_lanes", "live_leased_write_lanes",
+                                        "live_pin_read_lanes",
                                         "live_leased_flush_min_frame_bytes")
 NVMEOF_PATH_SETTING_KEYS = {
     "native": NVMEOF_PATH_NATIVE_SETTING_KEYS,
@@ -2676,9 +2682,6 @@ def admit_live_write_contract(job, backend_info):
         raise ValueError("invalid live_leased_flush_min_frame_bytes")
     if "live_pin_read_lanes" in job and type(job["live_pin_read_lanes"]) is not bool:
         raise ValueError("invalid live_pin_read_lanes")
-    if "live_leased_write_lanes" in job and (
-            type(job["live_leased_write_lanes"]) is not int or not 1 <= job["live_leased_write_lanes"] <= 4):
-        raise ValueError("invalid live_leased_write_lanes")
     configuration = backend_info.get("configuration", {})
     for key in ("live_leased_sync", "live_leased_flush_min_frame_bytes"):
         if key in job and configuration.get(key) != job[key]:

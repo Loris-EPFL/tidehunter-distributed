@@ -161,7 +161,7 @@ class ManualCampaignTest(unittest.TestCase):
         self.assertEqual(len(jobs), 130)
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True,
                          separators=(',', ':')).encode()).hexdigest(),
-                         '4f0d1a53831a162cb6267be34eb04a26917003c89b32143d3e98e6818002c149')
+                         '1b13aa0acdd4504f58c8a85cc59e58de15017bfd0b37688024f90ab006ed5a6d')
         self.assertEqual(Counter(job['backend'] for job in jobs), {
             'native': 26, 'tidehunter_nvme_rdma': 26,
             'valkey_tcp': 17, 'valkey_rdma': 35, 'kvrocks': 26})
@@ -179,7 +179,7 @@ class ManualCampaignTest(unittest.TestCase):
         self.assertEqual(len(jobs), 130)
         digest = lambda value: hashlib.sha256(json.dumps(
             value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        self.assertEqual(digest(jobs), '56d002cee5abe96e771abf0630cf0c4c2508c0f383e454b9e5393a3d6e7c0291')
+        self.assertEqual(digest(jobs), '73ae155b1209545d5b4001fdd5bf1c21b6306dda535d035b40d313d502ec1f95')
         sealed = {**spec, 'reservation_hours': 2, 'hard_deadline_seconds': 7200,
                   'machine_type': 'z4m-highmem-16'}
         self.assertEqual(manual._reviewed_jobs(sealed), jobs)
@@ -2242,7 +2242,7 @@ class ReviewedKvMatrixRegressionTests(unittest.TestCase):
         for spec, count, digest, relies_on_spec_tier in (
                 (manual.REVIEWED_SPEC, 285, 'fecb54b7c9591170ddc490cf8532982b664078e540d28678499a8a9f2797865c', True),
                 # Contract arms name every Tidehunter tier, so it never used the spec default.
-                (manual.REVIEWED_CONTRACT_SPEC, 130, '4f0d1a53831a162cb6267be34eb04a26917003c89b32143d3e98e6818002c149',
+                (manual.REVIEWED_CONTRACT_SPEC, 130, '1b13aa0acdd4504f58c8a85cc59e58de15017bfd0b37688024f90ab006ed5a6d',
                  False)):
             with self.subTest(shapes=spec.get('shapes')):
                 self.assertEqual(spec['durability_tier'], 'synchronous')
