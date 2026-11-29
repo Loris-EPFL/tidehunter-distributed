@@ -654,6 +654,17 @@ change at each epoch, so a static remote document cannot name them.
 | S4 committee | `live/epochs` | RocksDB |
 | S5 consensus | `consensus_db/<N>` | native, one database per epoch |
 
+The consensus store base is the `consensus-config.db-path` of the node YAML. It
+must be **below the policy `root`**, because every name is relative to that
+root. The swarm default puts it at `<config dir>/consensus_db/<key>`, outside
+the validator `db-path`; a validator under Option B sets it to
+`<db-path>/consensus_db`:
+
+```yaml
+consensus-config:
+  db-path: /var/sui/db/consensus_db
+```
+
 Validator example:
 
 ```json
@@ -670,13 +681,74 @@ Validator example:
 The validator keeps the newest three epoch databases. It deletes an older
 epoch database with the native directory drop. A consensus node does not start
 when the epoch store or the consensus store resolves to the distributed
-backend.
+backend, or when either directory is outside `root`.
 
 Gap G4: a distributed store does not use the Sui write options. The write
 acknowledgement tier comes from `live_nvme.leased_durability` in the document,
 so `enable_db_sync_to_disk` has no effect on a distributed store. The first
 campaign uses the `native` tier. Kernel-crash durability for the distributed
 stores needs a later cell (paper section 3.1).
+
+### Bounded checkpoint replay on the Option B placement
+
+The harness writes the policy document. Do not write it by hand. Pass
+`--local-paths` to `run.py`:
+
+```sh
+python3 experiments/sui-checkpoint/run.py \
+  --build <build> --fixture <fixture> --output <output> \
+  --local-paths 'live/store/epoch_*,consensus_db/*' ...
+```
+
+The harness then writes `output/deployment/config.json`. That file is the exact
+`SUI_SHARDED_WAL_CONFIG` of the replay:
+
+```json
+{
+  "root": "<sui db-path>",
+  "local_paths": ["live/store/epoch_*", "consensus_db/*"],
+  "databases": {
+    "live/store/perpetual": { "...": "one complete RemoteDatabaseConfig" },
+    "live/checkpoints": { "...": "one complete RemoteDatabaseConfig" }
+  }
+}
+```
+
+A local namespace gets no `databases` row and no owner process. After the
+replay the harness requires the export to say `native` for
+`live/store/epoch_<N>` and `sharded-wal` for the other two. The audit opens the
+local epoch database as a native database in the remote root, and the adapter
+and cell checks cover only the distributed subset. A non-consensus replay does
+not open the consensus store; the pattern stays because a validator does.
+
+The harness changes were checked with its Python unit tests only. **No replay
+was run under this placement.** `build.py` forbids reusing old binaries, so a
+faithful replay needs two release builds of `sui-node` in its own frozen build
+tree. The performance pass owns that run.
+
+## Building against a local engine worktree
+
+The committed engine pin does not change. Cargo resolves a local path for one
+invocation:
+
+```sh
+cargo build -p sui-node --features sharded-wal \
+  --config 'patch."https://github.com/Loris-EPFL/tidehunter-distributed.git".tidehunter.path="/abs/engine/tidehunter"'
+```
+
+The invocation writes the path rows into `Cargo.lock`. Run
+`git checkout Cargo.lock` after the local build. The committed pin is then
+unchanged.
+
+A temporary `[patch]` table in the Sui workspace `Cargo.toml` does the same:
+
+```toml
+[patch."https://github.com/Loris-EPFL/tidehunter-distributed.git"]
+tidehunter = { path = "../engine/tidehunter" }
+```
+
+`tidehunter-fabric` and `minibytes` resolve from that path's own manifests, so
+one row is enough. Do not commit the table or the lock change.
 
 ## Existing storage hosts / controller integration
 
