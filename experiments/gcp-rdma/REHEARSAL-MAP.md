@@ -231,16 +231,23 @@ Changes to production modules are narrow seams:
   `d4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663`,
   one-host `z4m-highmem-16` fleet, ceiling 1612 cents, compute 1315, surcharge
   <= 297.
-- Intended (not runnable yet): one privileged guest container at 2g, same
-  metadata/control fakes and local store, real `gcp_qualify_bootstrap.guest`
-  solo preparation (no pair), real `Controller` solo physical proofs and solo
-  CPU intervals (`native_twin_fleet` marker), 68 native cells, export, cleanup,
-  teardown.
+- Staged path (supported): N1 starts one privileged 2 GiB guest under the same
+  metadata/control fakes and local store and runs the real
+  `gcp_qualify_bootstrap.guest` solo preparation (no pair); N2 runs the 68
+  cells on the host, risk-first (64 KiB group-barrier write, then
+  cold-os-large); N3 archives every cell under
+  `runs/<run>/results/case-checkpoints/`, exports the terminal report, removes
+  the N1 guest and requires `teardown.json.empty`.
 - No RDMA modules, no dummy link, no rxe device, no nvmet ports, no kernel
   lock. Teardown owns only the guest container.
-- The pinned receipt is intended to come from the five-owner pair because the
-  cloud native twin boots an already-qualified image; until that path is
-  runnable, the native live path is refused.
+- The S3 five-owner receipt is re-admitted when present. Until S3 passes, N1
+  mints a pinned `native-solo-rehearsal-fallback-receipt` (rehearsal profile,
+  `admissible_as_cloud_receipt: false`) and never passes it to
+  `gcp_image.admit_image`; the run records that the live runtime gate was not
+  verified.
+- Run on the dcf14765 package: N1 passed (solo guest, fallback receipt,
+  `nvmet_guard` no mutators), N2 passed 68/68 in 34 min (2031 s cell time),
+  N3 passed 68 checkpoints with an empty teardown; no kernel lock was taken.
 
 ## Host safety
 
