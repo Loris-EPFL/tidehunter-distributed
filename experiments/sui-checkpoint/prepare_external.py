@@ -44,7 +44,12 @@ def main():
             or any(not host for host in hosts) or any(not host for host in live_hosts)
             or not args.guest_root.is_absolute() or not args.db_root.is_absolute()):
         raise ValueError('distinct owner hosts and absolute owned roots required')
-    if not 1024<=args.port<=65000 or any(not 0<=v<=128 for v in (args.coordinator_cache_mib,args.shard_cache_mib)):
+    # The coordinator read cache is the one cache the live-validator arm varies:
+    # 0 in its cache-off phase and 1 GiB in its cache-on phase. The shard cache
+    # keeps the 128 MiB campaign bound. `deployment.prepare` sizes the read
+    # memory allowance at 128 MiB plus twice the read cache, so 1 GiB admits.
+    if (not 1024<=args.port<=65000 or not 0<=args.coordinator_cache_mib<=1024
+            or not 0<=args.shard_cache_mib<=128):
         raise ValueError('port/cache outside bounded limits')
     if not 0<=args.write_profile_limit<=65536:
         raise ValueError('write profile limit must be 0..65536')

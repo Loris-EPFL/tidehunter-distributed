@@ -426,7 +426,8 @@ def prepare(args):
     save(output / 'plan.json', {'schema': 1, 'source_archive_sha256': digest(output / 'sources.tar.gz'),
           'source_manifest_sha256': digest(output / 'source-manifest.json'), 'fabric': args.fabric,
           'jobs': args.jobs, 'profile': 'release', 'protocol': 9,
-          'native_features': ['typed-store/tidehunter'], 'remote_features': ['sui-node/sharded-wal' + ('-fabric' if args.fabric else '')]})
+          'native_features': ['typed-store/tidehunter'], 'remote_features': ['sui-node/sharded-wal' + ('-fabric' if args.fabric else '')],
+          'validator_bench': getattr(args, 'validator_bench', False)})
     print(output / 'plan.json')
 
 
@@ -517,13 +518,14 @@ def build(args):
     cache = args.target.resolve()
     env['CARGO_TARGET_DIR'] = str(cache)
     commands = []
-    def compile_one(label, cwd, arguments, artifact):
+    def compile_one(label, cwd, arguments, artifact, without=()):
         command = ['cargo', 'build', '--release', '--locked', '--message-format=json-render-diagnostics', *arguments]
-        identity = compiler_identity(cwd, env)
+        call_env = {key: value for key, value in env.items() if key not in without}
+        identity = compiler_identity(cwd, call_env)
         started = time.time_ns()
         messages = root / f'build-{label}.jsonl'
         with messages.open('xb') as stdout, (root / f'build-{label}.log').open('xb') as stderr:
-            bounded(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, timeout=args.deadline)
+            bounded(command, cwd=cwd, env=call_env, stdout=stdout, stderr=stderr, timeout=args.deadline)
         source = cargo_executable(messages, Path(artifact).name, 'example' if artifact.startswith('examples/') else 'bin')
         shutil.copy2(source, bins / label)
         commands.append({'label': label, 'command': command, 'cwd': str(cwd), 'started_ns': started,
@@ -542,6 +544,17 @@ def build(args):
     # The transport floor example was deleted by the NVMe-oF-only refactor and
     # has no current equivalent; the owner role is a kv-research mode.
     compile_one('state-audit', engine / 'experiments/sui-checkpoint/audit', ['--features', 'fabric'] if plan['fabric'] else [], 'sui-sharded-state-audit')
+    if plan.get('validator_bench'):
+        # The live-validator fleet needs the genesis CLI and the load generator.
+        # Neither binary opens a store: `sui` writes genesis and config files,
+        # and `stress` talks to the fullnode RPC. With `USE_TIDEHUNTER` set,
+        # typed-store's build script sets `cfg(tidehunter)` for every build and
+        # that code needs the optional `tidehunter` crate, which these two
+        # packages do not enable. Build both with the variable absent.
+        compile_one('sui', sui, ['-p', 'sui', '--bin', 'sui'], 'sui',
+                    without=('USE_TIDEHUNTER',))
+        compile_one('stress', sui, ['-p', 'sui-benchmark', '--bin', 'stress'], 'stress',
+                    without=('USE_TIDEHUNTER',))
     verify_staged(root, identities)
     portability = {}
     guest_requirements, guest_failures = {}, []
@@ -588,6 +601,8 @@ def main():
     prep.add_argument('--engine', type=Path, required=True)
     prep.add_argument('--output', type=Path, required=True)
     prep.add_argument('--fabric', action='store_true')
+    prep.add_argument('--validator-bench', action='store_true',
+                      help='also compile the sui genesis CLI and the stress load generator')
     prep.add_argument('--jobs', type=int, default=2)
     compile_parser = sub.add_parser('build')
     compile_parser.add_argument('--output', type=Path, required=True)

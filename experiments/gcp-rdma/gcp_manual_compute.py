@@ -45,8 +45,8 @@ MCP_CALL_SECONDS = 30
 # The operator CLI runs one gcloud process per call; the absolute deadline and
 # the per-call wait below still bound it.
 GCLOUD_SECONDS = 600
-FLEET_HOSTS = (2, 3)
-FLEET_ROLES = ('campaign', 'qualification')
+FLEET_HOSTS = (2, 3, 4)
+FLEET_ROLES = ('campaign', 'qualification', 'validator')
 MAX_FLEET_HOURS = 6
 # The image carries kernel 687.42.1 as well as 687.49.1, and the pinned module
 # only loads on 687.49.1. These mirror experiments/nvmeof/kernel_fix.py
@@ -395,9 +395,13 @@ def new_state(config, *, campaign, run_id, deadline, hosts, source_sha256, owner
     if (not isinstance(stage, str) or not re.fullmatch(r'[a-z0-9-]{1,32}', stage)):
         raise ValueError('the fleet stage must be a lowercase name')
     if type(hosts) is not int or hosts not in FLEET_HOSTS:
-        raise ValueError('the operator fleet must have two or three hosts')
+        raise ValueError('the operator fleet must have two, three or four hosts')
     if role == 'qualification' and hosts != 2:
         raise ValueError('the qualification fleet must have exactly two hosts')
+    if role == 'validator' and hosts != 4:
+        raise ValueError('the live-validator fleet must have exactly four hosts')
+    if hosts == 4 and role != 'validator':
+        raise ValueError('a four-host fleet is the live-validator role only')
     if not isinstance(run_id, str) or not re.fullmatch(r'bench-[0-9a-f]{16}', run_id):
         raise ValueError('the fleet run id must match bench-[0-9a-f]{16}')
     if not isinstance(source_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', source_sha256):
@@ -554,7 +558,11 @@ class Compute:
             raise ValueError('invalid persisted fleet role')
         from gcp_runtime import owner_host_counts
         count = state.get('host_count', 6)
-        if type(count) is not int or count - 1 not in owner_host_counts():
+        # The kv-comparison controller owns owner counts 1, 2, 4 and 5, so its
+        # host counts are 2, 3, 5 and 6. The live-validator fleet has its own
+        # four-host shape: one measured validator, two owners and one load host.
+        validator_shape = count == 4 and state.get('role') == 'validator'
+        if type(count) is not int or (not validator_shape and count - 1 not in owner_host_counts()):
             raise ValueError('invalid persisted fleet host count')
         self.host_count = count
         state['host_count'] = count
@@ -1282,10 +1290,10 @@ async def create(config, args):
         # Derive the source from the package the guests will verify, and refuse
         # a differing explicit value before any cloud call creates a host.
         args.source_sha256 = package_source_sha256(args.package, args.source_sha256)
-        if args.role == 'campaign':
-            # A campaign package must carry the pinned nvmet module: without it
-            # the S1-0 admission cells cannot pass, so refuse before a host is
-            # rented.
+        if args.role in ('campaign', 'validator'):
+            # A campaign or live-validator package must carry the pinned nvmet
+            # module: the owner targets cannot start without it, so refuse
+            # before a host is rented.
             mailbox_exec.admit_package_nvmet_fix(Path(args.package))
         # A package sealed by another checkout or revision fails in `publish`
         # after the hosts exist; refuse it here, before --dry-run prints a plan.
@@ -1362,7 +1370,7 @@ async def create(config, args):
             fleet.append(await compute.create_vm(index, image['path'], state['deadline'], gate))
         if await compute.admit_guests() != fleet:
             raise ComputeError('guest fleet identity changed before admission')
-        if args.role == 'campaign' and args.package is not None:
+        if args.role in ('campaign', 'validator') and args.package is not None:
             released = _release_workers(config, state, args, fleet, args.state)
     except BaseException:
         # The hosts exist and bill. A partial fleet, a failed publication or a
@@ -1563,6 +1571,10 @@ def parse(argv=None):
                 parser.error('a qualification fleet has exactly two hosts')
             if args.role == 'qualification' and args.image is None:
                 parser.error('a qualification fleet requires --image')
+            if args.role == 'validator' and args.hosts != 4:
+                parser.error('a live-validator fleet has exactly four hosts')
+            if args.hosts == 4 and args.role != 'validator':
+                parser.error('--hosts 4 is the live-validator role only')
         args.run_id = fleet_run_id(args.campaign)
         args.deadline = args.deadline or fleet_deadline(args.hours)
         if parse_time(args.deadline) <= dt.datetime.now(dt.timezone.utc):
