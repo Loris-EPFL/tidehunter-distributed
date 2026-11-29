@@ -271,6 +271,9 @@ impl Client {
         // deque, the receipts and the leased replies belong to the worker.
         self.live_leased.pending = None;
         self.live_leased.pending_started = None;
+        // The break is not adoption queue time: a request armed before it
+        // submits after the resume without charging the resume to its wait.
+        self.live_leased.pending_intent = None;
         #[cfg(test)]
         self.after_resume_step();
         // Step 4: the owner is the oracle for each extent's real frontier. The
