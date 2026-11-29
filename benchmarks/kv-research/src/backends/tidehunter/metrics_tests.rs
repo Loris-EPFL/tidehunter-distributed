@@ -1,25 +1,59 @@
 //! Isolation of engine metric registration from the caller's registry.
 //!
 //! The engine's registration macros unwrap, so a second registration of one
-//! name panics. These tests cover the two paths that used to reach the caller's
-//! registry: a retry after a failed open and a caller-owned family name.
+//! name panics. These tests cover the paths that used to reach the caller's
+//! registry and the retry whose collector was silently discarded.
 use super::*;
 
+fn probe(private: &prometheus::Registry, name: &str, value: u64) {
+    let counter = prometheus::IntCounter::with_opts(prometheus::Opts::new(name, "test probe"))
+        .expect("probe metric");
+    private
+        .register(Box::new(counter.clone()))
+        .expect("probe registration");
+    counter.inc_by(value);
+}
+
+fn exposition(registry: &prometheus::Registry) -> String {
+    let mut text = String::new();
+    prometheus::TextEncoder::new()
+        .encode_utf8(&registry.gather(), &mut text)
+        .expect("text exposition");
+    text
+}
+
 #[test]
-fn two_opens_on_one_registry_register_engine_metrics_without_panicking() {
+fn a_failed_open_then_a_successful_retry_exports_the_retry() {
     let registry = prometheus::Registry::new();
-    let (first, first_private) = isolated_engine_registry(&registry, true);
-    let (second, second_private) = isolated_engine_registry(&registry, true);
-    drop((first, second, first_private, second_private));
-    let names: Vec<String> = registry
-        .gather()
-        .iter()
-        .map(|family| family.name().to_owned())
-        .collect();
+    // A failed open creates metrics but must not attach a forwarder.
+    let (_failed, _failed_private) = isolated_engine_metrics(true);
+    // The retry opened successfully and its collector must be the exported one.
+    let (_metrics, private) = isolated_engine_metrics(true);
+    probe(&private, "retry_probe", 7);
+    assert!(forward_engine_registry(&registry, &private));
+    let text = exposition(&registry);
+    assert!(text.contains("retry_probe 7"), "{text}");
     assert!(
-        names.iter().any(|name| name == "index_size"),
-        "forwarded engine families missing: {names:?}"
+        !text.contains("tidehunter_engine_forward_"),
+        "the forwarder descriptor must stay out of the exposition: {text}"
     );
+}
+
+#[test]
+fn two_successful_opens_keep_both_forwarders() {
+    let registry = prometheus::Registry::new();
+    let (_first, first_private) = isolated_engine_metrics(true);
+    let (_second, second_private) = isolated_engine_metrics(true);
+    probe(&first_private, "first_probe", 1);
+    probe(&second_private, "second_probe", 2);
+    assert!(forward_engine_registry(&registry, &first_private));
+    assert!(
+        forward_engine_registry(&registry, &second_private),
+        "a second forwarder with a unique descriptor must register"
+    );
+    let text = exposition(&registry);
+    assert!(text.contains("first_probe 1"), "{text}");
+    assert!(text.contains("second_probe 2"), "{text}");
 }
 
 #[test]
@@ -30,19 +64,14 @@ fn a_caller_family_with_an_engine_name_does_not_panic() {
     registry
         .register(Box::new(existing))
         .expect("caller registration");
-    let (_metrics, _private) = isolated_engine_registry(&registry, true);
-    assert!(
-        registry
-            .gather()
-            .iter()
-            .any(|family| family.name() == "lookup_result"),
-        "caller family disappeared"
-    );
+    let (_metrics, private) = isolated_engine_metrics(true);
+    assert!(forward_engine_registry(&registry, &private));
+    let text = exposition(&registry);
+    assert!(text.contains("lookup_result 0"), "caller family missing: {text}");
 }
 
 #[test]
-fn disabled_metrics_register_nothing_on_the_caller() {
-    let registry = prometheus::Registry::new();
-    let (_metrics, _private) = isolated_engine_registry(&registry, false);
-    assert!(registry.gather().is_empty());
+fn disabled_metrics_register_nothing() {
+    let (_metrics, private) = isolated_engine_metrics(false);
+    assert!(private.gather().is_empty());
 }

@@ -686,17 +686,37 @@ fn synthetic_shape(value_cache_size: usize, relocation_marker: bool) -> KeyShape
 }
 
 /// Expose one private registry's families through the caller's registry.
-struct ForwardedRegistry(prometheus::Registry);
+///
+/// The collector carries a unique descriptor: with an empty descriptor every
+/// forwarder hashes to collector id 0, so a second attachment returns
+/// `AlreadyReg` and a retry's metrics are silently never exported.
+struct ForwardedRegistry {
+    private: prometheus::Registry,
+    desc: prometheus::core::Desc,
+}
+
+impl ForwardedRegistry {
+    fn new(private: prometheus::Registry) -> Option<Self> {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let desc = prometheus::core::Desc::new(
+            format!("tidehunter_engine_forward_{id}"),
+            "forwarded engine metric family".to_owned(),
+            Vec::new(),
+            std::collections::HashMap::new(),
+        )
+        .ok()?;
+        Some(Self { private, desc })
+    }
+}
 
 impl prometheus::core::Collector for ForwardedRegistry {
     fn desc(&self) -> Vec<&prometheus::core::Desc> {
-        // No descriptor claims a name on the caller's registry, so repeated
-        // forwards never collide.
-        Vec::new()
+        vec![&self.desc]
     }
 
     fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
-        self.0.gather()
+        self.private.gather()
     }
 }
 
@@ -704,10 +724,8 @@ impl prometheus::core::Collector for ForwardedRegistry {
 ///
 /// The engine's `register_*` macros unwrap, so a second open on one registry
 /// (a retry after a failed open) or a name the caller already registered would
-/// panic. A fresh child registry keeps those writes private; when metrics are
-/// enabled, one collector forwards the gathered families to the caller.
-fn isolated_engine_registry(
-    registry: &prometheus::Registry,
+/// panic. A fresh child registry keeps those writes private.
+fn isolated_engine_metrics(
     enabled: bool,
 ) -> (
     std::sync::Arc<tidehunter::metrics::Metrics>,
@@ -715,12 +733,19 @@ fn isolated_engine_registry(
 ) {
     let private = prometheus::Registry::new();
     let metrics = tidehunter::metrics::Metrics::new_in_enabled(&private, enabled);
-    if enabled {
-        // Evidence-only: a refusal must never fail the open. The collector
-        // claims no descriptor, so a second forwarding registration succeeds.
-        let _ = registry.register(Box::new(ForwardedRegistry(private.clone())));
-    }
     (metrics, private)
+}
+
+/// Expose the private families on the caller's registry after the open succeeded.
+///
+/// Attach only on success: a failed open must leave no forwarder, so the retry
+/// can take the registry's next id. The unique descriptor also lets a second
+/// successful open coexist instead of being discarded.
+fn forward_engine_registry(registry: &prometheus::Registry, private: &prometheus::Registry) -> bool {
+    match ForwardedRegistry::new(private.clone()) {
+        Some(collector) => registry.register(Box::new(collector)).is_ok(),
+        None => false,
+    }
 }
 
 /// Apply the benchmark's coordinator read-cache override to the prepared document.
@@ -973,6 +998,7 @@ async fn open_with_shape(
         OpenKind::Create
     };
     let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
+    let metrics_enabled = remote_config.index.metrics_enabled;
     let (db, isolated_registry) = if local {
         #[cfg(all(feature = "test-utils", target_os = "linux"))]
         {
@@ -986,10 +1012,9 @@ async fn open_with_shape(
     } else {
         // The engine's registration macros unwrap, so they never see the
         // caller's registry: a retry after a failed open, or a family name the
-        // caller already registered, would panic. One empty-descriptor
-        // collector forwards the private families into the case `metrics.prom`.
-        let (metrics, private) =
-            isolated_engine_registry(registry, remote_config.index.metrics_enabled);
+        // caller already registered, would panic. A fresh child registry keeps
+        // those writes private; it is forwarded only once this open succeeds.
+        let (metrics, private) = isolated_engine_metrics(metrics_enabled);
         (
             sui::Db::open_remote_with_metrics(&coordinator_path, shape, remote_config, metrics)
                 .map_err(native_error)?,
@@ -1000,6 +1025,9 @@ async fn open_with_shape(
     if db.live_nvmeof_stats().is_some() {
         let engine = isolated_registry.as_ref().unwrap_or(registry);
         db.register_nvmeof_metrics(engine).map_err(native_error)?;
+    }
+    if let Some(private) = isolated_registry.as_ref().filter(|_| metrics_enabled) {
+        forward_engine_registry(registry, private);
     }
     #[cfg(feature = "fabric")]
     {
