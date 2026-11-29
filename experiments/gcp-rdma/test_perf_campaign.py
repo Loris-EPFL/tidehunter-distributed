@@ -192,6 +192,7 @@ class PerfDiagnosticTest(unittest.TestCase):
                                 controller.perf_diagnostic_state(root, case, 'nvmet-start'))
             self.assertIsNone(controller.perf_diagnostic_state(root, case, 'probe'))
             self.assertIsNone(controller.perf_diagnostic_state(root, case, 'fio'))
+            self.assertIsNone(controller.perf_diagnostic_state(root, case, 'nvmet-kill'))
 
     def test_stop_signals_only_a_verified_identity(self):
         script = ROOT / 'experiments/kv-comparison/perf_diagnostics.py'
@@ -289,9 +290,50 @@ class PerfDiagnosticTest(unittest.TestCase):
             instance.perf_diagnostic = explode
             instance.perf_nvmet_start('pf-00-base-read-8k-c16')
             self.assertTrue(instance.perf_trace_pending)
+            self.assertIsNone(instance.perf_trace_pid)
             recorded = json.loads((Path(temporary) / 'perf-trace-start.json').read_text())
             self.assertEqual(recorded['result']['status'], 'failed')
             self.assertIn('TimeoutError', recorded['result']['error'])
+
+    def test_lost_stop_falls_back_to_a_scoped_kill(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            instance = self._bare_controller(Path(temporary))
+            calls = []
+
+            def dispatch(index, case, mode, params=None, timeout=90):
+                calls.append((mode, dict(params or {})))
+                if mode == 'nvmet-start':
+                    return {'status': 'started', 'pid': 4242, 'start': 999}
+                if mode == 'nvmet-stop':
+                    return {'status': 'failed', 'error': 'reply lost'}
+                if mode == 'nvmet-kill':
+                    return {'status': 'stopped', 'confirmed': True, 'alive': False}
+                raise AssertionError(mode)
+
+            instance.perf_diagnostic = dispatch
+            instance.perf_nvmet_start('pf-00-base-read-8k-c16')
+            self.assertEqual(instance.perf_trace_pid, {'pid': 4242, 'start': 999})
+            self.assertTrue(instance.confirm_perf_trace_stopped(attempts=1))
+            self.assertIn(('nvmet-kill', {'pid': 4242, 'start': 999}), calls)
+            self.assertFalse(instance.perf_trace_pending)
+            self.assertIsNone(instance.perf_trace_pid)
+
+    def test_lost_stop_and_kill_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            instance = self._bare_controller(Path(temporary))
+
+            def dispatch(index, case, mode, params=None, timeout=90):
+                if mode == 'nvmet-start':
+                    return {'status': 'started', 'pid': 4242, 'start': 999}
+                if mode in ('nvmet-stop', 'nvmet-kill'):
+                    return {'status': 'failed', 'confirmed': False}
+                raise AssertionError(mode)
+
+            instance.perf_diagnostic = dispatch
+            instance.perf_nvmet_start('pf-00-base-read-8k-c16')
+            self.assertFalse(instance.confirm_perf_trace_stopped(attempts=1))
+            self.assertTrue(instance.perf_trace_pending,
+                            'an unconfirmed tracer must keep cleanup intent')
 
     def test_real_diagnostic_arguments_pass_admission(self):
         plan = controller.perf_diagnostic_plan(_offline_config(), 'pf-00-base-read-8k-c16')
@@ -305,9 +347,12 @@ class PerfDiagnosticTest(unittest.TestCase):
                 self.assertIn('port', params)
                 self.assertTrue(1 <= params['port'] <= 65535)
         self.assertEqual(seen, {'fabric-serve', 'fabric-run', 'fabric-stop'})
-        # The trace lifetime, the parked-window fio request and a real NVMe-oF port.
+        # The trace lifetime, the scoped kill, the parked-window fio request and
+        # a real NVMe-oF port.
         controller.admit_perf_diagnostic(0, {'mode': 'nvmet-start',
                                              'params': {'seconds': controller.PERF_TRACE_SECONDS}})
+        controller.admit_perf_diagnostic(0, {'mode': 'nvmet-kill',
+                                             'params': {'pid': 4242, 'start': 999}})
         controller.admit_perf_diagnostic(0, {'mode': 'fio',
                                              'params': {'seconds': 2, 'timeout': 15}})
         controller.admit_perf_diagnostic(0, {'mode': 'fabric-serve',
