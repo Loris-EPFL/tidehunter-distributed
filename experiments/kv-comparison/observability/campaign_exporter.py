@@ -82,6 +82,8 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "publisher_checkpoint_acquisitions", "publisher_checkpoint_contended",
     "publisher_control_wait_ns", "publisher_control_hold_ns",
     "publisher_control_acquisitions", "publisher_control_contended",
+    "publisher_other_wait_ns", "publisher_other_hold_ns",
+    "publisher_other_acquisitions", "publisher_other_contended",
     "adoption_queue_wait_ns",
     "adoption_queue_wait_samples", "adoption_queue_deferrals",
     "control_adoption_waits", "control_adoption_wait_ns",

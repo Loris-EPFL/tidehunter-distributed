@@ -250,6 +250,10 @@ counter_fields!(
     publisher_control_hold_ns,
     publisher_control_acquisitions,
     publisher_control_contended,
+    publisher_other_wait_ns,
+    publisher_other_hold_ns,
+    publisher_other_acquisitions,
+    publisher_other_contended,
     /// Asynchronous adoption requests that waited before submission: first
     /// refused intent (an in-flight round or a busy control slot) to the
     /// submitted request.
@@ -310,14 +314,16 @@ pub(crate) enum LiveWriteFailure {
     Full,
 }
 
-/// The caller class of one publisher-mutex acquisition. The three classes are
-/// the paths that serialize on that mutex: version-ordered write publication,
-/// checkpoint snapshot capture, and control observation.
+/// The caller class of one publisher-mutex acquisition. The classes are the
+/// paths that serialize on that mutex: version-ordered write publication,
+/// checkpoint or relocation capture, control observation, and the remaining
+/// lifecycle work, so every wait on the mutex has a hold to match it.
 #[derive(Clone, Copy)]
 pub(crate) enum PublisherLockClass {
     Publication,
     Checkpoint,
     Control,
+    Other,
 }
 
 /// Why one owner-worker drain of the READY owner queue stopped.
@@ -631,11 +637,30 @@ impl LiveNvmeCounters {
                 &self.publisher_control_hold_ns,
                 &self.publisher_control_acquisitions,
             ),
+            PublisherLockClass::Other => (
+                &self.publisher_other_wait_ns,
+                &self.publisher_other_hold_ns,
+                &self.publisher_other_acquisitions,
+            ),
         };
         // Relaxed: independent evidence, not publication of stream state.
         wait.fetch_add(waited_ns, Ordering::Relaxed);
         hold.fetch_add(held_ns, Ordering::Relaxed);
         acquisitions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A hold segment of an acquisition that already counted itself, used by a
+    /// critical section that parks on a condition: the parked interval is a
+    /// condition wait, not a hold.
+    pub(crate) fn record_publisher_hold(&self, class: PublisherLockClass, held_ns: u64) {
+        let hold = match class {
+            PublisherLockClass::Publication => &self.publisher_publication_hold_ns,
+            PublisherLockClass::Checkpoint => &self.publisher_checkpoint_hold_ns,
+            PublisherLockClass::Control => &self.publisher_control_hold_ns,
+            PublisherLockClass::Other => &self.publisher_other_hold_ns,
+        };
+        // Relaxed: independent evidence, not publication of stream state.
+        hold.fetch_add(held_ns, Ordering::Relaxed);
     }
 
     /// One acquisition of `class` that found the publisher mutex busy. It is
@@ -645,6 +670,7 @@ impl LiveNvmeCounters {
             PublisherLockClass::Publication => &self.publisher_publication_contended,
             PublisherLockClass::Checkpoint => &self.publisher_checkpoint_contended,
             PublisherLockClass::Control => &self.publisher_control_contended,
+            PublisherLockClass::Other => &self.publisher_other_contended,
         };
         // Relaxed: independent evidence, not publication of the mutex state.
         contended.fetch_add(1, Ordering::Relaxed);

@@ -247,6 +247,30 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Publisher lock acquisitions that found the mutex busy",
         ),
         (
+            "publisher_other_wait_seconds_total",
+            c.publisher_other_wait_ns,
+            false,
+            "Publisher lock wait of remaining lifecycle acquisitions",
+        ),
+        (
+            "publisher_other_hold_seconds_total",
+            c.publisher_other_hold_ns,
+            false,
+            "Publisher lock hold of remaining lifecycle acquisitions",
+        ),
+        (
+            "publisher_other_acquisitions_total",
+            c.publisher_other_acquisitions,
+            false,
+            "Remaining lifecycle acquisitions of the publisher lock",
+        ),
+        (
+            "publisher_other_contended_total",
+            c.publisher_other_contended,
+            false,
+            "Publisher lock acquisitions that found the mutex busy",
+        ),
+        (
             "resume_attempts_total",
             c.resume_attempts,
             false,

@@ -27,6 +27,7 @@ use super::durable_cut::{self, CutRecord};
 use super::write_core::core::WriteCore;
 use super::*;
 use crate::distributed::hybrid::region::StreamFront;
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::tcp::{
     InventoryGeneration, NodeStatus, OwnerGenerationState, TrimReadiness,
 };
@@ -291,7 +292,10 @@ pub(super) fn maintain(
     record: &mut Option<CutRecord>,
     #[cfg(test)] crash: Option<TrimCrash>,
 ) -> Result<(), LocalDbError> {
-    let pending = core.publisher.lock().manifest.trim_pending;
+    let pending = core
+        .publisher_lock(PublisherLockClass::Other)
+        .manifest
+        .trim_pending;
     if let Some(generation) = pending {
         finish_trim(
             core,
@@ -302,7 +306,7 @@ pub(super) fn maintain(
         )?;
     }
     let candidates: Vec<u64> = {
-        let publisher = core.publisher.lock();
+        let publisher = core.publisher_lock(PublisherLockClass::Other);
         retained_below(&publisher.manifest, core.epoch)
             .into_iter()
             .map(|(generation, _)| generation)
@@ -349,7 +353,7 @@ fn coordinator_eligible(core: &WriteCore, record: Option<&CutRecord>, generation
         .iter()
         .map(|endpoint| endpoint.partition)
         .collect();
-    let mut publisher = core.publisher.lock();
+    let mut publisher = core.publisher_lock(PublisherLockClass::Other);
     let state = publisher.checkpoint_state();
     generation_unused(
         state.positions,
@@ -422,7 +426,7 @@ fn owners_ready(core: &WriteCore, generation: u64) -> Result<bool, LocalDbError>
 /// eligibility proof already showed the control region covers the stream.
 fn commit_trim(core: &Arc<WriteCore>, generation: u64) -> Result<(), LocalDbError> {
     let manifest = {
-        let mut publisher = core.publisher.lock();
+        let mut publisher = core.publisher_lock(PublisherLockClass::Other);
         let state = publisher.checkpoint_state();
         // Replay planning and the watermark drop the stream now; a crash
         // before the owners trim repeats `finish_trim` from `trim_pending`.
@@ -478,7 +482,7 @@ fn finish_trim(
         return Err(injected(core, "before trim intent clear"));
     }
     let manifest = {
-        let mut publisher = core.publisher.lock();
+        let mut publisher = core.publisher_lock(PublisherLockClass::Other);
         if publisher.manifest.trim_pending != Some(generation) {
             return Err(LocalDbError::new("authority trim intent changed"));
         }

@@ -25,7 +25,11 @@ impl WriteCore {
             .map_err(|error| self.with_first_failure_version(error))?;
         let next = self.sequencer.next();
         #[cfg(test)]
-        if self.publisher.lock().published_next < next {
+        if self
+            .publisher_lock(PublisherLockClass::Control)
+            .published_next
+            < next
+        {
             let entered = self.test_hooks.lock().drain_wait_entered.take();
             if let Some(entered) = entered {
                 let _ = entered.try_send(());
