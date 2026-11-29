@@ -156,6 +156,29 @@ TWO_TIER_SPEC = {
 }
 TWO_TIER_MATRIX_SHA256 = 'fc4f6988207b4dd061aa3105c801f727d3c34b05e1c384619478fe7822a6f2b8'
 
+# Performance-plan experiment (checkpoint-work/research/PERF-PLAN-2026-11-29.md,
+# items 1, 2, 3 and 5). One base read cell and one-variable controls around it
+# on the reviewed six-host layout. The cell list lives in
+# `cloud_campaign.PERF_CELLS_V1`; the digest below binds its exact order, ids
+# and knob values. The transport decomposition runs inside the same window and
+# adds no cells.
+PERF_WINDOW_HOURS = 4
+PERF_CELL_MINUTES = 2.6
+PERF_FLEET_MINUTES = 45
+PERF_DIAGNOSTIC_MINUTES = 25
+PERF_SPEC = {
+    'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
+    'repeats': 1, 'value_sizes': [8192], 'backends': ['tidehunter_nvme_rdma'], 'keys': 65536,
+    'native_durability_cohort': False,
+    'max_cases': workflow_input.cloud_campaign.PERF_CELL_COUNT,
+    'offered_rates': [1000, 10000, 50000], 'offered_seconds': 8,
+    'case_deadline_seconds': 600,
+    'hard_deadline_seconds': FLEET_SECONDS, 'export_reserve_seconds': 900,
+    'perf_variant': workflow_input.cloud_campaign.PERF_VARIANT,
+    'perf_diagnostics': True, 'owner_hosts': 5,
+}
+PERF_MATRIX_SHA256 = '84ff0238c3168155712f643450be891e7aa6ef52011a0da2b0713010f16d0ac7'
+
 # Matrix digests bind the exact reviewed job order and content.
 FOCUSED_MATRIX_SHA256 = {
     'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
@@ -500,11 +523,16 @@ def _reviewed_jobs(spec):
             spec = {key: value for key, value in spec.items() if key != 'machine_type'}
     if isinstance(spec, dict) and any(_json(spec) == _json(reviewed)
                                      for reviewed in (REVIEWED_SPEC, REVIEWED_CONTRACT_SPEC,
-                                                      REVIEWED_CONTRACT_MID_SPEC, TWO_TIER_SPEC)):
+                                                      REVIEWED_CONTRACT_MID_SPEC, TWO_TIER_SPEC,
+                                                      PERF_SPEC)):
         jobs = workflow_input.cloud_campaign.make_matrix({k: v for k, v in spec.items() if k != 'suite'})
         if (_json(spec) == _json(TWO_TIER_SPEC)
                 and (len(jobs) != TWO_TIER_CELLS or _digest(_json(jobs)) != TWO_TIER_MATRIX_SHA256)):
             raise ValueError('five-owner matrix differs from the reviewed specification')
+        if _json(spec) == _json(PERF_SPEC):
+            expected = workflow_input.cloud_campaign.PERF_CELL_COUNT
+            if len(jobs) != expected or _digest(_json(jobs)) != PERF_MATRIX_SHA256:
+                raise ValueError('perf matrix differs from the reviewed specification')
         return jobs
     reviewed = REVIEWED_SPECS.get(spec.get('selection')) if isinstance(spec, dict) else None
     if isinstance(spec, dict) and spec.get('selection') in ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5'):
@@ -564,6 +592,9 @@ def _check_config(config, spec, surcharge_cents):
     if (spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']
             and reservation_seconds(spec) != TWO_TIER_WINDOW_HOURS * 3600):
         raise ValueError('five-owner matrix requires the reviewed four-hour window')
+    if (spec.get('perf_variant') == PERF_SPEC['perf_variant']
+            and reservation_seconds(spec) != PERF_WINDOW_HOURS * 3600):
+        raise ValueError('perf matrix requires the reviewed four-hour window')
     _, compute, ceiling = reservation_quote(spec, machine)
     if type(surcharge_cents) is not int or not 0 <= surcharge_cents <= ceiling - compute:
         raise ValueError('non-compute quote exceeds the selected fleet ceiling')
@@ -574,14 +605,25 @@ def two_tier_spec():
     return {**copy.deepcopy(TWO_TIER_SPEC), 'reservation_hours': TWO_TIER_WINDOW_HOURS}
 
 
+def perf_spec():
+    """The submitted perf specification: the reviewed cells plus their window."""
+    return {**copy.deepcopy(PERF_SPEC), 'reservation_hours': PERF_WINDOW_HOURS}
+
+
 def dry_run(spec=None, *, machine='z4m-highmem-16'):
-    """Plan the reviewed matrix without any cloud client, allocation or write."""
+    """Plan a reviewed matrix without any cloud client, allocation or write."""
     submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
+    perf = submitted.get('perf_variant') == PERF_SPEC['perf_variant']
+    hours = PERF_WINDOW_HOURS if perf else TWO_TIER_WINDOW_HOURS
     jobs = _reviewed_jobs(submitted)
     duration, compute, ceiling = reservation_quote(submitted, machine)
-    if duration != TWO_TIER_WINDOW_HOURS * 3600:
+    if duration != hours * 3600:
         raise ValueError('reviewed reservation window changed')
-    minutes = round(len(jobs) * TWO_TIER_CELL_MINUTES + TWO_TIER_FLEET_MINUTES, 1)
+    if perf:
+        minutes = round(len(jobs) * PERF_CELL_MINUTES + PERF_FLEET_MINUTES
+                        + PERF_DIAGNOSTIC_MINUTES, 1)
+    else:
+        minutes = round(len(jobs) * TWO_TIER_CELL_MINUTES + TWO_TIER_FLEET_MINUTES, 1)
     if minutes > duration / 60:
         raise ValueError('reviewed cell count does not fit the reservation window')
     return {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
@@ -593,15 +635,17 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
 
 
 def main(argv=None):
-    """Operator entry: the reviewed matrix plan, never a cloud call."""
+    """Operator entry: a reviewed matrix plan, never a cloud call."""
     import argparse
-    parser = argparse.ArgumentParser(description='Check the reviewed five-owner matrix.')
+    parser = argparse.ArgumentParser(description='Check a reviewed campaign matrix.')
     parser.add_argument('--dry-run', action='store_true',
                         help='print the reviewed cells, window and ceiling')
+    parser.add_argument('--perf', action='store_true',
+                        help='plan the performance-plan matrix instead of the five-owner matrix')
     args = parser.parse_args(argv)
     if not args.dry_run:
         parser.error('the manual campaign only offers an offline --dry-run plan here')
-    print(json.dumps(dry_run(), indent=2, sort_keys=True))
+    print(json.dumps(dry_run(perf_spec() if args.perf else None), indent=2, sort_keys=True))
     return 0
 
 
