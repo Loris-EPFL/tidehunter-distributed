@@ -193,6 +193,11 @@ class FakeCloud:
         disk = self.disks.get(name)
         if disk is None:
             raise KeyError(name)
+        if not disk.get('sourceImage'):
+            disk['sourceImage'] = self.image
+            disk['sourceImageId'] = self.image_id
+        if not str(disk['sourceImage']).startswith('/projects/'):
+            disk['sourceImage'] = '/' + str(disk['sourceImage']).lstrip('/')
         return json.loads(json.dumps(disk))
 
     def describe_policy(self, name):
