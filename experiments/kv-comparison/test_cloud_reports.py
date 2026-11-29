@@ -285,7 +285,8 @@ class CloudMatrixTests(unittest.TestCase):
             cloud.make_run_config(job, '/tmp/contract-core', {}, 'test')
             if backend in cloud.TRANSPORTS:
                 self.assertEqual(job['history_persistence'], 'wal_replay')
-                self.assertEqual(job['read_lanes'], 2)
+                # No cell names read lanes; the engine resolves the automatic count.
+                self.assertNotIn('read_lanes', job)
             if backend == 'tidehunter_nvme_rdma':
                 self.assertEqual(job['nvmeof_route'], 'live')
                 self.assertEqual(job['live_write_mode'], 'leased')

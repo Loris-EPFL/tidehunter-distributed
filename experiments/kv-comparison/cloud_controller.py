@@ -2002,7 +2002,7 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
                                                    "queue_size": job.get("live_io_queue_size", 128),
                                                    "poll_queues": job.get("live_poll_queues", 0)})
-        for key in ("leased_sync", "leased_flush_min_frame_bytes", "leased_write_lanes"):
+        for key in ("leased_sync", "leased_flush_min_frame_bytes"):
             if "live_" + key in job:
                 prep["live_nvmeof"][key] = job["live_" + key]
         if binary_seal is not None:
