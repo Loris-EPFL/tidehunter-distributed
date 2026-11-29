@@ -685,6 +685,44 @@ fn synthetic_shape(value_cache_size: usize, relocation_marker: bool) -> KeyShape
     builder.build()
 }
 
+/// Expose one private registry's families through the caller's registry.
+struct ForwardedRegistry(prometheus::Registry);
+
+impl prometheus::core::Collector for ForwardedRegistry {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        // No descriptor claims a name on the caller's registry, so repeated
+        // forwards never collide.
+        Vec::new()
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        self.0.gather()
+    }
+}
+
+/// Engine metrics for one remote open, isolated from every other open.
+///
+/// The engine's `register_*` macros unwrap, so a second open on one registry
+/// (a retry after a failed open) or a name the caller already registered would
+/// panic. A fresh child registry keeps those writes private; when metrics are
+/// enabled, one collector forwards the gathered families to the caller.
+fn isolated_engine_registry(
+    registry: &prometheus::Registry,
+    enabled: bool,
+) -> (
+    std::sync::Arc<tidehunter::metrics::Metrics>,
+    prometheus::Registry,
+) {
+    let private = prometheus::Registry::new();
+    let metrics = tidehunter::metrics::Metrics::new_in_enabled(&private, enabled);
+    if enabled {
+        // Evidence-only: a refusal must never fail the open. The collector
+        // claims no descriptor, so a second forwarding registration succeeds.
+        let _ = registry.register(Box::new(ForwardedRegistry(private.clone())));
+    }
+    (metrics, private)
+}
+
 /// Apply the benchmark's coordinator read-cache override to the prepared document.
 /// Every other read knob belongs to the prepared document; this row has a
 /// top-level option so a campaign can change the budget without a re-prepare.
@@ -935,28 +973,33 @@ async fn open_with_shape(
         OpenKind::Create
     };
     let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
-    let db = if local {
+    let (db, isolated_registry) = if local {
         #[cfg(all(feature = "test-utils", target_os = "linux"))]
         {
-            crate::leased_fixture::open_coordinator(&coordinator_path, shape, remote_config)?
+            (
+                crate::leased_fixture::open_coordinator(&coordinator_path, shape, remote_config)?,
+                None,
+            )
         }
         #[cfg(not(all(feature = "test-utils", target_os = "linux")))]
         return Err("ordinary-file leased fixture is not compiled".into());
     } else {
-        // Share the benchmark's registry so the index counters (per-keyspace
-        // `lookup_result` including the value-LRU hit source, `value_cache_size`)
-        // land in the case `metrics.prom`. `open_remote` builds a private
-        // registry and would hide them.
-        let metrics = tidehunter::metrics::Metrics::new_in_enabled(
-            registry,
-            remote_config.index.metrics_enabled,
-        );
-        sui::Db::open_remote_with_metrics(&coordinator_path, shape, remote_config, metrics)
-            .map_err(native_error)?
+        // The engine's registration macros unwrap, so they never see the
+        // caller's registry: a retry after a failed open, or a family name the
+        // caller already registered, would panic. One empty-descriptor
+        // collector forwards the private families into the case `metrics.prom`.
+        let (metrics, private) =
+            isolated_engine_registry(registry, remote_config.index.metrics_enabled);
+        (
+            sui::Db::open_remote_with_metrics(&coordinator_path, shape, remote_config, metrics)
+                .map_err(native_error)?,
+            Some(private),
+        )
     };
     let open_record = OpenRecord::new(open_kind, open_start_ns, &db);
     if db.live_nvmeof_stats().is_some() {
-        db.register_nvmeof_metrics(registry).map_err(native_error)?;
+        let engine = isolated_registry.as_ref().unwrap_or(registry);
+        db.register_nvmeof_metrics(engine).map_err(native_error)?;
     }
     #[cfg(feature = "fabric")]
     {
@@ -1929,6 +1972,10 @@ mod replay_preparation_tests;
 #[cfg(test)]
 #[path = "tidehunter/option_tests.rs"]
 mod option_tests;
+
+#[cfg(test)]
+#[path = "tidehunter/metrics_tests.rs"]
+mod metrics_tests;
 
 #[cfg(test)]
 mod tests;
