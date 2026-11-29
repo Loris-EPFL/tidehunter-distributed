@@ -2526,8 +2526,29 @@ class FiveOwnerFleetEvidenceTest(unittest.TestCase):
             qualification, ['tidehunter_nvme_rdma'], live=True)
         manual.gcp_image.admit_abi(qualification, sealed['abi'])
 
-    def test_real_five_owner_fleet_builds_the_admitted_controller_config(self):
-        import cloud_controller
+    def test_guest_re_admission_accepts_the_published_identities(self):
+        import gcp_api
+        import gcp_image
+        runtime, _ = self.runtime_config()
+        records = self.published(self.records())
+        api = type('Api', (), {'request': lambda *arguments: {}})()
+
+        def admit(admitted):
+            qualification = {'runtime_sha256': runtime['package']['manifest_sha256'],
+                             '_records': admitted}
+            with patch.object(gcp_api, 'GoogleApi', return_value=api), \
+                 patch.object(gcp_image, 'admit_image', return_value=qualification):
+                manual.gcp_runtime.admit_live_qualification(runtime)
+
+        admit(records)
+        tampered = copy.deepcopy(records)
+        tampered[0]['live_nvmeof']['rdma']['native']['prepared_live_client'] \
+            ['live_nvme']['owner_identities']['0']['host_id'] = [8] * 16
+        with self.assertRaises(ValueError):
+            admit(tampered)
+
+    def runtime_config(self):
+        """The admitted 6-host runtime the five-owner campaign would carry."""
         root = self.SEALED / 'campaigns/five-owner/package-root'
         manifest = json.loads((root / 'package/manifest.json').read_text())
         sealed = json.loads((root / 'package-receipt.json').read_text())
@@ -2565,8 +2586,12 @@ class FiveOwnerFleetEvidenceTest(unittest.TestCase):
                    'manifest_sha256': sealed['manifest_sha256'],
                    'sha256': sealed['sha256'],
                    'object_key': f'runs/{self.RUN}/package.tar', 'generation': '1'}
-        runtime = manual.gcp_runtime.build_runtime_config(
-            launch, fleet, package, spec, self.DEADLINE)
+        return manual.gcp_runtime.build_runtime_config(
+            launch, fleet, package, spec, self.DEADLINE), root
+
+    def test_real_five_owner_fleet_builds_the_admitted_controller_config(self):
+        import cloud_controller
+        runtime, root = self.runtime_config()
         self.assertEqual(len(runtime['fleet']), 6)
         controller = manual.gcp_runtime._controller_config(
             dict(runtime, package_root=str(root / 'package')))
@@ -2583,7 +2608,7 @@ class FiveOwnerFleetEvidenceTest(unittest.TestCase):
         pools = [cloud_controller.live_target_pool_for_owner(
             controller, 'five-owner-case', index, 'rdma') for index in range(5)]
         self.assertEqual([pool['address'] for pool in pools],
-                         [fleet[index + 1]['rdma_ip'] for index in range(5)])
+                         [runtime['fleet'][index + 1]['rdma_ip'] for index in range(5)])
         self.assertEqual([pool['public_service_base'] for pool in pools],
                          [4420 + 2 * index for index in range(5)])
         self.assertEqual([pool['commissioning_service_base'] for pool in pools],
