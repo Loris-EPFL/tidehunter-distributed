@@ -206,15 +206,6 @@ NATIVE_TWIN_SPEC = {
         'native_wal_geometry': workflow_input.cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY,
     },
 }
-# The cloud fleet path admits one to five owner hosts and qualifies a two-host
-# pair, so a coordinator-only fleet is not executable yet. The plan, digest,
-# window and gate stay reviewable; execution refuses before any allocation.
-SINGLE_HOST_CLOUD_BLOCKER = (
-    'the native twin needs a coordinator-only fleet; the cloud fleet path admits '
-    'one to five owner hosts (cloud_layout.OWNER_HOST_COUNTS, gcp_runtime._fleet) '
-    'and qualifies a two-host pair (gcp_qualify_bootstrap._fleet_guest), so it is '
-    'not executable until single-host fleets and the pair skip land')
-
 # Performance-plan experiment (checkpoint-work/research/PERF-PLAN-2026-11-29.md,
 # items 1, 2, 3 and 5). One base read cell and one-variable controls around it
 # on the reviewed six-host layout. The cell list lives in
@@ -1812,6 +1803,16 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     spec = copy.deepcopy(spec)
     host_count = spec.get('owner_hosts', 5) + 1
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
+    if spec.get('native_twin') is not None:
+        # One host cannot mint the two-guest RDMA receipt. The native campaign
+        # reuses the full-profile receipt of the exact image it boots; the
+        # fleet's boot disks are admitted against that image before any suite.
+        pinned = config.get('image_qualification')
+        if (config.get('image') != base_image or not isinstance(pinned, dict)
+                or set(pinned) != {'bucket', 'object', 'generation', 'sha256'}
+                or config.get('qualification_profile', 'full') != 'full'):
+            raise ValueError(
+                'the native twin requires the pinned full-profile image qualification')
     duration, compute, ceiling = reservation_quote(
         spec, config['machine_type'],
         seconds=QUALIFICATION_SECONDS if qualification_only else None)
@@ -1820,8 +1821,6 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     # The native twin is bought beside the five-owner fleet it mirrors.
     if spec.get('native_twin') is not None:
         admit_planned_cap(spec, config['machine_type'], watch_stop_usd=watch_stop_usd)
-        if host_count == 1:
-            raise ValueError(SINGLE_HOST_CLOUD_BLOCKER)
     else:
         admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd)
     weekly_limit = json.loads(Path(__file__).with_name('budget.json').read_text()).get('weekly_limit_cents')
@@ -1910,6 +1909,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         await _blocking(_record, path, parent, 'fleet')
         fleet_state, fleet_path = await _blocking(_new_child, parent, path, 'fleet', duration)
         fleet_state['host_count'] = host_count
+        if spec.get('native_twin') is not None:
+            fleet_state['native_twin'] = True
         package, prep_sha = await _blocking(_stage, store, fleet_state, receipt, wheels)
         fleet_state['package'] = package
         fleet_state['preparation_sha256'] = prep_sha
@@ -1957,6 +1958,12 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         fleet_state['preparation_evidence'] = [dict(bucket=config['bucket'], **item['_reference']) for item in prepared]
         await _blocking(campaign.save, fleet_path, fleet_state)
         await _blocking(_record, path, parent, 'pair')
+        # A one-host native fleet has no RDMA peer. Its host runs the software
+        # preparation and cleanup only; the image evidence is the pinned
+        # full-profile receipt whose image this fleet boots.
+        single = spec.get('native_twin') is not None
+        if single and host_count != 1:
+            raise ValueError('native twin requires its one-host fleet')
         pair_seconds = qualify.M3_PAIR_SECONDS if spec.get("selection") in workflow_input.cloud_campaign.M3_SELECTIONS else PAIR_SECONDS
         async with asyncio.timeout(min(pair_seconds + PAIR_CLEANUP_SECONDS,
                 campaign.parse_time(fleet_state['deadline']).timestamp() - time.time() - EXPORT_RESERVE_SECONDS)):
@@ -1964,29 +1971,38 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                 _wait_status(store, fleet_state, host['name'], receipt['manifest_sha256'], host=host)
                 for host in fleet)
             for index, status in enumerate(statuses):
-                if status.get('cleanup_complete') is not True or status.get('pair') is not (index < 2):
+                expected_pair = not single and index < 2
+                if (status.get('cleanup_complete') is not True
+                        or status.get('pair') is not expected_pair):
                     raise ValueError('guest qualification cleanup proof missing or mismatched')
-            evidence = [await _blocking(_evidence, store, config['bucket'], fleet_state, host['name'], out)
-                        for host in pair_hosts]
+            evidence = ([] if single else
+                        [await _blocking(_evidence, store, config['bucket'], fleet_state,
+                                         host['name'], out)
+                         for host in pair_hosts])
         fleet_state['cleanup_evidence'] = [dict(bucket=config['bucket'], **item['_reference']) for item in statuses]
         await _blocking(campaign.save, fleet_path, fleet_state)
-        records = [json.loads(Path(item['file']).read_bytes()) for item in evidence]
-        for index, record in enumerate(records):
-            if (record.get('instance_id') != str(pair_hosts[index]['id'])
-                    or record.get('peer_instance_id') != str(pair_hosts[1-index]['id'])
-                    or record.get('local_rdma') != pair_hosts[index]['rdma_ip']
-                    or record.get('peer') != pair_hosts[1-index]['rdma_ip']):
-                raise ValueError('qualification records do not match admitted pair')
-        _admit_live_pair(records, pair_hosts, spec, rdma_device, fleet_state['run_id'])
-        image_receipt = gcp_image_receipt.make_receipt(
-            {'image': image, 'runtime_sha256': receipt['manifest_sha256'],
-             'service_account': config['service_account'], 'evidence': evidence},
-            **({'qualification_profile': 'focused'} if spec.get('mode') == 'focused' else {}))
-        reference = await _blocking(_put_json, store, 'runs/' + fleet_state['run_id'] + '/qualification/image-receipt.json', image_receipt)
-        reference['bucket'] = config['bucket']
-        fleet_state['qualification_receipt'] = reference
-        await _blocking(campaign.save, fleet_path, fleet_state)
-        (out / 'image-receipt.json').write_bytes(_json(image_receipt))
+        if single:
+            reference = dict(config['image_qualification'])
+            fleet_state['qualification_receipt'] = reference
+            await _blocking(campaign.save, fleet_path, fleet_state)
+        else:
+            records = [json.loads(Path(item['file']).read_bytes()) for item in evidence]
+            for index, record in enumerate(records):
+                if (record.get('instance_id') != str(pair_hosts[index]['id'])
+                        or record.get('peer_instance_id') != str(pair_hosts[1-index]['id'])
+                        or record.get('local_rdma') != pair_hosts[index]['rdma_ip']
+                        or record.get('peer') != pair_hosts[1-index]['rdma_ip']):
+                    raise ValueError('qualification records do not match admitted pair')
+            _admit_live_pair(records, pair_hosts, spec, rdma_device, fleet_state['run_id'])
+            image_receipt = gcp_image_receipt.make_receipt(
+                {'image': image, 'runtime_sha256': receipt['manifest_sha256'],
+                 'service_account': config['service_account'], 'evidence': evidence},
+                **({'qualification_profile': 'focused'} if spec.get('mode') == 'focused' else {}))
+            reference = await _blocking(_put_json, store, 'runs/' + fleet_state['run_id'] + '/qualification/image-receipt.json', image_receipt)
+            reference['bucket'] = config['bucket']
+            fleet_state['qualification_receipt'] = reference
+            await _blocking(campaign.save, fleet_path, fleet_state)
+            (out / 'image-receipt.json').write_bytes(_json(image_receipt))
         admitted_config = dict(config, image=image['path'], image_qualification=reference)
         if spec.get('mode') == 'focused':
             admitted_config['qualification_profile'] = 'focused'
@@ -2004,6 +2020,12 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                      '--project=' + config['project_id'], '--quiet', '--format=json']),
             timeout=min(30, remaining - EXPORT_RESERVE_SECONDS)))
         qualification = await _blocking(gcp_image.admit_image, _StoreApi(store, config['bucket']), admitted_config, info)
+        if single and (qualification.get('runtime_sha256') != receipt['manifest_sha256']
+                       or qualification.get('image') != image):
+            raise ValueError('pinned image qualification does not bind the sealed package and image')
+        if single:
+            (out / 'image-receipt.json').write_bytes(
+                _json({key: value for key, value in qualification.items() if key != '_records'}))
         gcp_image.admit_nvme_transports(qualification, spec['backends'],
                                         live=gcp_runtime.live_mode(spec))
         gcp_image.admit_abi(qualification, receipt['abi'])

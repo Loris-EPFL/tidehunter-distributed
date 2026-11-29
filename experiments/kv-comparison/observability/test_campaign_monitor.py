@@ -71,6 +71,19 @@ class CampaignMonitorBoundaries(unittest.TestCase):
             monitor.validate_spec(spec | {'hosts': bad})
 
 
+    def test_native_twin_cloud_spec_admits_one_host(self):
+        spec = copy.deepcopy(self.spec)
+        spec['allow_loopback_hosts'] = False
+        spec['state_dir'] = '/var/lib/tidehunter-observation/' + spec['run_id']
+        hosts = [{'index': -1, 'role': 'coordinator', 'address': '10.7.0.3'}]
+        with self.assertRaises(ValueError):
+            monitor.validate_spec(spec | {'hosts': hosts})
+        self.assertEqual(monitor.validate_spec(
+            spec | {'hosts': hosts, 'native_twin': True})['hosts'], hosts)
+        for value in ('yes', 1, None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                monitor.validate_spec(spec | {'hosts': hosts, 'native_twin': value})
+
     def test_gcp_run_identity_and_six_host_contract(self):
         run = 'bench-b35a62e24b47faaf'
         spec = copy.deepcopy(self.spec)

@@ -2248,3 +2248,56 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeTwinLayoutTests(unittest.TestCase):
+    """A native twin is the only layout without owner nodes."""
+
+    @staticmethod
+    def fleet(**changes):
+        value = {"schema_version": 1, "run_id": "th-0123456789abcdef", "provider": "gcp",
+                 "qualification_only": False, "replication_factor": 1,
+                 "data_root": "/mnt/tidehunter-kv-comparison/th-0123456789abcdef",
+                 "coordinator": {"instance_id": "100", "address": "10.0.0.1"},
+                 "nodes": [], "server_cpus": 16, "client_cpus": 16,
+                 "server_memory_mib": 16384, "client_memory_mib": 16384}
+        value.update(changes)
+        return value
+
+    def test_native_twin_admits_no_owner_nodes(self):
+        import cloud_layout
+        accepted = cloud_layout.validate_fleet(self.fleet(native_twin=True))
+        self.assertEqual(accepted["nodes"], [])
+        self.assertEqual(len([accepted["coordinator"]]), 1)
+
+    def test_distributed_layouts_refuse_no_owner_nodes(self):
+        import cloud_layout
+        with self.assertRaises(ValueError):
+            cloud_layout.validate_fleet(self.fleet())
+
+    def test_native_twin_requires_the_gcp_one_host_layout(self):
+        import cloud_layout
+        for changes in ({"native_twin": "yes"},
+                        {"native_twin": True, "provider": "aws"},
+                        {"native_twin": True, "nodes": [
+                            {"index": 0, "instance_id": "101", "address": "10.0.0.2"}]}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                cloud_layout.validate_fleet(self.fleet(**changes))
+
+    def test_single_host_monitoring_spec_is_admitted(self):
+        config = {"prefix": "bench-0123456789abcdef",
+                  "repository_root": str(HERE.parents[1]),
+                  "deadline_utc": "2099-01-01T02:00:00Z",
+                  "spec": {"mode": "native-twin", "native_twin": {}},
+                  "fleet": {"coordinator": {"address": "10.0.0.1"}, "nodes": []}}
+        monitor = controller.monitor_module(config)
+        spec = controller.monitoring_spec(config, "/mnt/tidehunter/results")
+        self.assertIs(spec["native_twin"], True)
+        self.assertEqual([host["index"] for host in spec["hosts"]], [-1])
+        monitor.validate_spec(spec)
+        distributed = controller.monitoring_spec(
+            {**config, "spec": {"mode": "standard-with-live-nvmeof"},
+             "fleet": {"coordinator": {"address": "10.0.0.1"},
+                       "nodes": [{"address": f"10.0.0.{i + 2}"} for i in range(5)]}},
+            "/mnt/tidehunter/results")
+        self.assertNotIn("native_twin", distributed)

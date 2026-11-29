@@ -1503,7 +1503,7 @@ def unit_status(name):
 def monitoring_spec(config, results_root):
     """Derive targets only from the same admitted fleet used by the controller."""
     fleet = config["fleet"]
-    return {"schema_version": 1, "run_id": config["prefix"],
+    spec = {"schema_version": 1, "run_id": config["prefix"],
         "state_dir": "/var/lib/tidehunter-observation/" + config["prefix"],
         "results_root": str(results_root), "deadline_utc": config["deadline_utc"],
         "hosts": [{"index": index, "address": host["address"],
@@ -1511,6 +1511,9 @@ def monitoring_spec(config, results_root):
                   for index, host in enumerate([fleet["coordinator"], *fleet["nodes"]], start=-1)],
         "ports": {"prometheus": 19090, "grafana": 13000, "benchmark": 19899,
                   "node": 19100, "host": 19898}, "allow_loopback_hosts": False}
+    if config.get("spec", {}).get("native_twin") is not None:
+        spec["native_twin"] = True
+    return spec
 
 
 def monitoring_access(config, proofs=()):

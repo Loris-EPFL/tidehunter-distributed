@@ -2394,6 +2394,110 @@ def checklist(args, scope, cells):
               f"{cell['durability_tier']})", flush=True)
 
 
+def native_rehearsal_jobs(spec, cells):
+    """The exact reviewed native cells this host will run."""
+    import manual_campaign
+    jobs = manual_campaign._reviewed_jobs(spec)
+    digest = manual_campaign._digest(manual_campaign._json(jobs))
+    if digest != manual_campaign.NATIVE_TWIN_MATRIX_SHA256:
+        raise RehearsalError("native twin matrix differs from its reviewed digest")
+    by_id = {job["case_id"]: job for job in jobs}
+    unknown = set(cells) - set(by_id)
+    if unknown:
+        raise RehearsalError("unknown native cells: " + ", ".join(sorted(unknown)))
+    return [by_id[case] for case in cells]
+
+
+def _native_gate(process, case, trigger, release, timeout, label):
+    """Wait for the client's gate file, then release it; never wait forever."""
+    deadline = time.monotonic() + timeout
+    while not (case / trigger).is_file():
+        if process.poll() is not None:
+            raise RehearsalError("native client exited before its " + label + " gate")
+        if time.monotonic() > deadline:
+            raise RehearsalError("native client never reached its " + label + " gate")
+        time.sleep(0.05)
+    (case / release).touch(exist_ok=False)
+
+
+def run_native_cell(binary, job, root, *, revision, seconds):
+    """Run one native cell on this host with the real engine and its gates.
+
+    No container, root, RDMA or SPDK is involved: the native backend runs in
+    this process tree against the case directory, exactly as the coordinator
+    starts it on the single cloud host.
+    """
+    import cloud_campaign
+    case = Path(root) / job["case_id"]
+    case.mkdir(parents=True, exist_ok=False)
+    options = {"path": str(case / "database"),
+               "key_count": max(1048576, job["keys"]),
+               "durability": job["native_durability"]}
+    config = cloud_campaign.make_run_config(job, case, options, revision,
+                                            deadline_seconds=seconds)
+    (case / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
+    started = time.monotonic()
+    with (case / "client.log").open("wb") as log:
+        process = subprocess.Popen(
+            [str(binary), "--config", str(case / "config.json"),
+             "--output", str(case / "result")],
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            _native_gate(process, case, "measurement.ready", "measurement.release",
+                         seconds, "measurement")
+            _native_gate(process, case, "measurement.complete", "measurement.observed",
+                         seconds, "completion")
+            code = process.wait(seconds + 60)
+        except BaseException:
+            process.kill()
+            process.wait(30)
+            raise
+    summary_path = case / "result" / "summary.json"
+    summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
+    if code != 0 or summary.get("status") != "completed":
+        raise RehearsalError(
+            job["case_id"] + " did not complete: "
+            + json.dumps({"exit": code, "status": summary.get("status"),
+                          "log": str(case / "client.log")}))
+    return {"case_id": job["case_id"], "status": "completed",
+            "native_durability": job["native_durability"],
+            "native_wal_geometry": job["native_wal_geometry"],
+            "value_size": job["value_size"], "profile": job["profile"],
+            "measurement_operations": job["measurement_operations"],
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "summary_sha256": hashlib.sha256(summary_path.read_bytes()).hexdigest()}
+
+
+def run_native_rehearsal(args):
+    """Run reviewed native twin cells on this host; no containers or root."""
+    import manual_campaign
+    cells = [name.strip() for name in (args.native_cells or "").split(",") if name.strip()]
+    if args.spec is None or args.binary is None or not cells:
+        raise SystemExit("--native-cells requires --spec, --binary and one or more case ids")
+    spec = json.loads(Path(args.spec).read_text())
+    if spec.get("mode") != "native-twin":
+        raise SystemExit("--native-cells requires the native twin specification")
+    tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
+    work = Path(args.work).resolve() / "native" / tag
+    work.mkdir(parents=True, exist_ok=False)
+    binary = Path(args.binary).resolve(strict=True)
+    revision = args.source_revision or host(
+        ["git", "-C", str(ENGINE), "rev-parse", "HEAD"]).stdout.strip()
+    jobs = native_rehearsal_jobs(spec, cells)
+    seconds = int(spec.get("case_deadline_seconds", 600))
+    receipts = [run_native_cell(binary, job, work, revision=revision, seconds=seconds)
+                for job in jobs]
+    result = {"schema_version": 1, "kind": "native-twin-rehearsal", "tag": tag,
+              "topology": spec.get("topology"),
+              "matrix_sha256": manual_campaign.NATIVE_TWIN_MATRIX_SHA256,
+              "cells": receipts, "complete": True}
+    (work / "native-rehearsal.json").write_text(
+        json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({"complete": True, "cells": len(receipts), "output": str(work)},
+                     sort_keys=True), flush=True)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kv-matrix", action="store_true",
@@ -2423,6 +2527,9 @@ def main(argv=None):
     parser.add_argument("--image", default="tidehunter-rehearsal:latest")
     parser.add_argument("--cells", default=None,
                         help="comma-separated derived case ids; default is all selected cells")
+    parser.add_argument("--native-cells", default=None,
+                        help="comma-separated native twin case ids; runs on this host "
+                             "with no containers, root, RDMA or SPDK")
     parser.add_argument("--max-keys", type=int, default=4096,
                         help="cap a cell's dataset keys to fit the local disk and memory")
     parser.add_argument("--hours", type=float, default=4)
@@ -2431,6 +2538,8 @@ def main(argv=None):
     parser.add_argument("--keep", action="store_true",
                         help="keep containers and fixture for inspection")
     args = parser.parse_args(argv)
+    if args.native_cells is not None:
+        return run_native_rehearsal(args)
     if not 1024 <= args.max_keys <= 8192:
         raise SystemExit("--max-keys must be 1024..8192")
     try:

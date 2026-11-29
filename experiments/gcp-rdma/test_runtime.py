@@ -913,5 +913,61 @@ class SuiRuntimeTests(unittest.TestCase):
                 runtime.validate_runtime(dict(config, idle_stop_seconds=value))
 
 
-if __name__ == '__main__':
-    unittest.main()
+
+def solo_fleet():
+    return [{'index': 0, 'role': 'coordinator', 'name': 'run-0', 'id': '100',
+             'zone': 'us-central1-a', 'internal_ip': '10.0.0.1', 'rdma_ip': '10.1.0.1'}]
+
+
+class NativeTwinFleetTests(unittest.TestCase):
+    """The one-host native twin is the only fleet without owner hosts."""
+
+    def config(self, *, mode='native-twin', hosts=None):
+        return {'project_id': 'project', 'project_number': '123', 'bucket': 'bucket',
+                'machine_type': 'z4m-highmem-16', 'run_id': 'run',
+                'fleet': solo_fleet() if hosts is None else hosts,
+                'source_sha256': 'a' * 64, 'deadline_utc': deadline(),
+                'campaign_deadline_utc': (datetime.now(timezone.utc)
+                                          + timedelta(minutes=2)).isoformat(),
+                'package_root': '/mnt/tidehunter/run/package',
+                'package': {'source_sha256': 'a' * 64, 'source_revision': 'b' * 40,
+                            'object_key': 'runs/run/package.tar', 'generation': '1',
+                            'sha256': 'c' * 64},
+                'spec': {'suite': 'kv', 'mode': mode, 'backends': ['native'],
+                         'owner_hosts': 0}}
+
+    def test_native_twin_runtime_admits_one_host(self):
+        config = self.config()
+        self.assertIs(runtime.validate_runtime(config), config)
+        self.assertEqual(runtime._fleet(solo_fleet(), solo=True), solo_fleet())
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'one or five owner hosts'):
+            runtime._fleet(solo_fleet())
+
+    def test_native_twin_mode_requires_its_exact_layout(self):
+        config = self.config(hosts=fleet())
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'one-host native fleet'):
+            runtime.validate_runtime(config)
+        config = self.config()
+        config['spec']['owner_hosts'] = 1
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'one-host native fleet'):
+            runtime.validate_runtime(config)
+        config = self.config()
+        config['spec']['backends'] = ['tidehunter_nvme_rdma']
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'one-host native fleet'):
+            runtime.validate_runtime(config)
+
+    def test_distributed_modes_refuse_one_host(self):
+        for mode in ('standard', 'standard-with-live-nvmeof'):
+            config = self.config(mode=mode)
+            with self.subTest(mode=mode), \
+                    self.assertRaisesRegex(runtime.RuntimeSafetyError,
+                                           'one or five owner hosts'):
+                runtime.validate_runtime(config)
+
+    def test_a_solo_mailbox_still_checks_identity(self):
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'invalid fleet position'):
+            runtime.RemoteMailbox(Api(), 'bucket', 'run',
+                                  [dict(solo_fleet()[0], index=1)], 'a' * 64, deadline())
+
+
+

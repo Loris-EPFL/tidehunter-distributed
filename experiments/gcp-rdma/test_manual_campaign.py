@@ -2571,12 +2571,41 @@ class NativeTwinCampaignTest(unittest.TestCase):
             manual.admit_planned_cap(manual.native_twin_spec(), 'z4m-highmem-16',
                                      value=self.budget(378.83), watch_stop_usd=490.0)
 
-    def test_run_refuses_the_single_host_fleet_before_any_write(self):
+    @staticmethod
+    def image_config():
+        return {**CONFIG, 'image': 'projects/mysten-research/global/images/img',
+                'image_qualification': {
+                    'bucket': 'mysten-research-bench-artifacts',
+                    'object': 'runs/bench-0000000000000000/qualification/image-receipt.json',
+                    'generation': '1', 'sha256': 'a' * 64},
+                'qualification_profile': 'full'}
+
+    def test_run_requires_the_pinned_full_profile_receipt(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        cases = ({'image_qualification': None}, {'qualification_profile': 'focused'},
+                 {'image': 'projects/mysten-research/global/images/other'})
+        for change in cases:
+            with self.subTest(change=change), \
+                    patch.object(manual.gcp_budget, 'load', return_value=self.budget(378.83)):
+                with self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                    asyncio.run(manual.run({**self.image_config(), **change},
+                                           package_dir=str(root / 'package'),
+                                           revision='b' * 40,
+                                           spec=manual.native_twin_spec(), wheels=[],
+                                           base_image='projects/mysten-research/global/images/img',
+                                           base_image_id='42', rdma_device='irdma0',
+                                           output=root / 'out', execute=None,
+                                           surcharge_cents=250))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_run_admits_the_one_host_plan_until_the_package(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
         with patch.object(manual.gcp_budget, 'load', return_value=self.budget(378.83)):
-            with self.assertRaisesRegex(ValueError, 'coordinator-only fleet'):
-                asyncio.run(manual.run(CONFIG, package_dir=str(root / 'package'),
+            with self.assertRaises(FileNotFoundError):
+                asyncio.run(manual.run(self.image_config(),
+                                       package_dir=str(root / 'missing-package'),
                                        revision='b' * 40,
                                        spec=manual.native_twin_spec(), wheels=[],
                                        base_image='projects/mysten-research/global/images/img',
