@@ -402,21 +402,13 @@ def _perf_cell(cell_id, family, **changes):
 PERF_OFFERED_SECONDS = 8
 
 
-# Item 1: coordinator read cache sizes with the value LRU on and off.
 # Item 2: batched calls against the point base at the same caller count.
 # Item 3: open-loop read and write offered rates up to the knee.
 # Item 5: lane, pin and queue geometry, one variable at a time.
+# Every cell keeps the coordinator read cache and the value LRU disabled: the
+# owner decision is zero for both, so no cell varies them.
 PERF_CELLS_V1 = (
     _perf_cell("base-read-8k-c16", "base"),
-    _perf_cell("read-cache-256m", "read-cache", read_cache_bytes=256 * MIB),
-    _perf_cell("read-cache-1g", "read-cache", read_cache_bytes=GIB),
-    _perf_cell("read-cache-4g", "read-cache", read_cache_bytes=4 * GIB),
-    _perf_cell("value-cache-1000", "value-cache", value_cache_size=1000),
-    _perf_cell("value-cache-1000-1k", "value-cache", value_cache_size=1000, value_size=1024),
-    _perf_cell("value-cache-1000-read-cache-1g", "value-cache",
-               value_cache_size=1000, read_cache_bytes=GIB),
-    _perf_cell("read-cache-1g-1k", "read-cache", read_cache_bytes=GIB, value_size=1024),
-    _perf_cell("read-cache-1g-c4", "read-cache", read_cache_bytes=GIB, concurrency=4),
     _perf_cell("get-many-2", "batching", profile="read-many", batch_size=2,
                warmup_operations=2048, measurement_operations=131072),
     _perf_cell("get-many-8", "batching", profile="read-many", batch_size=8,
@@ -427,8 +419,6 @@ PERF_CELLS_V1 = (
                warmup_operations=2048, measurement_operations=4096),
     _perf_cell("get-many-128", "batching", profile="read-many", batch_size=128,
                warmup_operations=2048, measurement_operations=2048),
-    _perf_cell("get-many-26-read-cache-1g", "batching", profile="read-many", batch_size=26,
-               warmup_operations=4096, measurement_operations=10082, read_cache_bytes=GIB),
     _perf_cell("point-write-8k-c16", "batching", profile="point-write",
                warmup_operations=1024, measurement_operations=8192),
     _perf_cell("put-batch-2", "batching", profile="write-batch", batch_size=2,
@@ -466,6 +456,10 @@ PERF_CELLS_V1 = (
     _perf_cell("closed-read-c32", "offered", concurrency=32),
     _perf_cell("lanes4", "io", read_lanes=4),
     _perf_cell("lanes8", "io", read_lanes=8),
+    # The auto arm leaves `read_lanes` unset, so the engine resolves it to
+    # min(available CPUs, 64) on the coordinator host.
+    _perf_cell("lanesauto", "io", read_lanes=None),
+    _perf_cell("lanes16", "io", read_lanes=16),
     _perf_cell("pin-lanes2", "io", pin_read_lanes=True),
     _perf_cell("pin-lanes4", "io", read_lanes=4, pin_read_lanes=True),
     _perf_cell("io-queues-8", "io", io_queues=8),
@@ -531,11 +525,20 @@ def _validate_perf_variant(spec, cells):
             raise ValueError("perf cells share the 65,536-key dataset")
         if profile in ("point-read", "read-many") and cell["concurrency"] not in (4, 16, 32, 128):
             raise ValueError("perf read cells use 4, 16, 32 or 128 callers")
-        if (cell["read_cache_bytes"] < 0 or cell["value_cache_size"] < 0
-                or cell["read_lanes"] not in (2, 4, 8)
+        lanes = cell["read_lanes"]
+        # Absent lanes are the engine's automatic count; the explicit arms stay
+        # inside the reviewed set. A zero cache and value LRU are fixed.
+        if (cell["read_cache_bytes"] != 0 or cell["value_cache_size"] != 0
+                or (lanes is not None and lanes not in (2, 4, 8, 16))
                 or cell["io_queues"] not in (4, 8, 16) or cell["poll_queues"] not in (0, 1, 2)):
             raise ValueError("perf cell geometry outside the reviewed bounds")
-        if cell["pin_read_lanes"] and cell["read_lanes"] > cell["io_queues"]:
+        # The engine admits a coordinator only when the read cache plus the
+        # 64 MiB in-flight window fits the allowance. A wider lane arm keeps
+        # that same window, so every arm is checked against its allowance.
+        allowance = _perf_knobs(cell)["read_memory_allowance_bytes"]
+        if cell["read_cache_bytes"] + 64 * MIB > allowance:
+            raise ValueError("perf read allowance does not cover the cache and in-flight window")
+        if (cell["pin_read_lanes"] and lanes is not None and lanes > cell["io_queues"]):
             raise ValueError("pinned perf lanes must not exceed the I/O queue count")
         if cell["offered_ops_per_second"] is not None and (
                 cell["offered_ops_per_second"] not in (50_000, 100_000, 200_000, 400_000, 800_000)
