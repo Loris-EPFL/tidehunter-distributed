@@ -232,6 +232,66 @@ fn one_progress_wake_reaches_sixty_four_waiters() {
     );
 }
 
+/// Many waiters and a producer race the register/release handshake with no
+/// deadline. Every waiter must finish every round: a lost wake-up would strand
+/// a parked reader forever.
+///
+/// The producer bumps until every waiter reports completion, so the loop is
+/// progress-bound rather than time-bound. A fixed bump budget turns a stranded
+/// reader into a failure instead of a hung test, and the safety wake reports
+/// it as `lost`.
+#[test]
+fn waiters_and_progress_race_without_stranding_a_reader() {
+    const WAITERS: usize = 16;
+    const ROUNDS: usize = 64;
+    let state = State::for_test(1, 8);
+    let done = AtomicUsize::new(0);
+    let lost = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..WAITERS {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    let observed = state.admission_generation();
+                    if state.wait_admission(observed, None).is_err() {
+                        // Only the safety wake stops a wait with `None`; a
+                        // correct handshake never reaches it.
+                        return;
+                    }
+                }
+                done.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        // One bump per waiter round plus alignment slack. A correct handshake
+        // needs at most one bump per wait, so the budget cannot expire.
+        let mut budget = WAITERS * ROUNDS * 8 + 1024;
+        while done.load(Ordering::Acquire) < WAITERS {
+            if budget == 0 {
+                lost.store(true, Ordering::Release);
+                // Release every stranded waiter so the scope can join.
+                state.poison();
+                break;
+            }
+            state.note_admission_progress();
+            budget -= 1;
+            std::thread::yield_now();
+        }
+    });
+    assert!(
+        !lost.load(Ordering::Acquire),
+        "the producer never exhausted its wake budget: no waiter was stranded"
+    );
+    assert_eq!(
+        done.load(Ordering::Acquire),
+        WAITERS,
+        "every waiter finished every round"
+    );
+    assert_eq!(
+        state.admission_waiters(),
+        0,
+        "every waiter unregisters on return"
+    );
+}
+
 /// Poison wakes every registered waiter, and each reports the typed failure
 /// instead of returning success.
 #[test]
@@ -331,10 +391,18 @@ fn coalescing_is_exact_per_owner() {
         state.flights[0].lock().find(0, &other).is_some(),
         "a second position in one owner stays addressable"
     );
-    // Slots are per owner: owner 1's slot 2 is distinct from owner 0's slots.
-    assert!(
-        state.flight_ready[2].is_ready(),
-        "owner 1's slot is a separate signal"
+    // Slots are per owner: owner 1's global slot 2 maps to local slot 0 of
+    // owner 1's registry, never to a slot of owner 0.
+    assert_eq!(second.slot, 2, "owner 1's first slot is the global slot 2");
+    assert_eq!(
+        state.flights[1].lock().local(second.slot),
+        Some(0),
+        "owner 1's registry maps the global slot to its local slot"
+    );
+    assert_eq!(
+        state.flights[0].lock().local(second.slot),
+        None,
+        "owner 0's registry does not own owner 1's slot"
     );
 }
 

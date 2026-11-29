@@ -1767,6 +1767,9 @@ impl ReadService {
         if self.state.retained_counts_seqcst() != (0, 0) {
             // SeqCst: same handshake; this caller owns the flag it just set.
             self.state.admission_paused.store(false, Ordering::SeqCst);
+            // Admissions refused by the transient pause refunded silently, so
+            // they did not wake anyone. Wake waiters now that the pause ended.
+            self.state.wake_all_admission_waiters();
             return Err(LocalDbError::new(
                 "finish or drop outstanding reads before changing NVMe-oF",
             ));

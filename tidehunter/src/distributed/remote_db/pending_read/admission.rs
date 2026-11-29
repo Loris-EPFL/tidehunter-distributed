@@ -11,8 +11,11 @@
 //!    Both are reserved against the limit and released by the last owner of
 //!    one `Credit`. A release below zero is accounting drift and fails closed.
 //! 2. A release adds to `generation` before it reads `waiters`, and a waiter
-//!    registers in `waiters` before it reads `generation`. A waiter therefore
-//!    either observes the release or is registered when the producer wakes.
+//!    registers in `waiters` before it reads `generation`. This is a
+//!    store-then-load pattern on both sides (Dekker), so every one of those
+//!    four accesses is `SeqCst`: the two stores and two loads form one total
+//!    order, and at least one side observes the other. Weaker orderings let
+//!    both sides miss each other and strand a parked reader.
 //! 3. A waiter parks only while its observed generation is current.
 //! 4. A poisoned or closed authority wakes every registered waiter.
 use super::*;
@@ -100,11 +103,14 @@ impl Admission {
 
     /// Publish admission progress and wake registered waiters.
     ///
-    /// The generation is added before `waiters` is read, so a waiter that
-    /// registers after this read still observes the new generation.
+    /// `SeqCst` on the store and the load is required: the waiter performs the
+    /// mirrored store-then-load, so a weaker order lets both sides miss each
+    /// other. With `SeqCst` the generation add happens before the waiters read
+    /// in one total order, so a waiter that registers after this read also
+    /// observes the new generation.
     fn note_progress(&self) -> bool {
-        self.generation.fetch_add(1, Ordering::Release);
-        if self.waiters.load(Ordering::Acquire) == 0 {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) == 0 {
             return false;
         }
         let _park = self.park.lock();
@@ -127,17 +133,17 @@ struct AdmissionWaiter<'a>(&'a Admission);
 
 impl<'a> AdmissionWaiter<'a> {
     fn register(admission: &'a Admission) -> Self {
-        // AcqRel: pair with the producer's Acquire load of `waiters`, so a
-        // producer either sees this registration or this waiter sees the
-        // producer's generation add.
-        admission.waiters.fetch_add(1, Ordering::AcqRel);
+        // SeqCst: one store of the producer/waiter handshake (see invariant 2).
+        // The waiter's following generation load must not move before it.
+        admission.waiters.fetch_add(1, Ordering::SeqCst);
         Self(admission)
     }
 }
 
 impl Drop for AdmissionWaiter<'_> {
     fn drop(&mut self) {
-        // AcqRel: pair with the producer's Acquire load of `waiters`.
+        // AcqRel: the waiter has already left the handshake; this only keeps
+        // the count exact for a producer that is about to read it.
         self.0.waiters.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -311,8 +317,12 @@ impl State {
     }
 
     /// Current admission progress counter.
+    ///
+    /// `SeqCst`: this load is the waiter's half of the progress handshake
+    /// (see invariant 2), so it must take part in the same total order as the
+    /// producer's generation add and waiters load.
     pub(super) fn admission_generation(&self) -> u64 {
-        self.admission.generation.load(Ordering::Acquire)
+        self.admission.generation.load(Ordering::SeqCst)
     }
 
     /// Registered admission waiters (test observation only).
