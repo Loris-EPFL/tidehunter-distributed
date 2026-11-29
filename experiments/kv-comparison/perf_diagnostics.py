@@ -41,7 +41,18 @@ def _tool(name):
 
 
 def _namespace_devices():
-    return sorted(path.name for path in Path("/dev").glob("nvme*n[0-9]") if path.is_block_device())
+    """Every namespace with its controller transport; fabrics rows are the NVMe-oF ones."""
+    rows = []
+    for controller in sorted(Path("/sys/class/nvme").glob("nvme[0-9]*")):
+        try:
+            transport = (controller / "transport").read_text().strip() or "unknown"
+        except OSError:
+            transport = "unknown"
+        for device in sorted(Path("/dev").glob(controller.name + "n[0-9]*")):
+            if device.is_block_device() and re.fullmatch(r"nvme[0-9]+n[0-9]+", device.name):
+                rows.append({"device": "/dev/" + device.name, "controller": controller.name,
+                             "transport": transport})
+    return rows
 
 
 def _subsystems():
@@ -228,10 +239,12 @@ def fio(args):
         return _emit({"status": "not_available", "reason": "fio missing"})
     device = args.device
     if device is None:
-        devices = _namespace_devices()
-        if not devices:
-            return _emit({"status": "not_available", "reason": "no connected NVMe-oF namespace"})
-        device = "/dev/" + devices[0]
+        fabrics = [row["device"] for row in _namespace_devices()
+                   if row["transport"] in ("rdma", "tcp", "fc")]
+        if not fabrics:
+            return _emit({"status": "not_available",
+                          "reason": "no connected NVMe-oF namespace"})
+        device = fabrics[0]
     if not Path(device).is_block_device():
         return _emit({"status": "not_available", "reason": "namespace is not a block device",
                       "device": device})
