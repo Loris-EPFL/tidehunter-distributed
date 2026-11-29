@@ -6,6 +6,7 @@ use super::completion::DrainStop;
 use super::core::WriteCore;
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::tcp::DURABLE_PROGRESS_MAX_WAIT;
 use crate::distributed::types::BatchVersion;
 use std::sync::{Arc, atomic::Ordering};
@@ -77,7 +78,7 @@ impl WriteCore {
     /// an older stream is sealed, so the set and its ends cannot change between
     /// this read and the store that uses it.
     fn older_streams(&self) -> Vec<OlderStream> {
-        let mut publisher = self.publisher.lock();
+        let mut publisher = self.publisher_lock(PublisherLockClass::Checkpoint);
         let state = publisher.checkpoint_state();
         let retained =
             super::super::fencing_generations::retained_below(state.manifest, self.epoch);
@@ -102,7 +103,10 @@ impl WriteCore {
         &self,
     ) -> super::super::stream_positions::StreamPressure {
         super::super::stream_positions::StreamPressure::new(
-            self.publisher.lock().checkpoint_state().positions.len(),
+            self.publisher_lock(PublisherLockClass::Control)
+                .checkpoint_state()
+                .positions
+                .len(),
         )
     }
 

@@ -874,6 +874,43 @@ fn leased_async_timing_counts_only_validated_completion() {
 }
 
 #[test]
+fn adoption_queued_behind_an_in_flight_round_records_its_wait() {
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer_without_ahead();
+    write(&mut client, &fixture.batch(0));
+    client.submit_leased_adoption().unwrap();
+    // A second batch lands while the first round is in flight: its adoption
+    // waits behind that round, not behind a busy control slot.
+    write(&mut client, &fixture.batch(1));
+    client.submit_leased_adoption().unwrap();
+    let queued = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        queued.adoption_async_exchanges, 1,
+        "one adoption round is in flight"
+    );
+    assert_eq!(
+        queued.adoption_queue_deferrals, 1,
+        "the queued request arms one intent"
+    );
+    assert_eq!(
+        queued.adoption_queue_wait_samples, 0,
+        "a queued request records its wait only when it submits"
+    );
+    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    client.submit_leased_adoption().unwrap();
+    let submitted = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        submitted.adoption_async_exchanges, 2,
+        "the queued request submits after the round completes"
+    );
+    assert_eq!(submitted.adoption_queue_wait_samples, 1);
+    assert!(
+        submitted.adoption_queue_wait_ns > 0,
+        "the queued request waited behind the round"
+    );
+}
+
+#[test]
 fn leased_history_full_settles_before_another_submission() {
     let fixture = Fixture::new(DurabilityTier::Native, 8 * 1024 * 1024);
     let mut client = fixture.writer_without_ahead();

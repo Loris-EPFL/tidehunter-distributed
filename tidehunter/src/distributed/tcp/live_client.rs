@@ -384,6 +384,10 @@ pub(super) struct LeasedWriter {
     receipt_config: Option<super::PartitionConfig>,
     pending: Option<PendingAdoption>,
     pending_started: Option<Instant>,
+    /// First asynchronous adoption submission that found the control slot
+    /// busy. Cleared by the successful submit that records the wait, and by a
+    /// synchronous settle that closes the extent itself.
+    pending_intent: Option<Instant>,
     /// Two deques, allocated at configuration and recycled after validated close.
     prefix_buffers: [std::collections::VecDeque<LeasedPrefix>; 2],
     flights: std::collections::VecDeque<LeasedFlight>,
@@ -1097,22 +1101,26 @@ impl super::Client {
     /// error: the next pass submits the accumulated prefix when it becomes free.
     pub(crate) fn submit_leased_adoption(&mut self) -> Result<(), super::TcpError> {
         self.ensure_leased_healthy()?;
-        if self.live_leased.pending.is_some() {
-            return Ok(());
-        }
-        let (target, extent, close) = if let Some(closing) = &self.live_leased.closing {
-            (PendingTarget::Closing, closing, true)
-        } else if let Some(current) = &self.live_leased.current {
-            if self.lease_ahead() && self.live_leased.next.is_none() {
-                (PendingTarget::Prelease, current, false)
-            } else if current.written_end > current.declared_through {
-                (PendingTarget::Current, current, false)
-            } else {
-                return Ok(());
-            }
-        } else {
+        let Some(target) = self.adoption_target() else {
+            // Nothing is unadopted, so a queued intent is stale.
+            self.live_leased.pending_intent = None;
             return Ok(());
         };
+        if self.live_leased.pending.is_some() {
+            // Adoption work is ready but the previous round still owns the
+            // control slot: this request waits behind that owner round. A
+            // prelease is a lease request, not an adoption, and is not counted.
+            if target != PendingTarget::Prelease {
+                self.arm_adoption_intent();
+            }
+            return Ok(());
+        }
+        let extent = match target {
+            PendingTarget::Closing => self.live_leased.closing.as_ref(),
+            PendingTarget::Current | PendingTarget::Prelease => self.live_leased.current.as_ref(),
+        }
+        .ok_or_else(|| super::TcpError::new("adoption work without an extent"))?;
+        let close = target == PendingTarget::Closing;
         let (epoch, token, through) = (
             extent.lease.extent.segment.epoch,
             extent.lease.extent.token,
@@ -1127,6 +1135,10 @@ impl super::Client {
             Ok(true) => {
                 #[cfg(test)]
                 crate::failpoints::write_model::adoption(target != PendingTarget::Prelease, true);
+                let intent = self.live_leased.pending_intent.take();
+                if let (Some(intent), Some(counters)) = (intent, &self.live_counters) {
+                    counters.record_adoption_queue_wait(super::elapsed_ns(intent));
+                }
                 self.live_leased.pending_started = Some(Instant::now());
                 self.live_leased.pending = Some(PendingAdoption {
                     through,
@@ -1151,11 +1163,45 @@ impl super::Client {
                 }
                 Ok(())
             }
-            Ok(false) => Ok(()),
+            Ok(false) => {
+                // The exclusive control slot is busy. Keep one intent per
+                // adoption request, so the wait starts at the first refusal.
+                if target != PendingTarget::Prelease {
+                    self.arm_adoption_intent();
+                }
+                Ok(())
+            }
             Err(error) => {
+                self.live_leased.pending_intent = None;
                 self.live_write_failed = true;
                 Err(error)
             }
+        }
+    }
+
+    /// The adoption this writer owes now: a closing extent first, then frames
+    /// written past the declared frontier. `None` when nothing is unadopted, so
+    /// an armed queue-wait intent is stale.
+    fn adoption_target(&self) -> Option<PendingTarget> {
+        if self.live_leased.closing.is_some() {
+            return Some(PendingTarget::Closing);
+        }
+        let current = self.live_leased.current.as_ref()?;
+        if self.lease_ahead() && self.live_leased.next.is_none() {
+            return Some(PendingTarget::Prelease);
+        }
+        (current.written_end > current.declared_through).then_some(PendingTarget::Current)
+    }
+
+    /// Starts the queue wait of one adoption request at its first refusal,
+    /// whether the refusal came from an in-flight round or a busy control slot.
+    fn arm_adoption_intent(&mut self) {
+        if self.live_leased.pending_intent.is_some() {
+            return;
+        }
+        self.live_leased.pending_intent = Some(Instant::now());
+        if let Some(counters) = &self.live_counters {
+            counters.record_adoption_queue_deferral();
         }
     }
 
@@ -1268,6 +1314,8 @@ impl super::Client {
                 1,
             );
         }
+        // The settle owns the control slot: a queued adoption intent is moot.
+        self.live_leased.pending_intent = None;
         result
     }
 
@@ -1276,11 +1324,46 @@ impl super::Client {
         released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
+        self.close_leased_extent_inner(released, timeline, false)
+    }
+
+    /// The close of a checkpoint or lifecycle control request. It records how
+    /// long the request waited for a pending asynchronous adoption, so a control
+    /// stall can be attributed to adoption instead of to its own work.
+    pub(crate) fn close_leased_extent_for_control(
+        &mut self,
+        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
+    ) -> Result<(), super::TcpError> {
+        self.close_leased_extent_inner(released, timeline, true)
+    }
+
+    fn close_leased_extent_inner(
+        &mut self,
+        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
+        control_wait: bool,
+    ) -> Result<(), super::TcpError> {
+        // One measurement per close: the first pass stamps it, so a resumed
+        // second pass counts nothing rather than the wait twice.
+        let mut adoption_wait = None;
+        let mut counted = false;
         let result = self.leased_step(BreakKind::Session, |client| {
             client.ensure_leased_healthy()?;
             client.drain_leased_flights(released, timeline)?;
+            if control_wait
+                && !counted
+                && (client.live_leased.pending.is_some() || client.live_leased.closing.is_some())
+            {
+                adoption_wait = Some(Instant::now());
+                counted = true;
+            }
+            let adoption_wait = adoption_wait.take();
             client.wait_closing_extent(false)?;
             client.wait_leased_adoption()?;
+            if let (Some(started), Some(counters)) = (adoption_wait, &client.live_counters) {
+                counters.record_control_adoption_wait(super::elapsed_ns(started));
+            }
             if client.live_leased.current.is_none() {
                 return Ok(());
             }
@@ -1293,6 +1376,8 @@ impl super::Client {
             }
             Ok(())
         });
+        // The close owns the control slot: a queued adoption intent is moot.
+        self.live_leased.pending_intent = None;
         if result.is_err() {
             self.live_write_failed = true;
         }

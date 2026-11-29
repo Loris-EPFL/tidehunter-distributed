@@ -221,6 +221,11 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub durable_cut: OnceLock<super::super::durable_cut::DurableCut>,
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
+    /// Evidence counters for the publisher-lock stall split and the readable
+    /// wait, registered once on `live_metrics` so both the evidence JSON and
+    /// the Prometheus forwarder carry them. Inert when no registry was given.
+    pub(super) stall_counters:
+        Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>>,
     #[cfg(test)]
     pub test_hooks: Mutex<TestHooks>,
     owner_controls: Vec<(u32, ControlHandle)>,
@@ -248,6 +253,12 @@ impl WriteCore {
             .zip(&open.config.endpoints)
             .map(|(worker, endpoint)| (endpoint.partition, worker.control_handle()))
             .collect();
+        // Evidence-only registration; a refused producer leaves the counters
+        // absent and never fails the open.
+        let stall_counters = open
+            .live_metrics
+            .as_ref()
+            .and_then(|metrics| metrics.register().ok());
         Arc::new(Self {
             config: open.config,
             shape: open.shape,
@@ -279,6 +290,7 @@ impl WriteCore {
             durable_cut: OnceLock::new(),
             live_pool: open.live_pool,
             live_metrics: open.live_metrics,
+            stall_counters,
             #[cfg(test)]
             test_hooks: Mutex::new(TestHooks::default()),
             sequencer: Sequencer::new(capacity),
@@ -550,7 +562,12 @@ impl WriteCore {
                 let _ = entered.try_send(());
             }
         }
-        self.wait_floor_covers(version.sequence + 1, deadline)
+        let started = std::time::Instant::now();
+        let result = self.wait_floor_covers(version.sequence + 1, deadline);
+        if let Some(counters) = &self.stall_counters {
+            counters.record_wait_readable(super::super::elapsed(started));
+        }
+        result
             .map(|()| version)
             .map_err(|error| LocalDbError::unknown(version, error))
     }

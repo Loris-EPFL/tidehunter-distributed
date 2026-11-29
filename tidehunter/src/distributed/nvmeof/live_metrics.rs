@@ -234,7 +234,36 @@ counter_fields!(
     resume_attempts,
     resume_rewrites,
     resume_frames,
-    resume_refused;
+    resume_refused,
+    // Publisher mutex wait, hold and acquisition count per caller class. Wait
+    // and hold are independent sums over the acquisitions; this split names
+    // the class that held the lock during a write stall.
+    publisher_publication_wait_ns,
+    publisher_publication_hold_ns,
+    publisher_publication_acquisitions,
+    publisher_publication_contended,
+    publisher_checkpoint_wait_ns,
+    publisher_checkpoint_hold_ns,
+    publisher_checkpoint_acquisitions,
+    publisher_checkpoint_contended,
+    publisher_control_wait_ns,
+    publisher_control_hold_ns,
+    publisher_control_acquisitions,
+    publisher_control_contended,
+    /// Asynchronous adoption requests that waited before submission: first
+    /// refused intent (an in-flight round or a busy control slot) to the
+    /// submitted request.
+    adoption_queue_wait_ns,
+    adoption_queue_wait_samples,
+    /// Adoption intents whose first submission was refused.
+    adoption_queue_deferrals,
+    /// Checkpoint or lifecycle control requests that waited for a pending
+    /// asynchronous adoption, and that wait (closing-extent plus round).
+    control_adoption_waits,
+    control_adoption_wait_ns,
+    /// Acknowledged writes that waited for the published prefix to cover them.
+    wait_readable_ns,
+    wait_readable_samples;
     max:
     // Peak over each producer's lifetime; aggregation keeps the largest peak.
     max_leased_in_flight,
@@ -279,6 +308,16 @@ pub(crate) enum LiveWriteFailure {
     Short,
     TimedOut,
     Full,
+}
+
+/// The caller class of one publisher-mutex acquisition. The three classes are
+/// the paths that serialize on that mutex: version-ordered write publication,
+/// checkpoint snapshot capture, and control observation.
+#[derive(Clone, Copy)]
+pub(crate) enum PublisherLockClass {
+    Publication,
+    Checkpoint,
+    Control,
 }
 
 /// Why one owner-worker drain of the READY owner queue stopped.
@@ -566,6 +605,84 @@ impl LiveNvmeCounters {
         };
         sum.fetch_add(nanoseconds, Ordering::Relaxed);
         count.fetch_add(samples, Ordering::Relaxed);
+    }
+
+    /// One publisher-mutex acquisition of `class`: the wait before the lock
+    /// and the hold after it are summed, and the acquisition count rises once.
+    pub(crate) fn record_publisher_lock(
+        &self,
+        class: PublisherLockClass,
+        waited_ns: u64,
+        held_ns: u64,
+    ) {
+        let (wait, hold, acquisitions) = match class {
+            PublisherLockClass::Publication => (
+                &self.publisher_publication_wait_ns,
+                &self.publisher_publication_hold_ns,
+                &self.publisher_publication_acquisitions,
+            ),
+            PublisherLockClass::Checkpoint => (
+                &self.publisher_checkpoint_wait_ns,
+                &self.publisher_checkpoint_hold_ns,
+                &self.publisher_checkpoint_acquisitions,
+            ),
+            PublisherLockClass::Control => (
+                &self.publisher_control_wait_ns,
+                &self.publisher_control_hold_ns,
+                &self.publisher_control_acquisitions,
+            ),
+        };
+        // Relaxed: independent evidence, not publication of stream state.
+        wait.fetch_add(waited_ns, Ordering::Relaxed);
+        hold.fetch_add(held_ns, Ordering::Relaxed);
+        acquisitions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One acquisition of `class` that found the publisher mutex busy. It is
+    /// counted before the caller blocks, so a waiter is visible while it waits.
+    pub(crate) fn record_publisher_contention(&self, class: PublisherLockClass) {
+        let contended = match class {
+            PublisherLockClass::Publication => &self.publisher_publication_contended,
+            PublisherLockClass::Checkpoint => &self.publisher_checkpoint_contended,
+            PublisherLockClass::Control => &self.publisher_control_contended,
+        };
+        // Relaxed: independent evidence, not publication of the mutex state.
+        contended.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One asynchronous adoption request that waited for the exclusive control
+    /// slot before submission.
+    pub(crate) fn record_adoption_queue_wait(&self, waited_ns: u64) {
+        // Relaxed: evidence only, not control-slot synchronization.
+        self.adoption_queue_wait_ns
+            .fetch_add(waited_ns, Ordering::Relaxed);
+        self.adoption_queue_wait_samples
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One adoption intent whose first submission was refused.
+    pub(crate) fn record_adoption_queue_deferral(&self) {
+        // Relaxed: evidence only, not control-slot synchronization.
+        self.adoption_queue_deferrals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One checkpoint or lifecycle control request that waited for a pending
+    /// asynchronous adoption. The wait starts after the in-flight frame drain
+    /// and covers the closing-extent wait and the adoption round only.
+    pub(crate) fn record_control_adoption_wait(&self, waited_ns: u64) {
+        // Relaxed: evidence only, not control-slot synchronization.
+        self.control_adoption_waits.fetch_add(1, Ordering::Relaxed);
+        self.control_adoption_wait_ns
+            .fetch_add(waited_ns, Ordering::Relaxed);
+    }
+
+    /// One acknowledged write that waited for the published prefix to cover it.
+    pub(crate) fn record_wait_readable(&self, waited_ns: u64) {
+        // Relaxed: evidence only, not a publication barrier.
+        self.wait_readable_ns
+            .fetch_add(waited_ns, Ordering::Relaxed);
+        self.wait_readable_samples.fetch_add(1, Ordering::Relaxed);
     }
 }
 

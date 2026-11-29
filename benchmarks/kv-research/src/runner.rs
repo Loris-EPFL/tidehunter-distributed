@@ -1049,6 +1049,27 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "resume_rewrites",
     "resume_frames",
     "resume_refused",
+    // Publisher-lock stall split and readable wait: monotonic `fetch_add`
+    // counters in live_metrics.rs, so they are measurement deltas.
+    "publisher_publication_wait_ns",
+    "publisher_publication_hold_ns",
+    "publisher_publication_acquisitions",
+    "publisher_publication_contended",
+    "publisher_checkpoint_wait_ns",
+    "publisher_checkpoint_hold_ns",
+    "publisher_checkpoint_acquisitions",
+    "publisher_checkpoint_contended",
+    "publisher_control_wait_ns",
+    "publisher_control_hold_ns",
+    "publisher_control_acquisitions",
+    "publisher_control_contended",
+    "adoption_queue_wait_ns",
+    "adoption_queue_wait_samples",
+    "adoption_queue_deferrals",
+    "control_adoption_waits",
+    "control_adoption_wait_ns",
+    "wait_readable_ns",
+    "wait_readable_samples",
 ];
 /// Lifetime maxima of `LiveNvmeCounts`: gauge peaks recorded at both boundaries, never deltas.
 const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
