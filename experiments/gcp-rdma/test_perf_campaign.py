@@ -174,6 +174,35 @@ class PreparedAdmissionTest(unittest.TestCase):
             self.assertEqual(self._admit(manual.two_tier_spec(), Path(temporary)),
                              manual.TWO_TIER_CELLS)
 
+    def test_rehearsal_perf_spec_admits_the_tcp_route(self):
+        rehearsal = dict(manual.perf_spec(), backends=['tidehunter_nvme_tcp'], rehearsal=True)
+        jobs = cloud.make_matrix({key: value for key, value in rehearsal.items()
+                                  if key != 'suite'})
+        self.assertEqual(len(jobs), CELLS)
+        self.assertEqual({job['backend'] for job in jobs}, {'tidehunter_nvme_tcp'})
+        config = {'spec': dict(rehearsal), 'jobs': jobs,
+                  'fleet': _offline_config()['fleet']}
+        prep = controller.live_nvme_preparation(config, jobs[0]['case_id'], 'tcp')
+        self.assertEqual(prep['transport'], 'tcp')
+        self.assertEqual(len(prep['addresses']), 5)
+
+    def test_cloud_refuses_the_rehearsal_flag(self):
+        rehearsal = dict(manual.perf_spec(), backends=['tidehunter_nvme_tcp'], rehearsal=True)
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(rehearsal)
+        with self.assertRaises(ValueError):
+            manual.dry_run(rehearsal)
+
+    def test_rehearsal_requires_tcp_and_the_reviewed_spec_requires_rdma(self):
+        # The flag admits TCP only, and TCP without the flag is refused.
+        tcp = dict(manual.perf_spec(), backends=['tidehunter_nvme_tcp'])
+        with self.assertRaises(ValueError):
+            cloud.make_matrix({key: value for key, value in tcp.items() if key != 'suite'})
+        rdma_with_flag = dict(manual.perf_spec(), rehearsal=True)
+        with self.assertRaises(ValueError):
+            cloud.make_matrix({key: value for key, value in rdma_with_flag.items()
+                               if key != 'suite'})
+
     def test_perf_cell_without_prepared_document_is_refused(self):
         job = manual._reviewed_jobs(manual.perf_spec())[0]
         with self.assertRaises(ValueError):

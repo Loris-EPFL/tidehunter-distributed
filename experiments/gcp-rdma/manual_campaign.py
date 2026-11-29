@@ -499,6 +499,8 @@ def q0_quote(spec):
 
 
 def _reviewed_jobs(spec):
+    if isinstance(spec, dict) and spec.get('rehearsal') is not None:
+        raise ValueError('the local rehearsal flag is not admissible in a cloud campaign')
     if isinstance(spec, dict) and spec.get('selection') == Q1_PROFILE:
         raise ValueError('nvmeof_q1 is offline-only until the Q1 workload and guest adapters land; use q1_admit.py')
     if isinstance(spec, dict) and spec.get('selection') == q0_campaign.SELECTION:

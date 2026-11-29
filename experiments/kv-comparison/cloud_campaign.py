@@ -499,8 +499,13 @@ def _validate_perf_variant(spec, cells):
         raise ValueError("unknown perf variant")
     if spec.get("mode") != "standard-with-live-nvmeof":
         raise ValueError("perf cells require the live NVMe-oF mode")
-    if spec.get("backends") != ["tidehunter_nvme_rdma"]:
-        raise ValueError("perf cells require the Tidehunter live transport only")
+    rehearsal = spec.get("rehearsal", False)
+    if rehearsal is not False and rehearsal is not True:
+        raise ValueError("perf rehearsal must be the literal true")
+    expected = ["tidehunter_nvme_tcp"] if rehearsal else ["tidehunter_nvme_rdma"]
+    if spec.get("backends") != expected:
+        raise ValueError("perf cells require the reviewed live transport"
+                         + (" (TCP only for a local rehearsal)" if rehearsal else ""))
     if spec.get("repeats") != 1 or spec.get("oracle_presence", "strict") != "strict":
         raise ValueError("perf cells require one strict-rule repeat")
     ids = [cell["id"] for cell in cells]
@@ -550,10 +555,11 @@ def perf_matrix(spec):
         raise ValueError("perf spec must declare the reviewed cell count")
     _validate_perf_variant(spec, cells)
     jobs = []
+    backend = spec["backends"][0]
     for index, cell in enumerate(cells):
         knobs = _perf_knobs(cell)
         job = {
-            "backend": "tidehunter_nvme_rdma", "repeat": 0, "profile": cell["profile"],
+            "backend": backend, "repeat": 0, "profile": cell["profile"],
             "cohort": "primary_rf1", "owner_count": 5,
             "value_size": cell["value_size"], "keys": cell["keys"],
             "mix": dict(PERF_PROFILE_MIX[cell["profile"]]),

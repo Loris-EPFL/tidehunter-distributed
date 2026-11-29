@@ -31,6 +31,10 @@ args = dict(go['arguments'])
 config = args.pop('config')
 output = Path(args['output'])
 watch_stop_usd = go.get('watch_stop_usd', manual_campaign.CAMPAIGN_CAP_WATCH_STOP_USD)
+# The local rehearsal flag never reaches a cloud campaign; refuse before any
+# output directory, lease or reservation exists.
+if 'rehearsal' in args['spec']:
+    raise ValueError('the local rehearsal flag is not admissible in a cloud campaign')
 # Campaign cap gate: the run path reserves against the weekly limit only, so
 # this refusal is the one check of the USD cap and the watch stop. Nothing is
 # written before it passes.
