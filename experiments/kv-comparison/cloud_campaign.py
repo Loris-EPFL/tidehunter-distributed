@@ -2620,11 +2620,21 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
         if counters["completed_write_ops"] <= 0 or counters["completed_write_bytes"] <= 0:
             reasons.append("no completed live NVMe writes observed")
     if any(mix.get(name, 0) for name in ("read", "get_many")):
-        if counters["completed_read_ops"] <= 0 or counters["completed_read_bytes"] <= 0:
+        read_ops = counters["completed_read_ops"]
+        read_bytes = counters["completed_read_bytes"]
+        if (read_ops <= 0) != (read_bytes <= 0):
+            reasons.append("incomplete completed live NVMe read counters")
+        elif read_ops <= 0:
             if not cache_declared:
                 reasons.append("no completed live NVMe reads observed")
             else:
                 cache_served_all_reads = True
+                # The runner takes its start boundary after preload, so a
+                # positive cumulative total proves the live write route carried
+                # the dataset even when no measurement read reached an owner.
+                if (start.get("completed_write_ops", 0) <= 0
+                        or start.get("completed_write_bytes", 0) <= 0):
+                    reasons.append("no completed live NVMe writes during preload")
                 if job.get("coordinator_cache_bytes"):
                     first = (data.get("start") or {}).get("coordinator") or {}
                     last = (data.get("end") or {}).get("coordinator") or {}

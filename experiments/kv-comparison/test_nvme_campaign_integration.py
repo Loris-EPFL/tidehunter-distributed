@@ -678,12 +678,23 @@ class CacheDeclaredReadAdmissionTest(unittest.TestCase):
         self.assertIn('no completed live NVMe reads observed', result['reasons'])
         self.assertFalse(result['cache_served_all_reads'])
 
-    def test_cache_declared_zero_live_writes_still_rejects(self):
-        job = self.read_job(value_cache_size=1000,
-                            mix=cloud_campaign.mix(read=90, put=10))
-        result = cloud_campaign.qualify_live_nvme_measurement(self.evidence(), job)
+    def test_cache_declared_read_only_cell_requires_preload_writes(self):
+        job = self.read_job(value_cache_size=1000)
+        evidence = self.evidence()
+        for boundary in (evidence['start']['live_nvmeof'], evidence['end']['live_nvmeof']):
+            boundary['completed_write_ops'] = 0
+            boundary['completed_write_bytes'] = 0
+        result = cloud_campaign.qualify_live_nvme_measurement(evidence, job)
         self.assertFalse(result['qualified'])
-        self.assertIn('no completed live NVMe writes observed', result['reasons'])
+        self.assertIn('no completed live NVMe writes during preload', result['reasons'])
+
+    def test_one_zero_read_counter_is_not_all_hit(self):
+        job = self.read_job(value_cache_size=1000)
+        result = cloud_campaign.qualify_live_nvme_measurement(
+            self.evidence(completed_read_ops=5), job)
+        self.assertFalse(result['qualified'])
+        self.assertIn('incomplete completed live NVMe read counters', result['reasons'])
+        self.assertFalse(result['cache_served_all_reads'])
 
 
 class HostCpuIntervalTests(unittest.TestCase):

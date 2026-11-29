@@ -419,9 +419,12 @@ class CloudMatrixTests(unittest.TestCase):
 
     def test_live_cache_hit_cohort_can_avoid_measurement_io_with_accounting(self):
         zero = dict.fromkeys(cloud.LIVE_NVME_COUNTERS, 0)
+        # The start boundary follows preload, so the live write route is already
+        # proven there; the measurement window itself carries no live I/O.
+        preloaded = dict(zero, completed_write_ops=64, completed_write_bytes=65536)
         evidence = {"measurement_attempted": True, "measurement_drained": True,
-                    "start": {"live_nvmeof": zero, "coordinator": {"hits": 10}},
-                    "end": {"live_nvmeof": zero, "coordinator": {"hits": 110}},
+                    "start": {"live_nvmeof": preloaded, "coordinator": {"hits": 10}},
+                    "end": {"live_nvmeof": preloaded, "coordinator": {"hits": 110}},
                     "live_nvmeof": {"available": True, "counters": zero},
                     "deltas": {"coordinator": {"available": True, "counters": {"hits": 100}}}}
         job = {"mix": cloud.mix(read=100), "coordinator_cache_bytes": 1024,
