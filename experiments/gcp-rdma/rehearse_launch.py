@@ -1841,27 +1841,44 @@ def native_image_receipt(*, work, seal_dir, receipt, run, base_image,
                       if isinstance(outputs.get(key), dict)
                       and set(outputs[key]) == {'bucket', 'object', 'generation', 'sha256'}), None)
     if reference is not None:
-        store_dir = outputs.get('store') or (Path(work) / 'S3' / 'store')
-        raw = _offline_object(store_dir, reference['object'], reference['generation'])
-        key = 'runs/' + run + '/qualification/image-receipt.json'
-        meta = store.put(key, raw, content_type='application/json', if_generation_match=0)
-        bound = {'bucket': BUCKET, 'object': key,
-                 'generation': str(meta['generation']),
-                 'sha256': hashlib.sha256(raw).hexdigest()}
-        profile = json.loads(raw).get('qualification_profile', 'full')
-        config = {'project_id': PROJECT, 'bucket': BUCKET, 'image': base_image,
-                  'image_qualification': bound,
-                  'service_account': SERVICE_ACCOUNT,
-                  'qualification_profile': profile}
-        qualification = gcp_image.admit_image(api, config, image_info)
-        if (qualification.get('runtime_sha256') != receipt['manifest_sha256']
-                or qualification.get('image') != base_image):
-            raise RehearsalError('the S3 receipt does not bind the sealed package and image')
-        gcp_image.admit_nvme_transports(qualification, ['native'], live=False)
-        gcp_image.admit_abi(qualification, receipt['abi'])
+        import gcp_api
+        import rehearse_store
+        if reference['bucket'] != BUCKET:
+            raise RehearsalError('the S3 receipt names another bucket')
+        store_dir = Path(outputs.get('store') or (Path(work) / 'S3' / 'store'))
+        if not (store_dir / BUCKET / 'index.json').is_file():
+            raise RehearsalError('the passed S3 receipt store is absent: ' + str(store_dir))
+        # Admit against the S3 store itself, keeping the original generation,
+        # SHA and evidence objects; copying only the receipt would orphan its
+        # two generation-pinned diagnostics.
+        server = rehearse_store.Server(store_dir, BUCKET, host='127.0.0.1', port=0)
+        server.__enter__()
+        try:
+            s3_api = gcp_api.GoogleApi(PROJECT, token_provider=lambda: 'rehearsal',
+                                       endpoint=f'http://127.0.0.1:{server.port}')
+            s3_store = s3_api.objects(BUCKET)
+            raw = s3_store.get(reference['object'],
+                               generation=reference['generation'])
+            if hashlib.sha256(raw).hexdigest() != reference['sha256']:
+                raise RehearsalError('the S3 receipt bytes differ from its pinned SHA-256')
+            profile = json.loads(raw).get('qualification_profile', 'full')
+            config = {'project_id': PROJECT, 'bucket': BUCKET, 'image': base_image,
+                      'image_qualification': reference,
+                      'service_account': SERVICE_ACCOUNT,
+                      'qualification_profile': profile}
+            qualification = gcp_image.admit_image(s3_api, config, image_info)
+            expected = {'path': base_image, 'id': str(image_id)}
+            if (qualification.get('runtime_sha256') != receipt['manifest_sha256']
+                    or qualification.get('image') != expected):
+                raise RehearsalError(
+                    'the S3 receipt does not bind the sealed package and image')
+            gcp_image.admit_nvme_transports(qualification, ['native'], live=False)
+            gcp_image.admit_abi(qualification, receipt['abi'])
+        finally:
+            server.__exit__(None, None, None)
         return {'source': 'S3', 'admitted': True, 'profile': profile,
-                'reference': bound, 'admissible_as_cloud_receipt': True,
-                'source_reference': reference}
+                'reference': reference, 'source_store': str(store_dir),
+                'admissible_as_cloud_receipt': True}
     reason = ('no passed S3 five-owner receipt on this revision; a one-host '
               'fleet cannot mint two-guest pair evidence')
     document = native_fallback_receipt(

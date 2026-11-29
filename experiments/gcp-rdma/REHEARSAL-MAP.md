@@ -240,11 +240,14 @@ Changes to production modules are narrow seams:
   the N1 guest and requires `teardown.json.empty`.
 - No RDMA modules, no dummy link, no rxe device, no nvmet ports, no kernel
   lock. Teardown owns only the guest container.
-- The S3 five-owner receipt is re-admitted when present. Until S3 passes, N1
-  mints a pinned `native-solo-rehearsal-fallback-receipt` (rehearsal profile,
-  `admissible_as_cloud_receipt: false`) and never passes it to
-  `gcp_image.admit_image`; the run records that the live runtime gate was not
-  verified.
+- The S3 five-owner receipt is re-admitted against the original S3 store,
+  preserving its generation, SHA-256 and both generation-pinned evidence
+  objects; the admitted image dict is compared exactly. This branch is
+  unit-tested with a synthetic store but has not run live (S3 has not passed).
+  Until S3 passes, N1 mints a pinned `native-solo-rehearsal-fallback-receipt`
+  (rehearsal profile, `admissible_as_cloud_receipt: false`) and never passes it
+  to `gcp_image.admit_image`; the run records that the live runtime gate was
+  not verified.
 - Run on the dcf14765 package: N1 passed (solo guest, fallback receipt,
   `nvmet_guard` no mutators), N2 passed 68/68 in 34 min (2031 s cell time),
   N3 passed 68 checkpoints with an empty teardown; no kernel lock was taken.

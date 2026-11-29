@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -477,6 +478,79 @@ class NativeStageTests(unittest.TestCase):
                 self.assertEqual(document['kind'],
                                  'native-solo-rehearsal-fallback-receipt')
                 self.assertIs(document['admissible_as_cloud_receipt'], False)
+
+    def test_s3_receipt_is_admitted_from_its_own_store(self):
+        import gcp_image
+        import rehearse_stages
+        import rehearse_store
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            run = 'bench-' + 'a' * 16
+            s3_store = work / 'S3' / 'store'
+            head = {'schema_version': 1, 'kind': 'image-receipt',
+                    'qualification_profile': 'rehearsal',
+                    'image': {'path': BASE_IMAGE, 'id': '900000000000000001'},
+                    'runtime_sha256': 'b' * 64, 'recipes': {}, 'evidence': []}
+            server = rehearse_store.Server(s3_store, rehearse_launch.BUCKET,
+                                           host='127.0.0.1', port=0)
+            with server:
+                api = gcp_api.GoogleApi(
+                    rehearse_launch.PROJECT, token_provider=lambda: 'rehearsal',
+                    endpoint=f'http://127.0.0.1:{server.port}')
+                store = api.objects(rehearse_launch.BUCKET)
+                evidence = []
+                for index in range(2):
+                    key = f'runs/{run}/qualification/evidence-{index}.json'
+                    data = json.dumps({'kind': 'guest-diagnostic', 'n': index}).encode()
+                    meta = store.put(key, data, content_type='application/json',
+                                     if_generation_match=0)
+                    evidence.append({'bucket': rehearse_launch.BUCKET, 'object': key,
+                                     'generation': str(meta['generation']),
+                                     'sha256': hashlib.sha256(data).hexdigest()})
+                head['evidence'] = evidence
+                raw = json.dumps(head, sort_keys=True).encode()
+                key = f'runs/{run}/qualification/image-receipt.json'
+                meta = store.put(key, raw, content_type='application/json',
+                                 if_generation_match=0)
+                reference = {'bucket': rehearse_launch.BUCKET, 'object': key,
+                             'generation': str(meta['generation']),
+                             'sha256': hashlib.sha256(raw).hexdigest()}
+            receipts = rehearse_stages.Receipts(work / 'stage-receipts.json')
+            receipts.record('S3', 'd', 'passed',
+                            {'store': str(s3_store), 'image_qualification': reference})
+            loaded = []
+
+            def fake_admit(api, config, image_info):
+                objects = api.objects(rehearse_launch.BUCKET)
+                pinned = config['image_qualification']
+                document = json.loads(objects.get(pinned['object'],
+                                                  generation=pinned['generation']))
+                for ref in document['evidence']:
+                    loaded.append(objects.get(ref['object'],
+                                              generation=ref['generation']))
+                return {'image': document['image'],
+                        'runtime_sha256': document['runtime_sha256'], '_records': []}
+
+            with mock.patch.object(gcp_image, 'admit_image',
+                                   side_effect=fake_admit) as admitted, \
+                    mock.patch.object(gcp_image, 'admit_nvme_transports') as transports, \
+                    mock.patch.object(gcp_image, 'admit_abi') as abi:
+                result = rehearse_launch.native_image_receipt(
+                    work=work, seal_dir=work / 'seal',
+                    receipt={'manifest_sha256': 'b' * 64, 'abi': {}}, run=run,
+                    base_image=BASE_IMAGE, image_id='900000000000000001',
+                    store=None, api=None,
+                    image_info={'id': '900000000000000001', 'status': 'READY'})
+            self.assertEqual(result['source'], 'S3')
+            self.assertTrue(result['admitted'])
+            self.assertEqual(result['reference'], reference)
+            self.assertEqual(result['source_store'], str(s3_store))
+            self.assertEqual(len(loaded), 2)
+            admitted.assert_called_once()
+            transports.assert_called_once_with(
+                {'image': head['image'], 'runtime_sha256': 'b' * 64, '_records': []},
+                ['native'], live=False)
+            abi.assert_called_once()
 
     def test_native_no_nvmet_guard_accepts_native_and_rejects_nvme(self):
         import rehearse_pairs
