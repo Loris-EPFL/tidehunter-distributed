@@ -652,6 +652,16 @@ def _check_config(config, spec, surcharge_cents):
             or len(config.get('candidates', [])) != 1
             or config['candidates'][0].get('zone') != 'us-central1-a'):
         raise ValueError('manual campaign requires the reviewed single zonal configuration')
+    if spec.get('perf_variant') == PERF_SPEC['perf_variant']:
+        # The perf plan resolves automatic lanes from the reviewed coordinator
+        # machine, so any other machine type would resolve a different count
+        # and refuse its own allowance at open.
+        coordinator = workflow_input.cloud_campaign.PERF_COORDINATOR_MACHINE
+        if (config.get('machine_type', coordinator) != coordinator
+                or spec.get('machine_type', coordinator) != coordinator):
+            raise ValueError(
+                'perf matrix read lanes are budgeted for ' + coordinator
+                + '; refuse any other machine type')
     if spec.get('selection') == q0_campaign.SELECTION:
         q0_quote(spec)
     else:

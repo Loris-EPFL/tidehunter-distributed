@@ -131,6 +131,25 @@ class PerfSpecTest(unittest.TestCase):
         self.assertEqual(manual.TWO_TIER_MATRIX_SHA256,
                          '928cbc5b46cbf74d3221db6a90444f081ee05985fa4b501d721945a69b76d39a')
 
+    def test_case_admission_requires_the_planned_client_lane_count(self):
+        jobs = manual._reviewed_jobs(manual.perf_spec())
+        for cell, lanes in (('lanesauto', 3), ('lanes8', 8)):
+            job = next(job for job in jobs if job['perf_cell'] == cell)
+            evidence = {
+                'schema_version': 1,
+                'backend': controller.cloud_campaign.diagnostic_backend(job),
+                'coordinator': {'read_rpc_count': 0,
+                                'cache': {'budget_bytes': job['coordinator_cache_bytes']}},
+                'effective_configuration': {
+                    'coordinator': {'read_memory_allowance_bytes':
+                                    job['coordinator_read_memory_allowance_bytes']},
+                    'client': {'read_lanes': lanes}}}
+            controller.verify_counter_evidence(job, evidence)
+            evidence['effective_configuration']['client']['read_lanes'] = lanes + 3
+            with self.subTest(cell=cell), \
+                    self.assertRaisesRegex(controller.SafetyError, 'planned lane count'):
+                controller.verify_counter_evidence(job, evidence)
+
     def test_dry_run_prints_cells_window_and_gate(self):
         plan = manual.dry_run(manual.perf_spec())
         self.assertEqual(plan['cells'], CELLS)

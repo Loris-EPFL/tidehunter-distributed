@@ -6511,6 +6511,15 @@ def verify_counter_evidence(job, evidence, owner_count=None):
         actual = evidence.get("effective_configuration", {}).get("coordinator", {}).get("read_memory_allowance_bytes")
         if actual != job["coordinator_read_memory_allowance_bytes"]:
             raise SafetyError("actual coordinator read allowance differs from declared cohort")
+    if job.get("perf_family"):
+        # A perf arm states its lane count in the plan, automatic or fixed. The
+        # engine resolves the automatic arm on the coordinator, so its recorded
+        # count is the only proof that the plan and the run agree.
+        planned = cloud_campaign.perf_planned_knobs(job)["read_lanes_resolved"]
+        actual = (evidence.get("effective_configuration", {})
+                  .get("client", {}).get("read_lanes"))
+        if type(actual) is not int or actual != planned:
+            raise SafetyError("actual client read lanes differ from the planned lane count")
     # Frozen job metadata may still describe the retired owner read settings.
     # Only archived evidence carries that population.
     if "owner_read_configuration" in evidence or job.get("selection") == cloud_campaign.Q0_SELECTION:

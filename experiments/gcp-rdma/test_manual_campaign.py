@@ -145,6 +145,18 @@ class ManualCampaignTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'machine type differs'):
             manual._check_config(config, manual.REVIEWED_SPEC, 0)
 
+    def test_perf_spec_refuses_a_machine_that_changed_the_auto_lane_count(self):
+        manual._check_config(CONFIG, manual.perf_spec(), 0)
+        coordinator = manual.workflow_input.cloud_campaign.PERF_COORDINATOR_MACHINE
+        self.assertEqual(coordinator, 'z4m-highmem-16')
+        for config, spec in (
+                ({**CONFIG, 'machine_type': 'z4m-highmem-32'},
+                 {**manual.perf_spec(), 'machine_type': 'z4m-highmem-32'}),
+                (CONFIG, {**manual.perf_spec(), 'machine_type': 'z4m-highmem-32'})):
+            with self.subTest(spec_machine=spec['machine_type']), \
+                    self.assertRaisesRegex(ValueError, 'budgeted for z4m-highmem-16'):
+                manual._check_config(config, spec, 0)
+
     def test_reviewed_standard_leased_matrix_digest(self):
         jobs = manual._reviewed_jobs(manual.REVIEWED_SPEC)
         self.assertEqual(len(jobs), 285)
