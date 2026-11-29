@@ -9,6 +9,7 @@ from unittest import mock
 
 import rehearse_kv
 
+import cloud_campaign
 import cloud_controller
 import gcp_api
 import rehearse_store
@@ -114,7 +115,7 @@ class ScopeTests(unittest.TestCase):
             configfs / "hosts" / foreign_host)
         port = configfs / "ports" / "1000"
         (port / "subsystems").mkdir(parents=True)
-        (port / "addr_traddr").write_text("127.0.0.11\n")
+        (port / "addr_traddr").write_text(scope.addresses[0] + "\n")
         (port / "addr_trsvcid").write_text("4420\n")
         (port / "subsystems" / own).symlink_to(configfs / "subsystems" / own)
         foreign_port = configfs / "ports" / "2000"
@@ -167,12 +168,12 @@ class ScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
             for name, address, transport, nqn in (
-                    ("nvme0", "traddr=127.0.0.11,trsvcid=4420,trtype=tcp", "tcp", own),
+                    ("nvme0", f"traddr={scope.addresses[0]},trsvcid=4420,trtype=tcp", "tcp", own),
                     ("nvme1", "traddr=10.0.0.9,trsvcid=4420,trtype=tcp", "tcp", own),
-                    ("nvme2", "traddr=127.0.0.11,trsvcid=4420,trtype=rdma", "rdma", own),
-                    ("nvme3", "traddr=127.0.0.11,trsvcid=4422,trtype=tcp", "tcp", own),
-                    ("nvme4", "traddr=127.0.0.11,trsvcid=4420,trtype=tcp", "tcp", foreign),
-                    ("nvme5", "traddr=127.0.0.12,trsvcid=4422,trtype=tcp", "tcp", own)):
+                    ("nvme2", f"traddr={scope.addresses[0]},trsvcid=4420,trtype=rdma", "rdma", own),
+                    ("nvme3", f"traddr={scope.addresses[0]},trsvcid=4422,trtype=tcp", "tcp", own),
+                    ("nvme4", f"traddr={scope.addresses[0]},trsvcid=4420,trtype=tcp", "tcp", foreign),
+                    ("nvme5", f"traddr={scope.addresses[1]},trsvcid=4422,trtype=tcp", "tcp", own)):
                 (sysfs / name).mkdir()
                 (sysfs / name / "address").write_text(address)
                 (sysfs / name / "transport").write_text(transport)
@@ -215,7 +216,8 @@ class ScopeTests(unittest.TestCase):
             report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertTrue(report["empty"])  # a foreign target is not ours
             (configfs / "ports" / "1000").mkdir()
-            (configfs / "ports" / "1000" / "addr_traddr").write_text("127.0.0.11\n")
+            (configfs / "ports" / "1000" / "addr_traddr").write_text(
+                scope.addresses[0] + "\n")
             (configfs / "ports" / "1000" / "addr_trsvcid").write_text("4420\n")
             with mock.patch.object(rehearse_kv, "docker") as docker:
                 docker.return_value.stdout = "reh-t1-coordinator\n"
@@ -225,6 +227,59 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(report["containers"], ["reh-t1-coordinator"])
             with self.assertRaises(rehearse_kv.RehearsalError):
                 rehearse_kv.assert_teardown_empty(report)
+
+
+class FleetIdentityTests(unittest.TestCase):
+    @staticmethod
+    def expected(addresses):
+        import uuid
+        host = uuid.UUID(int=1)
+        owners = {}
+        for index, address in enumerate(addresses):
+            identity = uuid.UUID(int=100 + index)
+            owners[str(index)] = {
+                "address": address, "service": 4420 + 2 * index,
+                "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:" + str(identity),
+                "host_id": list(identity.bytes)}
+        return {"addresses": list(addresses), "transport": "tcp", "service": 4420,
+                "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:" + str(host),
+                "host_id": list(host.bytes), "identity_scope": "database",
+                "owners": owners}
+
+    def test_the_benchmark_range_is_admitted_and_loopback_is_not(self):
+        job = {"backend": "tidehunter_nvme_tcp", "owner_count": 5,
+               "selection": None, "durability_tier": "synchronous"}
+        backend = {"configuration": {"database": "ab" * 16}}
+        accepted = cloud_campaign.qualify_live_nvme_route(
+            {}, job, self.expected(rehearse_kv.OWNER_ADDRESSES), backend)
+        self.assertNotIn("invalid admitted live NVMe fleet identity",
+                         accepted["reasons"])
+        rejected = cloud_campaign.qualify_live_nvme_route(
+            {}, job, self.expected(tuple(f"127.0.0.{11 + i}" for i in range(5))),
+            backend)
+        self.assertIn("invalid admitted live NVMe fleet identity", rejected["reasons"])
+
+    def test_the_scope_has_a_bounded_dummy_interface(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            scope = rehearse_kv.scope_for("abcdefghijkl", Path(root))
+        self.assertTrue(scope.interface.startswith("reh"))
+        self.assertLessEqual(len(scope.interface), 15)
+        self.assertEqual(scope.addresses, rehearse_kv.OWNER_ADDRESSES)
+        self.assertTrue(all(address.startswith("198.18.0.") for address in scope.addresses))
+
+
+class GlobalLockTests(unittest.TestCase):
+    def test_a_second_run_refuses_until_the_first_releases(self):
+        with tempfile.TemporaryDirectory() as root:
+            first = rehearse_kv.acquire_global_lock(Path(root))
+            try:
+                with self.assertRaises(rehearse_kv.RehearsalError):
+                    rehearse_kv.acquire_global_lock(Path(root))
+            finally:
+                rehearse_kv.release_global_lock(first)
+            second = rehearse_kv.acquire_global_lock(Path(root))
+            rehearse_kv.release_global_lock(second)
 
 
 class HostPlanTests(unittest.TestCase):
