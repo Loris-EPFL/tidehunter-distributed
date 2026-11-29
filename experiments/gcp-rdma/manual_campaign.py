@@ -1480,6 +1480,24 @@ def _certificate_failure(error):
 
 def _admit_nvmet_proof(proof, candidate, host, state):
     """Require the admitted module to be loaded on this exact owned guest."""
+    rehearsal = state.get('rehearsal')
+    if rehearsal:
+        # The rehearsal kernel carries its own patched build. The sealed cloud
+        # candidate is still bound into the package receipt, but it cannot be
+        # loaded on this kernel, so the proof must name the local srcversion and
+        # the driver records the cloud candidate as an explicit gap.
+        if not isinstance(proof, dict) or not isinstance(proof.get('loaded'), dict):
+            raise ValueError('rehearsal nvmet proof missing')
+        loaded = proof['loaded']
+        guest = loaded.get('guest', {})
+        if (loaded.get('loaded_nvmet', {}).get('srcversion') != rehearsal['nvmet_srcversion']
+                or loaded.get('local_module') is not True
+                or guest.get('instance_name') != host['name']
+                or guest.get('instance_id') != str(host['id'])
+                or guest.get('run_id') != state['run_id']
+                or guest.get('owner_nonce') != state['owner_nonce']):
+            raise ValueError('rehearsal nvmet identity does not match the admitted guest')
+        return
     if candidate is None:
         if proof is not None:
             raise ValueError('unrequested nvmet fix proof')
@@ -1561,12 +1579,15 @@ def _fleet_runtime(config, fleet, package, spec, state):
     The fleet bootstrap waits for this object after the pair phase and starts
     the worker and the idle guard from the copy it writes locally.
     """
-    return gcp_runtime.build_runtime_config(
+    runtime = gcp_runtime.build_runtime_config(
         dict(config, run_id=state['run_id']), fleet, package, spec, state['deadline'],
         run_id=state['run_id'],
         campaign_deadline_utc=_utc(campaign.parse_time(state['deadline']).timestamp()
                                    - CAMPAIGN_MARGIN_SECONDS),
         placement_policy={'name': state['policy']['name'], 'id': state['policy']['id']})
+    if state.get('rehearsal') is not None:
+        runtime['rehearsal'] = {**state['rehearsal'], 'owner_nonce': state['owner_nonce']}
+    return runtime
 
 
 async def _suite(store, config, state, path, fleet, package, spec, output, rdma_device):
@@ -1783,7 +1804,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
               base_image_id, rdma_device, output, execute, artifacts=None,
               surcharge_cents, preflight_api=None, ledger_path=None,
               resume=False, qualification_only=False,
-              watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD):
+              watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD, rehearsal=None):
     """Run one reviewed campaign; never creates a replacement on failure.
 
     ``execute`` is an async callback accepting gcloud argv without ``gcloud``.
@@ -1911,6 +1932,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         fleet_state['host_count'] = host_count
         if spec.get('native_twin') is not None:
             fleet_state['native_twin'] = True
+        if rehearsal is not None:
+            fleet_state['rehearsal'] = rehearsal
         package, prep_sha = await _blocking(_stage, store, fleet_state, receipt, wheels)
         fleet_state['package'] = package
         fleet_state['preparation_sha256'] = prep_sha
@@ -1997,7 +2020,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             image_receipt = gcp_image_receipt.make_receipt(
                 {'image': image, 'runtime_sha256': receipt['manifest_sha256'],
                  'service_account': config['service_account'], 'evidence': evidence},
-                **({'qualification_profile': 'focused'} if spec.get('mode') == 'focused' else {}))
+                **({'qualification_profile': 'focused'} if spec.get('mode') == 'focused'
+                   else {'qualification_profile': 'rehearsal'} if rehearsal is not None else {}))
             reference = await _blocking(_put_json, store, 'runs/' + fleet_state['run_id'] + '/qualification/image-receipt.json', image_receipt)
             reference['bucket'] = config['bucket']
             fleet_state['qualification_receipt'] = reference
@@ -2006,6 +2030,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         admitted_config = dict(config, image=image['path'], image_qualification=reference)
         if spec.get('mode') == 'focused':
             admitted_config['qualification_profile'] = 'focused'
+        elif rehearsal is not None:
+            admitted_config['qualification_profile'] = 'rehearsal'
         if gcp_runtime.live_mode(spec):
             admitted_config['live_qualification'] = {
                 'image': image['path'], 'image_qualification': reference,

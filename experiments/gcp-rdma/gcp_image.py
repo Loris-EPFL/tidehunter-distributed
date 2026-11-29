@@ -17,6 +17,66 @@ _FAMILIES = frozenset({'GLIBC', 'GLIBCXX', 'CXXABI', 'OPENSSL'})
 FOCUSED_PROOFS = ('guest_runtime', 'runtime_abi', 'scratch_nvme_cli', 'io_uring',
                   'nvme_modules', 'libfabric_verbs', 'rdma_read_send', 'monitoring_images')
 
+# The launch rehearsal cannot reproduce these cloud boundaries on one laptop.
+# Each must be declared absent, with its substitute and the static gate that
+# checks it, in every rehearsal diagnostic. The list is exact: an extra or
+# missing key refuses admission, so a rehearsal record can never be mistaken
+# for a full image qualification.
+REHEARSAL_GAPS = (
+    'image_boot',        # no captured custom image and no GCE boot
+    'gce_placement',     # no real collocated placement policy
+    'irdma_nic',         # soft-RoCE rxe0 on a scoped dummy link
+    'local_ssd',         # a host filesystem directory, no GCE local SSD
+    'docker_memlock',    # no systemd-managed Docker service
+    'systemd',           # local process supervisor instead of transient units
+    'ciq_irdma_rpm',     # the CIQ IRDMA RPM is not installed
+    'nvmet_fix',         # the local patched nvmet build, not the cloud candidate
+    'trace_ring',        # the host boot has no trace_buf_size reservation
+    'cgroup_accounting', # no systemd slice cgroup per guest
+)
+REHEARSAL_SCHEMA = 1
+# The static gate each declared gap must have passed. The rehearsal driver
+# writes the gate results beside the run; a record naming any other gate, or a
+# gate that did not pass, is refused.
+REHEARSAL_GATES = {
+    'image_boot': 'gate_image_boot',
+    'gce_placement': 'gate_gce_placement',
+    'irdma_nic': 'gate_irdma_nic',
+    'local_ssd': 'gate_local_ssd',
+    'docker_memlock': 'gate_docker_memlock',
+    'systemd': 'gate_systemd',
+    'ciq_irdma_rpm': 'gate_ciq_irdma_rpm',
+    'nvmet_fix': 'gate_nvmet_fix',
+    'trace_ring': 'gate_trace_ring',
+    'cgroup_accounting': 'gate_cgroup_accounting',
+}
+REHEARSAL_SUBSTITUTES = {
+    'image_boot': 'fake GCE image describe with a rehearsal numeric ID; no boot',
+    'gce_placement': 'fake collocated maxDistance=3 placement policy',
+    'irdma_nic': 'rdma_rxe rxe0 on one scoped dummy link',
+    'local_ssd': 'a host filesystem directory on the rehearsal data root',
+    'docker_memlock': 'recorded infinity; no systemd-managed Docker service',
+    'systemd': 'local process supervisor shim for transient units',
+    'ciq_irdma_rpm': 'host rpm inventory without kmod-idpf-irdma',
+    'nvmet_fix': 'local patched nvmet build',
+    'trace_ring': 'tracefs ring qualification recorded unavailable; no boot parameter',
+    'cgroup_accounting': 'process IO from /proc; no per-unit systemd cgroup',
+}
+
+
+def rehearsal_annotation(nvmet_srcversion):
+    """The one gap declaration every rehearsal diagnostic must carry."""
+    if not isinstance(nvmet_srcversion, str) or not nvmet_srcversion:
+        raise ValueError('a rehearsal nvmet srcversion is required')
+    gaps = {}
+    for name in REHEARSAL_GAPS:
+        substitute = REHEARSAL_SUBSTITUTES[name]
+        if name == 'nvmet_fix':
+            substitute = substitute + ' ' + nvmet_srcversion
+        gaps[name] = {'reproduced': False, 'substitute': substitute,
+                      'gate': REHEARSAL_GATES[name]}
+    return {'schema_version': REHEARSAL_SCHEMA, 'gaps': gaps}
+
 
 def required_containers(*, focused=False):
     if focused:
@@ -160,13 +220,48 @@ def admit_abi(qualification, abi):
             raise ValueError(f'{family} versions absent from qualified guest: ' + ', '.join(sorted(missing)))
 
 
+def rehearsal_annotation_problems(record):
+    """Return every reason a rehearsal record is not fully declared.
+
+    A rehearsal record is admitted only with one annotation that names exactly
+    ``REHEARSAL_GAPS``, each marked not reproduced, with a nonempty substitute
+    and a known static-gate name. The surviving real checks are then the same
+    `validate_pair` checks the cloud uses, so a rehearsal can never hide a
+    missing reproducible proof behind its cloud-boundary declaration.
+    """
+    annotation = record.get('rehearsal') if isinstance(record, dict) else None
+    if (not isinstance(annotation, dict) or set(annotation) != {'schema_version', 'gaps'}
+            or annotation.get('schema_version') != REHEARSAL_SCHEMA):
+        return ['rehearsal annotation requires schema_version and gaps']
+    gaps = annotation.get('gaps')
+    if not isinstance(gaps, dict) or set(gaps) != set(REHEARSAL_GAPS):
+        return ['rehearsal gaps must name exactly: ' + ', '.join(sorted(REHEARSAL_GAPS))]
+    problems = []
+    for name in REHEARSAL_GAPS:
+        gap = gaps[name]
+        if (not isinstance(gap, dict) or set(gap) != {'reproduced', 'substitute', 'gate'}
+                or gap.get('reproduced') is not False
+                or not isinstance(gap.get('substitute'), str) or not gap['substitute'].strip()
+                or gap.get('gate') != REHEARSAL_GATES[name]
+                or len(gap['substitute']) > 512):
+            problems.append('rehearsal gap ' + name + ' is not declared absent with substitute and gate')
+    return problems
+
+
 def validate_pair(records, image, runtime_sha, service_account, *, qualification_profile='full'):
     """Validate two reciprocal real-command records, not a pass/fail checklist."""
     _digest(runtime_sha, 'runtime manifest')
-    if qualification_profile not in ('full', 'focused'):
+    if qualification_profile not in ('full', 'focused', 'rehearsal'):
         raise ValueError('unknown qualification profile')
     if not isinstance(records, list) or len(records) != 2:
         raise ValueError('two guest diagnostics are required')
+    if qualification_profile == 'rehearsal':
+        problems = [problem for record in records for problem in rehearsal_annotation_problems(record)]
+        if problems:
+            raise ValueError(problems[0])
+        annotations = [record['rehearsal'] for record in records]
+        if annotations[0] != annotations[1]:
+            raise ValueError('rehearsal gap declarations differ between guests')
     for record in records:
         if not isinstance(record, dict) or record.get('kind') != 'guest-diagnostic' or record.get('image') != image:
             raise ValueError('guest evidence does not bind the exact image')
@@ -380,12 +475,17 @@ def admit_image(api, config, image_info):
     receipt = _load(api, ref, config.get('bucket'), 1024 * 1024)
     identity = {'path': image, 'id': image_id}
     profile = config.get('qualification_profile', 'full')
-    if profile not in ('full', 'focused'):
+    if profile not in ('full', 'focused', 'rehearsal'):
         raise ValueError('unknown qualification profile')
     if profile == 'focused':
         if (receipt.get('qualification_profile') != 'focused'
                 or receipt.get('qualification_proofs') != list(FOCUSED_PROOFS)):
             raise ValueError('focused receipt proof list mismatch')
+    elif profile == 'rehearsal':
+        if (receipt.get('qualification_profile') != 'rehearsal'
+                or not isinstance(receipt.get('rehearsal_gaps'), dict)
+                or set(receipt['rehearsal_gaps']) != set(REHEARSAL_GAPS)):
+            raise ValueError('rehearsal receipt proof list mismatch')
     elif 'qualification_profile' in receipt or 'qualification_proofs' in receipt:
         raise ValueError('focused receipt cannot qualify a full campaign')
     if receipt.get('schema_version') != 1 or receipt.get('image') != identity:

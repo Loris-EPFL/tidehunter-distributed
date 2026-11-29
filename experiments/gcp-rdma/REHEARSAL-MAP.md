@@ -1,0 +1,251 @@
+# Five-owner launch rehearsal: cloud-boundary map
+
+One local command rehearses the reviewed five-owner KV campaign through the
+same chain the cloud uses:
+
+```
+seal -> package admission -> manual_campaign.run -> Compute.create_policy/create_vm
+     -> guest gate -> package install -> gcp_qualify_bootstrap.guest
+     -> reciprocal pair (ib_read_lat/ib_send_lat + Valkey RDMA)
+     -> gcp_live_qualification (rdma and tcp, both tiers)
+     -> image receipt mint/admit -> gcp_runtime -> Controller.run (60 cells)
+     -> checkpoint uploads -> terminal export -> fleet delete -> scoped teardown
+```
+
+Only the cloud boundary is faked. Everything above it is the production code
+path, including package verification, guest identity checks, owner trust,
+nvmet configfs ownership, mailbox at-most-once execution, the 60-cell matrix,
+checkpoint uploads, ledger writes, export and deletion.
+
+## Command
+
+```
+python3 experiments/gcp-rdma/rehearse_launch.py --tag <tag>
+```
+
+`--dry-run` prints the plan, the 60-cell matrix digest and the root steps and
+touches no kernel object. A real run:
+
+1. creates a detached engine worktree at the current commit (the campaign's
+   `_check_snapshot` must see a clean detached checkout, exactly as in the
+   cloud);
+2. runs the tracked `seal/seal.sh` at that commit, producing
+   `campaigns/five-owner/package-root`;
+3. enters one privileged driver container and starts the six guests, the fake
+   metadata servers, the fake control plane, the local GCS store and the real
+   `manual_campaign.run`;
+4. on exit, deletes the fleet through the fake Compute API, removes the scoped
+   nvmet objects, containers, dummy link and rxe device, and writes
+   `teardown.json` with an `empty` proof.
+
+## Cloud boundary and fakes
+
+| Cloud surface | Production caller | Rehearsal answer | Static gate |
+|---|---|---|---|
+| `metadata.google.internal` instance identity, project, zone, numeric ID, service account, token, `bench-*` attributes, disk listing | `gcp_image_prepare.metadata`, `gcp_api.metadata_token`, `gcp_worker.identify`, `gcp_qualify_bootstrap` recovery | `rehearse_fakes.MetadataTable` / `MetadataFleet`: one HTTP server on a distinct `127.0.0.X:80`, bound by each container's `/etc/hosts` (`--add-host`); guests share the host network namespace because nvmet listens in the initial namespace | `gate_image_boot`, identity checks in `verify_fleet`/`identify` |
+| GCE Compute JSON API: policy create/describe/list/delete, instance create/describe/list/delete, disk describe/list/delete, operations, images, machine types, subnets, networks, network profiles, regional quotas | `gcp_manual_compute.Compute`, `gcp_manual_preflight`, `gcp_runtime.verify_fleet`, `gcp_qualify_bootstrap._pair`, `gcp_live_qualification._run`, `gcp_worker.admit_scratch` | `rehearse_fakes.FakeCloud` + `ControlPlane`: one state object answers both the driver's `gcloud` callback and the guests' HTTP `GoogleApi`; create starts the guest container | `gate_gce_placement`, `gate_image_boot`, `gate_irdma_nic` |
+| IAM `testIamPermissions`, `generateAccessToken`, Cloud Resource Manager permissions, bucket permissions | `gcp_manual_preflight.permission_preflight`, `gcp_api.require_paid_credentials`, `delegated_token` | same `ControlPlane`; returns the requested permissions and a one-hour delegated token | `gate_image_boot` (preflight reaches the fake) |
+| `gcloud auth print-access-token` | `gcp_api.local_token` | `rehearse_fakes.gcloud_shim`: a PATH `gcloud` that prints a rehearsal token | credentials gate in `manual_campaign.run` |
+| GCS object store: immutable objects, generations, `ifGenerationMatch`, resumable uploads, SHA-256 metadata, listing | `gcp_api.ObjectStore`, `mailbox_exec`, `gcp_lease`, `gcp_budget`, `_stage`, `_collect`, `Controller.export` | `rehearse_store.Server` (the existing free store), unchanged production client | store unit tests, `test_rehearse_store` |
+| GCE boot, image capture, local SSD, IRDMA NIC, systemd, CIQ IRDMA RPM, cloud nvmet module | hardware probes and `kernel_fix.install` | documented substitutes below | one gate per gap |
+
+## Launch-chain functions
+
+| Step | Production code | What runs in the rehearsal |
+|---|---|---|
+| Seal | `seal/seal.sh` -> `seal_prepare.py` -> `prepare.py`/`cloud_package.py` | real, at the detached engine commit; the same receipt, qualification and campaign roots |
+| Package admission | `manual_campaign._admit_package`, `prepare.cloud_package.admit_source`, `_check_snapshot` | real; the engine worktree is detached and clean at the seal revision |
+| Budget/lease/quota | `gcp_budget`, `gcp_lease`, `gcp_manual_preflight.quota_preflight` | real against the store and the fake region quota |
+| Placement | `Compute.create_policy`, `gcp_campaign.policy_body` | real `Compute` path against the fake policy API; the fake stores COLLOCATED/maxDistance=3 |
+| Fleet creation | `Compute.create_vm`, `launch_spec`, `_ready_vm`, `_boot`, `admit_guests`, `_admit_boot_images` | real, including ownership, disk token, labels, metadata, expiry and boot-disk checks; the fake starts the container and returns RUNNING |
+| Guest gate and package | `manual_campaign._gate`, `_release_gate`, real bootstrap steps | `rehearse_launch_guest.wait_gate` + `rehearse_guest.unpack_package`: the same identity-bound script checksum, runtime/package binding, source inventory and safe archive bounds |
+| Guest qualification | `gcp_qualify_bootstrap.guest` (fleet mode), `_fleet_nvmet_fix`, `_bake`, `_fleet_pair`, `_pair` | real, with only the cloud-boundary probes substituted; preparation proof, pair barrier, cleanup and status are produced |
+| Pair qualification | `_pair`: `ib_read_lat`/`ib_send_lat` servers, `valkey-server --rdma-bind --rdma-port`, `rdma -j resource show cm_id`, peer ready/done barriers, `gcp_image_qualify.guest` | real over `rxe0`: both perftest servers and Valkey RDMA server, the real client commands, the peer barriers and the diagnostic upload |
+| Live qualification | `gcp_live_qualification.run` for rdma and tcp at `native` and `synchronous` | real kernel nvmet target and nvme initiator over rxe/tcp; real counters from `/sys/class/infiniband/rxe0` and `/sys/class/net/<dummy>`; real TLS capsule, owner receipt, crash recovery, fence and member transition |
+| Receipt | `_admit_live_pair`, `gcp_image_receipt.make_receipt`, `gcp_image.admit_image`, `admit_nvme_transports`, `admit_abi` | real, with the `rehearsal` qualification profile: every reproducible `validate_pair` check remains; the declared gaps are exact and the receipt can never qualify a cloud image |
+| Runtime | `_fleet_runtime`, `gcp_runtime.build_runtime_config`, `validate_runtime`, `serve`, `worker-ready` | real; the runtime carries the rehearsal nvmet identity |
+| Campaign | `_suite`, `RemoteMailbox`, `gcp_runtime.execute_campaign`, `cloud_controller.Controller.run`, `_headroom` | real 60-cell matrix on five owners; the controller's transient units run through the local supervisor shim |
+| Uploads/export | `Controller.checkpoint_case`, `Controller.export`, `_terminal_export`, `_collect` | real GCS JSON API path into the local store; exported tree lands in `output/` |
+| Deletion | `manual_campaign._cleanup`, `Compute.cleanup`, `_cleanup_live_capsules` | real; fake instance/disk/policy delete stops the containers and proves absence |
+| Teardown | `rehearse_kv.cleanup_plan`/`apply_cleanup`/`teardown_report` | scoped nvmet ports 1000-1009 and 19001, linked subsystems and hosts, containers, dummy link and rxe device; `teardown.json.empty` must be true |
+
+## Guest startup mapping
+
+The cloud guest runs `gcp_qualify_bootstrap.fleet_startup_script`, a bash script
+that waits for the gate, unpacks the package, uses `systemd-run` for the
+qualification module, waits for the runtime and starts the worker and idle
+guard. `rehearse_launch_guest.py` runs the same Python steps in the same order:
+
+1. `wait_gate` (same checksum and identity binding);
+2. `unpack_package` (same archive, source and inventory bounds);
+3. `gcp_qualify_bootstrap.guest(cfg, package)` in `fleet` mode;
+4. `wait_runtime` and the same runtime/package binding check;
+5. write `runtime.json`, start the recorded idle guard, run `gcp_worker.serve`.
+
+The generated bash's systemd half is replaced by `rehearse_systemd.py`,
+installed at `/usr/local/sbin/systemd-run` and `/usr/local/sbin/systemctl` in
+each guest. It implements the exact `systemd_argv`/`unit_status` surface the
+controller reads: unit name, `LimitNOFILE`, `LimitMEMLOCK`, `ControlGroup`,
+`MainPID`, `ActiveState`, `SubState`, `Result`, `ExecMainStatus`, `RuntimeMaxSec`
+and the accounting fields. It never powers off the host.
+
+## Files
+
+| File | Role |
+|---|---|
+| `rehearse_launch.py` | one command: outer seal/worktree/driver container and inner fake control plane + campaign + teardown |
+| `rehearse_launch_guest.py` | per-guest entrypoint: gate, package, qualification, runtime, worker |
+| `rehearse_launch_site.py` | guest-side cloud-boundary patches, installed by `sitecustomize` in every guest Python process |
+| `rehearsal-harness/sitecustomize.py` | loads the patches in worker/controller/owner RPC subprocesses |
+| `rehearse_fakes.py` | metadata servers, GCE/IAM/CRM fake, gcloud shim |
+| `rehearse_systemd.py` | transient-unit supervisor shim |
+| `Dockerfile.launch-rehearsal` | adds perftest, nvme-cli, fio and rdma-core to the guest-ABI image |
+| `rehearse_guest.py` | extended with `unpack_package`; still the Sui rehearsal guest |
+| `seal/` | the tracked seal imported from `ci/seal` |
+
+Changes to production modules are narrow seams:
+
+- `gcp_api.py`: `TIDEHUNTER_REHEARSAL_API` routes only Compute/CRM/IAM URLs to a
+  loopback/private plain-HTTP endpoint; unset behaviour is byte-for-byte the
+  cloud URL. The store endpoint seam already existed.
+- `gcp_image.py` / `gcp_image_receipt.py`: a `rehearsal` qualification profile
+  that requires the exact gap declaration and then runs the same
+  `validate_pair` checks.
+- `manual_campaign.py`: `rehearsal=` keyword, rehearsal fleet/runtime metadata,
+  rehearsal nvmet proof branch.
+- `gcp_runtime.py`: the guest-side rehearsal nvmet proof.
+
+## Host safety
+
+- One machine-wide lock: `/var/lib/th-reh/.kv-rehearsal.lock`, acquired inside
+  the privileged driver container before any kernel object exists.
+- One scoped dummy link `reh<tag>` with the exact control and fabric /32s.
+- One scoped `rxe` device created by the driver on that link; it refuses a
+  pre-existing device and deletes only what it created.
+- nvmet ownership is proved from the port side: ports 1000-1009 (public and
+  commissioning on both transports) and the 135-controller headroom port 19001.
+  Only subsystems linked from those ports and hosts linked from those
+  subsystems are removed; a foreign link refuses the removal.
+- The driver refuses to run if any rehearsal address already exists or if the
+  interface already exists.
+- `teardown.json` records containers, subsystems, ports, hosts, controllers,
+  interfaces, owner storage, the rxe device and `empty`. A non-empty report
+  fails the command.
+
+## Root steps (owner)
+
+```
+modprobe nvmet nvmet_tcp nvmet_rdma nvme_fabrics nvme_tcp nvme_rdma rdma_cm rdma_rxe
+```
+
+Confirm, before the run:
+
+- `/sys/kernel/config/nvmet` is a mounted configfs directory;
+- `/dev/nvme-fabrics` and `/dev/infiniband/rdma_cm` are character devices;
+- the loaded `nvmet` is the patched local build whose srcversion the driver
+  reads (`D4BE96343C142F2DC876061` on the current machine);
+- no `rxe0` exists and no `198.18.0.10-.15` or `198.19.0.10-.15` address is in
+  use;
+- `docker` can run privileged containers and the campaign images exist.
+
+The driver does the rest as root inside its own container: dummy link, /32s,
+`rdma link add rxe0 type rxe netdev reh<tag>`, containers, teardown.
+
+## Expected wall time and resources
+
+| Phase | Estimate |
+|---|---|
+| Seal (clean Cargo cache) | 20-40 min |
+| Six guest preparations + reciprocal pair + live rdma/tcp at two tiers | 30-50 min |
+| Headroom probe (135 controllers, five owners) | 5-10 min |
+| 60 cells | 2.2 min/cell modelled = 132 min; expect 2.5-4 h over soft-RoCE |
+| Export and teardown | 10-20 min |
+| **Total** | **4-7 h** |
+
+Resources: 20 CPUs, 24-31 GiB RAM, 60-100 GiB free disk (the package, store,
+guest data roots and exports), one `rxe` device, and the campaign images already
+present.
+
+Machine memory rule (2026-11-29): every container has a hard memory limit and
+swap disabled. The driver and each guest run with `--memory 2g --memory-swap
+2g`; the seal build and image build use 10g under `/tmp/th-cargo.lock`;
+monitoring containers keep their production `--memory` and gain an equal
+`--memory-swap`. The driver reads `memory.peak` from
+`/sys/fs/cgroup/system.slice/docker-<id>.scope/memory.peak` for the driver and
+every guest into `memory-peaks.json`, and an OOM-killed guest fails the run
+with its peak and exit code recorded. `teardown.json` carries the peaks of any
+leftover container. The controller advertises 16 GiB per owner/client; the
+unit shim records those properties but does not reserve six such budgets on the
+one host. This is a declared gap, not a silent override.
+
+## Gaps and static gates
+
+Every gap is declared in each guest diagnostic (`gcp_image.rehearsal_annotation`)
+with `reproduced: false`, a substitute and the exact gate name. The receipt
+carries the same gap map. A full cloud receipt cannot carry this profile, and a
+rehearsal receipt cannot be admitted as a cloud receipt.
+
+| Gap | Substitute | Gate | What the gate checks |
+|---|---|---|---|
+| `image_boot` | fake image describe with a rehearsal numeric ID; no boot | `gate_image_boot` | READY, numeric ID, selfLink ends with the exact image path |
+| `gce_placement` | fake collocated policy | `gate_gce_placement` | `COLLOCATED`, `maxDistance=3` |
+| `irdma_nic` | `rdma_rxe` on the scoped dummy link | `gate_irdma_nic` | device exists after fabric creation and port state is ACTIVE |
+| (pair readiness) | `ib_read_lat -R` RDMA-CM listener | `gate_rdma_cm_listener` | a real perftest listener appears in `rdma -j resource show cm_id` on the rxe device |
+| `local_ssd` | host filesystem directory | `gate_local_ssd` | writable data root; the guest evidence records the substitute |
+| `docker_memlock` | recorded infinity | `gate_docker_memlock` | the shim returns `infinity` for `systemctl show docker` |
+| `systemd` | local unit supervisor | `gate_systemd` | a real `systemd-run` shape exits, reports active/exited, LimitNOFILE=524288 and MainPID=0 |
+| `ciq_irdma_rpm` | host RPM inventory without the CIQ package | `gate_ciq_irdma_rpm` | the host does not claim `kmod-idpf-irdma-` |
+| `nvmet_fix` | local patched nvmet build | `gate_nvmet_fix` | local srcversion/build ID readable and different from the cloud candidate |
+| `trace_ring` | per-case block-trace diagnostics recorded unavailable | `gate_trace_ring` | the host boot has no `trace_buf_size` reservation |
+| `cgroup_accounting` | process IO from `/proc`; no per-unit systemd cgroup | `gate_cgroup_accounting` | the rehearsal process is not in a `kvcloud-` systemd slice |
+
+Additional gate: `gate_monitoring_images` requires every image the controller
+and guest bootstrap inspect (`gcp_image.required_containers()`), because a
+missing observer image aborts the campaign after the fleet exists.
+
+Non-reproduced behaviours, explicitly listed:
+
+- GCE boot and the captured custom image (no VM, no image capture).
+- Real IRDMA hardware and Falcon placement; rxe has no `hw_counters`, so only
+  the `ib_pma` counter family can advance. `_delta` admits that set.
+- GCE local SSD model/serial and the API scratch inventory.
+- systemd as PID 1 and the systemd-managed Docker service.
+- The CIQ `idpf`/`irdma` modules and RPM.
+- The cloud nvmet candidate; the local kernel already runs its own patched
+  build, and the driver records the cloud candidate only as a gap.
+- The boot-time `trace_buf_size=4K` reservation; the host did not boot with it,
+  so the startup trace-ring bound is recorded unavailable and per-case block
+  trace diagnostics are allowed to report themselves unavailable.
+- The per-unit systemd slice cgroup. `snapshot` still reports the real
+  `/proc/<pid>/io`, diskstats, vmstat and CPU counters, but `cgroup` is null
+  with the gap note instead of a fabricated slice hierarchy.
+- Six VMs' independent memory/CPU budgets; the single host runs all roles.
+- The TCP live qualification is recorded under
+  `qualification/rehearsal-live-tcp/` and is deliberately excluded from
+  `live_nvmeof`, because the reviewed 60-cell spec selects RDMA only and
+  `_admit_live_pair` requires the receipt to name exactly the selected
+  transports.
+
+## What is unit-tested without kernel objects
+
+`test_rehearse_launch.py` covers:
+
+- the fake `gcloud` dict-flag round trip against `gcp_manual_compute._dict_flag`;
+- a real `launch_spec` create parsed by the fake, with the exact instance,
+  disk, token, labels, metadata, NIC and scratch identities the production
+  ownership predicates read;
+- describe/list/delete/operation and preflight views;
+- the HTTP Compute/CRM/IAM/storage surfaces through the production
+  `GoogleApi`, including delegated token mint and bucket permissions;
+- the unset-env cloud URLs and the refusal of a public rehearsal endpoint;
+- the exact rehearsal annotation and its refusal when tampered;
+- the systemd shim's exit, NOFILE, stop, runtime bound and poweroff refusal;
+- the 60-cell plan and the teardown scope for all ports and both transports.
+
+`test_rehearse_guest`, `test_rehearse_store`, `test_gcp_live_qualification`,
+`test_runtime`, `test_gcp_lifecycle` and `test_manual_campaign` still pass.
+
+The live rehearsal itself is not run here: the machine-wide kernel lock is held
+by another agent and the owner must confirm the root steps. The first live run
+should start with `--dry-run`, then the full 60-cell matrix; `--cells` accepts
+only `all`/`60`, because a shortened matrix would not be the reviewed campaign.

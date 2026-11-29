@@ -653,6 +653,25 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
 def admit_nvmet_fix(runtime, host, package):
     """Load the selected sealed candidate only after local and fleet admission."""
     candidate = package.get('nvmet_fix')
+    rehearsal = runtime.get('rehearsal')
+    if rehearsal is not None:
+        # The rehearsal kernel already runs its own patched nvmet build. Record
+        # that exact local identity; never load the cloud candidate here.
+        srcversion = Path('/sys/module/nvmet/srcversion').read_text().strip()
+        if srcversion != rehearsal['nvmet_srcversion']:
+            raise RuntimeSafetyError('rehearsal kernel nvmet srcversion differs from the admitted build')
+        if candidate is None:
+            raise RuntimeSafetyError('rehearsal package carries no nvmet candidate')
+        loaded = {'candidate': candidate,
+                  'local_module': True,
+                  'loaded_nvmet': {'srcversion': srcversion,
+                                   'build_id': rehearsal.get('nvmet_build_id')},
+                  'guest': {'instance_name': host['name'], 'instance_id': str(host['id']),
+                            'run_id': runtime['run_id'],
+                            'owner_nonce': rehearsal.get('owner_nonce')},
+                  'policy': {'mode': 'rehearsal: local patched build, candidate recorded only'},
+                  'stock_modules': {}, 'provider_transports': {}, 'already_loaded': True}
+        return {'candidate': candidate, 'loaded': loaded}
     if candidate is None:
         return None
     if package.get('manifest_sha256') != runtime['package']['manifest_sha256']:

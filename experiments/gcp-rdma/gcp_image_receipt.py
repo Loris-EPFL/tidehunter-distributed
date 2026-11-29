@@ -16,7 +16,7 @@ import gcp_image
 
 
 def make_receipt(spec, *, qualification_profile='full'):
-    if qualification_profile not in ('full', 'focused'):
+    if qualification_profile not in ('full', 'focused', 'rehearsal'):
         raise ValueError('unknown qualification profile')
     if not isinstance(spec, dict) or set(spec) != {'image', 'runtime_sha256', 'service_account', 'evidence'}:
         raise ValueError('spec requires image, runtime_sha256, service_account and evidence')
@@ -50,6 +50,9 @@ def make_receipt(spec, *, qualification_profile='full'):
                'runtime_sha256': spec['runtime_sha256'], 'evidence': refs}
     if qualification_profile == 'focused':
         receipt.update(qualification_profile='focused', qualification_proofs=list(gcp_image.FOCUSED_PROOFS))
+    elif qualification_profile == 'rehearsal':
+        receipt.update(qualification_profile='rehearsal',
+                       rehearsal_gaps=records[0]['rehearsal']['gaps'])
     return receipt
 
 

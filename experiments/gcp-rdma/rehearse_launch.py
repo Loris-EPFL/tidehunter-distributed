@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""One local command for the five-owner campaign launch path.
+
+The command rehearses the reviewed five-owner KV campaign through the same
+chain the cloud uses:
+
+    seal -> package admission -> manual_campaign.run -> Compute create
+    -> guest fleet bootstrap -> pair + live NVMe-oF qualification
+    -> image receipt mint/admit -> gcp_runtime -> Controller.run (60 cells)
+    -> terminal export -> fleet delete -> scoped kernel teardown
+
+Only the cloud boundary is faked: the GCE metadata identity and JSON API, the
+IAM/CRM permission calls, the GCS object store, and the host facilities a
+container cannot own (GCE local SSD, IRDMA NIC, systemd, the CIQ RPM and the
+cloud nvmet candidate). Each substitution is a named gap with a static gate.
+
+The host stays unprivileged. A privileged driver container performs the
+scoped kernel work (one dummy link, one rxe device, nvmet cleanup) exactly as
+`rehearse_kv.py` does, and reuses its ownership proof and teardown report.
+"""
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+import uuid
+
+HERE = Path(__file__).resolve().parent
+ENGINE = HERE.parents[1]
+for _relative in ('experiments/gcp-rdma', 'experiments/kv-comparison',
+                  'experiments/sui-checkpoint'):
+    _path = str(ENGINE / _relative)
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+DRIVER_WORK = '/var/lib/th-reh'
+BUCKET = 'mysten-research-bench-artifacts'
+PROJECT = 'mysten-research'
+SERVICE_ACCOUNT = 'bench-guest@mysten-research.iam.gserviceaccount.com'
+ZONE = 'us-central1-a'
+MACHINE_TYPE = 'z4m-highmem-16'
+IMAGE_ID = '900000000000000001'
+FLEET = 6
+CONTAINER_PREFIX = 'reh-launch-'
+NODE_MEMORY = '2g'
+BUILD_MEMORY = '10g'
+DEFAULT_REHEARSAL_IMAGE = 'tidehunter-launch-rehearsal:latest'
+DEFAULT_BUILD_IMAGE = 'tidehunter-gcp-build:latest'
+
+
+class RehearsalError(RuntimeError):
+    pass
+
+
+def run(argv, *, check=True, timeout=600, capture=True, env=None):
+    result = subprocess.run([str(item) for item in argv], text=True, capture_output=capture,
+                            timeout=timeout, env=env)
+    if check and result.returncode != 0:
+        raise RehearsalError('command failed: ' + ' '.join(map(str, argv)) + '\n'
+                             + ((result.stderr or '')[-4000:]))
+    return result
+
+
+def docker(*argv, check=True, timeout=600):
+    return run(['docker', *argv], check=check, timeout=timeout)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sanitize_tag(tag):
+    value = re.sub(r'[^a-z0-9-]', '-', str(tag).lower()).strip('-')
+    value = value[:12].strip('-')
+    if not value:
+        raise RehearsalError('a nonempty lowercase tag is required')
+    return value
+
+
+def git(*argv, cwd=HERE):
+    return run(['git', '-C', str(cwd), *argv]).stdout.strip()
+
+
+def local_nvmet():
+    srcversion = Path('/sys/module/nvmet/srcversion').read_text().strip()
+    note = Path('/sys/module/nvmet/notes/.note.gnu.build-id').read_bytes()
+    import struct
+    namesz, descsz, kind = struct.unpack_from('<III', note)
+    start = 12 + ((namesz + 3) & ~3)
+    if kind != 3 or descsz != 20 or len(note) < start + descsz:
+        raise RehearsalError('loaded nvmet build ID note is invalid')
+    return {'nvmet_srcversion': srcversion,
+            'nvmet_build_id': note[start:start + descsz].hex()}
+
+
+# ---------------------------------------------------------------------------
+# Outer command: prepare the detached engine and seal, then enter the driver.
+# ---------------------------------------------------------------------------
+
+def ensure_engine(work, revision):
+    engine = work / 'engine'
+    if (engine / '.git').exists() or engine.is_dir():
+        head = run(['git', '-C', str(engine), 'rev-parse', 'HEAD'], check=False).stdout.strip()
+        if head == revision:
+            return engine
+        raise RehearsalError('the rehearsal engine worktree is not at ' + revision)
+    engine.parent.mkdir(parents=True, exist_ok=True)
+    git('worktree', 'add', '--detach', str(engine), revision)
+    if git('rev-parse', 'HEAD', cwd=engine) != revision:
+        raise RehearsalError('detached engine worktree revision mismatch')
+    if git('status', '--porcelain', cwd=engine):
+        raise RehearsalError('detached engine worktree is dirty')
+    return engine
+
+
+def seal_package(args, engine, revision):
+    seal = args.package or (args.work / 'seal')
+    seal = Path(seal).resolve()
+    if (seal / 'package-receipt.json').exists():
+        return seal
+    nvmet = args.nvmet_fix or Path(
+        '/home/hybr1d/Desktop/PDM/TideHunter/scratch/SealKV/ci-seal-ed7e5ef1/package/nvmet-fix')
+    wheels = args.wheels or Path(
+        '/home/hybr1d/Desktop/PDM/TideHunter/scratch/SealKV/ci-seal-ed7e5ef1/preparation-assets')
+    for path, what in ((nvmet, 'SEAL_NVMET_FIX'), (wheels, 'SEAL_WHEELS_DIR')):
+        if not Path(path).exists():
+            raise RehearsalError(what + ' is absent: ' + str(path))
+    script = engine / 'experiments/gcp-rdma/seal/seal.sh'
+    if not script.exists():
+        raise RehearsalError('the tracked seal is absent at the rehearsed commit: ' + str(script))
+    environment = dict(os.environ,
+                       SEAL_WORKTREE=str(engine),
+                       SEAL_NVMET_FIX=str(nvmet),
+                       SEAL_WHEELS_DIR=str(wheels),
+                       SEAL_STATE_DIR=str(args.work / 'seal-state'),
+                       SEAL_CARGO_TARGET=str(args.cargo_target or (args.work / 'seal-target')),
+                       SEAL_CONTAINER_HOME=str(args.container_home or (args.work / 'seal-home')),
+                       SEAL_BUILD_IMAGE=args.build_image)
+    print('seal: ' + ' '.join([str(script), revision, str(seal)]), flush=True)
+    result = subprocess.run(['/usr/bin/flock', '/tmp/th-cargo.lock',
+                             str(script), revision, str(seal)], env=environment)
+    if result.returncode != 0:
+        raise RehearsalError('the tracked seal failed; see ' + str(args.work / 'seal-state/logs'))
+    return seal
+
+
+def ensure_image(engine, image):
+    if docker('image', 'inspect', image, check=False).returncode == 0:
+        return
+    dockerfile = Path(engine) / 'experiments/gcp-rdma/Dockerfile.launch-rehearsal'
+    if not dockerfile.exists():
+        raise RehearsalError('the launch rehearsal Dockerfile is absent: ' + str(dockerfile))
+    run(['/usr/bin/flock', '/tmp/th-cargo.lock', 'docker', 'build',
+         '--memory', BUILD_MEMORY, '--memory-swap', BUILD_MEMORY,
+         '-f', str(dockerfile), '-t', image, str(dockerfile.parent)], timeout=3600)
+
+
+def outer(argv):
+    args = parse_args(argv)
+    args.tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
+    revision = args.revision or git('rev-parse', 'HEAD')
+    args.work = Path(args.work).resolve() / ('launch-' + args.tag)
+    args.work.mkdir(parents=True, exist_ok=True)
+    engine = ensure_engine(args.work, revision)
+    seal = seal_package(args, engine, revision)
+    image = args.driver_image or args.image
+    ensure_image(engine, image)
+    docker('image', 'inspect', image)
+    docker('image', 'inspect', args.build_image)
+    git_dirs = sorted({git('rev-parse', '--absolute-git-dir', cwd=engine),
+                       git('rev-parse', '--path-format=absolute', '--git-common-dir',
+                           cwd=engine)})
+    for path in git_dirs:
+        if not Path(path).is_dir():
+            raise RehearsalError('the engine git directory is absent: ' + path)
+    inner = [str(Path(engine) / 'experiments/gcp-rdma/rehearse_launch.py'),
+             '--inside', '--work', str(args.work), '--engine', str(engine),
+             '--tag', args.tag, '--revision', revision, '--seal', str(seal),
+             '--image', args.image, '--driver-image', image,
+             '--build-image', args.build_image,
+             '--rdma-device', args.rdma_device,
+             '--cells', str(args.cells), '--keep' if args.keep else '--no-keep']
+    if args.dry_run:
+        inner.append('--dry-run')
+    command = driver_argv(image=image, engine=engine, work=args.work, tag=args.tag,
+                          inner=inner, docker_socket=True, git_dirs=git_dirs)
+    print('driver: ' + ' '.join(command), flush=True)
+    return subprocess.run(command).returncode
+
+
+def driver_argv(*, image, engine, work, tag, inner, docker_socket, git_dirs=()):
+    name = CONTAINER_PREFIX + tag + '-driver'
+    mounts = [
+        '-v', '/sys/kernel/config:/sys/kernel/config',
+        '-v', '/sys:/sys:ro',
+        '-v', '/dev:/dev',
+        '-v', '/lib/modules:/lib/modules:ro',
+        '-v', '/sys/fs/cgroup:/sys/fs/cgroup:ro',
+        '-v', f'{DRIVER_WORK}:{DRIVER_WORK}',
+        '-v', f'{engine}:{engine}:ro',
+        '-v', f'{work}:{work}',
+    ]
+    for path in git_dirs:
+        mounts += ['-v', f'{path}:{path}:ro']
+    if docker_socket:
+        mounts += ['-v', '/var/run/docker.sock:/var/run/docker.sock']
+    return ['docker', 'run', '--rm', '-i', '--name', name,
+            '--privileged', '--network', 'host', '--pid', 'host', '--cgroupns', 'host',
+            '--memory', NODE_MEMORY, '--memory-swap', NODE_MEMORY,
+            '-e', 'PYTHONDONTWRITEBYTECODE=1',
+            '-e', 'GIT_OPTIONAL_LOCKS=0',
+            *mounts, image,
+            '/opt/tidehunter-python/bin/python3', *inner]
+
+
+# ---------------------------------------------------------------------------
+# Inner command: the cloud-free campaign.
+# ---------------------------------------------------------------------------
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--work', type=Path,
+                        default=Path('/home/hybr1d/Desktop/PDM/TideHunter/scratch/LaunchRehearsal'))
+    parser.add_argument('--tag', default=None)
+    parser.add_argument('--revision', default=None)
+    parser.add_argument('--seal', type=Path, default=None)
+    parser.add_argument('--package', type=Path, default=None)
+    parser.add_argument('--nvmet-fix', type=Path, default=None)
+    parser.add_argument('--wheels', type=Path, default=None)
+    parser.add_argument('--cargo-target', type=Path, default=None)
+    parser.add_argument('--container-home', type=Path, default=None)
+    parser.add_argument('--image', default=DEFAULT_REHEARSAL_IMAGE)
+    parser.add_argument('--driver-image', default=None)
+    parser.add_argument('--build-image', default=DEFAULT_BUILD_IMAGE)
+    parser.add_argument('--engine', type=Path, default=None)
+    parser.add_argument('--rdma-device', default='rxe0')
+    parser.add_argument('--cells', default='all')
+    parser.add_argument('--keep', dest='keep', action='store_true')
+    parser.add_argument('--no-keep', dest='keep', action='store_false')
+    parser.add_argument('--inside', action='store_true')
+    parser.add_argument('--dry-run', action='store_true')
+    parser.set_defaults(keep=False)
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(argv)
+    if args.dry_run and not args.inside:
+        # Dry run stays on the host: no kernel object, no container.
+        args.tag = sanitize_tag(args.tag or 'dryrun')
+        revision = args.revision or git('rev-parse', 'HEAD')
+        print(json.dumps(plan(args, revision), indent=2, sort_keys=True))
+        return 0
+    if not args.inside:
+        return outer(argv)
+    return inner(args)
+
+
+def plan(args, revision):
+    import manual_campaign
+    matrix = manual_campaign.dry_run(None)
+    spec = {'suite': 'kv', 'owners': 5, 'cells': matrix['cells'],
+            'tiers': ['synchronous', 'native'],
+            'backends': ['tidehunter_nvme_rdma'], 'window_hours': 4,
+            'matrix_sha256': matrix['matrix_sha256'],
+            'modeled_minutes': matrix['modeled_minutes']}
+    return {
+        'schema_version': 1,
+        'revision': revision,
+        'work': str(args.work),
+        'image': args.image,
+        'rdma_device': args.rdma_device,
+        'spec': spec,
+        'fleet': FLEET,
+        'root_steps': [
+            'modprobe nvmet nvmet_tcp nvmet_rdma nvme_fabrics nvme_tcp nvme_rdma rdma_cm rdma_rxe',
+            'confirm /sys/kernel/config/nvmet, /dev/nvme-fabrics and /dev/infiniband/rdma_cm',
+        ],
+        'fakes': ['GCE metadata + JSON API', 'IAM/CRM permissions', 'GCS object store'],
+        'expected_wall_time': '4-7 h (seal 20-40 min, pair/live 30-50 min, 60 cells)',
+        'expected_resources': '20 CPUs, 24-31 GiB RAM, 60-100 GiB free disk, one rxe device',
+    }
+
+
+def inner(args):
+    import manual_campaign
+    import gcp_api
+    import rehearse_store
+    import rehearse_fakes
+    import gcp_image
+
+    work = Path(args.work).resolve()
+    engine = Path(args.engine or work / 'engine').resolve()
+    seal = Path(args.seal or work / 'seal').resolve()
+    output = work / 'output'
+    guest_root = work / 'guests'
+    store_dir = work / 'store'
+    tag = sanitize_tag(args.tag)
+    revision = args.revision or git('rev-parse', 'HEAD', cwd=engine)
+    # Config and package root come from the seal's own five-owner campaign.
+    package_root = seal / 'campaigns' / 'five-owner' / 'package-root'
+    if not (package_root / 'spec.json').exists():
+        raise RehearsalError('the seal has no five-owner package root: ' + str(package_root))
+    config = json.loads((engine / 'experiments/gcp-rdma/config.json').read_text())
+    config.update(image='', image_qualification=None, machine_type=MACHINE_TYPE,
+                  max_distance=3, candidates=[{
+                      'zone': ZONE,
+                      'ordinary_subnet': f'projects/{PROJECT}/regions/us-central1/subnetworks/default',
+                      'rdma_subnet': f'projects/{PROJECT}/regions/us-central1/subnetworks/falcon-rdma-us-central1-a',
+                      'network_profile': f'projects/{PROJECT}/global/networkProfiles/us-central1-a-vpc-falcon'}])
+    config.pop('qualification_profile', None)
+    base_image = f'projects/{PROJECT}/global/images/bench-img-rehearsal'
+    spec = manual_campaign.two_tier_spec()
+    if json.loads((package_root / 'spec.json').read_text()) != spec:
+        raise RehearsalError('sealed spec differs from the reviewed five-owner matrix')
+    if args.cells not in ('all', '60'):
+        raise RehearsalError('the launch rehearsal runs the full reviewed 60-cell matrix')
+    nvmet = local_nvmet()
+    rehearsal = {'nvmet_srcversion': nvmet['nvmet_srcversion'],
+                 'nvmet_build_id': nvmet['nvmet_build_id'],
+                 'rdma_device': args.rdma_device, 'machine_type': MACHINE_TYPE}
+    if args.dry_run:
+        gates = static_gates(work, seal, engine, args, live=False)
+        print(json.dumps({'gates': gates, 'plan': plan(args, revision)},
+                         indent=2, sort_keys=True))
+        return 0
+
+    # Root-only host setup is refused before any kernel object exists.
+    lock = None
+    server = None
+    control = None
+    fabric = None
+    guests = None
+    try:
+        from rehearse_kv import acquire_global_lock, release_global_lock
+        lock = acquire_global_lock(DRIVER_WORK)
+        require_kernel_surface(args.rdma_device)
+        fabric = Fabric(tag, work, args.rdma_device)
+        fabric.create()
+        gates = static_gates(work, seal, engine, args, live=True)
+        (work / 'gates.json').write_text(json.dumps(gates, indent=2, sort_keys=True) + '\n')
+        if not all(row['ok'] for row in gates.values()):
+            raise RehearsalError('a static rehearsal gate failed: '
+                                 + ', '.join(name for name, row in gates.items() if not row['ok']))
+        server = rehearse_store.Server(store_dir, BUCKET, host='127.0.0.1', port=0)
+        server.__enter__()
+        os.environ[gcp_api.REHEARSAL_ENDPOINT] = f'http://127.0.0.1:{server.port}'
+        os.environ['TIDEHUNTER_REHEARSAL_STORE'] = f'http://127.0.0.1:{server.port}'
+        shim = rehearse_fakes.gcloud_shim(work / 'bin')
+        os.environ['PATH'] = str(shim) + ':' + os.environ['PATH']
+        guests = GuestStarter(work, guest_root, engine, seal, args)
+        fake = rehearse_fakes.FakeCloud(
+            start_guest=guests.start, stop_guest=guests.stop,
+            image=base_image, image_id=IMAGE_ID)
+        control = rehearse_fakes.ControlPlane(fake)
+        control.__enter__()
+        os.environ[gcp_api.REHEARSAL_API] = control.endpoint
+        metadata = rehearse_fakes.MetadataFleet([])
+        metadata.__enter__()
+        guests.metadata = metadata
+        guests.cloud = fake
+        store = gcp_api.GoogleApi(PROJECT, token_provider=lambda: 'rehearsal',
+                                  endpoint=os.environ['TIDEHUNTER_REHEARSAL_STORE']).objects(BUCKET)
+
+        async def execute(argv):
+            return await asyncio.to_thread(fake.execute, argv)
+
+        result = asyncio.run(manual_campaign.run(
+            config, package_dir=package_root, revision=revision, spec=spec,
+            wheels=sealed_wheels(seal), base_image=base_image, base_image_id=IMAGE_ID,
+            rdma_device=args.rdma_device, output=output,
+            execute=execute, artifacts=store, surcharge_cents=889,
+            rehearsal=rehearsal))
+        fleet_run = result['children']['fleet']['run_id']
+        tcp = {}
+        for tier in ('native', 'synchronous'):
+            key = ('runs/' + fleet_run + '/qualification/rehearsal-live-tcp/'
+                   + fleet_run + '-0-' + tier + '.json')
+            meta = store.head(key)
+            tcp[tier] = {'object': key, 'generation': str(meta['generation']),
+                         'sha256': meta.get('metadata', {}).get('sha256')}
+        (work / 'tcp-live-evidence.json').write_text(
+            json.dumps(tcp, indent=2, sort_keys=True) + '\n')
+        peaks = guests.write_peaks(work / 'memory-peaks.json')
+        if peaks['oom']:
+            raise RehearsalError('a rehearsal container was OOM-killed: '
+                                 + json.dumps(peaks['oom'], sort_keys=True))
+        (work / 'full-result.json').write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
+        print(json.dumps({'complete': True, 'output': str(output)}, sort_keys=True), flush=True)
+        return 0
+    except BaseException as error:
+        (work / 'rehearsal-error.json').write_text(json.dumps(
+            {'type': type(error).__name__, 'message': str(error),
+             'traceback': traceback.format_exc()}, indent=2) + '\n')
+        raise
+    finally:
+        failures = []
+        if guests is not None:
+            try:
+                peaks = guests.write_peaks(work / 'memory-peaks.json')
+                if peaks['oom'] and sys.exc_info()[0] is None:
+                    failures.append(RehearsalError(
+                        'a rehearsal container was OOM-killed: '
+                        + json.dumps(peaks['oom'], sort_keys=True)))
+            except Exception as error:
+                failures.append(error)
+        if control is not None:
+            try:
+                control.__exit__(None, None, None)
+            except Exception as error:
+                failures.append(error)
+        if not args.keep and fabric is not None:
+            try:
+                report = fabric.teardown()
+                (work / 'teardown.json').write_text(
+                    json.dumps(report, indent=2, sort_keys=True) + '\n')
+            except Exception as error:
+                failures.append(error)
+        elif args.keep:
+            print('keep: scoped containers, rxe and interface retained', flush=True)
+        if server is not None:
+            try:
+                server.__exit__(None, None, None)
+            except Exception as error:
+                failures.append(error)
+        release_global_lock(lock)
+        if failures and sys.exc_info()[0] is None:
+            raise failures[0]
+
+
+def sealed_wheels(seal):
+    wheels = []
+    for path in sorted((seal / 'preparation-assets').glob('PyYAML-6.0.2-*.whl')):
+        wheels.append({'path': str(path), 'sha256': sha256_file(path)})
+    if len(wheels) != 3:
+        raise RehearsalError('the seal must carry three preparation wheels')
+    return wheels
+
+
+def require_kernel_surface(rdma_device):
+    problems = []
+    if not Path('/sys/kernel/config/nvmet').is_dir():
+        problems.append('/sys/kernel/config/nvmet is absent')
+    if not Path('/dev/nvme-fabrics').is_char_device():
+        problems.append('/dev/nvme-fabrics is absent')
+    if not Path('/sys/module/nvmet').is_dir():
+        problems.append('nvmet is not loaded')
+    for name in ('nvmet_rdma', 'nvme_rdma', 'rdma_rxe'):
+        if not Path('/sys/module', name).is_dir():
+            problems.append(name + ' is not loaded')
+    if not Path('/dev/infiniband/rdma_cm').is_char_device():
+        problems.append('/dev/infiniband/rdma_cm is absent')
+    if re.fullmatch(r'rxe[0-9]+', rdma_device) and Path('/sys/class/infiniband', rdma_device).exists():
+        problems.append(rdma_device + ' already exists; refusing a foreign device')
+    for tool in ('docker', 'ip', 'rdma', 'ib_read_lat', 'ib_send_lat', 'git'):
+        if shutil.which(tool) is None:
+            problems.append('missing tool: ' + tool)
+    if problems:
+        raise RehearsalError('; '.join(problems))
+
+
+class Fabric:
+    """One scoped dummy link and one soft-RoCE device owned by this run."""
+
+    def __init__(self, tag, work, rdma_device):
+        self.tag = tag
+        self.work = Path(work)
+        self.rdma_device = rdma_device
+        self.interface = ('reh' + re.sub(r'[^a-z0-9]', '', tag))[:15]
+        self.control = [f'198.18.0.{10 + index}' for index in range(FLEET)]
+        self.rdma = [f'198.19.0.{10 + index}' for index in range(FLEET)]
+        self.created = False
+        self.rxe_created = False
+
+    def create(self):
+        if self.interface_present():
+            raise RehearsalError('interface already exists: ' + self.interface)
+        existing = run(['ip', '-o', '-4', 'addr', 'show'], timeout=10).stdout
+        conflicts = [address for address in self.control + self.rdma
+                     if re.search(r'(?<![\d.])' + re.escape(address) + r'/', existing)]
+        if conflicts:
+            raise RehearsalError('rehearsal addresses already exist: ' + ', '.join(conflicts))
+        run(['ip', 'link', 'add', self.interface, 'type', 'dummy'], timeout=15)
+        self.created = True
+        try:
+            for address in self.control + self.rdma:
+                run(['ip', 'addr', 'add', address + '/32', 'dev', self.interface], timeout=15)
+            run(['ip', 'link', 'set', self.interface, 'up'], timeout=15)
+            run(['rdma', 'link', 'add', self.rdma_device, 'type', 'rxe',
+                 'netdev', self.interface], timeout=30)
+            self.rxe_created = True
+            state = Path('/sys/class/infiniband', self.rdma_device, 'ports/1/state')
+            if not state.read_text().strip().startswith('4:'):
+                raise RehearsalError('soft-RoCE device is not ACTIVE')
+        except BaseException:
+            self.teardown()
+            raise
+        return self.interface
+
+    def interface_present(self):
+        return run(['ip', 'link', 'show', self.interface], check=False, timeout=10).returncode == 0
+
+    def teardown(self):
+        import rehearse_kv
+        errors = []
+        if self.rxe_created:
+            run(['rdma', 'link', 'delete', self.rdma_device], check=False, timeout=15)
+            self.rxe_created = False
+        if self.created:
+            run(['ip', 'link', 'del', self.interface], check=False, timeout=15)
+            self.created = False
+        containers = docker('ps', '-a', '--format', '{{.Names}}',
+                            '--filter', 'name=' + CONTAINER_PREFIX + self.tag,
+                            check=False).stdout.splitlines()
+        container_peaks = {}
+        for name in [name for name in containers if name]:
+            container = docker('inspect', '-f', '{{.Id}}', name,
+                               check=False).stdout.strip()
+            oom = docker('inspect', '-f', '{{.State.OOMKilled}}', name,
+                         check=False).stdout.strip() == 'true'
+            peak = None
+            if container:
+                try:
+                    peak = int((Path('/sys/fs/cgroup/system.slice',
+                                     'docker-' + container + '.scope',
+                                     'memory.peak').read_text()).strip())
+                except (OSError, ValueError):
+                    peak = None
+            container_peaks[name] = {'memory_peak_bytes': peak, 'oom_killed': oom}
+            docker('rm', '-f', name, check=False)
+        scope = LaunchScope(self.tag, self.work, self.control, self.rdma)
+        try:
+            plan = rehearse_kv.cleanup_plan(Path('/sys/kernel/config/nvmet'),
+                                            Path('/sys/class/nvme'), scope)
+            if not plan.empty():
+                rehearse_kv.apply_cleanup(plan)
+        except Exception as error:
+            errors.append('scoped nvmet cleanup: ' + str(error))
+        report = rehearse_kv.teardown_report(
+            Path('/sys/kernel/config/nvmet'), Path('/sys/class/nvme'), scope,
+            interfaces=([self.interface] if self.interface_present() else []))
+        report['containers'] = sorted(name for name in docker(
+            'ps', '-a', '--format', '{{.Names}}',
+            '--filter', 'name=' + CONTAINER_PREFIX + self.tag,
+            check=False).stdout.splitlines() if name)
+        report['rxe_device'] = (self.rdma_device
+                                if Path('/sys/class/infiniband', self.rdma_device).exists() else None)
+        report['cleanup_errors'] = errors
+        report['memory_peaks'] = container_peaks
+        report['empty'] = (report.get('empty', False) and not report['containers']
+                           and not report['rxe_device'] and not errors
+                           and not any(row.get('oom_killed') for row in container_peaks.values()))
+        (self.work / 'teardown.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+        if not report['empty']:
+            errors.append(json.dumps({key: value for key, value in report.items()
+                                      if key != 'empty' and value}, sort_keys=True))
+        if errors:
+            raise RehearsalError('teardown is not empty: ' + '; '.join(errors))
+        return report
+
+
+class LaunchScope:
+    """The exact nvmet port surface of both live transports."""
+
+    def __init__(self, tag, work, control, rdma):
+        self.tag = tag
+        self.work = Path(work)
+        self.control = tuple(control)
+        self.rdma = tuple(rdma)
+        self.container_prefix = CONTAINER_PREFIX + tag + '-'
+        self.interface = ('reh' + re.sub(r'[^a-z0-9]', '', tag))[:15]
+        self.image_root = self.work / 'images'
+
+    def ports(self):
+        values = []
+        for index in range(5):
+            for address in (self.control[1 + index], self.rdma[1 + index],
+                            '127.0.0.1'):
+                values.append((1000 + 2 * index, address, 4420 + 2 * index))
+                values.append((1001 + 2 * index, address, 4421 + 2 * index))
+            # The 135-controller headroom probe owns one disposable port per
+            # owner; a crashed probe must not leave objects outside the scope.
+            values.append((19001, self.rdma[1 + index], 19420))
+        return tuple(values)
+
+    def port_ids(self):
+        return tuple(sorted({port for port, _, _ in self.ports()}))
+
+    def containers(self):
+        return tuple(self.container_prefix + name for name in
+                     ('coordinator', *(f'o{index}' for index in range(5))))
+
+
+class GuestStarter:
+    """Start one privileged guest per fake instance create."""
+
+    def __init__(self, work, guest_root, engine, seal, args):
+        self.work = Path(work)
+        self.guest_root = Path(guest_root)
+        self.engine = Path(engine)
+        self.seal = Path(seal)
+        self.args = args
+        self.metadata = None
+        self.cloud = None
+        self.addresses = []
+        self.nvmet = local_nvmet()
+        self.peaks = {}
+        self.oom = []
+
+    def _container_id(self, name):
+        return docker('inspect', '-f', '{{.Id}}', name, check=False).stdout.strip()
+
+    def _peak(self, name):
+        container = self._container_id(name)
+        if not container:
+            return None
+        path = Path('/sys/fs/cgroup/system.slice',
+                    'docker-' + container + '.scope', 'memory.peak')
+        try:
+            return int(path.read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def record_state(self, name):
+        oom = docker('inspect', '-f', '{{.State.OOMKilled}}', name,
+                     check=False).stdout.strip()
+        exit_code = docker('inspect', '-f', '{{.State.ExitCode}}', name,
+                           check=False).stdout.strip()
+        return {'memory_peak_bytes': self._peak(name),
+                'oom_killed': oom == 'true',
+                'exit_code': int(exit_code) if exit_code.lstrip('-').isdigit() else None}
+
+    def identity_path(self, name):
+        return self.guest_root / name / 'identity.json'
+
+    def start(self, *, index, name, control_ip, rdma_ip, instance_id, owner_nonce):
+        import rehearse_fakes
+        directory = self.guest_root / name
+        for leaf in ('mnt', 'data', 'units', 'gcp-control', 'kv-control',
+                     'observation', 'headroom'):
+            (directory / leaf).mkdir(parents=True, exist_ok=True)
+        metadata_ip = f'127.0.0.{2 + index}'
+        identity = {'index': index, 'name': name, 'id': str(instance_id),
+                    'zone': ZONE, 'internal_ip': control_ip, 'rdma_ip': rdma_ip,
+                    'project_id': PROJECT, 'project_number': '514867804006',
+                    'bucket': BUCKET, 'service_account': SERVICE_ACCOUNT,
+                    'machine_type': MACHINE_TYPE,
+                    'rdma_device': self.args.rdma_device,
+                    'nvmet_srcversion': self.nvmet['nvmet_srcversion'],
+                    'nvmet_build_id': self.nvmet['nvmet_build_id'],
+                    'metadata_ip': metadata_ip,
+                    'host_observation_root': str(directory / 'observation'),
+                    'host_mnt_root': str(directory / 'mnt'),
+                    'host_data_root': str(directory / 'data'),
+                    'owner_nonce': owner_nonce}
+        # The run/source/deadline are read back from the fake instance so the
+        # identity cannot drift from the admitted create command.
+        instance = self.cloud.describe_instance(name)
+        items = {item['key']: item['value'] for item in instance['metadata']['items']}
+        identity.update(run_id=items['bench-run'], source_sha256=items['bench-source'],
+                        deadline_utc=items['bench-expiry'])
+        path = self.identity_path(name)
+        path.write_text(json.dumps(identity, sort_keys=True) + '\n')
+        self.metadata.add(metadata_ip, identity)
+        self.addresses.append(metadata_ip)
+        fabric = self.seal / 'fabric'
+        shim = self.engine / 'experiments/gcp-rdma/rehearse_systemd.py'
+        for path, what in ((fabric / 'bin/fi_info', 'fi_info'),
+                           (fabric / 'lib/libfabric.so.1', 'libfabric'),
+                           (shim, 'the systemd shim')):
+            if not Path(path).exists():
+                raise RehearsalError('the rehearsal needs ' + what + ': ' + str(path))
+        host_mount = ['-v', f'{self.engine}:{self.engine}:ro',
+                      '-v', f'{self.engine}/experiments/gcp-rdma/rehearsal-harness:/rehearsal/harness:ro',
+                      '-v', f'{directory}:/rehearsal/work',
+                      '-v', f'{directory}/mnt:/mnt/tidehunter',
+                      '-v', f'{directory}/data:/mnt/tidehunter-kv-comparison',
+                      '-v', f'{directory}/units:/run/tidehunter-rehearsal-units',
+                      '-v', f'{fabric}/bin/fi_info:/usr/local/bin/fi_info:ro',
+                      '-v', f'{fabric}/lib/libfabric.so.1:/usr/lib64/libfabric.so.1:ro',
+                      '-v', f'{fabric}/lib/libfabric.so.1:/usr/local/lib/libfabric.so.1:ro',
+                      '-v', f'{shim}:/usr/local/sbin/systemd-run:ro',
+                      '-v', f'{shim}:/usr/local/sbin/systemctl:ro',
+                      '-v', f'{directory}/gcp-control:/var/lib/tidehunter-gcp-control',
+                      '-v', f'{directory}/kv-control:/var/lib/tidehunter-kv-control',
+                      '-v', f'{directory}/observation:/var/lib/tidehunter-observation']
+        command = ['docker', 'run', '-d', '--name', name,
+                   '--network', 'host', '--privileged',
+                   '--init',
+                   '--memory', NODE_MEMORY, '--memory-swap', NODE_MEMORY,
+                   '--cap-drop=SYS_BOOT', '--cap-drop=SYS_MODULE',
+                   '--hostname', name,
+                   '--ulimit', 'nofile=1048576:1048576', '--ulimit', 'memlock=-1:-1',
+                   '--add-host', 'metadata.google.internal:' + metadata_ip,
+                   *host_mount,
+                   '-v', '/sys:/sys:ro',
+                   '-v', '/sys/kernel/config:/sys/kernel/config',
+                   '-v', '/dev:/dev',
+                   '-v', '/lib/modules:/lib/modules:ro',
+                   '-v', '/var/run/docker.sock:/var/run/docker.sock',
+                   '-e', 'TIDEHUNTER_REHEARSAL=1',
+                   '-e', 'TIDEHUNTER_REHEARSAL_GUEST=/rehearsal/work/identity.json',
+                   '-e', 'TIDEHUNTER_REHEARSAL_STORE=' + os.environ['TIDEHUNTER_REHEARSAL_STORE'],
+                   '-e', 'TIDEHUNTER_REHEARSAL_API=' + os.environ['TIDEHUNTER_REHEARSAL_API'],
+                   '-e', 'TIDEHUNTER_REHEARSAL_UNITS=/run/tidehunter-rehearsal-units',
+                   '-e', 'PYTHONPATH=/rehearsal/harness',
+                   self.args.image,
+                   '/opt/tidehunter-python/bin/python3',
+                   str(Path(self.engine) / 'experiments/gcp-rdma/rehearse_launch_guest.py')]
+        docker(*command[1:])
+        self._wait_container(name)
+
+    def _wait_container(self, name):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            running = docker('inspect', '-f', '{{.State.Running}}', name,
+                             check=False).stdout.strip()
+            if running == 'true':
+                return
+            time.sleep(1)
+        raise RehearsalError('guest container did not start: ' + name)
+
+    def stop(self, *, name):
+        state = self.record_state(name)
+        self.peaks[name] = state
+        if state['oom_killed']:
+            self.oom.append({'name': name, **state})
+        docker('rm', '-f', name, check=False)
+
+    def write_peaks(self, path):
+        driver_cgroup = Path('/proc/self/cgroup').read_text()
+        driver = None
+        for line in driver_cgroup.splitlines():
+            if line.startswith('0::'):
+                relative = line.split('::', 1)[1].strip().lstrip('/')
+                try:
+                    driver = int((Path('/sys/fs/cgroup') / relative
+                                  / 'memory.peak').read_text().strip())
+                except (OSError, ValueError):
+                    driver = None
+                break
+        document = {'guests': self.peaks,
+                    'driver': {'memory_peak_bytes': driver},
+                    'oom': self.oom}
+        Path(path).write_text(json.dumps(document, indent=2, sort_keys=True) + '\n')
+        return document
+
+
+def static_gates(work, seal, engine, args, *, live):
+    """Check every declared gap against the local substitute, before the run."""
+    import rehearse_fakes
+    gates = {}
+
+    def gate(name, function):
+        try:
+            detail = function()
+        except Exception as error:
+            gates[name] = {'ok': False, 'detail': type(error).__name__ + ': ' + str(error)}
+        else:
+            gates[name] = {'ok': True, 'detail': detail}
+
+    def image_boot():
+        cloud = rehearse_fakes.FakeCloud(start_guest=lambda **kw: None,
+                                         stop_guest=lambda **kw: None,
+                                         image=f'projects/{PROJECT}/global/images/bench-img-rehearsal',
+                                         image_id=IMAGE_ID)
+        info = cloud.describe_image('bench-img-rehearsal')
+        assert info['status'] == 'READY' and info['id'].isdigit()
+        assert info['selfLink'].endswith('/projects/' + PROJECT + '/global/images/bench-img-rehearsal')
+        return 'fake image READY with numeric ID; no boot'
+
+    def gce_placement():
+        cloud = rehearse_fakes.FakeCloud(start_guest=lambda **kw: None,
+                                         stop_guest=lambda **kw: None,
+                                         image=f'projects/{PROJECT}/global/images/bench-img-rehearsal',
+                                         image_id=IMAGE_ID)
+        policy = cloud.create_policy('probe-placement', '{}', 'us-central1')
+        assert policy['groupPlacementPolicy'] == {'collocation': 'COLLOCATED', 'maxDistance': 3}
+        return 'fake policy collocated maxDistance=3'
+
+    def irdma_nic():
+        device = Path('/sys/class/infiniband', args.rdma_device)
+        if not device.exists():
+            if live:
+                raise RehearsalError('soft-RoCE device is absent after fabric creation')
+            return 'not checked in a dry run'
+        state = (device / 'ports/1/state').read_text().strip()
+        if not state.startswith('4:'):
+            raise RehearsalError('soft-RoCE device is not ACTIVE')
+        return 'soft-RoCE device ACTIVE: ' + str(device)
+
+    def local_ssd():
+        root = work / 'data-probe'
+        root.mkdir(parents=True, exist_ok=True)
+        probe = root / '.rehearsal-write'
+        probe.write_text('ok')
+        probe.unlink()
+        return 'writable rehearsal data root; no GCE local SSD'
+
+    def docker_memlock():
+        shim = work / 'gate-bin' / 'systemctl'
+        if not shim.exists():
+            systemd()
+        result = run([shim, 'show', 'docker', '--property=LimitMEMLOCK', '--value'],
+                     timeout=10)
+        if result.stdout.strip() != 'infinity':
+            raise RehearsalError('docker memlock substitute is not infinity')
+        return 'shim returns infinity for systemctl show docker'
+
+    def systemd():
+        state = work / 'gate-units'
+        if state.exists():
+            shutil.rmtree(state)
+        environment = dict(os.environ, TIDEHUNTER_REHEARSAL_UNITS=str(state))
+        shim = work / 'gate-bin'
+        shim.mkdir(exist_ok=True)
+        for name in ('systemd-run', 'systemctl'):
+            link = shim / name
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            link.symlink_to(Path(rehearse_systemd.__file__))
+        run([shim / 'systemd-run', '--unit=gate-probe', '--property=RemainAfterExit=yes',
+             '--property=LimitNOFILE=524288', '--', '/bin/true'], env=environment, timeout=30)
+        time.sleep(0.3)
+        shown = run([shim / 'systemctl', 'show', 'gate-probe',
+                     '--property=ActiveState,SubState,LimitNOFILE,MainPID'],
+                    env=environment, timeout=10).stdout
+        values = dict(line.split('=', 1) for line in shown.splitlines() if '=' in line)
+        assert values.get('ActiveState') == 'active' and values.get('SubState') == 'exited'
+        assert values.get('LimitNOFILE') == '524288' and values.get('MainPID') == '0'
+        run([shim / 'systemctl', 'stop', 'gate-probe'], env=environment, timeout=10)
+        return 'transient unit shim observes exit and NOFILE'
+
+    def ciq_irdma_rpm():
+        text = run(['rpm', '-qa'], check=False, timeout=30).stdout
+        if 'kmod-idpf-irdma-' in text:
+            raise RehearsalError('the host claims the CIQ IRDMA RPM; the gap declaration is wrong')
+        return 'host RPM inventory has no kmod-idpf-irdma'
+
+    def nvmet_fix():
+        local = local_nvmet()
+        candidate = json.loads(
+            (seal / 'package/nvmet-fix/source.json').read_text())
+        if local['nvmet_srcversion'] == candidate.get('candidate_srcversion'):
+            raise RehearsalError('the host claims the cloud candidate; the gap declaration is wrong')
+        return ('local nvmet ' + local['nvmet_srcversion']
+                + ' differs from the cloud candidate as declared')
+
+    def rdma_cm_listener():
+        if not live:
+            return 'not checked in a dry run'
+        process = subprocess.Popen(
+            ['ib_read_lat', '-R', '-d', args.rdma_device, '-p', '18615',
+             '-s', '1024', '-n', '1'], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                raw = run(['rdma', '-j', 'resource', 'show', 'cm_id'],
+                          check=False, timeout=10).stdout
+                try:
+                    rows = json.loads(raw or '[]')
+                except ValueError:
+                    rows = []
+                if any(row.get('ifname') == args.rdma_device
+                       and row.get('state') == 'LISTEN'
+                       and str(row.get('src-addr', '')).endswith(':18615')
+                       for row in rows):
+                    return 'soft-RoCE RDMA-CM listener visible on ' + args.rdma_device
+                time.sleep(0.2)
+            raise RehearsalError('ib_read_lat -R listener is not visible in rdma cm_id')
+        finally:
+            import signal
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+
+    def trace_ring():
+        if 'trace_buf_size=' in Path('/proc/cmdline').read_text():
+            raise RehearsalError('the host reserves a trace ring; the gap declaration is wrong')
+        return 'host boot has no trace_buf_size reservation'
+
+    def cgroup_accounting():
+        text = Path('/proc/self/cgroup').read_text()
+        if 'kvcloud-' in text:
+            raise RehearsalError('the host exposes a kvcloud systemd slice; the gap is wrong')
+        return 'rehearsal processes are not in a per-unit systemd cgroup'
+
+    def images():
+        import gcp_image
+        names = sorted(gcp_image.required_containers())
+        missing = []
+        for name in names:
+            if run(['docker', 'image', 'inspect', name], check=False,
+                   timeout=30).returncode != 0:
+                missing.append(name)
+        if missing:
+            raise RehearsalError('missing campaign images: ' + ', '.join(missing))
+        return str(len(names)) + ' campaign images present'
+
+    gate('gate_image_boot', image_boot)
+    gate('gate_gce_placement', gce_placement)
+    gate('gate_irdma_nic', irdma_nic)
+    gate('gate_local_ssd', local_ssd)
+    gate('gate_docker_memlock', docker_memlock)
+    gate('gate_systemd', systemd)
+    gate('gate_ciq_irdma_rpm', ciq_irdma_rpm)
+    gate('gate_nvmet_fix', nvmet_fix)
+    gate('gate_trace_ring', trace_ring)
+    gate('gate_cgroup_accounting', cgroup_accounting)
+    gate('gate_rdma_cm_listener', rdma_cm_listener)
+    gate('gate_monitoring_images', images)
+    return gates
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

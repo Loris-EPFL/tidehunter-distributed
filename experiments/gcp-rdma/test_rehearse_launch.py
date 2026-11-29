@@ -1,0 +1,302 @@
+import copy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import gcp_api
+import gcp_campaign
+import gcp_image
+import gcp_manual_compute
+import rehearse_fakes
+import rehearse_launch
+import rehearse_systemd
+
+
+ROOT = Path(__file__).resolve().parent
+BASE_IMAGE = 'projects/mysten-research/global/images/bench-img-rehearsal'
+CANDIDATE = {'zone': 'us-central1-a',
+             'ordinary_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/default',
+             'rdma_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/falcon-rdma-us-central1-a',
+             'network_profile': 'projects/mysten-research/global/networkProfiles/us-central1-a-vpc-falcon'}
+
+
+def config():
+    return {'project_id': 'mysten-research', 'service_account': rehearse_fakes.SERVICE_ACCOUNT,
+            'machine_type': 'z4m-highmem-16', 'image': BASE_IMAGE,
+            'max_distance': 3, 'candidates': [CANDIDATE]}
+
+
+def state():
+    return {'run_id': 'bench-' + 'a' * 16, 'campaign': 'rehearsal',
+            'source_sha256': 'b' * 64, 'owner_nonce': 'c' * 32,
+            'deadline': gcp_manual_compute.fleet_deadline(1),
+            'host_count': 6, 'instances': [],
+            'policy': {'name': 'bench-' + 'a' * 16 + '-placement'}}
+
+
+class FakeCloudTests(unittest.TestCase):
+    def setUp(self):
+        self.started = []
+        self.stopped = []
+        self.cloud = rehearse_fakes.FakeCloud(
+            start_guest=lambda **kw: self.started.append(kw),
+            stop_guest=lambda **kw: self.stopped.append(kw),
+            image=BASE_IMAGE, image_id=rehearse_fakes.SCENARIO_IMAGE_ID)
+        self.state = state()
+        self.cloud.create_policy(self.state['policy']['name'], '{}', 'us-central1')
+
+    def test_dict_flag_roundtrip(self):
+        values = {'startup-script': 'line one\nline two ^ caret\nkey=value',
+                  'bench-run': 'bench-' + 'a' * 16,
+                  'collision': 'TIDEHUNTER-DICT-DELIMITER inside'}
+        encoded = gcp_manual_compute._dict_flag(values)
+        self.assertEqual(rehearse_fakes._dict_flag(encoded), values)
+
+    def test_create_describe_and_ownership(self):
+        command, body = gcp_manual_compute.launch_spec(
+            config(), CANDIDATE, self.state, 0, BASE_IMAGE, 'startup\nscript',
+            'd' * 32, self.state['policy']['name'])
+        response = self.cloud.execute(command)
+        self.assertEqual(response['exit_code'], 0, response['stderr'])
+        name = self.state['run_id'] + '-0'
+        instance = self.cloud.describe_instance(name)
+        record = {'id': instance['id'], 'name': name}
+        self.assertTrue(gcp_campaign.owned_instance(instance, self.state, record))
+        self.assertTrue(gcp_campaign.has_delete_expiry(instance, self.state['deadline']))
+        self.assertEqual([nic['nicType'] for nic in instance['networkInterfaces']],
+                         ['GVNIC', 'IRDMA'])
+        self.assertEqual(len([disk for disk in instance['disks'] if disk.get('type') == 'SCRATCH']), 1)
+        self.assertEqual(body['metadata']['items'][0]['key'], 'startup-script')
+        self.assertEqual(self.started[0]['name'], name)
+        self.assertEqual(self.started[0]['control_ip'], '198.18.0.10')
+        self.assertEqual(self.started[0]['rdma_ip'], '198.19.0.10')
+        disk = self.cloud.describe_disk(name)
+        self.assertTrue(gcp_campaign.owned_disk(disk, self.state,
+                                                {'name': name, 'disk_token': body['disks'][0]
+                                                 ['initializeParams']['description']
+                                                 and json.loads(body['disks'][0]['initializeParams']['description'])['token']}))
+
+    def test_describe_list_delete(self):
+        name = self.state['run_id'] + '-1'
+        command, _ = gcp_manual_compute.launch_spec(
+            config(), CANDIDATE, self.state, 1, BASE_IMAGE, 'start', 'e' * 32,
+            self.state['policy']['name'])
+        self.assertEqual(self.cloud.execute(command)['exit_code'], 0)
+        listed = self.cloud.execute(['compute', 'instances', 'list',
+                                     '--filter=name=' + name, '--zones=us-central1-a',
+                                     '--project=mysten-research', '--format=json'])
+        self.assertEqual(json.loads(listed['stdout'])[0]['name'], name)
+        self.assertEqual(self.cloud.execute(['compute', 'instances', 'delete', name,
+                                             '--zone=us-central1-a'])['exit_code'], 0)
+        self.assertEqual(self.stopped[0]['name'], name)
+        missing = self.cloud.execute(['compute', 'instances', 'describe', name,
+                                      '--zone=us-central1-a'])
+        self.assertEqual(missing['exit_code'], 1)
+
+    def test_preflight_views(self):
+        image = self.cloud.execute(['compute', 'images', 'describe', 'bench-img-rehearsal',
+                                    '--project=mysten-research', '--format=json'])
+        value = json.loads(image['stdout'])
+        self.assertEqual(value['status'], 'READY')
+        self.assertTrue(value['selfLink'].endswith('/' + BASE_IMAGE))
+        subnet = json.loads(self.cloud.execute(
+            ['compute', 'networks', 'subnets', 'describe', 'default',
+             '--region=us-central1', '--format=json'])['stdout'])
+        self.assertIs(subnet['privateIpGoogleAccess'], True)
+        region = json.loads(self.cloud.execute(
+            ['compute', 'regions', 'describe', 'us-central1', '--format=json'])['stdout'])
+        self.assertEqual(region['name'], 'us-central1')
+
+
+class ControlPlaneTests(unittest.TestCase):
+    def test_http_compute_iam_and_storage(self):
+        cloud = rehearse_fakes.FakeCloud(start_guest=lambda **kw: None,
+                                         stop_guest=lambda **kw: None,
+                                         image=BASE_IMAGE,
+                                         image_id=rehearse_fakes.SCENARIO_IMAGE_ID)
+        cloud.create_policy('policy', '{}', 'us-central1')
+        old_store = os.environ.get(gcp_api.REHEARSAL_ENDPOINT)
+        os.environ[gcp_api.REHEARSAL_ENDPOINT] = 'http://127.0.0.1:1'
+        try:
+            with rehearse_fakes.ControlPlane(cloud) as plane:
+                os.environ[gcp_api.REHEARSAL_API] = plane.endpoint
+                try:
+                    api = gcp_api.GoogleApi('mysten-research',
+                                            token_provider=lambda: 'rehearsal')
+                    image = api.request('GET', 'global/images/bench-img-rehearsal')
+                    self.assertEqual(image['status'], 'READY')
+                    policy = api.request('GET', 'regions/us-central1/resourcePolicies/policy')
+                    self.assertEqual(policy['groupPlacementPolicy']['collocation'], 'COLLOCATED')
+                    self.assertEqual(api.project_permissions(['a', 'b']), ['a', 'b'])
+                    self.assertEqual(api.service_account_permissions(
+                        rehearse_fakes.SERVICE_ACCOUNT, ['x']), ['x'])
+                    self.assertEqual(api.bucket_permissions(
+                        'mysten-research-bench-artifacts', ['storage.objects.get']),
+                        ['storage.objects.get'])
+                    token, expire = gcp_api.mint_delegated_token(
+                        api, rehearse_fakes.SERVICE_ACCOUNT)
+                    self.assertEqual(token, 'rehearsal-delegated')
+                    self.assertTrue(expire.endswith('Z'))
+                finally:
+                    os.environ.pop(gcp_api.REHEARSAL_API, None)
+        finally:
+            if old_store is None:
+                os.environ.pop(gcp_api.REHEARSAL_ENDPOINT, None)
+            else:
+                os.environ[gcp_api.REHEARSAL_ENDPOINT] = old_store
+
+
+class RehearsalEndpointTests(unittest.TestCase):
+    def test_unset_endpoints_stay_on_cloud_urls(self):
+        captured = []
+
+        def request(self, method, url, body=None, headers=None, read_retries=3):
+            captured.append(url)
+            return b'{}'
+
+        self.assertEqual(gcp_api.rehearsal_api(), None)
+        with mock.patch.object(gcp_api.GoogleApi, '_request', request):
+            api = gcp_api.GoogleApi('mysten-research', token_provider=lambda: 't',
+                                    endpoint='https://storage.googleapis.com')
+            api.request('GET', 'zones/us-central1-a/instances/x')
+            api.project_permissions(['p'])
+            api.service_account_permissions('a', ['p'])
+            api.bucket_permissions('b', ['p'])
+        self.assertTrue(captured[0].startswith('https://compute.googleapis.com/compute/v1/'))
+        self.assertTrue(captured[1].startswith('https://cloudresourcemanager.googleapis.com/v1/'))
+        self.assertTrue(captured[2].startswith('https://iam.googleapis.com/v1/'))
+        self.assertTrue(captured[3].startswith('https://storage.googleapis.com/storage/v1/'))
+
+    def test_rehearsal_endpoint_refuses_public_host(self):
+        old = os.environ.get(gcp_api.REHEARSAL_API)
+        os.environ[gcp_api.REHEARSAL_API] = 'http://8.8.8.8:1'
+        try:
+            with self.assertRaises(ValueError):
+                gcp_api.rehearsal_api()
+        finally:
+            if old is None:
+                os.environ.pop(gcp_api.REHEARSAL_API, None)
+            else:
+                os.environ[gcp_api.REHEARSAL_API] = old
+
+
+class RehearsalAnnotationTests(unittest.TestCase):
+    def test_annotation_is_exact(self):
+        annotation = gcp_image.rehearsal_annotation('D4BE96343C142F2DC876061')
+        record = {'rehearsal': annotation}
+        self.assertEqual(gcp_image.rehearsal_annotation_problems(record), [])
+        self.assertEqual(set(annotation['gaps']), set(gcp_image.REHEARSAL_GAPS))
+
+    def test_tampered_gap_is_refused(self):
+        annotation = gcp_image.rehearsal_annotation('D4BE96343C142F2DC876061')
+        broken = copy.deepcopy(annotation)
+        broken['gaps']['local_ssd']['reproduced'] = True
+        self.assertTrue(gcp_image.rehearsal_annotation_problems({'rehearsal': broken}))
+        missing = copy.deepcopy(annotation)
+        missing['gaps'].pop('systemd')
+        self.assertTrue(gcp_image.rehearsal_annotation_problems({'rehearsal': missing}))
+        wrong_gate = copy.deepcopy(annotation)
+        wrong_gate['gaps']['systemd']['gate'] = 'gate_image_boot'
+        self.assertTrue(gcp_image.rehearsal_annotation_problems({'rehearsal': wrong_gate}))
+
+
+class SystemdShimTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix='rehearse-unit-'))
+        for name in ('systemd-run', 'systemctl'):
+            path = self.directory / name
+            shutil.copy2(rehearse_systemd.__file__, path)
+            path.chmod(0o755)
+        self.environment = dict(os.environ,
+                                TIDEHUNTER_REHEARSAL_UNITS=str(self.directory / 'state'))
+
+    def tearDown(self):
+        shutil.rmtree(self.directory)
+
+    def show(self, name, properties):
+        result = subprocess.run(
+            [str(self.directory / 'systemctl'), 'show', name,
+             '--property=' + properties], text=True, capture_output=True,
+            env=self.environment, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+
+    def test_transient_unit_observes_exit_and_nofile(self):
+        result = subprocess.run(
+            [str(self.directory / 'systemd-run'), '--unit=probe',
+             '--property=RemainAfterExit=yes', '--property=LimitNOFILE=524288',
+             '--', '/bin/true'], text=True, capture_output=True,
+            env=self.environment, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 5
+        while True:
+            values = self.show('probe', 'ActiveState,SubState,MainPID,LimitNOFILE')
+            if values['SubState'] == 'exited' or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(values['ActiveState'], 'active')
+        self.assertEqual(values['SubState'], 'exited')
+        self.assertEqual(values['MainPID'], '0')
+        self.assertEqual(values['LimitNOFILE'], '524288')
+        subprocess.run([str(self.directory / 'systemctl'), 'stop', 'probe'],
+                       env=self.environment, timeout=10, check=True)
+        values = self.show('probe', 'ActiveState,SubState')
+        self.assertEqual(values['ActiveState'], 'inactive')
+
+    def test_runtime_bound_kills_unit(self):
+        result = subprocess.run(
+            [str(self.directory / 'systemd-run'), '--unit=bounded',
+             '--property=RuntimeMaxSec=1', '--', '/bin/sh', '-c', 'sleep 30'],
+            text=True, capture_output=True, env=self.environment, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            values = self.show('bounded', 'ActiveState,Result')
+            if values['ActiveState'] != 'active':
+                break
+            time.sleep(0.1)
+        self.assertNotEqual(values['ActiveState'], 'active')
+
+    def test_poweroff_is_refused(self):
+        result = subprocess.run([str(self.directory / 'systemctl'), 'poweroff'],
+                                text=True, capture_output=True,
+                                env=self.environment, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('refuses host', result.stderr)
+
+
+class LaunchPlanTests(unittest.TestCase):
+    def test_scope_covers_both_transports(self):
+        scope = rehearse_launch.LaunchScope(
+            'tag', Path('/tmp/work'),
+            [f'198.18.0.{10 + i}' for i in range(6)],
+            [f'198.19.0.{10 + i}' for i in range(6)])
+        ports = scope.ports()
+        self.assertEqual(set(scope.port_ids()), set(range(1000, 1010)) | {19001})
+        self.assertIn((1000, '198.18.0.11', 4420), ports)
+        self.assertIn((1000, '198.19.0.11', 4420), ports)
+        self.assertEqual(len(scope.containers()), 6)
+
+    def test_plan_declares_sixty_cells(self):
+        args = rehearse_launch.parse_args(['--dry-run'])
+        document = rehearse_launch.plan(args, 'f' * 40)
+        self.assertEqual(document['spec']['cells'], 60)
+        self.assertEqual(document['fleet'], 6)
+        self.assertTrue(document['root_steps'])
+
+
+class SealToolingTests(unittest.TestCase):
+    def test_tracked_seal_is_present(self):
+        self.assertTrue((ROOT / 'seal' / 'seal.sh').is_file())
+        self.assertTrue((ROOT / 'Dockerfile.launch-rehearsal').is_file())
+
+
+if __name__ == '__main__':
+    unittest.main()
