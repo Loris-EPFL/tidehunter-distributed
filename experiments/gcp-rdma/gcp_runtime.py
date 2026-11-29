@@ -810,7 +810,8 @@ def bootstrap_controller(controller):
     proofs = controller.all_hosts({'action': 'bootstrap'}, timeout=300)
     cloud_controller.validate_physical_proofs(
         [proof['snapshot']['nvme'] for proof in proofs], provider='gcp',
-        expected_instance_ids=[str(host['id']) for host in controller.config['platform']['runtime']['fleet']])
+        expected_instance_ids=[str(host['id']) for host in controller.config['platform']['runtime']['fleet']],
+        solo=cloud_controller.native_twin_fleet(controller.config))
     cloud_controller.dump(controller.root / 'bootstrap-proofs.json', proofs)
     controller.persist('startup.json', {'status': 'admitted', 'identity': identity,
                                         'config': controller.config, 'package': controller.package,

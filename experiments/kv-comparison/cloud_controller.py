@@ -125,6 +125,11 @@ def admitted_host_count(count):
     return count - 1 in cloud_layout.OWNER_HOST_COUNTS
 
 
+def native_twin_fleet(config):
+    """The one-host native layout; every distributed layout stays multi-host."""
+    return config.get("fleet", {}).get("native_twin") is True
+
+
 def logical_owner_hosts(config, job):
     """Map logical WAL owners to physical fleet nodes without sharing state."""
     count = job.get("owner_count", len(config["fleet"]["nodes"]))
@@ -1761,10 +1766,11 @@ def snapshot(config, name=None, *, drop=False, completed=False):
     return result
 
 
-def host_cpu_interval(before, after):
+def host_cpu_interval(before, after, *, solo=False):
     """Host-wide CPU, including kernel workers, not a cgroup or target attribution."""
-    if not admitted_host_count(len(before)) or len(after) != len(before):
-        raise ValueError("matching two or six host CPU snapshots required")
+    if ((not admitted_host_count(len(before)) and not (solo and len(before) == 1))
+            or len(after) != len(before)):
+        raise ValueError("matching one, two or six host CPU snapshots required")
     rows = []
     for index, (start, end) in enumerate(zip(before, after), start=-1):
         row = {"host_index": index, "available": False}
@@ -5145,21 +5151,29 @@ class Controller:
             return fleet_tools.run_case(self, job, sys.modules[__name__])
         host_count = len(self.config["fleet"]["nodes"])
         owner_count = job.get("owner_count", host_count)
-        if host_count == 1:
-            selection = self.config["spec"].get("selection")
-            if (self.config["spec"].get("mode") != "focused"
-                    or (cloud_campaign.selection_owner_hosts(selection) != 1
-                        and selection not in ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5'))):
-                raise ValueError("compact fleet requires a compact focused selection")
-            expected = next((candidate for candidate in cloud_campaign.make_focused_matrix(selection)
-                             if candidate["case_id"] == job.get("case_id")), None)
-            if (expected is None or not cloud_campaign._focused_exact(job, expected)
-                    or cloud_campaign.job_owner_hosts(job) > host_count):
-                raise ValueError("case is not in the reviewed compact selection")
-        if type(owner_count) is not int or owner_count not in cloud_layout.LOGICAL_OWNER_COUNTS:
-            raise ValueError("unsupported logical owner_count")
-        if ("owner_count" in job or owner_count == 1 and job.get("backend") in cloud_campaign.NVME_BACKENDS):
-            cloud_campaign.active_owner_count(job)
+        if native_twin_fleet(self.config):
+            # The twin has no owner hosts: its single native client runs on the
+            # coordinator. No logical owner partition exists to address.
+            if (host_count != 0 or job.get("backend") != "native"
+                    or "owner_count" in job or "owner_topology" in job):
+                raise ValueError("native twin case must be a zero-owner native case")
+            owner_count = 0
+        else:
+            if host_count == 1:
+                selection = self.config["spec"].get("selection")
+                if (self.config["spec"].get("mode") != "focused"
+                        or (cloud_campaign.selection_owner_hosts(selection) != 1
+                            and selection not in ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5'))):
+                    raise ValueError("compact fleet requires a compact focused selection")
+                expected = next((candidate for candidate in cloud_campaign.make_focused_matrix(selection)
+                                 if candidate["case_id"] == job.get("case_id")), None)
+                if (expected is None or not cloud_campaign._focused_exact(job, expected)
+                        or cloud_campaign.job_owner_hosts(job) > host_count):
+                    raise ValueError("case is not in the reviewed compact selection")
+            if type(owner_count) is not int or owner_count not in cloud_layout.LOGICAL_OWNER_COUNTS:
+                raise ValueError("unsupported logical owner_count")
+            if ("owner_count" in job or owner_count == 1 and job.get("backend") in cloud_campaign.NVME_BACKENDS):
+                cloud_campaign.active_owner_count(job)
         if job.get("backend") in cloud_campaign.NVME_BACKENDS and job.get("nvmeof_route") != "live":
             raise ValueError("Tidehunter NVMe-oF cases require the leased live route")
         if job.get("case_kind") in ("net_floor", "ssd_floor", "ssd_write_floor"):
@@ -5593,7 +5607,8 @@ class Controller:
                             [host["resource_accounting"] for host in before],
                             [host["resource_accounting"] for host in ended])
                         dump(directory / "resource-interval.json", resources)
-                        host_cpu = host_cpu_interval(before, ended)
+                        host_cpu = host_cpu_interval(
+                            before, ended, solo=native_twin_fleet(self.config))
                         dump(directory / "host-cpu-interval.json", host_cpu)
                         receipt["host_cpu_evidence"] = {"path": "host-cpu-interval.json",
                             "sha256": digest(directory / "host-cpu-interval.json"), "observed": host_cpu}
@@ -6466,9 +6481,9 @@ class Controller:
         return report
 
 
-def validate_physical_proofs(proofs, *, provider="aws", expected_instance_ids=None):
-    if not admitted_host_count(len(proofs)):
-        raise SafetyError("two or six physical host proofs required")
+def validate_physical_proofs(proofs, *, provider="aws", expected_instance_ids=None, solo=False):
+    if not (admitted_host_count(len(proofs)) or (solo and len(proofs) == 1)):
+        raise SafetyError("one, two or six physical host proofs required")
     if provider not in ("aws", "gcp"):
         raise SafetyError("unknown physical storage provider")
     if expected_instance_ids is not None and (provider != "gcp" or len(expected_instance_ids) != len(proofs)):
