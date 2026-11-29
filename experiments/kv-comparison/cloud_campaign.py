@@ -405,6 +405,12 @@ MAX_COORDINATOR_READ_ALLOWANCE_BYTES = 16 * GIB
 COORDINATOR_READ_ALLOWANCE_RAM = (3, 4)
 DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS = 32
 PERF_OWNER_COUNT = 5
+# The admitted GCP machine types and their vCPU counts. A planner resolves
+# automatic read lanes from the coordinator host of the reviewed layout, never
+# from the machine that prepares the plan.
+MACHINE_VCPUS = {'z4m-highmem-16': 16, 'z4m-highmem-32': 32, 'h4d-highmem-192-lssd': 192}
+PERF_COORDINATOR_MACHINE = 'z4m-highmem-16'
+PERF_COORDINATOR_VCPUS = MACHINE_VCPUS[PERF_COORDINATOR_MACHINE]
 
 
 def live_inflight_bytes(requests):
@@ -521,8 +527,9 @@ PERF_CELLS_V1 = (
     _perf_cell("closed-read-c32", "offered", concurrency=32),
     _perf_cell("lanes4", "io", read_lanes=4),
     _perf_cell("lanes8", "io", read_lanes=8),
-    # The auto arm leaves `read_lanes` unset, so the engine resolves it to
-    # min(available CPUs, 64) on the coordinator host.
+    # The auto arm leaves the cell's `read_lanes` unset. The planner resolves
+    # the reviewed coordinator's automatic count (16 vCPU / 5 owners = 3) so
+    # the allowance, the prepared document and the case evidence agree.
     _perf_cell("lanesauto", "io", read_lanes=None),
     _perf_cell("lanes16", "io", read_lanes=16),
     _perf_cell("pin-lanes2", "io", pin_read_lanes=True),
@@ -550,7 +557,8 @@ def _perf_knobs(cell):
         "queue_geometry": {"io_queues": cell["io_queues"], "queue_size": 128,
                            "poll_queues": cell["poll_queues"]},
         "read_memory_allowance_bytes": coordinator_read_allowance_bytes(
-            owners=PERF_OWNER_COUNT, read_lanes=cell["read_lanes"], coordinator_cpus=None,
+            owners=PERF_OWNER_COUNT, read_lanes=cell["read_lanes"],
+            coordinator_cpus=PERF_COORDINATOR_VCPUS,
             requests=DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS, poll_queues=cell["poll_queues"],
             cache_bytes=cell["read_cache_bytes"]),
     }
@@ -642,7 +650,8 @@ def perf_matrix(spec):
             "coordinator_read_memory_allowance_bytes": knobs["read_memory_allowance_bytes"],
             "drop_os_caches": False,
             "nvmeof_route": "live", "durability_tier": "native",
-            "read_lanes": cell["read_lanes"],
+            "read_lanes": resolved_read_lanes(cell["read_lanes"], PERF_COORDINATOR_VCPUS,
+                                              PERF_OWNER_COUNT),
             "live_pin_read_lanes": cell["pin_read_lanes"],
             "live_io_queues": cell["io_queues"], "live_io_queue_size": 128,
             "live_poll_queues": cell["poll_queues"],

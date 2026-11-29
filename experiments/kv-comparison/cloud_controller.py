@@ -4495,7 +4495,8 @@ class Controller:
             ]
             # Match RemoteDatabaseConfig::MAX_AUTO_READ_LANES. Missing/None
             # stays automatic on each reader, but owners reserve for its cap.
-            read_lanes = max(64 if candidate.get("read_lanes") is None
+            read_lanes = max(cloud_campaign.MAX_AUTO_READ_LANES
+                             if candidate.get("read_lanes") is None
                              else candidate["read_lanes"] for candidate in group)
             dump(block / "preparation-sizing.json", {
                 "read_lanes": read_lanes,
