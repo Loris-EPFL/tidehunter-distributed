@@ -1518,6 +1518,7 @@ def stage_s2(args, work, engine, seal, revision):
                     image=f'projects/{PROJECT}/global/images/bench-img-rehearsal',
                     image_id=IMAGE_ID, control_base=10, rdma_base=20)
                 fake.third_octet = 10 + pair.index
+                fake.same_ip = True
                 fake.create_policy(run_id + '-placement', '{}', 'us-central1')
                 control = rehearse_fakes.ControlPlane(fake, host='0.0.0.0', port=0)
                 control.__enter__()

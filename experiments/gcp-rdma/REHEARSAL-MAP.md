@@ -92,11 +92,19 @@ passed stage, and `--dry-run` prints the plan with the reuse decision.
 | S5 | risk-ordered cells: one per distinct shape/canary first, then the rest | yes |
 | S6 | export, checkpoint uploads, delete, empty teardown | yes |
 | N1 | solo native bootstrap, receipt from S3 | no |
-| N2 | risk-ordered native cells (64 KiB write-concurrent + cold-os-large first) | yes |
-| N3 | native export and teardown | no |
+| N2 | risk-ordered native cells (64 KiB write-concurrent + cold-os-large first) | no |
+| N3 | native export, checkpoint uploads, guest removal, empty teardown | no |
 
-S4-S6/N2 take `/var/lib/th-reh/.kv-rehearsal.lock` and refuse a non-empty
-target before starting. S1-S3 do not take the kernel lock.
+S4-S6 take `/var/lib/th-reh/.kv-rehearsal.lock` and refuse a non-empty target
+before starting. S1-S3 and N1-N3 do not take the kernel lock. N1-N3 run the
+native twin only: one privileged 2 GiB guest for the bootstrap, host-side
+native cells, and a teardown that owns only that guest. N1 uses a passed S3
+five-owner receipt when one exists; otherwise it mints a pinned
+`native-solo-rehearsal-fallback-receipt` that declares
+`qualification_profile: rehearsal`, `admissible_as_cloud_receipt: false` and
+is never passed to `gcp_image.admit_image`. The stage inputs include the
+native harness file digests and the upstream native receipt, so a code change
+or a new N1 run invalidates N2/N3 instead of reusing stale results.
 
 Current findings (run against dcf14765):
 
