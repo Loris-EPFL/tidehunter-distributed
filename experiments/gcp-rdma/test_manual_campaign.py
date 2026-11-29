@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import shutil
 import ssl
 import subprocess
@@ -2404,6 +2405,50 @@ class FiveOwnerCampaignTest(unittest.TestCase):
                                        base_image_id='42', rdma_device='irdma0',
                                        output=root / 'out', execute=None, surcharge_cents=1000))
         self.assertEqual(list(root.iterdir()), [])
+
+    def test_run_refuses_a_rehearsal_kwarg_without_the_local_endpoint(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        arguments = dict(package_dir=str(root / 'missing-package'), revision='b' * 40,
+                         spec=manual.two_tier_spec(), wheels=[],
+                         base_image='projects/mysten-research/global/images/img',
+                         base_image_id='42', rdma_device='irdma0',
+                         output=root / 'out', execute=None, surcharge_cents=1000,
+                         rehearsal={'nvmet_srcversion': 'ABC'})
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TIDEHUNTER_REHEARSAL_API', None)
+            with self.assertRaisesRegex(ValueError, 'TIDEHUNTER_REHEARSAL_API'):
+                asyncio.run(manual.run(CONFIG, **arguments))
+        self.assertEqual(list(root.iterdir()), [])
+        # The explicit local endpoint is what admits the kwarg; the run then
+        # advances to the package admission and fails on the missing package.
+        with patch.dict(os.environ, {'TIDEHUNTER_REHEARSAL_API': 'http://127.0.0.1:8080'}), \
+                patch.object(manual.gcp_budget, 'load', return_value=self.budget(371.63)):
+            with self.assertRaises(FileNotFoundError):
+                asyncio.run(manual.run(CONFIG, **arguments))
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_wrapper_refuses_the_rehearsal_argument_before_any_write(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        repo = Path(manual.__file__).resolve().parents[2]
+        for where in ('arguments', 'spec'):
+            go = root / ('go-' + where + '.json')
+            arguments = {'config': CONFIG, 'spec': manual.two_tier_spec(),
+                         'output': str(root / ('out-' + where))}
+            if where == 'arguments':
+                arguments['rehearsal'] = {'nvmet_srcversion': 'ABC'}
+            else:
+                arguments['spec'] = {**manual.two_tier_spec(), 'rehearsal': True}
+            go.write_text(json.dumps({'execution_status': 'AUTHORIZED', 'repo': str(repo),
+                                      'watch_stop_usd': 495.0, 'arguments': arguments}))
+            process = subprocess.run(
+                [sys.executable, str(repo / 'experiments/gcp-rdma/run-focused-gcp-campaign.py'),
+                 '--go', str(go)], capture_output=True, text=True, timeout=120)
+            with self.subTest(where=where):
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn('rehearsal', process.stderr)
+                self.assertNotIn('out-' + where, [path.name for path in root.iterdir()])
 
     def test_wrapper_refuses_before_creating_any_directory(self):
         root = Path(tempfile.mkdtemp())

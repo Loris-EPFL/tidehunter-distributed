@@ -1,0 +1,6 @@
+FROM tidehunter-rehearsal:latest
+# Storm the same guest toolchain the captured image carries: perftest, nvme-cli,
+# fio and rdma-core. The rehearsal image already has the guest Python venv, the
+# static Docker CLI and iproute2.
+RUN dnf -y install perftest nvme-cli fio rdma-core libibverbs-utils git && dnf clean all
+RUN command -v ib_read_lat nvme fio rdma

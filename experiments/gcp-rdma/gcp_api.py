@@ -17,6 +17,11 @@ import uuid
 from pathlib import Path
 
 STORAGE_ENDPOINT = 'https://storage.googleapis.com'
+# The free launch rehearsal serves the GCE, IAM and Cloud Resource Manager JSON
+# surfaces from one plain-HTTP process. Only the rehearsal driver sets this; a
+# value outside a loopback or private address is refused so it can never name a
+# cloud endpoint.
+REHEARSAL_API = 'TIDEHUNTER_REHEARSAL_API'
 # IAM Credentials mints delegated tokens of at most one hour. Refresh early so
 # a long cell never sends an expired token.
 TOKEN_LIFETIME_SECONDS = 3600
@@ -92,7 +97,8 @@ def mint_delegated_token(api, account):
     """Mint one delegated token now and return (access token, expireTime)."""
     if not isinstance(account, str) or not account:
         raise ValueError('a delegated service account is required')
-    url = ('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/'
+    base = rehearsal_api()
+    url = ((base or 'https://iamcredentials.googleapis.com') + '/v1/projects/-/serviceAccounts/'
            + urllib.parse.quote(account, safe='') + ':generateAccessToken')
     body = json.dumps({'scope': ['https://www.googleapis.com/auth/cloud-platform'],
                        'lifetime': f'{TOKEN_LIFETIME_SECONDS}s'}).encode()
@@ -212,6 +218,30 @@ def rehearsal_endpoint():
     return value.rstrip('/')
 
 
+def rehearsal_api():
+    """The explicit local control-plane of the free launch rehearsal, or None.
+
+    The rehearsal uses one HTTP process for the GCE, IAM and Cloud Resource
+    Manager surfaces the launch chain reads. It must be plain HTTP on a
+    loopback or private address, so it can never name a cloud endpoint.
+    """
+    value = os.environ.get(REHEARSAL_API)
+    if not value:
+        return None
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme != 'http' or not parsed.hostname or parsed.query or parsed.fragment:
+        raise ValueError(f'{REHEARSAL_API} must be a plain HTTP endpoint')
+    try:
+        address = ipaddress.ip_address(parsed.hostname)
+    except ValueError:
+        if parsed.hostname != 'localhost':
+            raise ValueError(f'{REHEARSAL_API} must name a loopback or private address')
+    else:
+        if not (address.is_loopback or address.is_private):
+            raise ValueError(f'{REHEARSAL_API} must name a loopback or private address')
+    return value.rstrip('/')
+
+
 def campaign_client(config, *, guest=False):
     """The one campaign credential path.
 
@@ -265,7 +295,9 @@ class GoogleApi:
     def request(self, method, path, body=None, query=None):
         version = 'beta' if path.startswith('beta/') else 'v1'
         path = path.removeprefix('beta/')
-        url = 'https://compute.googleapis.com/compute/' + version + '/projects/' + urllib.parse.quote(self.project, safe='') + '/' + path.lstrip('/')
+        base = rehearsal_api()
+        root = (base + '/compute' if base else 'https://compute.googleapis.com/compute')
+        url = root + '/' + version + '/projects/' + urllib.parse.quote(self.project, safe='') + '/' + path.lstrip('/')
         if query:
             url += '?' + urllib.parse.urlencode(query)
         encoded = json.dumps(body).encode() if body is not None else None
@@ -273,12 +305,16 @@ class GoogleApi:
         return json.loads(raw) if raw else {}
 
     def project_permissions(self, permissions):
-        url = 'https://cloudresourcemanager.googleapis.com/v1/projects/' + urllib.parse.quote(self.project, safe='') + ':testIamPermissions'
+        base = rehearsal_api()
+        url = ((base or 'https://cloudresourcemanager.googleapis.com') + '/v1/projects/'
+               + urllib.parse.quote(self.project, safe='') + ':testIamPermissions')
         body = json.dumps({'permissions': list(permissions)}).encode()
         return json.loads(self._request('POST', url, body, {'Content-Type': 'application/json'})).get('permissions', [])
 
     def service_account_permissions(self, account, permissions):
-        url = 'https://iam.googleapis.com/v1/projects/-/serviceAccounts/' + urllib.parse.quote(account, safe='') + ':testIamPermissions'
+        base = rehearsal_api()
+        url = ((base or 'https://iam.googleapis.com') + '/v1/projects/-/serviceAccounts/'
+               + urllib.parse.quote(account, safe='') + ':testIamPermissions')
         body = json.dumps({'permissions': list(permissions)}).encode()
         return json.loads(self._request('POST', url, body, {'Content-Type': 'application/json'})).get('permissions', [])
 
@@ -288,7 +324,9 @@ class GoogleApi:
                          opener=self.opener, endpoint=self.endpoint)
 
     def bucket_permissions(self, bucket, permissions):
-        url = 'https://storage.googleapis.com/storage/v1/b/' + urllib.parse.quote(bucket, safe='') + '/iam/testPermissions?'
+        base = rehearsal_api()
+        url = ((base or STORAGE_ENDPOINT) + '/storage/v1/b/' + urllib.parse.quote(bucket, safe='')
+               + '/iam/testPermissions?')
         url += urllib.parse.urlencode([('permissions', p) for p in permissions])
         return json.loads(self._request('GET', url)).get('permissions', [])
 

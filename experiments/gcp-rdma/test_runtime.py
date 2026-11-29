@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -249,6 +250,21 @@ class NvmetFixRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'loaded nvmet identity'):
                 runtime.admit_nvmet_fix(config, host, admission)
         self.assertIsNone(runtime.admit_nvmet_fix(config, host, {}))
+
+    def test_rehearsal_runtime_requires_the_local_control_plane(self):
+        rehearsal = {'nvmet_srcversion': 'ABC', 'owner_nonce': 'n'}
+        config = {'run_id': 'run', 'rehearsal': rehearsal}
+        host = {'name': 'run-1', 'id': '101'}
+        admission = {'nvmet_fix': {'module_sha256': 'a' * 64}}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TIDEHUNTER_REHEARSAL_API', None)
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'TIDEHUNTER_REHEARSAL_API'):
+                runtime.admit_nvmet_fix(config, host, admission)
+        with patch.dict(os.environ, {'TIDEHUNTER_REHEARSAL_API': 'http://127.0.0.1:8080'}), \
+                patch.object(Path, 'read_text', return_value='ABC'):
+            loaded = runtime.admit_nvmet_fix(config, host, admission)
+        self.assertEqual(loaded['loaded']['loaded_nvmet']['srcversion'], 'ABC')
+        self.assertEqual(loaded['loaded']['guest']['owner_nonce'], 'n')
 
 
 class RemoteOwnerTraceEnvelopeTests(unittest.TestCase):

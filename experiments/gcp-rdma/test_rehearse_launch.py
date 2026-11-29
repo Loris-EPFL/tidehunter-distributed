@@ -1,0 +1,607 @@
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import gcp_api
+import gcp_campaign
+import gcp_image
+import gcp_manual_compute
+import rehearse_fakes
+import rehearse_launch
+import rehearse_systemd
+
+
+ROOT = Path(__file__).resolve().parent
+BASE_IMAGE = 'projects/mysten-research/global/images/bench-img-rehearsal'
+CANDIDATE = {'zone': 'us-central1-a',
+             'ordinary_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/default',
+             'rdma_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/falcon-rdma-us-central1-a',
+             'network_profile': 'projects/mysten-research/global/networkProfiles/us-central1-a-vpc-falcon'}
+
+
+def config():
+    return {'project_id': 'mysten-research', 'service_account': rehearse_fakes.SERVICE_ACCOUNT,
+            'machine_type': 'z4m-highmem-16', 'image': BASE_IMAGE,
+            'max_distance': 3, 'candidates': [CANDIDATE]}
+
+
+def state():
+    return {'run_id': 'bench-' + 'a' * 16, 'campaign': 'rehearsal',
+            'source_sha256': 'b' * 64, 'owner_nonce': 'c' * 32,
+            'deadline': gcp_manual_compute.fleet_deadline(1),
+            'host_count': 6, 'instances': [],
+            'policy': {'name': 'bench-' + 'a' * 16 + '-placement'}}
+
+
+class FakeCloudTests(unittest.TestCase):
+    def setUp(self):
+        self.started = []
+        self.stopped = []
+        self.cloud = rehearse_fakes.FakeCloud(
+            start_guest=lambda **kw: self.started.append(kw),
+            stop_guest=lambda **kw: self.stopped.append(kw),
+            image=BASE_IMAGE, image_id=rehearse_fakes.SCENARIO_IMAGE_ID)
+        self.state = state()
+        self.cloud.create_policy(self.state['policy']['name'], '{}', 'us-central1')
+
+    def test_dict_flag_roundtrip(self):
+        values = {'startup-script': 'line one\nline two ^ caret\nkey=value',
+                  'bench-run': 'bench-' + 'a' * 16,
+                  'collision': 'TIDEHUNTER-DICT-DELIMITER inside'}
+        encoded = gcp_manual_compute._dict_flag(values)
+        self.assertEqual(rehearse_fakes._dict_flag(encoded), values)
+
+    def test_create_describe_and_ownership(self):
+        command, body = gcp_manual_compute.launch_spec(
+            config(), CANDIDATE, self.state, 0, BASE_IMAGE, 'startup\nscript',
+            'd' * 32, self.state['policy']['name'])
+        response = self.cloud.execute(command)
+        self.assertEqual(response['exit_code'], 0, response['stderr'])
+        name = self.state['run_id'] + '-0'
+        instance = self.cloud.describe_instance(name)
+        record = {'id': instance['id'], 'name': name}
+        self.assertTrue(gcp_campaign.owned_instance(instance, self.state, record))
+        self.assertTrue(gcp_campaign.has_delete_expiry(instance, self.state['deadline']))
+        self.assertEqual([nic['nicType'] for nic in instance['networkInterfaces']],
+                         ['GVNIC', 'IRDMA'])
+        self.assertEqual(len([disk for disk in instance['disks'] if disk.get('type') == 'SCRATCH']), 1)
+        self.assertEqual(body['metadata']['items'][0]['key'], 'startup-script')
+        self.assertEqual(self.started[0]['name'], name)
+        self.assertEqual(self.started[0]['control_ip'], '198.18.0.10')
+        self.assertEqual(self.started[0]['rdma_ip'], '198.19.0.10')
+        disk = self.cloud.describe_disk(name)
+        self.assertTrue(gcp_campaign.owned_disk(disk, self.state,
+                                                {'name': name, 'disk_token': body['disks'][0]
+                                                 ['initializeParams']['description']
+                                                 and json.loads(body['disks'][0]['initializeParams']['description'])['token']}))
+
+    def test_describe_list_delete(self):
+        name = self.state['run_id'] + '-1'
+        command, _ = gcp_manual_compute.launch_spec(
+            config(), CANDIDATE, self.state, 1, BASE_IMAGE, 'start', 'e' * 32,
+            self.state['policy']['name'])
+        self.assertEqual(self.cloud.execute(command)['exit_code'], 0)
+        listed = self.cloud.execute(['compute', 'instances', 'list',
+                                     '--filter=name=' + name, '--zones=us-central1-a',
+                                     '--project=mysten-research', '--format=json'])
+        self.assertEqual(json.loads(listed['stdout'])[0]['name'], name)
+        self.assertEqual(self.cloud.execute(['compute', 'instances', 'delete', name,
+                                             '--zone=us-central1-a'])['exit_code'], 0)
+        self.assertEqual(self.stopped[0]['name'], name)
+        missing = self.cloud.execute(['compute', 'instances', 'describe', name,
+                                      '--zone=us-central1-a'])
+        self.assertEqual(missing['exit_code'], 1)
+
+    def test_preflight_views(self):
+        image = self.cloud.execute(['compute', 'images', 'describe', 'bench-img-rehearsal',
+                                    '--project=mysten-research', '--format=json'])
+        value = json.loads(image['stdout'])
+        self.assertEqual(value['status'], 'READY')
+        self.assertTrue(value['selfLink'].endswith('/' + BASE_IMAGE))
+        subnet = json.loads(self.cloud.execute(
+            ['compute', 'networks', 'subnets', 'describe', 'default',
+             '--region=us-central1', '--format=json'])['stdout'])
+        self.assertIs(subnet['privateIpGoogleAccess'], True)
+        region = json.loads(self.cloud.execute(
+            ['compute', 'regions', 'describe', 'us-central1', '--format=json'])['stdout'])
+        self.assertEqual(region['name'], 'us-central1')
+
+
+class ControlPlaneTests(unittest.TestCase):
+    def test_http_compute_iam_and_storage(self):
+        cloud = rehearse_fakes.FakeCloud(start_guest=lambda **kw: None,
+                                         stop_guest=lambda **kw: None,
+                                         image=BASE_IMAGE,
+                                         image_id=rehearse_fakes.SCENARIO_IMAGE_ID)
+        cloud.create_policy('policy', '{}', 'us-central1')
+        old_store = os.environ.get(gcp_api.REHEARSAL_ENDPOINT)
+        os.environ[gcp_api.REHEARSAL_ENDPOINT] = 'http://127.0.0.1:1'
+        try:
+            with rehearse_fakes.ControlPlane(cloud) as plane:
+                os.environ[gcp_api.REHEARSAL_API] = plane.endpoint
+                try:
+                    api = gcp_api.GoogleApi('mysten-research',
+                                            token_provider=lambda: 'rehearsal')
+                    image = api.request('GET', 'global/images/bench-img-rehearsal')
+                    self.assertEqual(image['status'], 'READY')
+                    policy = api.request('GET', 'regions/us-central1/resourcePolicies/policy')
+                    self.assertEqual(policy['groupPlacementPolicy']['collocation'], 'COLLOCATED')
+                    self.assertEqual(api.project_permissions(['a', 'b']), ['a', 'b'])
+                    self.assertEqual(api.service_account_permissions(
+                        rehearse_fakes.SERVICE_ACCOUNT, ['x']), ['x'])
+                    self.assertEqual(api.bucket_permissions(
+                        'mysten-research-bench-artifacts', ['storage.objects.get']),
+                        ['storage.objects.get'])
+                    token, expire = gcp_api.mint_delegated_token(
+                        api, rehearse_fakes.SERVICE_ACCOUNT)
+                    self.assertEqual(token, 'rehearsal-delegated')
+                    self.assertTrue(expire.endswith('Z'))
+                finally:
+                    os.environ.pop(gcp_api.REHEARSAL_API, None)
+        finally:
+            if old_store is None:
+                os.environ.pop(gcp_api.REHEARSAL_ENDPOINT, None)
+            else:
+                os.environ[gcp_api.REHEARSAL_ENDPOINT] = old_store
+
+
+class RehearsalEndpointTests(unittest.TestCase):
+    def test_unset_endpoints_stay_on_cloud_urls(self):
+        captured = []
+
+        def request(self, method, url, body=None, headers=None, read_retries=3):
+            captured.append(url)
+            return b'{}'
+
+        self.assertEqual(gcp_api.rehearsal_api(), None)
+        with mock.patch.object(gcp_api.GoogleApi, '_request', request):
+            api = gcp_api.GoogleApi('mysten-research', token_provider=lambda: 't',
+                                    endpoint='https://storage.googleapis.com')
+            api.request('GET', 'zones/us-central1-a/instances/x')
+            api.project_permissions(['p'])
+            api.service_account_permissions('a', ['p'])
+            api.bucket_permissions('b', ['p'])
+        self.assertTrue(captured[0].startswith('https://compute.googleapis.com/compute/v1/'))
+        self.assertTrue(captured[1].startswith('https://cloudresourcemanager.googleapis.com/v1/'))
+        self.assertTrue(captured[2].startswith('https://iam.googleapis.com/v1/'))
+        self.assertTrue(captured[3].startswith('https://storage.googleapis.com/storage/v1/'))
+
+    def test_rehearsal_endpoint_refuses_public_host(self):
+        old = os.environ.get(gcp_api.REHEARSAL_API)
+        os.environ[gcp_api.REHEARSAL_API] = 'http://8.8.8.8:1'
+        try:
+            with self.assertRaises(ValueError):
+                gcp_api.rehearsal_api()
+        finally:
+            if old is None:
+                os.environ.pop(gcp_api.REHEARSAL_API, None)
+            else:
+                os.environ[gcp_api.REHEARSAL_API] = old
+
+
+class RehearsalAnnotationTests(unittest.TestCase):
+    def test_annotation_is_exact(self):
+        annotation = gcp_image.rehearsal_annotation('D4BE96343C142F2DC876061')
+        record = {'rehearsal': annotation}
+        self.assertEqual(gcp_image.rehearsal_annotation_problems(record), [])
+        self.assertEqual(set(annotation['gaps']), set(gcp_image.REHEARSAL_GAPS))
+
+    def test_tampered_gap_is_refused(self):
+        annotation = gcp_image.rehearsal_annotation('D4BE96343C142F2DC876061')
+        broken = copy.deepcopy(annotation)
+        broken['gaps']['local_ssd']['reproduced'] = True
+        self.assertTrue(gcp_image.rehearsal_annotation_problems({'rehearsal': broken}))
+        missing = copy.deepcopy(annotation)
+        missing['gaps'].pop('systemd')
+        self.assertTrue(gcp_image.rehearsal_annotation_problems({'rehearsal': missing}))
+        wrong_gate = copy.deepcopy(annotation)
+        wrong_gate['gaps']['systemd']['gate'] = 'gate_image_boot'
+        self.assertTrue(gcp_image.rehearsal_annotation_problems({'rehearsal': wrong_gate}))
+
+
+class SystemdShimTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix='rehearse-unit-'))
+        for name in ('systemd-run', 'systemctl'):
+            path = self.directory / name
+            shutil.copy2(rehearse_systemd.__file__, path)
+            path.chmod(0o755)
+        self.environment = dict(os.environ,
+                                TIDEHUNTER_REHEARSAL_UNITS=str(self.directory / 'state'))
+
+    def tearDown(self):
+        shutil.rmtree(self.directory)
+
+    def show(self, name, properties):
+        result = subprocess.run(
+            [str(self.directory / 'systemctl'), 'show', name,
+             '--property=' + properties], text=True, capture_output=True,
+            env=self.environment, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+
+    def test_transient_unit_observes_exit_and_nofile(self):
+        result = subprocess.run(
+            [str(self.directory / 'systemd-run'), '--unit=probe',
+             '--property=RemainAfterExit=yes', '--property=LimitNOFILE=524288',
+             '--', '/bin/true'], text=True, capture_output=True,
+            env=self.environment, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 5
+        while True:
+            values = self.show('probe', 'ActiveState,SubState,MainPID,LimitNOFILE')
+            if values['SubState'] == 'exited' or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(values['ActiveState'], 'active')
+        self.assertEqual(values['SubState'], 'exited')
+        self.assertEqual(values['MainPID'], '0')
+        self.assertEqual(values['LimitNOFILE'], '524288')
+        subprocess.run([str(self.directory / 'systemctl'), 'stop', 'probe'],
+                       env=self.environment, timeout=10, check=True)
+        values = self.show('probe', 'ActiveState,SubState')
+        self.assertEqual(values['ActiveState'], 'inactive')
+
+    def test_runtime_bound_kills_unit(self):
+        result = subprocess.run(
+            [str(self.directory / 'systemd-run'), '--unit=bounded',
+             '--property=RuntimeMaxSec=1', '--', '/bin/sh', '-c', 'sleep 30'],
+            text=True, capture_output=True, env=self.environment, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            values = self.show('bounded', 'ActiveState,Result')
+            if values['ActiveState'] != 'active':
+                break
+            time.sleep(0.1)
+        self.assertNotEqual(values['ActiveState'], 'active')
+
+    def test_poweroff_is_refused(self):
+        result = subprocess.run([str(self.directory / 'systemctl'), 'poweroff'],
+                                text=True, capture_output=True,
+                                env=self.environment, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('refuses host', result.stderr)
+
+
+class LaunchPlanTests(unittest.TestCase):
+    def test_scope_covers_both_transports(self):
+        scope = rehearse_launch.LaunchScope(
+            'tag', Path('/tmp/work'),
+            [f'198.18.0.{10 + i}' for i in range(6)],
+            [f'198.19.0.{10 + i}' for i in range(6)])
+        ports = scope.ports()
+        self.assertEqual(set(scope.port_ids()), set(range(1000, 1010)) | {19001})
+        self.assertIn((1000, '198.18.0.11', 4420), ports)
+        self.assertIn((1000, '198.19.0.11', 4420), ports)
+        self.assertEqual(len(scope.containers()), 6)
+
+    def test_live_path_is_marked_non_runnable(self):
+        self.assertIn('NON-RUNNABLE', rehearse_launch.NON_RUNNABLE)
+        with self.assertRaises(rehearse_launch.RehearsalError):
+            rehearse_launch.outer(['--tag', 'x'])
+        self.assertIn('NON-RUNNABLE', rehearse_launch.NATIVE_NON_RUNNABLE)
+        with self.assertRaises(rehearse_launch.RehearsalError):
+            rehearse_launch.outer(['--campaign', 'native-twin', '--tag', 'x'])
+
+    def test_solo_bootstrap_accepts_one_instance(self):
+        import importlib
+        import tempfile
+        identity = {'index': 0, 'name': 'bench-' + 'a' * 16 + '-0',
+                    'id': '9100', 'zone': 'us-central1-a'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identity.json'
+            path.write_text(json.dumps(identity))
+            with mock.patch.dict(os.environ, {'TIDEHUNTER_REHEARSAL_GUEST': str(path)}):
+                import rehearse_launch_guest
+                guest = importlib.reload(rehearse_launch_guest)
+
+                class Api:
+                    def __init__(self, count):
+                        self.count = count
+                    def request(self, method, path):
+                        return [{'name': f'bench-{"a" * 16}-{i}', 'id': str(9100 + i),
+                                 'networkInterfaces': [{'nicType': 'IRDMA',
+                                                        'networkIP': f'198.19.0.{10 + i}'}]}
+                                for i in range(self.count)]
+
+                self.assertEqual(len(guest.fleet_members(Api(1))), 1)
+                self.assertEqual(len(guest.fleet_members(Api(6))), 6)
+                with self.assertRaises(ValueError):
+                    guest.fleet_members(Api(5))
+
+    def test_plan_declares_the_five_owner_matrix(self):
+        args = rehearse_launch.parse_args(['--dry-run'])
+        document = rehearse_launch.plan(args, 'f' * 40)
+        self.assertEqual(document['spec']['cells'], 68)
+        self.assertEqual(document['fleet'], 6)
+        self.assertTrue(document['root_steps'])
+
+    def test_native_twin_plan_is_solo_and_needs_no_rdma(self):
+        args = rehearse_launch.parse_args(['--dry-run', '--campaign', 'native-twin'])
+        document = rehearse_launch.plan(args, 'f' * 40)
+        self.assertEqual(document['campaign'], 'native-twin')
+        self.assertEqual(document['cells'], 68)
+        self.assertEqual(document['matrix_sha256'],
+                         'd4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663')
+        self.assertEqual(document['ceiling_cents'], 1612)
+        self.assertEqual(document['root_steps'], [])
+        self.assertIn('no kernel module', document['root_note'])
+
+
+class StageReceiptTests(unittest.TestCase):
+    def test_receipts_reuse_only_unchanged_inputs(self):
+        import tempfile
+        import rehearse_stages
+        with tempfile.TemporaryDirectory() as directory:
+            receipts = rehearse_stages.Receipts(Path(directory) / 'receipts.json')
+            first = rehearse_stages.digest({'a': 1})
+            changed = rehearse_stages.digest({'a': 2})
+            self.assertFalse(receipts.passed('S1', first))
+            receipts.record('S1', first, 'passed', {'x': 1})
+            self.assertTrue(receipts.passed('S1', first))
+            self.assertFalse(receipts.passed('S1', changed))
+            receipts.record('S2', first, 'failed', error='boom')
+            self.assertFalse(receipts.passed('S2', first))
+
+    def test_run_reuses_passed_and_stops_on_failure(self):
+        import tempfile
+        import rehearse_stages
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            args = type('Args', (), {'work': Path(directory), 'from_stage': None,
+                                     'only': None, 'dry_run': False, 'force': False})()
+            inputs = lambda stage: {'stage': stage, 'v': 1}
+
+            def ok(_digest):
+                calls.append('S1')
+                return {'ok': True}
+
+            def fail(_digest):
+                calls.append('S2')
+                raise rehearse_stages.StageFailure('S2', 'expected')
+
+            self.assertEqual(rehearse_stages.run(
+                args, inputs=inputs,
+                handlers={'S1': ok, 'S2': fail, 'S3': ok}), 1)
+            self.assertEqual(calls, ['S1', 'S2'])
+            # Re-running with the same inputs reuses S1 and fails S2 again,
+            # without rerunning S1.
+            calls.clear()
+            args.from_stage = 'S1'
+            self.assertEqual(rehearse_stages.run(
+                args, inputs=inputs,
+                handlers={'S1': ok, 'S2': fail, 'S3': ok}), 1)
+            self.assertEqual(calls, ['S2'])
+
+
+class SealToolingTests(unittest.TestCase):
+    def test_tracked_seal_is_present(self):
+        self.assertTrue((ROOT / 'seal' / 'seal.sh').is_file())
+        self.assertTrue((ROOT / 'Dockerfile.launch-rehearsal').is_file())
+        seal = (ROOT / 'seal' / 'seal.sh').read_text()
+        self.assertIn("'native-twin', manual_campaign.native_twin_spec()", seal)
+        self.assertIn('SEAL_NATIVE_SURCHARGE_CENTS', seal)
+        self.assertIn("'native-twin': 'native-twin-' + stage_date", seal)
+
+
+class NativeStageTests(unittest.TestCase):
+    def setUp(self):
+        import manual_campaign
+        self.spec = manual_campaign.native_twin_spec()
+        self.jobs = manual_campaign._reviewed_jobs(self.spec)
+
+    def test_native_risk_order_puts_64k_write_and_cold_os_first(self):
+        ordered = rehearse_launch.native_cell_order(self.jobs)
+        self.assertEqual(len(ordered), 68)
+        self.assertEqual(set(ordered), {job['case_id'] for job in self.jobs})
+        by_id = {job['case_id']: job for job in self.jobs}
+        first = by_id[ordered[0]]
+        self.assertEqual((first['profile'], first['value_size'],
+                          first['native_durability']),
+                         ('write-concurrent', 65536, 'value_wal_group_barrier'))
+        cold = [case for case in ordered[1:3]]
+        self.assertEqual({by_id[case]['profile'] for case in cold}, {'cold-os-large'})
+        self.assertTrue(all(by_id[case]['cohort'] == 'cold_os_cache'
+                            for case in ordered[1:3]))
+
+    def test_native_prerequisites_do_not_require_the_five_owner_receipt(self):
+        import rehearse_stages
+        self.assertEqual(rehearse_stages.PREREQUISITES['N1'], ('S1',))
+        self.assertEqual(rehearse_stages.PREREQUISITES['N2'], ('N1',))
+        self.assertEqual(rehearse_stages.PREREQUISITES['N3'], ('N2',))
+
+    def test_stage_receipts_invalidate_dependents(self):
+        import rehearse_stages
+        with tempfile.TemporaryDirectory() as directory:
+            receipts = rehearse_stages.Receipts(Path(directory) / 'stage-receipts.json')
+            n1 = rehearse_stages.digest({'stage': 'N1', 'v': 1})
+            receipts.record('N1', n1, 'passed', {'run_id': 'bench-' + 'a' * 16})
+            self.assertIsNotNone(rehearse_launch._receipt_inputs(directory, 'N1'))
+            self.assertIsNone(rehearse_launch._receipt_inputs(directory, 'N2'))
+            n2 = rehearse_stages.digest({'stage': 'N2', 'n1': n1})
+            receipts.record('N2', n2, 'failed', error='boom')
+            self.assertIsNone(rehearse_launch._receipt_inputs(directory, 'N2'))
+            self.assertFalse(receipts.passed('N2', n2))
+            receipts.record('N2', n2, 'passed', {'output': '/tmp/n2'})
+            self.assertTrue(receipts.passed('N2', n2))
+            self.assertEqual(rehearse_launch._stage_outputs(directory, 'N2'),
+                             {'output': '/tmp/n2'})
+
+    def test_fallback_receipt_is_labelled_unadmitted(self):
+        document = rehearse_launch.native_fallback_receipt(
+            run_id='bench-' + 'a' * 16,
+            base_image=BASE_IMAGE, image_id='900000000000000001',
+            manifest='b' * 64, source_revision='c' * 40,
+            seal='/tmp/seal', reason='no pair evidence')
+        self.assertEqual(document['qualification_profile'], 'rehearsal')
+        self.assertIs(document['admissible_as_cloud_receipt'], False)
+        self.assertIs(document['cloud_receipt'], False)
+        self.assertEqual(document['admission'], 'not_attempted')
+        self.assertEqual(document['runtime_sha256'], 'b' * 64)
+        self.assertEqual(document['evidence'], [])
+        self.assertNotIn('recipes', document)
+
+    def test_fallback_is_pinned_without_image_admission(self):
+        import rehearse_store
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            server = rehearse_store.Server(work / 'store', rehearse_launch.BUCKET,
+                                           host='127.0.0.1', port=0)
+            with server:
+                api = gcp_api.GoogleApi(rehearse_launch.PROJECT,
+                                        token_provider=lambda: 'rehearsal',
+                                        endpoint=f'http://127.0.0.1:{server.port}')
+                store = api.objects(rehearse_launch.BUCKET)
+                receipt = {'manifest_sha256': 'b' * 64,
+                           'source_revision': 'c' * 40, 'abi': {}}
+                result = rehearse_launch.native_image_receipt(
+                    work=work, seal_dir=work / 'seal', receipt=receipt,
+                    run='bench-' + 'a' * 16, base_image=BASE_IMAGE,
+                    image_id='900000000000000001', store=store, api=api,
+                    image_info={})
+                self.assertEqual(result['source'], 'S1-fallback')
+                self.assertFalse(result['admitted'])
+                self.assertFalse(result['admissible_as_cloud_receipt'])
+                self.assertEqual(result['profile'], 'rehearsal')
+                raw = store.get(result['reference']['object'])
+                document = json.loads(raw)
+                self.assertEqual(document['kind'],
+                                 'native-solo-rehearsal-fallback-receipt')
+                self.assertIs(document['admissible_as_cloud_receipt'], False)
+
+    def test_s3_receipt_is_admitted_from_its_own_store(self):
+        import gcp_image
+        import rehearse_stages
+        import rehearse_store
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            run = 'bench-' + 'a' * 16
+            s3_store = work / 'S3' / 'store'
+            head = {'schema_version': 1, 'kind': 'image-receipt',
+                    'qualification_profile': 'rehearsal',
+                    'image': {'path': BASE_IMAGE, 'id': '900000000000000001'},
+                    'runtime_sha256': 'b' * 64, 'recipes': {}, 'evidence': []}
+            server = rehearse_store.Server(s3_store, rehearse_launch.BUCKET,
+                                           host='127.0.0.1', port=0)
+            with server:
+                api = gcp_api.GoogleApi(
+                    rehearse_launch.PROJECT, token_provider=lambda: 'rehearsal',
+                    endpoint=f'http://127.0.0.1:{server.port}')
+                store = api.objects(rehearse_launch.BUCKET)
+                evidence = []
+                for index in range(2):
+                    key = f'runs/{run}/qualification/evidence-{index}.json'
+                    data = json.dumps({'kind': 'guest-diagnostic', 'n': index}).encode()
+                    meta = store.put(key, data, content_type='application/json',
+                                     if_generation_match=0)
+                    evidence.append({'bucket': rehearse_launch.BUCKET, 'object': key,
+                                     'generation': str(meta['generation']),
+                                     'sha256': hashlib.sha256(data).hexdigest()})
+                head['evidence'] = evidence
+                raw = json.dumps(head, sort_keys=True).encode()
+                key = f'runs/{run}/qualification/image-receipt.json'
+                meta = store.put(key, raw, content_type='application/json',
+                                 if_generation_match=0)
+                reference = {'bucket': rehearse_launch.BUCKET, 'object': key,
+                             'generation': str(meta['generation']),
+                             'sha256': hashlib.sha256(raw).hexdigest()}
+            receipts = rehearse_stages.Receipts(work / 'stage-receipts.json')
+            receipts.record('S3', 'd', 'passed',
+                            {'store': str(s3_store), 'image_qualification': reference})
+            loaded = []
+
+            def fake_admit(api, config, image_info):
+                objects = api.objects(rehearse_launch.BUCKET)
+                pinned = config['image_qualification']
+                document = json.loads(objects.get(pinned['object'],
+                                                  generation=pinned['generation']))
+                for ref in document['evidence']:
+                    loaded.append(objects.get(ref['object'],
+                                              generation=ref['generation']))
+                return {'image': document['image'],
+                        'runtime_sha256': document['runtime_sha256'], '_records': []}
+
+            with mock.patch.object(gcp_image, 'admit_image',
+                                   side_effect=fake_admit) as admitted, \
+                    mock.patch.object(gcp_image, 'admit_nvme_transports') as transports, \
+                    mock.patch.object(gcp_image, 'admit_abi') as abi:
+                result = rehearse_launch.native_image_receipt(
+                    work=work, seal_dir=work / 'seal',
+                    receipt={'manifest_sha256': 'b' * 64, 'abi': {}}, run=run,
+                    base_image=BASE_IMAGE, image_id='900000000000000001',
+                    store=None, api=None,
+                    image_info={'id': '900000000000000001', 'status': 'READY'})
+            self.assertEqual(result['source'], 'S3')
+            self.assertTrue(result['admitted'])
+            self.assertEqual(result['reference'], reference)
+            self.assertEqual(result['source_store'], str(s3_store))
+            self.assertEqual(len(loaded), 2)
+            admitted.assert_called_once()
+            transports.assert_called_once_with(
+                {'image': head['image'], 'runtime_sha256': 'b' * 64, '_records': []},
+                ['native'], live=False)
+            abi.assert_called_once()
+
+    def test_native_no_nvmet_guard_accepts_native_and_rejects_nvme(self):
+        import rehearse_pairs
+        guard = rehearse_pairs.assert_native_no_nvmet(self.spec, self.jobs)
+        self.assertEqual(guard['nvmet_mutators'], 'none')
+        self.assertFalse(guard['configfs_read'])
+        with self.assertRaises(ValueError):
+            rehearse_pairs.assert_native_no_nvmet(
+                {**self.spec, 'backends': ['tidehunter_nvme_rdma']}, self.jobs)
+        with self.assertRaises(ValueError):
+            rehearse_pairs.assert_native_no_nvmet(self.spec, [])
+
+    def test_stage_n3_exports_checkpoints_and_empty_teardown(self):
+        import rehearse_stages
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            run = 'bench-' + 'a' * 16
+            n2_out = work / 'N2' / 'native' / 'n2-test'
+            case = n2_out / 'cell-1'
+            (case / 'result').mkdir(parents=True)
+            (case / 'client.log').write_text('cell log\n')
+            (case / 'result' / 'summary.json').write_text(
+                json.dumps({'status': 'completed'}) + '\n')
+            (n2_out / 'native-rehearsal.json').write_text(json.dumps({
+                'schema_version': 1, 'kind': 'native-twin-rehearsal',
+                'run_id': run, 'complete': True,
+                'cells': [{'case_id': 'cell-1', 'status': 'completed'}]}) + '\n')
+            receipts = rehearse_stages.Receipts(work / 'stage-receipts.json')
+            receipts.record('N1', 'd1', 'passed', {
+                'run_id': run, 'store': str(work / 'N1' / 'store'),
+                'guest_names': [run + '-0'], 'package_manifest': 'b' * 64})
+            receipts.record('N2', 'd2', 'passed', {'output': str(n2_out),
+                                                   'run_id': run})
+            args = type('Args', (), {'cells': 'all'})()
+            result = rehearse_launch.stage_n3(args, work, None, None, 'c' * 40)
+            self.assertEqual(result['cells'], 1)
+            self.assertEqual(result['checkpoints'], 1)
+            self.assertTrue(result['teardown']['empty'])
+            export = Path(result['export'])
+            self.assertTrue((export / 'receipt.json').is_file())
+            self.assertTrue((export / 'controller-inventory.json').is_file())
+            inventory = json.loads((export / 'controller-inventory.json').read_text())
+            self.assertEqual(inventory['cells'], 1)
+            self.assertEqual(inventory['checkpoints'][0]['case_id'], 'cell-1')
+            store = rehearse_launch._offline_object
+            raw = store(work / 'N1' / 'store', f'runs/{run}/results/receipt.json',
+                        json.loads((work / 'N1' / 'store' / rehearse_launch.BUCKET
+                                    / 'index.json').read_text())['objects']
+                        [f'runs/{run}/results/receipt.json']['generation'])
+            self.assertEqual(json.loads(raw)['status'], 'completed')
+
+
+if __name__ == '__main__':
+    unittest.main()
