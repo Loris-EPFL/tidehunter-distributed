@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'experiments/gcp-rdma'), str(ROOT / 'experiments/kv-comparison')]
@@ -192,7 +193,8 @@ class PerfDiagnosticTest(unittest.TestCase):
                                 controller.perf_diagnostic_state(root, case, 'nvmet-start'))
             self.assertIsNone(controller.perf_diagnostic_state(root, case, 'probe'))
             self.assertIsNone(controller.perf_diagnostic_state(root, case, 'fio'))
-            self.assertIsNone(controller.perf_diagnostic_state(root, case, 'nvmet-kill'))
+            self.assertEqual(controller.perf_diagnostic_state(root, case, 'nvmet-kill'),
+                             controller.perf_diagnostic_state(root, case, 'nvmet-start'))
 
     def test_stop_signals_only_a_verified_identity(self):
         script = ROOT / 'experiments/kv-comparison/perf_diagnostics.py'
@@ -290,12 +292,11 @@ class PerfDiagnosticTest(unittest.TestCase):
             instance.perf_diagnostic = explode
             instance.perf_nvmet_start('pf-00-base-read-8k-c16')
             self.assertTrue(instance.perf_trace_pending)
-            self.assertIsNone(instance.perf_trace_pid)
             recorded = json.loads((Path(temporary) / 'perf-trace-start.json').read_text())
             self.assertEqual(recorded['result']['status'], 'failed')
             self.assertIn('TimeoutError', recorded['result']['error'])
 
-    def test_lost_stop_falls_back_to_a_scoped_kill(self):
+    def test_lost_stop_falls_back_to_a_run_owned_kill(self):
         with tempfile.TemporaryDirectory() as temporary:
             instance = self._bare_controller(Path(temporary))
             calls = []
@@ -312,11 +313,9 @@ class PerfDiagnosticTest(unittest.TestCase):
 
             instance.perf_diagnostic = dispatch
             instance.perf_nvmet_start('pf-00-base-read-8k-c16')
-            self.assertEqual(instance.perf_trace_pid, {'pid': 4242, 'start': 999})
             self.assertTrue(instance.confirm_perf_trace_stopped(attempts=1))
-            self.assertIn(('nvmet-kill', {'pid': 4242, 'start': 999}), calls)
+            self.assertIn(('nvmet-kill', {}), calls)
             self.assertFalse(instance.perf_trace_pending)
-            self.assertIsNone(instance.perf_trace_pid)
 
     def test_lost_stop_and_kill_fail_closed(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -351,8 +350,11 @@ class PerfDiagnosticTest(unittest.TestCase):
         # a real NVMe-oF port.
         controller.admit_perf_diagnostic(0, {'mode': 'nvmet-start',
                                              'params': {'seconds': controller.PERF_TRACE_SECONDS}})
-        controller.admit_perf_diagnostic(0, {'mode': 'nvmet-kill',
-                                             'params': {'pid': 4242, 'start': 999}})
+        controller.admit_perf_diagnostic(0, {'mode': 'nvmet-kill', 'params': {}})
+        with self.assertRaises(controller.SafetyError):
+            # The kill is authorized by run-owned state, never by a request pid.
+            controller.admit_perf_diagnostic(
+                0, {'mode': 'nvmet-kill', 'params': {'pid': 4242, 'start': 999}})
         controller.admit_perf_diagnostic(0, {'mode': 'fio',
                                              'params': {'seconds': 2, 'timeout': 15}})
         controller.admit_perf_diagnostic(0, {'mode': 'fabric-serve',
@@ -396,6 +398,42 @@ class PerfDiagnosticTest(unittest.TestCase):
             evidence = json.loads((directory / 'perf-fio-diagnostic.json').read_text())
             self.assertIn(evidence['status'], {'completed', 'not_available', 'failed'})
             self.assertIsNone(instance.post_measurement_diagnostics(job, directory))
+
+
+class GuestDispatchTest(unittest.TestCase):
+    def test_kill_request_signals_run_owned_state(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(controller, 'guarded',
+                                  side_effect=lambda path, _root, **_: Path(path)):
+            root = Path(temporary)
+            case = 'pf-00-base-read-8k-c16'
+            state = controller.perf_diagnostic_state(root, case, 'nvmet-kill')
+            state.mkdir(parents=True)
+            sleeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                       start_new_session=True, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            try:
+                start = int(Path(f'/proc/{sleeper.pid}/stat').read_text().split()[21])
+                (state / 'trace.json').write_text(json.dumps(
+                    {'pid': sleeper.pid, 'start': start}))
+                config = {'spec': {'perf_diagnostics': True},
+                          'repository_root': str(ROOT),
+                          'fdb_library_dir': str(ROOT),
+                          'fleet': {'data_root': str(root),
+                                    'nodes': [{'address': '127.0.0.1'}]}}
+                local = mock.Mock()
+                local.identity.return_value = {}
+                result = controller.guest_operation(
+                    config, {'index': 0, 'action': 'perf_diagnostic', 'case_id': case,
+                             'mode': 'nvmet-kill', 'params': {}, 'timeout': 30},
+                    {}, local_mode=local)
+                self.assertEqual(result['status'], 'stopped', result)
+                self.assertTrue(result['confirmed'])
+                self.assertEqual(sleeper.wait(timeout=10), -15)
+            finally:
+                if sleeper.poll() is None:
+                    sleeper.kill()
+                    sleeper.wait(timeout=10)
 
 
 class DiagnosticToolTest(unittest.TestCase):
