@@ -319,7 +319,14 @@ def install():
         if argv[:2] == ['nvme', 'id-ctrl']:
             _record('local_ssd', 'nvme id-ctrl recorded absent for ' + argv[2])
             return 'rehearsal-absent: no GCP local NVMe; ' + argv[2]
-        return original_command(argv, timeout)
+        if argv[:1] == ['modprobe']:
+            _record('nvme_modules', 'modprobe ' + ' '.join(argv[1:]) + ' not runnable in the rehearsal image')
+            return 'rehearsal-absent ' + ' '.join(argv[1:])
+        try:
+            return original_command(argv, timeout)
+        except FileNotFoundError:
+            _record('guest_tools', 'rehearsal image lacks ' + argv[0])
+            return 'rehearsal-absent ' + argv[0]
 
     original_guest = gcp_image_qualify.guest
 
