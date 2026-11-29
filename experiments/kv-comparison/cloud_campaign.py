@@ -372,6 +372,8 @@ def _assign_case_ids(jobs, legacy, tiers):
 
 def make_matrix(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
+    if spec.get("perf_variant"):
+        return perf_matrix(spec)
     if spec.get("mode") == "focused":
         if spec.get("direct_control_arm") is not True:
             raise ValueError("focused campaign requires the reviewed direct control arm")
@@ -2073,11 +2075,30 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         if (job.get("coordinator_cache_bytes") != COORDINATOR_READ_CACHE_BYTES
                 or options.get("coordinator_read_cache_bytes") != job["coordinator_cache_bytes"]):
             raise ValueError("coordinator read cache differs from the planned cache-on case")
+    if job.get("perf_family"):
+        # One authoritative write of every per-cell knob. The prepared document
+        # is rebuilt here so a drift between the plan and the prepare input can
+        # not reach the engine as a silent second value.
+        if job.get("selection") is not None or job.get("cache") == "on":
+            raise ValueError("perf cells carry their own selectors")
+        remote = options.get("external_remote_config")
+        if not isinstance(remote, dict) or not isinstance(remote.get("live_nvme"), dict):
+            raise ValueError("perf cells require a prepared external remote configuration")
+        planned = perf_planned_knobs(job)
+        options = copy.deepcopy(options)
+        remote = options["external_remote_config"]
+        options["coordinator_read_cache_bytes"] = planned["read_cache_bytes"]
+        options["value_cache_size"] = planned["value_cache_size"]
+        remote["read_cache_bytes"] = planned["read_cache_bytes"]
+        remote["read_memory_allowance_bytes"] = planned["read_memory_allowance_bytes"]
+        remote["read_lanes"] = planned["read_lanes"]
+        remote["pin_read_lanes"] = planned["pin_read_lanes"]
+        remote["live_nvme"]["queue_geometry"] = dict(planned["queue_geometry"])
     config = {"schema_version": 1, "backend": {"kind": "tidehunter" if job["backend"] in NVME_BACKENDS else runtime_backend(job["backend"]), "options": options},
         "seed": job.get("sealed_dataset", {}).get("seed", 1775 + job["repeat"]),
         "namespace": "cloud-" + hashlib.blake2b(job.get("sealed_dataset", job.get("read_tier", {})).get("data_id", job["case_id"]).encode(), digest_size=12).hexdigest(),
         "dataset": {"keys": job["keys"], "value_size": job["value_size"], "entropy": 1.0},
-        "workload": {"kind": "synthetic", "distribution": job["distribution"], "mix": job["mix"], "batch_size": 32},
+        "workload": {"kind": "synthetic", "distribution": job["distribution"], "mix": job["mix"], "batch_size": job.get("batch_size", 32)},
         "execution": {"mode": "open_loop" if job["offered_ops_per_second"] else "closed_loop",
             "concurrency": job["concurrency"], "queue_capacity": job.get("execution", {}).get("queue_capacity", 128),
             "request_timeout_ms": 10000, "offered_ops_per_second": job["offered_ops_per_second"]},

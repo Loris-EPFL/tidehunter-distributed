@@ -1834,7 +1834,7 @@ def planned_write_batches_per_partition(job):
         writes = job["repetitions"] * (3 + 2)  # Three commits and two preload chunks per repetition.
         return (writes + owners - 1) // owners + 4096
     writes = job["keys"]  # At most one preload batch per key.
-    if any(job["mix"].get(kind, 0) for kind in ("put", "delete", "put_batch")):
+    if any(job.get("mix", {}).get(kind, 0) for kind in ("put", "delete", "put_batch")):
         # Mixed phases reserve the all-write ceiling, not an expected fraction.
         writes += job["warmup_operations"] + job["measurement_operations"]
     return (writes + owners - 1) // owners + 4096
@@ -3132,6 +3132,51 @@ def guest_operation(config, request, clients, *, local_mode=None):
                                  if cpu_path.exists() and cpu_path.stat().st_size <= owner_ftrace.CPU_MAX_BYTES
                                  else {"available": False, "reason": "owner CPU artifact unavailable or exceeds bound"})
         return result
+    if action == "perf_diagnostic":
+        if config["spec"].get("perf_diagnostics") is not True:
+            raise SafetyError("perf diagnostics require the reviewed perf spec")
+        mode = request.get("mode")
+        params = request.get("params", {})
+        allowed = {
+            "probe": set(),
+            "fabric-serve": {"tool", "device", "port", "size", "iterations", "timeout"},
+            "fabric-run": {"tool", "device", "port", "size", "iterations", "timeout", "peer"},
+            "fabric-stop": set(),
+            "fio": {"device", "seconds", "timeout"},
+            "nvmet-start": set(),
+            "nvmet-stop": set(),
+        }
+        if mode not in allowed or not isinstance(params, dict) or set(params) - allowed[mode]:
+            raise SafetyError("invalid perf diagnostic request")
+        if mode == "fabric-run" and index != -1:
+            raise SafetyError("fabric-run requires the coordinator")
+        if mode in ("fabric-serve", "fabric-stop", "nvmet-start", "nvmet-stop", "fio") and index < 0:
+            raise SafetyError("perf owner diagnostic requires an owner host")
+        integers = {"port", "size", "iterations", "timeout", "seconds"}
+        for key, value in params.items():
+            if key in integers:
+                if type(value) is not int or not 0 < value <= 600:
+                    raise SafetyError("perf diagnostic integer out of bounds")
+            elif key in ("device", "peer"):
+                if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", value):
+                    raise SafetyError("unsafe perf diagnostic argument")
+            elif key == "tool":
+                if value not in ("ib_read_lat", "ib_send_lat"):
+                    raise SafetyError("unsupported perftest tool")
+        script = Path(config["repository_root"]) / "experiments/kv-comparison/perf_diagnostics.py"
+        state = guarded(root / "perf-diagnostics" /
+                        hashlib.sha256((case + "-" + mode).encode()).hexdigest()[:16], root)
+        argv = [sys.executable, "-B", str(script), mode]
+        if mode not in ("probe", "fio"):
+            argv += ["--state-dir", str(state)]
+        for key in ("tool", "device", "port", "size", "iterations", "peer", "timeout", "seconds"):
+            if key in params:
+                argv += ["--" + key.replace("_", "-"), str(params[key])]
+        try:
+            return json.loads(command(argv, timeout=min(120, int(request.get("timeout", 90))),
+                                      env=environment(config)))
+        except (OSError, TypeError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            return {"status": "failed", "reason": type(exc).__name__ + ": " + str(exc)[:512]}
     if action in ("cold_trace_start", "cold_trace_stop"):
         if index < 0:
             return {"available": False, "reason": "coordinator has no owner WAL"}
@@ -3323,6 +3368,8 @@ class Controller:
         self.monitoring_attempted = False
         self.monitoring_events = []
         self.monitoring_complete = True
+        self.perf_diagnostics_done = False
+        self.perf_trace_case = None
         self.resource_io_complete = None
 
     def remaining(self, *, export=False):
@@ -3861,9 +3908,8 @@ class Controller:
         polling = job.get("owner_polling", "adaptive")
         if polling not in ("adaptive", "busy"):
             raise ValueError("owner_polling must be adaptive or busy")
-        storage_batches = (planned_write_batches_per_partition(job)
-                           if job.get("selection") in ("nvmeof_f7_highmem32", *cloud_campaign.M3_SELECTIONS)
-                           else job["keys"] + job["warmup_operations"] + job["measurement_operations"])
+        storage_batches = planned_write_batches_per_partition(
+            dict(job, owner_count=job.get("owner_count", owner_count)))
         executable, binary_seal = resolve_case_binary(self.config, job)
         owner_hosts = logical_owner_hosts(self.config, job)
         prep = {"guest_root": guest_root, "addresses": [h["address"] + ":" + str(9400 + (i if job.get("owner_topology") else 0)) for i, h in enumerate(owner_hosts)],
@@ -5944,6 +5990,87 @@ class Controller:
             raise InfrastructureError("termination response unknown/incomplete; independent watchdog remains armed")
         return response
 
+    def perf_diagnostic(self, index, case, mode, params=None, timeout=90):
+        """One guest diagnostic step; absence or refusal is evidence, not an error."""
+        return self.request(index, {"action": "perf_diagnostic", "case_id": case, "mode": mode,
+                                    "params": dict(params or {}), "timeout": timeout},
+                            case=case, timeout=timeout + 15)
+
+    def run_perf_diagnostics(self, case):
+        """Record the fabric floor, the read-only block floor and tool presence.
+
+        It runs once, after the first live case, so a namespace exists and the
+        owners are quiescent. A missing tool or a failed step is recorded; the
+        campaign never fails a cell because a diagnostic is unavailable.
+        """
+        rdma = (self.config.get("live_qualification") or {}).get("rdma_device") or "irdma0"
+        coordinator = self.config["fleet"]["coordinator"]
+        owner = self.config["fleet"]["nodes"][0]
+        field = ("rdma_address" if coordinator.get("rdma_address") and owner.get("rdma_address")
+                 else "address")
+        evidence = {"schema_version": 1, "case_id": case,
+                    "scope": "guest tools only; an absent tool or a refused step is recorded and never fails a cell",
+                    "rdma_device": rdma, "peer_field": field, "probes": [],
+                    "fabric": [], "fio": None}
+        for index in range(-1, len(self.config["fleet"]["nodes"])):
+            try:
+                evidence["probes"].append({"index": index,
+                                           "result": self.perf_diagnostic(index, case, "probe",
+                                                                          timeout=60)})
+            except Exception as exc:
+                evidence["probes"].append({"index": index, "error": repr(exc)[:512]})
+        for tool in ("ib_read_lat", "ib_send_lat"):
+            port = 18700 + int(hashlib.sha256((case + tool).encode()).hexdigest()[:4], 16) % 200
+            params = {"tool": tool, "device": rdma, "port": port, "size": 4096,
+                      "iterations": 2000, "timeout": 30}
+            row = {"tool": tool}
+            try:
+                row["serve"] = self.perf_diagnostic(0, case, "fabric-serve", params, timeout=60)
+                if row["serve"].get("status") == "started":
+                    try:
+                        row["run"] = self.perf_diagnostic(
+                            -1, case, "fabric-run", {**params, "peer": owner[field]}, timeout=90)
+                    finally:
+                        row["stop"] = self.perf_diagnostic(0, case, "fabric-stop",
+                                                           None, timeout=60)
+            except Exception as exc:
+                row["error"] = repr(exc)[:512]
+            evidence["fabric"].append(row)
+        try:
+            evidence["fio"] = self.perf_diagnostic(0, case, "fio",
+                                                   {"seconds": 2, "timeout": 60}, timeout=120)
+        except Exception as exc:
+            evidence["fio"] = {"status": "failed", "error": repr(exc)[:512]}
+        dump(self.root / "perf-diagnostics.json", evidence)
+        try:
+            self.persist("perf-diagnostics.json", evidence)
+        except Exception:
+            pass
+        return evidence
+
+    def perf_nvmet_start(self, case):
+        """Arm one bounded nvmet service-time histogram before the next live case."""
+        try:
+            result = self.perf_diagnostic(0, case, "nvmet-start", None, timeout=60)
+        except Exception as exc:
+            result = {"status": "failed", "error": repr(exc)[:512]}
+        return result if result.get("status") == "started" else None
+
+    def perf_nvmet_stop(self, case):
+        """Stop the armed histogram and append it to the diagnostic evidence."""
+        try:
+            result = self.perf_diagnostic(0, case, "nvmet-stop", None, timeout=60)
+        except Exception as exc:
+            result = {"status": "failed", "error": repr(exc)[:512]}
+        try:
+            path = self.root / "perf-diagnostics.json"
+            evidence = json.loads(path.read_text()) if path.is_file() else {"schema_version": 1}
+            evidence["nvmet"] = result
+            dump(path, evidence)
+            self.persist("perf-diagnostics.json", evidence)
+        except Exception:
+            pass
+
     def run(self):
         error = None
         case_finalization_error = None
@@ -6021,6 +6148,22 @@ class Controller:
                         self.persist("progress.json", {"observed_utc": utc().isoformat(), "case_index": position,
                             "total_cases": len(jobs), "case_id": job["case_id"], "status": receipt["status"],
                             "remaining_work_seconds": max(0, self.work_end - self.clock()), "checkpoint": checkpoint})
+                        if (self.config["spec"].get("perf_diagnostics") is True
+                                and not case_failed and receipt["status"] == "completed"):
+                            try:
+                                if (not self.perf_diagnostics_done
+                                        and job.get("nvmeof_route") == "live"):
+                                    self.perf_diagnostics_done = True
+                                    self.run_perf_diagnostics(job["case_id"])
+                                    self.perf_trace_case = (
+                                        job["case_id"] if self.perf_nvmet_start(job["case_id"]) else None)
+                                elif self.perf_trace_case is not None:
+                                    self.perf_nvmet_stop(self.perf_trace_case)
+                                    self.perf_trace_case = None
+                            except BaseException as exc:
+                                # A diagnostic never fails a cell or the campaign.
+                                self.perf_trace_case = None
+                                dump(self.root / "perf-diagnostics-error.json", {"error": repr(exc)[:1024]})
                     except BaseException as exc:
                         if not case_failed:
                             raise
