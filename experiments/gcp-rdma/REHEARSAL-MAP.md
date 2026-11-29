@@ -51,19 +51,24 @@ python3 experiments/gcp-rdma/rehearse_launch.py --tag <tag>
 # RehearsalError: this container launch rehearsal is marked NON-RUNNABLE: ...
 ```
 
-The native twin is a separate, single-host campaign with no RDMA backend, no
-pair qualification and no nvmet target. Its live path is implemented (one 2g
-guest container, real fleet bootstrap, 68 native cells) but must not be run
-from this task:
+The native twin is **also marked NON-RUNNABLE** (commit `992d7c7b`). Its live
+path refuses with `NATIVE_NON_RUNNABLE`; there is no owner-run command.
 
 ```
-python3 experiments/gcp-rdma/rehearse_launch.py --campaign native-twin \
-    --image-receipt <five-owner-rehearsal-output> --tag <tag>
+python3 experiments/gcp-rdma/rehearse_launch.py --campaign native-twin --dry-run
+# live: RehearsalError: this native-twin live rehearsal is marked NON-RUNNABLE: ...
 ```
 
-`--image-receipt` points at the five-owner rehearsal output tree; its two
-`*-diagnostic.json` pair records are re-uploaded and minted into a pinned
-rehearsal receipt, mirroring the cloud native twin's pinned image receipt.
+Two unresolved blockers:
+
+1. the guest bootstrap's `fleet_members()` now accepts one or six instances,
+   but the one-instance contract has not been exercised end to end;
+2. `native_inner` requires same-seal rehearsal pair evidence produced by the
+   five-owner rehearsal, whose live path is itself disabled.
+
+The dry-run plan is still supported and prints the 68-cell native matrix
+(`d4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663`, ceiling
+1612) with no root steps.
 
 The intended (KVM) live sequence remains: detached engine worktree, tracked
 seal at that commit, fake metadata/control plane, six isolated guests, real
@@ -153,14 +158,16 @@ Changes to production modules are narrow seams:
   `d4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663`,
   one-host `z4m-highmem-16` fleet, ceiling 1612 cents, compute 1315, surcharge
   <= 297.
-- One privileged guest container at 2g, same metadata/control fakes and local
-  store, real `gcp_qualify_bootstrap.guest` solo preparation (no pair), real
-  `Controller` solo physical proofs and solo CPU intervals
-  (`native_twin_fleet` marker), 68 native cells, export, cleanup, teardown.
+- Intended (not runnable yet): one privileged guest container at 2g, same
+  metadata/control fakes and local store, real `gcp_qualify_bootstrap.guest`
+  solo preparation (no pair), real `Controller` solo physical proofs and solo
+  CPU intervals (`native_twin_fleet` marker), 68 native cells, export, cleanup,
+  teardown.
 - No RDMA modules, no dummy link, no rxe device, no nvmet ports, no kernel
   lock. Teardown owns only the guest container.
-- The pinned receipt comes from the five-owner pair because the cloud native
-  twin also boots an already-qualified image; it does not mint a new pair.
+- The pinned receipt is intended to come from the five-owner pair because the
+  cloud native twin boots an already-qualified image; until that path is
+  runnable, the native live path is refused.
 
 ## Host safety
 

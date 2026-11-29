@@ -63,6 +63,13 @@ NON_RUNNABLE = (
     'this path; dry-run only.')
 
 
+NATIVE_NON_RUNNABLE = (
+    'this native-twin live rehearsal is marked NON-RUNNABLE: it consumes the '
+    'pair evidence of the five-owner rehearsal, whose live path is itself '
+    'disabled, and its guest bootstrap contract has not been exercised on a '
+    'real one-instance fleet. Dry-run only until those are resolved.')
+
+
 class RehearsalError(RuntimeError):
     pass
 
@@ -176,8 +183,9 @@ def ensure_image(engine, image):
 
 def outer(argv):
     args = parse_args(argv)
-    if args.campaign == 'five-owner' and not args.dry_run:
-        raise RehearsalError(NON_RUNNABLE)
+    if not args.dry_run:
+        raise RehearsalError(NATIVE_NON_RUNNABLE
+                             if args.campaign == 'native-twin' else NON_RUNNABLE)
     args.tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
     revision = args.revision or git('rev-parse', 'HEAD')
     args.work = Path(args.work).resolve() / ('launch-' + args.tag)
@@ -457,6 +465,10 @@ def native_inner(args, work, engine, seal, revision, output, guest_root, store_d
     if args.dry_run:
         print(json.dumps({'plan': native_plan(revision)}, indent=2, sort_keys=True))
         return 0
+    raise RehearsalError(NATIVE_NON_RUNNABLE)
+    # The remainder is the reference implementation for the one-instance
+    # bootstrap: remove this guard only after the pair-evidence dependency and
+    # the solo bootstrap contract are both resolved.
     require_native_surface()
     gates = static_gates(work, seal, engine, args, live=False)
     (work / 'gates.json').write_text(json.dumps(gates, indent=2, sort_keys=True) + '\n')

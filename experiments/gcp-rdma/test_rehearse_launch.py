@@ -288,6 +288,35 @@ class LaunchPlanTests(unittest.TestCase):
         self.assertIn('NON-RUNNABLE', rehearse_launch.NON_RUNNABLE)
         with self.assertRaises(rehearse_launch.RehearsalError):
             rehearse_launch.outer(['--tag', 'x'])
+        self.assertIn('NON-RUNNABLE', rehearse_launch.NATIVE_NON_RUNNABLE)
+        with self.assertRaises(rehearse_launch.RehearsalError):
+            rehearse_launch.outer(['--campaign', 'native-twin', '--tag', 'x'])
+
+    def test_solo_bootstrap_accepts_one_instance(self):
+        import importlib
+        import tempfile
+        identity = {'index': 0, 'name': 'bench-' + 'a' * 16 + '-0',
+                    'id': '9100', 'zone': 'us-central1-a'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identity.json'
+            path.write_text(json.dumps(identity))
+            with mock.patch.dict(os.environ, {'TIDEHUNTER_REHEARSAL_GUEST': str(path)}):
+                import rehearse_launch_guest
+                guest = importlib.reload(rehearse_launch_guest)
+
+                class Api:
+                    def __init__(self, count):
+                        self.count = count
+                    def request(self, method, path):
+                        return [{'name': f'bench-{"a" * 16}-{i}', 'id': str(9100 + i),
+                                 'networkInterfaces': [{'nicType': 'IRDMA',
+                                                        'networkIP': f'198.19.0.{10 + i}'}]}
+                                for i in range(self.count)]
+
+                self.assertEqual(len(guest.fleet_members(Api(1))), 1)
+                self.assertEqual(len(guest.fleet_members(Api(6))), 6)
+                with self.assertRaises(ValueError):
+                    guest.fleet_members(Api(5))
 
     def test_plan_declares_the_five_owner_matrix(self):
         args = rehearse_launch.parse_args(['--dry-run'])

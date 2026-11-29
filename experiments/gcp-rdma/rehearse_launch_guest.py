@@ -46,8 +46,11 @@ def store_client():
 
 def fleet_members(api):
     rows = api.request('GET', f'zones/{identity["zone"]}/instances')
-    if not isinstance(rows, list) or len(rows) != 6:
-        raise ValueError('the rehearsal fleet must name six instances')
+    # The cloud bootstrap receives its member list in the startup script. The
+    # rehearsal lists the admitted fleet instead: one host for the native twin,
+    # six for the five-owner campaign, never any other count.
+    if not isinstance(rows, list) or len(rows) not in (1, 6):
+        raise ValueError('the rehearsal fleet must name one or six instances')
     members = []
     for row in sorted(rows, key=lambda item: item['name']):
         addresses = [nic.get('networkIP') for nic in row.get('networkInterfaces', [])
