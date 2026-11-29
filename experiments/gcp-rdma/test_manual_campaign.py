@@ -265,9 +265,9 @@ class ManualCampaignTest(unittest.TestCase):
                     'nvmeof_p16_redrain_ab': '36681e83990a39f3c36e730d805e05f1f58f3ecf5a67bf64b49888e45795e152',
                     'nvmeof_q0': 'ec7b1e585125b53a952b97f8da54b4fb10376c9b54db1f45163c8d442b9a82ec',
                     'nvmeof_f7_highmem32': '25ef27bc334edc0d07a84061427893063e162f16f8f1a986ea99d758ca2c05dd',
-                    'nvmeof_reads_geometry': 'c27b1598f34949d642d3cc518985a2f92f5c388e77e2742da9ce780ce8b41aea',
-                    'nvmeof_reads_geometry_rest': 'b5db99b28d0faf8386e5b885e25c55d50b74f732e9b220ef552bd6c90a761935',
-                    'nvmeof_reads_geometry_rest2': 'c80e079b256fad0c765dc66fec387cdb7bac160c90aa0747ac184347cb5bbed4',
+                    'nvmeof_reads_geometry': '1bd52092a5575a1d90ed20d22fd338266faa5a5520d5c48984e3d8b4ce460e62',
+                    'nvmeof_reads_geometry_rest': 'c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e',
+                    'nvmeof_reads_geometry_rest2': '1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7',
                     'nvmeof_contracts_crossing': 'df39156bd7680bb8702a4270f87ea98a68af9321564e2634f54a7d09170db150',
                     'nvmeof_contracts': 'cb960b1bcddd75fe950d5648b79644b217f3243e1fa6e45b3b427c5964ea699a',
                 }[selection])

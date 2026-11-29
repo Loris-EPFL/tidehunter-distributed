@@ -342,8 +342,6 @@ def _expand_cells(jobs, tiers, cache_spec, cache_tiers, shards, presence):
                 cells.append(finish({
                     **job, "durability_tier": tier, "cache": "on",
                     "coordinator_cache_bytes": COORDINATOR_READ_CACHE_BYTES,
-                    "coordinator_read_memory_allowance_bytes":
-                        512 * 1024**2 + COORDINATOR_READ_CACHE_BYTES,
                     "value_cache_size": VALUE_CACHE_ENTRIES}))
     return cells
 
@@ -377,7 +375,6 @@ def _assign_case_ids(jobs, legacy, tiers):
 # it. The set is explicit so a reviewed digest binds its exact order, ids and
 # knob values. `perf_diagnostics` adds the guest transport decomposition.
 PERF_VARIANT = "perf-v1"
-PERF_BASE_READ_ALLOWANCE_BYTES = 512 * 1024**2
 PERF_BASE = {
     "profile": "point-read", "value_size": 8192, "keys": 65536, "concurrency": 16,
     "warmup_operations": 65536, "measurement_operations": 131072,
@@ -390,6 +387,74 @@ PERF_PROFILE_MIX = {
 }
 GIB = 1024**3
 MIB = 1024**2
+
+# Coordinator live read memory, mirrored from the engine
+# (`tidehunter/src/distributed/remote_db.rs` `validate_lane_memory` and
+# `tcp/live_read.rs` `LIVE_READ_CACHE_CAPACITY`): one lane keeps this many grant
+# rings, each ring retains up to `max_inflight_bytes`, and a poll queue adds a
+# second ring per grant. The read cache and the pending-read window are charged
+# once, not per lane. A coordinator that omits `read_lanes` shares the host
+# CPUs between its owners, at least one and at most `MAX_AUTO_READ_LANES`.
+LIVE_READ_CACHE_CAPACITY = 8
+MAX_AUTO_READ_LANES = 16
+READ_PENDING_BYTES = 64 * MIB
+MIN_COORDINATOR_READ_ALLOWANCE_BYTES = 512 * MIB
+MAX_COORDINATOR_READ_ALLOWANCE_BYTES = 16 * GIB
+# The read slice never exceeds three quarters of the coordinator host memory,
+# the same bound `validate_read_tier_memory` applies to a read-tier job.
+COORDINATOR_READ_ALLOWANCE_RAM = (3, 4)
+DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS = 32
+PERF_OWNER_COUNT = 5
+
+
+def live_inflight_bytes(requests):
+    """The engine's `max_inflight_bytes` for a live request bound."""
+    if type(requests) is not int or not 1 <= requests <= 1024:
+        raise ValueError("live_max_inflight_requests must be an integer in 1..1024")
+    return min(1024**3, requests * 512 * 1024)
+
+
+def resolved_read_lanes(read_lanes, coordinator_cpus, owners):
+    """The engine's per-owner lane count; auto shares the coordinator host CPUs."""
+    if type(owners) is not int or owners < 1:
+        raise ValueError("read lanes need a positive owner count")
+    if read_lanes is not None:
+        if type(read_lanes) is not int or not 1 <= read_lanes <= 1024:
+            raise ValueError("read_lanes must be an integer in 1..1024")
+        return read_lanes
+    if type(coordinator_cpus) is not int or coordinator_cpus < 1:
+        raise ValueError("automatic read lanes need the coordinator host CPU count")
+    return max(1, min(MAX_AUTO_READ_LANES, coordinator_cpus // owners))
+
+
+def coordinator_read_allowance_bytes(*, owners, read_lanes, coordinator_cpus,
+                                     requests, poll_queues, cache_bytes,
+                                     coordinator_memory_mib=None):
+    """The allowance that covers the engine's worst-case lane charge.
+
+    The charge is `lanes x owners x LIVE_READ_CACHE_CAPACITY grants x one or two
+    rings x max_inflight_bytes`, plus the cache and the pending window. The
+    result is at least the reviewed minimum and never above the coordinator
+    host memory cap, which a plan must refuse rather than prepare.
+    """
+    lanes = resolved_read_lanes(read_lanes, coordinator_cpus, owners)
+    rings = 2 if poll_queues else 1
+    need = (lanes * owners * LIVE_READ_CACHE_CAPACITY * rings * live_inflight_bytes(requests)
+            + cache_bytes + READ_PENDING_BYTES)
+    allowance = max(MIN_COORDINATOR_READ_ALLOWANCE_BYTES, need)
+    if allowance > MAX_COORDINATOR_READ_ALLOWANCE_BYTES:
+        raise ValueError(
+            f"coordinator read allowance {allowance} exceeds the "
+            f"{MAX_COORDINATOR_READ_ALLOWANCE_BYTES} byte campaign cap")
+    if coordinator_memory_mib is not None:
+        numerator, denominator = COORDINATOR_READ_ALLOWANCE_RAM
+        cap = int(coordinator_memory_mib) * MIB * numerator // denominator
+        if allowance > cap:
+            raise ValueError(
+                f"coordinator read allowance {allowance} exceeds "
+                f"{numerator}/{denominator} of the coordinator host memory ({cap} bytes)")
+    return allowance
+
 
 
 def _perf_cell(cell_id, family, **changes):
@@ -484,9 +549,10 @@ def _perf_knobs(cell):
         "pin_read_lanes": cell["pin_read_lanes"],
         "queue_geometry": {"io_queues": cell["io_queues"], "queue_size": 128,
                            "poll_queues": cell["poll_queues"]},
-        "read_memory_allowance_bytes": (
-            max(PERF_BASE_READ_ALLOWANCE_BYTES,
-                cell["read_cache_bytes"] + 64 * MIB)),
+        "read_memory_allowance_bytes": coordinator_read_allowance_bytes(
+            owners=PERF_OWNER_COUNT, read_lanes=cell["read_lanes"], coordinator_cpus=None,
+            requests=DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS, poll_queues=cell["poll_queues"],
+            cache_bytes=cell["read_cache_bytes"]),
     }
 
 
@@ -565,7 +631,7 @@ def perf_matrix(spec):
         knobs = _perf_knobs(cell)
         job = {
             "backend": backend, "repeat": 0, "profile": cell["profile"],
-            "cohort": "primary_rf1", "owner_count": 5,
+            "cohort": "primary_rf1", "owner_count": PERF_OWNER_COUNT,
             "value_size": cell["value_size"], "keys": cell["keys"],
             "mix": dict(PERF_PROFILE_MIX[cell["profile"]]),
             "concurrency": cell["concurrency"],
@@ -1369,9 +1435,7 @@ def _nvmeof_reads_geometry(path):
         for cache, distribution in ((8 * 1024**2, "uniform"),
                                     (8 * 1024**2, {"zipf": {"exponent": 0.99}}),
                                     (128 * 1024**2 if size == 1024 else 6 * 1024**3, "uniform")):
-            read("G24C", size, coordinator_cache_bytes=cache, distribution=distribution,
-                 **({"coordinator_read_memory_allowance_bytes": 512 * 1024**2 + cache}
-                    if cache >= size * 65536 else {}))
+            read("G24C", size, coordinator_cache_bytes=cache, distribution=distribution)
     for concurrency in (16, 64):
         source = _clone_source(sources, "G21W", "tidehunter_nvme_rdma", 65536, 16,
                                durability_tier="synchronous", diagnostics=None)

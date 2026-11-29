@@ -35,6 +35,11 @@ def _offline_config():
     return {'spec': {'mode': 'standard-with-live-nvmeof',
                      'backends': ['tidehunter_nvme_rdma']},
             'fleet': {'coordinator': {'address': '127.0.0.10'},
+                      # The campaign prepares on the coordinator host, so the
+                      # client CPU count is the preparing host's count here.
+                      # The reviewed coordinator memory is 16 GiB.
+                      'client_cpus': os.cpu_count() or 16,
+                      'client_memory_mib': 16384,
                       'nodes': [{'address': f'127.0.0.1{index + 1}'} for index in range(5)]}}
 
 
@@ -73,6 +78,28 @@ class PerfSpecTest(unittest.TestCase):
                         dict(manual.perf_spec(), repeats=2)):
             with self.assertRaises(ValueError):
                 manual._reviewed_jobs(changed)
+
+    def test_lanes8_five_owner_cell_plans_and_opens(self):
+        """The widest reviewed read cell is budgeted for the whole grant cache."""
+        jobs = manual._reviewed_jobs(manual.perf_spec())
+        job = next(job for job in jobs if job['perf_cell'] == 'lanes8')
+        self.assertEqual(job['owner_count'], 5)
+        self.assertEqual(job['read_lanes'], 8)
+        # lanes x owners x grants x rings x 16 MiB rings, plus the pending window.
+        expected = (8 * 5 * cloud.LIVE_READ_CACHE_CAPACITY * 16 * 1024**2
+                    + cloud.READ_PENDING_BYTES)
+        self.assertEqual(expected, 5 * 1024**3 + 64 * 1024**2)
+        # The reviewed 16 GiB coordinator keeps three quarters: 12 GiB.
+        self.assertLessEqual(expected, 16384 * 1024**2 * 3 // 4)
+        self.assertEqual(job['coordinator_read_memory_allowance_bytes'], expected)
+        prep = controller.external_prepare_input(
+            _offline_config(), job, '/tmp/perf-lanes8/guest', storage_batches=16384)
+        self.assertEqual(prep['coordinator_read_memory_allowance_bytes'], expected)
+        self.assertEqual(prep['read_lanes'], 8)
+        self.assertEqual(len(prep['addresses']), 5)
+        # The engine's own gate accepts this document in
+        # PreparedAdmissionTest.test_every_perf_cell_is_prepared_and_admitted,
+        # and `remote_db` tests validate the same charge arithmetic.
 
     def test_dry_run_prints_cells_window_and_gate(self):
         plan = manual.dry_run(manual.perf_spec())

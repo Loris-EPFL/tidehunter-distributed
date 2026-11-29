@@ -1872,7 +1872,8 @@ def live_nvme_preparation(config, case, transport):
     jobs = (cloud_campaign.make_focused_matrix(config["spec"]["selection"])
             if config["spec"].get("mode") == "focused" else config.get("jobs", []))
     job = next((job for job in jobs if job["case_id"] == case), {})
-    requests = job.get("live_max_inflight_requests", 32)
+    requests = job.get("live_max_inflight_requests",
+                       cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS)
     if type(requests) is not int or not 1 <= requests <= 1024:
         raise SafetyError("live_max_inflight_requests must be an integer in 1..1024")
     field = "rdma_address" if platform_module(config) and transport == "rdma" else "address"
@@ -1883,7 +1884,7 @@ def live_nvme_preparation(config, case, transport):
     return {"addresses": [host[field] for host in logical_owner_hosts(config, job)],
             "transport": transport, "service": 4420, "port_id": 1000,
             "max_inflight_requests": requests,
-            "max_inflight_bytes": min(1024**3, requests * 512 * 1024),
+            "max_inflight_bytes": cloud_campaign.live_inflight_bytes(requests),
             "leased_write_window": None, "connect_timeout_ms": 30000, "io_timeout_ms": 30000}
 
 
@@ -2028,6 +2029,42 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
                 and (type(memory) is not int or not 512 * 1024**2 <= memory <= 16 * 1024**3)):
             raise SafetyError("coordinator_read_memory_allowance_bytes must be an integer in 512 MiB..16 GiB")
         prep["coordinator_read_memory_allowance_bytes"] = memory
+    if prep.get("live_nvmeof") is not None and binary_seal is None:
+        # The engine charges every lane its full grant cache: lanes x owners x
+        # grants x rings x max_inflight_bytes, plus the cache and the pending
+        # window. Derive that budget from the coordinator host, never the
+        # preparing host. A declared value below it, or a charge above the host
+        # cap, fails the plan instead of over-committing.
+        live = prep["live_nvmeof"]
+        fleet = config["fleet"]
+        # A fleet that names no client CPU count budgets the automatic worst
+        # case: MAX_AUTO_READ_LANES lanes per owner.
+        cpus = fleet.get("client_cpus")
+        if type(cpus) is not int or cpus < 1:
+            cpus = cloud_campaign.MAX_AUTO_READ_LANES * len(owner_hosts)
+        derived = cloud_campaign.coordinator_read_allowance_bytes(
+            owners=len(owner_hosts), read_lanes=prep.get("read_lanes"),
+            coordinator_cpus=cpus,
+            requests=live.get("max_inflight_requests",
+                              cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
+            poll_queues=(live.get("queue_geometry") or {}).get("poll_queues", 0),
+            cache_bytes=prep["coordinator_cache_bytes"])
+        declared = prep.get("coordinator_read_memory_allowance_bytes")
+        if declared is not None and declared < derived:
+            raise SafetyError(
+                f"coordinator_read_memory_allowance_bytes {declared} is below the lane "
+                f"charge {derived}")
+        allowance = derived if declared is None else declared
+        memory_mib = fleet.get("client_memory_mib")
+        if type(memory_mib) is int and memory_mib > 0:
+            cap = memory_mib * 1024**2 * 3 // 4
+            if allowance > cap:
+                raise SafetyError(
+                    f"coordinator read allowance {allowance} exceeds three quarters of the "
+                    f"coordinator host memory ({cap})")
+        if allowance > cloud_campaign.MAX_COORDINATOR_READ_ALLOWANCE_BYTES:
+            raise SafetyError("coordinator read allowance exceeds the 16 GiB campaign cap")
+        prep["coordinator_read_memory_allowance_bytes"] = allowance
     return prep
 
 
