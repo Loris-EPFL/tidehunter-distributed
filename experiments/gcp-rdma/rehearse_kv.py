@@ -536,15 +536,22 @@ def leftover_recorded_hosts(configfs, scope):
 
 
 def removable_recorded_hosts(configfs, scope, subsystems):
-    """Recorded hosts that no subsystem outside this plan still links."""
+    """Recorded hosts and their commissioning twins that no foreign subsystem links."""
     configfs = Path(configfs)
     linked = {}
     for name in directory_entries(configfs / "subsystems"):
         for host in directory_entries(configfs / "subsystems" / name / "allowed_hosts"):
             linked.setdefault(host, set()).add(name)
     ours = set(subsystems)
-    return sorted(host for host in leftover_recorded_hosts(configfs, scope)
-                  if not linked.get(host, set()) - ours)
+    recorded = set(leftover_recorded_hosts(configfs, scope))
+    # Provisioning publishes a commissioning host for the same database. It can
+    # outlive the subsystem before the stop hook records it, so derive it from
+    # the recorded service host and still require that no foreign link uses it.
+    candidates = recorded | {host[:-len("-host")] + "-commission"
+                             for host in recorded if host.endswith("-host")}
+    return sorted(host for host in candidates
+                  if (configfs / "hosts" / host).is_dir()
+                  and not linked.get(host, set()) - ours)
 
 
 def owned_endpoints(configfs, scope, *, strict=False):
