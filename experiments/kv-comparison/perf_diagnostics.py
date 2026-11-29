@@ -101,11 +101,7 @@ def fabric_serve(args):
     while time.monotonic() < deadline:
         if process.poll() is not None:
             break
-        try:
-            fields = (Path("/proc") / str(process.pid) / "stat").read_text().split()
-            identity = (fields[0], int(fields[21]))
-        except (OSError, IndexError, ValueError):
-            identity = None
+        identity = _process_identity(process.pid)
         try:
             text = (state / "server.out").read_text(errors="replace")
         except OSError:
@@ -130,6 +126,13 @@ def fabric_serve(args):
             pass
         return _emit({"status": "not_available", "reason": "listener readiness not observed",
                       "tool": args.tool, "pid": process.pid})
+    if identity is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        return _emit({"status": "not_available", "reason": "listener identity unreadable",
+                      "tool": args.tool})
     return _emit({"status": "started", "tool": args.tool, "pid": process.pid,
                   "port": args.port, "device": args.device})
 
@@ -191,38 +194,18 @@ def fabric_stop(args):
         return _emit({"status": "not_available", "reason": "no listener state"})
     payload = json.loads(path.read_text()[:MAX_STATE_BYTES])
     pid = payload.get("pid")
-    if type(pid) is not int or pid <= 0:
-        return _emit({"status": "failed", "reason": "invalid listener pid"})
-    alive = True
-    try:
-        os.killpg(pid, 0)
-    except ProcessLookupError:
-        alive = False
-    except PermissionError:
-        alive = True
-    if alive:
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            alive = False
-    deadline = time.monotonic() + 10
-    while alive and time.monotonic() < deadline:
-        try:
-            os.killpg(pid, 0)
-        except ProcessLookupError:
-            alive = False
-            break
-        time.sleep(0.05)
-    if alive:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            alive = False
+    start = payload.get("start")
+    if type(pid) is not int or pid <= 0 or type(start) is not int:
+        return _emit({"status": "not_available", "reason": "unverified listener identity"})
+    alive, confirmed = _signal_owned_group(pid, start)
     out_path = state / "server.out"
     raw = out_path.read_bytes()[:MAX_OUTPUT] if out_path.is_file() else b""
-    path.unlink(missing_ok=True)
-    out_path.unlink(missing_ok=True)
-    return _emit({"status": "stopped", "output": raw.decode("utf-8", "replace")})
+    if confirmed:
+        path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+    return _emit({"status": "stopped" if confirmed else "failed",
+                  "confirmed": confirmed, "alive": alive,
+                  "output": raw.decode("utf-8", "replace")})
 
 
 def _device_size(device):
@@ -292,12 +275,74 @@ def fio(args):
     return _emit({"status": "completed", "device": device, "rows": rows})
 
 
+def _process_identity(pid):
+    """(state, start ticks) from /proc; `state` 'Z' means already dead."""
+    try:
+        fields = (Path("/proc") / str(pid) / "stat").read_text().split()
+    except OSError:
+        return None
+    try:
+        return fields[2], int(fields[21])
+    except (IndexError, ValueError):
+        return None
+
+
+def _process_start(pid):
+    ident = _process_identity(pid)
+    return None if ident is None else ident[1]
+
+
+def _owned_alive(pid, start):
+    """True only while the recorded process identity is alive (not a zombie)."""
+    ident = _process_identity(pid)
+    return ident is not None and ident[1] == start and ident[0] != "Z"
+
+
+def _signal_owned_group(pid, start):
+    """Signal one process group only when the recorded identity still matches.
+
+    Returns (alive, confirmed). A missing process, a zombie, or a reused PID is a
+    confirmed exit of the process we started; never signal an unrelated group.
+    """
+    ident = _process_identity(pid)
+    if ident is None or ident[1] != start or ident[0] == "Z":
+        return False, True
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False, True
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not _owned_alive(pid, start):
+            return False, True
+        time.sleep(0.05)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return False, True
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not _owned_alive(pid, start):
+            return False, True
+        time.sleep(0.05)
+    return True, False
+
+
 NVME_TRACE_PROGRAM = (
     'kprobe:nvmet_file_execute_rw { @start[tid] = nsecs; } '
     'kretprobe:nvmet_file_execute_rw /@start[tid]/ '
     '{ @us = hist((nsecs - @start[tid]) / 1000); delete(@start[tid]); } '
     'interval:s:1 { print(@us); clear(@us); }'
 )
+
+
+def _trace_argv(binary, seconds):
+    """The tracer command with an OS-enforced lifetime, not only a stop request."""
+    bounded = [binary, "-e", NVME_TRACE_PROGRAM]
+    timeout = _tool("timeout")
+    if timeout is None:
+        return bounded
+    return [timeout, "--signal=KILL", str(seconds), *bounded]
 
 
 def nvmet_start(args):
@@ -309,10 +354,12 @@ def nvmet_start(args):
         return _emit({"status": "not_available", "reason": "nvmet module not loaded"})
     if not os.access("/sys/kernel/btf/vmlinux", os.R_OK):
         return _emit({"status": "not_available", "reason": "kernel BTF not readable"})
+    if not 1 <= args.seconds <= 600:
+        return _emit({"status": "failed", "reason": "trace lifetime out of bounds"})
     out = (state / "nvmet-trace.out").open("wb")
-    process = subprocess.Popen([binary, "-e", NVME_TRACE_PROGRAM], stdout=out,
-                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                               start_new_session=True)
+    argv = _trace_argv(binary, args.seconds)
+    process = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, start_new_session=True)
     time.sleep(1)
     if process.poll() is not None:
         out.close()
@@ -320,8 +367,18 @@ def nvmet_start(args):
         (state / "nvmet-trace.out").unlink(missing_ok=True)
         return _emit({"status": "not_available", "reason": "bpftrace exited at startup",
                       "output": raw})
-    (state / "trace.json").write_text(json.dumps({"pid": process.pid}, sort_keys=True))
-    return _emit({"status": "started", "pid": process.pid})
+    start = _process_start(process.pid)
+    if start is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        return _emit({"status": "not_available", "reason": "tracer identity unreadable"})
+    (state / "trace.json").write_text(json.dumps(
+        {"pid": process.pid, "start": start, "seconds": args.seconds, "argv": argv},
+        sort_keys=True))
+    return _emit({"status": "started", "pid": process.pid, "seconds": args.seconds,
+                  "bounded_by_timeout": _tool("timeout") is not None})
 
 
 def nvmet_stop(args):
@@ -331,31 +388,21 @@ def nvmet_stop(args):
         return _emit({"status": "not_available", "reason": "no trace state"})
     payload = json.loads(path.read_text()[:MAX_STATE_BYTES])
     pid = payload.get("pid")
-    if type(pid) is not int or pid <= 0:
-        return _emit({"status": "failed", "reason": "invalid trace pid"})
-    try:
-        os.killpg(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    start = payload.get("start")
+    if type(pid) is not int or pid <= 0 or type(start) is not int:
+        return _emit({"status": "not_available", "reason": "unverified tracer identity"})
+    alive, confirmed = _signal_owned_group(pid, start)
     out_path = state / "nvmet-trace.out"
     raw = out_path.read_bytes()[:MAX_OUTPUT] if out_path.is_file() else b""
-    path.unlink(missing_ok=True)
-    out_path.unlink(missing_ok=True)
+    if confirmed:
+        # An unconfirmed stop keeps the state so a retry can signal the same
+        # identity; the OS lifetime still bounds a tracer that never answers.
+        path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
     text = raw.decode("utf-8", "replace")
-    return _emit({"status": "stopped", "histogram": text,
-                  "empty": text.strip() == ""})
+    return _emit({"status": "stopped" if confirmed else "failed",
+                  "confirmed": confirmed, "alive": alive,
+                  "histogram": text, "empty": text.strip() == ""})
 
 
 def main(argv=None):
@@ -382,6 +429,8 @@ def main(argv=None):
     for name in ("nvmet-start", "nvmet-stop"):
         sub = commands.add_parser(name)
         sub.add_argument("--state-dir", required=True)
+        if name == "nvmet-start":
+            sub.add_argument("--seconds", type=int, default=300)
     args = parser.parse_args(argv)
     handler = {
         "probe": probe,

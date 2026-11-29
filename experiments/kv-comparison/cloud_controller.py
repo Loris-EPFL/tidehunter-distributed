@@ -2541,7 +2541,7 @@ PERF_DIAGNOSTIC_FIELDS = {
     "fabric-run": frozenset(("tool", "device", "port", "size", "iterations", "timeout", "peer")),
     "fabric-stop": frozenset(),
     "fio": frozenset(("device", "seconds", "timeout")),
-    "nvmet-start": frozenset(),
+    "nvmet-start": frozenset(("seconds",)),
     "nvmet-stop": frozenset(),
 }
 # Per-argument bounds; one shared 0..600 bound would refuse a normal NVMe-oF
@@ -2550,6 +2550,8 @@ PERF_DIAGNOSTIC_BOUNDS = {"port": (1, 65535), "size": (1, 1024**2),
                           "iterations": (1, 1_000_000), "timeout": (1, 600),
                           "seconds": (1, 600)}
 PERF_DIAGNOSTIC_STATE_FAMILIES = ("fabric", "nvmet")
+# Hard lifetime of the detached tracer; the OS kills it even if no stop arrives.
+PERF_TRACE_SECONDS = 300
 
 
 def perf_diagnostic_state(root, case, mode):
@@ -3498,6 +3500,7 @@ class Controller:
         self.monitoring_complete = True
         self.perf_diagnostics_done = False
         self.perf_trace_case = None
+        self.perf_trace_pending = False
         self.perf_fio_attempted = False
         self.resource_io_complete = None
 
@@ -5375,13 +5378,11 @@ class Controller:
                     raise DeadlineError("measurement ready deadline exceeded")
                 time.sleep(0.1)
             # The armed nvmet histogram covered owner start, preload and warmup;
-            # stop it before the pre-measurement snapshot so it never overlaps
-            # the measured interval.
-            if self.perf_trace_case is not None and ready.exists():
-                try:
-                    self.perf_nvmet_stop(self.perf_trace_case)
-                finally:
-                    self.perf_trace_case = None
+            # it must be confirmed stopped before the measured interval opens.
+            if self.perf_trace_pending and ready.exists():
+                if not self.confirm_perf_trace_stopped():
+                    raise InfrastructureError(
+                        "nvmet tracer exit is unconfirmed; refusing the measured interval")
             status = unit_status(client)
             if ready.exists() and status.get("SubState") != "exited" and status.get("ActiveState") not in ("failed", "inactive"):
                 before = self.all_hosts({"action": "snapshot", "drop": job["drop_os_caches"] and
@@ -6161,19 +6162,31 @@ class Controller:
         return evidence
 
     def perf_nvmet_start(self, case):
-        """Arm one bounded nvmet service-time histogram before the next live case."""
+        """Arm one bounded nvmet histogram and keep cleanup intent on any attempt.
+
+        The start reply is evidence, not ownership: a timeout after the guest
+        spawned the tracer leaves no reply but still needs a stop. The script
+        bounds the tracer with an OS timer, and `confirm_perf_trace_stopped`
+        refuses the measured interval until no tracer of ours can remain.
+        """
         try:
-            result = self.perf_diagnostic(0, case, "nvmet-start", None, timeout=60)
+            result = self.perf_diagnostic(0, case, "nvmet-start",
+                                          {"seconds": PERF_TRACE_SECONDS}, timeout=60)
         except Exception as exc:
             result = {"status": "failed", "error": repr(exc)[:512]}
-        return result if result.get("status") == "started" else None
+        dump(self.root / "perf-trace-start.json", {"case_id": case, "result": result})
+        self.perf_trace_case = case
+        self.perf_trace_pending = True
+        return result
 
     def perf_nvmet_stop(self, case):
-        """Stop the armed histogram and append it to the diagnostic evidence."""
+        """Stop the armed histogram; `confirmed` means no tracer of ours can remain."""
         try:
             result = self.perf_diagnostic(0, case, "nvmet-stop", None, timeout=60)
         except Exception as exc:
             result = {"status": "failed", "error": repr(exc)[:512]}
+        result["confirmed"] = result.get("status") in ("stopped", "not_available")
+        dump(self.root / "perf-trace-stop.json", {"case_id": case, "result": result})
         try:
             path = self.root / "perf-diagnostics.json"
             evidence = json.loads(path.read_text()) if path.is_file() else {"schema_version": 1}
@@ -6182,6 +6195,19 @@ class Controller:
             self.persist("perf-diagnostics.json", evidence)
         except Exception:
             pass
+        return result
+
+    def confirm_perf_trace_stopped(self, attempts=2):
+        """Require a confirmed tracer exit; cleanup intent survives a refusal."""
+        if not self.perf_trace_pending:
+            return True
+        for _ in range(max(1, attempts)):
+            if self.perf_nvmet_stop(self.perf_trace_case).get("confirmed"):
+                self.perf_trace_pending = False
+                self.perf_trace_case = None
+                return True
+            time.sleep(1)
+        return False
 
     def run(self):
         error = None
@@ -6267,14 +6293,12 @@ class Controller:
                                         and job.get("nvmeof_route") == "live"):
                                     self.perf_diagnostics_done = True
                                     self.run_perf_diagnostics(job["case_id"])
-                                    self.perf_trace_case = (
-                                        job["case_id"] if self.perf_nvmet_start(job["case_id"]) else None)
-                                elif self.perf_trace_case is not None:
-                                    self.perf_nvmet_stop(self.perf_trace_case)
-                                    self.perf_trace_case = None
+                                    self.perf_nvmet_start(job["case_id"])
+                                elif self.perf_trace_pending:
+                                    self.confirm_perf_trace_stopped()
                             except BaseException as exc:
-                                # A diagnostic never fails a cell or the campaign.
-                                self.perf_trace_case = None
+                                # A diagnostic never fails a cell or the campaign;
+                                # a pending tracer keeps its cleanup intent.
                                 dump(self.root / "perf-diagnostics-error.json", {"error": repr(exc)[:1024]})
                     except BaseException as exc:
                         if not case_failed:
@@ -6290,12 +6314,9 @@ class Controller:
             if case_finalization_error:
                 error += "; case finalization: " + case_finalization_error
         finally:
-            if self.perf_trace_case is not None:
-                try:
-                    self.perf_nvmet_stop(self.perf_trace_case)
-                except BaseException as exc:
-                    error = (error + "; " if error else "") + "perf trace cleanup: " + repr(exc)
-                self.perf_trace_case = None
+            if self.perf_trace_pending:
+                if not self.confirm_perf_trace_stopped(attempts=1):
+                    error = (error + "; " if error else "") + "perf tracer exit unconfirmed"
             for cleanup in (self.stop_tide, self.stop_backend):
                 try:
                     cleanup()
