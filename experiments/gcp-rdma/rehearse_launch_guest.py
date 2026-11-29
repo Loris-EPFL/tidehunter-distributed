@@ -115,6 +115,7 @@ def main():
     deadline = gcp_runtime._deadline(identity['deadline_utc'])
     root = Path('/mnt/tidehunter') / identity['run_id']
     root.mkdir(parents=True, exist_ok=True)
+    Path('/run/lock').mkdir(parents=True, exist_ok=True)
     if identity.get('create_rxe'):
         import subprocess
         subprocess.run(['ip', 'addr', 'add', identity['rdma_ip'] + '/24',
