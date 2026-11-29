@@ -944,6 +944,7 @@ def _admit_live_pair(records, hosts, spec, rdma_device, run_id=None):
         for tier, result in tiers.items():
             if not isinstance(result, dict):
                 raise ValueError('invalid live NVMe qualification proof')
+            remote_config = gcp_live_qualification.admit_prepared_live_client(result)
             address = 'rdma_ip' if transport == 'rdma' else 'internal_ip'
             if transport == 'rdma' and any(
                     not isinstance(result.get(key), dict)
@@ -954,7 +955,8 @@ def _admit_live_pair(records, hosts, spec, rdma_device, run_id=None):
             gcp_live_qualification.admit(result.get('proof'), transport, owner[address], coordinator[address],
                                          owner['internal_ip'], result.get('coordinator_counters'),
                                          result.get('owner_counters'), target='kernel', tier=tier,
-                                         owner_launch=result.get('owner_launch'), owner_receipt=result.get('owner_receipt'))
+                                         owner_launch=result.get('owner_launch'), owner_receipt=result.get('owner_receipt'),
+                                         remote_config=remote_config)
 
 
 

@@ -699,5 +699,35 @@ class OwnerHostQualificationTest(unittest.TestCase):
             live._admit_owner_launch(archive, node, '10.0.0.2', '10.1.0.2', 'rdma', True)
 
 
+class PreparedLiveClientTest(unittest.TestCase):
+    LIVE = {'host_id': [1] * 16,
+            'host_nqn': 'nqn.2014-08.org.nvmexpress:uuid:01010101-0101-4101-8101-010101010101',
+            'owner_identities': {'0': {'host_id': [1] * 16,
+                'host_nqn': 'nqn.2014-08.org.nvmexpress:uuid:01010101-0101-4101-8101-010101010101'}}}
+
+    def test_publication_round_trips_the_exact_client(self):
+        publication = live.prepared_live_client({'live_nvme': self.LIVE})
+        self.assertEqual(live.admit_prepared_live_client({'prepared_live_client': publication}),
+                         {'live_nvme': self.LIVE})
+        self.assertEqual(len(publication['digest']), 64)
+
+    def test_missing_altered_or_foreign_publication_is_refused(self):
+        publication = live.prepared_live_client({'live_nvme': self.LIVE})
+        mutations = [
+            ('missing', lambda r: r.pop('prepared_live_client')),
+            ('altered client', lambda r: r['prepared_live_client']['live_nvme'].update(
+                host_id=[2] * 16)),
+            ('altered digest', lambda r: r['prepared_live_client'].update(digest='f' * 64)),
+            ('extra field', lambda r: r['prepared_live_client'].update(note='unbound')),
+            ('not a client', lambda r: r.update(prepared_live_client={'digest': 'f' * 64,
+                'live_nvme': []})),
+        ]
+        for name, mutate in mutations:
+            record = {'prepared_live_client': copy.deepcopy(publication)}
+            mutate(record)
+            with self.subTest(name), self.assertRaises(ValueError):
+                live.admit_prepared_live_client(record)
+
+
 if __name__ == '__main__':
     unittest.main()
