@@ -1829,6 +1829,14 @@ impl PartitionLog {
                 let _ = (first_ns, second_ns);
                 #[cfg(test)]
                 self.pause_live_at(LivePausePoint::ValidatedBeforePublish);
+                #[cfg(feature = "test-utils")]
+                {
+                    let validated_frames = prepared
+                        .iter()
+                        .filter(|frame| frame.as_ref().is_some_and(|frame| frame.validated.is_ok()))
+                        .count();
+                    self.test_adoption_pause(cursor, through, validated_frames);
+                }
                 let mut pressure = None;
                 let mut incomplete_summary = None;
                 #[cfg(test)]
@@ -2371,6 +2379,82 @@ impl PartitionLog {
         if let Some(hook) = self.take_live_pause(point) {
             Self::run_live_pause(hook);
         }
+    }
+
+    /// Test-only crash rendezvous between frame validation and publication.
+    ///
+    /// With `TIDEHUNTER_TEST_ADOPTION_PAUSE` set, the first round that declares
+    /// at least eight validated frames while the previous adopted prefix is
+    /// fully durable publishes a JSON summary of the durable prefix and stops
+    /// the process with `SIGSTOP`. A kernel crash proof then sends `SIGKILL`,
+    /// so the crash lands exactly in the validated-but-unpublished window.
+    /// A production build compiles this method out.
+    #[cfg(feature = "test-utils")]
+    fn test_adoption_pause(&self, cursor: u64, through: u64, validated_frames: usize) {
+        use std::sync::OnceLock;
+        static DUMP: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        let Some(path) = DUMP.get_or_init(|| {
+            std::env::var_os("TIDEHUNTER_TEST_ADOPTION_PAUSE").map(std::path::PathBuf::from)
+        }) else {
+            return;
+        };
+        if validated_frames < 8 {
+            return;
+        }
+        let (summary, progress) = {
+            let state = self.state.lock();
+            let Some(open) = state.open_live_extent.as_ref() else {
+                return;
+            };
+            (
+                open.adoption.clone(),
+                state.progress.snapshot(state.appended_end),
+            )
+        };
+        if summary.receipt_count == 0 || progress.synced_end < summary.adopted_end {
+            // The crash must recover a non-empty published prefix, so wait for
+            // a round whose predecessor is already durable.
+            return;
+        }
+        let record = serde_json::json!({
+            "cursor": cursor,
+            "through": through,
+            "planned_frames": validated_frames,
+            "summary_before": {
+                "token": summary.token,
+                "adopted_end": summary.adopted_end,
+                "receipt_count": summary.receipt_count,
+                "receipt_digest": summary.receipt_digest,
+                "closed": summary.closed,
+            },
+            "appended_end": progress.appended_end,
+            "synced_end": progress.synced_end,
+            "synced_sequence": progress.synced.map(|version| {
+                serde_json::json!({"epoch": version.epoch, "sequence": version.sequence})
+            }),
+            "process_id": std::process::id(),
+        });
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            // One dump per proof; a later round must not overwrite the record.
+            Err(_) => return,
+        };
+        use std::io::Write as _;
+        if file
+            .write_all(&serde_json::to_vec_pretty(&record).unwrap_or_default())
+            .and_then(|_| file.sync_all())
+            .is_err()
+        {
+            return;
+        }
+        drop(file);
+        // SIGSTOP is uncatchable; the driver owns SIGCONT/SIGKILL.
+        // SAFETY: raise only takes this process's signal number.
+        unsafe { libc::raise(libc::SIGSTOP) };
     }
 
     /// Take the armed hook of `point`, if any. The caller runs it, so it can
