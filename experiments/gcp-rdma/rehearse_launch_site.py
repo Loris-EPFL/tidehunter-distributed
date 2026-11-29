@@ -180,12 +180,10 @@ def install():
                   'host_cpu_stat': Path('/proc/stat').read_text(),
                   'host_cpu_hz': os.sysconf('SC_CLK_TCK')}
         if drop:
-            try:
-                subprocess.run(['sync'], check=True, timeout=30)
-                Path('/proc/sys/vm/drop_caches').write_text('3\n')
-                result['drop_os_caches'] = True
-            except OSError as error:
-                _record('cgroup_accounting', 'drop_caches unavailable: ' + str(error))
+            # /proc/sys/vm/drop_caches is host-global and would evict every
+            # guest's caches; never write it from the rehearsal.
+            _record('cgroup_accounting', 'drop_caches skipped: host-global effect')
+            result['drop_caches_skipped'] = True
         if name:
             status = cloud_controller.unit_status(name)
             result['unit'] = status

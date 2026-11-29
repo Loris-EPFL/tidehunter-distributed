@@ -1,42 +1,59 @@
 # Five-owner launch rehearsal: cloud-boundary map
 
-One local command rehearses the reviewed five-owner KV campaign through the
-same chain the cloud uses:
+## STATUS: NON-RUNNABLE
 
-```
-seal -> package admission -> manual_campaign.run -> Compute.create_policy/create_vm
-     -> guest gate -> package install -> gcp_qualify_bootstrap.guest
-     -> reciprocal pair (ib_read_lat/ib_send_lat + Valkey RDMA)
-     -> gcp_live_qualification (rdma and tcp, both tiers)
-     -> image receipt mint/admit -> gcp_runtime -> Controller.run (60 cells)
-     -> checkpoint uploads -> terminal export -> fleet delete -> scoped teardown
-```
+Commit `9353c8e9` is **marked non-runnable**. Do not execute the live path and
+do not use the root steps below as a run instruction. `--dry-run` is the only
+supported mode on this branch; the live path refuses with `NON_RUNNABLE`.
 
-Only the cloud boundary is faked. Everything above it is the production code
-path, including package verification, guest identity checks, owner trust,
-nvmet configfs ownership, mailbox at-most-once execution, the 60-cell matrix,
-checkpoint uploads, ledger writes, export and deletion.
+Two independent hard blockers make the one-kernel container design invalid for
+the unchanged probes:
+
+1. **`_route` rejects every peer.** All six guests share the host network
+   namespace, so `ip route get <peer> from <source>` returns a `local` route on
+   `lo` (or a local type), while `gcp_live_qualification._route` requires a
+   unicast route on a non-loopback interface. The live pair qualification can
+   never pass, and the address scheme cannot be made remote on one kernel.
+2. **nvmet port ids are host-global.** The five owners concurrently create the
+   same global configfs port ids: public/commissioning `1000-1009` and the
+   headroom probe's `19001`. The first owner wins; the rest collide in the
+   single `/sys/kernel/config/nvmet`. Separate kernels are required.
+
+The unchanged probes need **isolated kernels**, i.e. six KVM VMs with their own
+network namespace and nvmet configfs. The container roadmap is retained only as
+a reference implementation for that port. Do not reduce the probes or invent
+per-owner offsets to hide the collision.
+
+Two defects found during review are fixed in this branch even though the path
+stays marked non-runnable:
+
+- teardown now removes and checks the actual guest containers
+  (`bench-<run>-<index>`) as well as the driver, instead of filtering only the
+  driver prefix;
+- the rehearsal `snapshot` no longer writes the host-global
+  `/proc/sys/vm/drop_caches`; it records `drop_caches_skipped` and the
+  `cgroup_accounting` gap.
 
 ## Command
 
+`--dry-run` prints the plan, the 60-cell matrix digest and the intended root
+steps without touching a kernel object:
+
+```
+python3 experiments/gcp-rdma/rehearse_launch.py --dry-run --tag <tag>
+```
+
+The live command is refused before the engine worktree, seal or any container:
+
 ```
 python3 experiments/gcp-rdma/rehearse_launch.py --tag <tag>
+# RehearsalError: this container launch rehearsal is marked NON-RUNNABLE: ...
 ```
 
-`--dry-run` prints the plan, the 60-cell matrix digest and the root steps and
-touches no kernel object. A real run:
-
-1. creates a detached engine worktree at the current commit (the campaign's
-   `_check_snapshot` must see a clean detached checkout, exactly as in the
-   cloud);
-2. runs the tracked `seal/seal.sh` at that commit, producing
-   `campaigns/five-owner/package-root`;
-3. enters one privileged driver container and starts the six guests, the fake
-   metadata servers, the fake control plane, the local GCS store and the real
-   `manual_campaign.run`;
-4. on exit, deletes the fleet through the fake Compute API, removes the scoped
-   nvmet objects, containers, dummy link and rxe device, and writes
-   `teardown.json` with an `empty` proof.
+The intended (KVM) live sequence remains: detached engine worktree, tracked
+seal at that commit, fake metadata/control plane, six isolated guests, real
+`manual_campaign.run` through the 60-cell matrix, export, fleet delete and
+scoped teardown.
 
 ## Cloud boundary and fakes
 
@@ -132,13 +149,13 @@ Changes to production modules are narrow seams:
   interfaces, owner storage, the rxe device and `empty`. A non-empty report
   fails the command.
 
-## Root steps (owner)
+## Root steps (KVM design only; not authorized on this branch)
 
 ```
 modprobe nvmet nvmet_tcp nvmet_rdma nvme_fabrics nvme_tcp nvme_rdma rdma_cm rdma_rxe
 ```
 
-Confirm, before the run:
+These are retained for the future isolated-kernel design. Confirm, before any KVM run:
 
 - `/sys/kernel/config/nvmet` is a mounted configfs directory;
 - `/dev/nvme-fabrics` and `/dev/infiniband/rdma_cm` are character devices;
@@ -245,7 +262,8 @@ Non-reproduced behaviours, explicitly listed:
 `test_rehearse_guest`, `test_rehearse_store`, `test_gcp_live_qualification`,
 `test_runtime`, `test_gcp_lifecycle` and `test_manual_campaign` still pass.
 
-The live rehearsal itself is not run here: the machine-wide kernel lock is held
-by another agent and the owner must confirm the root steps. The first live run
-should start with `--dry-run`, then the full 60-cell matrix; `--cells` accepts
-only `all`/`60`, because a shortened matrix would not be the reviewed campaign.
+The live rehearsal is not run here and must not be run from this branch: the
+machine-wide kernel lock is held by another agent, and the container design is
+marked non-runnable above. `--cells` accepts only `all`/`60`; a shortened matrix
+would not be the reviewed campaign. The next action is the KVM port, not an
+owner run of this code.

@@ -54,6 +54,15 @@ DEFAULT_REHEARSAL_IMAGE = 'tidehunter-launch-rehearsal:latest'
 DEFAULT_BUILD_IMAGE = 'tidehunter-gcp-build:latest'
 
 
+NON_RUNNABLE = (
+    'this container launch rehearsal is marked NON-RUNNABLE: all six guests '
+    'share one kernel and one network namespace, so gcp_live_qualification._route '
+    'sees every peer as a local/loopback route and rejects it, and the global '
+    'nvmet port ids (1000-1009 and the headroom 19001) collide across the five '
+    'owners. The unchanged probes need isolated kernels (KVM VMs). Do not run '
+    'this path; dry-run only.')
+
+
 class RehearsalError(RuntimeError):
     pass
 
@@ -167,6 +176,8 @@ def ensure_image(engine, image):
 
 def outer(argv):
     args = parse_args(argv)
+    if not args.dry_run:
+        raise RehearsalError(NON_RUNNABLE)
     args.tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
     revision = args.revision or git('rev-parse', 'HEAD')
     args.work = Path(args.work).resolve() / ('launch-' + args.tag)
@@ -335,7 +346,10 @@ def inner(args):
         print(json.dumps({'gates': gates, 'plan': plan(args, revision)},
                          indent=2, sort_keys=True))
         return 0
+    raise RehearsalError(NON_RUNNABLE)
 
+    # The remainder is retained as the reference implementation for the KVM
+    # port: replace containers with isolated-kernel VMs, then delete this guard.
     # Root-only host setup is refused before any kernel object exists.
     lock = None
     server = None
@@ -360,6 +374,7 @@ def inner(args):
         shim = rehearse_fakes.gcloud_shim(work / 'bin')
         os.environ['PATH'] = str(shim) + ':' + os.environ['PATH']
         guests = GuestStarter(work, guest_root, engine, seal, args)
+        fabric.guest_names = guests.names
         fake = rehearse_fakes.FakeCloud(
             start_guest=guests.start, stop_guest=guests.stop,
             image=base_image, image_id=IMAGE_ID)
@@ -482,6 +497,7 @@ class Fabric:
         self.rdma = [f'198.19.0.{10 + index}' for index in range(FLEET)]
         self.created = False
         self.rxe_created = False
+        self.guest_names = []
 
     def create(self):
         if self.interface_present():
@@ -523,8 +539,12 @@ class Fabric:
         containers = docker('ps', '-a', '--format', '{{.Names}}',
                             '--filter', 'name=' + CONTAINER_PREFIX + self.tag,
                             check=False).stdout.splitlines()
+        names = list(dict.fromkeys([name for name in containers if name]
+                                   + [name for name in self.guest_names if name]))
         container_peaks = {}
-        for name in [name for name in containers if name]:
+        for name in names:
+            if docker('inspect', '-f', '{{.Id}}', name, check=False).returncode != 0:
+                continue
             container = docker('inspect', '-f', '{{.Id}}', name,
                                check=False).stdout.strip()
             oom = docker('inspect', '-f', '{{.State.OOMKilled}}', name,
@@ -550,10 +570,9 @@ class Fabric:
         report = rehearse_kv.teardown_report(
             Path('/sys/kernel/config/nvmet'), Path('/sys/class/nvme'), scope,
             interfaces=([self.interface] if self.interface_present() else []))
-        report['containers'] = sorted(name for name in docker(
-            'ps', '-a', '--format', '{{.Names}}',
-            '--filter', 'name=' + CONTAINER_PREFIX + self.tag,
-            check=False).stdout.splitlines() if name)
+        report['containers'] = sorted(name for name in names
+                                      if docker('inspect', '-f', '{{.Id}}', name,
+                                                check=False).returncode == 0)
         report['rxe_device'] = (self.rdma_device
                                 if Path('/sys/class/infiniband', self.rdma_device).exists() else None)
         report['cleanup_errors'] = errors
@@ -617,6 +636,7 @@ class GuestStarter:
         self.nvmet = local_nvmet()
         self.peaks = {}
         self.oom = []
+        self.names = []
 
     def _container_id(self, name):
         return docker('inspect', '-f', '{{.Id}}', name, check=False).stdout.strip()
@@ -719,6 +739,7 @@ class GuestStarter:
                    '/opt/tidehunter-python/bin/python3',
                    str(Path(self.engine) / 'experiments/gcp-rdma/rehearse_launch_guest.py')]
         docker(*command[1:])
+        self.names.append(name)
         self._wait_container(name)
 
     def _wait_container(self, name):

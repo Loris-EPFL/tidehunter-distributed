@@ -284,6 +284,11 @@ class LaunchPlanTests(unittest.TestCase):
         self.assertIn((1000, '198.19.0.11', 4420), ports)
         self.assertEqual(len(scope.containers()), 6)
 
+    def test_live_path_is_marked_non_runnable(self):
+        self.assertIn('NON-RUNNABLE', rehearse_launch.NON_RUNNABLE)
+        with self.assertRaises(rehearse_launch.RehearsalError):
+            rehearse_launch.outer(['--tag', 'x'])
+
     def test_plan_declares_sixty_cells(self):
         args = rehearse_launch.parse_args(['--dry-run'])
         document = rehearse_launch.plan(args, 'f' * 40)
