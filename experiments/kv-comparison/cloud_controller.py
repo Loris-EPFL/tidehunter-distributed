@@ -2558,6 +2558,20 @@ PERF_FIO_SECONDS = 2
 PERF_FIO_RESERVE_SECONDS = 12
 
 
+def perf_fio_deadline(now, unit_deadline, runner_deadline, gate_expiry_epoch=None,
+                      wall_now=None):
+    """The earliest bound that can stop the parked client, in monotonic seconds.
+
+    The unit runs `RunConfig.limits.deadline_seconds + 30`, while the runner's
+    own completion wait ends at the config limit; the completion gate adds its
+    own expiry from the marker write. The minimum is the only safe budget.
+    """
+    bounds = [unit_deadline, runner_deadline]
+    if gate_expiry_epoch is not None and wall_now is not None:
+        bounds.append(now + max(0.0, gate_expiry_epoch - wall_now))
+    return min(bounds)
+
+
 def perf_diagnostic_state(root, case, mode):
     """The state directory of one activity family, so start and stop agree.
 
@@ -5363,6 +5377,10 @@ class Controller:
                     receipt["live_block_trace_start"] = {"available": False, "reason": repr(exc)}
             seconds = self.client_runtime_seconds(
                 config["limits"]["deadline_seconds"] + 30, minimum=minimum_deadline)
+            # The runner ends its own completion wait at the config limit, not
+            # at the unit's extra 30 s. The pre-launch bound is conservative:
+            # the runner starts after this point.
+            runner_deadline = self.clock() + int(config["limits"]["deadline_seconds"])
             self.guard()
             # Record possible ownership before the systemd request: a timeout
             # may have started the service despite losing the response.
@@ -5534,7 +5552,18 @@ class Controller:
                             "end": "measurement-end.json", "end_sha256": digest(directory / "measurement-end.json")})
                         completion_observed = True
                         try:
-                            self.post_measurement_diagnostics(job, directory, end)
+                            gate = config.get("measurement_completion_gate") or {}
+                            gate_timeout = gate.get("timeout_seconds")
+                            gate_expiry = None
+                            if type(gate_timeout) is int and gate_timeout > 0:
+                                try:
+                                    gate_expiry = completed.stat().st_mtime + gate_timeout
+                                except OSError:
+                                    gate_expiry = None
+                            self.post_measurement_diagnostics(
+                                job, directory,
+                                perf_fio_deadline(self.clock(), end, runner_deadline,
+                                                  gate_expiry, utc().timestamp()))
                         except BaseException as exc:
                             # A diagnostic never fails the cell.
                             dump(directory / "perf-fio-diagnostic.json",

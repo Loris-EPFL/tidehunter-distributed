@@ -378,7 +378,9 @@ class PerfDiagnosticTest(unittest.TestCase):
                         source.index('post_measurement_diagnostics'))
         self.assertLess(source.index('post_measurement_diagnostics'),
                         source.index('measurement.observed'))
-        self.assertIn('post_measurement_diagnostics(job, directory, end)', source)
+        self.assertIn('perf_fio_deadline(self.clock(), end, runner_deadline,', source)
+        self.assertIn('runner_deadline = self.clock() + int(config["limits"]["deadline_seconds"])',
+                      source)
         self.assertLess(source.index('confirm_perf_trace_stopped()'),
                         source.index('measurement-before.json'))
         self.assertIn('nvmet tracer exit is unconfirmed', source)
@@ -420,6 +422,51 @@ class PerfDiagnosticTest(unittest.TestCase):
             self.assertLess(evidence['slack_seconds'], controller.PERF_FIO_RESERVE_SECONDS)
             recorded = json.loads((directory / 'perf-fio-diagnostic.json').read_text())
             self.assertEqual(recorded, evidence)
+
+
+    def test_short_runner_slack_skips_despite_unit_slack(self):
+        now = 1000.0
+        instance = object.__new__(controller.Controller)
+        instance.config = {'spec': {'perf_diagnostics': True},
+                           'repository_root': str(ROOT),
+                           'fdb_library_dir': str(ROOT)}
+        instance.perf_fio_attempted = False
+        instance.clock = lambda: now
+        # The unit has 30 s left but the runner's own limit has only 8 s.
+        deadline = controller.perf_fio_deadline(now, now + 30, now + 8)
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(controller, 'command',
+                                  side_effect=AssertionError('fio must not run')):
+            evidence = instance.post_measurement_diagnostics(
+                {'nvmeof_route': 'live'}, Path(temporary), deadline)
+            self.assertEqual(evidence['status'], 'skipped')
+            self.assertEqual(evidence['slack_seconds'], 8)
+            self.assertLess(evidence['slack_seconds'], controller.PERF_FIO_RESERVE_SECONDS)
+
+    def test_gate_expiry_can_be_the_earliest_bound(self):
+        now = 1000.0
+        deadline = controller.perf_fio_deadline(now, now + 60, now + 60,
+                                                gate_expiry_epoch=1005.0, wall_now=1000.0)
+        self.assertEqual(deadline, 1005.0)
+        self.assertEqual(controller.perf_fio_deadline(now, now + 60, now + 60,
+                                                      gate_expiry_epoch=990.0, wall_now=1000.0),
+                         now)
+
+    def test_earliest_bound_allows_fio_when_all_have_slack(self):
+        now = 1000.0
+        deadline = controller.perf_fio_deadline(now, now + 60, now + 60,
+                                                gate_expiry_epoch=1050.0, wall_now=1000.0)
+        self.assertEqual(deadline, now + 50)
+        instance = object.__new__(controller.Controller)
+        instance.config = {'spec': {'perf_diagnostics': True},
+                           'repository_root': str(ROOT),
+                           'fdb_library_dir': str(ROOT)}
+        instance.perf_fio_attempted = False
+        instance.clock = lambda: now
+        with tempfile.TemporaryDirectory() as temporary:
+            evidence = instance.post_measurement_diagnostics(
+                {'nvmeof_route': 'live'}, Path(temporary), deadline)
+            self.assertIn(evidence['status'], {'completed', 'not_available', 'failed'})
 
 
 class GuestDispatchTest(unittest.TestCase):
