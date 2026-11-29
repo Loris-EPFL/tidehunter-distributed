@@ -97,6 +97,65 @@ REVIEWED_CONTRACT_SPEC = {
 # F2b keeps the intermediate value sizes without the owner RPC arms.
 REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_sizes': [512, 4096]}
 
+# Five-owner pairing matrix. The 30 Tidehunter cells the old GCP matrix ran at
+# the synchronous tier, each repeated for the native tier (60), plus the
+# cache-on read families at the native tier (16): 76 cells in one four-hour
+# window. `legacy_case_ids` keeps the old matrix numbers traceable; the digest
+# below binds the exact cell order, ids and fields.
+TWO_TIER_CELLS = 76
+TWO_TIER_WINDOW_HOURS = 4
+TWO_TIER_CELL_MINUTES = 2.2
+TWO_TIER_FLEET_MINUTES = 45
+TWO_TIER_SPEC = {
+    'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
+    'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],
+    'backends': ['tidehunter_nvme_rdma'], 'keys': 4096,
+    'native_durability_cohort': False,
+    'max_cases': TWO_TIER_CELLS, 'offered_rates': [1000, 10000, 50000],
+    'offered_seconds': 8, 'case_deadline_seconds': 600,
+    'hard_deadline_seconds': FLEET_SECONDS, 'export_reserve_seconds': 900,
+    'tiers': ['synchronous', 'native'],
+    'cohorts': ['primary_rf1', 'cold_os_cache'],
+    'cache': ['off', 'on'], 'cache_on_tiers': ['native'],
+    'client_shards': 1, 'oracle_presence': 'legacy',
+    'legacy_case_ids': {
+        'prefix': '5o-',
+        'numbers': {
+            'tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-r0': 284,
+            'tidehunter_nvme_rdma-8192-read-many32-primary_rf1-r0': 286,
+            'tidehunter_nvme_rdma-1024-offered-50000-primary_rf1-r0': 288,
+            'tidehunter_nvme_rdma-65536-point-mixed-primary_rf1-r0': 290,
+            'tidehunter_nvme_rdma-65536-write-concurrent-primary_rf1-r0': 292,
+            'tidehunter_nvme_rdma-1024-read-many32-primary_rf1-r0': 294,
+            'tidehunter_nvme_rdma-64-point-mixed-primary_rf1-r0': 296,
+            'tidehunter_nvme_rdma-8192-write-concurrent-primary_rf1-r0': 298,
+            'tidehunter_nvme_rdma-65536-write-batch32-primary_rf1-r0': 300,
+            'tidehunter_nvme_rdma-8192-point-mixed-primary_rf1-r0': 302,
+            'tidehunter_nvme_rdma-256-point-mixed-primary_rf1-r0': 304,
+            'tidehunter_nvme_rdma-256-read-concurrent-primary_rf1-r0': 306,
+            'tidehunter_nvme_rdma-256-write-batch32-primary_rf1-r0': 308,
+            'tidehunter_nvme_rdma-1024-point-mixed-primary_rf1-r0': 310,
+            'tidehunter_nvme_rdma-65536-read-many32-primary_rf1-r0': 312,
+            'tidehunter_nvme_rdma-64-write-concurrent-primary_rf1-r0': 314,
+            'tidehunter_nvme_rdma-256-write-concurrent-primary_rf1-r0': 316,
+            'tidehunter_nvme_rdma-256-read-many32-primary_rf1-r0': 318,
+            'tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-r0': 320,
+            'tidehunter_nvme_rdma-1024-offered-10000-primary_rf1-r0': 322,
+            'tidehunter_nvme_rdma-64-write-batch32-primary_rf1-r0': 324,
+            'tidehunter_nvme_rdma-8192-write-batch32-primary_rf1-r0': 326,
+            'tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-r0': 328,
+            'tidehunter_nvme_rdma-1024-write-batch32-primary_rf1-r0': 330,
+            'tidehunter_nvme_rdma-1024-zipf-read-primary_rf1-r0': 332,
+            'tidehunter_nvme_rdma-64-read-concurrent-primary_rf1-r0': 334,
+            'tidehunter_nvme_rdma-64-read-many32-primary_rf1-r0': 336,
+            'tidehunter_nvme_rdma-1024-offered-1000-primary_rf1-r0': 338,
+            'tidehunter_nvme_rdma-1024-write-concurrent-primary_rf1-r0': 340,
+            'tidehunter_nvme_rdma-65536-cold-os-large-cold_os_cache-r0': 348,
+        },
+    },
+}
+TWO_TIER_MATRIX_SHA256 = 'fc4f6988207b4dd061aa3105c801f727d3c34b05e1c384619478fe7822a6f2b8'
+
 # Matrix digests bind the exact reviewed job order and content.
 FOCUSED_MATRIX_SHA256 = {
     'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
@@ -332,6 +391,38 @@ def reservation_quote(spec, machine, seconds=None):
     return duration, compute, ceiling
 
 
+CAMPAIGN_CAP_WATCH_STOP_USD = 495.0
+
+
+def admit_campaign_cap(ceiling_cents, *, value=None,
+                       watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD):
+    """Refuse a fleet whose ceiling crosses the campaign cap or the watch stop.
+
+    `reserve` compares the run against the weekly limit only, and `budget.json`
+    `campaign.spent_usd` is read by `gcp_budget.admit_campaign`, which the
+    manual path never calls. This gate is the only place the campaign cap and
+    the watch stop are enforced. `value` is the parsed budget document; the
+    reviewed file next to this module is read when it is absent.
+    """
+    if type(ceiling_cents) is not int or ceiling_cents <= 0:
+        raise ValueError('a campaign ceiling must be a positive integer')
+    if type(watch_stop_usd) not in (int, float) or watch_stop_usd < 0:
+        raise ValueError('watch_stop_usd must be a nonnegative USD amount')
+    campaign = gcp_budget._campaign(value if value is not None else gcp_budget.load())
+    spent = gcp_budget._cents(campaign['spent_usd'])
+    cap = gcp_budget._cents(campaign['cap_usd'])
+    stop = gcp_budget._cents(watch_stop_usd)
+    limit = min(cap, stop)
+    total = spent + ceiling_cents
+    if total > limit:
+        raise ValueError(
+            f'campaign cap: ${spent / 100:.2f} spent + ${ceiling_cents / 100:.2f} '
+            f'fleet ceiling exceeds ${limit / 100:.2f} '
+            f'(cap ${cap / 100:.2f}, watch stop ${stop / 100:.2f})')
+    return {'spent_cents': spent, 'ceiling_cents': ceiling_cents, 'total_cents': total,
+            'cap_cents': cap, 'watch_stop_cents': stop, 'limit_cents': limit}
+
+
 def reviewed_window_spec(spec):
     """Normalize only the reviewed reservation window, not the workload."""
     if not isinstance(spec, dict):
@@ -409,8 +500,12 @@ def _reviewed_jobs(spec):
             spec = {key: value for key, value in spec.items() if key != 'machine_type'}
     if isinstance(spec, dict) and any(_json(spec) == _json(reviewed)
                                      for reviewed in (REVIEWED_SPEC, REVIEWED_CONTRACT_SPEC,
-                                                      REVIEWED_CONTRACT_MID_SPEC)):
-        return workflow_input.cloud_campaign.make_matrix({k: v for k, v in spec.items() if k != 'suite'})
+                                                      REVIEWED_CONTRACT_MID_SPEC, TWO_TIER_SPEC)):
+        jobs = workflow_input.cloud_campaign.make_matrix({k: v for k, v in spec.items() if k != 'suite'})
+        if (_json(spec) == _json(TWO_TIER_SPEC)
+                and (len(jobs) != TWO_TIER_CELLS or _digest(_json(jobs)) != TWO_TIER_MATRIX_SHA256)):
+            raise ValueError('five-owner matrix differs from the reviewed specification')
+        return jobs
     reviewed = REVIEWED_SPECS.get(spec.get('selection')) if isinstance(spec, dict) else None
     if isinstance(spec, dict) and spec.get('selection') in ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5'):
         reviewed = m3_spec(spec.get('owner_hosts'))
@@ -446,7 +541,8 @@ def expected_case_count(spec):
     not the selection's full job_count."""
     if spec.get('mode') == 'focused':
         return len(_reviewed_jobs(spec))
-    return len(workflow_input.cloud_campaign.make_matrix({k: v for k, v in spec.items() if k != 'suite'}))
+    return len(workflow_input.cloud_campaign.make_matrix(
+        {k: v for k, v in reviewed_window_spec(spec).items() if k != 'suite'}))
 
 
 def _check_config(config, spec, surcharge_cents):
@@ -465,9 +561,48 @@ def _check_config(config, spec, surcharge_cents):
     machine = config.get('machine_type', 'z4m-highmem-16')
     if machine != spec.get('machine_type', 'z4m-highmem-16'):
         raise ValueError('machine type differs from reviewed specification')
+    if (spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']
+            and reservation_seconds(spec) != TWO_TIER_WINDOW_HOURS * 3600):
+        raise ValueError('five-owner matrix requires the reviewed four-hour window')
     _, compute, ceiling = reservation_quote(spec, machine)
     if type(surcharge_cents) is not int or not 0 <= surcharge_cents <= ceiling - compute:
         raise ValueError('non-compute quote exceeds the selected fleet ceiling')
+
+
+def two_tier_spec():
+    """The submitted five-owner specification: the reviewed matrix plus its window."""
+    return {**copy.deepcopy(TWO_TIER_SPEC), 'reservation_hours': TWO_TIER_WINDOW_HOURS}
+
+
+def dry_run(spec=None, *, machine='z4m-highmem-16'):
+    """Plan the reviewed matrix without any cloud client, allocation or write."""
+    submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
+    jobs = _reviewed_jobs(submitted)
+    duration, compute, ceiling = reservation_quote(submitted, machine)
+    if duration != TWO_TIER_WINDOW_HOURS * 3600:
+        raise ValueError('reviewed reservation window changed')
+    minutes = round(len(jobs) * TWO_TIER_CELL_MINUTES + TWO_TIER_FLEET_MINUTES, 1)
+    if minutes > duration / 60:
+        raise ValueError('reviewed cell count does not fit the reservation window')
+    return {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
+            'spec_sha256': _digest(_json(submitted)),
+            'matrix_sha256': _digest(_json(jobs)),
+            'reservation_hours': duration / 3600, 'reservation_seconds': duration,
+            'compute_cents': compute, 'ceiling_cents': ceiling,
+            'modeled_minutes': minutes, 'campaign': admit_campaign_cap(ceiling)}
+
+
+def main(argv=None):
+    """Operator entry: the reviewed matrix plan, never a cloud call."""
+    import argparse
+    parser = argparse.ArgumentParser(description='Check the reviewed five-owner matrix.')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='print the reviewed cells, window and ceiling')
+    args = parser.parse_args(argv)
+    if not args.dry_run:
+        parser.error('the manual campaign only offers an offline --dry-run plan here')
+    print(json.dumps(dry_run(), indent=2, sort_keys=True))
+    return 0
 
 
 def _check_snapshot(source, revision):
@@ -1451,7 +1586,8 @@ async def _finish_campaign(config, parent, path, store, execute, output, error):
 async def run(config, *, package_dir, revision, spec, wheels, base_image,
               base_image_id, rdma_device, output, execute, artifacts=None,
               surcharge_cents, preflight_api=None, ledger_path=None,
-              resume=False, qualification_only=False):
+              resume=False, qualification_only=False,
+              watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD):
     """Run one reviewed campaign; never creates a replacement on failure.
 
     ``execute`` is an async callback accepting gcloud argv without ``gcloud``.
@@ -1474,6 +1610,9 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     duration, compute, ceiling = reservation_quote(
         spec, config['machine_type'],
         seconds=QUALIFICATION_SECONDS if qualification_only else None)
+    # Campaign cap and watch stop, before any output directory, lease or
+    # reservation exists; the wrapper refuses earlier with the same function.
+    admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd)
     weekly_limit = json.loads(Path(__file__).with_name('budget.json').read_text()).get('weekly_limit_cents')
     if type(weekly_limit) is not int or weekly_limit <= 0:
         raise ValueError('budget.json requires a positive integer weekly_limit_cents')
@@ -1686,3 +1825,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             'observer_qualification': observer_qualification,
             'image_qualification': reference, 'terminal': result,
             'qualification_only': qualification_only}
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
