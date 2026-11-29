@@ -224,6 +224,27 @@ impl Case {
     fn coalesced(&self) -> u64 {
         self.reads.state.coalesced_members.load(Ordering::Relaxed)
     }
+
+    fn pooled_decodes(&self) -> u64 {
+        self.reads
+            .state
+            .diagnostics
+            .decode_pool_batches
+            .load(Ordering::Relaxed)
+    }
+
+    fn inline_decodes(&self) -> u64 {
+        self.reads
+            .state
+            .diagnostics
+            .decode_inline_batches
+            .load(Ordering::Relaxed)
+    }
+
+    /// Members the long-request hash index coalesced; zero proves the scan ran.
+    fn indexed_coalesced(&self) -> usize {
+        self.reads.state.flights[0].lock().indexed_coalesced
+    }
 }
 
 impl Drop for Case {
@@ -452,7 +473,7 @@ fn coalesced_submissions_share_one_flight() {
     assert_eq!(first.finish_member().unwrap(), case.frames[0]);
     assert_eq!(second.finish_member().unwrap(), case.frames[0]);
     assert_eq!(
-        case.reads.state.retained.lock().0,
+        case.reads.state.retained_requests(),
         0,
         "both callers released their credits"
     );
@@ -759,8 +780,8 @@ fn an_inline_read_i_o_deadline_must_stay_typed_and_retryable() {
 fn a_submission_time_timeout_is_retried_within_the_call_deadline() {
     let case = Case::new(1);
     {
-        let lanes = case.reads.lanes.read();
-        let mut driver = lanes[0][0].driver.lock();
+        let lanes = case.reads.lanes[0].read();
+        let mut driver = lanes[0].driver.lock();
         driver
             .live_cache
             .as_mut()
@@ -1025,4 +1046,200 @@ fn a_coalesced_page_does_not_join_an_inline_controller_decline() {
         vec![Some(case.values[0].clone()), Some(case.values[0].clone())],
         "the page reads the member twice through the lane"
     );
+}
+
+/// A page at or above the decode threshold decodes on the fixed pool, and its
+/// values land in caller slot order.
+#[test]
+fn a_large_page_decodes_on_the_pool_in_slot_order() {
+    let case = Case::new(8);
+    let rows: Vec<(Bytes, VersionPosition)> = case
+        .positions
+        .iter()
+        .map(|position| (case.key.clone(), *position))
+        .collect();
+    let values = case
+        .reader
+        .read_many(KeySpace(0), &rows)
+        .expect("the page reads");
+    let expected: Vec<Option<Bytes>> = case.values.iter().cloned().map(Some).collect();
+    assert_eq!(
+        values, expected,
+        "values land in their caller slots, not in completion order"
+    );
+    assert_eq!(
+        case.pooled_decodes(),
+        1,
+        "an eight-member page takes the decode pool"
+    );
+    assert_eq!(
+        case.inline_decodes(),
+        0,
+        "a pooled page must not decode inline as well"
+    );
+}
+
+/// A page below both decode thresholds decodes on the caller: no handoff is
+/// added where it cannot pay for itself.
+#[test]
+fn a_small_page_decodes_inline_on_the_caller() {
+    let case = Case::new(3);
+    let rows: Vec<(Bytes, VersionPosition)> = case
+        .positions
+        .iter()
+        .map(|position| (case.key.clone(), *position))
+        .collect();
+    let values = case
+        .reader
+        .read_many(KeySpace(0), &rows)
+        .expect("the small page reads");
+    let expected: Vec<Option<Bytes>> = case.values.iter().cloned().map(Some).collect();
+    assert_eq!(values, expected, "the small page answers every slot");
+    assert_eq!(
+        case.inline_decodes(),
+        1,
+        "a small page decodes on the caller"
+    );
+    assert_eq!(
+        case.pooled_decodes(),
+        0,
+        "a small page must not take the decode pool"
+    );
+}
+
+/// A point read never takes the decode pool: it is not a batch and decodes on
+/// the caller.
+#[test]
+fn a_point_read_never_uses_the_decode_pool() {
+    let case = Case::new(1);
+    let value = case
+        .reader
+        .read(KeySpace(0), &case.key, case.positions[0])
+        .expect("the point read succeeds")
+        .expect("the member is a put");
+    assert_eq!(value, case.values[0], "the point read returns the value");
+    assert_eq!(
+        case.pooled_decodes(),
+        0,
+        "a point read is not a decode batch"
+    );
+    assert_eq!(
+        case.inline_decodes(),
+        0,
+        "a point read is not a decode batch either"
+    );
+}
+
+/// A pooled page names the member whose frame fails, and fails only that read:
+/// the error carries the corrupted slot's position.
+#[test]
+fn a_pooled_page_names_the_member_that_fails() {
+    let case = Case::new(8);
+    let mut rows: Vec<(Bytes, VersionPosition)> = case
+        .positions
+        .iter()
+        .map(|position| (case.key.clone(), *position))
+        .collect();
+    let corrupt = 5;
+    let position = rows[corrupt].1;
+    rows[corrupt].1.payload_crc ^= 0xFFFF_FFFF;
+    let failures = case.reader.decode_failure_count();
+    let error = case
+        .reader
+        .read_many(KeySpace(0), &rows)
+        .expect_err("a corrupted member fails the page");
+    assert!(
+        error.message().contains(&format!(
+            "version {}:{}",
+            position.batch.epoch, position.batch.sequence
+        )),
+        "the error names the corrupted slot's position: {error}"
+    );
+    assert_eq!(
+        case.reader.decode_failure_count() - failures,
+        1,
+        "one member check failed"
+    );
+    assert_eq!(
+        case.pooled_decodes(),
+        1,
+        "the failing page still decoded on the pool"
+    );
+}
+
+/// A 256-member request whose positions repeat coalesces onto one flight
+/// member per distinct position: one owner read per position and every slot
+/// answered in request order. 256 members is above the scan threshold, so the
+/// preallocated hash index does the coalescing.
+#[test]
+fn a_duplicate_heavy_page_coalesces_to_one_member_per_position() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    let members = 256;
+    let distinct = case.positions.len();
+    let positions: Vec<VersionPosition> = (0..members)
+        .map(|index| case.positions[index % distinct])
+        .collect();
+    let request = case
+        .reads
+        .submit_positions(0, &positions, None)
+        .expect("the page is admitted");
+    assert_eq!(
+        case.coalesced(),
+        (members - distinct) as u64,
+        "every duplicate joined its distinct position"
+    );
+    assert_eq!(
+        case.indexed_coalesced(),
+        members,
+        "a request above the threshold coalesces through the hash index"
+    );
+    drop(parked);
+    let frames = request.finish().expect("the page completes");
+    assert_eq!(frames.len(), members, "one frame per request slot");
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            frame,
+            &case.frames[index % distinct],
+            "slot {index} answers from its own distinct position"
+        );
+    }
+}
+
+/// A short duplicate request coalesces with the scan of its distinct prefix,
+/// not the hash index: one flight member per distinct position and every slot
+/// answered in request order.
+#[test]
+fn a_short_duplicate_page_coalesces_by_scanning_its_distinct_prefix() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    let members = 26;
+    let distinct = case.positions.len();
+    let positions: Vec<VersionPosition> = (0..members)
+        .map(|index| case.positions[index % distinct])
+        .collect();
+    let request = case
+        .reads
+        .submit_positions(0, &positions, None)
+        .expect("the short page is admitted");
+    assert_eq!(
+        case.coalesced(),
+        (members - distinct) as u64,
+        "every duplicate joined its distinct position"
+    );
+    assert_eq!(
+        case.indexed_coalesced(),
+        0,
+        "a request at or below the threshold scans, it does not hash"
+    );
+    drop(parked);
+    let frames = request.finish().expect("the page completes");
+    assert_eq!(frames.len(), members, "one frame per request slot");
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            frame,
+            &case.frames[index % distinct],
+            "slot {index} answers from its own distinct position"
+        );
+    }
 }

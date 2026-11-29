@@ -10,6 +10,7 @@
 
 use super::super::LocalDbError;
 use super::core::WriteCore;
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use std::time::Instant;
 
 impl WriteCore {
@@ -17,7 +18,7 @@ impl WriteCore {
     /// Holds only the publisher mutex, which `floor_changed` releases while
     /// waiting; point admission never waits here.
     pub(super) fn wait_range_barrier(&self, deadline: Instant) -> Result<(), LocalDbError> {
-        let mut publisher = self.publisher.lock();
+        let (mut publisher, mut charge) = self.publisher_lock_parking(PublisherLockClass::Other);
         while publisher.range_barrier.is_some() {
             self.ensure_writable()?;
             if Instant::now() >= deadline {
@@ -25,7 +26,7 @@ impl WriteCore {
                     "DropCells deadline expired while an earlier range held the publication barrier",
                 ));
             }
-            self.floor_changed.wait_until(&mut publisher, deadline);
+            charge.wait_until(&mut publisher, &self.floor_changed, deadline);
         }
         Ok(())
     }
@@ -40,7 +41,7 @@ impl WriteCore {
         sequence: u64,
         deadline: Instant,
     ) -> Result<(), LocalDbError> {
-        let mut publisher = self.publisher.lock();
+        let (mut publisher, mut charge) = self.publisher_lock_parking(PublisherLockClass::Other);
         loop {
             self.ensure_healthy()?;
             if publisher.published_next == sequence {
@@ -56,7 +57,7 @@ impl WriteCore {
                     "DropCells deadline expired before its lower prefix resolved",
                 ));
             }
-            self.floor_changed.wait_until(&mut publisher, deadline);
+            charge.wait_until(&mut publisher, &self.floor_changed, deadline);
         }
     }
 }

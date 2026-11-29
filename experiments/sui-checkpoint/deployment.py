@@ -1,6 +1,7 @@
 """Exact per-database RF1 deployment, using the engine's existing node YAML protocol."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import uuid
@@ -10,6 +11,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from resident_config import (resident_read_config, validate_destination_total,
                              software_fabric_environment)
+from read_allowance import coordinator_read_allowance_bytes
 from portable_transport import (validate_transport, select_transports,
                                 is_trusted, is_software, is_fabric)
 
@@ -31,6 +33,10 @@ LIVE_TARGET_STRIDE = 2
 MAX_DATABASES_PER_PARTITION = LIVE_TARGET_SLOTS // LIVE_TARGET_STRIDE
 POOL_FIELDS = ('public_port_base', 'public_service_base',
                'commissioning_port_base', 'commissioning_service_base')
+# The prepared coordinator pins its lanes, so the read budget below is the
+# engine's charge for these lanes and not a host-dependent automatic count.
+COORDINATOR_READ_LANES = 2
+COORDINATOR_MAX_INFLIGHT_REQUESTS = 32
 LABEL_TRANSPORTS = {
     'tcp': {'kind': 'tcp'},
     'tcp-trusted': {'kind': 'tcp-trusted'},
@@ -40,6 +46,14 @@ LABEL_TRANSPORTS = {
     'fabric-tcp': {'kind': 'ofi', 'fabric': {'backend': 'software-tcp'}, 'security': 'mutual-tls'},
     'fabric-tcp-native': {'kind': 'ofi', 'fabric': {'backend': 'software-tcp'}, 'security': 'trusted'},
 }
+
+
+def coordinator_cpus():
+    """The coordinator host's own parallelism, the engine's lane-rule input."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
 
 
 def canonical_transport(value):
@@ -323,16 +337,26 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         write_frame = (storage['group_limits']['max_encoded_bytes'] + 8 + 4095) & ~4095
         recovery_bytes = 2 * (storage['batch_limits']['max_encoded_bytes'] + 8) + 3 * 4095
         live_bytes = (max(write_frame + 4095, recovery_bytes) + 4095) & ~4095
+        # The engine refuses a lane count that does not fit the allowance, so
+        # budget the allowance from the harness's one formula with this
+        # document's own ring size: lanes x owners x grants x rings x live_bytes
+        # plus the cache and the pending window.
+        read_allowance = coordinator_read_allowance_bytes(
+            owners=owners, read_lanes=COORDINATOR_READ_LANES,
+            coordinator_cpus=coordinator_cpus(),
+            requests=COORDINATOR_MAX_INFLIGHT_REQUESTS,
+            poll_queues=live['queue_geometry']['poll_queues'],
+            cache_bytes=coordinator_cache, ring_bytes=live_bytes)
         databases[namespace] = dict(storage=storage, endpoints=endpoints, tls=client_tls,
             timeout=dict(secs=30, nanos=0), max_admitted_batches=storage['max_batches_per_partition'],
             max_pending_batches=128, max_pending_bytes=128*MIB, pipelined_writes=True,
             write_profile_limit=write_profile_limit,
             read_cache_bytes=coordinator_cache,
-            read_memory_allowance_bytes=128*MIB+2*coordinator_cache,
-            read_lanes=2, max_pending_reads=256, max_pending_read_bytes=64*MIB,
+            read_memory_allowance_bytes=read_allowance,
+            read_lanes=COORDINATOR_READ_LANES, max_pending_reads=256, max_pending_read_bytes=64*MIB,
             live_nvme=dict(host_nqn=live['host_nqn'], host_id=live['host_id'],
                 owner_identities=owner_identities,
-                max_inflight_requests=32, max_inflight_bytes=live_bytes,
+                max_inflight_requests=COORDINATOR_MAX_INFLIGHT_REQUESTS, max_inflight_bytes=live_bytes,
                 connect_timeout_ms=30000, io_timeout_ms=30000,
                 leased_durability=tier, inline_reads=True,
                 queue_geometry=live['queue_geometry']))

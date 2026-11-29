@@ -2,6 +2,7 @@ use super::super::stream_positions;
 use super::super::{CompleteBatch, DurableBatch, LocalDbError, Mutation, WriteTimelineStage};
 use super::core::WriteCore;
 use super::sequencer::{Resolution, SlotPublication};
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::types::{BatchVersion, MutationVersion, PhysicalValueAddress};
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -223,7 +224,7 @@ impl WriteCore {
         aborted: Option<(AbortedAllocation, LocalDbError)>,
     ) -> Result<(), LocalDbError> {
         let mut published = SmallVec::<[Published; 4]>::new();
-        let mut publisher = self.publisher.lock();
+        let mut publisher = self.publisher_lock(PublisherLockClass::Publication);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.ensure_healthy()?;
             if let Some((allocation, error)) = &aborted {

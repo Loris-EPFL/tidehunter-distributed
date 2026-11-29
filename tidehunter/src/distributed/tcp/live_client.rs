@@ -102,6 +102,14 @@ fn default_inline_reads() -> bool {
 const RESUME_RETAIN_WINDOWS: usize = 2;
 /// Hard cap on retained frame bytes per owner worker.
 const RESUME_RETAIN_CAP: usize = 64 * 1024 * 1024;
+/// Frames one asynchronous adoption request coalesces before submission. One
+/// owner round validates and publishes this many, so the request and the round
+/// have the same bound.
+const ADOPTION_COALESCE_FRAMES: usize = crate::distributed::storage::ADOPTION_ROUND_FRAMES;
+/// Bytes one asynchronous adoption request coalesces before submission. Seals,
+/// fences, closes and checkpoints adopt synchronously (`adopt_leased_sync`), so
+/// a lifecycle event never waits for this threshold.
+const ADOPTION_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
 
 impl LiveClientConfig {
     /// Physical frame threshold selected from the F6b large/small-frame crossover.
@@ -384,6 +392,16 @@ pub(super) struct LeasedWriter {
     receipt_config: Option<super::PartitionConfig>,
     pending: Option<PendingAdoption>,
     pending_started: Option<Instant>,
+    /// First asynchronous adoption submission that found the control slot
+    /// busy. Cleared by the successful submit that records the wait, and by a
+    /// synchronous settle that closes the extent itself.
+    pending_intent: Option<Instant>,
+    /// A retained-frame deferral asked the next adoption to flush the written
+    /// prefix. Retained frames free only on adoption, and a legal frame above
+    /// the remaining retention budget would otherwise defer forever below the
+    /// coalescing trigger. Cleared by the submission that serves it, or when no
+    /// written prefix is unadopted.
+    flush_requested: bool,
     /// Two deques, allocated at configuration and recycled after validated close.
     prefix_buffers: [std::collections::VecDeque<LeasedPrefix>; 2],
     flights: std::collections::VecDeque<LeasedFlight>,
@@ -500,6 +518,10 @@ pub(super) struct LeasedWriter {
     corrupt_next_digest: bool,
     #[cfg(test)]
     invalidate_adoption_token: bool,
+    /// A test may pin the periodic coalescing trigger to one frame, so tests of
+    /// the harvest, failure and close machinery keep one request per frame.
+    #[cfg(test)]
+    adoption_coalesce_frames: Option<usize>,
     #[cfg(test)]
     drain_pause: Option<WriteDrainPause>,
     #[cfg(test)]
@@ -830,6 +852,24 @@ impl LeasedWriter {
 }
 
 impl ExtentState {
+    /// Completed writes past the frontier of the last adoption request: the
+    /// frames a coalesced request would cover and the bytes from that frontier
+    /// to the written end. Frames still owing a receipt are not counted; they
+    /// lie beyond `written_end` and the owner cannot adopt them yet.
+    fn adoption_backlog(&self) -> (usize, u64) {
+        let frames = self
+            .prefixes
+            .iter()
+            .rev()
+            .take_while(|prefix| prefix.end > self.declared_through)
+            .filter(|prefix| prefix.end <= self.written_end)
+            .count();
+        (
+            frames,
+            self.written_end.saturating_sub(self.declared_through),
+        )
+    }
+
     fn validate_adoption(
         &mut self,
         pending: PendingAdoption,
@@ -919,7 +959,7 @@ impl super::Client {
         }
         self.live_leased.install(leased, &self.expected);
         if self.lease_ahead() {
-            self.submit_leased_adoption()?;
+            self.submit_leased_adoption(true)?;
         }
         Ok(())
     }
@@ -1095,29 +1135,45 @@ impl super::Client {
 
     /// Called after delivering the frame receipts. A busy control slot is not an
     /// error: the next pass submits the accumulated prefix when it becomes free.
-    pub(crate) fn submit_leased_adoption(&mut self) -> Result<(), super::TcpError> {
+    /// `flush` submits the whole written prefix now; a lifecycle event (seal,
+    /// fence, close, checkpoint) uses it so adoption never lags that event, and
+    /// a retained-frame deferral sets [`LeasedWriter::flush_requested`] to ask
+    /// for the same. The periodic write path passes `false` and coalesces a
+    /// bounded prefix.
+    pub(crate) fn submit_leased_adoption(&mut self, flush: bool) -> Result<(), super::TcpError> {
         self.ensure_leased_healthy()?;
-        if self.live_leased.pending.is_some() {
-            return Ok(());
-        }
-        let (target, extent, close) = if let Some(closing) = &self.live_leased.closing {
-            (PendingTarget::Closing, closing, true)
-        } else if let Some(current) = &self.live_leased.current {
-            if self.lease_ahead() && self.live_leased.next.is_none() {
-                (PendingTarget::Prelease, current, false)
-            } else if current.written_end > current.declared_through {
-                (PendingTarget::Current, current, false)
-            } else {
-                return Ok(());
-            }
-        } else {
+        let Some(target) = self.adoption_target(flush) else {
+            // Nothing is unadopted, so a queued intent and a flush request are
+            // stale: the retained prefix that could block a frame is gone.
+            self.live_leased.pending_intent = None;
+            self.live_leased.flush_requested = false;
             return Ok(());
         };
+        if self.live_leased.pending.is_some() {
+            // Adoption work is ready but the previous round still owns the
+            // control slot: this request waits behind that owner round. A
+            // prelease is a lease request, not an adoption, and is not counted.
+            if target != PendingTarget::Prelease {
+                self.arm_adoption_intent();
+            }
+            return Ok(());
+        }
+        let extent = match target {
+            PendingTarget::Closing => self.live_leased.closing.as_ref(),
+            PendingTarget::Current | PendingTarget::Prelease => self.live_leased.current.as_ref(),
+        }
+        .ok_or_else(|| super::TcpError::new("adoption work without an extent"))?;
+        let close = target == PendingTarget::Closing;
         let (epoch, token, through) = (
             extent.lease.extent.segment.epoch,
             extent.lease.extent.token,
             extent.written_end,
         );
+        let frames = if target == PendingTarget::Current {
+            extent.adoption_backlog().0
+        } else {
+            0
+        };
         let result = if target == PendingTarget::Prelease {
             self.submit_prelease_live_extent(epoch, token)
         } else {
@@ -1127,6 +1183,15 @@ impl super::Client {
             Ok(true) => {
                 #[cfg(test)]
                 crate::failpoints::write_model::adoption(target != PendingTarget::Prelease, true);
+                let intent = self.live_leased.pending_intent.take();
+                if let (Some(intent), Some(counters)) = (intent, &self.live_counters) {
+                    counters.record_adoption_queue_wait(super::elapsed_ns(intent));
+                }
+                if target != PendingTarget::Prelease {
+                    // The submitted frontier covers the retained frames the
+                    // deferral asked about; a later deferral asks again.
+                    self.live_leased.flush_requested = false;
+                }
                 self.live_leased.pending_started = Some(Instant::now());
                 self.live_leased.pending = Some(PendingAdoption {
                     through,
@@ -1148,14 +1213,79 @@ impl super::Client {
                     if target != PendingTarget::Prelease {
                         counters.record_adoption(false);
                     }
+                    if frames != 0 {
+                        counters.record_adoption_frontier(frames);
+                    }
                 }
                 Ok(())
             }
-            Ok(false) => Ok(()),
+            Ok(false) => {
+                // The exclusive control slot is busy. Keep one intent per
+                // adoption request, so the wait starts at the first refusal.
+                if target != PendingTarget::Prelease {
+                    self.arm_adoption_intent();
+                }
+                Ok(())
+            }
             Err(error) => {
+                self.live_leased.pending_intent = None;
                 self.live_write_failed = true;
                 Err(error)
             }
+        }
+    }
+
+    /// The adoption this writer owes now: a closing extent first, then frames
+    /// written past the declared frontier. `None` when nothing is unadopted, so
+    /// an armed queue-wait intent is stale. A periodic request waits for
+    /// `ADOPTION_COALESCE_FRAMES` frames or `ADOPTION_COALESCE_BYTES` bytes;
+    /// `flush` drops that threshold for a lifecycle event, and a retained-frame
+    /// deferral asks for the same flush so it can never wait forever.
+    fn adoption_target(&self, flush: bool) -> Option<PendingTarget> {
+        if self.live_leased.closing.is_some() {
+            return Some(PendingTarget::Closing);
+        }
+        let current = self.live_leased.current.as_ref()?;
+        if self.lease_ahead() && self.live_leased.next.is_none() {
+            return Some(PendingTarget::Prelease);
+        }
+        let (frames, bytes) = current.adoption_backlog();
+        if bytes == 0 {
+            return None;
+        }
+        // Retained frames free only on adoption, and a full retention budget
+        // defers submission, so the byte trigger stays below that budget: half
+        // of it leaves one window admissible while the adoption runs.
+        let byte_trigger = if self.resume_writes {
+            ADOPTION_COALESCE_BYTES.min((self.resume_retain_bytes() / 2) as u64)
+        } else {
+            ADOPTION_COALESCE_BYTES
+        };
+        (flush
+            || self.live_leased.flush_requested
+            || frames >= self.adoption_coalesce_frames()
+            || bytes >= byte_trigger)
+            .then_some(PendingTarget::Current)
+    }
+
+    /// Frames a periodic adoption request waits for. Test builds may pin it.
+    fn adoption_coalesce_frames(&self) -> usize {
+        #[cfg(test)]
+        if let Some(frames) = self.live_leased.adoption_coalesce_frames {
+            return frames;
+        }
+        ADOPTION_COALESCE_FRAMES
+    }
+
+    /// Starts the queue wait of one adoption request at its first refusal,
+    /// whether the refusal came from an in-flight round or a busy control slot.
+    fn arm_adoption_intent(&mut self) {
+        if self.live_leased.pending_intent.is_some() {
+            return;
+        }
+        self.live_leased.pending_intent = Some(Instant::now());
+        if let Some(counters) = &self.live_counters {
+            counters.record_adoption_queue_deferral();
         }
     }
 
@@ -1177,7 +1307,7 @@ impl super::Client {
         while self.live_leased.closing.is_some()
             || (require_next && self.live_leased.next.is_none())
         {
-            self.submit_leased_adoption()?;
+            self.submit_leased_adoption(true)?;
             self.progress_session()?;
             self.harvest_leased_adoption()?;
             if self.live_leased.closing.is_some()
@@ -1268,6 +1398,8 @@ impl super::Client {
                 1,
             );
         }
+        // The settle owns the control slot: a queued adoption intent is moot.
+        self.live_leased.pending_intent = None;
         result
     }
 
@@ -1276,11 +1408,46 @@ impl super::Client {
         released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
+        self.close_leased_extent_inner(released, timeline, false)
+    }
+
+    /// The close of a checkpoint or lifecycle control request. It records how
+    /// long the request waited for a pending asynchronous adoption, so a control
+    /// stall can be attributed to adoption instead of to its own work.
+    pub(crate) fn close_leased_extent_for_control(
+        &mut self,
+        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
+    ) -> Result<(), super::TcpError> {
+        self.close_leased_extent_inner(released, timeline, true)
+    }
+
+    fn close_leased_extent_inner(
+        &mut self,
+        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
+        control_wait: bool,
+    ) -> Result<(), super::TcpError> {
+        // One measurement per close: the first pass stamps it, so a resumed
+        // second pass counts nothing rather than the wait twice.
+        let mut adoption_wait = None;
+        let mut counted = false;
         let result = self.leased_step(BreakKind::Session, |client| {
             client.ensure_leased_healthy()?;
             client.drain_leased_flights(released, timeline)?;
+            if control_wait
+                && !counted
+                && (client.live_leased.pending.is_some() || client.live_leased.closing.is_some())
+            {
+                adoption_wait = Some(Instant::now());
+                counted = true;
+            }
+            let adoption_wait = adoption_wait.take();
             client.wait_closing_extent(false)?;
             client.wait_leased_adoption()?;
+            if let (Some(started), Some(counters)) = (adoption_wait, &client.live_counters) {
+                counters.record_control_adoption_wait(super::elapsed_ns(started));
+            }
             if client.live_leased.current.is_none() {
                 return Ok(());
             }
@@ -1293,6 +1460,8 @@ impl super::Client {
             }
             Ok(())
         });
+        // The close owns the control slot: a queued adoption intent is moot.
+        self.live_leased.pending_intent = None;
         if result.is_err() {
             self.live_write_failed = true;
         }
@@ -2461,8 +2630,9 @@ impl super::Client {
                 "leased frame exceeds queue, fragment or live frame budget",
             ));
         }
+        let retention_full = self.retention_full(frame_len);
         if self.live_leased.flights.len() == self.leased_write_window()
-            || self.retention_full(frame_len)
+            || retention_full
             || (!self.live_leased.flights.is_empty()
                 && (self
                     .live_writer
@@ -2473,6 +2643,13 @@ impl super::Client {
                             || current.prefixes.len() == 1024
                     })))
         {
+            if retention_full {
+                // Retained frames free only on adoption. A legal frame that no
+                // longer fits the retention budget must not wait for the
+                // coalescing trigger, which a small retained prefix never
+                // reaches: ask the next adoption submission to flush.
+                self.live_leased.flush_requested = true;
+            }
             return Ok(LeasedSubmit::Deferred(group.into_batches()));
         }
         // Deferred attempts do not consume timeline membership or group capacity.
@@ -2824,6 +3001,12 @@ impl super::Client {
         self.live_config.as_mut().unwrap().leased_write_window = Some(window);
         self.live_leased.flights.reserve(window);
         self.live_leased.completions.reserve(window);
+    }
+    /// Pin the periodic adoption trigger to one frame. Tests of the worker's
+    /// harvest, failure and close machinery then see one request per frame, as
+    /// before coalescing; the policy itself has its own test.
+    pub(crate) fn leased_test_coalesce_every_frame(&mut self) {
+        self.live_leased.adoption_coalesce_frames = Some(1);
     }
     pub(crate) fn leased_test_no_window(&mut self, max_inflight_requests: usize) {
         let mut config = self.live_config.clone().unwrap();

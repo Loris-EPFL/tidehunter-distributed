@@ -73,6 +73,24 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # W1 write resume: monotonic attempt, rewrite, frame and refusal counts
     # (fetch_add in live_metrics.rs), so they are measurement deltas too.
     "resume_attempts", "resume_rewrites", "resume_frames", "resume_refused",
+    # Publisher-lock stall split (wait, hold and acquisitions per caller class),
+    # the adoption request queue wait, the control wait behind an adoption and
+    # the readable wait. All are monotonic sums or counts in live_metrics.rs.
+    "publisher_publication_wait_ns", "publisher_publication_hold_ns",
+    "publisher_publication_acquisitions", "publisher_publication_contended",
+    "publisher_checkpoint_wait_ns", "publisher_checkpoint_hold_ns",
+    "publisher_checkpoint_acquisitions", "publisher_checkpoint_contended",
+    "publisher_control_wait_ns", "publisher_control_hold_ns",
+    "publisher_control_acquisitions", "publisher_control_contended",
+    "publisher_other_wait_ns", "publisher_other_hold_ns",
+    "publisher_other_acquisitions", "publisher_other_contended",
+    "adoption_queue_wait_ns",
+    "adoption_queue_wait_samples", "adoption_queue_deferrals",
+    # Adoption coalescing: frames carried by a submitted `through` frontier and
+    # the number of such requests (monotonic counts in live_metrics.rs).
+    "adoption_frontier_frames", "adoption_frontier_samples",
+    "control_adoption_waits", "control_adoption_wait_ns",
+    "wait_readable_ns", "wait_readable_samples",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes")
 LIVE_NVMEOF_EXTRA_STAGES = ("delivery", "controller_connect", "controller_disconnect", "leased_write",

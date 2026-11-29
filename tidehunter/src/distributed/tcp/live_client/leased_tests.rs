@@ -188,7 +188,7 @@ impl Fixture {
         tcp::tests::batch(&self.config, 1, sequence)
     }
 
-    fn big_batch(&self, sequence: u64) -> tcp::CompleteBatch {
+    pub(crate) fn big_batch(&self, sequence: u64) -> tcp::CompleteBatch {
         let original = self.batch(sequence);
         crate::distributed::codec::CompleteBatch::new(
             &crate::key_shape::KeyShape::from_yaml(&self.config.shape_yaml).unwrap(),
@@ -712,7 +712,7 @@ fn leased_refused_async_submission_records_no_timing() {
             .submit_control(&tcp::Request::Stats, deadline)
             .unwrap()
     );
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
     assert!(!client.leased_adoption_pending());
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(counts.adoption_async_exchanges, 0);
@@ -860,8 +860,8 @@ fn leased_async_timing_counts_only_validated_completion() {
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
-    client.submit_leased_adoption().unwrap();
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
+    client.submit_leased_adoption(true).unwrap();
     let submitted = fixture.metrics.snapshot().counts;
     assert_eq!(submitted.adoption_async_exchanges, 1);
     assert_eq!(submitted.adoption_async_samples, 0);
@@ -871,6 +871,43 @@ fn leased_async_timing_counts_only_validated_completion() {
     assert!(completed.adoption_async_ns > 0);
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
     assert_eq!(fixture.metrics.snapshot().counts.adoption_settle_samples, 0);
+}
+
+#[test]
+fn adoption_queued_behind_an_in_flight_round_records_its_wait() {
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer_without_ahead();
+    write(&mut client, &fixture.batch(0));
+    client.submit_leased_adoption(true).unwrap();
+    // A second batch lands while the first round is in flight: its adoption
+    // waits behind that round, not behind a busy control slot.
+    write(&mut client, &fixture.batch(1));
+    client.submit_leased_adoption(true).unwrap();
+    let queued = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        queued.adoption_async_exchanges, 1,
+        "one adoption round is in flight"
+    );
+    assert_eq!(
+        queued.adoption_queue_deferrals, 1,
+        "the queued request arms one intent"
+    );
+    assert_eq!(
+        queued.adoption_queue_wait_samples, 0,
+        "a queued request records its wait only when it submits"
+    );
+    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    client.submit_leased_adoption(true).unwrap();
+    let submitted = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        submitted.adoption_async_exchanges, 2,
+        "the queued request submits after the round completes"
+    );
+    assert_eq!(submitted.adoption_queue_wait_samples, 1);
+    assert!(
+        submitted.adoption_queue_wait_ns > 0,
+        "the queued request waited behind the round"
+    );
 }
 
 #[test]
@@ -1734,7 +1771,7 @@ fn leased_switch_harvests_delayed_adoption_before_replacing_extent() {
         .node
         .log_for_test(1)
         .pause_live(LivePausePoint::FrameProbe);
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
     // Shared cap for the pause-entry and skip-marker progress loops below.
     let deadline = Instant::now() + PROGRESS_CAP;
     loop {
@@ -1798,7 +1835,7 @@ fn control_timeline_captures_leased_requests_and_owner_position_phases() {
         .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &timeline, 2)
         .unwrap()[0];
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
     let through = first.appended().address().offset + u64::from(first.appended().address().len);
     client.checkpoint_position(1, 1, through).unwrap();
@@ -2603,4 +2640,236 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
             assert_eq!(owner_read(&fixture, &reference), batch.mutations());
         }
     }
+}
+
+#[test]
+fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wait() {
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1024 * 1024);
+    let mut client = fixture.writer_without_ahead();
+    write(&mut client, &fixture.batch(0));
+    // One frame is below both triggers: the periodic path sends no request.
+    client.submit_leased_adoption(false).unwrap();
+    assert!(
+        !client.leased_adoption_pending(),
+        "one frame must not pay a control round trip"
+    );
+    for sequence in 1..ADOPTION_COALESCE_FRAMES as u64 {
+        write(&mut client, &fixture.batch(sequence));
+    }
+    let written = client.live_leased.current.as_ref().unwrap().written_end;
+    assert_eq!(written, ADOPTION_COALESCE_FRAMES as u64 * 4096);
+    client.submit_leased_adoption(false).unwrap();
+    let pending = client
+        .live_leased
+        .pending
+        .expect("the frame trigger submits one request");
+    assert_eq!(
+        pending.through, written,
+        "one `through` frontier covers the whole prefix"
+    );
+    assert_eq!(pending.target, PendingTarget::Current);
+    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    assert!(!client.leased_adoption_pending());
+    assert_eq!(
+        client.live_leased.current.as_ref().unwrap().adopted.end,
+        written,
+        "the coalesced request adopts the prefix it named"
+    );
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.adoption_async_exchanges, 1,
+        "one request covers the coalesced frames"
+    );
+    assert_eq!(
+        counts.adoption_frontier_frames,
+        ADOPTION_COALESCE_FRAMES as u64
+    );
+    assert_eq!(counts.adoption_frontier_samples, 1);
+    // A lifecycle flush adopts a sub-threshold prefix at once: a checkpoint,
+    // seal or close must never wait for the frame trigger.
+    write(&mut client, &fixture.batch(ADOPTION_COALESCE_FRAMES as u64));
+    client.submit_leased_adoption(false).unwrap();
+    assert!(!client.leased_adoption_pending());
+    client.submit_leased_adoption(true).unwrap();
+    assert!(
+        client.leased_adoption_pending(),
+        "a flush submits the written prefix below the trigger"
+    );
+    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.adoption_frontier_frames,
+        ADOPTION_COALESCE_FRAMES as u64 + 1
+    );
+    assert_eq!(counts.adoption_frontier_samples, 2);
+    assert_eq!(
+        client.live_leased.current.as_ref().unwrap().adopted.end,
+        (ADOPTION_COALESCE_FRAMES as u64 + 1) * 4096
+    );
+    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+}
+
+#[test]
+fn leased_control_close_flushes_the_prefix_without_waiting_for_a_coalesced_request() {
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1024 * 1024);
+    let mut client = fixture.writer_without_ahead();
+    write(&mut client, &fixture.batch(0));
+    client.submit_leased_adoption(false).unwrap();
+    assert!(
+        !client.leased_adoption_pending(),
+        "one frame stays below the coalescing trigger"
+    );
+    // The lifecycle path (checkpoint, seal, fence) settles the extent itself:
+    // it adopts the written prefix synchronously and never waits for a
+    // coalesced asynchronous request that was never submitted.
+    client
+        .close_leased_extent_for_control(&mut Vec::new(), None)
+        .unwrap();
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.adoption_async_exchanges, 0,
+        "no asynchronous request was needed"
+    );
+    assert_eq!(
+        counts.control_adoption_waits, 0,
+        "the control waited for no pending adoption"
+    );
+    assert_eq!(
+        counts.adoption_sync_exchanges, 1,
+        "the control flushes the prefix synchronously"
+    );
+    assert_eq!(fixture.node.log_for_test(1).receipt_count(), 1);
+}
+
+#[test]
+fn leased_retention_pressure_flushes_a_prefix_below_the_coalescing_trigger() {
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer_without_ahead();
+    // Write-resume retention is what defers a submission; shrink its budget so
+    // a retained 4 KiB frame blocks the next legal frame. The reduced cap makes
+    // the real periodic policy testable without a 64 MiB frame.
+    client.set_resume_writes(true, None);
+    client.leased_test_set_resume_retention(10 * 1024);
+    let timeline = WriteTimeline::default();
+    write(&mut client, &fixture.batch(0));
+    assert_eq!(client.leased_test_retained(), (1, 4096));
+    client.submit_leased_adoption(false).unwrap();
+    assert!(
+        !client.leased_adoption_pending(),
+        "one 4 KiB frame is below both coalescing triggers"
+    );
+    // The next frame is legal but no longer fits what the retained prefix
+    // leaves: 4096 + 8192 > 10240.
+    let large = fixture.big_batch(1);
+    assert!(matches!(
+        client
+            .submit_leased_group(1, vec![large.clone()], &timeline, 2, true)
+            .unwrap(),
+        LeasedSubmit::Deferred(_)
+    ));
+    // The deferral itself asks for a flush, so the periodic path serves it even
+    // though the written prefix is below both triggers. Without that request
+    // the frame would defer forever.
+    client.submit_leased_adoption(false).unwrap();
+    assert!(
+        client.leased_adoption_pending(),
+        "retention pressure forces one flush adoption"
+    );
+    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    assert_eq!(
+        client.live_leased.current.as_ref().unwrap().adopted.end,
+        4096,
+        "the flush adopted the retained prefix"
+    );
+    assert_eq!(
+        client.leased_test_retained(),
+        (0, 0),
+        "adoption freed the retained budget"
+    );
+    // The freed budget admits the legal frame on the retry.
+    let LeasedSubmit::Submitted(id) = client
+        .submit_leased_group(1, vec![large], &timeline, 2, true)
+        .unwrap()
+    else {
+        panic!("the freed retention budget must admit the legal frame");
+    };
+    client
+        .drain_leased_flights(&mut Vec::new(), Some(&timeline))
+        .unwrap();
+    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 2);
+    let _ = id;
+    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+}
+
+#[test]
+fn leased_control_flushes_the_prefix_before_a_checkpoint_proof_starts() {
+    use crate::distributed::storage::LivePausePoint;
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer_without_ahead();
+    write(&mut client, &fixture.batch(0));
+    // Below the coalescing trigger: no asynchronous adoption exists, so only
+    // the control's own settle can flush the written frame.
+    client.submit_leased_adoption(false).unwrap();
+    assert!(!client.leased_adoption_pending());
+    let log = fixture.node.log_for_test(1);
+    // A checkpoint control settles the leased route first and exchanges its
+    // position proof afterwards. Pin that order: the proof cannot even start
+    // before the synchronous adoption completed.
+    let (entered, release) = log.pause_live(LivePausePoint::PositionBeforeData);
+    client
+        .close_leased_extent_for_control(&mut Vec::new(), None)
+        .unwrap();
+    assert_eq!(
+        log.receipt_count(),
+        1,
+        "the control flushed the written frame"
+    );
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(counts.adoption_async_exchanges, 0);
+    assert_eq!(counts.control_adoption_waits, 0);
+    assert_eq!(
+        counts.adoption_sync_exchanges, 1,
+        "the settle flushed synchronously"
+    );
+    let deadline = Instant::now() + PROGRESS_CAP;
+    assert!(
+        client
+            .submit_position(
+                &tcp::Request::CheckpointPosition {
+                    authority_epoch: 1,
+                    epoch: 1,
+                    through: 4096,
+                },
+                deadline,
+            )
+            .unwrap(),
+        "the position proof is admitted only after the flush"
+    );
+    loop {
+        client.progress_session().unwrap();
+        if entered.try_recv().is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    release.send(()).unwrap();
+    loop {
+        client.progress_session().unwrap();
+        if let Some(proof) = client.take_position() {
+            let proof = proof.unwrap();
+            assert!(
+                matches!(
+                    proof,
+                    tcp::Response::CheckpointPosition { durable_end, .. }
+                        if durable_end >= 4096
+                ),
+                "the proof must cover the flushed frame"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    drop(client);
 }

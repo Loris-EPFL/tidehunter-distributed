@@ -145,6 +145,18 @@ class ManualCampaignTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'machine type differs'):
             manual._check_config(config, manual.REVIEWED_SPEC, 0)
 
+    def test_perf_spec_refuses_a_machine_that_changed_the_auto_lane_count(self):
+        manual._check_config(CONFIG, manual.perf_spec(), 0)
+        coordinator = manual.workflow_input.cloud_campaign.PERF_COORDINATOR_MACHINE
+        self.assertEqual(coordinator, 'z4m-highmem-16')
+        for config, spec in (
+                ({**CONFIG, 'machine_type': 'z4m-highmem-32'},
+                 {**manual.perf_spec(), 'machine_type': 'z4m-highmem-32'}),
+                (CONFIG, {**manual.perf_spec(), 'machine_type': 'z4m-highmem-32'})):
+            with self.subTest(spec_machine=spec['machine_type']), \
+                    self.assertRaisesRegex(ValueError, 'budgeted for z4m-highmem-16'):
+                manual._check_config(config, spec, 0)
+
     def test_reviewed_standard_leased_matrix_digest(self):
         jobs = manual._reviewed_jobs(manual.REVIEWED_SPEC)
         self.assertEqual(len(jobs), 285)
@@ -161,7 +173,7 @@ class ManualCampaignTest(unittest.TestCase):
         self.assertEqual(len(jobs), 130)
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True,
                          separators=(',', ':')).encode()).hexdigest(),
-                         '4f0d1a53831a162cb6267be34eb04a26917003c89b32143d3e98e6818002c149')
+                         '1b13aa0acdd4504f58c8a85cc59e58de15017bfd0b37688024f90ab006ed5a6d')
         self.assertEqual(Counter(job['backend'] for job in jobs), {
             'native': 26, 'tidehunter_nvme_rdma': 26,
             'valkey_tcp': 17, 'valkey_rdma': 35, 'kvrocks': 26})
@@ -179,7 +191,7 @@ class ManualCampaignTest(unittest.TestCase):
         self.assertEqual(len(jobs), 130)
         digest = lambda value: hashlib.sha256(json.dumps(
             value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        self.assertEqual(digest(jobs), '56d002cee5abe96e771abf0630cf0c4c2508c0f383e454b9e5393a3d6e7c0291')
+        self.assertEqual(digest(jobs), '73ae155b1209545d5b4001fdd5bf1c21b6306dda535d035b40d313d502ec1f95')
         sealed = {**spec, 'reservation_hours': 2, 'hard_deadline_seconds': 7200,
                   'machine_type': 'z4m-highmem-16'}
         self.assertEqual(manual._reviewed_jobs(sealed), jobs)
@@ -265,9 +277,9 @@ class ManualCampaignTest(unittest.TestCase):
                     'nvmeof_p16_redrain_ab': '36681e83990a39f3c36e730d805e05f1f58f3ecf5a67bf64b49888e45795e152',
                     'nvmeof_q0': 'ec7b1e585125b53a952b97f8da54b4fb10376c9b54db1f45163c8d442b9a82ec',
                     'nvmeof_f7_highmem32': '25ef27bc334edc0d07a84061427893063e162f16f8f1a986ea99d758ca2c05dd',
-                    'nvmeof_reads_geometry': 'c27b1598f34949d642d3cc518985a2f92f5c388e77e2742da9ce780ce8b41aea',
-                    'nvmeof_reads_geometry_rest': 'b5db99b28d0faf8386e5b885e25c55d50b74f732e9b220ef552bd6c90a761935',
-                    'nvmeof_reads_geometry_rest2': 'c80e079b256fad0c765dc66fec387cdb7bac160c90aa0747ac184347cb5bbed4',
+                    'nvmeof_reads_geometry': '1bd52092a5575a1d90ed20d22fd338266faa5a5520d5c48984e3d8b4ce460e62',
+                    'nvmeof_reads_geometry_rest': 'c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e',
+                    'nvmeof_reads_geometry_rest2': '1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7',
                     'nvmeof_contracts_crossing': 'df39156bd7680bb8702a4270f87ea98a68af9321564e2634f54a7d09170db150',
                     'nvmeof_contracts': 'cb960b1bcddd75fe950d5648b79644b217f3243e1fa6e45b3b427c5964ea699a',
                 }[selection])
@@ -2242,7 +2254,7 @@ class ReviewedKvMatrixRegressionTests(unittest.TestCase):
         for spec, count, digest, relies_on_spec_tier in (
                 (manual.REVIEWED_SPEC, 285, 'fecb54b7c9591170ddc490cf8532982b664078e540d28678499a8a9f2797865c', True),
                 # Contract arms name every Tidehunter tier, so it never used the spec default.
-                (manual.REVIEWED_CONTRACT_SPEC, 130, '4f0d1a53831a162cb6267be34eb04a26917003c89b32143d3e98e6818002c149',
+                (manual.REVIEWED_CONTRACT_SPEC, 130, '1b13aa0acdd4504f58c8a85cc59e58de15017bfd0b37688024f90ab006ed5a6d',
                  False)):
             with self.subTest(shapes=spec.get('shapes')):
                 self.assertEqual(spec['durability_tier'], 'synchronous')
@@ -2269,21 +2281,49 @@ class FiveOwnerCampaignTest(unittest.TestCase):
             'nanodollars_per_host_hour': 3287109973,
             'ceiling_numer': 14500, 'ceiling_denom': 11834}}
 
-    def test_reviewed_two_tier_matrix_is_exactly_76_cells(self):
+    def test_reviewed_two_tier_matrix_is_exactly_68_cells(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(len(jobs), manual.TWO_TIER_CELLS)
         digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
                                  separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(digest, manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(len({job['case_id'] for job in jobs}), 76)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 68)
         self.assertTrue(all(job['case_id'].startswith('5o-') for job in jobs))
         self.assertEqual(Counter(job['durability_tier'] for job in jobs),
-                         {'synchronous': 30, 'native': 46})
-        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 60, 'on': 16})
+                         {'synchronous': 34, 'native': 34})
+        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 68})
+        for job in jobs:
+            self.assertEqual(job['coordinator_cache_bytes'], 0)
+            self.assertNotIn('value_cache_size', job)
         self.assertIn('5o-0310-tidehunter_nvme_rdma-1024-point-mixed-primary_rf1-'
                       'synchronous-r0-legacy-presence', [job['case_id'] for job in jobs])
         self.assertEqual(len([job for job in jobs if job['profile'] == 'write-batch32']), 10)
         self.assertEqual(len([job for job in jobs if job['profile'] == 'cold-os-large']), 2)
+
+    def test_headline_repeats_keep_every_r0_cell_byte_identical(self):
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        r0 = [job for job in jobs if job['repeat'] == 0]
+        self.assertEqual(len(r0), 60)
+        repeats = [job for job in jobs if job['repeat'] != 0]
+        self.assertEqual(len(repeats), 8)
+        headline = {(job['profile'], job['value_size'], job['concurrency'],
+                     job['durability_tier']) for job in repeats}
+        self.assertEqual(headline, {('read-concurrent', 8192, 16, 'synchronous'),
+                                    ('read-concurrent', 8192, 16, 'native'),
+                                    ('write-concurrent', 8192, 16, 'synchronous'),
+                                    ('write-concurrent', 8192, 16, 'native')})
+        self.assertEqual(Counter(job['repeat'] for job in repeats), {1: 4, 2: 4})
+        for job in repeats:
+            base = (job['profile'], job['value_size'], job['concurrency'],
+                    job['durability_tier'], job['cohort'])
+            source = next(other for other in r0 if (other['profile'], other['value_size'],
+                                                    other['concurrency'], other['durability_tier'],
+                                                    other['cohort']) == base)
+            self.assertEqual(job['case_id'], source['case_id'][:-3] + f"-r{job['repeat']}")
+            self.assertEqual({key: value for key, value in job.items()
+                              if key not in ('case_id', 'repeat')},
+                             {key: value for key, value in source.items()
+                              if key not in ('case_id', 'repeat')})
 
     def test_every_cell_plans_its_reviewed_run_config(self):
         for job in manual._reviewed_jobs(manual.two_tier_spec()):
@@ -2306,16 +2346,9 @@ class FiveOwnerCampaignTest(unittest.TestCase):
                                  600 if job['profile'] == 'cold-os-large' else 180)
                 self.assertEqual(config['workload'].get('oracle_presence'),
                                  'legacy' if job['profile'] == 'point-mixed' else None)
-                if job['cache'] == 'on':
-                    self.assertEqual(config['backend']['options']['value_cache_size'], 1000)
-                    self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'],
-                                     1024**3)
-                    self.assertEqual(job['coordinator_read_memory_allowance_bytes'],
-                                     512 * 1024**2 + 1024**3)
-                else:
-                    self.assertNotIn('value_cache_size', config['backend']['options'])
-                    self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'], 0)
-                    self.assertNotIn('coordinator_read_memory_allowance_bytes', job)
+                self.assertNotIn('value_cache_size', config['backend']['options'])
+                self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'], 0)
+                self.assertNotIn('coordinator_read_memory_allowance_bytes', job)
 
     def test_reviewed_window_is_four_hours(self):
         spec = manual.two_tier_spec()
@@ -2324,26 +2357,30 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         for hours in (3, 5, 6):
             changed = {**spec, 'reservation_hours': hours}
             with self.subTest(hours=hours), self.assertRaisesRegex(ValueError, 'four-hour'):
-                manual._check_config(CONFIG, changed, 1000)
+                manual._check_config(CONFIG, changed, 250)
 
     def test_dry_run_prints_the_reviewed_plan(self):
         plan = manual.dry_run()
-        self.assertEqual(plan['cells'], 76)
-        self.assertEqual(len(plan['ids']), 76)
+        self.assertEqual(plan['cells'], 68)
+        self.assertEqual(len(plan['ids']), 68)
         self.assertEqual(plan['ids'][0],
                          '5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0')
+        self.assertEqual(plan['ids'][-1],
+                         '5o-0320-tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-native-r2')
         self.assertEqual(plan['reservation_hours'], 4)
         self.assertEqual(plan['reservation_seconds'], 14400)
         self.assertEqual(plan['compute_cents'], 7890)
         self.assertEqual(plan['ceiling_cents'], 9668)
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(plan['modeled_minutes'], 212.2)
+        self.assertEqual(plan['modeled_minutes'], 194.6)
+        self.assertEqual(plan['spare_minutes'], 45.4)
+        self.assertGreaterEqual(plan['spare_minutes'], manual.TWO_TIER_MARGIN_MINUTES)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(manual.main(['--dry-run']), 0)
         printed = output.getvalue()
-        self.assertIn('"cells": 76', printed)
+        self.assertIn('"cells": 68', printed)
         self.assertIn('"reservation_seconds": 14400', printed)
         self.assertIn('"ceiling_cents": 9668', printed)
 
@@ -2384,6 +2421,229 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertNotEqual(process.returncode, 0)
         self.assertIn('campaign cap', process.stderr)
         self.assertEqual(list(root.iterdir()), [go])
+
+
+class NativeTwinCampaignTest(unittest.TestCase):
+    """The native twin of the five-owner matrix, cell for cell."""
+
+    # The only fields a twin cell may change or add. `durability_tier`,
+    # `nvmeof_route` and `owner_read_resident_first` are owner-transport fields
+    # the native backend has no use for; `native_durability` and
+    # `native_wal_geometry` are the native backend's own fields.
+    BACKEND_ONLY = {'backend', 'native_durability', 'native_wal_geometry',
+                    'durability_tier', 'nvmeof_route', 'owner_read_resident_first',
+                    'case_id'}
+    DROPPED = {'durability_tier', 'nvmeof_route', 'owner_read_resident_first'}
+    ADDED = {'native_wal_geometry'}
+
+    @staticmethod
+    def budget(spent):
+        return {'weekly_limit_cents': 319300, 'campaign': {
+            'cap_usd': 500.0, 'spent_usd': spent, 'hosts': 3,
+            'nanodollars_per_host_hour': 3287109973,
+            'ceiling_numer': 14500, 'ceiling_denom': 11834}}
+
+    def test_reviewed_native_matrix_is_68_labelled_cells(self):
+        jobs = manual._reviewed_jobs(manual.native_twin_spec())
+        self.assertEqual(len(jobs), manual.NATIVE_TWIN_CELLS)
+        digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
+                                 separators=(',', ':')).encode()).hexdigest()
+        self.assertEqual(digest, manual.NATIVE_TWIN_MATRIX_SHA256)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 68)
+        self.assertEqual({job['backend'] for job in jobs}, {'native'})
+        self.assertEqual({job['native_wal_geometry'] for job in jobs}, {'native_default'})
+        self.assertEqual({job['native_durability'] for job in jobs},
+                         {'page_cache', 'value_wal_group_barrier'})
+        self.assertEqual(Counter(job['native_durability'] for job in jobs),
+                         {'value_wal_group_barrier': 34, 'page_cache': 34})
+        self.assertTrue(all(job['case_id'].startswith('5n-') for job in jobs))
+        self.assertEqual(jobs[0]['case_id'],
+                         '5n-0284-native-65536-read-concurrent-primary_rf1-group_barrier-r0')
+        self.assertEqual(jobs[-1]['case_id'],
+                         '5n-0320-native-8192-read-concurrent-primary_rf1-page_cache-r2')
+        for job in jobs:
+            self.assertNotIn('durability_tier', job)
+            self.assertNotIn('nvmeof_route', job)
+            self.assertNotIn('owner_read_resident_first', job)
+
+    def test_every_pair_differs_only_in_the_listed_backend_fields(self):
+        distributed = manual._reviewed_jobs(manual.two_tier_spec())
+        native = manual._reviewed_jobs(manual.native_twin_spec())
+        self.assertEqual(len(distributed), len(native))
+        remaining = list(native)
+        for source in distributed:
+            tier = source['durability_tier']
+            durability = manual.workflow_input.cloud_campaign.NATIVE_TWIN_DURABILITY[tier]
+            match = [job for job in remaining
+                     if (job['profile'], job['value_size'], job['cohort'], job['repeat'],
+                         job['native_durability'])
+                     == (source['profile'], source['value_size'], source['cohort'],
+                         source['repeat'], durability)]
+            self.assertEqual(len(match), 1, source['case_id'])
+            twin = match[0]
+            remaining.remove(twin)
+            # No field disappears or appears without being named here.
+            self.assertEqual(set(source) - set(twin), self.DROPPED, source['case_id'])
+            self.assertEqual(set(twin) - set(source), self.ADDED, source['case_id'])
+            for name in set(source) & set(twin):
+                if name in ('backend', 'native_durability', 'case_id'):
+                    continue
+                self.assertEqual(twin[name], source[name], (source['case_id'], name))
+            self.assertEqual(source['backend'], 'tidehunter_nvme_rdma')
+            self.assertEqual(twin['backend'], 'native')
+            self.assertEqual(twin['native_durability'], durability)
+            changed = {name for name in set(source) & set(twin)
+                       if source[name] != twin[name]}
+            self.assertEqual(changed, {'backend', 'native_durability', 'case_id'})
+            self.assertEqual(self.DROPPED | self.ADDED | changed, self.BACKEND_ONLY)
+            number = source['case_id'].split('-')[1]
+            label = 'group_barrier' if durability == 'value_wal_group_barrier' else 'page_cache'
+            self.assertEqual(twin['case_id'],
+                             f"5n-{number}-native-{twin['value_size']}-{twin['profile']}-"
+                             f"{twin['cohort']}-{label}-r{twin['repeat']}")
+        self.assertEqual(remaining, [])
+
+    def test_twin_derives_the_headline_repeats(self):
+        text = json.dumps(manual.NATIVE_TWIN_SPEC['native_twin']['source_spec'])
+        self.assertIn('headline_repeats', text)
+        native = manual._reviewed_jobs(manual.native_twin_spec())
+        repeats = [job for job in native if job['repeat'] != 0]
+        self.assertEqual(Counter(job['repeat'] for job in repeats), {1: 4, 2: 4})
+        self.assertEqual({(job['profile'], job['native_durability']) for job in repeats},
+                         {('read-concurrent', 'page_cache'),
+                          ('read-concurrent', 'value_wal_group_barrier'),
+                          ('write-concurrent', 'page_cache'),
+                          ('write-concurrent', 'value_wal_group_barrier')})
+
+    def test_changed_twin_specification_is_refused(self):
+        changed = copy.deepcopy(manual.native_twin_spec())
+        changed['native_twin']['durability']['synchronous'] = 'value_wal_barrier'
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(changed)
+        changed = copy.deepcopy(manual.native_twin_spec())
+        changed['native_twin']['case_prefix'] = '5x-'
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(changed)
+        changed = copy.deepcopy(manual.native_twin_spec())
+        changed['owner_hosts'] = 1
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(changed)
+        changed = copy.deepcopy(manual.native_twin_spec())
+        changed['native_twin']['source_spec']['headline_repeats']['repeats'] = [1]
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(changed)
+
+    def test_dry_run_prints_twin_ids_digest_reservation_and_gate(self):
+        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(378.83)):
+            plan = manual.dry_run(manual.native_twin_spec())
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(manual.main(['--dry-run', '--native-twin']), 0)
+        self.assertEqual(plan['cells'], 68)
+        self.assertEqual(len(plan['ids']), 68)
+        self.assertEqual(plan['matrix_sha256'], manual.NATIVE_TWIN_MATRIX_SHA256)
+        self.assertEqual(plan['topology'], 'one-host-in-process-client')
+        self.assertEqual(plan['reservation_hours'], 4)
+        self.assertEqual(plan['reservation_seconds'], 14400)
+        self.assertEqual(plan['compute_cents'], 1315)
+        self.assertEqual(plan['ceiling_cents'], 1612)
+        self.assertEqual(plan['modeled_minutes'], 194.6)
+        self.assertEqual(plan['spare_minutes'], 45.4)
+        self.assertEqual(plan['campaign']['line'],
+                         '378.83 + 96.68 + 16.12 = 491.63 <= 495.00')
+        self.assertEqual(plan['campaign']['ceilings_cents'], [9668, 1612])
+        printed = output.getvalue()
+        self.assertIn('"cells": 68', printed)
+        self.assertIn('"topology": "one-host-in-process-client"', printed)
+        self.assertIn(manual.NATIVE_TWIN_MATRIX_SHA256, printed)
+        self.assertIn('378.83 + 96.68 + 16.12 = 491.63 <= 495.00', printed)
+
+    def test_combined_gate_refuses_a_plan_that_crosses_the_cap(self):
+        admitted = manual.admit_planned_cap(
+            manual.native_twin_spec(), 'z4m-highmem-16', value=self.budget(378.83))
+        self.assertEqual(admitted['total_cents'], 49163)
+        for spent in (390.0, 400.0):
+            with self.subTest(spent=spent), \
+                    self.assertRaisesRegex(ValueError, 'campaign cap'):
+                manual.admit_planned_cap(manual.native_twin_spec(), 'z4m-highmem-16',
+                                         value=self.budget(spent))
+        with self.assertRaisesRegex(ValueError, 'campaign cap'):
+            manual.admit_planned_cap(manual.native_twin_spec(), 'z4m-highmem-16',
+                                     value=self.budget(378.83), watch_stop_usd=490.0)
+
+    @staticmethod
+    def image_config():
+        return {**CONFIG, 'image': 'projects/mysten-research/global/images/img',
+                'image_qualification': {
+                    'bucket': 'mysten-research-bench-artifacts',
+                    'object': 'runs/bench-0000000000000000/qualification/image-receipt.json',
+                    'generation': '1', 'sha256': 'a' * 64},
+                'qualification_profile': 'full'}
+
+    def test_run_requires_the_pinned_full_profile_receipt(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        cases = ({'image_qualification': None}, {'qualification_profile': 'focused'},
+                 {'image': 'projects/mysten-research/global/images/other'})
+        for change in cases:
+            with self.subTest(change=change), \
+                    patch.object(manual.gcp_budget, 'load', return_value=self.budget(378.83)):
+                with self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                    asyncio.run(manual.run({**self.image_config(), **change},
+                                           package_dir=str(root / 'package'),
+                                           revision='b' * 40,
+                                           spec=manual.native_twin_spec(), wheels=[],
+                                           base_image='projects/mysten-research/global/images/img',
+                                           base_image_id='42', rdma_device='irdma0',
+                                           output=root / 'out', execute=None,
+                                           surcharge_cents=250))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_run_admits_the_one_host_plan_until_the_package(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(378.83)):
+            with self.assertRaises(FileNotFoundError):
+                asyncio.run(manual.run(self.image_config(),
+                                       package_dir=str(root / 'missing-package'),
+                                       revision='b' * 40,
+                                       spec=manual.native_twin_spec(), wheels=[],
+                                       base_image='projects/mysten-research/global/images/img',
+                                       base_image_id='42', rdma_device='irdma0',
+                                       output=root / 'out', execute=None,
+                                       surcharge_cents=250))
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_wrapper_accepts_the_twin_past_the_combined_gate(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        repo = Path(manual.__file__).resolve().parents[2]
+        go = root / 'go.json'
+        go.write_text(json.dumps({'execution_status': 'AUTHORIZED', 'repo': str(repo),
+                                  'watch_stop_usd': 495.0,
+                                  'arguments': {'config': CONFIG,
+                                                'spec': manual.native_twin_spec(),
+                                                'package_dir': str(root / 'missing-package'),
+                                                'revision': 'b' * 40,
+                                                'output': str(root / 'out')}}))
+        process = subprocess.run(
+            [sys.executable, str(repo / 'experiments/gcp-rdma/run-focused-gcp-campaign.py'),
+             '--go', str(go)], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(process.returncode, 0)
+        # The combined gate admitted the plan; the missing package stopped it.
+        self.assertNotIn('campaign cap', process.stderr)
+        self.assertTrue((root / 'out-control-log').is_dir())
+        self.assertNotIn('out', [path.name for path in root.iterdir() if path.is_dir()])
+
+    def test_native_window_is_four_hours(self):
+        spec = manual.native_twin_spec()
+        manual._check_config(CONFIG, spec, 250)
+        self.assertEqual(manual.reservation_quote(spec, 'z4m-highmem-16'), (14400, 1315, 1612))
+        for hours in (3, 5, 6):
+            changed = {**spec, 'reservation_hours': hours}
+            with self.subTest(hours=hours), self.assertRaisesRegex(ValueError, 'four-hour'):
+                manual._check_config(CONFIG, changed, 250)
+        self.assertEqual(manual.expected_case_count(spec), 68)
 
 
 class FiveOwnerFleetEvidenceTest(unittest.TestCase):

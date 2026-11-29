@@ -10,6 +10,7 @@ use super::publisher::AbortedAllocation;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::native_publication::UnboundNativePublicationRouting;
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
 use crate::distributed::remote_db::concurrent::{WriteCredit, WriteGrant};
@@ -683,7 +684,8 @@ impl WriteCore {
             // no higher sequence can publish ahead of it. Order: publisher →
             // key shards → owner order → slot; it never takes Admission while
             // holding publisher.
-            let mut range_publisher = drop_cells.then(|| self.publisher.lock());
+            let mut range_publisher =
+                drop_cells.then(|| self.publisher_lock(PublisherLockClass::Other));
             let owned_operations: SmallVec<[[u8; 16]; 1]> = plans
                 .iter()
                 .filter(|plan| plan.retry.is_none())

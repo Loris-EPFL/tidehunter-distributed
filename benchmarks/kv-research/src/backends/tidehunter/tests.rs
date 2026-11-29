@@ -401,7 +401,7 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
 }
 
 #[test]
-fn external_coordinator_cache_requires_explicit_adequate_allowance() {
+fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_value() {
     let guard = tempfile::TempDir::with_prefix("kv-external-cache-budget-").expect("test tree");
     let root = guard.path().to_path_buf();
     let input = root.join("input.json");
@@ -420,12 +420,22 @@ fn external_coordinator_cache_requires_explicit_adequate_allowance() {
         fs::write(&input, serde_json::to_vec(value).unwrap()).unwrap();
     };
     let default_input: ExternalPreparationInput = serde_json::from_value(config.clone()).unwrap();
-    assert_eq!(
-        default_input.coordinator_read_memory_allowance_bytes,
-        512 * 1024 * 1024
-    );
+    assert_eq!(default_input.coordinator_read_memory_allowance_bytes, None);
     write_input(&config);
-    refusal(&input, &root.join("default-large"));
+    let derived_output = root.join("derived");
+    prepare_external_case_file(&input, &derived_output).unwrap();
+    let derived: serde_json::Value =
+        serde_json::from_slice(&fs::read(derived_output.join("remote.json")).unwrap()).unwrap();
+    // Five owners, automatic lanes budget the 16-lane cap, 8 MiB rings: the
+    // grant cache, the cache and the pending window.
+    let per_lane = 8_u64 * 8 * 1024 * 1024;
+    let expected = 5 * 16 * per_lane + 1024 * 1024 * 1024 + 64 * 1024 * 1024;
+    assert_eq!(
+        derived["read_memory_allowance_bytes"], expected,
+        "the derived allowance covers the grant-cache charge"
+    );
+    // A declared allowance that cannot hold the cache and the pending window
+    // is refused before any file is written.
     config["coordinator_read_memory_allowance_bytes"] = serde_json::json!(1024_u64 * 1024 * 1024);
     write_input(&config);
     refusal(&input, &root.join("insufficient"));
@@ -434,7 +444,8 @@ fn external_coordinator_cache_requires_explicit_adequate_allowance() {
     write_input(&config);
     refusal(&input, &root.join("overflow"));
     config["coordinator_cache_bytes"] = serde_json::json!(1024_u64 * 1024 * 1024);
-    let allowance = 1024_u64 * 1024 * 1024 + 64 * 1024 * 1024;
+    // A declared allowance above the charge is kept as declared.
+    let allowance = 8 * 1024_u64 * 1024 * 1024;
     config["coordinator_read_memory_allowance_bytes"] = serde_json::json!(allowance);
     write_input(&config);
     let output = root.join("explicit");

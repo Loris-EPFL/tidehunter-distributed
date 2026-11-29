@@ -102,8 +102,16 @@ impl LaneInbox<'_> {
         }
     }
     /// Complete every request the cache returned. Returns whether any did.
+    ///
+    /// One poll can complete several flights. Publish every result first, then
+    /// retire the whole batch with one wake per distinct caller collection and
+    /// one admission wake. A result is published before the batch wakes, so
+    /// batching never delays a deadline.
     fn deliver(&mut self) -> bool {
-        let delivered = !self.done.is_empty();
+        if self.done.is_empty() {
+            return false;
+        }
+        let mut signals = SmallVec::new();
         for finished in self.done.drain(..) {
             let Some(request) = self.flying.remove(&finished.token) else {
                 // A token the cache returned that this lane never admitted.
@@ -116,21 +124,46 @@ impl LaneInbox<'_> {
                     .state
                     .note_read_retries(request.flight.node, finished.retries);
             }
-            request.complete_nvme(finished.result.map_err(super::transport_error));
+            let slot = request.publish_completion(finished.result.map_err(super::transport_error));
+            self.state.retire_flight(slot, &mut signals);
         }
-        delivered
+        self.state.notify_completion_batch(signals);
+        true
     }
     /// Fail every request still held: the lane is stopping.
     fn fail_all(&mut self, message: &str) {
+        let state = self.state;
+        let mut signals = SmallVec::new();
+        let mut completed = 0u64;
         for (_, request) in self.flying.drain() {
-            request.complete_nvme(Err(LocalDbError::new(message)));
+            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            state.retire_flight(slot, &mut signals);
+            completed += 1;
         }
-        self.fail_waiting(message);
+        for request in self.waiting.drain(..) {
+            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            state.retire_flight(slot, &mut signals);
+            completed += 1;
+        }
+        // The lane exit path calls this even when it holds nothing. A batch
+        // with no completed flight must not bump the counter or the
+        // generation: that would inflate wake-ups per completion.
+        if completed != 0 {
+            state.notify_completion_batch(signals);
+        }
     }
     /// Fail the requests not yet submitted; they own no device I/O.
     fn fail_waiting(&mut self, message: &str) {
+        let state = self.state;
+        let mut signals = SmallVec::new();
+        let mut completed = 0u64;
         for request in self.waiting.drain(..) {
-            request.complete_nvme(Err(LocalDbError::new(message)));
+            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            state.retire_flight(slot, &mut signals);
+            completed += 1;
+        }
+        if completed != 0 {
+            state.notify_completion_batch(signals);
         }
     }
     /// Stop taking requests and complete every request already counted.

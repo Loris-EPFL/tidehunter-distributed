@@ -41,6 +41,7 @@ use super::file_inventory::{
 };
 use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
 use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::BTreeMap;
@@ -170,7 +171,7 @@ fn take_snapshot(core: &WriteCore) -> Snapshot {
     // guarantees every live value in a reclaimed file was copied first. Reads
     // hold their cut latches (I6), which clamps the frontier they need.
     let (starts, durable_end, retained) = {
-        let mut publisher = core.publisher.lock();
+        let mut publisher = core.publisher_lock(PublisherLockClass::Checkpoint);
         let state = publisher.checkpoint_state();
         let mut starts = BTreeMap::new();
         let mut durable_end = BTreeMap::new();

@@ -25,6 +25,10 @@ import q0_campaign
 from q0_campaign import SELECTION as Q0_SELECTION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from read_allowance import (LIVE_READ_CACHE_CAPACITY, MAX_AUTO_READ_LANES,
+                            MAX_COORDINATOR_READ_ALLOWANCE_BYTES, READ_PENDING_BYTES,
+                            coordinator_read_allowance_bytes, live_inflight_bytes,
+                            resolved_read_lanes)
 from portable_transport import runtime_backend, transport_for_case, validate_transport, protocol_key, select_backends
 from nvmeof import spdk_measurement
 
@@ -342,8 +346,6 @@ def _expand_cells(jobs, tiers, cache_spec, cache_tiers, shards, presence):
                 cells.append(finish({
                     **job, "durability_tier": tier, "cache": "on",
                     "coordinator_cache_bytes": COORDINATOR_READ_CACHE_BYTES,
-                    "coordinator_read_memory_allowance_bytes":
-                        512 * 1024**2 + COORDINATOR_READ_CACHE_BYTES,
                     "value_cache_size": VALUE_CACHE_ENTRIES}))
     return cells
 
@@ -364,6 +366,8 @@ def _assign_case_ids(jobs, legacy, tiers):
             case_id += "-live-nvmeof"
         if job.get("cache") == "on":
             case_id += CACHE_ON_SUFFIX
+        if job.get("read_lanes") is not None:
+            case_id += f"-lanes{job['read_lanes']}"
         if job.get("oracle_presence") == "legacy":
             case_id += "-legacy-presence"
         job["case_id"] = case_id
@@ -375,7 +379,6 @@ def _assign_case_ids(jobs, legacy, tiers):
 # it. The set is explicit so a reviewed digest binds its exact order, ids and
 # knob values. `perf_diagnostics` adds the guest transport decomposition.
 PERF_VARIANT = "perf-v1"
-PERF_BASE_READ_ALLOWANCE_BYTES = 512 * 1024**2
 PERF_BASE = {
     "profile": "point-read", "value_size": 8192, "keys": 65536, "concurrency": 16,
     "warmup_operations": 65536, "measurement_operations": 131072,
@@ -389,6 +392,15 @@ PERF_PROFILE_MIX = {
 GIB = 1024**3
 MIB = 1024**2
 
+DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS = 32
+PERF_OWNER_COUNT = 5
+# The admitted GCP machine types and their vCPU counts. A planner resolves
+# automatic read lanes from the coordinator host of the reviewed layout, never
+# from the machine that prepares the plan.
+MACHINE_VCPUS = {'z4m-highmem-16': 16, 'z4m-highmem-32': 32, 'h4d-highmem-192-lssd': 192}
+PERF_COORDINATOR_MACHINE = 'z4m-highmem-16'
+PERF_COORDINATOR_VCPUS = MACHINE_VCPUS[PERF_COORDINATOR_MACHINE]
+
 
 def _perf_cell(cell_id, family, **changes):
     cell = {**PERF_BASE, "offered_ops_per_second": None, **changes}
@@ -400,21 +412,13 @@ def _perf_cell(cell_id, family, **changes):
 PERF_OFFERED_SECONDS = 8
 
 
-# Item 1: coordinator read cache sizes with the value LRU on and off.
 # Item 2: batched calls against the point base at the same caller count.
 # Item 3: open-loop read and write offered rates up to the knee.
 # Item 5: lane, pin and queue geometry, one variable at a time.
+# Every cell keeps the coordinator read cache and the value LRU disabled: the
+# owner decision is zero for both, so no cell varies them.
 PERF_CELLS_V1 = (
     _perf_cell("base-read-8k-c16", "base"),
-    _perf_cell("read-cache-256m", "read-cache", read_cache_bytes=256 * MIB),
-    _perf_cell("read-cache-1g", "read-cache", read_cache_bytes=GIB),
-    _perf_cell("read-cache-4g", "read-cache", read_cache_bytes=4 * GIB),
-    _perf_cell("value-cache-1000", "value-cache", value_cache_size=1000),
-    _perf_cell("value-cache-1000-1k", "value-cache", value_cache_size=1000, value_size=1024),
-    _perf_cell("value-cache-1000-read-cache-1g", "value-cache",
-               value_cache_size=1000, read_cache_bytes=GIB),
-    _perf_cell("read-cache-1g-1k", "read-cache", read_cache_bytes=GIB, value_size=1024),
-    _perf_cell("read-cache-1g-c4", "read-cache", read_cache_bytes=GIB, concurrency=4),
     _perf_cell("get-many-2", "batching", profile="read-many", batch_size=2,
                warmup_operations=2048, measurement_operations=131072),
     _perf_cell("get-many-8", "batching", profile="read-many", batch_size=8,
@@ -425,8 +429,6 @@ PERF_CELLS_V1 = (
                warmup_operations=2048, measurement_operations=4096),
     _perf_cell("get-many-128", "batching", profile="read-many", batch_size=128,
                warmup_operations=2048, measurement_operations=2048),
-    _perf_cell("get-many-26-read-cache-1g", "batching", profile="read-many", batch_size=26,
-               warmup_operations=4096, measurement_operations=10082, read_cache_bytes=GIB),
     _perf_cell("point-write-8k-c16", "batching", profile="point-write",
                warmup_operations=1024, measurement_operations=8192),
     _perf_cell("put-batch-2", "batching", profile="write-batch", batch_size=2,
@@ -464,6 +466,11 @@ PERF_CELLS_V1 = (
     _perf_cell("closed-read-c32", "offered", concurrency=32),
     _perf_cell("lanes4", "io", read_lanes=4),
     _perf_cell("lanes8", "io", read_lanes=8),
+    # The auto arm leaves the cell's `read_lanes` unset. The planner resolves
+    # the reviewed coordinator's automatic count (16 vCPU / 5 owners = 3) so
+    # the allowance, the prepared document and the case evidence agree.
+    _perf_cell("lanesauto", "io", read_lanes=None),
+    _perf_cell("lanes16", "io", read_lanes=16),
     _perf_cell("pin-lanes2", "io", pin_read_lanes=True),
     _perf_cell("pin-lanes4", "io", read_lanes=4, pin_read_lanes=True),
     _perf_cell("io-queues-8", "io", io_queues=8),
@@ -488,9 +495,11 @@ def _perf_knobs(cell):
         "pin_read_lanes": cell["pin_read_lanes"],
         "queue_geometry": {"io_queues": cell["io_queues"], "queue_size": 128,
                            "poll_queues": cell["poll_queues"]},
-        "read_memory_allowance_bytes": (
-            max(PERF_BASE_READ_ALLOWANCE_BYTES,
-                cell["read_cache_bytes"] + 64 * MIB)),
+        "read_memory_allowance_bytes": coordinator_read_allowance_bytes(
+            owners=PERF_OWNER_COUNT, read_lanes=cell["read_lanes"],
+            coordinator_cpus=PERF_COORDINATOR_VCPUS,
+            requests=DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS, poll_queues=cell["poll_queues"],
+            cache_bytes=cell["read_cache_bytes"]),
     }
 
 
@@ -529,11 +538,20 @@ def _validate_perf_variant(spec, cells):
             raise ValueError("perf cells share the 65,536-key dataset")
         if profile in ("point-read", "read-many") and cell["concurrency"] not in (4, 16, 32, 128):
             raise ValueError("perf read cells use 4, 16, 32 or 128 callers")
-        if (cell["read_cache_bytes"] < 0 or cell["value_cache_size"] < 0
-                or cell["read_lanes"] not in (2, 4, 8)
+        lanes = cell["read_lanes"]
+        # Absent lanes are the engine's automatic count; the explicit arms stay
+        # inside the reviewed set. A zero cache and value LRU are fixed.
+        if (cell["read_cache_bytes"] != 0 or cell["value_cache_size"] != 0
+                or (lanes is not None and lanes not in (2, 4, 8, 16))
                 or cell["io_queues"] not in (4, 8, 16) or cell["poll_queues"] not in (0, 1, 2)):
             raise ValueError("perf cell geometry outside the reviewed bounds")
-        if cell["pin_read_lanes"] and cell["read_lanes"] > cell["io_queues"]:
+        # The engine admits a coordinator only when the read cache plus the
+        # 64 MiB in-flight window fits the allowance. A wider lane arm keeps
+        # that same window, so every arm is checked against its allowance.
+        allowance = _perf_knobs(cell)["read_memory_allowance_bytes"]
+        if cell["read_cache_bytes"] + 64 * MIB > allowance:
+            raise ValueError("perf read allowance does not cover the cache and in-flight window")
+        if (cell["pin_read_lanes"] and lanes is not None and lanes > cell["io_queues"]):
             raise ValueError("pinned perf lanes must not exceed the I/O queue count")
         if cell["offered_ops_per_second"] is not None and (
                 cell["offered_ops_per_second"] not in (50_000, 100_000, 200_000, 400_000, 800_000)
@@ -560,7 +578,7 @@ def perf_matrix(spec):
         knobs = _perf_knobs(cell)
         job = {
             "backend": backend, "repeat": 0, "profile": cell["profile"],
-            "cohort": "primary_rf1", "owner_count": 5,
+            "cohort": "primary_rf1", "owner_count": PERF_OWNER_COUNT,
             "value_size": cell["value_size"], "keys": cell["keys"],
             "mix": dict(PERF_PROFILE_MIX[cell["profile"]]),
             "concurrency": cell["concurrency"],
@@ -598,11 +616,18 @@ def perf_matrix(spec):
 
 
 def perf_planned_knobs(job):
-    """The knob rows a perf job must carry into the generated RunConfig."""
+    """The knob rows a perf job must carry into the generated RunConfig.
+
+    `read_lanes` stays as the cell states it, so an automatic arm keeps
+    resolving on the coordinator. `read_lanes_resolved` is the count the
+    reviewed layout yields, and it sizes the allowance and the evidence.
+    """
     return {
         "read_cache_bytes": job["coordinator_cache_bytes"],
         "value_cache_size": job["value_cache_size"],
         "read_lanes": job["read_lanes"],
+        "read_lanes_resolved": resolved_read_lanes(
+            job["read_lanes"], PERF_COORDINATOR_VCPUS, job.get("owner_count", PERF_OWNER_COUNT)),
         "pin_read_lanes": job["live_pin_read_lanes"],
         "queue_geometry": {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"],
                            "poll_queues": job["live_poll_queues"]},
@@ -612,6 +637,9 @@ def perf_planned_knobs(job):
 
 def make_matrix(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
+    if spec.get("mode") == NATIVE_TWIN_MODE:
+        return native_twin_matrix(
+            {key: value for key, value in spec.items() if key not in ("suite", "reservation_hours")})
     if spec.get("perf_variant"):
         return perf_matrix(spec)
     if spec.get("mode") == "focused":
@@ -636,7 +664,8 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
                 "case_deadline_seconds", "hard_deadline_seconds", "export_reserve_seconds"}
     optional = {"diagnostics", "mode", "valkey_reproduction_profiles", "native_durability_cohort",
                 "shapes", "arms", "durability_tier", "tiers", "cohorts", "cache",
-                "cache_on_tiers", "client_shards", "oracle_presence", "legacy_case_ids"}
+                "cache_on_tiers", "client_shards", "oracle_presence", "legacy_case_ids",
+                "headline_repeats"}
     if not required <= set(spec) or set(spec) - required - optional:
         raise ValueError("cloud matrix requires its explicit schema")
     if spec["schema_version"] != 1 or isinstance(spec["seed"], bool) or not isinstance(spec["seed"], int):
@@ -839,11 +868,147 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
             raise ValueError("cohorts select no cells: " + ", ".join(sorted(absent)))
         jobs = [job for job in jobs if job["cohort"] in cohorts]
     jobs = _expand_cells(jobs, tiers, cache_spec, cache_tiers, shards, presence)
-    if len(jobs) > spec["max_cases"]:
-        raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
     if presence == "legacy" and not any(job["mix"]["delete"] for job in jobs):
         raise ValueError("oracle_presence=legacy requires a delete in the mix")
-    return _assign_case_ids(jobs, legacy, tiers)
+    jobs = _assign_case_ids(jobs, legacy, tiers)
+    if spec.get("headline_repeats") is not None:
+        jobs.extend(_headline_repeats(jobs, spec["headline_repeats"]))
+    if len(jobs) > spec["max_cases"]:
+        raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
+    return jobs
+
+
+HEADLINE_REPEAT_KEYS = frozenset(("profiles", "value_size", "concurrency", "repeats"))
+
+
+def _headline_repeats(jobs, selector):
+    """Append extra repeats of named r0 cells without touching the r0 cells.
+
+    Every clone keeps the reviewed workload and the r0 legacy case number; only
+    the repeat index and the repeat field of the case id change.
+    """
+    if not isinstance(selector, dict) or set(selector) != HEADLINE_REPEAT_KEYS:
+        raise ValueError("headline_repeats requires its exact schema")
+    profiles = selector["profiles"]
+    size, concurrency, repeats = selector["value_size"], selector["concurrency"], selector["repeats"]
+    if (not isinstance(profiles, list) or not profiles or len(set(profiles)) != len(profiles)
+            or any(not isinstance(name, str) for name in profiles)
+            or type(size) is not int or type(concurrency) is not int
+            or not isinstance(repeats, list) or not repeats or len(set(repeats)) != len(repeats)
+            or any(type(index) is not int or not 1 <= index <= 9 for index in repeats)):
+        raise ValueError("headline_repeats requires named profiles, a size, a concurrency and repeat indices")
+    selected = [job for job in jobs if job["profile"] in profiles
+                and job["value_size"] == size and job["concurrency"] == concurrency]
+    if ({job["profile"] for job in selected} != set(profiles)
+            or any(job["repeat"] != 0 for job in selected)
+            or len({(job["profile"], job.get("durability_tier"), job["cohort"]) for job in selected})
+            != len(selected)):
+        raise ValueError("headline_repeats must name distinct r0 cells")
+    clones = []
+    for index in repeats:
+        for job in selected:
+            fields = job["case_id"].split("-")
+            positions = [position for position, field in enumerate(fields)
+                         if field == f"r{job['repeat']}"]
+            if len(positions) != 1:
+                raise ValueError("headline r0 cell carries no unique repeat index")
+            fields[positions[0]] = f"r{index}"
+            clones.append({**copy.deepcopy(job), "repeat": index,
+                           "case_id": "-".join(fields)})
+    return clones
+
+
+# Native single-host twin of the five-owner two-tier matrix. Every reviewed
+# distributed cell becomes one native cell on one host with the same workload
+# fields. The durability mapping keeps the comparison fair: the distributed
+# `native` tier acknowledges before its sync, so its native twin uses
+# `page_cache`; the distributed `synchronous` tier persists once per covering
+# group, so its twin uses `value_wal_group_barrier` (one covering persist shared
+# by concurrent callers), never the per-call `value_wal_barrier`.
+NATIVE_TWIN_MODE = "native-twin"
+NATIVE_TWIN_TOPOLOGY = "one-host-in-process-client"
+NATIVE_TWIN_CELLS = 68
+NATIVE_TWIN_MACHINE = "z4m-highmem-16"
+NATIVE_TWIN_CASE_PREFIX = "5n-"
+NATIVE_TWIN_DURABILITY = {"synchronous": "value_wal_group_barrier", "native": "page_cache"}
+NATIVE_TWIN_CASE_LABELS = {"value_wal_group_barrier": "group_barrier", "page_cache": "page_cache"}
+NATIVE_TWIN_WAL_GEOMETRY = "native_default"
+NATIVE_TWIN_SPEC_KEYS = frozenset((
+    "schema_version", "mode", "seed", "repeats", "value_sizes", "backends", "keys",
+    "max_cases", "offered_rates", "offered_seconds", "case_deadline_seconds",
+    "hard_deadline_seconds", "export_reserve_seconds", "owner_hosts", "machine_type",
+    "topology", "native_twin"))
+NATIVE_TWIN_BLOCK_KEYS = frozenset((
+    "source_spec", "source_matrix_sha256", "matrix_sha256", "case_prefix",
+    "durability", "case_labels", "native_wal_geometry"))
+
+
+def matrix_digest(jobs):
+    return hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def native_twin_jobs(source_jobs, twin):
+    """Map each reviewed distributed cell to its native cell, workload unchanged."""
+    durability, labels = twin["durability"], twin["case_labels"]
+    source_prefix = twin["source_spec"]["legacy_case_ids"]["prefix"]
+    pattern = re.compile(re.escape(source_prefix) + r"(\d{4})-[A-Za-z0-9_-]+$")
+    jobs = []
+    for job in source_jobs:
+        if job["backend"] not in NVME_BACKENDS:
+            raise ValueError("native twin derives from live NVMe-oF cells only")
+        tier = job.get("durability_tier")
+        if tier not in durability:
+            raise ValueError("distributed cell carries no reviewed durability tier")
+        match = pattern.fullmatch(str(job.get("case_id")))
+        if match is None:
+            raise ValueError("distributed cell does not carry its legacy case number")
+        native = {**job, "backend": "native",
+                  "native_durability": durability[tier],
+                  "native_wal_geometry": twin["native_wal_geometry"]}
+        for name in ("durability_tier", "nvmeof_route", "owner_read_resident_first"):
+            native.pop(name, None)
+        native["case_id"] = "-".join((
+            twin["case_prefix"] + match.group(1), "native", str(native["value_size"]),
+            native["profile"], native["cohort"], labels[durability[tier]],
+            "r" + str(native["repeat"])))
+        jobs.append(native)
+    return jobs
+
+
+def native_twin_matrix(spec):
+    """Build the native twin from the embedded reviewed distributed matrix.
+
+    The spec carries the distributed source so the generator never keeps a
+    second copy of the reviewed matrix. Both digests bind the derivation: the
+    source digest names the five-owner cells, and the matrix digest names the
+    native cells in this exact order.
+    """
+    if not isinstance(spec, dict) or set(spec) != NATIVE_TWIN_SPEC_KEYS:
+        raise ValueError("native twin spec requires its exact schema")
+    twin = spec["native_twin"]
+    if not isinstance(twin, dict) or set(twin) != NATIVE_TWIN_BLOCK_KEYS:
+        raise ValueError("native twin block requires its exact schema")
+    if (spec["schema_version"] != 1 or spec["mode"] != NATIVE_TWIN_MODE
+            or spec["backends"] != ["native"] or spec["owner_hosts"] != 0
+            or spec["machine_type"] != NATIVE_TWIN_MACHINE
+            or spec["topology"] != NATIVE_TWIN_TOPOLOGY
+            or spec["max_cases"] != NATIVE_TWIN_CELLS):
+        raise ValueError("native twin requires its reviewed one-host layout")
+    if (twin["case_prefix"] != NATIVE_TWIN_CASE_PREFIX
+            or twin["durability"] != NATIVE_TWIN_DURABILITY
+            or twin["case_labels"] != NATIVE_TWIN_CASE_LABELS
+            or twin["native_wal_geometry"] != NATIVE_TWIN_WAL_GEOMETRY):
+        raise ValueError("native twin mapping differs from the reviewed mapping")
+    source_spec = dict(twin["source_spec"])
+    if "suite" in source_spec or "native_twin" in source_spec:
+        raise ValueError("native twin source must be the plain distributed matrix")
+    source = make_matrix(source_spec)
+    if matrix_digest(source) != twin["source_matrix_sha256"]:
+        raise ValueError("native twin source differs from the reviewed distributed matrix")
+    jobs = native_twin_jobs(source, twin)
+    if len(jobs) != NATIVE_TWIN_CELLS or matrix_digest(jobs) != twin["matrix_sha256"]:
+        raise ValueError("native twin differs from the reviewed matrix")
+    return jobs
 
 
 def _contract_core_matrix(spec, sources):
@@ -881,8 +1046,9 @@ def _contract_core_matrix(spec, sources):
                 if backend in TRANSPORTS:
                     job["durability_tier"] = arm
                     job["history_persistence"] = "wal_replay"
-                    # Standard one-caller point-mixed uses RemoteDatabaseConfig's default.
-                    job["read_lanes"] = 2
+                    # No cell here names read lanes, so the engine resolves the
+                    # automatic count instead of a pinned 2.
+                    job.pop("read_lanes", None)
                 elif backend == "native":
                     job["native_durability"] = arm
                 elif arm != "synced":
@@ -890,8 +1056,11 @@ def _contract_core_matrix(spec, sources):
                 if backend == "tidehunter_nvme_rdma":
                     job.update(live_settings)
                 route = "-live-nvmeof" if job.get("nvmeof_route") == "live" else ""
+                lanes = job.get("read_lanes")
+                lane_field = ("" if backend not in TRANSPORTS else
+                              "-lanesauto" if lanes is None else f"-lanes{lanes}")
                 job["case_id"] = (f"{len(jobs):04d}-{backend}-{job['value_size']}-{job['profile']}-"
-                                  f"{job['cohort']}-r{job['repeat']}-{arm}{route}")
+                                  f"{job['cohort']}-r{job['repeat']}-{arm}{route}{lane_field}")
                 jobs.append(job)
     if len(jobs) > spec["max_cases"]:
         raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
@@ -922,7 +1091,7 @@ NVMEOF_PATH_LIVE_SETTING_KEYS = (*NVMEOF_PATH_REMOTE_SETTING_KEYS, "nvmeof_route
                                 "live_lease_ahead", "live_polled_writes")
 NVMEOF_PATH_OPTIONAL_LIVE_SETTING_KEYS = ("live_leased_write_window", "live_max_inflight_requests",
                                         "coordinator_read_memory_allowance_bytes", "live_leased_sync",
-                                        "live_pin_read_lanes", "live_leased_write_lanes",
+                                        "live_pin_read_lanes",
                                         "live_leased_flush_min_frame_bytes")
 NVMEOF_PATH_SETTING_KEYS = {
     "native": NVMEOF_PATH_NATIVE_SETTING_KEYS,
@@ -1360,9 +1529,7 @@ def _nvmeof_reads_geometry(path):
         for cache, distribution in ((8 * 1024**2, "uniform"),
                                     (8 * 1024**2, {"zipf": {"exponent": 0.99}}),
                                     (128 * 1024**2 if size == 1024 else 6 * 1024**3, "uniform")):
-            read("G24C", size, coordinator_cache_bytes=cache, distribution=distribution,
-                 **({"coordinator_read_memory_allowance_bytes": 512 * 1024**2 + cache}
-                    if cache >= size * 65536 else {}))
+            read("G24C", size, coordinator_cache_bytes=cache, distribution=distribution)
     for concurrency in (16, 64):
         source = _clone_source(sources, "G21W", "tidehunter_nvme_rdma", 65536, 16,
                                durability_tier="synchronous", diagnostics=None)
@@ -2676,9 +2843,6 @@ def admit_live_write_contract(job, backend_info):
         raise ValueError("invalid live_leased_flush_min_frame_bytes")
     if "live_pin_read_lanes" in job and type(job["live_pin_read_lanes"]) is not bool:
         raise ValueError("invalid live_pin_read_lanes")
-    if "live_leased_write_lanes" in job and (
-            type(job["live_leased_write_lanes"]) is not int or not 1 <= job["live_leased_write_lanes"] <= 4):
-        raise ValueError("invalid live_leased_write_lanes")
     configuration = backend_info.get("configuration", {})
     for key in ("live_leased_sync", "live_leased_flush_min_frame_bytes"):
         if key in job and configuration.get(key) != job[key]:

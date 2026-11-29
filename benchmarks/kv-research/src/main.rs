@@ -33,6 +33,10 @@ fn entry() -> BackendResult<()> {
         return Ok(());
     }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(all(feature = "test-utils", target_os = "linux"))]
+    if kv_research::adoption_crash::maybe_run(&arguments)? {
+        return Ok(());
+    }
     if arguments
         .first()
         .is_some_and(|arg| arg == "--experimental-live-nvmeof-qualification-child")

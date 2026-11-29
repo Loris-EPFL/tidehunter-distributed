@@ -280,9 +280,12 @@ def validate_spec(value):
         raise ValueError('session spec must be a JSON object')
     spec = dict(value)
     allowed = {'schema_version', 'run_id', 'state_dir', 'results_root', 'deadline_utc',
-               'hosts', 'ports', 'allow_loopback_hosts'}
+               'hosts', 'ports', 'allow_loopback_hosts', 'native_twin'}
     if set(spec) - allowed or type(spec.get('schema_version')) is not int or spec['schema_version'] != 1:
         raise ValueError('invalid session spec schema')
+    native_twin = spec.get('native_twin', False)
+    if type(native_twin) is not bool:
+        raise ValueError('native_twin must be a boolean')
     if not isinstance(spec.get('run_id'), str) or not re.fullmatch(r'(?:th-[A-Za-z0-9][A-Za-z0-9_-]{0,78}|bench-[0-9a-f]{16})', spec['run_id']):
         raise ValueError('run_id must be a safe th-* or bench-<16 lowercase hex> identity')
     state = absolute(spec['state_dir'])
@@ -301,6 +304,9 @@ def validate_spec(value):
         raise ValueError('allow_loopback_hosts must be boolean')
     hosts = spec['hosts']
     allowed_counts = tuple(count + 1 for count in cloud_layout.OWNER_HOST_COUNTS)
+    if native_twin:
+        # A native twin is one coordinator host and no owner hosts.
+        allowed_counts = (1,)
     if not isinstance(hosts, list) or len(hosts) not in ((1,) + allowed_counts if local else allowed_counts):
         raise ValueError('expected two or six cloud hosts or explicit local loopback hosts')
     expected = set(range(-1, len(hosts) - 1))

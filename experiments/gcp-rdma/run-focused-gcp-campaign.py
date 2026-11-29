@@ -41,6 +41,12 @@ if 'rehearsal' in args['spec']:
 _, _, ceiling = manual_campaign.reservation_quote(
     args['spec'], config.get('machine_type', 'z4m-highmem-16'))
 manual_campaign.admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd)
+# The native twin is bought beside the five-owner fleet it mirrors, so its
+# refusal is the combined plan, not only its own one-host ceiling.
+if args['spec'].get('native_twin') is not None:
+    manual_campaign.admit_planned_cap(
+        args['spec'], config.get('machine_type', 'z4m-highmem-16'),
+        watch_stop_usd=watch_stop_usd)
 logs = output.parent / (output.name + '-control-log')
 logs.mkdir(exist_ok=False)
 sequence = 0
