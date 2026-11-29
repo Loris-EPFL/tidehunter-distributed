@@ -50,10 +50,12 @@ class PerfSpecTest(unittest.TestCase):
 
     def test_cells_cover_every_plan_axis(self):
         cells = {cell['id']: cell for cell in cloud.PERF_CELLS_V1}
-        self.assertEqual({cell['read_cache_bytes'] for cell in cells.values()},
-                         {0, 256 * 1024**2, 1024**3, 4 * 1024**3})
-        self.assertIn(1000, {cell['value_cache_size'] for cell in cells.values()})
-        self.assertEqual({cell['read_lanes'] for cell in cells.values()}, {2, 4, 8})
+        # The owner decision disables both caches in every cell.
+        self.assertEqual({cell['read_cache_bytes'] for cell in cells.values()}, {0})
+        self.assertEqual({cell['value_cache_size'] for cell in cells.values()}, {0})
+        # None is the engine's automatic lane count at c16 point read.
+        self.assertEqual({cell['read_lanes'] for cell in cells.values()},
+                         {None, 2, 4, 8, 16})
         self.assertTrue(any(cell['pin_read_lanes'] for cell in cells.values()))
         self.assertEqual({cell['io_queues'] for cell in cells.values()}, {4, 8, 16})
         self.assertEqual({cell['poll_queues'] for cell in cells.values()}, {0, 1, 2})

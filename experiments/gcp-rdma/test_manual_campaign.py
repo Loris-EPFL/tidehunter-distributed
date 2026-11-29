@@ -2269,17 +2269,20 @@ class FiveOwnerCampaignTest(unittest.TestCase):
             'nanodollars_per_host_hour': 3287109973,
             'ceiling_numer': 14500, 'ceiling_denom': 11834}}
 
-    def test_reviewed_two_tier_matrix_is_exactly_76_cells(self):
+    def test_reviewed_two_tier_matrix_is_exactly_60_cells(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(len(jobs), manual.TWO_TIER_CELLS)
         digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
                                  separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(digest, manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(len({job['case_id'] for job in jobs}), 76)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 60)
         self.assertTrue(all(job['case_id'].startswith('5o-') for job in jobs))
         self.assertEqual(Counter(job['durability_tier'] for job in jobs),
-                         {'synchronous': 30, 'native': 46})
-        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 60, 'on': 16})
+                         {'synchronous': 30, 'native': 30})
+        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 60})
+        for job in jobs:
+            self.assertEqual(job['coordinator_cache_bytes'], 0)
+            self.assertNotIn('value_cache_size', job)
         self.assertIn('5o-0310-tidehunter_nvme_rdma-1024-point-mixed-primary_rf1-'
                       'synchronous-r0-legacy-presence', [job['case_id'] for job in jobs])
         self.assertEqual(len([job for job in jobs if job['profile'] == 'write-batch32']), 10)
@@ -2306,16 +2309,9 @@ class FiveOwnerCampaignTest(unittest.TestCase):
                                  600 if job['profile'] == 'cold-os-large' else 180)
                 self.assertEqual(config['workload'].get('oracle_presence'),
                                  'legacy' if job['profile'] == 'point-mixed' else None)
-                if job['cache'] == 'on':
-                    self.assertEqual(config['backend']['options']['value_cache_size'], 1000)
-                    self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'],
-                                     1024**3)
-                    self.assertEqual(job['coordinator_read_memory_allowance_bytes'],
-                                     512 * 1024**2 + 1024**3)
-                else:
-                    self.assertNotIn('value_cache_size', config['backend']['options'])
-                    self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'], 0)
-                    self.assertNotIn('coordinator_read_memory_allowance_bytes', job)
+                self.assertNotIn('value_cache_size', config['backend']['options'])
+                self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'], 0)
+                self.assertNotIn('coordinator_read_memory_allowance_bytes', job)
 
     def test_reviewed_window_is_four_hours(self):
         spec = manual.two_tier_spec()
@@ -2328,8 +2324,8 @@ class FiveOwnerCampaignTest(unittest.TestCase):
 
     def test_dry_run_prints_the_reviewed_plan(self):
         plan = manual.dry_run()
-        self.assertEqual(plan['cells'], 76)
-        self.assertEqual(len(plan['ids']), 76)
+        self.assertEqual(plan['cells'], 60)
+        self.assertEqual(len(plan['ids']), 60)
         self.assertEqual(plan['ids'][0],
                          '5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0')
         self.assertEqual(plan['reservation_hours'], 4)
@@ -2337,13 +2333,13 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertEqual(plan['compute_cents'], 7890)
         self.assertEqual(plan['ceiling_cents'], 9668)
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(plan['modeled_minutes'], 212.2)
+        self.assertEqual(plan['modeled_minutes'], 177.0)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(manual.main(['--dry-run']), 0)
         printed = output.getvalue()
-        self.assertIn('"cells": 76', printed)
+        self.assertIn('"cells": 60', printed)
         self.assertIn('"reservation_seconds": 14400', printed)
         self.assertIn('"ceiling_cents": 9668', printed)
 

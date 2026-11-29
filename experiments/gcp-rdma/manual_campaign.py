@@ -98,11 +98,12 @@ REVIEWED_CONTRACT_SPEC = {
 REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_sizes': [512, 4096]}
 
 # Five-owner pairing matrix. The 30 Tidehunter cells the old GCP matrix ran at
-# the synchronous tier, each repeated for the native tier (60), plus the
-# cache-on read families at the native tier (16): 76 cells in one four-hour
-# window. `legacy_case_ids` keeps the old matrix numbers traceable; the digest
-# below binds the exact cell order, ids and fields.
-TWO_TIER_CELLS = 76
+# the synchronous tier, each repeated for the native tier: 60 cells in one
+# four-hour window. The coordinator read cache and the value LRU stay disabled
+# in every cell by owner decision. `legacy_case_ids` keeps the old matrix
+# numbers traceable; the digest below binds the exact cell order, ids and
+# fields.
+TWO_TIER_CELLS = 60
 TWO_TIER_WINDOW_HOURS = 4
 TWO_TIER_CELL_MINUTES = 2.2
 TWO_TIER_FLEET_MINUTES = 45
@@ -116,7 +117,7 @@ TWO_TIER_SPEC = {
     'hard_deadline_seconds': FLEET_SECONDS, 'export_reserve_seconds': 900,
     'tiers': ['synchronous', 'native'],
     'cohorts': ['primary_rf1', 'cold_os_cache'],
-    'cache': ['off', 'on'], 'cache_on_tiers': ['native'],
+    'cache': ['off'],
     'client_shards': 1, 'oracle_presence': 'legacy',
     'legacy_case_ids': {
         'prefix': '5o-',
@@ -154,7 +155,7 @@ TWO_TIER_SPEC = {
         },
     },
 }
-TWO_TIER_MATRIX_SHA256 = 'fc4f6988207b4dd061aa3105c801f727d3c34b05e1c384619478fe7822a6f2b8'
+TWO_TIER_MATRIX_SHA256 = '7ee91454ecc880a7f856afbafc3387a37583953eb917ac7b5e6043056fd60d40'
 
 # Performance-plan experiment (checkpoint-work/research/PERF-PLAN-2026-11-29.md,
 # items 1, 2, 3 and 5). One base read cell and one-variable controls around it
@@ -177,7 +178,7 @@ PERF_SPEC = {
     'perf_variant': workflow_input.cloud_campaign.PERF_VARIANT,
     'perf_diagnostics': True, 'owner_hosts': 5,
 }
-PERF_MATRIX_SHA256 = 'e9bf8121135585463c63ba29c201f99f4f41fe602afb28dec104b127c3e0df03'
+PERF_MATRIX_SHA256 = 'bf7cdc81dd3b917d2fd92a71b5b83b1eb06684f3d2a0dea181dfb66e050f4b39'
 
 # Matrix digests bind the exact reviewed job order and content.
 FOCUSED_MATRIX_SHA256 = {
