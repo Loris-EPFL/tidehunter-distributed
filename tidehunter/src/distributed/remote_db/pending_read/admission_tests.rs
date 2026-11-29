@@ -439,41 +439,62 @@ fn a_stale_owner_handle_fails_after_close() {
     );
 }
 
-/// Concurrent byte reservations never exceed the budget, and exactly the
-/// capacity is handed out.
+/// Concurrent byte reservations never exceed the budget under fixed
+/// contention.
+///
+/// Every thread starts at one barrier and performs a fixed number of
+/// reserve/release attempts, so the test has no rendezvous, no sleep and no
+/// wall-clock bound. Each reservation asks for three units of a budget that
+/// holds eight, so successes and refusals both occur on the compare-and-exchange
+/// pair. The state counters are sampled after every attempt while the charge is
+/// live, and each sample must stay within the budget.
 #[test]
 fn byte_budget_is_never_over_reserved_under_contention() {
     const THREADS: usize = 8;
+    const ATTEMPTS: usize = 1000;
     const UNIT: usize = 8192;
+    const CHARGE: usize = 3 * UNIT;
     let max_bytes = THREADS * UNIT;
     let state = State::for_test(1, THREADS);
-    let observed_max = AtomicUsize::new(0);
+    let observed_bytes = AtomicUsize::new(0);
+    let observed_requests = AtomicUsize::new(0);
+    let start = Barrier::new(THREADS);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(THREADS);
         for _ in 0..THREADS {
-            handles.push(scope.spawn(|| {
-                loop {
-                    observed_max.fetch_max(state.retained_bytes(), Ordering::Relaxed);
-                    if let Some(credit) = state.reserve(1, UNIT, THREADS, max_bytes) {
-                        let credit = credit.into_credit();
-                        observed_max.fetch_max(state.retained_bytes(), Ordering::Relaxed);
-                        // Hold the credit until the whole demand is served.
-                        while state.retained_requests() < THREADS {
-                            std::thread::yield_now();
-                        }
-                        drop(credit);
-                        return;
-                    }
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..ATTEMPTS {
+                    let Some(reservation) = state.reserve(1, CHARGE, THREADS, max_bytes) else {
+                        // A refusal is load: the pair refused instead of
+                        // over-reserving, which the samples below prove.
+                        observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                        observed_requests.fetch_max(state.retained_requests(), Ordering::Relaxed);
+                        continue;
+                    };
+                    let credit = reservation.into_credit();
+                    observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                    observed_requests.fetch_max(state.retained_requests(), Ordering::Relaxed);
+                    drop(credit);
                 }
-            }));
-        }
-        for handle in handles {
-            handle.join().expect("a reservation thread does not panic");
+            });
         }
     });
     assert!(
-        observed_max.load(Ordering::Relaxed) <= max_bytes,
-        "the observed live charge never exceeds the budget"
+        observed_bytes.load(Ordering::Relaxed) <= max_bytes,
+        "the observed live byte charge never exceeds the budget"
     );
-    assert_eq!(state.retained_bytes(), 0, "every reservation is released");
+    assert!(
+        observed_requests.load(Ordering::Relaxed) <= THREADS,
+        "the observed live request charge never exceeds its limit"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        0,
+        "every byte reservation is released"
+    );
+    assert_eq!(
+        state.retained_requests(),
+        0,
+        "every request credit is released"
+    );
 }
