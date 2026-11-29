@@ -1257,6 +1257,8 @@ fn a_short_duplicate_page_coalesces_by_scanning_its_distinct_prefix() {
             "slot {index} answers from its own distinct position"
         );
     }
+}
+
 /// Observed-progress wait with the module's one patience bound.
 fn wait_for(case: &Case, what: &str, mut ready: impl FnMut(&Case) -> bool) {
     let deadline = Instant::now() + WAIT;
