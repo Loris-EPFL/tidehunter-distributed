@@ -576,6 +576,15 @@ def perf_matrix(spec):
         }
         if "batch_size" in cell:
             job["batch_size"] = cell["batch_size"]
+        if cell["profile"] == "write-batch":
+            # The owner's complete-batch admission bound defaults to 32
+            # operations, so a wider put_batch must raise it in the prepared
+            # owner and coordinator documents. The byte bound keeps the engine
+            # default (RESEARCH_BATCH_BYTES) unless the cell needs more.
+            encoded = (cell["value_size"] + 32 + 32) * cell["batch_size"] + 96
+            job["batch_limits"] = {
+                "max_operations": cell["batch_size"],
+                "max_encoded_bytes": max(3 * 1024**2, encoded + 4096)}
         jobs.append(job)
     if len(jobs) > spec["max_cases"]:
         raise ValueError(f"perf matrix contains {len(jobs)} cells, exceeding explicit max_cases")
@@ -2319,6 +2328,13 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         remote["read_lanes"] = planned["read_lanes"]
         remote["pin_read_lanes"] = planned["pin_read_lanes"]
         remote["live_nvme"]["queue_geometry"] = dict(planned["queue_geometry"])
+        if job.get("batch_limits") is not None:
+            limits = remote.get("storage", {}).get("batch_limits")
+            planned_limits = job["batch_limits"]
+            if (not isinstance(limits, dict)
+                    or limits.get("max_operations") != planned_limits["max_operations"]
+                    or limits.get("max_encoded_bytes", 0) < planned_limits["max_encoded_bytes"]):
+                raise ValueError("prepared owner batch limits differ from the planned case")
     config = {"schema_version": 1, "backend": {"kind": "tidehunter" if job["backend"] in NVME_BACKENDS else runtime_backend(job["backend"]), "options": options},
         "seed": job.get("sealed_dataset", {}).get("seed", 1775 + job["repeat"]),
         "namespace": "cloud-" + hashlib.blake2b(job.get("sealed_dataset", job.get("read_tier", {})).get("data_id", job["case_id"]).encode(), digest_size=12).hexdigest(),

@@ -1950,6 +1950,76 @@ def admit_prepared_live_client(live_client, prep, tier):
     return host_nqn
 
 
+def external_prepare_input(config, job, guest_root, *, storage_batches, binary_seal=None):
+    """The exact owner-prepare document of one case.
+
+    Shared by the live launch path and the offline admission tests, so a batch
+    limit or read knob that the prepared document needs is visible in one place.
+    """
+    case = job["case_id"]
+    polling = job.get("owner_polling", "adaptive")
+    if polling not in ("adaptive", "busy"):
+        raise ValueError("owner_polling must be adaptive or busy")
+    owner_hosts = logical_owner_hosts(config, job)
+    prep = {"guest_root": guest_root,
+            "addresses": [h["address"] + ":" + str(9400 + (i if job.get("owner_topology") else 0))
+                          for i, h in enumerate(owner_hosts)],
+            "transport": owner_control_settings(job)["owner_transport"],
+            "max_batches_per_partition": max(16384, storage_batches),
+            "max_admitted_batches": 1_000_000,
+            "coordinator_cache_bytes": job["coordinator_cache_bytes"],
+            "owner_wal_member_read": "async",
+            "polling": polling, "owner_wal_geometry": job.get("owner_wal_geometry", "research")}
+    if "owner_wal_file_bytes" in job:
+        prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
+    if job.get("batch_limits") is not None:
+        prep["batch_limits"] = copy.deepcopy(job["batch_limits"])
+    prep["durability_tier"] = cloud_campaign.durability_tier(job)
+    if job.get("case_kind") == "mainnet_replay":
+        prep.update(replay_node_db_id=0,
+                    batch_limits={"max_operations": 519, "max_encoded_bytes": 500000})
+        if binary_seal is not None:
+            # Archive binaries configure the identity; current coordinators provision it.
+            prep["database"] = list(hashlib.blake2b(case.encode(), digest_size=16).digest())
+    if job.get("nvmeof_route") == "live":
+        live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
+        prep["live_nvmeof"] = live_nvme_preparation(config, case, live_transport)
+        prep["live_nvmeof"].update(inline_reads=job.get("live_inline_reads", True),
+                                   lease_ahead=job.get("live_lease_ahead", True),
+                                   polled_writes=job.get("live_polled_writes", False),
+                                   leased_write_window=job.get("live_leased_write_window"),
+                                   queue_geometry={"io_queues": job.get("live_io_queues", 4),
+                                                   "queue_size": job.get("live_io_queue_size", 128),
+                                                   "poll_queues": job.get("live_poll_queues", 0)})
+        for key in ("leased_sync", "leased_flush_min_frame_bytes", "leased_write_lanes"):
+            if "live_" + key in job:
+                prep["live_nvmeof"][key] = job["live_" + key]
+        if binary_seal is not None:
+            owner_memory = (owner_process_budget(config, job, 0)[1] if job.get("owner_topology")
+                            else config["fleet"]["server_memory_mib"])
+            allowance = job.get("owner_read_memory_allowance_bytes",
+                min(512 * 1024**2, int(owner_memory * 1024**2 // 4)))
+            if allowance + 64 * 1024**2 > owner_memory * 1024**2:
+                raise SafetyError("owner read allowance exceeds its co-located process share")
+            prep.update(owner_read_resident_first=job.get("owner_read_resident_first", False),
+                        owner_read_memory_allowance_bytes=allowance)
+            prep["history_persistence"] = "wal_replay"
+            prep["max_index_bytes"] = 512 * 1024**2  # required by Exact-era archive binaries
+            prep["live_nvmeof"] = archive_live_preparation(prep["live_nvmeof"])
+            prep["live_nvmeof"].update(write_mode="leased", export_mode="per_owner")
+    if "live_pin_read_lanes" in job:
+        prep["pin_read_lanes"] = job["live_pin_read_lanes"]
+    if "read_lanes" in job:
+        prep["read_lanes"] = job["read_lanes"]
+    if "coordinator_read_memory_allowance_bytes" in job:
+        memory = job["coordinator_read_memory_allowance_bytes"]
+        if (job.get("selection") in cloud_campaign.NVMEOF_PATH_SELECTIONS
+                and (type(memory) is not int or not 512 * 1024**2 <= memory <= 16 * 1024**3)):
+            raise SafetyError("coordinator_read_memory_allowance_bytes must be an integer in 512 MiB..16 GiB")
+        prep["coordinator_read_memory_allowance_bytes"] = memory
+    return prep
+
+
 def live_target_for_owner(config, case, index, transport, host_nqn, target="kernel", export_mode="on_demand"):
     """The exact `live_target` of an archive single-database owner launch."""
     prep = archive_live_preparation(live_nvme_preparation(config, case, transport))
@@ -3911,61 +3981,11 @@ class Controller:
         storage_batches = planned_write_batches_per_partition(
             dict(job, owner_count=job.get("owner_count", owner_count)))
         executable, binary_seal = resolve_case_binary(self.config, job)
-        owner_hosts = logical_owner_hosts(self.config, job)
-        prep = {"guest_root": guest_root, "addresses": [h["address"] + ":" + str(9400 + (i if job.get("owner_topology") else 0)) for i, h in enumerate(owner_hosts)],
-                "transport": owner_control_settings(job)["owner_transport"],
-                "max_batches_per_partition": max(16384, storage_batches),
-                "max_admitted_batches": 1_000_000,
-                "coordinator_cache_bytes": job["coordinator_cache_bytes"],
-                "owner_wal_member_read": "async",
-                "polling": polling, "owner_wal_geometry": job.get("owner_wal_geometry", "research")}
-        if "owner_wal_file_bytes" in job:
-            prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
         tier = cloud_campaign.durability_tier(job)
-        prep["durability_tier"] = tier
-        if job.get("case_kind") == "mainnet_replay":
-            prep.update(replay_node_db_id=0,
-                        batch_limits={"max_operations": 519, "max_encoded_bytes": 500000})
-            if binary_seal is not None:
-                # Archive binaries configure the identity; current coordinators provision it.
-                prep["database"] = list(hashlib.blake2b(case.encode(), digest_size=16).digest())
+        live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
+        prep = external_prepare_input(self.config, job, guest_root,
+                                      storage_batches=storage_batches, binary_seal=binary_seal)
         receipts, nonces = {}, {}
-        if job.get("nvmeof_route") == "live":
-            live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
-            prep["live_nvmeof"] = live_nvme_preparation(self.config, case, live_transport)
-            prep["live_nvmeof"].update(inline_reads=job.get("live_inline_reads", True),
-                                       lease_ahead=job.get("live_lease_ahead", True),
-                                       polled_writes=job.get("live_polled_writes", False),
-                                       leased_write_window=job.get("live_leased_write_window"),
-                                       queue_geometry={"io_queues": job.get("live_io_queues", 4),
-                                                       "queue_size": job.get("live_io_queue_size", 128),
-                                                       "poll_queues": job.get("live_poll_queues", 0)})
-            for key in ("leased_sync", "leased_flush_min_frame_bytes", "leased_write_lanes"):
-                if "live_" + key in job:
-                    prep["live_nvmeof"][key] = job["live_" + key]
-            if binary_seal is not None:
-                owner_memory = (owner_process_budget(self.config, job, 0)[1] if job.get("owner_topology")
-                                else self.config["fleet"]["server_memory_mib"])
-                allowance = job.get("owner_read_memory_allowance_bytes",
-                    min(512 * 1024**2, int(owner_memory * 1024**2 // 4)))
-                if allowance + 64 * 1024**2 > owner_memory * 1024**2:
-                    raise SafetyError("owner read allowance exceeds its co-located process share")
-                prep.update(owner_read_resident_first=job.get("owner_read_resident_first", False),
-                            owner_read_memory_allowance_bytes=allowance)
-                prep["history_persistence"] = "wal_replay"
-                prep["max_index_bytes"] = 512 * 1024**2  # required by Exact-era archive binaries
-                prep["live_nvmeof"] = archive_live_preparation(prep["live_nvmeof"])
-                prep["live_nvmeof"].update(write_mode="leased", export_mode="per_owner")
-        if "live_pin_read_lanes" in job:
-            prep["pin_read_lanes"] = job["live_pin_read_lanes"]
-        if "read_lanes" in job:
-            prep["read_lanes"] = job["read_lanes"]
-        if "coordinator_read_memory_allowance_bytes" in job:
-            memory = job["coordinator_read_memory_allowance_bytes"]
-            if (job.get("selection") in cloud_campaign.NVMEOF_PATH_SELECTIONS
-                    and (type(memory) is not int or not 512 * 1024**2 <= memory <= 16 * 1024**3)):
-                raise SafetyError("coordinator_read_memory_allowance_bytes must be an integer in 512 MiB..16 GiB")
-            prep["coordinator_read_memory_allowance_bytes"] = memory
         if platform_module(self.config):
             prep = platform_module(self.config).prepare_transport(self.config, prep)
         dump(directory / "prepare-input.json", prep)
