@@ -751,9 +751,12 @@ class OwnerStopTests(unittest.TestCase):
         mode.owner_processes = entries
         return mode
 
-    def entry(self, process, case, index, stop_file):
+    def entry(self, process, case, index, stop_file, *, owner_pid=None,
+              descriptor=None, unresolved=None):
         return {"process": process, "case": case, "index": index,
-                "launch": {"stop_file": str(stop_file)}}
+                "launch": {"stop_file": str(stop_file)},
+                "owner_pid": process.pid if owner_pid is None else owner_pid,
+                "pidfd": descriptor, "unresolved": unresolved}
 
     def test_a_late_publisher_is_waited_for_before_cleanup(self):
         with tempfile.TemporaryDirectory() as root:
@@ -761,12 +764,18 @@ class OwnerStopTests(unittest.TestCase):
             publish, stop = Path(root) / "host.marker", Path(root) / "stop"
             process = FakeOwnerProcess([sys.executable, str(script),
                                         str(publish), str(stop), "0.4"])
-            entries = [self.entry(process, "case-0", 4, stop)]
-            live = self.mode(entries).stop_owners(10)
-            self.assertEqual(live, [])
-            self.assertTrue(publish.is_file())
-            self.assertTrue(stop.is_file())
-            self.assertIsNotNone(process.poll())
+            descriptor = os.pidfd_open(process.pid)
+            try:
+                entries = [self.entry(process, "case-0", 4, stop,
+                                      descriptor=descriptor)]
+                live = self.mode(entries).stop_owners(10)
+                self.assertEqual(live, [])
+                self.assertTrue(publish.is_file())
+                self.assertTrue(stop.is_file())
+                self.assertTrue(rehearse_kv.pidfd_exited(descriptor))
+                self.assertIsNotNone(process.poll())
+            finally:
+                os.close(descriptor)
 
     def test_an_owner_that_outlives_the_deadline_is_reported(self):
         with tempfile.TemporaryDirectory() as root:
@@ -774,16 +783,63 @@ class OwnerStopTests(unittest.TestCase):
             publish, stop = Path(root) / "host.marker", Path(root) / "stop"
             process = FakeOwnerProcess([sys.executable, str(script),
                                         str(publish), str(stop), "30"])
-            entries = [self.entry(process, "case-0", 3, stop)]
+            descriptor = os.pidfd_open(process.pid)
             try:
+                entries = [self.entry(process, "case-0", 3, stop,
+                                      descriptor=descriptor)]
                 live = self.mode(entries).stop_owners(0.3)
                 self.assertEqual(live, [{"case": "case-0", "index": 3,
                                          "pid": process.pid}])
-                self.assertTrue(process.alive())
+                self.assertFalse(rehearse_kv.pidfd_exited(descriptor))
                 self.assertTrue(stop.is_file())
             finally:
+                os.close(descriptor)
                 process.process.kill()
                 process.process.wait(10)
+
+    def test_a_dead_launcher_does_not_prove_its_owner_exited(self):
+        with tempfile.TemporaryDirectory() as root:
+            owner = self.script(root)
+            launcher = Path(root) / "launcher.py"
+            launcher.write_text(
+                "import subprocess, sys\n"
+                "child = subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2],\n"
+                "                          sys.argv[3], sys.argv[4]])\n"
+                "open(sys.argv[5], 'w').write(str(child.pid))\n")
+            publish, stop = Path(root) / "host.marker", Path(root) / "stop"
+            pidfile = Path(root) / "owner.pid"
+            process = FakeOwnerProcess([sys.executable, str(launcher), str(owner),
+                                        str(publish), str(stop), "0.4", str(pidfile)])
+            self.assertIsNotNone(process.wait(10))
+            self.assertIsNotNone(process.poll())
+            owner_pid = int(pidfile.read_text())
+            descriptor = os.pidfd_open(owner_pid)
+            try:
+                # The client is gone; the owner is still publishing.
+                self.assertFalse(rehearse_kv.pidfd_exited(descriptor))
+                entries = [self.entry(process, "case-0", 4, stop,
+                                      owner_pid=owner_pid, descriptor=descriptor)]
+                live = self.mode(entries).stop_owners(10)
+                self.assertEqual(live, [])
+                self.assertTrue(publish.is_file())
+                # The dead client stays exited; the owner stop was observed
+                # through its own pidfd, not through this handle.
+                self.assertIsNotNone(process.poll())
+            finally:
+                os.close(descriptor)
+
+    def test_an_unresolved_launch_is_reported_not_dropped(self):
+        with tempfile.TemporaryDirectory() as root:
+            stop = Path(root) / "stop"
+            process = FakeOwnerProcess([sys.executable, "-c",
+                                       "import time; time.sleep(0.05)"])
+            process.wait(10)
+            entry = self.entry(process, "case-0", 2, stop, owner_pid=0,
+                               unresolved="owner did not publish its identity")
+            entry["owner_pid"] = None
+            live = self.mode([entry]).stop_owners(0.1)
+            self.assertEqual(live, [{"case": "case-0", "index": 2, "pid": None,
+                                     "unresolved": "owner did not publish its identity"}])
 
     def test_live_owners_keep_the_teardown_from_claiming_empty(self):
         with tempfile.TemporaryDirectory() as root:

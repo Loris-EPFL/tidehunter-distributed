@@ -49,6 +49,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -1187,6 +1188,28 @@ class ManagedProcess:
         self.log.close()
 
 
+def pidfd_exited(descriptor):
+    """True when a pidfd reports that its process has exited."""
+    poller = select.poll()
+    poller.register(descriptor, select.POLLIN)
+    return bool(poller.poll(0))
+
+
+def owner_running(entry):
+    """True when the owner's own process is alive, or its identity is unknown.
+
+    The `docker exec` client is not the owner: it can exit (or be killed)
+    while the owner keeps publishing. Only the pidfd for the host PID read
+    from `owner.pid` proves the owner's life. An unresolved launch is reported
+    as running, so finalisation fails closed instead of claiming an empty
+    teardown.
+    """
+    descriptor = entry.get("pidfd")
+    if descriptor is None:
+        return bool(entry.get("unresolved")) or entry.get("owner_pid") is None
+    return not pidfd_exited(descriptor)
+
+
 class ContainerMode:
     """Local controller adapter that executes every process in its container."""
 
@@ -1233,11 +1256,14 @@ class ContainerMode:
             entry["process"].close()
         for entry in self.owner_processes:
             process = entry["process"]
-            if process.alive():
-                self.kill_in_container(entry["index"], process.pid)
-                if process.wait(5) is None:
-                    self.kill_in_container(entry["index"], process.pid, "KILL")
+            if owner_running(entry):
+                pid = entry.get("owner_pid") or process.pid
+                self.kill_in_container(entry["index"], pid)
+                if not self.wait_owner(entry, 5):
+                    self.kill_in_container(entry["index"], pid, "KILL")
+                    self.wait_owner(entry, 5)
             process.close()
+        self.close_pidfds()
         self.units.clear()
         self.owners.clear()
         self.owner_processes = []
@@ -1245,6 +1271,26 @@ class ContainerMode:
         self.cloud.command = self.original_command
         import campaign
         campaign.admit_config = self.original_admit
+
+    def wait_owner(self, entry, timeout):
+        """Wait for the owner identity, not the docker exec client."""
+        descriptor = entry.get("pidfd")
+        if descriptor is None:
+            return not owner_running(entry) or entry["process"].wait(timeout) is not None
+        poller = select.poll()
+        poller.register(descriptor, select.POLLIN)
+        return bool(poller.poll(max(1, int(float(timeout) * 1000))))
+
+    def close_pidfds(self):
+        for entry in self.owner_processes:
+            descriptor = entry.get("pidfd")
+            if descriptor is None:
+                continue
+            entry["pidfd"] = None
+            try:
+                os.close(descriptor)
+            except OSError:
+                continue
 
     def validate_config(self, config):
         if config is not self.config:
@@ -1292,12 +1338,14 @@ class ContainerMode:
         """Signal every owner of this run to stop, then wait for its exit.
 
         The stop file is an owner's reviewed shutdown request; touching every
-        one first lets all five stop in parallel. The wait is one deadline, not
-        one per owner. Owners that are still alive at the deadline are returned
-        so finalisation can refuse to claim an empty teardown.
+        one first lets all five stop in parallel. Liveness comes from the
+        owner's own pidfd, so a dead `docker exec` client cannot pass for a
+        dead owner. The wait is one deadline, not one per owner. Owners still
+        alive at the deadline, and launches whose identity is unresolved, are
+        returned so finalisation refuses to claim an empty teardown.
         """
         live_entries = [entry for entry in self.owner_processes
-                        if entry["process"].alive()]
+                        if owner_running(entry)]
         for entry in live_entries:
             stop_file = entry["launch"].get("stop_file")
             if not isinstance(stop_file, str) or not stop_file:
@@ -1307,14 +1355,34 @@ class ContainerMode:
             except OSError:
                 continue
         deadline = time.monotonic() + max(0.0, float(timeout))
+        waiting = {}
         for entry in live_entries:
-            entry["process"].wait(max(0.0, deadline - time.monotonic()))
+            descriptor = entry.get("pidfd")
+            if descriptor is not None:
+                waiting[descriptor] = entry
+        if waiting:
+            poller = select.poll()
+            for descriptor in waiting:
+                poller.register(descriptor, select.POLLIN)
+            while waiting:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                events = poller.poll(max(1, int(remaining * 1000)))
+                if not events:
+                    continue
+                for descriptor, _event in events:
+                    poller.unregister(descriptor)
+                    waiting.pop(descriptor, None)
         live = []
         for entry in self.owner_processes:
-            process = entry["process"]
-            if process.poll() is None:
-                live.append({"case": entry["case"], "index": entry["index"],
-                             "pid": process.pid})
+            if not owner_running(entry):
+                continue
+            item = {"case": entry["case"], "index": entry["index"],
+                    "pid": entry.get("owner_pid")}
+            if entry.get("unresolved"):
+                item["unresolved"] = entry["unresolved"]
+            live.append(item)
         return sorted(live, key=lambda item: item["index"])
 
     def environment(self):
@@ -1400,13 +1468,25 @@ class ContainerMode:
             index, [self.config["binary"], "--experimental-storage-node", launch_path],
             pidfile=guest / "owner.pid", environment=environment)
         process = ManagedProcess(argv, guest / "owner.pid", guest / "owner.log")
+        entry = {"process": process, "launch": launch, "path": launch_path,
+                 "guest": guest, "case": case, "index": index,
+                 "owner_pid": process.pid, "pidfd": None,
+                 "unresolved": None}
         if process.pid is None:
+            # The launch cannot be observed: keep it in the stop ledger and
+            # fail closed, because an unreaped owner may still be publishing.
+            entry["unresolved"] = "owner did not publish its identity"
+            self.owner_processes.append(entry)
             if process.alive():
                 process.process.kill()
             process.close()
             raise RehearsalError("owner process did not publish its identity")
-        entry = {"process": process, "launch": launch, "path": launch_path,
-                 "guest": guest, "case": case, "index": index}
+        try:
+            entry["pidfd"] = os.pidfd_open(process.pid)
+        except ProcessLookupError:
+            entry["pidfd"] = None
+        except OSError as error:
+            entry["unresolved"] = type(error).__name__ + ": " + str(error)
         self.owners[(case, index)] = entry
         # Kept after stop_owner pops the case entry: finalisation must reach
         # every process this run started, even one whose stop was interrupted.
