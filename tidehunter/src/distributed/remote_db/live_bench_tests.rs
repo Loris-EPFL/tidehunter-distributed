@@ -218,6 +218,8 @@ fn pin_read_lanes_defaults_off_and_validates_queue_count() {
     let legacy: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
     assert!(!legacy.pin_read_lanes);
     fixture.config.live_nvme = live_config(DurabilityTier::Synchronous);
+    // The grant-cache charge needs room for the lanes this test resolves.
+    fixture.config.read_memory_allowance_bytes = 1024 * MIB;
     fixture.config.pin_read_lanes = true;
     fixture.config.read_lanes = Some(4);
     fixture.config.validate().unwrap();

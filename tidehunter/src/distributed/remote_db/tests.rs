@@ -248,11 +248,13 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
     config.live_nvme.max_inflight_bytes = 4 * 1024 * 1024;
     config.read_lanes = Some(2);
     let owners = config.endpoints.len();
-    let need = 2 * owners * config.live_nvme.max_inflight_bytes + config.max_pending_read_bytes;
+    let grants = crate::distributed::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
+    let lane_bytes = grants * config.live_nvme.max_inflight_bytes;
+    let need = 2 * owners * lane_bytes + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = need;
     assert!(
         config.validate().is_ok(),
-        "the exact lane charge fits the allowance"
+        "the exact grant-cache charge fits the allowance"
     );
     config.read_memory_allowance_bytes = need - 1;
     let error = config
@@ -267,6 +269,12 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
         error.contains(&format!("2 lanes per owner x {owners} owners")),
         "{error}"
     );
+    assert!(
+        error.contains(&format!(
+            "x {grants} grants per lane x 4194304 bytes per ring x 1 rings per grant"
+        )),
+        "{error}"
+    );
     config.read_lanes = Some(8);
     config.read_memory_allowance_bytes = need;
     let error = config
@@ -276,6 +284,52 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
     assert!(
         error.contains(&format!("8 lanes per owner x {owners} owners")),
         "{error}"
+    );
+    // A poll queue adds a second ring per grant, so the same lanes need twice.
+    config.read_lanes = Some(2);
+    config.live_nvme.queue_geometry.poll_queues = 2;
+    let polled_need = 4 * owners * lane_bytes + config.max_pending_read_bytes;
+    config.read_memory_allowance_bytes = polled_need;
+    assert!(
+        config.validate().is_ok(),
+        "the doubled ring count fits the doubled need"
+    );
+    config.read_memory_allowance_bytes = polled_need - 1;
+    let error = config
+        .validate()
+        .expect_err("a polled grant set must charge both rings")
+        .to_string();
+    assert!(error.contains("x 2 rings per grant"), "{error}");
+}
+
+#[test]
+fn campaign_lanes8_five_owner_cell_fits_its_planned_allowance() {
+    // The reviewed perf cell `lanes8`: five owners, eight lanes per owner, a
+    // 32-request live ring of 16 MiB and no read cache. The campaign plans
+    // 5 GiB + 64 MiB for it; the engine must accept exactly that budget.
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.read_cache_bytes = 0;
+    config.max_pending_read_bytes = 64 * 1024 * 1024;
+    config.live_nvme.max_inflight_bytes = 16 * 1024 * 1024;
+    config.read_lanes = Some(8);
+    let planned = 5 * 1024 * 1024 * 1024_u64 + 64 * 1024 * 1024;
+    assert_eq!(config.endpoints.len(), 5, "the perf cell has five owners");
+    assert_eq!(
+        planned,
+        (8 * 5 * crate::distributed::tcp::live_read::LIVE_READ_CACHE_CAPACITY * 16 * 1024 * 1024
+            + 64 * 1024 * 1024) as u64,
+        "the planned budget is the whole grant-cache charge"
+    );
+    config.read_memory_allowance_bytes = planned as usize;
+    assert!(
+        config.validate().is_ok(),
+        "the reviewed lanes8 cell opens at its planned allowance"
+    );
+    config.read_memory_allowance_bytes = planned as usize - 1;
+    assert!(
+        config.validate().is_err(),
+        "one byte below the plan must refuse the cell"
     );
 }
 
@@ -301,7 +355,7 @@ fn open_refuses_an_oversized_lane_count_before_authority_mutation() {
         server_name: "lane-budget".into(),
     });
     let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
-    // 1024 lanes of 4 MiB rings need 4 GiB, above the 512 MiB default allowance.
+    // 1024 lanes of eight 4 MiB rings need 32 GiB, above the 512 MiB default.
     config.read_lanes = Some(1024);
     let Err(error) = RemoteDatabase::open(&path, &shape, config, recovery_metrics()) else {
         panic!("an oversized lane count opened the database");
@@ -855,6 +909,9 @@ fn explicit_cache_host_slice_accepts_large_budgets_and_rejects_overflow() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.read_cache_bytes = 300 * 1024 * 1024;
+    // The lane charge of this fixture (five owners, two lanes, 4 MiB rings)
+    // also needs room; this test covers the cache slice only.
+    config.read_memory_allowance_bytes = 1024 * 1024 * 1024;
     assert!(config.validate().is_ok());
     assert!(config.read_cache_metadata_bytes() > 0);
     assert!(config.read_cache_metadata_bytes() * 100 <= config.read_cache_bytes * 8);

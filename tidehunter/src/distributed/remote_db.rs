@@ -295,12 +295,25 @@ impl RemoteDatabaseConfig {
         (parallelism / owners.max(1)).clamp(1, Self::MAX_AUTO_READ_LANES)
     }
 
-    /// Live read buffers charged for one lane: a lane serves one live request
-    /// at a time, so its ring is bounded by `max_inflight_bytes` (see
-    /// `LiveIo::new`). The retained pools of the lane's idle grants are not
-    /// charged here.
+    /// Live read buffers charged for one lane: the lane's grant cache holds
+    /// `LIVE_READ_CACHE_CAPACITY` grants, each grant holds one `LiveIo` ring
+    /// bounded by `max_inflight_bytes` (see `LiveIo::new`), and a poll queue
+    /// adds a second ring per grant.
     fn read_lane_bytes(&self) -> usize {
-        self.live_nvme.max_inflight_bytes
+        const GRANTS: usize = super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
+        GRANTS
+            .saturating_mul(self.read_rings_per_grant())
+            .saturating_mul(self.live_nvme.max_inflight_bytes)
+    }
+
+    /// Rings one grant opens: the completion ring, and the polled ring when the
+    /// queue geometry asks for poll queues.
+    fn read_rings_per_grant(&self) -> usize {
+        if self.live_nvme.queue_geometry.poll_queues > 0 {
+            2
+        } else {
+            1
+        }
     }
 
     pub fn effective_read_lanes(&self) -> usize {
@@ -325,16 +338,19 @@ impl RemoteDatabaseConfig {
     fn validate_lane_memory(&self) -> Result<(), LocalDbError> {
         let lanes = self.effective_read_lanes();
         let owners = self.endpoints.len();
+        let grants = super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
+        let rings = self.read_rings_per_grant();
+        let ring_bytes = self.live_nvme.max_inflight_bytes;
         let lane_bytes = self.read_lane_bytes();
         let needed = lanes
             .checked_mul(owners)
-            .and_then(|lane_rings| lane_rings.checked_mul(lane_bytes))
+            .and_then(|lane_budgets| lane_budgets.checked_mul(lane_bytes))
             .and_then(|bytes| bytes.checked_add(self.read_cache_bytes))
             .and_then(|bytes| bytes.checked_add(self.max_pending_read_bytes))
             .ok_or_else(|| LocalDbError::new("read lane memory charge overflows"))?;
         if needed > self.read_memory_allowance_bytes {
             return Err(LocalDbError::new(format!(
-                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {lane_bytes} bytes, plus {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {grants} grants per lane x {ring_bytes} bytes per ring x {rings} rings per grant, plus {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
                 self.read_cache_bytes,
                 self.max_pending_read_bytes,
                 self.read_memory_allowance_bytes
