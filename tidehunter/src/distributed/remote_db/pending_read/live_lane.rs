@@ -466,7 +466,13 @@ pub(super) fn run(
     // out here would fail `shutdown`'s drain and drop the ring with the
     // caller's DMA outstanding. Keep it reachable until the caller releases
     // its flight, then drain the real CQEs below.
-    if sleeping_cache.is_none() && lane.scheduling.has_inline() {
+    if lane.scheduling.has_inline() {
+        // The caller can only retire through a cache in the driver. The
+        // worker holds the cache out only while no inline flight exists, so
+        // this restores an invariant rather than changing the normal path.
+        if let Some(cache) = sleeping_cache.take() {
+            driver.live_cache = Some(cache);
+        }
         #[cfg(test)]
         state.worker_shutdown_waiting[node].store(true, Ordering::Release);
         let until = Instant::now() + INLINE_SHUTDOWN_BOUND;

@@ -485,6 +485,19 @@ impl Grant {
         self.inline_io.as_mut().unwrap_or(&mut self.io)
     }
 
+    /// A held terminal completion is not yet delivered; the read-path gates
+    /// must wait for it exactly like a CQE still in the ring. Test builds
+    /// count it, production counts the rings' operations only.
+    #[cfg(test)]
+    fn outstanding(&self) -> usize {
+        self.io.outstanding_with_held()
+            + self
+                .inline_io
+                .as_ref()
+                .map_or(0, LiveIo::outstanding_with_held)
+    }
+
+    #[cfg(not(test))]
     fn outstanding(&self) -> usize {
         self.io.outstanding() + self.inline_io.as_ref().map_or(0, LiveIo::outstanding)
     }
@@ -596,10 +609,34 @@ fn fold_stats(counters: Option<&LiveNvmeCounters>, grant: &mut Grant) {
     }
 }
 
-fn drain_failed_io(grant: &mut Grant) {
-    let _ = grant.io.shutdown();
-    if let Some(io) = &mut grant.inline_io {
-        let _ = io.shutdown();
+/// The operations a ring still owes its owner.
+///
+/// A test hook can hold a harvested completion before it is delivered; the
+/// read path then treats it as outstanding, exactly like the CQE a real ring
+/// still holds. Production counts the ring's operations only.
+#[cfg(test)]
+fn ring_outstanding(io: &LiveIo) -> usize {
+    io.outstanding_with_held()
+}
+
+#[cfg(not(test))]
+fn ring_outstanding(io: &LiveIo) -> usize {
+    io.outstanding()
+}
+
+/// Drain both rings and return the ids of the completions it harvested.
+///
+/// A caller that keeps unharvested inline ids removes the returned ids: their
+/// CQEs no longer exist, so the ids must not stay reserved.
+fn drain_failed_io(grant: &mut Grant) -> SmallVec<[u64; 8]> {
+    let mut drained = SmallVec::new();
+    if let Ok(completions) = grant.io.shutdown() {
+        drained.extend(completions.into_iter().map(|completion| completion.id));
+    }
+    if let Some(io) = &mut grant.inline_io
+        && let Ok(completions) = io.shutdown()
+    {
+        drained.extend(completions.into_iter().map(|completion| completion.id));
     }
     // Index/file pins may retire only after all terminal CQEs. A failed drain
     // with outstanding DMA cannot return safely; match LiveIo's fail-stop rule.
@@ -611,6 +648,7 @@ fn drain_failed_io(grant: &mut Grant) {
         );
         std::process::abort();
     }
+    drained
 }
 
 /// Whether a grant's pinned controller is verifiably gone.
@@ -695,6 +733,11 @@ pub(crate) struct LiveReadCache {
     /// Test-only rendezvous after an inline submission; see `InlineHandle`.
     #[cfg(test)]
     inline_submit_barrier: Option<Arc<std::sync::Barrier>>,
+    /// Test-only override of the follower wake slice. A large value makes a
+    /// missed handoff sleep until the read deadline, so a test sees the
+    /// timeout the bug produces instead of a short delay.
+    #[cfg(test)]
+    inline_wake_slice: Option<Duration>,
     max_requests: usize,
     next_token: u64,
     next_flight: u64,
@@ -759,6 +802,8 @@ impl LiveReadCache {
             lane_connect_timeout_ms: 0,
             #[cfg(test)]
             inline_submit_barrier: None,
+            #[cfg(test)]
+            inline_wake_slice: None,
             max_requests,
             next_token: 1,
             next_flight: 1,
@@ -875,7 +920,7 @@ impl LiveReadCache {
         // their CQEs only release the ring's buffers.
         self.reap_inline_residue(client.live_counters.as_deref());
         for index in 0..self.grants.len() {
-            if self.grants[index].io.outstanding() == 0 {
+            if ring_outstanding(&self.grants[index].io) == 0 {
                 continue;
             }
             match self.grants[index].io.progress() {
@@ -931,7 +976,7 @@ impl LiveReadCache {
         wait_ready(
             self.grants
                 .iter_mut()
-                .filter(|grant| grant.io.outstanding() > 0)
+                .filter(|grant| ring_outstanding(&grant.io) > 0)
                 .map(|grant| &mut grant.io),
             self.waker.as_ref(),
             timeout,
@@ -997,7 +1042,7 @@ impl LiveReadCache {
         self.inline_grants.clear();
         self.inline_pending_ids.clear();
         for mut grant in self.grants.drain(..) {
-            drain_failed_io(&mut grant);
+            let _ = drain_failed_io(&mut grant);
             fold_stats(client.live_counters.as_deref(), &mut grant);
             let token = grant.token;
             drop(grant);
@@ -2184,7 +2229,7 @@ impl LiveReadCache {
         let grant = &mut self.grants[index];
         // Drained completions are dropped: every flight on this grant fails.
         // Do not release any flight's index pin until its terminal CQE retired.
-        drain_failed_io(grant);
+        let drained = drain_failed_io(grant);
         grant.broken = true;
         if let GrantScope::Subsystem {
             generation,
@@ -2196,6 +2241,10 @@ impl LiveReadCache {
         }
         fold_stats(client.live_counters.as_deref(), grant);
         let id = grant.id;
+        // The drain harvested these CQEs; their ids must not stay reserved.
+        for id in drained {
+            self.inline_pending_ids.remove(&id);
+        }
         let failed: Vec<u64> = self
             .flights
             .iter()

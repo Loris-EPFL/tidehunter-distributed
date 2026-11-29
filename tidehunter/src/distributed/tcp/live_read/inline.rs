@@ -485,15 +485,21 @@ impl InlineFlight {
     fn take(&self) -> Option<Result<Vec<Bytes>, TcpError>> {
         self.result.lock().take()
     }
-    /// Wait until the flight is done or `until` passes. False means the bound
-    /// passed first; the flight may still be outstanding.
-    pub(crate) fn wait_until(&self, until: Instant) -> bool {
-        let mut guard = self.signal.lock();
+    /// The wake counter, sampled under the lane driver lock at the role
+    /// claim. A leader handoff wakes its successor under that lock, so a
+    /// waiter that carries this value never sleeps through a handoff.
+    pub(crate) fn wake_epoch(&self) -> u64 {
         // Acquire: pair with `wake`'s Release bump.
-        let observed = self.wake_epoch.load(Ordering::Acquire);
+        self.wake_epoch.load(Ordering::Acquire)
+    }
+    /// Wait until the flight is done, the epoch moves away from `observed`, or
+    /// `until` passes. False means the caller must recheck its role or the
+    /// authority state; the flight may still be outstanding.
+    pub(crate) fn wait_until_from(&self, until: Instant, observed: u64) -> bool {
+        let mut guard = self.signal.lock();
         while !self.is_done() {
             // A role change or poison woke this flight: recheck, do not sleep.
-            if self.wake_epoch.load(Ordering::Acquire) != observed {
+            if self.wake_epoch() != observed {
                 return false;
             }
             if Instant::now() >= until {
@@ -604,11 +610,18 @@ impl LiveReadCache {
         }
     }
 
-    /// Test-only: release completions held by `hold_inline_completions`.
+    /// Test-only: release completions held by `hold_inline_completions` and
+    /// wake the lane. The held completion retired in the kernel, so its
+    /// release makes no descriptor readable; the wake makes a leader that is
+    /// already sleeping on the ring observe it.
     #[cfg(test)]
     pub(crate) fn release_inline_held(&mut self) {
         for grant in &mut self.grants {
             grant.inline_io_mut().release_held();
+        }
+        if let Some(waker) = &self.waker {
+            // A failed wake only costs one wait slice; the ring still drains.
+            let _ = waker.wake();
         }
     }
 
@@ -675,14 +688,28 @@ impl LiveReadCache {
             }
         };
         match result {
-            Ok(LiveSubmitOutcome::Submitted) => Ok(InlineHandle {
-                grant_index: index,
-                grant_id,
-                flight,
-                deadline,
-                #[cfg(test)]
-                barrier: self.inline_submit_barrier.clone(),
-            }),
+            Ok(LiveSubmitOutcome::Submitted) => {
+                if let Some(counters) = &self.lane_counters {
+                    let inline_flights = self
+                        .inline_grants
+                        .values()
+                        .map(|state| state.flights.len() as u64)
+                        .sum();
+                    counters.record_grant_hit();
+                    counters.record_lane_inflight(
+                        inline_flights,
+                        self.grants[index].outstanding() as u64,
+                    );
+                }
+                Ok(InlineHandle {
+                    grant_index: index,
+                    grant_id,
+                    flight,
+                    deadline,
+                    #[cfg(test)]
+                    barrier: self.inline_submit_barrier.clone(),
+                })
+            }
             Ok(LiveSubmitOutcome::Full) => {
                 self.forget_inline_flight(grant_id, id);
                 Err(InlineBeginError::Credit)
@@ -868,7 +895,12 @@ impl LiveReadCache {
         };
         let grant_id = handle.grant_id;
         let mapped = self.fail_inline_grant_flights(index, grant_id, &error, handle.deadline, None);
-        drain_failed_io(&mut self.grants[index]);
+        // The drain retires every CQE this grant owned; their ids must not
+        // stay reserved, or the lane would wait for completions that no
+        // longer exist.
+        for id in drain_failed_io(&mut self.grants[index]) {
+            self.inline_pending_ids.remove(&id);
+        }
         mapped
     }
 
@@ -893,16 +925,17 @@ impl LiveReadCache {
 
     /// Remove the flight record. Returns its terminal result when one was
     /// routed, plus whether the reap turn was handed to another flight.
+    ///
+    /// The request id is not removed here. `fail_inline_grant_flights` can
+    /// complete a flight whose SQE is still in the ring; only the code that
+    /// actually harvests the CQE (`inline_progress`, the residue reaper,
+    /// `poll`) or drains the ring may release the id, so the late completion
+    /// is discarded instead of poisoning the lane.
     pub(crate) fn finish_inline(
         &mut self,
         handle: &InlineHandle,
     ) -> (Option<Result<Vec<Bytes>, TcpError>>, bool) {
         let result = handle.flight.take();
-        if result.is_some() || handle.flight.is_done() {
-            self.inline_pending_ids.remove(&handle.flight.id());
-        }
-        // Otherwise the CQE may still arrive: keep the id so a later progress
-        // call discards its result instead of poisoning the lane worker.
         let target = self.release_inline_leader(handle);
         let handed = target.is_some();
         if let Some(target) = target {
@@ -932,15 +965,28 @@ impl LiveReadCache {
             })
     }
 
+    /// Test-only: override the follower wake slice.
+    #[cfg(test)]
+    pub(crate) fn set_inline_wake_slice(&mut self, slice: Option<Duration>) {
+        self.inline_wake_slice = slice;
+    }
+
     /// Wait bound for one leader sleep: the earliest pending deadline, capped
     /// so poison and shutdown are observed.
     pub(crate) fn inline_wait_bound(&self, handle: &InlineHandle, now: Instant) -> Duration {
+        #[cfg(test)]
+        let slice = self.inline_wake_slice.unwrap_or(INLINE_WAKE_SLICE);
+        #[cfg(not(test))]
+        let slice = INLINE_WAKE_SLICE;
         self.inline_wait_deadline(handle)
             .min(handle.deadline)
             .saturating_duration_since(now)
-            .min(INLINE_WAKE_SLICE)
+            .min(slice)
     }
 
+    /// Polled rings have no completion eventfd: the leader spins in
+    /// `wait_inline_flight`'s outer loop, which reacquires the driver for each
+    /// non-blocking progress call.
     pub(crate) fn inline_grant_polled(&self, handle: &InlineHandle) -> bool {
         self.inline_grant_index(handle)
             .is_some_and(|index| self.grants[index].inline_io().polled())
@@ -965,20 +1011,16 @@ impl LiveReadCache {
             .map(|index| self.grants[index].inline_io().ring_fd())
     }
 
-    /// Polled rings have no completion eventfd: the leader spins inside the
-    /// queue's own wait, as the exclusive inline path did.
-    pub(crate) fn inline_wait(&mut self, handle: &InlineHandle, timeout: Duration) {
-        if let Some(index) = self.inline_grant_index(handle) {
-            let _ = self.grants[index].inline_io_mut().wait(timeout);
-        }
-    }
-
     /// Discard completions of inline reads whose owner already returned. The
     /// ring still owns their buffers until these CQEs arrive.
+    ///
+    /// A grant with a live inline flight is skipped: that flight's leader
+    /// drains its own ring and routes the completion to the flight. An
+    /// abandoned flight on another grant must not wait for it, or its ring
+    /// slot, buffer and owner pin stay charged until every inline flight of
+    /// the lane ends (and an overdue request can abort the process).
     pub(crate) fn reap_inline_residue(&mut self, counters: Option<&LiveNvmeCounters>) {
-        if self.inline_pending_ids.is_empty() || !self.inline_grants.is_empty() {
-            // Registered flights route their own completions through their
-            // leader; only abandoned ids are discarded here.
+        if self.inline_pending_ids.is_empty() {
             return;
         }
         // An inline read with no poll queue shares the lane's ring. Its
@@ -986,16 +1028,23 @@ impl LiveReadCache {
         // otherwise `poll` routes the shared completions itself.
         let shared_idle = self.requests.is_empty();
         for index in 0..self.grants.len() {
+            if self
+                .inline_grants
+                .get(&self.grants[index].id)
+                .is_some_and(|state| !state.is_empty())
+            {
+                continue;
+            }
             let grant = &mut self.grants[index];
             let result = match &mut grant.inline_io {
                 Some(io) => {
-                    if io.outstanding() == 0 {
+                    if ring_outstanding(io) == 0 {
                         continue;
                     }
                     io.progress()
                 }
                 None => {
-                    if !shared_idle || grant.io.outstanding() == 0 {
+                    if !shared_idle || ring_outstanding(&grant.io) == 0 {
                         continue;
                     }
                     grant.io.progress()
