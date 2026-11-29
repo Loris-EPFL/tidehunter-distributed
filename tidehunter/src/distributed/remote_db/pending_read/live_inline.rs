@@ -65,8 +65,8 @@ impl ReadService {
         node: &crate::distributed::tcp::StorageNode,
         position: VersionPosition,
     ) {
-        let lanes = self.lanes.read();
-        let mut driver = lanes[0][0].driver.lock();
+        let lanes = self.lanes[0].read();
+        let mut driver = lanes[0].driver.lock();
         crate::distributed::tcp::live_read::tests::install_owner_local(
             driver.live_cache.as_mut().unwrap(),
             node,
@@ -84,8 +84,8 @@ impl ReadService {
         position: VersionPosition,
         path: &std::path::Path,
     ) {
-        let lanes = self.lanes.read();
-        let lane = &lanes[0][node];
+        let lanes = self.lanes[0].read();
+        let lane = &lanes[node];
         let driver = lane.driver.lock();
         assert!(
             driver.live_cache.is_some(),
@@ -106,8 +106,8 @@ impl ReadService {
         node: &crate::distributed::tcp::StorageNode,
         position: VersionPosition,
     ) -> bool {
-        let lanes = self.lanes.read();
-        let lane = &lanes[0][0];
+        let lanes = self.lanes[0].read();
+        let lane = &lanes[0];
         let mut driver = lane.driver.lock();
         let client = lane.client.lock();
         let cache = driver
@@ -126,8 +126,8 @@ impl ReadService {
         node: usize,
         position: &VersionPosition,
     ) -> bool {
-        let lanes = self.lanes.read();
-        let lane = &lanes[0][node];
+        let lanes = self.lanes[0].read();
+        let lane = &lanes[node];
         let mut driver = lane.driver.lock();
         let cache = driver
             .live_cache
@@ -143,8 +143,8 @@ impl ReadService {
         node: usize,
         lost: bool,
     ) {
-        let lanes = self.lanes.read();
-        let lane = &lanes[0][node];
+        let lanes = self.lanes[0].read();
+        let lane = &lanes[node];
         let mut driver = lane.driver.lock();
         driver
             .live_cache
@@ -189,7 +189,10 @@ impl ReadService {
             return Err(LocalDbError::new(BYTE_BUDGET));
         }
         let fallback = |counter, reason| self.live_inline_fallback(node, counter, reason, trace);
-        let mut flights = self.state.flights.lock();
+        let Some(registry) = self.state.flights.get(node) else {
+            return Err(LocalDbError::new("read reactor stopped"));
+        };
+        let mut flights = registry.lock();
         if flights.find(node, position).is_some() {
             return fallback(
                 |d| &d.live_inline_fallback_coalesced,
@@ -208,8 +211,7 @@ impl ReadService {
                 "live_inline_fallback_credit",
             );
         }
-        let (lane, reservation, credit) = {
-            let mut retained = self.state.retained.lock();
+        let (lane, reservation, lane_credit, admission) = {
             // Acquire: pair with close/poison and admission-pause publication.
             if self.failed() || self.state.stopped.load(Ordering::Acquire) {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
@@ -221,22 +223,18 @@ impl ReadService {
                     "live_inline_fallback_drain",
                 );
             }
-            if self.state.admission_paused.load(Ordering::Acquire) {
+            // SeqCst: the pause sets its flag and then reads both counters, so
+            // one side of this handshake always observes the other.
+            if self.state.admission_paused.load(Ordering::SeqCst) {
                 return fallback(
                     |d| &d.live_inline_fallback_paused,
                     "live_inline_fallback_paused",
                 );
             }
-            if retained.0 == self.max_requests || bytes > self.max_bytes() - retained.1 {
-                return fallback(
-                    |d| &d.live_inline_fallback_credit,
-                    "live_inline_fallback_credit",
-                );
-            }
-            let lanes = self.lanes.read();
-            let lanes = lanes
-                .get(node)
-                .ok_or_else(|| LocalDbError::new("read reactor stopped"))?;
+            let Some(lane_set) = self.lanes.get(node) else {
+                return Err(LocalDbError::new("read reactor stopped"));
+            };
+            let lanes = lane_set.read();
             // Relaxed: round robin is only a fairness hint, not ownership.
             let next = self.next[node].fetch_add(1, Ordering::Relaxed);
             let mut selected = None;
@@ -255,24 +253,40 @@ impl ReadService {
                 selected = Some(lane.clone());
                 break;
             }
+            drop(lanes);
             let Some(lane) = selected else {
                 return fallback(
                     |d| &d.live_inline_fallback_busy,
                     "live_inline_fallback_busy",
                 );
             };
-            retained.0 += 1;
-            retained.1 += bytes;
+            // Both guards exist before any refusal can return, so every early
+            // exit releases the lane's reservation and outstanding count.
             let reservation = InlineLaneReservation(lane.scheduling.clone());
-            let credit = Arc::new(Credit {
-                state: self.state.clone(),
-                bytes,
-                requests: 1,
-            });
-            (lane, reservation, credit)
-        };
-        let lane_credit = LaneCredit {
-            outstanding: lane.outstanding.clone(),
+            let lane_credit = LaneCredit {
+                outstanding: lane.outstanding.clone(),
+            };
+            let Some(admission) = self
+                .state
+                .reserve(1, bytes, self.max_requests, self.max_bytes())
+            else {
+                return fallback(
+                    |d| &d.live_inline_fallback_credit,
+                    "live_inline_fallback_credit",
+                );
+            };
+            // SeqCst: the reverse of the pause handshake; a reservation that
+            // lands after the flag is set is refused and released on drop.
+            if self.state.admission_paused.load(Ordering::SeqCst) {
+                return fallback(
+                    |d| &d.live_inline_fallback_paused,
+                    "live_inline_fallback_paused",
+                );
+            }
+            if self.failed() || self.state.stopped.load(Ordering::Acquire) {
+                return Err(LocalDbError::new("read authority is poisoned or closed"));
+            }
+            (lane, reservation, lane_credit, admission)
         };
         // Lock order is driver, client. Neither acquisition may wait. Outstanding
         // covers inbox, overflow and worker-local waiting/flying requests, not
@@ -326,7 +340,9 @@ impl ReadService {
             completion: FlightCompletion::new(),
             // Set at submission below: admission locks and pauses do not count.
             io_deadline: Mutex::new(None),
-            _credit: credit,
+            // Published only now: every earlier refusal refunded the
+            // reservation silently, so it could not signal progress.
+            _credit: admission.into_credit(),
         });
         flights.insert(&flight);
         drop(flights);
@@ -418,12 +434,13 @@ impl ReadService {
             entered.send(()).unwrap();
             resume.recv().unwrap();
         }
-        let mut flights = self.state.flights.lock();
         // Lane work never joins this flight (`FlightRegistry::find_lane`), and
         // every upgrade of the registry's weak flight happens under this lock,
-        // so the producer is the flight's only consumer here. Unregister in the
-        // same critical section as the decision; the not-ready signal prevents
-        // slot reuse until retirement.
+        // so the producer is the flight's only consumer here. Hold the lock
+        // through the lane release: a caller that misses the unregistered
+        // flight must observe a released lane, not transient backpressure from
+        // this producer's retired I/O.
+        let mut flights = registry.lock();
         flights.clear_slot(slot);
         if let Some(trace) = trace {
             trace.event(if result.is_err() {
@@ -436,12 +453,9 @@ impl ReadService {
         drop(driver);
         drop(lane_credit);
         drop(reservation);
-        // A caller missing the unregistered flight must see a released lane,
-        // not transient backpressure from this producer's retired I/O.
         drop(flights);
         drop(flight);
-        self.state.flight_ready[slot].retire();
-        self.state.notify_admission();
+        self.state.retire_flight_and_notify(slot);
         match result {
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {
                 // The cached grant's controller was verifiably deleted. This

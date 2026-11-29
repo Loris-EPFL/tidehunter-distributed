@@ -452,7 +452,7 @@ fn coalesced_submissions_share_one_flight() {
     assert_eq!(first.finish_member().unwrap(), case.frames[0]);
     assert_eq!(second.finish_member().unwrap(), case.frames[0]);
     assert_eq!(
-        case.reads.state.retained.lock().0,
+        case.reads.state.retained_requests(),
         0,
         "both callers released their credits"
     );
@@ -759,8 +759,8 @@ fn an_inline_read_i_o_deadline_must_stay_typed_and_retryable() {
 fn a_submission_time_timeout_is_retried_within_the_call_deadline() {
     let case = Case::new(1);
     {
-        let lanes = case.reads.lanes.read();
-        let mut driver = lanes[0][0].driver.lock();
+        let lanes = case.reads.lanes[0].read();
+        let mut driver = lanes[0].driver.lock();
         driver
             .live_cache
             .as_mut()

@@ -68,6 +68,16 @@ read_diagnostics!(
     // timeout, and a submission-time retry of an idempotent member read.
     read_timeouts,
     read_retries,
+    // Admission credit and completion signalling. `admission_parks` counts a
+    // real park on the credit signal, `admission_wakes` counts every wake it
+    // emitted. One completion batch retires every flight that one poll
+    // finished, and `completion_wakes` counts the condvar wakes that batch
+    // emitted, so `completion_wakes / completion_batches` is the measured
+    // wake-ups per completion.
+    admission_parks,
+    admission_wakes,
+    completion_batches,
+    completion_wakes,
 );
 impl ReadDiagnostics {
     pub(super) fn inline_complete(&self, elapsed_ns: u64) {
