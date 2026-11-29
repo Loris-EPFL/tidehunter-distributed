@@ -378,6 +378,7 @@ class PerfDiagnosticTest(unittest.TestCase):
                         source.index('post_measurement_diagnostics'))
         self.assertLess(source.index('post_measurement_diagnostics'),
                         source.index('measurement.observed'))
+        self.assertIn('post_measurement_diagnostics(job, directory, end)', source)
         self.assertLess(source.index('confirm_perf_trace_stopped()'),
                         source.index('measurement-before.json'))
         self.assertIn('nvmet tracer exit is unconfirmed', source)
@@ -390,14 +391,35 @@ class PerfDiagnosticTest(unittest.TestCase):
                            'repository_root': str(ROOT),
                            'fdb_library_dir': str(ROOT)}
         instance.perf_fio_attempted = False
-        instance.remaining = lambda **_: 20
+        instance.clock = time.monotonic
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             job = {'nvmeof_route': 'live'}
-            instance.post_measurement_diagnostics(job, directory)
+            instance.post_measurement_diagnostics(job, directory, time.monotonic() + 60)
             evidence = json.loads((directory / 'perf-fio-diagnostic.json').read_text())
             self.assertIn(evidence['status'], {'completed', 'not_available', 'failed'})
-            self.assertIsNone(instance.post_measurement_diagnostics(job, directory))
+            self.assertIsNone(instance.post_measurement_diagnostics(
+                job, directory, time.monotonic() + 60))
+
+    def test_fio_skips_when_case_slack_is_short(self):
+        instance = object.__new__(controller.Controller)
+        instance.config = {'spec': {'perf_diagnostics': True},
+                           'repository_root': str(ROOT),
+                           'fdb_library_dir': str(ROOT)}
+        instance.perf_fio_attempted = False
+        instance.clock = time.monotonic
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(controller, 'command',
+                                  side_effect=AssertionError('fio must not run')):
+            directory = Path(temporary)
+            job = {'nvmeof_route': 'live'}
+            evidence = instance.post_measurement_diagnostics(
+                job, directory, time.monotonic() + controller.PERF_FIO_RESERVE_SECONDS - 1)
+            self.assertEqual(evidence['status'], 'skipped')
+            self.assertEqual(evidence['reason'], 'insufficient case slack')
+            self.assertLess(evidence['slack_seconds'], controller.PERF_FIO_RESERVE_SECONDS)
+            recorded = json.loads((directory / 'perf-fio-diagnostic.json').read_text())
+            self.assertEqual(recorded, evidence)
 
 
 class GuestDispatchTest(unittest.TestCase):
