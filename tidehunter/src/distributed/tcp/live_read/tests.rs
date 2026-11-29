@@ -213,6 +213,15 @@ pub(crate) fn arm_inline_short_read_loss(
     true
 }
 
+/// The owner pin token `install_owner_local` inserts. A test outside this
+/// module can check that the lane releases the real pin, not only its grant.
+pub(crate) const OWNER_LOCAL_PIN: [u8; 16] = [42; 16];
+
+/// Whether the owner's inventory still holds this live pin token.
+pub(crate) fn owner_holds_live_pin(node: &super::super::StorageNode, token: [u8; 16]) -> bool {
+    node.inventory.lock().live_pins.contains_key(&token)
+}
+
 /// Pin the owner's real WAL inode and open it as a local namespace. Only
 /// target/controller setup is replaced; validation and pin release are real.
 pub(crate) fn install_owner_local(
@@ -245,7 +254,7 @@ pub(crate) fn install_owner_local(
         },
         segment,
     };
-    let token = [42; 16];
+    let token = OWNER_LOCAL_PIN;
     let mut inventory = node.inventory.lock();
     assert!(
         inventory

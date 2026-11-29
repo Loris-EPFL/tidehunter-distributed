@@ -44,6 +44,7 @@ use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::remote_db::RemoteEndpoint;
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::tcp::leased_tests::Fixture;
+use crate::distributed::tcp::live_read::tests::{OWNER_LOCAL_PIN, owner_holds_live_pin};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::{KeyShape, KeySpace};
@@ -1476,6 +1477,10 @@ fn shutdown_keeps_the_cache_until_an_inline_call_retires_its_flight() {
         leader_waiting
             .recv_timeout(WAIT)
             .expect("the inline flight claims the reap turn");
+        assert!(
+            owner_holds_live_pin(&case.fixture.node, OWNER_LOCAL_PIN),
+            "the owner pin is held while the inline flight owns its grant"
+        );
         case.reads.poison();
         // Let the parked worker run its exit path while the flight is still
         // registered and its CQE unharvested.
@@ -1496,6 +1501,10 @@ fn shutdown_keeps_the_cache_until_an_inline_call_retires_its_flight() {
     // Joining the reactor joins the worker; the cache must have drained the
     // real CQE after the caller retired its flight.
     case.reads.stop();
+    assert!(
+        !owner_holds_live_pin(&case.fixture.node, OWNER_LOCAL_PIN),
+        "the lane releases the owner pin after its final drain"
+    );
     let error = error.expect_err("a poisoned authority fails the inline read");
     assert!(
         error.to_string().contains("poisoned"),
