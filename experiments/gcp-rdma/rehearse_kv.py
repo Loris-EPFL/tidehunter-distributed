@@ -717,13 +717,19 @@ class CleanupPlan:
 
 
 def cleanup_plan(configfs, sysfs_nvme, scope):
-    """Build the exact removal steps; every nvmet path is inside the scope."""
+    """Build the exact removal steps; every nvmet path is inside the scope.
+
+    Host removal needs recorded evidence: a scoped subsystem link still visible
+    now is persisted before the first step, and only recorded candidates that
+    no subsystem outside this plan links are planned. A host object that was
+    never recorded is left alone.
+    """
     configfs = Path(configfs)
     plan = CleanupPlan()
     plan.subsystems = owned_subsystems(configfs, scope)
-    plan.hosts = owned_hosts(configfs, scope)
+    merge_recorded_hosts(scope, scoped_linked_hosts(configfs, scope))
     plan.recorded_hosts = removable_recorded_hosts(configfs, scope, plan.subsystems)
-    plan.hosts = sorted(set(plan.hosts) | set(plan.recorded_hosts))
+    plan.hosts = list(plan.recorded_hosts)
     plan.ports = owned_ports(configfs, scope)
     plan.sysfs_nvme = Path(sysfs_nvme)
     plan.fixture = Path(scope.work) / "fixture"

@@ -352,25 +352,45 @@ class ScopeTests(unittest.TestCase):
             other.parent.mkdir(parents=True)
             other.write_text(yaml.safe_dump({"node": {"live_target": {"host_nqn": "nqn.other:1"}}}))
             (configfs / "hosts" / commission).mkdir()
+            # The owner stopped: its subsystem and service host are gone, so no
+            # scoped link can prove the commissioning host any more.
+            (configfs / "ports" / "1000" / "subsystems" / own).unlink()
+            shutil.rmtree(configfs / "subsystems" / own)
+            (configfs / "hosts" / own_host).rmdir()
             self.assertEqual(rehearse_kv.read_recorded_hosts(scope), [])
             with mock.patch.object(rehearse_kv, "docker") as docker:
                 docker.return_value.stdout = ""
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertFalse(report["empty"])
-            self.assertEqual(report["owner_hosts"], [commission, own_host])
+            self.assertEqual(report["owner_hosts"], [commission])
             # The launch identity is evidence only: removal needs the record.
             plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
-            self.assertNotIn(commission, plan.recorded_hosts)
+            self.assertEqual(plan.recorded_hosts, [])
             with mock.patch.object(rehearse_kv, "remove_configfs_dir",
                                    side_effect=lambda path: shutil.rmtree(path)):
                 self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
             self.assertTrue((configfs / "hosts" / commission).is_dir())
-            self.assertFalse((configfs / "hosts" / own_host).exists())
             with mock.patch.object(rehearse_kv, "docker") as docker:
                 docker.return_value.stdout = ""
                 report = rehearse_kv.teardown_report(configfs, sysfs, scope)
             self.assertEqual(report["owner_hosts"], [commission])
             self.assertFalse(report["empty"])
+
+    def test_planning_persists_a_scoped_link_before_removing_its_host(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            stray = own_host.replace("p00000000", "p00000001")
+            (configfs / "hosts" / stray).mkdir()
+            self.assertEqual(rehearse_kv.read_recorded_hosts(scope), [])
+            plan = rehearse_kv.cleanup_plan(configfs, sysfs, scope)
+            self.assertEqual(plan.recorded_hosts, [own_host])
+            self.assertIn(own_host, rehearse_kv.read_recorded_hosts(scope))
+            with mock.patch.object(rehearse_kv, "remove_configfs_dir",
+                                   side_effect=lambda path: shutil.rmtree(path)):
+                self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
+            self.assertFalse((configfs / "hosts" / own_host).exists())
+            self.assertTrue((configfs / "hosts" / stray).is_dir())
+            self.assertTrue((configfs / "hosts" / foreign_host).is_dir())
 
     def test_owner_storage_outside_the_fixture_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
@@ -817,6 +837,28 @@ class RootGateTests(unittest.TestCase):
                     rehearse_kv.require_root_setup(False, configfs=configfs,
                                                    dev=Path("/dev/null"), modules=())
             self.assertIn("--root-setup-ok", str(caught.exception))
+
+
+class PerfRehearsalSpecTest(unittest.TestCase):
+    def test_a_perf_spec_keeps_the_cells_and_binds_tcp(self):
+        import manual_campaign
+        raw = manual_campaign.perf_spec()
+        normalised = rehearse_kv.normalise_spec(raw)
+        self.assertTrue(normalised["rehearsal"])
+        self.assertEqual(normalised["backends"], ["tidehunter_nvme_tcp"])
+        self.assertEqual(normalised["perf_variant"], raw["perf_variant"])
+        jobs = cloud_campaign.make_matrix(
+            {key: value for key, value in normalised.items() if key != "suite"})
+        self.assertEqual(len(jobs), manual_campaign.workflow_input.cloud_campaign.PERF_CELL_COUNT)
+        self.assertEqual({job["backend"] for job in jobs}, {"tidehunter_nvme_tcp"})
+
+    def test_the_reviewed_perf_cells_and_digest_are_unchanged(self):
+        import manual_campaign
+        raw = manual_campaign.perf_spec()
+        jobs = rehearse_kv.catalogue_jobs(rehearse_kv.generation_spec(raw))
+        self.assertEqual(len(jobs), manual_campaign.workflow_input.cloud_campaign.PERF_CELL_COUNT)
+        self.assertEqual(manual_campaign._digest(manual_campaign._json(jobs)),
+                         manual_campaign.PERF_MATRIX_SHA256)
 
 
 if __name__ == "__main__":
