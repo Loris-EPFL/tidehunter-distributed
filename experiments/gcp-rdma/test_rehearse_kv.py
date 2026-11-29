@@ -2,8 +2,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -705,6 +708,121 @@ class StopTests(unittest.TestCase):
         self.assertEqual(rehearse_kv.ContainerMode.stop_decision(None), "kill")
         self.assertEqual(rehearse_kv.ContainerMode.stop_decision(0), "graceful")
         self.assertEqual(rehearse_kv.ContainerMode.stop_decision(1), "exited")
+
+
+class FakeOwnerProcess:
+    """The ManagedProcess surface stop_owners uses, over a plain child."""
+
+    def __init__(self, argv):
+        self.process = subprocess.Popen(argv)
+        self.pid = self.process.pid
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def poll(self):
+        return self.process.poll()
+
+    def wait(self, timeout):
+        try:
+            return self.process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+
+class OwnerStopTests(unittest.TestCase):
+    @staticmethod
+    def script(root):
+        path = Path(root) / "fake-owner.py"
+        path.write_text(
+            "import pathlib, sys, time\n"
+            "publish, stop, delay = (pathlib.Path(sys.argv[1]),\n"
+            "                         pathlib.Path(sys.argv[2]), float(sys.argv[3]))\n"
+            "time.sleep(delay)\n"
+            "publish.write_text('published')\n"
+            "while not stop.exists():\n"
+            "    time.sleep(0.01)\n")
+        return path
+
+    @staticmethod
+    def mode(entries):
+        mode = object.__new__(rehearse_kv.ContainerMode)
+        mode.owners = {}
+        mode.owner_processes = entries
+        return mode
+
+    def entry(self, process, case, index, stop_file):
+        return {"process": process, "case": case, "index": index,
+                "launch": {"stop_file": str(stop_file)}}
+
+    def test_a_late_publisher_is_waited_for_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = self.script(root)
+            publish, stop = Path(root) / "host.marker", Path(root) / "stop"
+            process = FakeOwnerProcess([sys.executable, str(script),
+                                        str(publish), str(stop), "0.4"])
+            entries = [self.entry(process, "case-0", 4, stop)]
+            live = self.mode(entries).stop_owners(10)
+            self.assertEqual(live, [])
+            self.assertTrue(publish.is_file())
+            self.assertTrue(stop.is_file())
+            self.assertIsNotNone(process.poll())
+
+    def test_an_owner_that_outlives_the_deadline_is_reported(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = self.script(root)
+            publish, stop = Path(root) / "host.marker", Path(root) / "stop"
+            process = FakeOwnerProcess([sys.executable, str(script),
+                                        str(publish), str(stop), "30"])
+            entries = [self.entry(process, "case-0", 3, stop)]
+            try:
+                live = self.mode(entries).stop_owners(0.3)
+                self.assertEqual(live, [{"case": "case-0", "index": 3,
+                                         "pid": process.pid}])
+                self.assertTrue(process.alive())
+                self.assertTrue(stop.is_file())
+            finally:
+                process.process.kill()
+                process.process.wait(10)
+
+    def test_live_owners_keep_the_teardown_from_claiming_empty(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope = rehearse_kv.scope_for("t1", Path(root))
+            live = [{"case": "case-0", "index": 4, "pid": 4242}]
+            parts = {"subsystems": [], "ports": [], "hosts": [], "owner_hosts": [],
+                     "controllers": [], "foreign_links": []}
+            with mock.patch.object(rehearse_kv, "docker") as docker:
+                docker.return_value.stdout = ""
+                report = rehearse_kv.assemble_teardown(scope, parts, [], live_owners=live)
+            self.assertFalse(report["empty"])
+            self.assertEqual(report["live_owners"], live)
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.assert_teardown_empty(report)
+
+    def test_an_operator_stop_skips_the_cell_teardown_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as root:
+            controller = mock.Mock()
+            controller.root = Path(root)
+            controller.run_case.side_effect = rehearse_kv.RehearsalStopped("stopped")
+            progress = []
+            with self.assertRaises(rehearse_kv.RehearsalStopped):
+                rehearse_kv.run_cell(controller, mock.Mock(), {"case_id": "c-1"}, progress)
+            controller.stop_tide.assert_not_called()
+            controller.checkpoint_case.assert_not_called()
+            self.assertEqual(progress, [])
+
+    def test_one_stop_signal_aborts_and_later_ones_are_ignored(self):
+        ignore, restore = rehearse_kv.install_stop_signals()
+        try:
+            with self.assertRaises(rehearse_kv.RehearsalStopped):
+                os.kill(os.getpid(), signal.SIGINT)
+            ignore()
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.05)
+        finally:
+            restore()
+            # Restored handlers must not linger after the run.
+            self.assertNotEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
 
 
 class DriverLaunchTests(unittest.TestCase):

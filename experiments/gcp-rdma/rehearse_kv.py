@@ -74,6 +74,7 @@ COORDINATOR_ADDRESS = "198.18.0.10"
 OWNER_ADDRESSES = tuple(f"198.18.0.{11 + index}" for index in range(OWNER_COUNT))
 GLOBAL_LOCK = ".kv-rehearsal.lock"
 RECORDED_HOSTS = "recorded-hosts.json"
+OWNER_STOP_SECONDS = 60
 OWNER_CONTROL_PORT = 9400
 LIVE_SERVICE_BASE = 4420
 LIVE_PORT_ID_BASE = 1000
@@ -88,6 +89,10 @@ TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,11}")
 
 class RehearsalError(RuntimeError):
     """A rehearsal precondition or step failed; the run must stop."""
+
+
+class RehearsalStopped(Exception):
+    """The operator stopped the run; owners must be reaped before cleanup."""
 
 
 # Owner teardown runs on several threads; the recorded host list is one file.
@@ -852,7 +857,8 @@ def container_filter(scope):
     return "^" + re.escape(scope.container_prefix) + r"(coordinator|o[0-4])$"
 
 
-def assemble_teardown(scope, configfs_parts, owner_storage, interfaces=()):
+def assemble_teardown(scope, configfs_parts, owner_storage, interfaces=(),
+                      live_owners=()):
     report = dict(configfs_parts)
     report.update({
         "interfaces": sorted(interfaces),
@@ -862,17 +868,18 @@ def assemble_teardown(scope, configfs_parts, owner_storage, interfaces=()):
         "images": directory_entries(scope.image_root),
         "cells": directory_entries(scope.work / "cells"),
         "owner_storage": list(owner_storage),
+        "live_owners": list(live_owners),
     })
     report["empty"] = not any(report[key] for key in
                               ("subsystems", "ports", "hosts", "owner_hosts",
                                "controllers", "foreign_links", "interfaces", "containers",
-                               "images", "cells", "owner_storage"))
+                               "images", "cells", "owner_storage", "live_owners"))
     return report
 
 
-def teardown_report(configfs, sysfs_nvme, scope, *, interfaces=()):
+def teardown_report(configfs, sysfs_nvme, scope, *, interfaces=(), live_owners=()):
     return assemble_teardown(scope, configfs_report(configfs, sysfs_nvme, scope),
-                             owner_storage_paths(scope), interfaces)
+                             owner_storage_paths(scope), interfaces, live_owners)
 
 
 def assert_teardown_empty(report):
@@ -1033,6 +1040,47 @@ def release_global_lock(handle):
         handle.close()
 
 
+def install_stop_signals():
+    """Turn SIGINT/SIGTERM into one stop request that finalisation can honour.
+
+    The first signal aborts the running step so no new cell starts. Later
+    signals are ignored while the bounded owner stop and the cleanup report
+    run, so evidence cannot be interrupted into an early "empty" claim.
+    Returns (ignore, restore): call `ignore` when finalisation starts and
+    `restore` when it ends.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return (lambda: None), (lambda: None)
+    state = {"stopped": False}
+
+    def handler(signum, frame):
+        del frame
+        if state["stopped"]:
+            return
+        state["stopped"] = True
+        raise RehearsalStopped("rehearsal stopped by "
+                               + signal.Signals(signum).name)
+
+    def quiet(_signum, _frame):
+        return None
+
+    previous = {}
+    for name in ("SIGINT", "SIGTERM"):
+        number = getattr(signal, name)
+        previous[number] = signal.getsignal(number)
+        signal.signal(number, handler)
+
+    def ignore():
+        for number in previous:
+            signal.signal(number, quiet)
+
+    def restore():
+        for number, value in previous.items():
+            signal.signal(number, value)
+
+    return ignore, restore
+
+
 class ContainerFleet:
     def __init__(self, scope, image, fixture, mounts, env):
         self.scope = scope
@@ -1156,6 +1204,7 @@ class ContainerMode:
         self.units = {}
         self.logs = {}
         self.owners = {}
+        self.owner_processes = []
         self.qualification = None
         self.original_unit_status = cloud_controller.unit_status
         self.original_command = cloud_controller.command
@@ -1182,15 +1231,16 @@ class ContainerMode:
             if entry["process"].alive():
                 self.kill(entry["process"])
             entry["process"].close()
-        for (case, index), entry in self.owners.items():
-            del case
-            if entry["process"].alive():
-                self.kill_in_container(index, entry["process"].pid)
-                if entry["process"].wait(5) is None:
-                    self.kill_in_container(index, entry["process"].pid, "KILL")
-            entry["process"].close()
+        for entry in self.owner_processes:
+            process = entry["process"]
+            if process.alive():
+                self.kill_in_container(entry["index"], process.pid)
+                if process.wait(5) is None:
+                    self.kill_in_container(entry["index"], process.pid, "KILL")
+            process.close()
         self.units.clear()
         self.owners.clear()
+        self.owner_processes = []
         self.cloud.unit_status = self.original_unit_status
         self.cloud.command = self.original_command
         import campaign
@@ -1237,6 +1287,35 @@ class ContainerMode:
             return {"complete": True, "inactive": True,
                     "reason": "the rehearsal does not start the monitoring stack"}
         raise RehearsalError("unsupported rehearsal guest action: " + action)
+
+    def stop_owners(self, timeout):
+        """Signal every owner of this run to stop, then wait for its exit.
+
+        The stop file is an owner's reviewed shutdown request; touching every
+        one first lets all five stop in parallel. The wait is one deadline, not
+        one per owner. Owners that are still alive at the deadline are returned
+        so finalisation can refuse to claim an empty teardown.
+        """
+        live_entries = [entry for entry in self.owner_processes
+                        if entry["process"].alive()]
+        for entry in live_entries:
+            stop_file = entry["launch"].get("stop_file")
+            if not isinstance(stop_file, str) or not stop_file:
+                continue
+            try:
+                Path(stop_file).touch(exist_ok=True)
+            except OSError:
+                continue
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for entry in live_entries:
+            entry["process"].wait(max(0.0, deadline - time.monotonic()))
+        live = []
+        for entry in self.owner_processes:
+            process = entry["process"]
+            if process.poll() is None:
+                live.append({"case": entry["case"], "index": entry["index"],
+                             "pid": process.pid})
+        return sorted(live, key=lambda item: item["index"])
 
     def environment(self):
         libs = self.config["fdb_library_dir"]
@@ -1326,8 +1405,12 @@ class ContainerMode:
                 process.process.kill()
             process.close()
             raise RehearsalError("owner process did not publish its identity")
-        self.owners[(case, index)] = {"process": process, "launch": launch,
-                                      "path": launch_path, "guest": guest}
+        entry = {"process": process, "launch": launch, "path": launch_path,
+                 "guest": guest, "case": case, "index": index}
+        self.owners[(case, index)] = entry
+        # Kept after stop_owner pops the case entry: finalisation must reach
+        # every process this run started, even one whose stop was interrupted.
+        self.owner_processes.append(entry)
         seconds = max(1, min(request["timeout"], int(self.controller.remaining())))
         deadline = time.monotonic() + min(90, seconds)
         while time.monotonic() < deadline:
@@ -1677,6 +1760,7 @@ def run_qualification(controller, mode, job):
     directory.mkdir(parents=True, exist_ok=False)
     controller.config["jobs"] = [*controller.config["jobs"], small]
     options = None
+    stopping = False
     try:
         options = controller.prepare_tide(small, directory)
         revision = controller.config["source_revision"]
@@ -1749,8 +1833,11 @@ def run_qualification(controller, mode, job):
                 "cell": small["case_id"], "route_qualified": True,
                 "summary_sha256": receipt["artifacts_sha256"]["summary.json"],
                 "scope": "five-owner kernel nvmet-tcp live qualification"}
+    except RehearsalStopped:
+        stopping = True
+        raise
     finally:
-        if options is not None or controller.active_tide:
+        if not stopping and (options is not None or controller.active_tide):
             controller.stop_tide()
         controller.config["jobs"] = [job for job in controller.config["jobs"]
                                      if job["case_id"] != small["case_id"]]
@@ -1773,18 +1860,27 @@ def run_cell(controller, mode, job, progress):
     directory = Path(controller.root) / "cases" / job["case_id"]
     receipt = {"job": job, "status": "failed"}
     failure = None
+    stopping = False
     try:
         receipt = controller.run_case(job)
+    except RehearsalStopped:
+        # Finalisation reaps every owner under one deadline; a per-owner
+        # controller teardown here would break that bound.
+        stopping = True
+        raise
     except Exception as error:
         failure = error
         receipt = failed_receipt(directory, job, error)
     finally:
-        try:
-            controller.stop_tide()
-        except Exception as error:  # keep the receipt, but refuse later cells
-            controller.tide_cleanup_forbidden = True
-            receipt.setdefault("cleanup_errors", []).append(
-                {"phase": "stop_tide", "type": type(error).__name__, "message": str(error)})
+        if not stopping:
+            try:
+                controller.stop_tide()
+            except RehearsalStopped:
+                raise
+            except Exception as error:  # keep the receipt, but refuse later cells
+                controller.tide_cleanup_forbidden = True
+                receipt.setdefault("cleanup_errors", []).append(
+                    {"phase": "stop_tide", "type": type(error).__name__, "message": str(error)})
     stored = controller.checkpoint_case(job, receipt)
     key = stored.get("key") if isinstance(stored, dict) else None
     progress.append({"case_id": job["case_id"], "status": receipt["status"],
@@ -2041,6 +2137,7 @@ def run_rehearsal(args, scope, spec, cells):
     controller = None
     result = {"schema_version": 1, "tag": scope.tag, "prefix": prefix,
               "cells": [], "complete": False}
+    ignore_stop, restore_stop = install_stop_signals()
     try:
         server = rehearse_store.Server(store_dir, BUCKET, host="127.0.0.1", port=0)
         server.__enter__()
@@ -2099,15 +2196,33 @@ def run_rehearsal(args, scope, spec, cells):
                                                   generation=None, max_bytes=1 << 20))
         result["export"] = store.head(prefix + "/results/controller.tar.gz")
         result["complete"] = True
+    except RehearsalStopped as error:
+        result["stopped"] = True
+        result["error"] = type(error).__name__ + ": " + str(error)
+        print("rehearsal stopped: " + result["error"], file=sys.stderr, flush=True)
     except Exception as error:
         result["error"] = type(error).__name__ + ": " + str(error)
         print("rehearsal failed: " + result["error"], file=sys.stderr, flush=True)
     finally:
-        if controller is not None:
+        # A second signal must not abort the bounded stop or the report.
+        ignore_stop()
+        live_owners = []
+        if mode is not None:
+            try:
+                live_owners = mode.stop_owners(OWNER_STOP_SECONDS)
+            except Exception as error:
+                result["stop_owners_error"] = repr(error)
+                live_owners = [{"error": result["stop_owners_error"]}]
+            if live_owners:
+                print("owners alive after the stop deadline: "
+                      + json.dumps(live_owners, sort_keys=True), file=sys.stderr, flush=True)
+        if controller is not None and not live_owners:
             try:
                 controller.stop_tide()
             except Exception as error:
                 result["stop_tide_error"] = repr(error)
+        elif controller is not None:
+            result["stop_tide_skipped"] = "owners alive after the stop deadline"
         if mode is not None:
             mode.close()
         if fleet is not None and not args.keep:
@@ -2115,23 +2230,27 @@ def run_rehearsal(args, scope, spec, cells):
         if server is not None:
             server.__exit__(None, None, None)
         cleanup_errors = []
-        if not args.keep:
+        if live_owners:
+            cleanup_errors.append("owners alive after the stop deadline: "
+                                  + json.dumps(live_owners, sort_keys=True))
+        elif not args.keep:
             try:
                 record_owned_hosts(NVMET, scope)
             except Exception as error:
                 cleanup_errors.append(type(error).__name__ + ": " + str(error))
-        if not args.keep and not root_setup_problems():
-            try:
-                cleanup_errors += apply_cleanup(
-                    cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
-            except Exception as error:
-                cleanup_errors.append(type(error).__name__ + ": " + str(error))
+            if not root_setup_problems():
+                try:
+                    cleanup_errors += apply_cleanup(
+                        cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
+                except Exception as error:
+                    cleanup_errors.append(type(error).__name__ + ": " + str(error))
         leftover_interface = (remove_dummy_interface(scope.interface)
                               if interface_created is not None else None)
         try:
             report = teardown_report(NVMET, Path("/sys/class/nvme"), scope,
                                      interfaces=([leftover_interface]
-                                                 if leftover_interface else ()))
+                                                 if leftover_interface else ()),
+                                     live_owners=live_owners)
         except Exception as error:
             report = {"empty": False, "error": repr(error)}
         report["cleanup_errors"] = cleanup_errors
@@ -2151,6 +2270,7 @@ def run_rehearsal(args, scope, spec, cells):
                           "cells": len(result.get("cells", [])),
                           "teardown_empty": report.get("empty"),
                           "error": result.get("error")}, sort_keys=True), flush=True)
+        restore_stop()
     return 0 if result.get("complete") and result["teardown"].get("empty") else 1
 
 
