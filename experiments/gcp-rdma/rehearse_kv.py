@@ -1590,9 +1590,8 @@ def run_driver_container(args, argv):
              if path is not None]
     command = driver_argv(image=image, engine=engine, binary=binary, libs=libs,
                           tag=tag, inner=inner, extra_mounts=extra)
-    name = CONTAINER_PREFIX + tag + "-driver"
-    if docker("inspect", name, check=False).returncode == 0:
-        docker("rm", "-f", name, check=False, timeout=60)
+    # An existing name is left alone: Docker refuses the launch atomically, so
+    # a second run cannot kill the active driver and leave its sibling fleet.
     print("driver: " + " ".join(command), flush=True)
     result = subprocess.run(command)
     return result.returncode

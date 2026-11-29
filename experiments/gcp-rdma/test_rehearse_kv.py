@@ -340,6 +340,26 @@ class StopTests(unittest.TestCase):
         self.assertEqual(rehearse_kv.ContainerMode.stop_decision(1), "exited")
 
 
+class DriverLaunchTests(unittest.TestCase):
+    def test_an_occupied_driver_name_is_left_to_docker(self):
+        import types
+        args = types.SimpleNamespace(
+            tag="t1", binary=Path(sys.executable),
+            libs=Path(sys.executable).parent, spec=None, jobs=None,
+            image="rehearsal:test", driver_image=None,
+            source_sha256="ab" * 32)
+        with mock.patch.object(rehearse_kv, "host") as host, \
+                mock.patch.object(rehearse_kv, "source_digest", return_value="ab" * 32), \
+                mock.patch.object(rehearse_kv, "docker") as docker, \
+                mock.patch.object(rehearse_kv.subprocess, "run") as launch:
+            host.return_value.stdout = "0" * 40 + "\n"
+            launch.return_value.returncode = 1
+            code = rehearse_kv.run_driver_container(args, ["--kv-matrix"])
+        self.assertEqual(code, 1)
+        self.assertFalse(any("rm" in call.args[0] for call in docker.call_args_list))
+        launch.assert_called_once()
+
+
 class InnerArgsTests(unittest.TestCase):
     def test_relative_inputs_are_resolved_for_the_driver(self):
         inner = rehearse_kv.inner_driver_args(
