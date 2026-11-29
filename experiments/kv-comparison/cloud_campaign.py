@@ -370,6 +370,231 @@ def _assign_case_ids(jobs, legacy, tiers):
     return jobs
 
 
+# Performance-plan cell set (checkpoint-work/research/PERF-PLAN-2026-11-29.md,
+# items 1, 2, 3 and 5). One base read cell, then one-variable controls around
+# it. The set is explicit so a reviewed digest binds its exact order, ids and
+# knob values. `perf_diagnostics` adds the guest transport decomposition.
+PERF_VARIANT = "perf-v1"
+PERF_BASE_READ_ALLOWANCE_BYTES = 512 * 1024**2
+PERF_BASE = {
+    "profile": "point-read", "value_size": 8192, "keys": 65536, "concurrency": 16,
+    "warmup_operations": 65536, "measurement_operations": 131072,
+    "read_cache_bytes": 0, "value_cache_size": 0, "read_lanes": 2,
+    "pin_read_lanes": False, "io_queues": 4, "poll_queues": 0, "queue_capacity": 128,
+}
+PERF_PROFILE_MIX = {
+    "point-read": mix(read=100), "point-write": mix(put=100),
+    "read-many": mix(get_many=100), "write-batch": mix(put_batch=100),
+}
+GIB = 1024**3
+MIB = 1024**2
+
+
+def _perf_cell(cell_id, family, **changes):
+    cell = {**PERF_BASE, "offered_ops_per_second": None, **changes}
+    return {"id": cell_id, "family": family, **cell}
+
+
+# A fixed rate over the reviewed eight-second window; the runner stops at the
+# planned call count, so a shortfall shows as rejected or overdue arrivals.
+PERF_OFFERED_SECONDS = 8
+
+
+# Item 1: coordinator read cache sizes with the value LRU on and off.
+# Item 2: batched calls against the point base at the same caller count.
+# Item 3: open-loop read and write offered rates up to the knee.
+# Item 5: lane, pin and queue geometry, one variable at a time.
+PERF_CELLS_V1 = (
+    _perf_cell("base-read-8k-c16", "base"),
+    _perf_cell("read-cache-256m", "read-cache", read_cache_bytes=256 * MIB),
+    _perf_cell("read-cache-1g", "read-cache", read_cache_bytes=GIB),
+    _perf_cell("read-cache-4g", "read-cache", read_cache_bytes=4 * GIB),
+    _perf_cell("value-cache-1000", "value-cache", value_cache_size=1000),
+    _perf_cell("value-cache-1000-1k", "value-cache", value_cache_size=1000, value_size=1024),
+    _perf_cell("value-cache-1000-read-cache-1g", "value-cache",
+               value_cache_size=1000, read_cache_bytes=GIB),
+    _perf_cell("read-cache-1g-1k", "read-cache", read_cache_bytes=GIB, value_size=1024),
+    _perf_cell("read-cache-1g-c4", "read-cache", read_cache_bytes=GIB, concurrency=4),
+    _perf_cell("get-many-2", "batching", profile="read-many", batch_size=2,
+               warmup_operations=2048, measurement_operations=131072),
+    _perf_cell("get-many-8", "batching", profile="read-many", batch_size=8,
+               warmup_operations=2048, measurement_operations=32768),
+    _perf_cell("get-many-26", "batching", profile="read-many", batch_size=26,
+               warmup_operations=2048, measurement_operations=10082),
+    _perf_cell("get-many-64", "batching", profile="read-many", batch_size=64,
+               warmup_operations=2048, measurement_operations=4096),
+    _perf_cell("get-many-128", "batching", profile="read-many", batch_size=128,
+               warmup_operations=2048, measurement_operations=2048),
+    _perf_cell("get-many-26-read-cache-1g", "batching", profile="read-many", batch_size=26,
+               warmup_operations=4096, measurement_operations=10082, read_cache_bytes=GIB),
+    _perf_cell("point-write-8k-c16", "batching", profile="point-write",
+               warmup_operations=1024, measurement_operations=8192),
+    _perf_cell("put-batch-2", "batching", profile="write-batch", batch_size=2,
+               warmup_operations=1024, measurement_operations=32768),
+    _perf_cell("put-batch-26", "batching", profile="write-batch", batch_size=26,
+               warmup_operations=1024, measurement_operations=2521),
+    _perf_cell("put-batch-64", "batching", profile="write-batch", batch_size=64,
+               warmup_operations=1024, measurement_operations=1024),
+    _perf_cell("offered-read-50k", "offered", offered_ops_per_second=50_000, measurement_operations=50_000 * PERF_OFFERED_SECONDS,
+               concurrency=128, queue_capacity=512),
+    _perf_cell("offered-read-100k", "offered", offered_ops_per_second=100_000, measurement_operations=100_000 * PERF_OFFERED_SECONDS,
+               concurrency=128, queue_capacity=512),
+    _perf_cell("offered-read-200k", "offered", offered_ops_per_second=200_000, measurement_operations=200_000 * PERF_OFFERED_SECONDS,
+               concurrency=128, queue_capacity=512),
+    _perf_cell("offered-read-400k", "offered", offered_ops_per_second=400_000, measurement_operations=400_000 * PERF_OFFERED_SECONDS,
+               concurrency=128, queue_capacity=512),
+    _perf_cell("offered-read-800k", "offered", offered_ops_per_second=800_000, measurement_operations=800_000 * PERF_OFFERED_SECONDS,
+               concurrency=128, queue_capacity=512),
+    _perf_cell("offered-read-400k-lanes4", "offered", offered_ops_per_second=400_000, measurement_operations=400_000 * PERF_OFFERED_SECONDS,
+               concurrency=128, queue_capacity=512, read_lanes=4),
+    _perf_cell("offered-read-400k-lanes8", "offered", offered_ops_per_second=400_000, measurement_operations=400_000 * PERF_OFFERED_SECONDS,
+               concurrency=128, queue_capacity=512, read_lanes=8),
+    # The harness owner WAL is 1 GiB, so the write sweep uses 1 KiB values over
+    # two seconds: 200k calls/s x 2 s x 1 KiB fits with the dataset. The point
+    # write base stays at 8 KiB.
+    _perf_cell("offered-write-50k", "offered", profile="point-write", value_size=1024,
+               warmup_operations=1024, measurement_operations=50_000 * 2,
+               offered_ops_per_second=50_000, concurrency=128, queue_capacity=512),
+    _perf_cell("offered-write-100k", "offered", profile="point-write", value_size=1024,
+               warmup_operations=1024, measurement_operations=100_000 * 2,
+               offered_ops_per_second=100_000, concurrency=128, queue_capacity=512),
+    _perf_cell("offered-write-200k", "offered", profile="point-write", value_size=1024,
+               warmup_operations=1024, measurement_operations=200_000 * 2,
+               offered_ops_per_second=200_000, concurrency=128, queue_capacity=512),
+    _perf_cell("closed-read-c32", "offered", concurrency=32),
+    _perf_cell("lanes4", "io", read_lanes=4),
+    _perf_cell("lanes8", "io", read_lanes=8),
+    _perf_cell("pin-lanes2", "io", pin_read_lanes=True),
+    _perf_cell("pin-lanes4", "io", read_lanes=4, pin_read_lanes=True),
+    _perf_cell("io-queues-8", "io", io_queues=8),
+    _perf_cell("io-queues-16", "io", io_queues=16),
+    _perf_cell("poll-1", "io", poll_queues=1),
+    _perf_cell("poll-2", "io", poll_queues=2),
+    _perf_cell("poll-2-pin", "io", poll_queues=2, pin_read_lanes=True),
+    _perf_cell("poll-2-lanes4", "io", poll_queues=2, read_lanes=4),
+)
+PERF_CELL_COUNT = len(PERF_CELLS_V1)
+
+_PERF_REQUIRED_KEYS = frozenset((*PERF_BASE, "id", "family", "offered_ops_per_second"))
+_PERF_OPTIONAL_KEYS = frozenset(("batch_size",))
+
+
+def _perf_knobs(cell):
+    """Admit one selectable perf cell and return the planned engine knobs."""
+    return {
+        "read_cache_bytes": cell["read_cache_bytes"],
+        "value_cache_size": cell["value_cache_size"],
+        "read_lanes": cell["read_lanes"],
+        "pin_read_lanes": cell["pin_read_lanes"],
+        "queue_geometry": {"io_queues": cell["io_queues"], "queue_size": 128,
+                           "poll_queues": cell["poll_queues"]},
+        "read_memory_allowance_bytes": (
+            max(PERF_BASE_READ_ALLOWANCE_BYTES,
+                cell["read_cache_bytes"] + 64 * MIB)),
+    }
+
+
+def _validate_perf_variant(spec, cells):
+    if spec.get("perf_variant") != PERF_VARIANT:
+        raise ValueError("unknown perf variant")
+    if spec.get("mode") != "standard-with-live-nvmeof":
+        raise ValueError("perf cells require the live NVMe-oF mode")
+    if spec.get("backends") != ["tidehunter_nvme_rdma"]:
+        raise ValueError("perf cells require the Tidehunter live transport only")
+    if spec.get("repeats") != 1 or spec.get("oracle_presence", "strict") != "strict":
+        raise ValueError("perf cells require one strict-rule repeat")
+    ids = [cell["id"] for cell in cells]
+    if len(ids) != len(set(ids)) or any(not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]+", name)
+                                        for name in ids):
+        raise ValueError("perf cell ids must be distinct lowercase words")
+    for cell in cells:
+        if not _PERF_REQUIRED_KEYS <= set(cell) or set(cell) - _PERF_REQUIRED_KEYS - _PERF_OPTIONAL_KEYS:
+            raise ValueError("perf cell carries an unknown field: " + cell["id"])
+        profile = cell["profile"]
+        if profile not in PERF_PROFILE_MIX:
+            raise ValueError("unknown perf profile in " + cell["id"])
+        if profile in ("read-many", "write-batch"):
+            if type(cell.get("batch_size")) is not int or not 2 <= cell["batch_size"] <= 256:
+                raise ValueError("batched perf cells require batch_size in 2..256")
+        elif "batch_size" in cell:
+            raise ValueError("point perf cells carry no batch_size")
+        if cell["value_size"] not in (1024, 8192):
+            raise ValueError("perf cells use 1 KiB or 8 KiB values only")
+        if cell["keys"] != 65536:
+            raise ValueError("perf cells share the 65,536-key dataset")
+        if profile in ("point-read", "read-many") and cell["concurrency"] not in (4, 16, 32, 128):
+            raise ValueError("perf read cells use 4, 16, 32 or 128 callers")
+        if (cell["read_cache_bytes"] < 0 or cell["value_cache_size"] < 0
+                or cell["read_lanes"] not in (2, 4, 8)
+                or cell["io_queues"] not in (4, 8, 16) or cell["poll_queues"] not in (0, 1, 2)):
+            raise ValueError("perf cell geometry outside the reviewed bounds")
+        if cell["pin_read_lanes"] and cell["read_lanes"] > cell["io_queues"]:
+            raise ValueError("pinned perf lanes must not exceed the I/O queue count")
+        if cell["offered_ops_per_second"] is not None and (
+                cell["offered_ops_per_second"] not in (50_000, 100_000, 200_000, 400_000, 800_000)
+                or cell["queue_capacity"] < cell["concurrency"]):
+            raise ValueError("offered perf cells use the reviewed rates and admission bounds")
+        if (not 0 < cell["measurement_operations"] <= 10_000_000
+                or cell["warmup_operations"] < 0
+                or (cell["offered_ops_per_second"] is not None
+                    and cell["measurement_operations"] > cell["offered_ops_per_second"] * 8)):
+            raise ValueError("perf cell call counts outside the reviewed window")
+    if max(_perf_knobs(cell)["read_memory_allowance_bytes"] for cell in cells) > 12 * GIB:
+        raise ValueError("a perf read allowance exceeds the 16 GiB coordinator cap")
+
+
+def perf_matrix(spec):
+    """Build the reviewed perf cells; every knob is explicit per cell."""
+    cells = PERF_CELLS_V1
+    if spec.get("max_cases") != len(cells):
+        raise ValueError("perf spec must declare the reviewed cell count")
+    _validate_perf_variant(spec, cells)
+    jobs = []
+    for index, cell in enumerate(cells):
+        knobs = _perf_knobs(cell)
+        job = {
+            "backend": "tidehunter_nvme_rdma", "repeat": 0, "profile": cell["profile"],
+            "cohort": "primary_rf1", "owner_count": 5,
+            "value_size": cell["value_size"], "keys": cell["keys"],
+            "mix": dict(PERF_PROFILE_MIX[cell["profile"]]),
+            "concurrency": cell["concurrency"],
+            "measurement_operations": cell["measurement_operations"],
+            "warmup_operations": cell["warmup_operations"],
+            "offered_ops_per_second": cell["offered_ops_per_second"],
+            "distribution": "uniform", "coordinator_cache_bytes": cell["read_cache_bytes"],
+            "coordinator_read_memory_allowance_bytes": knobs["read_memory_allowance_bytes"],
+            "drop_os_caches": False,
+            "nvmeof_route": "live", "durability_tier": "native",
+            "read_lanes": cell["read_lanes"],
+            "live_pin_read_lanes": cell["pin_read_lanes"],
+            "live_io_queues": cell["io_queues"], "live_io_queue_size": 128,
+            "live_poll_queues": cell["poll_queues"],
+            "value_cache_size": cell["value_cache_size"],
+            "execution": {"queue_capacity": cell["queue_capacity"]},
+            "perf_family": cell["family"], "perf_cell": cell["id"],
+            "case_id": f"pf-{index:02d}-{cell['id']}",
+        }
+        if "batch_size" in cell:
+            job["batch_size"] = cell["batch_size"]
+        jobs.append(job)
+    if len(jobs) > spec["max_cases"]:
+        raise ValueError(f"perf matrix contains {len(jobs)} cells, exceeding explicit max_cases")
+    return jobs
+
+
+def perf_planned_knobs(job):
+    """The knob rows a perf job must carry into the generated RunConfig."""
+    return {
+        "read_cache_bytes": job["coordinator_cache_bytes"],
+        "value_cache_size": job["value_cache_size"],
+        "read_lanes": job["read_lanes"],
+        "pin_read_lanes": job["live_pin_read_lanes"],
+        "queue_geometry": {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"],
+                           "poll_queues": job["live_poll_queues"]},
+        "read_memory_allowance_bytes": job["coordinator_read_memory_allowance_bytes"],
+    }
+
+
 def make_matrix(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
     if spec.get("perf_variant"):
