@@ -4,10 +4,12 @@ Three properties the plan needs: the reviewed cell set is exact, the campaign-ca
 gate passes at the declared spend, and every generated RunConfig is admitted by
 the real engine prepare and validate commands (not a prepared-document stub).
 """
+import importlib.util
 import inspect
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -191,15 +193,33 @@ class PerfDiagnosticTest(unittest.TestCase):
             self.assertIsNone(controller.perf_diagnostic_state(root, case, 'probe'))
             self.assertIsNone(controller.perf_diagnostic_state(root, case, 'fio'))
 
-    def test_stop_signals_the_tracer(self):
+    def test_stop_signals_only_a_verified_identity(self):
         script = ROOT / 'experiments/kv-comparison/perf_diagnostics.py'
+
+        def start_ticks(pid):
+            return int(Path(f'/proc/{pid}/stat').read_text().split()[21])
+
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary)
             sleeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
                                        start_new_session=True, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL)
             try:
-                (state / 'trace.json').write_text(json.dumps({'pid': sleeper.pid}))
+                (state / 'nvmet-trace.out').write_bytes(b'histogram-rows\n')
+                # A wrong recorded start time proves the pid was reused: do not signal.
+                (state / 'trace.json').write_text(json.dumps(
+                    {'pid': sleeper.pid, 'start': start_ticks(sleeper.pid) + 1}))
+                result = subprocess.run([sys.executable, '-B', str(script), 'nvmet-stop',
+                                         '--state-dir', str(state)],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                value = json.loads(result.stdout)
+                self.assertTrue(value['confirmed'])
+                self.assertFalse(value['alive'])
+                self.assertIsNone(sleeper.poll(), 'a reused pid must never be signalled')
+                # The recorded identity of the live process is signalled and confirmed.
+                (state / 'trace.json').write_text(json.dumps(
+                    {'pid': sleeper.pid, 'start': start_ticks(sleeper.pid)}))
                 (state / 'nvmet-trace.out').write_bytes(b'histogram-rows\n')
                 result = subprocess.run([sys.executable, '-B', str(script), 'nvmet-stop',
                                          '--state-dir', str(state)],
@@ -207,12 +227,71 @@ class PerfDiagnosticTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 value = json.loads(result.stdout)
                 self.assertEqual(value['status'], 'stopped')
+                self.assertTrue(value['confirmed'])
+                self.assertFalse(value['alive'])
                 self.assertEqual(value['histogram'], 'histogram-rows\n')
                 self.assertEqual(sleeper.wait(timeout=10), -15)
             finally:
                 if sleeper.poll() is None:
                     sleeper.kill()
                     sleeper.wait(timeout=10)
+
+    def test_tracer_has_an_os_enforced_lifetime(self):
+        spec = importlib.util.spec_from_file_location(
+            'perf_diagnostics_module', ROOT / 'experiments/kv-comparison/perf_diagnostics.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        argv = module._trace_argv('/usr/bin/bpftrace', 300)
+        if shutil.which('timeout'):
+            self.assertEqual(Path(argv[0]).name, 'timeout')
+            self.assertIn('--signal=KILL', argv)
+            self.assertIn('300', argv)
+            self.assertIn('/usr/bin/bpftrace', argv)
+        else:
+            self.assertEqual(argv, ['/usr/bin/bpftrace', '-e', module.NVME_TRACE_PROGRAM])
+
+    def _bare_controller(self, root):
+        instance = object.__new__(controller.Controller)
+        instance.root = root
+        instance.config = {'spec': {'perf_diagnostics': True}}
+        instance.perf_trace_case = None
+        instance.perf_trace_pending = False
+        instance.persist = lambda *a, **k: None
+        return instance
+
+    def test_start_result_is_evidence_and_any_attempt_keeps_cleanup_intent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            instance = self._bare_controller(Path(temporary))
+            instance.perf_diagnostic = lambda *a, **k: {'status': 'not_available',
+                                                       'reason': 'bpftrace missing'}
+            instance.perf_nvmet_start('pf-00-base-read-8k-c16')
+            self.assertTrue(instance.perf_trace_pending)
+            self.assertEqual(instance.perf_trace_case, 'pf-00-base-read-8k-c16')
+            recorded = json.loads((Path(temporary) / 'perf-trace-start.json').read_text())
+            self.assertEqual(recorded['result']['status'], 'not_available')
+            # A failed stop keeps the intent; a confirmed stop clears it.
+            instance.perf_diagnostic = lambda *a, **k: {'status': 'failed'}
+            self.assertFalse(instance.confirm_perf_trace_stopped(attempts=1))
+            self.assertTrue(instance.perf_trace_pending)
+            instance.perf_diagnostic = lambda *a, **k: {'status': 'not_available',
+                                                       'reason': 'no trace state'}
+            self.assertTrue(instance.confirm_perf_trace_stopped(attempts=1))
+            self.assertFalse(instance.perf_trace_pending)
+            self.assertIsNone(instance.perf_trace_case)
+
+    def test_unknown_start_still_requests_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            instance = self._bare_controller(Path(temporary))
+
+            def explode(*args, **kwargs):
+                raise TimeoutError('start reply lost')
+
+            instance.perf_diagnostic = explode
+            instance.perf_nvmet_start('pf-00-base-read-8k-c16')
+            self.assertTrue(instance.perf_trace_pending)
+            recorded = json.loads((Path(temporary) / 'perf-trace-start.json').read_text())
+            self.assertEqual(recorded['result']['status'], 'failed')
+            self.assertIn('TimeoutError', recorded['result']['error'])
 
     def test_real_diagnostic_arguments_pass_admission(self):
         plan = controller.perf_diagnostic_plan(_offline_config(), 'pf-00-base-read-8k-c16')
@@ -226,7 +305,9 @@ class PerfDiagnosticTest(unittest.TestCase):
                 self.assertIn('port', params)
                 self.assertTrue(1 <= params['port'] <= 65535)
         self.assertEqual(seen, {'fabric-serve', 'fabric-run', 'fabric-stop'})
-        # The parked-window fio request and a real NVMe-oF port.
+        # The trace lifetime, the parked-window fio request and a real NVMe-oF port.
+        controller.admit_perf_diagnostic(0, {'mode': 'nvmet-start',
+                                             'params': {'seconds': controller.PERF_TRACE_SECONDS}})
         controller.admit_perf_diagnostic(0, {'mode': 'fio',
                                              'params': {'seconds': 2, 'timeout': 15}})
         controller.admit_perf_diagnostic(0, {'mode': 'fabric-serve',
@@ -250,8 +331,9 @@ class PerfDiagnosticTest(unittest.TestCase):
                         source.index('post_measurement_diagnostics'))
         self.assertLess(source.index('post_measurement_diagnostics'),
                         source.index('measurement.observed'))
-        self.assertLess(source.index('perf_nvmet_stop(self.perf_trace_case)'),
+        self.assertLess(source.index('confirm_perf_trace_stopped()'),
                         source.index('measurement-before.json'))
+        self.assertIn('nvmet tracer exit is unconfirmed', source)
         diagnostics = inspect.getsource(controller.Controller.run_perf_diagnostics)
         self.assertNotIn('perf_diagnostic(0, case, "fio"', diagnostics)
 
