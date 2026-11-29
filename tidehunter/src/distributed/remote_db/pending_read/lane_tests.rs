@@ -1373,7 +1373,10 @@ fn poison_wakes_an_inline_waiter() {
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
         .bench_install_owner_local(&case.fixture.node, case.positions[0]);
-    case.reads.bench_hold_inline_completions(&[1]);
+    // Hold the terminal completion of the flight the next inline read takes,
+    // so it cannot complete on its own.
+    let id = case.reads.bench_next_inline_id();
+    case.reads.bench_hold_inline_completions(&[id]);
     let error = std::thread::scope(|scope| {
         let case = &case;
         let reader = scope.spawn(move || {
@@ -1498,4 +1501,86 @@ fn shutdown_keeps_the_cache_until_an_inline_call_retires_its_flight() {
         error.to_string().contains("poisoned"),
         "the waiter reports the poison, not a timeout: {error}"
     );
+}
+
+/// A3: a follower samples its wake epoch under the driver lock, so a handoff
+/// that lands between the role claim and the wait is not missed. The leader
+/// hands its reap turn to the follower and wakes it; the follower must observe
+/// that wake instead of sleeping until its read deadline.
+#[test]
+fn a_follower_handoff_wake_is_not_missed() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    // A missed wake would sleep up to this slice. Make it larger than the
+    // follower's deliberate short deadline, so the bug reports a timeout
+    // instead of a delay the follower can still absorb.
+    case.reads
+        .bench_set_inline_wake_slice(WAIT + Duration::from_secs(20));
+    // The follower reads with a short deadline, shorter than the leader's
+    // one-second I/O timeout, so its own deadline is the earliest on the
+    // grant and a missed wake cannot wake before it.
+    let short = ValueReader::new(
+        Arc::clone(&case.reads),
+        Arc::new(ReadCache::new(1024 * 1024)),
+        Arc::clone(&case.shape),
+        Arc::new(HashMap::from([(
+            case.fixture.config.partition.partition,
+            0usize,
+        )])),
+        SHORT_READ_TIMEOUT,
+    );
+    let first_id = case.reads.bench_next_inline_id();
+    // The follower's completion is held, so only a handoff can make it the
+    // reaper after the leader leaves.
+    case.reads.bench_hold_inline_completions(&[first_id + 1]);
+    let (leader_entered, leader_waiting) = mpsc::sync_channel(1);
+    let (leader_resume, leader_release) = mpsc::sync_channel(1);
+    *case.reads.state.inline_leader_pause.lock() = Some((leader_entered, leader_release));
+    let (follower_entered, follower_resume) = case.reads.bench_pause_inline_follower();
+    let (first, second) = std::thread::scope(|scope| {
+        let case = &case;
+        let first = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        leader_waiting
+            .recv_timeout(WAIT)
+            .expect("the first inline flight claims the reap turn");
+        let second = scope.spawn(move || short.read(KeySpace(0), &case.keys[1], case.positions[1]));
+        follower_entered
+            .recv_timeout(WAIT)
+            .expect("the second inline flight waits as a follower");
+        // The leader leaves while the follower is parked between its epoch
+        // sample and its wait, so the handoff wake lands after that sample.
+        leader_resume.send(()).expect("the paused leader resumes");
+        wait_for(case, "the leader to hand off its reap turn", |case| {
+            case.reads
+                .state
+                .diagnostics
+                .live_inline_reap_handoffs
+                .load(Ordering::Relaxed)
+                >= 1
+        });
+        follower_resume
+            .send(())
+            .expect("the parked follower resumes");
+        // The handed-off flight is now the only reaper. Release its held
+        // completion; the wake makes it reap instead of sleeping to its
+        // deadline.
+        case.reads.bench_release_inline_held();
+        let first = first
+            .join()
+            .expect("the first inline reader does not panic");
+        let second = second
+            .join()
+            .expect("the second inline reader does not panic");
+        (first, second)
+    });
+    drop(parked);
+    let first = first.expect("the first flight returns its member");
+    let second = second.expect("the follower returns its member after the handoff");
+    assert_eq!(first, Some(case.values[0].clone()), "the first value");
+    assert_eq!(second, Some(case.values[1].clone()), "the second value");
 }

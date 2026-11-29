@@ -761,6 +761,8 @@ struct State {
     flight_metadata_bytes: usize,
     #[cfg(test)]
     inline_leader_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    #[cfg(test)]
+    inline_follower_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     /// Set by a stopping lane worker while it keeps its cache reachable for
     /// inline callers; one flag per owner.
     #[cfg(test)]
@@ -1871,6 +1873,8 @@ impl ReadService {
             flight_metadata_bytes,
             #[cfg(test)]
             inline_leader_pause: Mutex::new(None),
+            #[cfg(test)]
+            inline_follower_pause: Mutex::new(None),
             #[cfg(test)]
             worker_shutdown_waiting: (0..owners)
                 .map(|_| AtomicBool::new(false))

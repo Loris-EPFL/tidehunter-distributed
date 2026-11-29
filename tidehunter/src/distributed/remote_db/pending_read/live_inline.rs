@@ -182,7 +182,10 @@ impl ReadService {
             .next_inline_id()
     }
 
-    /// Release completions held by `bench_hold_inline_completions`.
+    /// Release completions held by `bench_hold_inline_completions` and wake
+    /// the lane, so a leader sleeping on the ring event observes the release.
+    /// A held completion was already retired in the kernel, so the release
+    /// itself makes no descriptor readable.
     pub(in crate::distributed::remote_db) fn bench_release_inline_held(&self) {
         let lanes = self.lanes[0].read();
         let lane = &lanes[0];
@@ -192,6 +195,30 @@ impl ReadService {
             .as_mut()
             .expect("the parked lane owns its cache")
             .release_inline_held();
+    }
+
+    /// Park the next inline waiter that claims the follower role, after the
+    /// driver lock is released. Returns (entered, resume). The epoch of the
+    /// role claim is taken before this point.
+    pub(in crate::distributed::remote_db) fn bench_pause_inline_follower(
+        &self,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered, parked) = mpsc::sync_channel(1);
+        let (resume, released) = mpsc::sync_channel(1);
+        *self.state.inline_follower_pause.lock() = Some((entered, released));
+        (parked, resume)
+    }
+
+    /// Override the follower wake slice of lane 0's cache.
+    pub(in crate::distributed::remote_db) fn bench_set_inline_wake_slice(&self, slice: Duration) {
+        let lanes = self.lanes[0].read();
+        let lane = &lanes[0];
+        let mut driver = lane.driver.lock();
+        driver
+            .live_cache
+            .as_mut()
+            .expect("the parked lane owns its cache")
+            .set_inline_wake_slice(Some(slice));
     }
 
     /// Arm a submission barrier for the next inline flights of lane 0, so a
@@ -645,10 +672,23 @@ impl ReadService {
                             .live_inline_reap_contentions
                             .fetch_add(1, Ordering::Relaxed);
                     }
+                    // Sample the epoch under the driver lock. A leader hands
+                    // its turn to this flight and wakes it under the same
+                    // lock, so a waiter that carries this value never sleeps
+                    // through a handoff that has already happened.
+                    let observed = handle.flight.wake_epoch();
                     let bound = cache.inline_wait_bound(handle, now);
                     let until = (now + bound).min(handle.deadline);
                     drop(driver);
-                    let _ = handle.flight.wait_until(until);
+                    // Test-only pause in the claim-to-wait window, where a
+                    // handoff wake can land.
+                    #[cfg(test)]
+                    if let Some((entered, resume)) = self.state.inline_follower_pause.lock().take()
+                    {
+                        entered.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
+                    let _ = handle.flight.wait_until_from(until, observed);
                 }
                 InlineReapRole::Leader => {
                     // Test-only pause after leadership is claimed. Drop the
@@ -685,10 +725,13 @@ impl ReadService {
                     }
                     let bound = cache.inline_wait_bound(handle, now);
                     if cache.inline_grant_polled(handle) {
-                        // A polled ring has no completion eventfd: spin inside
-                        // the queue's own wait, under the driver lock.
-                        cache.inline_wait(handle, bound);
+                        // A polled ring has no completion eventfd. Spin in
+                        // this loop: each iteration reacquires the driver for
+                        // one non-blocking progress call, so another inline
+                        // caller can submit or reap between attempts instead
+                        // of waiting behind a 10 ms in-lock spin.
                         drop(driver);
+                        std::hint::spin_loop();
                     } else {
                         let Some(fd) = cache.inline_grant_fd(handle) else {
                             local_error = Some(crate::distributed::tcp::TcpError::with_kind(

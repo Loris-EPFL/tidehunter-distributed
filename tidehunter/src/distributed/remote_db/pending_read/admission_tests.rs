@@ -63,6 +63,7 @@ impl State {
             coalesced_members: AtomicU64::new(0),
             flight_metadata_bytes: 0,
             inline_leader_pause: Mutex::new(None),
+            inline_follower_pause: Mutex::new(None),
             worker_shutdown_waiting: (0..owners)
                 .map(|_| AtomicBool::new(false))
                 .collect::<Vec<_>>()
