@@ -632,6 +632,52 @@ exceeding its batch limits fails before writes. Dropping only a coordinator DB,
 Rocks range compaction/range tombstones, directory-copy checkpoints and secondary
 mode remain Unsupported/errors. No HA, failover or unbounded-epoch claim is made.
 
+## Per-store backend policy
+
+`SUI_SHARDED_WAL_CONFIG` names the backend of each Tidehunter store. A store
+path in `databases` uses the distributed backend. A store path that matches a
+pattern in `local_paths` uses native Tidehunter on the node's own disk. The name
+is the exact path relative to `root`. A store path in both lists, or in neither
+list, fails the load.
+
+A `local_paths` pattern uses `*` for zero or more characters. One `*` never
+matches `/`.
+
+A validator keeps the two per-epoch stores on the local disk. Their names
+change at each epoch, so a static remote document cannot name them.
+
+| Store | Path | Backend |
+|---|---|---|
+| S1 perpetual | `live/store/perpetual` | distributed |
+| S2 epoch | `live/store/epoch_<N>` | native, one database per epoch |
+| S3 checkpoints | `live/checkpoints` | distributed |
+| S4 committee | `live/epochs` | RocksDB |
+| S5 consensus | `consensus_db/<N>` | native, one database per epoch |
+
+Validator example:
+
+```json
+{
+  "root": "/var/sui/db",
+  "local_paths": ["live/store/epoch_*", "consensus_db/*"],
+  "databases": {
+    "live/store/perpetual": { "...": "one complete RemoteDatabaseConfig" },
+    "live/checkpoints": { "...": "one complete RemoteDatabaseConfig" }
+  }
+}
+```
+
+The validator keeps the newest three epoch databases. It deletes an older
+epoch database with the native directory drop. A consensus node does not start
+when the epoch store or the consensus store resolves to the distributed
+backend.
+
+Gap G4: a distributed store does not use the Sui write options. The write
+acknowledgement tier comes from `live_nvme.leased_durability` in the document,
+so `enable_db_sync_to_disk` has no effect on a distributed store. The first
+campaign uses the `native` tier. Kernel-crash durability for the distributed
+stores needs a later cell (paper section 3.1).
+
 ## Existing storage hosts / controller integration
 
 The owner count is explicit. `run.py --owners` defaults to **2** (one
