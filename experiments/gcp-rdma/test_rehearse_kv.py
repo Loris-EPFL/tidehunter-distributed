@@ -423,6 +423,35 @@ class FixtureAndRouteTests(unittest.TestCase):
         self.assertFalse(rehearse_kv.route_blocks_fleet(
             allowed, (rehearse_kv.COORDINATOR_ADDRESS,)))
 
+    def test_dirty_startup_is_read_only_without_the_opt_in(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope = rehearse_kv.scope_for("t1", Path(root))
+            dirty = {"empty": False, "subsystems": ["left"]}
+            clean = {"empty": True}
+            calls = {"reports": 0, "cleans": 0}
+
+            def report():
+                calls["reports"] += 1
+                return dirty if calls["reports"] == 1 else clean
+
+            def cleanup(plan):
+                calls["cleans"] += 1
+                return []
+
+            state, errors, decision = rehearse_kv.settle_previous(
+                scope, False, report=report, plan=lambda: "plan", cleanup=cleanup)
+            self.assertEqual(decision, "refuse")
+            self.assertEqual(errors, [])
+            self.assertEqual(calls["cleans"], 0)
+            self.assertEqual(state, dirty)
+
+            calls = {"reports": 0, "cleans": 0}
+            state, errors, decision = rehearse_kv.settle_previous(
+                scope, True, report=report, plan=lambda: "plan", cleanup=cleanup)
+            self.assertEqual(decision, "clear")
+            self.assertEqual(errors, [])
+            self.assertEqual(calls["cleans"], 1)
+
     def test_fixture_survives_a_dirty_cleanup(self):
         clean = {"empty": True}
         dirty = {"empty": False}
