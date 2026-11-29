@@ -70,6 +70,9 @@ struct Case {
     /// The member frame each position names, derived from the batch encoding.
     frames: Vec<Bytes>,
     key: Bytes,
+    /// The index key of each batch, so a test can read distinct positions
+    /// without tripping the member's key check.
+    keys: Vec<Bytes>,
     values: Vec<Bytes>,
     /// Keeps the controller registry alive for the pool the lanes use.
     _registry: tempdir::TempDir,
@@ -81,6 +84,14 @@ impl Case {
     }
 
     fn with_timeout(batches: usize, read_timeout: Duration) -> Self {
+        Self::with_inline_limit(
+            batches,
+            read_timeout,
+            crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        )
+    }
+
+    fn with_inline_limit(batches: usize, read_timeout: Duration, inline_limit: usize) -> Self {
         let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
         let mut client = fixture.writer();
         // The pool must exist before the first submission: the write route
@@ -116,6 +127,7 @@ impl Case {
             .map(|(batch, position)| member_frame(batch, position))
             .collect();
         let values = batches_written.iter().map(put_value).collect();
+        let keys = batches_written.iter().map(put_key).collect();
         let key = put_key(&batches_written[0]);
         // The leased write route leaves its prelease exchange outstanding on
         // the control channel; a read lane's own control exchange would then
@@ -145,6 +157,7 @@ impl Case {
         }];
         config.tls = fixture.tls.clone();
         config.read_lanes = Some(1);
+        config.max_inline_reads_per_lane = inline_limit;
         config.max_pending_reads = 32;
         config.max_pending_read_bytes = 8 * 1024 * 1024;
         config.timeout = WAIT;
@@ -184,6 +197,7 @@ impl Case {
             positions,
             frames,
             key,
+            keys,
             values,
             _registry: registry_dir,
         }
@@ -1242,4 +1256,246 @@ fn a_short_duplicate_page_coalesces_by_scanning_its_distinct_prefix() {
             "slot {index} answers from its own distinct position"
         );
     }
+/// Observed-progress wait with the module's one patience bound.
+fn wait_for(case: &Case, what: &str, mut ready: impl FnMut(&Case) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !ready(case) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::yield_now();
+    }
+}
+
+/// A3: several callers run inline reads on one lane at the same time, and the
+/// lane worker never sees a request. The submission barrier holds exactly K
+/// flights in flight before any of them waits.
+#[test]
+fn k_inline_reads_share_one_lane_without_the_worker() {
+    let case = Case::new(4);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let _barrier = case.reads.bench_arm_inline_barrier(4);
+    let results = std::thread::scope(|scope| {
+        let case = &case;
+        let handles = (0..4)
+            .map(|index| {
+                scope.spawn(move || {
+                    case.reader
+                        .read(KeySpace(0), &case.keys[index], case.positions[index])
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("an inline reader does not panic"))
+            .collect::<Vec<_>>()
+    });
+    drop(parked);
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(
+            result.expect("an inline flight returns its member"),
+            Some(case.values[index].clone()),
+            "reader {index} returns the value its position names"
+        );
+    }
+    assert_eq!(
+        case.inline_reads(),
+        4,
+        "all four reads took the inline route"
+    );
+    assert_eq!(case.actor_reads(), 0, "no reactor lane touched a read");
+    let depth = case
+        .reads
+        .state
+        .diagnostics
+        .live_inline_max_per_lane
+        .load(Ordering::Relaxed);
+    assert_eq!(depth, 4, "four inline flights were in flight together");
+}
+
+/// A3 with the exclusive-limit value: K = 1 keeps one inline flight at a time
+/// and serializes the rest behind admission. It is the old behavior's bound.
+#[test]
+fn one_inline_flight_at_a_time_is_the_exclusive_limit() {
+    let case = Case::with_inline_limit(4, WAIT, 1);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let results = std::thread::scope(|scope| {
+        let case = &case;
+        let handles = (0..4)
+            .map(|index| {
+                scope.spawn(move || {
+                    case.reader
+                        .read(KeySpace(0), &case.keys[index], case.positions[index])
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("an inline reader does not panic"))
+            .collect::<Vec<_>>()
+    });
+    drop(parked);
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(
+            result.expect("a serialized inline flight returns its member"),
+            Some(case.values[index].clone()),
+            "reader {index} returns the value its position names"
+        );
+    }
+    assert_eq!(
+        case.inline_reads(),
+        4,
+        "each read eventually took the inline route"
+    );
+    assert_eq!(
+        case.actor_reads(),
+        0,
+        "the limit serializes, it does not hand off"
+    );
+    assert_eq!(
+        case.reads
+            .state
+            .diagnostics
+            .live_inline_max_per_lane
+            .load(Ordering::Relaxed),
+        1,
+        "K = 1 admits exactly one inline flight at a time"
+    );
+}
+
+/// A poison fails an inline waiter instead of leaving it to its deadline. The
+/// CQE is held, so the flight cannot complete on its own.
+#[test]
+fn poison_wakes_an_inline_waiter() {
+    let case = Case::new(1);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    case.reads.bench_hold_inline_completions(&[1]);
+    let error = std::thread::scope(|scope| {
+        let case = &case;
+        let reader = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        wait_for(case, "the inline flight to start", |case| {
+            case.inline_reads() == 1
+        });
+        case.reads.poison();
+        reader.join().expect("the inline reader does not panic")
+    });
+    case.reads.bench_release_inline_held();
+    drop(parked);
+    let error = error.expect_err("a poisoned authority fails the inline read");
+    assert!(
+        error.to_string().contains("poisoned"),
+        "the waiter reports the poison, not a timeout: {error}"
+    );
+}
+
+/// A3: a leader that finishes while another flight is pending hands the reap
+/// turn to that flight, and the handed-off flight completes on its CQE.
+#[test]
+fn inline_reap_hands_off_to_a_pending_flight() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    // The second inline flight cannot retire until the test releases it.
+    let first_id = case.reads.bench_next_inline_id();
+    case.reads.bench_hold_inline_completions(&[first_id + 1]);
+    let (leader_entered, leader_waiting) = mpsc::sync_channel(1);
+    let (leader_resume, leader_release) = mpsc::sync_channel(1);
+    *case.reads.state.inline_leader_pause.lock() = Some((leader_entered, leader_release));
+    let (first, second) = std::thread::scope(|scope| {
+        let case = &case;
+        let first = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        leader_waiting
+            .recv_timeout(WAIT)
+            .expect("the first inline flight becomes the reap leader");
+        let second = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[1], case.positions[1])
+        });
+        wait_for(case, "the second inline flight to start", |case| {
+            case.inline_reads() == 2
+        });
+        leader_resume.send(()).expect("the paused leader resumes");
+        let first = first
+            .join()
+            .expect("the first inline reader does not panic");
+        // The first flight left while the second was pending: one handoff.
+        assert!(
+            case.reads
+                .state
+                .diagnostics
+                .live_inline_reap_handoffs
+                .load(Ordering::Relaxed)
+                >= 1,
+            "the reaper handed its turn to the pending flight"
+        );
+        case.reads.bench_release_inline_held();
+        let second = second
+            .join()
+            .expect("the second inline reader does not panic");
+        (first, second)
+    });
+    drop(parked);
+    let first = first.expect("the first flight returns its member");
+    let second = second.expect("the handed-off flight returns its member");
+    assert_eq!(first, Some(case.values[0].clone()), "the first value");
+    assert_eq!(second, Some(case.values[1].clone()), "the second value");
+}
+
+/// A stopping lane worker must keep its cache reachable while an inline caller
+/// still owns a flight. Taking the cache would fail the drain and drop the
+/// ring with the caller's DMA outstanding, which aborts the process.
+#[test]
+fn shutdown_keeps_the_cache_until_an_inline_call_retires_its_flight() {
+    let case = Case::new(1);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let (leader_entered, leader_waiting) = mpsc::sync_channel(1);
+    let (leader_resume, leader_release) = mpsc::sync_channel(1);
+    *case.reads.state.inline_leader_pause.lock() = Some((leader_entered, leader_release));
+    let error = std::thread::scope(|scope| {
+        let case = &case;
+        let reader = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        leader_waiting
+            .recv_timeout(WAIT)
+            .expect("the inline flight claims the reap turn");
+        case.reads.poison();
+        // Let the parked worker run its exit path while the flight is still
+        // registered and its CQE unharvested.
+        drop(parked);
+        wait_for(
+            case,
+            "the worker to keep the cache for the inline flight",
+            |case| case.reads.state.worker_shutdown_waiting[0].load(Ordering::Acquire),
+        );
+        assert_eq!(
+            case.inline_reads(),
+            1,
+            "the flight is still registered when the worker waits"
+        );
+        leader_resume.send(()).expect("the paused leader resumes");
+        reader.join().expect("the inline reader does not panic")
+    });
+    // Joining the reactor joins the worker; the cache must have drained the
+    // real CQE after the caller retired its flight.
+    case.reads.stop();
+    let error = error.expect_err("a poisoned authority fails the inline read");
+    assert!(
+        error.to_string().contains("poisoned"),
+        "the waiter reports the poison, not a timeout: {error}"
+    );
 }

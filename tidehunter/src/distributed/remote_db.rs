@@ -154,13 +154,21 @@ pub struct RemoteDatabaseConfig {
     /// Explicit host slice for cache ownership and bounded pending read buffers.
     #[serde(default = "default_read_memory_allowance_bytes")]
     pub read_memory_allowance_bytes: usize,
-    /// Read lanes per owner. Absent resolves at open to the coordinator host's
-    /// available CPU parallelism divided by the owner count, clamped to
-    /// 1..=[`Self::MAX_AUTO_READ_LANES`]. An explicit value wins and must be in
+    /// Read lanes per owner. Absent resolves at open to half the coordinator
+    /// host's available CPU parallelism, clamped to
+    /// 1..=[`Self::MAX_AUTO_READ_LANES`]. The count is per owner and does not
+    /// divide by the owner count. An explicit value wins and must be in
     /// 1..=1024. The live read buffers of every lane are charged against
     /// [`Self::read_memory_allowance_bytes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_lanes: Option<usize>,
+    /// Inline live reads one lane admits at the same time. Default 8; one is
+    /// the exclusive-lane behavior. Each admitted flight holds one ring
+    /// request credit (SQE slots and bytes) reserved before submission, so the
+    /// bound never over-admits the ring. An admitted flight that cannot
+    /// reserve falls back to the lane worker.
+    #[serde(default = "default_max_inline_reads_per_lane")]
+    pub max_inline_reads_per_lane: usize,
     /// Pin live read workers to hardware-queue CPUs once a namespace is known.
     /// Best effort: affinity failures are counted and do not fail reads.
     #[serde(default)]
@@ -210,6 +218,9 @@ fn default_resume_transient_writes() -> bool {
 fn default_max_pending_reads() -> usize {
     256
 }
+fn default_max_inline_reads_per_lane() -> usize {
+    RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE
+}
 fn default_max_pending_read_bytes() -> usize {
     64 * 1024 * 1024
 }
@@ -252,8 +263,17 @@ impl RemoteDatabaseConfig {
     /// Upper bound of the automatic read lane count per owner. Each lane
     /// retains a connection to every owner, one thread and one live read ring,
     /// so owners must budget for an automatic coordinator without knowing that
-    /// coordinator's CPU count.
+    /// coordinator's CPU count. The automatic count is per owner and does not
+    /// divide by the owner count: keyed skew can send most callers to one
+    /// owner, so a lane must keep serving a single owner's callers.
     pub const MAX_AUTO_READ_LANES: usize = 16;
+    /// Default number of inline live reads one lane admits at the same time.
+    /// One is the exclusive-lane behavior; more removes the lane-worker
+    /// handoff for the other callers of the same owner.
+    pub const DEFAULT_MAX_INLINE_READS_PER_LANE: usize = 8;
+    /// Upper bound of [`Self::max_inline_reads_per_lane`]. One lane admits at
+    /// most this many read flights, and its ring credit bounds their bytes.
+    pub const MAX_INLINE_READS_PER_LANE: usize = 64;
     /// One session from `transports::connect(..., 1)` is shared by append,
     /// checkpoint and lifecycle control; live pins reuse read/control sessions.
     const APPEND_CONTROL_CONNECTIONS: usize = 1;
@@ -288,11 +308,15 @@ impl RemoteDatabaseConfig {
         Ok(required)
     }
 
-    /// Automatic lanes per owner: the host CPUs are shared by every owner, so
-    /// a fleet does not multiply threads, connections and rings by the host
-    /// CPU count. At least one lane serves a host with more owners than CPUs.
-    fn auto_read_lanes(parallelism: usize, owners: usize) -> usize {
-        (parallelism / owners.max(1)).clamp(1, Self::MAX_AUTO_READ_LANES)
+    /// Automatic lanes per owner: half the coordinator host's CPUs, clamped to
+    /// 1..=[`Self::MAX_AUTO_READ_LANES`]. The count is per owner and independent
+    /// of the owner count. An idle lane sleeps in `poll(2)`, its controller is
+    /// shared by target and host identity, and its rings are charged to the
+    /// read allowance, so one lane costs one thread, one control session and
+    /// bounded read memory. Keyed skew can send most callers to one owner, so
+    /// per-owner lanes must not shrink as the fleet grows.
+    fn auto_read_lanes(parallelism: usize) -> usize {
+        (parallelism / 2).clamp(1, Self::MAX_AUTO_READ_LANES)
     }
 
     /// Live read buffers charged for one lane: the lane's grant cache holds
@@ -319,7 +343,7 @@ impl RemoteDatabaseConfig {
     pub fn effective_read_lanes(&self) -> usize {
         crate::parallelism::resolve_count(
             self.read_lanes,
-            Self::auto_read_lanes(crate::parallelism::available(), self.endpoints.len()),
+            Self::auto_read_lanes(crate::parallelism::available()),
         )
     }
 
@@ -474,6 +498,13 @@ impl RemoteDatabaseConfig {
                     ));
                 }
             }
+        }
+        if !(1..=Self::MAX_INLINE_READS_PER_LANE).contains(&self.max_inline_reads_per_lane) {
+            return Err(LocalDbError::new(format!(
+                "max_inline_reads_per_lane {} outside 1..={}",
+                self.max_inline_reads_per_lane,
+                Self::MAX_INLINE_READS_PER_LANE
+            )));
         }
         validate_owner_occupancy(self.owner_append_occupancy).map_err(LocalDbError::new)?;
         if self

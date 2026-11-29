@@ -64,6 +64,12 @@ read_diagnostics!(
     live_inline_fallback_credit,
     live_inline_fallback_paused,
     live_inline_fallback_coalesced,
+    // Multi-flight inline admission: the deepest number of concurrent inline
+    // flights one lane served, and the reaping handoffs and contended
+    // reap-lock attempts that kept them moving.
+    live_inline_max_per_lane,
+    live_inline_reap_handoffs,
+    live_inline_reap_contentions,
     // Operator counters for the read deadline path: a final caller-visible
     // timeout, and a submission-time retry of an idempotent member read.
     read_timeouts,

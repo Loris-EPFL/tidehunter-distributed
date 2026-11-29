@@ -2054,13 +2054,13 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         live = prep["live_nvmeof"]
         fleet = config["fleet"]
         # A fleet that names no client CPU count budgets the automatic worst
-        # case: MAX_AUTO_READ_LANES lanes per owner.
+        # case: half the CPUs that resolve to MAX_AUTO_READ_LANES, per owner.
         cpus = fleet.get("client_cpus")
         if job.get("perf_family"):
             # The perf campaign's coordinator is the reviewed machine.
             cpus = cloud_campaign.PERF_COORDINATOR_VCPUS
         elif type(cpus) is not int or cpus < 1:
-            cpus = cloud_campaign.MAX_AUTO_READ_LANES * len(owner_hosts)
+            cpus = cloud_campaign.MAX_AUTO_READ_LANES * 2
         derived = cloud_campaign.coordinator_read_allowance_bytes(
             owners=len(owner_hosts), read_lanes=prep.get("read_lanes"),
             coordinator_cpus=cpus,

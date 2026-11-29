@@ -1,5 +1,8 @@
 //! Bounded, owner-pinned live WAL member reads. Only a dedicated lane worker
 //! (or a caller owning its client) may run these blocking control and CQ waits.
+//! Inline scalar reads may share one grant's ring: each submission is a short
+//! section under the lane's driver lock, and one caller per grant reaps the
+//! ring's CQEs for every inline flight on it.
 //!
 //! # Multi-flight lane
 //!
@@ -35,7 +38,9 @@ use crate::distributed::nvmeof::live_metrics::{
     LiveNamespaceIdentity, LiveNvmeCounters, LiveRouteEvidence, LiveTimingStage,
 };
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
-use crate::distributed::nvmeof::live_pool::{LiveControllerLease, LivePoolAcquisition};
+use crate::distributed::nvmeof::live_pool::{
+    LiveControllerLease, LiveControllerPool, LivePoolAcquisition,
+};
 use crate::distributed::nvmeof::live_storage::{
     FILES_PER_SUBSYSTEM, LiveWalSegment, wal_export_name,
 };
@@ -315,6 +320,50 @@ fn wait_ready<'a>(
         waker.drain().map_err(TcpError::component)?;
     }
     Ok(LiveReadWait::Woken)
+}
+
+/// Blocks until an inline flight's ring has a CQE or `timeout` passes.
+/// Returns `Ok(())` on readiness or timeout; `Err` only when `poll(2)` itself
+/// fails, which means the ring cannot be trusted to wake.
+pub(crate) fn inline_wait_ready(
+    fd: std::os::fd::RawFd,
+    waker: Option<std::os::fd::RawFd>,
+    timeout: Duration,
+) -> Result<(), TcpError> {
+    let until = Instant::now() + timeout;
+    let mut remaining = timeout;
+    // A wake on the lane eventfd means the flight's role or the authority
+    // changed; the caller rechecks both after this returns.
+    let mut entries = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: waker.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    for _ in 0..EINTR_RETRIES {
+        let millis = i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+        // SAFETY: `entries` are initialized pollfds for descriptors that stay
+        // open for this call; an absent waker uses fd -1, which poll ignores.
+        let ready = unsafe { libc::poll(entries.as_mut_ptr(), 2, millis) };
+        if ready >= 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(TcpError::component(error));
+        }
+        remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 struct Grant {
@@ -610,7 +659,8 @@ fn read_controller_lost(
 
 /// Lane state: file grants, requests in flight and unreleased owner pins.
 ///
-/// Owner: the lane's driver lock, borrowed by its worker or an idle caller.
+/// Owner: the lane's driver lock. The worker borrows it for a whole turn; an
+/// inline caller borrows it only for a submission or a CQE drain.
 /// Bounds: `max_requests` requests, `LIVE_READ_CACHE_CAPACITY` grants and each
 /// grant's `LiveIo` credit. A full lane returns the request to the caller.
 pub(crate) struct LiveReadCache {
@@ -626,6 +676,25 @@ pub(crate) struct LiveReadCache {
     flights: HashMap<u64, Flight>,
     /// Requests with at least one flight outstanding.
     active_requests: usize,
+    /// Inline flights per cached grant (A3), keyed by grant id. Reached only
+    /// under the lane's driver lock, so no separate lock guards the map.
+    inline_grants: HashMap<u64, inline::InlineGrant>,
+    /// Inline request ids that may still produce a CQE after their owner
+    /// returned. A later progress call discards those completions instead of
+    /// treating them as an unknown lane flight.
+    inline_pending_ids: HashSet<u64>,
+    /// Read counters of this lane's client, captured so an inline submission
+    /// never takes the client lock.
+    lane_counters: Option<Arc<LiveNvmeCounters>>,
+    /// This lane's transport I/O timeout.
+    lane_io_timeout: Option<Duration>,
+    /// This lane's controller pool, for evicting a verifiably lost lease.
+    lane_pool: Option<Arc<LiveControllerPool>>,
+    /// This lane's connect timeout, for the lost-controller teardown bound.
+    lane_connect_timeout_ms: u64,
+    /// Test-only rendezvous after an inline submission; see `InlineHandle`.
+    #[cfg(test)]
+    inline_submit_barrier: Option<Arc<std::sync::Barrier>>,
     max_requests: usize,
     next_token: u64,
     next_flight: u64,
@@ -682,6 +751,14 @@ impl LiveReadCache {
             requests: BTreeMap::new(),
             flights: HashMap::new(),
             active_requests: 0,
+            inline_grants: HashMap::new(),
+            inline_pending_ids: HashSet::new(),
+            lane_counters: None,
+            lane_io_timeout: None,
+            lane_pool: None,
+            lane_connect_timeout_ms: 0,
+            #[cfg(test)]
+            inline_submit_barrier: None,
             max_requests,
             next_token: 1,
             next_flight: 1,
@@ -791,9 +868,12 @@ impl LiveReadCache {
         epoch: u64,
         done: &mut Vec<LiveReadDone>,
     ) -> Result<(), TcpError> {
-        if self.requests.is_empty() {
+        if self.requests.is_empty() && self.inline_pending_ids.is_empty() {
             return Ok(());
         }
+        // Inline reads whose owner already returned own no result slot here;
+        // their CQEs only release the ring's buffers.
+        self.reap_inline_residue(client.live_counters.as_deref());
         for index in 0..self.grants.len() {
             if self.grants[index].io.outstanding() == 0 {
                 continue;
@@ -802,6 +882,9 @@ impl LiveReadCache {
                 Ok(completions) => {
                     fold_stats(client.live_counters.as_deref(), &mut self.grants[index]);
                     for completion in completions {
+                        if self.inline_pending_ids.remove(&completion.id) {
+                            continue;
+                        }
                         self.complete_flight(client, completion)?;
                     }
                 }
@@ -863,6 +946,9 @@ impl LiveReadCache {
         epoch: u64,
         done: &mut Vec<LiveReadDone>,
     ) -> Result<(), TcpError> {
+        if self.inline_grants.values().any(|grant| !grant.is_empty()) {
+            return Err(TcpError::new("live read lane has inline reads in flight"));
+        }
         let tokens: Vec<LiveReadToken> = self.requests.keys().copied().collect();
         for token in tokens {
             if let Some(state) = self.requests.get_mut(&token) {
@@ -871,9 +957,11 @@ impl LiveReadCache {
             self.cancel_flights(token);
         }
         let bound = Instant::now() + DRAIN_BOUND;
-        while !self.requests.is_empty() {
+        // Abandoned inline ids own a ring operation with no result slot; the
+        // drain retires them too so no queue keeps a DMA buffer after close.
+        while !self.requests.is_empty() || !self.inline_pending_ids.is_empty() {
             self.poll(client, epoch, done)?;
-            if self.requests.is_empty() {
+            if self.requests.is_empty() && self.inline_pending_ids.is_empty() {
                 break;
             }
             if Instant::now() >= bound {
@@ -900,6 +988,14 @@ impl LiveReadCache {
         if !self.requests.is_empty() {
             return Err(TcpError::new("live read lane has requests in flight"));
         }
+        // An inline flight keeps the cache in the driver. A close that races
+        // its admission defers the grant release instead of failing the lane;
+        // the worker retries after its idle interval.
+        if self.inline_grants.values().any(|grant| !grant.is_empty()) {
+            return Ok(());
+        }
+        self.inline_grants.clear();
+        self.inline_pending_ids.clear();
         for mut grant in self.grants.drain(..) {
             drain_failed_io(&mut grant);
             fold_stats(client.live_counters.as_deref(), &mut grant);
@@ -927,7 +1023,12 @@ impl LiveReadCache {
         let mut index = 0;
         while index < self.grants.len() {
             let grant = &self.grants[index];
-            if grant.scope.covers_retirement(generation, files) && grant.outstanding() == 0 {
+            let idle = grant.outstanding() == 0
+                && self
+                    .inline_grants
+                    .get(&grant.id)
+                    .is_none_or(inline::InlineGrant::is_empty);
+            if grant.scope.covers_retirement(generation, files) && idle {
                 self.retire(client, epoch, index)?;
             } else {
                 index += 1;
@@ -941,10 +1042,17 @@ impl LiveReadCache {
     }
 
     fn retire(&mut self, client: &mut Client, epoch: u64, index: usize) -> Result<(), TcpError> {
-        if self.grants[index].outstanding() != 0 {
+        if self.grants[index].outstanding() != 0
+            || self
+                .inline_grants
+                .get(&self.grants[index].id)
+                .is_some_and(|state| !state.is_empty())
+        {
             return Err(TcpError::new("live read grant has I/O in flight"));
         }
+        let grant_id = self.grants[index].id;
         let mut grant = self.grants.remove(index);
+        self.inline_grants.remove(&grant_id);
         if grant.broken
             && !grant.lost
             && let GrantScope::Subsystem {
@@ -2199,6 +2307,9 @@ impl Client {
 
 mod connect;
 mod inline;
+pub(crate) use inline::{
+    InlineBeginError, InlineFlight, InlineHandle, InlineProgressError, InlineReapRole,
+};
 
 #[cfg(test)]
 pub(crate) mod tests;

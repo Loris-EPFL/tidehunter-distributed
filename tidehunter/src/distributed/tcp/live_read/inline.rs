@@ -8,11 +8,13 @@ use minibytes::Bytes;
 
 /// One inline read failure. A lost controller is retried inside the same call;
 /// every other class keeps its existing verdict and poisons the caller.
+#[cfg(test)]
 enum InlineFailure {
     Transient(TcpError),
     LostController(TcpError),
 }
 
+#[cfg(test)]
 impl From<TcpError> for InlineFailure {
     fn from(error: TcpError) -> Self {
         Self::Transient(error)
@@ -27,9 +29,15 @@ impl From<TcpError> for InlineFailure {
 /// poisoning, and its dead lease is evicted, so the lane retry opens a new
 /// controller. A failed eviction keeps this verdict: the reconnect is still
 /// possible, so a verifiably lost controller never becomes a media verdict.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the lane context is four read-only handles captured at build time"
+)]
 fn inline_controller_lost(
     grant: &mut Grant,
-    client: &Client,
+    pool: Option<&Arc<LiveControllerPool>>,
+    connect_timeout_ms: u64,
+    counters: Option<&Arc<LiveNvmeCounters>>,
     error: &LiveIoError,
     deadline: Instant,
     trace: Option<&ReadTraceChild>,
@@ -50,13 +58,11 @@ fn inline_controller_lost(
     // Best effort: a failed teardown must not turn a verifiably lost controller
     // into a media verdict. The member is declined to the lane, whose retry
     // reconnects; the next connect reconciles an unconfirmed intent.
-    if let Some(pool) = client.live_pool.as_ref() {
-        let teardown = client.live_config.as_ref().map_or(deadline, |config| {
-            crate::distributed::tcp::controller_teardown_deadline(config.connect_timeout_ms)
-        });
+    if let Some(pool) = pool {
+        let teardown = crate::distributed::tcp::controller_teardown_deadline(connect_timeout_ms);
         let _ = pool.evict_lost(&nqn, teardown);
     }
-    if let Some(counters) = &client.live_counters {
+    if let Some(counters) = counters {
         counters.record_read_controller_resume();
     }
     if let Some(trace) = trace {
@@ -65,9 +71,33 @@ fn inline_controller_lost(
     true
 }
 
+/// The exclusive-path wrapper: it reads the same lane context from the client.
+#[cfg(test)]
+fn inline_controller_lost_client(
+    grant: &mut Grant,
+    client: &Client,
+    error: &LiveIoError,
+    deadline: Instant,
+    trace: Option<&ReadTraceChild>,
+) -> bool {
+    inline_controller_lost(
+        grant,
+        client.live_pool.as_ref(),
+        client
+            .live_config
+            .as_ref()
+            .map_or(0, |config| config.connect_timeout_ms),
+        client.live_counters.as_ref(),
+        error,
+        deadline,
+        trace,
+    )
+}
+
 impl LiveReadCache {
     /// Only an exclusive idle lane may borrow its cached grant. No control
     /// exchange, controller setup, eviction or pin release runs on this path.
+    #[cfg(test)]
     pub(crate) fn inline_ready(&self, position: &VersionPosition) -> bool {
         self.requests.is_empty()
             && self.unreleased.is_empty()
@@ -75,6 +105,7 @@ impl LiveReadCache {
             && self.find_grant(position).is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn inline_credit(&self, position: &VersionPosition) -> bool {
         let Some(index) = self.find_grant(position) else {
             return false;
@@ -131,6 +162,7 @@ impl LiveReadCache {
     /// class. The caller declines the inline route, and the lane retries the
     /// idempotent read and reconnects inside its own budget. The decline is
     /// counted as a resume, never as a data-plane error: the read is not lost.
+    #[cfg(test)]
     pub(crate) fn read_inline_cached(
         &mut self,
         client: &Client,
@@ -155,6 +187,7 @@ impl LiveReadCache {
         }
     }
 
+    #[cfg(test)]
     fn read_inline_cached_inner(
         &mut self,
         client: &Client,
@@ -220,7 +253,7 @@ impl LiveReadCache {
             let waited = grant.inline_io_mut().wait(timeout);
             if let Err(error) = waited {
                 drain_failed_io(grant);
-                let lost = inline_controller_lost(grant, client, &error, deadline, trace);
+                let lost = inline_controller_lost_client(grant, client, &error, deadline, trace);
                 if !lost {
                     grant.broken = true;
                     if let GrantScope::Subsystem {
@@ -243,7 +276,8 @@ impl LiveReadCache {
                 Ok(completions) => completions,
                 Err(error) => {
                     drain_failed_io(grant);
-                    let lost = inline_controller_lost(grant, client, &error, deadline, trace);
+                    let lost =
+                        inline_controller_lost_client(grant, client, &error, deadline, trace);
                     if !lost {
                         grant.broken = true;
                         if let GrantScope::Subsystem {
@@ -286,7 +320,9 @@ impl LiveReadCache {
                             crate::distributed::nvmeof::live_io::LiveIoError::Io(_)
                         );
                         let lost = io_error
-                            && inline_controller_lost(grant, client, &error, deadline, trace);
+                            && inline_controller_lost_client(
+                                grant, client, &error, deadline, trace,
+                            );
                         if io_error
                             && !lost
                             && let GrantScope::Subsystem {
@@ -337,5 +373,640 @@ impl LiveReadCache {
         Err(InlineFailure::Transient(TcpError::new(
             "inline live read did not retire",
         )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-flight inline reads (A3).
+//
+// A lane admits up to `max_inline_reads_per_lane` inline flights, all on the
+// same cached grant cache. Submission is a short critical section: reserve the
+// ring's slots and bytes and push the SQE under the lane's driver lock, then
+// release it. Completion uses one leader per grant: the leader drains every
+// available CQE and routes each by its user_data to the owning flight's
+// signal. A caller that is not the leader waits on its own flight signal. When
+// a leader leaves with flights still pending it transfers leadership to one
+// pending flight, so an outstanding CQE always has a reaper.
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Why an inline flight could not start. Each variant maps to one existing
+/// fallback counter, so the route stays observable.
+#[derive(Debug)]
+pub(crate) enum InlineBeginError {
+    /// The cache is not in a state that can start inline I/O (lane work,
+    /// unreleased pins, or a missing cache).
+    Busy,
+    /// No cached grant covers the position, or its geometry does not.
+    Grant,
+    /// The grant ring has no free SQE slot or byte credit.
+    Credit,
+    /// The submission itself failed. A `TimedOut` here is retry-safe.
+    Io(TcpError),
+}
+
+/// Which role a waiter holds on its grant's reap turn.
+pub(crate) enum InlineReapRole {
+    Leader,
+    Follower,
+}
+
+/// Inline request ids occupy the top half of the ring's id space, so they can
+/// never collide with a lane request's `LiveReadToken` on a shared ring. A
+/// timed-out inline read keeps its id until its CQE, and a lane request must
+/// never inherit it.
+const INLINE_REQUEST_BASE: u64 = 1 << 63;
+
+/// The longest a waiter sleeps before it rechecks poison and leadership. A
+/// poison has no direct reference to the flight signals, so waiters poll this
+/// bound; it is a liveness floor, never a latency premise.
+pub(crate) const INLINE_WAKE_SLICE: Duration = Duration::from_millis(10);
+
+/// One caller's inline flight on a cached grant.
+pub(crate) struct InlineFlight {
+    id: u64,
+    deadline: Instant,
+    done: AtomicBool,
+    /// Bumped by a leadership handoff or a poison wake, so a waiter that
+    /// rechecks its role never sleeps through the change.
+    wake_epoch: std::sync::atomic::AtomicU64,
+    /// The lane's eventfd, so a wake also interrupts a leader blocked in
+    /// `poll(2)` on the ring.
+    waker: Option<LiveReadWaker>,
+    result: parking_lot::Mutex<Option<Result<Vec<Bytes>, TcpError>>>,
+    signal: parking_lot::Mutex<()>,
+    changed: parking_lot::Condvar,
+}
+impl InlineFlight {
+    fn new(id: u64, deadline: Instant, waker: Option<LiveReadWaker>) -> Self {
+        Self {
+            id,
+            deadline,
+            done: AtomicBool::new(false),
+            wake_epoch: std::sync::atomic::AtomicU64::new(0),
+            waker,
+            result: parking_lot::Mutex::new(None),
+            signal: parking_lot::Mutex::new(()),
+            changed: parking_lot::Condvar::new(),
+        }
+    }
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    /// Publish one terminal result and wake the one owner.
+    fn complete(&self, result: Result<Vec<Bytes>, TcpError>) {
+        *self.result.lock() = Some(result);
+        // Release: the result is written before the owner observes `done`.
+        self.done.store(true, Ordering::Release);
+        let _guard = self.signal.lock();
+        self.changed.notify_all();
+    }
+    pub(crate) fn is_done(&self) -> bool {
+        // Acquire: pairs with `complete`'s Release store.
+        self.done.load(Ordering::Acquire)
+    }
+    /// Wake the owner so it rechecks its reap role or the authority state.
+    /// The epoch bump is observed under the signal lock, so a waiter cannot
+    /// park between the role change and this wake.
+    pub(crate) fn wake(&self) {
+        // Release: the role change precedes the epoch a waiter observes.
+        self.wake_epoch.fetch_add(1, Ordering::Release);
+        if let Some(waker) = &self.waker {
+            // A failed wake only costs one wait slice; the ring still drains.
+            let _ = waker.wake();
+        }
+        let _guard = self.signal.lock();
+        self.changed.notify_all();
+    }
+    fn take(&self) -> Option<Result<Vec<Bytes>, TcpError>> {
+        self.result.lock().take()
+    }
+    /// Wait until the flight is done or `until` passes. False means the bound
+    /// passed first; the flight may still be outstanding.
+    pub(crate) fn wait_until(&self, until: Instant) -> bool {
+        let mut guard = self.signal.lock();
+        // Acquire: pair with `wake`'s Release bump.
+        let observed = self.wake_epoch.load(Ordering::Acquire);
+        while !self.is_done() {
+            // A role change or poison woke this flight: recheck, do not sleep.
+            if self.wake_epoch.load(Ordering::Acquire) != observed {
+                return false;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            let _ = self.changed.wait_until(&mut guard, until);
+        }
+        true
+    }
+}
+
+/// Why one reap call did not produce its result.
+pub(crate) enum InlineProgressError {
+    /// The ring's progress call failed; the grant still needs classification.
+    Ring(LiveIoError),
+    /// A completed request failed and every flight already carries the
+    /// mapped error.
+    Flights(TcpError),
+}
+
+/// Per-grant reap turn and pending flights. Both are reached only under the
+/// lane's driver lock, so no separate lock guards the map.
+pub(crate) struct InlineGrant {
+    /// At most one lane's K inline flights; K is 8 by default, so the common
+    /// case adds no heap allocation beyond the flight itself.
+    flights: SmallVec<[Arc<InlineFlight>; 8]>,
+    leader: Option<u64>,
+}
+impl InlineGrant {
+    pub(crate) fn new() -> Self {
+        Self {
+            flights: SmallVec::new(),
+            leader: None,
+        }
+    }
+    fn find(&self, id: u64) -> Option<&Arc<InlineFlight>> {
+        self.flights.iter().find(|flight| flight.id == id)
+    }
+    fn remove(&mut self, id: u64) -> Option<Arc<InlineFlight>> {
+        let index = self.flights.iter().position(|flight| flight.id == id)?;
+        Some(self.flights.swap_remove(index))
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.flights.is_empty()
+    }
+}
+
+/// A started inline flight. The caller owns the `Arc`; the cache keeps one
+/// strong reference in the grant until `finish_inline`.
+pub(crate) struct InlineHandle {
+    pub(crate) grant_index: usize,
+    pub(crate) grant_id: u64,
+    pub(crate) flight: Arc<InlineFlight>,
+    pub(crate) deadline: Instant,
+    /// Test-only rendezvous after submission and before the first wait, so a
+    /// test can hold K flights in flight at once.
+    #[cfg(test)]
+    pub(crate) barrier: Option<Arc<std::sync::Barrier>>,
+}
+
+impl LiveReadCache {
+    /// Record this lane's counters and transport timeout. Called once when the
+    /// lane is built, so an inline submission needs neither the client lock
+    /// nor a per-read clone.
+    pub(crate) fn set_lane_context(
+        &mut self,
+        counters: Option<Arc<LiveNvmeCounters>>,
+        io_timeout: Option<Duration>,
+        pool: Option<Arc<LiveControllerPool>>,
+        connect_timeout_ms: u64,
+    ) {
+        self.lane_counters = counters;
+        self.lane_io_timeout = io_timeout;
+        self.lane_pool = pool;
+        self.lane_connect_timeout_ms = connect_timeout_ms;
+    }
+
+    /// Counters captured at lane construction.
+    pub(crate) fn lane_counters(&self) -> Option<&Arc<LiveNvmeCounters>> {
+        self.lane_counters.as_ref()
+    }
+
+    /// Transport I/O timeout captured at lane construction.
+    pub(crate) fn lane_io_timeout(&self) -> Option<Duration> {
+        self.lane_io_timeout
+    }
+
+    /// Test-only: every inline submission waits at this barrier after the SQE
+    /// is pushed and before its first wait, so a test can hold K flights in
+    /// flight on one lane.
+    #[cfg(test)]
+    pub(crate) fn set_inline_submit_barrier(&mut self, barrier: Option<Arc<std::sync::Barrier>>) {
+        self.inline_submit_barrier = barrier;
+    }
+
+    /// Test-only: the id the next inline submission takes.
+    #[cfg(test)]
+    pub(crate) fn next_inline_id(&self) -> u64 {
+        INLINE_REQUEST_BASE | self.next_flight
+    }
+
+    /// Test-only: hold these inline request ids' completions in every cached
+    /// grant ring. See `LiveIo::hold_completions`.
+    #[cfg(test)]
+    pub(crate) fn hold_inline_completions(&mut self, ids: &[u64]) {
+        for grant in &mut self.grants {
+            grant.inline_io_mut().hold_completions(ids);
+        }
+    }
+
+    /// Test-only: release completions held by `hold_inline_completions`.
+    #[cfg(test)]
+    pub(crate) fn release_inline_held(&mut self) {
+        for grant in &mut self.grants {
+            grant.inline_io_mut().release_held();
+        }
+    }
+
+    /// Start one inline flight on the cached grant that covers `position`.
+    ///
+    /// The ring credit check and the SQE push happen in one critical section,
+    /// so two submitters cannot both observe the last credit and over-admit.
+    pub(crate) fn begin_inline(
+        &mut self,
+        position: &VersionPosition,
+        deadline: Instant,
+        trace: Option<&ReadTraceChild>,
+    ) -> Result<InlineHandle, InlineBeginError> {
+        if !self.requests.is_empty() || !self.unreleased.is_empty() {
+            return Err(InlineBeginError::Busy);
+        }
+        let index = self.find_grant(position).ok_or(InlineBeginError::Grant)?;
+        let grant = &self.grants[index];
+        let offset = position.address.offset % grant.scope.file_bytes();
+        let len = position.address.len as usize;
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > grant.scope.file_bytes())
+        {
+            return Err(InlineBeginError::Grant);
+        }
+        let io = grant.inline_io();
+        let (slots, bytes) = io.credit();
+        let charge = match grant.scope.slot(position) {
+            Some(slot) => io.read_request_charge_at(slot, &[(offset, len)]),
+            None => io.read_request_charge(&[(offset, len)]),
+        };
+        match charge {
+            Ok((needed_slots, needed_bytes)) if needed_slots <= slots && needed_bytes <= bytes => {}
+            _ => return Err(InlineBeginError::Credit),
+        }
+        let id = INLINE_REQUEST_BASE | self.next_flight;
+        let next = self
+            .next_flight
+            .checked_add(1)
+            .ok_or(InlineBeginError::Busy)?;
+        let grant_id = grant.id;
+        let slot = grant.scope.slot(position);
+        let ranges = [member_range(grant, position).map_err(InlineBeginError::Io)?];
+        let flight = Arc::new(InlineFlight::new(id, deadline, self.waker.clone()));
+        // Register before submission: this ring may be reaped by another
+        // flight's leader as soon as the SQE is flushed.
+        self.inline_grants
+            .entry(grant_id)
+            .or_insert_with(InlineGrant::new)
+            .flights
+            .push(Arc::clone(&flight));
+        self.inline_pending_ids.insert(id);
+        self.next_flight = next;
+        let result = {
+            let grant = &mut self.grants[index];
+            match slot {
+                Some(slot) => grant
+                    .inline_io_mut()
+                    .submit_reads_at(id, slot, &ranges, deadline, trace),
+                None => grant
+                    .inline_io_mut()
+                    .submit_reads_traced(id, &ranges, deadline, trace),
+            }
+        };
+        match result {
+            Ok(LiveSubmitOutcome::Submitted) => Ok(InlineHandle {
+                grant_index: index,
+                grant_id,
+                flight,
+                deadline,
+                #[cfg(test)]
+                barrier: self.inline_submit_barrier.clone(),
+            }),
+            Ok(LiveSubmitOutcome::Full) => {
+                self.forget_inline_flight(grant_id, id);
+                Err(InlineBeginError::Credit)
+            }
+            Err(error) => {
+                self.forget_inline_flight(grant_id, id);
+                Err(InlineBeginError::Io(live_error(error)))
+            }
+        }
+    }
+
+    /// Drop a flight record that never reached (or never will reach) the ring.
+    fn forget_inline_flight(&mut self, grant_id: u64, id: u64) {
+        self.inline_pending_ids.remove(&id);
+        if let Some(grant) = self.inline_grants.get_mut(&grant_id) {
+            grant.remove(id);
+            if grant.flights.is_empty() {
+                self.inline_grants.remove(&grant_id);
+            }
+        }
+    }
+
+    fn inline_grant_index(&self, handle: &InlineHandle) -> Option<usize> {
+        if self
+            .grants
+            .get(handle.grant_index)
+            .is_some_and(|grant| grant.id == handle.grant_id)
+        {
+            return Some(handle.grant_index);
+        }
+        self.grants
+            .iter()
+            .position(|grant| grant.id == handle.grant_id)
+    }
+
+    /// Take the grant's reap turn, or report that another caller holds it.
+    pub(crate) fn claim_inline_leader(&mut self, handle: &InlineHandle) -> InlineReapRole {
+        let Some(state) = self.inline_grants.get_mut(&handle.grant_id) else {
+            return InlineReapRole::Leader;
+        };
+        match state.leader {
+            None => {
+                state.leader = Some(handle.flight.id());
+                InlineReapRole::Leader
+            }
+            Some(leader) if leader == handle.flight.id() => InlineReapRole::Leader,
+            Some(_) => InlineReapRole::Follower,
+        }
+    }
+
+    /// Drain every available CQE on the flight's grant and route it.
+    ///
+    /// `Err` means the ring failed. Every flight on the grant is then given a
+    /// copy of the error before it returns, so no waiter is left without one.
+    /// Drain every available CQE on the flight's grant and route it.
+    pub(crate) fn inline_progress(
+        &mut self,
+        handle: &InlineHandle,
+        counters: Option<&LiveNvmeCounters>,
+    ) -> Result<(), InlineProgressError> {
+        let Some(index) = self.inline_grant_index(handle) else {
+            return Err(InlineProgressError::Ring(LiveIoError::Invalid(
+                "inline live grant disappeared",
+            )));
+        };
+        let grant = &mut self.grants[index];
+        let result = grant.inline_io_mut().progress();
+        fold_stats(counters, grant);
+        let completions = result.map_err(InlineProgressError::Ring)?;
+        let mut failure: Option<TcpError> = None;
+        for completion in completions {
+            let id = completion.id;
+            self.inline_pending_ids.remove(&id);
+            let outcome = match completion.result {
+                Ok(LiveIoResult::Reads(records)) => {
+                    if records.len() == 1 {
+                        Ok(records.into_iter().collect::<Vec<_>>())
+                    } else {
+                        Err(LiveIoError::Invalid("live read count mismatch"))
+                    }
+                }
+                Ok(LiveIoResult::Written | LiveIoResult::Flushed) => {
+                    Err(LiveIoError::Invalid("unexpected inline live completion"))
+                }
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Ok(frames) => {
+                    if let Some(state) = self.inline_grants.get_mut(&handle.grant_id)
+                        && let Some(flight) = state.find(id).cloned()
+                    {
+                        flight.complete(Ok(frames));
+                    }
+                }
+                Err(error) => {
+                    // One completed request failed. Classify it once for the
+                    // whole grant: a lost controller declines every flight,
+                    // and any other class fails every flight as the exclusive
+                    // path failed its only one.
+                    let mapped = self.fail_inline_grant_flights(
+                        index,
+                        handle.grant_id,
+                        &error,
+                        handle.deadline,
+                        None,
+                    );
+                    failure.get_or_insert(mapped);
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(InlineProgressError::Flights(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Classify and publish one grant failure to every flight of the grant.
+    /// A verifiably lost controller evicts the dead lease, marks the grant
+    /// lost rather than poisoning its subsystem, and gives every flight a
+    /// `ConnectionAborted` class so its caller declines to the lane.
+    fn fail_inline_grant_flights(
+        &mut self,
+        index: usize,
+        grant_id: u64,
+        error: &LiveIoError,
+        deadline: Instant,
+        trace: Option<&ReadTraceChild>,
+    ) -> TcpError {
+        let lost = inline_controller_lost(
+            &mut self.grants[index],
+            self.lane_pool.as_ref(),
+            self.lane_connect_timeout_ms,
+            self.lane_counters.as_ref(),
+            error,
+            deadline,
+            trace,
+        );
+        let mut mapped = match error {
+            LiveIoError::Timeout => TcpError::with_kind(
+                std::io::ErrorKind::TimedOut,
+                "live read I/O deadline expired",
+            ),
+            other => TcpError::component(other),
+        };
+        if lost {
+            mapped = TcpError::with_kind(std::io::ErrorKind::ConnectionAborted, mapped.to_string());
+        }
+        let subsystem = match &self.grants[index].scope {
+            GrantScope::Subsystem {
+                generation,
+                subsystem,
+                ..
+            } => Some((*generation, *subsystem)),
+            GrantScope::File(_) => None,
+        };
+        if !lost {
+            self.grants[index].broken = true;
+            if let Some((generation, subsystem)) = subsystem {
+                self.failed_subsystems.insert((generation, subsystem));
+            }
+        }
+        if let Some(state) = self.inline_grants.get_mut(&grant_id) {
+            for flight in &state.flights {
+                if !flight.is_done() {
+                    flight.complete(Err(TcpError::with_kind(mapped.kind(), mapped.to_string())));
+                }
+            }
+            state.leader = None;
+        }
+        mapped
+    }
+
+    /// Fail every flight of one grant and retire the broken ring. Used when
+    /// the ring's own progress call fails; a completion-level failure only
+    /// marks the grant, because the ring may still retire its CQEs.
+    pub(crate) fn fail_inline_grant(
+        &mut self,
+        handle: &InlineHandle,
+        error: LiveIoError,
+    ) -> TcpError {
+        let Some(index) = self.inline_grant_index(handle) else {
+            return live_error(error);
+        };
+        let grant_id = handle.grant_id;
+        let mapped = self.fail_inline_grant_flights(index, grant_id, &error, handle.deadline, None);
+        drain_failed_io(&mut self.grants[index]);
+        mapped
+    }
+
+    /// Hand the reap turn to one pending flight, or clear it when none is
+    /// pending. Returns the flight that was woken, for its owner to observe.
+    pub(crate) fn release_inline_leader(
+        &mut self,
+        handle: &InlineHandle,
+    ) -> Option<Arc<InlineFlight>> {
+        let state = self.inline_grants.get_mut(&handle.grant_id)?;
+        if state.leader != Some(handle.flight.id()) {
+            return None;
+        }
+        let target = state
+            .flights
+            .iter()
+            .find(|flight| flight.id() != handle.flight.id() && !flight.is_done())
+            .cloned();
+        state.leader = target.as_ref().map(|flight| flight.id());
+        target
+    }
+
+    /// Remove the flight record. Returns its terminal result when one was
+    /// routed, plus whether the reap turn was handed to another flight.
+    pub(crate) fn finish_inline(
+        &mut self,
+        handle: &InlineHandle,
+    ) -> (Option<Result<Vec<Bytes>, TcpError>>, bool) {
+        let result = handle.flight.take();
+        if result.is_some() || handle.flight.is_done() {
+            self.inline_pending_ids.remove(&handle.flight.id());
+        }
+        // Otherwise the CQE may still arrive: keep the id so a later progress
+        // call discards its result instead of poisoning the lane worker.
+        let target = self.release_inline_leader(handle);
+        let handed = target.is_some();
+        if let Some(target) = target {
+            target.wake();
+        }
+        if let Some(grant) = self.inline_grants.get_mut(&handle.grant_id) {
+            grant.remove(handle.flight.id());
+            if grant.flights.is_empty() {
+                self.inline_grants.remove(&handle.grant_id);
+            }
+        }
+        (result, handed)
+    }
+
+    /// Earlier deadline of the flight and every other pending flight on its
+    /// grant. The leader never sleeps past it.
+    pub(crate) fn inline_wait_deadline(&self, handle: &InlineHandle) -> Instant {
+        self.inline_grants
+            .get(&handle.grant_id)
+            .map_or(handle.deadline, |state| {
+                state
+                    .flights
+                    .iter()
+                    .map(|flight| flight.deadline())
+                    .min()
+                    .unwrap_or(handle.deadline)
+            })
+    }
+
+    /// Wait bound for one leader sleep: the earliest pending deadline, capped
+    /// so poison and shutdown are observed.
+    pub(crate) fn inline_wait_bound(&self, handle: &InlineHandle, now: Instant) -> Duration {
+        self.inline_wait_deadline(handle)
+            .min(handle.deadline)
+            .saturating_duration_since(now)
+            .min(INLINE_WAKE_SLICE)
+    }
+
+    pub(crate) fn inline_grant_polled(&self, handle: &InlineHandle) -> bool {
+        self.inline_grant_index(handle)
+            .is_some_and(|index| self.grants[index].inline_io().polled())
+    }
+
+    /// The lane's eventfd, if its worker created one. A leader polls it with
+    /// the ring, so a poison or handoff wake interrupts the wait.
+    pub(crate) fn inline_waker_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.waker.as_ref().map(|waker| waker.0.as_raw_fd())
+    }
+
+    /// Drain the lane eventfd after a wake. The lane worker is not active
+    /// while an inline flight runs, so this cannot steal its only wake.
+    pub(crate) fn drain_inline_waker(&self) {
+        if let Some(waker) = &self.waker {
+            let _ = waker.drain();
+        }
+    }
+
+    pub(crate) fn inline_grant_fd(&self, handle: &InlineHandle) -> Option<std::os::fd::RawFd> {
+        self.inline_grant_index(handle)
+            .map(|index| self.grants[index].inline_io().ring_fd())
+    }
+
+    /// Polled rings have no completion eventfd: the leader spins inside the
+    /// queue's own wait, as the exclusive inline path did.
+    pub(crate) fn inline_wait(&mut self, handle: &InlineHandle, timeout: Duration) {
+        if let Some(index) = self.inline_grant_index(handle) {
+            let _ = self.grants[index].inline_io_mut().wait(timeout);
+        }
+    }
+
+    /// Discard completions of inline reads whose owner already returned. The
+    /// ring still owns their buffers until these CQEs arrive.
+    pub(crate) fn reap_inline_residue(&mut self, counters: Option<&LiveNvmeCounters>) {
+        if self.inline_pending_ids.is_empty() || !self.inline_grants.is_empty() {
+            // Registered flights route their own completions through their
+            // leader; only abandoned ids are discarded here.
+            return;
+        }
+        // An inline read with no poll queue shares the lane's ring. Its
+        // residue may only be reaped when no lane request is admitted;
+        // otherwise `poll` routes the shared completions itself.
+        let shared_idle = self.requests.is_empty();
+        for index in 0..self.grants.len() {
+            let grant = &mut self.grants[index];
+            let result = match &mut grant.inline_io {
+                Some(io) => {
+                    if io.outstanding() == 0 {
+                        continue;
+                    }
+                    io.progress()
+                }
+                None => {
+                    if !shared_idle || grant.io.outstanding() == 0 {
+                        continue;
+                    }
+                    grant.io.progress()
+                }
+            };
+            fold_stats(counters, grant);
+            if let Ok(completions) = result {
+                for completion in completions {
+                    self.inline_pending_ids.remove(&completion.id);
+                }
+            }
+        }
     }
 }

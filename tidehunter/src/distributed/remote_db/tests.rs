@@ -154,11 +154,8 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
     assert_eq!(config.read_lanes, None);
     assert_eq!(
         config.effective_read_lanes(),
-        RemoteDatabaseConfig::auto_read_lanes(
-            crate::parallelism::available(),
-            config.endpoints.len()
-        ),
-        "an absent read_lanes shares the host CPUs between the owners"
+        RemoteDatabaseConfig::auto_read_lanes(crate::parallelism::available()),
+        "an absent read_lanes takes half the host CPUs for every owner"
     );
     assert!(
         serde_json::to_value(&config)
@@ -185,26 +182,56 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
 }
 
 #[test]
-fn auto_read_lanes_share_the_host_cpus_between_owners() {
-    for (cores, owners, lanes) in [
-        (16, 2, 8),
-        (16, 5, 3),
-        (4, 8, 1),
-        (64, 2, 16),
-        (128, 8, 16),
-        (1, 1, 1),
+fn auto_read_lanes_take_half_the_host_cpus_for_every_owner() {
+    for (cores, lanes) in [
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (4, 2),
+        (16, 8),
+        (31, 15),
+        (32, 16),
+        (64, 16),
+        (128, 16),
     ] {
         assert_eq!(
-            RemoteDatabaseConfig::auto_read_lanes(cores, owners),
+            RemoteDatabaseConfig::auto_read_lanes(cores),
             lanes,
-            "{cores} cores over {owners} owners"
+            "{cores} cores"
         );
     }
+    // The count is per owner: a five-owner fleet keeps the same eight lanes
+    // per owner that a two-owner fleet gets on the same coordinator.
+    assert_eq!(RemoteDatabaseConfig::auto_read_lanes(16), 8);
+}
+
+#[test]
+fn inline_reads_per_lane_default_to_eight_and_validate_bounds() {
+    let fixture = Fixture::new();
+    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("max_inline_reads_per_lane");
+    let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
     assert_eq!(
-        RemoteDatabaseConfig::auto_read_lanes(16, 0),
-        16,
-        "an empty endpoint list still yields one lane set"
+        config.max_inline_reads_per_lane,
+        RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        "an absent bound keeps the multi-flight default"
     );
+    config.validate().unwrap();
+    for reads in [1, RemoteDatabaseConfig::MAX_INLINE_READS_PER_LANE] {
+        config.max_inline_reads_per_lane = reads;
+        config.validate().unwrap();
+    }
+    for reads in [0, RemoteDatabaseConfig::MAX_INLINE_READS_PER_LANE + 1] {
+        config.max_inline_reads_per_lane = reads;
+        let error = config
+            .validate()
+            .expect_err("an out-of-range inline bound must refuse the open")
+            .to_string();
+        assert!(error.contains("max_inline_reads_per_lane"), "{error}");
+    }
 }
 
 #[test]

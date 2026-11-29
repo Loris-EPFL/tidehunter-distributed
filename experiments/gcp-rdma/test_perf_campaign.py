@@ -104,7 +104,7 @@ class PerfSpecTest(unittest.TestCase):
     def test_automatic_lane_arm_resolves_from_the_reviewed_coordinator(self):
         """The planner never needs the preparing host to size the auto arm."""
         self.assertEqual(cloud.PERF_COORDINATOR_VCPUS, 16)
-        self.assertEqual(cloud.resolved_read_lanes(None, 16, 5), 3)
+        self.assertEqual(cloud.resolved_read_lanes(None, 16, 5), 8)
         plan = manual.dry_run(manual.perf_spec())
         self.assertEqual(plan['matrix_sha256'], manual.PERF_MATRIX_SHA256)
         jobs = manual._reviewed_jobs(manual.perf_spec())
@@ -113,18 +113,18 @@ class PerfSpecTest(unittest.TestCase):
         expected = cloud.coordinator_read_allowance_bytes(
             owners=5, read_lanes=None, coordinator_cpus=16, requests=32,
             poll_queues=0, cache_bytes=0)
-        self.assertEqual(expected, 2_080_374_784)
+        self.assertEqual(expected, 5 * 1024**3 + 64 * 1024**2)
         self.assertEqual(auto['coordinator_read_memory_allowance_bytes'], expected)
         planned = cloud.perf_planned_knobs(auto)
         self.assertIsNone(planned['read_lanes'])
-        self.assertEqual(planned['read_lanes_resolved'], 3)
+        self.assertEqual(planned['read_lanes_resolved'], 8)
         self.assertEqual(planned['read_memory_allowance_bytes'], expected)
         # Prepare derives that same budget on any host and pins the resolved
-        # count in the prepared document, so the engine validates 3 lanes.
+        # count in the prepared document, so the engine validates 8 lanes.
         prep = controller.external_prepare_input(
             _offline_config(), auto, '/tmp/perf-lanesauto/guest', storage_batches=16384)
         self.assertEqual(prep['coordinator_read_memory_allowance_bytes'], expected)
-        self.assertEqual(prep['read_lanes'], 3)
+        self.assertEqual(prep['read_lanes'], 8)
         # The five-owner matrix keeps its reviewed binding.
         two_tier = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
@@ -133,7 +133,7 @@ class PerfSpecTest(unittest.TestCase):
 
     def test_case_admission_requires_the_planned_client_lane_count(self):
         jobs = manual._reviewed_jobs(manual.perf_spec())
-        for cell, lanes in (('lanesauto', 3), ('lanes8', 8)):
+        for cell, lanes in (('lanesauto', 8), ('lanes8', 8)):
             job = next(job for job in jobs if job['perf_cell'] == cell)
             evidence = {
                 'schema_version': 1,

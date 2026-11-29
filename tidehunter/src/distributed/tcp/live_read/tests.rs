@@ -1702,3 +1702,149 @@ fn in_flight_victim_read_still_defers_retirement() {
         "retirement completes once the victim read is drained"
     );
 }
+
+/// Reap an abandoned inline operation with observed progress, bounded by the
+/// module's one patience constant.
+fn wait_for_inline_residue(lane: &mut Lane, id: u64) {
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        let mut done = Vec::new();
+        lane.cache
+            .poll(&mut lane.client, 1, &mut done)
+            .expect("the residue poll succeeds");
+        if !lane.cache.inline_pending_ids.contains(&id) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned inline CQE did not arrive within the test bound"
+        );
+        lane.cache
+            .wait(Duration::from_millis(10))
+            .expect("the residue wait succeeds");
+    }
+}
+
+/// A3: a registered inline flight keeps the lane from draining or closing.
+#[test]
+fn drain_and_close_refuse_while_an_inline_flight_is_registered() {
+    let mut lane = lane(4);
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let mut done = Vec::new();
+    let error = lane
+        .cache
+        .drain(&mut lane.client, 1, &mut done)
+        .expect_err("a registered inline flight blocks the drain");
+    assert!(
+        error.to_string().contains("inline reads in flight"),
+        "the drain names the inline flight: {error}"
+    );
+    let before_close = lane.cache.grants.len();
+    lane.cache
+        .close(&mut lane.client, 1)
+        .expect("a close that races an inline flight defers its grant release");
+    assert_eq!(
+        lane.cache.grants.len(),
+        before_close,
+        "the deferred close keeps the grant the inline flight reads"
+    );
+    let (stored, handed) = lane.cache.finish_inline(&handle);
+    assert!(stored.is_none(), "the flight had no terminal result");
+    assert!(!handed, "the only flight has no successor");
+    lane.cache
+        .drain(&mut lane.client, 1, &mut done)
+        .expect("the drained lane retires the abandoned ring operation");
+}
+
+/// A3: retiring a grant waits until no inline flight references it.
+#[test]
+fn grant_retirement_waits_for_the_inline_refcount() {
+    let mut lane = lane(4);
+    let grant_id = lane.cache.grants[0].id;
+    let index = |lane: &Lane| {
+        lane.cache
+            .grants
+            .iter()
+            .position(|grant| grant.id == grant_id)
+            .expect("the inline grant is cached")
+    };
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let at = index(&lane);
+    let error = lane
+        .cache
+        .retire(&mut lane.client, 1, at)
+        .expect_err("a grant with a registered inline flight stays pinned");
+    assert!(
+        error.to_string().contains("I/O in flight"),
+        "the refusal names the in-flight read: {error}"
+    );
+    assert!(
+        lane.cache.grants.iter().any(|grant| grant.id == grant_id),
+        "the grant with an inline flight keeps its pin"
+    );
+    let (stored, handed) = lane.cache.finish_inline(&handle);
+    assert!(stored.is_none(), "the flight had no terminal result");
+    assert!(!handed, "the only flight has no successor");
+    let id = handle.flight.id();
+    wait_for_inline_residue(&mut lane, id);
+    // The refcount gate now passes. This fixture's synthetic pin token has no
+    // owner-side pin, so the release itself may fail; the gate must not.
+    let at = index(&lane);
+    match lane.cache.retire(&mut lane.client, 1, at) {
+        Ok(()) => {}
+        Err(error) => assert!(
+            !error.to_string().contains("I/O in flight"),
+            "the refcount gate refused after the flight retired: {error}"
+        ),
+    }
+    assert!(
+        !lane.cache.grants.iter().any(|grant| grant.id == grant_id),
+        "the grant retires once no inline flight references it"
+    );
+}
+
+/// A3: a caller that leaves before its CQE keeps the ring operation and its
+/// buffer charged; a later progress call discards the result and returns the
+/// credit. A deadline never frees or reuses the DMA buffer.
+#[test]
+fn abandoned_inline_flight_keeps_its_credit_until_the_cqe() {
+    let mut lane = lane(4);
+    let before = lane.cache.grants[0].inline_io().credit();
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let charged = lane.cache.grants[0].inline_io().credit();
+    assert!(
+        charged.0 < before.0 || charged.1 < before.1,
+        "the submitted flight takes ring credit: before {before:?}, after {charged:?}"
+    );
+    let id = handle.flight.id();
+    let (stored, _) = lane.cache.finish_inline(&handle);
+    assert!(stored.is_none(), "the caller left before its CQE");
+    assert!(
+        lane.cache.inline_pending_ids.contains(&id),
+        "the abandoned id stays reserved so its late CQE is not a lane flight"
+    );
+    let still_charged = lane.cache.grants[0].inline_io().credit();
+    assert_eq!(
+        still_charged, charged,
+        "the terminal CQE has not retired, so the credit stays charged"
+    );
+    wait_for_inline_residue(&mut lane, id);
+    assert!(
+        !lane.cache.inline_pending_ids.contains(&id),
+        "the observed CQE releases the abandoned id"
+    );
+    assert_eq!(
+        lane.cache.grants[0].inline_io().credit(),
+        before,
+        "the ring credit returns after the terminal CQE"
+    );
+}

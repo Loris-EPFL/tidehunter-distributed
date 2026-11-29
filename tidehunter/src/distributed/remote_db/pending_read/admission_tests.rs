@@ -26,6 +26,8 @@ impl State {
             failed: AtomicBool::new(false),
             first_failure: Arc::new(std::sync::OnceLock::new()),
             live_inline_reads: false,
+            max_inline_reads_per_lane:
+                crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
             pin_read_lanes: false,
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
@@ -35,6 +37,10 @@ impl State {
             admission_wait_pause: Mutex::new(None),
             flight_ready: (0..slots_per_owner * owners)
                 .map(|_| FlightSignal::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            inline_wakers: (0..slots_per_owner * owners)
+                .map(|_| Mutex::new(Weak::new()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             live_read_submissions: AtomicU64::new(0),
@@ -56,7 +62,11 @@ impl State {
                 .into_boxed_slice(),
             coalesced_members: AtomicU64::new(0),
             flight_metadata_bytes: 0,
-            inline_mutex_fallbacks: AtomicUsize::new(0),
+            inline_leader_pause: Mutex::new(None),
+            worker_shutdown_waiting: (0..owners)
+                .map(|_| AtomicBool::new(false))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             inline_retirement_pause: Mutex::new(None),
             inline_pause: Mutex::new(None),
             completion_pause: Mutex::new(None),

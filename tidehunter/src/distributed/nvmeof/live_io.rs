@@ -398,6 +398,11 @@ impl LiveIo {
     pub(crate) fn outstanding(&self) -> usize {
         self.operations.len()
     }
+    /// Whether this queue polls completions instead of sleeping on its ring.
+    pub(crate) fn polled(&self) -> bool {
+        self.polled
+    }
+
     /// Whether any CQE awaits harvest. A progress call is then non-blocking work.
     pub(crate) fn completion_ready(&mut self) -> bool {
         self.ring.completion_ready()

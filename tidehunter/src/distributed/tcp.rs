@@ -1495,6 +1495,32 @@ pub struct Client {
     resume_reaper: Option<std::sync::mpsc::SyncSender<live_client::LiveWriteQueue>>,
 }
 impl Client {
+    /// Read counters and the transport I/O timeout a live read lane captures
+    /// once, so an inline submission never takes this client's lock.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the four values are one lane's immutable read context"
+    )]
+    pub(crate) fn read_lane_context(
+        &self,
+    ) -> (
+        Option<Arc<super::nvmeof::live_metrics::LiveNvmeCounters>>,
+        Option<Duration>,
+        Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
+        u64,
+    ) {
+        (
+            self.live_counters.clone(),
+            self.live_config
+                .as_ref()
+                .map(|config| Duration::from_millis(config.io_timeout_ms)),
+            self.live_pool.clone(),
+            self.live_config
+                .as_ref()
+                .map_or(0, |config| config.connect_timeout_ms),
+        )
+    }
+
     /// The node's authenticated policy, adopted by ordinary read/control drivers.
     pub fn polling_policy(&self) -> PollingPolicy {
         self.polling

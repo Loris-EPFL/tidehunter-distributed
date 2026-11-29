@@ -10,6 +10,7 @@
 //! immutable position; no index pin, cut or reference descriptor crosses it.
 use super::*;
 use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::tcp::live_read::InlineFlight;
 use smallvec::SmallVec;
 use std::hash::BuildHasher;
 use std::sync::Weak;
@@ -731,6 +732,8 @@ struct State {
     failed: AtomicBool,
     first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
     live_inline_reads: bool,
+    /// Inline flights one lane admits at the same time.
+    max_inline_reads_per_lane: usize,
     pin_read_lanes: bool,
     /// Drain commands accepted by live workers and not yet completed.
     live_drains: AtomicUsize,
@@ -744,6 +747,9 @@ struct State {
     admission_wait_pause: Mutex<Option<AdmissionWaitPause>>,
     // Fixed flight signals, weak slots and exact-reference index are reserved from pending bytes.
     flight_ready: Box<[FlightSignal]>,
+    /// One weak slot per flight slot, owned by an inline flight while it runs.
+    /// Poison wakes every registered flight: a fixed-size fan-out.
+    inline_wakers: Box<[Mutex<Weak<InlineFlight>>]>,
     live_read_submissions: AtomicU64,
     diagnostics: ReadDiagnostics,
     trace: Arc<ReadTrace>,
@@ -754,7 +760,11 @@ struct State {
     coalesced_members: AtomicU64,
     flight_metadata_bytes: usize,
     #[cfg(test)]
-    inline_mutex_fallbacks: AtomicUsize,
+    inline_leader_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    /// Set by a stopping lane worker while it keeps its cache reachable for
+    /// inline callers; one flag per owner.
+    #[cfg(test)]
+    worker_shutdown_waiting: Box<[AtomicBool]>,
     #[cfg(test)]
     inline_retirement_pause: ReactorPause,
     #[cfg(test)]
@@ -769,7 +779,16 @@ impl State {
     fn poison(&self) {
         self.failed.store(true, Ordering::Release);
         self.notify_batches();
+        self.wake_inline_flights();
         self.wake_all_admission_waiters();
+    }
+    /// Wake every registered inline flight. Bounded by the fixed slot array.
+    fn wake_inline_flights(&self) {
+        for slot in &self.inline_wakers {
+            if let Some(flight) = slot.lock().upgrade() {
+                flight.wake();
+            }
+        }
     }
     fn notify_batches(&self) {
         for flight in &self.flight_ready {
@@ -827,22 +846,126 @@ impl Drop for AdmissionPause {
     }
 }
 
+/// One lane's admission gate: lane-worker requests and inline flights are
+/// mutually exclusive, and inline flights are bounded by the configured
+/// per-lane limit. Both counts live in one atomic so an admission of either
+/// kind is a single compare-and-exchange: a lane-worker request cannot land
+/// while an inline flight runs, and an inline flight cannot land while lane
+/// work is admitted.
+///
+/// The low half counts inline flights; the high half counts admitted
+/// lane-worker requests. Every CAS loop is bounded.
 struct LaneScheduling {
-    inline_reserved: bool,
+    state: AtomicUsize,
 }
-struct InlineLaneReservation(Arc<Mutex<LaneScheduling>>);
+impl LaneScheduling {
+    const WORK_STEP: usize = 1 << (usize::BITS / 2);
+    const INLINE_MASK: usize = Self::WORK_STEP - 1;
+    /// Set when the lane worker stops. It refuses every new admission, so no
+    /// inline flight can start after the worker decides to take the cache for
+    /// its final drain.
+    const CLOSED: usize = 1 << (usize::BITS - 2);
+    /// Bounded CAS attempts per admission. Contention on one lane is bounded
+    /// by its callers, so exhausting the attempts means the lane is busy.
+    const ATTEMPTS: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+        }
+    }
+
+    /// Admit one inline flight when no lane work is admitted and fewer than
+    /// `limit` flights are running. Returns the new inline count.
+    fn try_admit_inline(&self, limit: usize) -> Option<usize> {
+        for _ in 0..Self::ATTEMPTS {
+            // Acquire: observe a released lane-work admission before admitting.
+            let state = self.state.load(Ordering::Acquire);
+            if state >= Self::WORK_STEP {
+                return None;
+            }
+            let inline = state & Self::INLINE_MASK;
+            if inline >= limit {
+                return None;
+            }
+            // AcqRel: publish this flight and observe the previous admission.
+            if self
+                .state
+                .compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(inline + 1);
+            }
+        }
+        None
+    }
+
+    fn release_inline(&self) {
+        // Release: pair with the Acquire load of the next admission.
+        self.state.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Admit one lane-worker request when no inline flight is running.
+    fn try_admit_lane_work(&self) -> bool {
+        for _ in 0..Self::ATTEMPTS {
+            // Acquire: observe a released inline flight before admitting work.
+            let state = self.state.load(Ordering::Acquire);
+            if state & (Self::INLINE_MASK | Self::CLOSED) != 0 {
+                return false;
+            }
+            let Some(next) = state.checked_add(Self::WORK_STEP) else {
+                return false;
+            };
+            // AcqRel: publish this request and observe the previous admission.
+            if self
+                .state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn release_lane_work(&self) {
+        // Release: pair with the Acquire load of the next admission.
+        self.state.fetch_sub(Self::WORK_STEP, Ordering::Release);
+    }
+
+    /// Refuse every new admission on this lane. The worker sets this before
+    /// its final drain; `has_inline` still reports the flights that were
+    /// admitted before the close.
+    pub(super) fn close_inline(&self) {
+        // AcqRel: publish the refusal and observe earlier admissions.
+        self.state.fetch_or(Self::CLOSED, Ordering::AcqRel);
+    }
+
+    /// Whether an inline flight holds this lane. The lane worker must not take
+    /// the cache out of the driver while one does.
+    pub(super) fn has_inline(&self) -> bool {
+        // Acquire: observe a flight published before the worker decides.
+        self.state.load(Ordering::Acquire) & Self::INLINE_MASK != 0
+    }
+}
+struct InlineLaneReservation(Arc<LaneScheduling>);
 impl Drop for InlineLaneReservation {
     fn drop(&mut self) {
-        self.0.lock().inline_reserved = false;
+        self.0.release_inline();
     }
 }
 
 struct LaneCredit {
     outstanding: Arc<AtomicUsize>,
+    /// Present for a lane-worker request: releases the lane's work admission.
+    work: Option<Arc<LaneScheduling>>,
 }
 impl Drop for LaneCredit {
     fn drop(&mut self) {
         self.outstanding.fetch_sub(1, Ordering::Release);
+        if let Some(work) = &self.work {
+            work.release_lane_work();
+        }
     }
 }
 
@@ -1016,7 +1139,7 @@ struct Lane {
     index: usize,
     client: Arc<Mutex<Client>>,
     outstanding: Arc<AtomicUsize>,
-    scheduling: Arc<Mutex<LaneScheduling>>,
+    scheduling: Arc<LaneScheduling>,
     driver: Arc<Mutex<ReactorLane>>,
 }
 // Live processing takes `driver` before `client`. Callers try both locks;
@@ -1709,6 +1832,7 @@ impl ReadService {
             first_failure,
             pin_read_lanes: config.pin_read_lanes,
             live_inline_reads: config.live_nvme.inline_reads,
+            max_inline_reads_per_lane: config.max_inline_reads_per_lane,
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
@@ -1718,6 +1842,10 @@ impl ReadService {
             admission_wait_pause: Mutex::new(None),
             flight_ready: (0..flight_slots)
                 .map(|_| FlightSignal::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            inline_wakers: (0..flight_slots)
+                .map(|_| Mutex::new(Weak::new()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             live_read_submissions: AtomicU64::new(0),
@@ -1742,7 +1870,12 @@ impl ReadService {
             coalesced_members: AtomicU64::new(0),
             flight_metadata_bytes,
             #[cfg(test)]
-            inline_mutex_fallbacks: AtomicUsize::new(0),
+            inline_leader_pause: Mutex::new(None),
+            #[cfg(test)]
+            worker_shutdown_waiting: (0..owners)
+                .map(|_| AtomicBool::new(false))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             #[cfg(test)]
             inline_retirement_pause: Mutex::new(None),
             #[cfg(test)]
@@ -1783,15 +1916,16 @@ impl ReadService {
             for _ in 0..read_lanes {
                 let client = clients.next().expect("sized client list");
                 recovery_stats.add_connection(client.connect_profile());
+                let (counters, io_timeout, pool, connect_timeout_ms) = client.read_lane_context();
                 let client = Arc::new(Mutex::new(client));
                 let index = base + lanes.len();
-                let scheduling = Arc::new(Mutex::new(LaneScheduling {
-                    inline_reserved: false,
-                }));
+                let scheduling = Arc::new(LaneScheduling::new());
+                let mut live_cache = super::super::tcp::live_read::LiveReadCache::default();
+                live_cache.set_lane_context(counters, io_timeout, pool, connect_timeout_ms);
                 let driver = Arc::new(Mutex::new(ReactorLane {
                     #[cfg(test)]
                     node,
-                    live_cache: Some(super::super::tcp::live_read::LiveReadCache::default()),
+                    live_cache: Some(live_cache),
                 }));
                 let lane = Lane {
                     index,
@@ -2038,6 +2172,7 @@ impl ReadService {
     fn stop_actor(&self) {
         self.state.stopped.store(true, Ordering::Release);
         self.state.notify_batches();
+        self.state.wake_inline_flights();
         self.notify_admission();
         for reactor in &self.reactors {
             reactor.clear();
@@ -2327,14 +2462,16 @@ impl ReadService {
                     .find_map(|idle_only| {
                         (0..lane_guard.len()).find_map(|offset| {
                             let lane = &lane_guard[next.wrapping_add(offset) % lane_guard.len()];
-                            let scheduling = lane.scheduling.lock();
-                            if scheduling.inline_reserved
-                                || (idle_only && lane.outstanding.load(Ordering::Acquire) != 0)
-                            {
+                            if idle_only && lane.outstanding.load(Ordering::Acquire) != 0 {
                                 return None;
                             }
-                            // AcqRel: publish lane ownership before the
-                            // scheduling lock is released.
+                            // The atomic admission keeps lane work and inline
+                            // flights exclusive; a busy lane is skipped.
+                            if !lane.scheduling.try_admit_lane_work() {
+                                return None;
+                            }
+                            // AcqRel: publish lane occupancy before the
+                            // scheduling admission is relied on.
                             lane.outstanding.fetch_add(1, Ordering::AcqRel);
                             Some(lane.clone())
                         })
@@ -2347,6 +2484,7 @@ impl ReadService {
                 Some(LaneAdmission {
                     credit: LaneCredit {
                         outstanding: lane.outstanding.clone(),
+                        work: Some(lane.scheduling.clone()),
                     },
                     lane,
                 })

@@ -25,7 +25,8 @@ import q0_campaign
 from q0_campaign import SELECTION as Q0_SELECTION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from read_allowance import (LIVE_READ_CACHE_CAPACITY, MAX_AUTO_READ_LANES,
+from read_allowance import (DEFAULT_MAX_INLINE_READS_PER_LANE,
+                            LIVE_READ_CACHE_CAPACITY, MAX_AUTO_READ_LANES,
                             MAX_COORDINATOR_READ_ALLOWANCE_BYTES, READ_PENDING_BYTES,
                             coordinator_read_allowance_bytes, live_inflight_bytes,
                             resolved_read_lanes)
@@ -467,17 +468,19 @@ PERF_CELLS_V1 = (
     _perf_cell("lanes4", "io", read_lanes=4),
     _perf_cell("lanes8", "io", read_lanes=8),
     # The auto arm leaves the cell's `read_lanes` unset. The planner resolves
-    # the reviewed coordinator's automatic count (16 vCPU / 5 owners = 3) so
-    # the allowance, the prepared document and the case evidence agree.
+    # the reviewed coordinator's automatic count (16 vCPU / 2 = 8 per owner)
+    # so the allowance, the prepared document and the case evidence agree.
     _perf_cell("lanesauto", "io", read_lanes=None),
     _perf_cell("lanes16", "io", read_lanes=16),
-    _perf_cell("pin-lanes2", "io", pin_read_lanes=True),
+    # A pin requires read_lanes <= io_queues; the automatic count is 8 here, so
+    # the pin arms state the count they pin.
+    _perf_cell("pin-lanes2", "io", read_lanes=2, pin_read_lanes=True),
     _perf_cell("pin-lanes4", "io", read_lanes=4, pin_read_lanes=True),
     _perf_cell("io-queues-8", "io", io_queues=8),
     _perf_cell("io-queues-16", "io", io_queues=16),
     _perf_cell("poll-1", "io", poll_queues=1),
     _perf_cell("poll-2", "io", poll_queues=2),
-    _perf_cell("poll-2-pin", "io", poll_queues=2, pin_read_lanes=True),
+    _perf_cell("poll-2-pin", "io", poll_queues=2, read_lanes=2, pin_read_lanes=True),
     _perf_cell("poll-2-lanes4", "io", poll_queues=2, read_lanes=4),
 )
 PERF_CELL_COUNT = len(PERF_CELLS_V1)
@@ -628,6 +631,8 @@ def perf_planned_knobs(job):
         "read_lanes": job["read_lanes"],
         "read_lanes_resolved": resolved_read_lanes(
             job["read_lanes"], PERF_COORDINATOR_VCPUS, job.get("owner_count", PERF_OWNER_COUNT)),
+        # Engine default; the prepared document pins it only if a cell sets it.
+        "max_inline_reads_per_lane": DEFAULT_MAX_INLINE_READS_PER_LANE,
         "pin_read_lanes": job["live_pin_read_lanes"],
         "queue_geometry": {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"],
                            "poll_queues": job["live_poll_queues"]},

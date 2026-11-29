@@ -13,10 +13,14 @@ GIB = 1024**3
 # One lane keeps this many grant rings, each ring retains up to
 # `max_inflight_bytes`, and a poll queue adds a second ring per grant. The read
 # cache and the pending-read window are charged once, not per lane. A
-# coordinator that omits `read_lanes` shares the host CPUs between its owners,
-# at least one and at most `MAX_AUTO_READ_LANES`.
+# coordinator that omits `read_lanes` takes half the host CPUs, at least one and
+# at most `MAX_AUTO_READ_LANES`, for every owner. The count is per owner and
+# does not divide by the owner count.
 LIVE_READ_CACHE_CAPACITY = 8
 MAX_AUTO_READ_LANES = 16
+# Engine default `max_inline_reads_per_lane`: inline flights one lane admits at
+# the same time. One is the exclusive-lane behavior.
+DEFAULT_MAX_INLINE_READS_PER_LANE = 8
 READ_PENDING_BYTES = 64 * MIB
 MIN_COORDINATOR_READ_ALLOWANCE_BYTES = 512 * MIB
 MAX_COORDINATOR_READ_ALLOWANCE_BYTES = 16 * GIB
@@ -33,7 +37,12 @@ def live_inflight_bytes(requests):
 
 
 def resolved_read_lanes(read_lanes, coordinator_cpus, owners):
-    """The engine's per-owner lane count; auto shares the coordinator host CPUs."""
+    """The engine's per-owner lane count; auto takes half the host CPUs.
+
+    The result is per owner and independent of the owner count: keyed skew can
+    send most callers to one owner, so lanes must not shrink as the fleet grows.
+    `owners` is validated for its callers but does not scale the count.
+    """
     if type(owners) is not int or owners < 1:
         raise ValueError("read lanes need a positive owner count")
     if read_lanes is not None:
@@ -42,7 +51,7 @@ def resolved_read_lanes(read_lanes, coordinator_cpus, owners):
         return read_lanes
     if type(coordinator_cpus) is not int or coordinator_cpus < 1:
         raise ValueError("automatic read lanes need the coordinator host CPU count")
-    return max(1, min(MAX_AUTO_READ_LANES, coordinator_cpus // owners))
+    return max(1, min(MAX_AUTO_READ_LANES, coordinator_cpus // 2))
 
 
 def coordinator_read_allowance_bytes(*, owners, read_lanes, coordinator_cpus,

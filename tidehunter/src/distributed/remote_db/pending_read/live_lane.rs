@@ -27,6 +27,15 @@ use std::sync::OnceLock;
 const IDLE_GRANT_RELEASE: Duration = Duration::from_secs(1);
 /// Longest sleep with requests in flight; the cache also stops at retry times.
 const MAX_POLL_WAIT: Duration = Duration::from_secs(1);
+/// How often the worker rechecks that inline flights released the lane. Lane
+/// work cannot be admitted while an inline flight runs, so this wait delays
+/// only control work, never a queued lane read.
+const INLINE_HOLD_POLL: Duration = Duration::from_micros(100);
+/// Longest a stopping worker keeps the cache reachable for inline callers.
+/// Their own deadline or the poison wake bounds them well below it; a caller
+/// that never retires is a fail-stop, because dropping the cache would free
+/// DMA it still owns.
+const INLINE_SHUTDOWN_BOUND: Duration = Duration::from_secs(35);
 
 /// The waker the actor uses after queueing a request on this lane.
 pub(super) type LaneWaker = Arc<OnceLock<LiveReadWaker>>;
@@ -277,7 +286,7 @@ pub(super) fn run(
             if inbox.disconnected || state.failed.load(Ordering::Acquire) {
                 break;
             }
-            if !inbox.wait_one(IDLE_GRANT_RELEASE) {
+            if !inbox.wait_one(IDLE_GRANT_RELEASE) && !lane.scheduling.has_inline() {
                 let mut driver = lane.driver.lock();
                 if let Some(cache) = driver.live_cache.as_mut()
                     && cache.close(&mut lane.client.lock(), epoch).is_err()
@@ -293,6 +302,19 @@ pub(super) fn run(
             resume.recv().unwrap();
         }
         let mut driver = lane.driver.lock();
+        // An inline flight owns the cache through the driver lock. Taking it
+        // out would strand that flight's CQEs, so wait for the flights to
+        // retire; lane admission is already refused meanwhile.
+        if sleeping_cache.is_none() && lane.scheduling.has_inline() {
+            drop(driver);
+            while lane.scheduling.has_inline()
+                && !state.failed.load(Ordering::Acquire)
+                && !state.stopped.load(Ordering::Acquire)
+            {
+                thread::sleep(INLINE_HOLD_POLL);
+            }
+            continue;
+        }
         let Some(mut cache) = sleeping_cache.take().or_else(|| driver.live_cache.take()) else {
             // The worker owns the cache here, sleeping or installed in the
             // driver; its absence is an invariant break, not an I/O failure.
@@ -436,7 +458,33 @@ pub(super) fn run(
     // inbox's `Drop` repeats this on the early returns.
     inbox.close();
     inbox.fail_waiting("live read lane stopped");
+    // No new admission may race the final drain. Flights admitted before this
+    // point still hold the lane; wait for them below.
+    lane.scheduling.close_inline();
     let mut driver = lane.driver.lock();
+    // An inline caller still needs this cache to retire its flight. Taking it
+    // out here would fail `shutdown`'s drain and drop the ring with the
+    // caller's DMA outstanding. Keep it reachable until the caller releases
+    // its flight, then drain the real CQEs below.
+    if sleeping_cache.is_none() && lane.scheduling.has_inline() {
+        #[cfg(test)]
+        state.worker_shutdown_waiting[node].store(true, Ordering::Release);
+        let until = Instant::now() + INLINE_SHUTDOWN_BOUND;
+        drop(driver);
+        while lane.scheduling.has_inline() {
+            if Instant::now() >= until {
+                eprintln!(
+                    "live read lane: inline flights did not retire within the shutdown bound"
+                );
+                // Never drop a ring that may still own DMA.
+                std::process::abort();
+            }
+            thread::sleep(INLINE_HOLD_POLL);
+        }
+        #[cfg(test)]
+        state.worker_shutdown_waiting[node].store(false, Ordering::Release);
+        driver = lane.driver.lock();
+    }
     let Some(mut cache) = sleeping_cache.take().or_else(|| driver.live_cache.take()) else {
         // Same invariant as the loop exit above: the worker still owns the
         // cache, so a missing cache is a broken shutdown contract.
