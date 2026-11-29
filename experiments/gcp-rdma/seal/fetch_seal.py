@@ -166,7 +166,7 @@ def verify_record(seal, record, revision):
             raise ValueError('%s dry run matrix digest differs' % name)
         if ids_digest(plan.get('ids')) != campaign['ids_sha256']:
             raise ValueError('%s dry run id digest differs' % name)
-        spec = json.loads(Path(campaign['spec_path']).read_text())
+        spec = json.loads((seal / 'campaigns' / name / 'package-root' / 'spec.json').read_text())
         if canonical(spec) != campaign['spec_sha256']:
             raise ValueError('%s spec digest differs' % name)
         if not campaign.get('gate_line'):

@@ -198,8 +198,21 @@ class FetchSealTest(unittest.TestCase):
     def test_verification_rejects_a_tampered_native_twin_dry_run(self):
         path = self.seal / 'dry-run-native-twin.json'
         path.write_text(path.read_text().replace('native-twin-two', 'native-twin-xxx'))
-        with self.assertRaises(ValueError):
+        # Keep the inventory digest current so the campaign id digest, not the
+        # file digest, is the check that rejects the tampered plan.
+        self.record['files']['dry-run-native-twin.json'] = sha(path.read_bytes())
+        with self.assertRaisesRegex(ValueError, 'id digest'):
             fetch_seal.verify_record(self.seal, self.record, REVISION)
+
+    def test_verification_reads_specs_inside_a_relocated_artifact(self):
+        # A downloaded artifact lives somewhere other than the build machine;
+        # the recorded absolute spec_path cannot be read here.
+        moved = self.base / 'downloaded-seal'
+        self.seal.rename(moved)
+        receipt, manifest, gate = fetch_seal.verify_record(moved, self.record, REVISION)
+        self.assertEqual(receipt['source_revision'], REVISION)
+        self.assertEqual(set(manifest['campaigns']), {'five-owner', 'perf', 'native-twin'})
+        self.assertEqual(gate['admit_package_full'], 'pass')
 
     def test_assembly_rejects_a_changed_native_twin_spec(self):
         path = self.seal / 'campaigns/native-twin/package-root/spec.json'
