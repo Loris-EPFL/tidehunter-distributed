@@ -2889,3 +2889,6 @@ mod value_cache_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;
+
+#[cfg(test)]
+mod compactor_flush_tests;
