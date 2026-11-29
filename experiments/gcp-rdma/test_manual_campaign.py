@@ -2615,5 +2615,68 @@ class FiveOwnerFleetEvidenceTest(unittest.TestCase):
                          [4421 + 2 * index for index in range(5)])
 
 
+class SyntheticOwnerHostPairTest(unittest.TestCase):
+    """Schema-2 owner-host pair admission without any recorded campaign evidence."""
+
+    SEED = {'host_id': [1] * 16,
+            'host_nqn': 'nqn.2014-08.org.nvmexpress:uuid:01010101-0101-4101-8101-010101010101'}
+    SPEC = {'mode': 'standard-with-live-nvmeof', 'backends': ['tidehunter_nvme_rdma']}
+    HOSTS = [
+        {'name': 'pair-0', 'id': '101', 'zone': 'us-central1-a',
+         'internal_ip': '10.0.0.1', 'rdma_ip': '10.1.0.1'},
+        {'name': 'pair-1', 'id': '102', 'zone': 'us-central1-a',
+         'internal_ip': '10.0.0.2', 'rdma_ip': '10.1.0.2'}]
+
+    @staticmethod
+    def other_seed():
+        return {'host_id': [2] * 16,
+                'host_nqn': 'nqn.2014-08.org.nvmexpress:uuid:02020202-0202-4202-8202-020202020202'}
+
+    def records(self, seed=None):
+        import gcp_live_qualification as live
+        import test_gcp_live_qualification as synthetic
+        client = {'live_nvme': copy.deepcopy(self.SEED if seed is None else seed)}
+        tiers = {}
+        for tier in ('native', 'synchronous'):
+            proof, coordinator, owner, launch, receipt = synthetic.owner_host_evidence(tier)
+            proof['durability_tier'] = tier
+            tiers[tier] = {'proof': proof, 'owner_launch': launch,
+                           'owner_receipt': receipt,
+                           'coordinator_counters': coordinator,
+                           'owner_counters': owner,
+                           'prepared_live_client': live.prepared_live_client(client)}
+        return [{'instance_id': '101', 'peer_instance_id': '102',
+                 'local_rdma': '10.1.0.1', 'peer': '10.1.0.2',
+                 'live_nvmeof': {'rdma': tiers}},
+                {'instance_id': '102', 'peer_instance_id': '101',
+                 'local_rdma': '10.1.0.2', 'peer': '10.1.0.1',
+                 'live_nvmeof': {'rdma': {}}}]
+
+    def test_published_seed_admits_the_owner_host_proof(self):
+        manual._admit_live_pair(self.records(), self.HOSTS, self.SPEC, 'irdma0')
+
+    @staticmethod
+    def tamper(records):
+        records[0]['live_nvmeof']['rdma']['native']['prepared_live_client'] \
+            ['live_nvme']['host_id'][0] = 3
+        return records
+
+    @staticmethod
+    def withhold(records):
+        records[0]['live_nvmeof']['rdma']['native'].pop('prepared_live_client')
+        return records
+
+    def test_mismatched_tampered_or_missing_publication_is_refused(self):
+        mutations = [
+            ('foreign seed', lambda records: self.records(seed=self.other_seed())),
+            ('tampered publication', self.tamper),
+            ('missing publication', self.withhold),
+        ]
+        for name, mutate in mutations:
+            records = mutate(self.records())
+            with self.subTest(name), self.assertRaises(ValueError):
+                manual._admit_live_pair(records, self.HOSTS, self.SPEC, 'irdma0')
+
+
 if __name__ == '__main__':
     unittest.main()
