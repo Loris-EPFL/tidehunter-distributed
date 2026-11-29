@@ -2553,6 +2553,9 @@ PERF_DIAGNOSTIC_BOUNDS = {"port": (1, 65535), "size": (1, 1024**2),
 PERF_DIAGNOSTIC_STATE_FAMILIES = ("fabric", "nvmet")
 # Hard lifetime of the detached tracer; the OS kills it even if no stop arrives.
 PERF_TRACE_SECONDS = 300
+# Two read-only fio runs plus process startup; a shorter case slack must skip.
+PERF_FIO_SECONDS = 2
+PERF_FIO_RESERVE_SECONDS = 12
 
 
 def perf_diagnostic_state(root, case, mode):
@@ -5531,7 +5534,7 @@ class Controller:
                             "end": "measurement-end.json", "end_sha256": digest(directory / "measurement-end.json")})
                         completion_observed = True
                         try:
-                            self.post_measurement_diagnostics(job, directory)
+                            self.post_measurement_diagnostics(job, directory, end)
                         except BaseException as exc:
                             # A diagnostic never fails the cell.
                             dump(directory / "perf-fio-diagnostic.json",
@@ -6140,25 +6143,33 @@ class Controller:
             pass
         return evidence
 
-    def post_measurement_diagnostics(self, job, directory):
+    def post_measurement_diagnostics(self, job, directory, deadline):
         """Read-only block floor on the coordinator's live namespace.
 
         The client is parked on its completion gate, so the fabrics namespace is
-        still connected and the measured interval is already closed. The step is
-        bounded and read-only; a missing tool or namespace is recorded and never
-        fails the cell.
+        still connected and the measured interval is already closed. The budget
+        is the case's own deadline, never the campaign's: a short case must skip
+        the floor instead of holding `measurement.observed` past its unit timeout.
         """
         if (self.config["spec"].get("perf_diagnostics") is not True
                 or job.get("nvmeof_route") != "live" or self.perf_fio_attempted):
             return None
         self.perf_fio_attempted = True
+        slack = int(deadline - self.clock())
+        if slack < PERF_FIO_RESERVE_SECONDS:
+            evidence = {"status": "skipped", "reason": "insufficient case slack",
+                        "slack_seconds": slack,
+                        "required_seconds": PERF_FIO_RESERVE_SECONDS}
+            dump(directory / "perf-fio-diagnostic.json", evidence)
+            return evidence
         script = Path(self.config["repository_root"]) / "experiments/kv-comparison/perf_diagnostics.py"
         evidence = None
         try:
-            timeout = max(1, min(25, int(self.remaining())))
-            raw = command([sys.executable, "-B", str(script), "fio", "--seconds", "2",
-                           "--timeout", str(min(15, timeout - 2))],
-                          timeout=timeout, env=environment(self.config))
+            budget = max(1, min(25, slack - 2))
+            raw = command([sys.executable, "-B", str(script), "fio",
+                           "--seconds", str(PERF_FIO_SECONDS),
+                           "--timeout", str(max(1, min(15, budget // 2)))],
+                          timeout=budget, env=environment(self.config))
             evidence = json.loads(raw)
         except (OSError, TypeError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             evidence = {"status": "failed", "reason": type(exc).__name__ + ": " + str(exc)[:512]}
