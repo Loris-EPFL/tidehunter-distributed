@@ -1005,6 +1005,7 @@ class GuestStarter:
                    '-v', '/sys:/sys:ro',
                    '-v', '/sys/kernel/config:/sys/kernel/config',
                    '-v', '/dev:/dev',
+                   '-v', '/dev/infiniband:/dev/infiniband',
                    '-v', '/lib/modules:/lib/modules:ro',
                    '-v', '/var/run/docker.sock:/var/run/docker.sock',
                    '-e', 'TIDEHUNTER_REHEARSAL=1',

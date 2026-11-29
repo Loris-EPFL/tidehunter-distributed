@@ -324,6 +324,20 @@ def install():
             return 'rehearsal-absent ' + ' '.join(argv[1:])
         try:
             return original_command(argv, timeout)
+        except RuntimeError:
+            if argv[:1] == ['fi_info']:
+                import subprocess as _sp
+                for probe in (['ls', '-l', '/dev/infiniband'],
+                              ['rdma', 'link', 'show'],
+                              ['ibv_devices'],
+                              ['ibv_devinfo']):
+                    try:
+                        out = _sp.run(probe, capture_output=True, text=True, timeout=10)
+                        print('rehearsal probe', probe, out.returncode,
+                              out.stdout[-4000:], out.stderr[-4000:], flush=True)
+                    except Exception as exc:
+                        print('rehearsal probe', probe, repr(exc), flush=True)
+            raise
         except FileNotFoundError:
             _record('guest_tools', 'rehearsal image lacks ' + argv[0])
             return 'rehearsal-absent ' + argv[0]
