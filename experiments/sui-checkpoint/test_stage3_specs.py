@@ -263,9 +263,13 @@ class Counts(unittest.TestCase):
             self.assertEqual(record['scaled'], round(40 * 20_000 / 121.2))
 
     def test_the_call_ceiling_reaches_the_band_for_a_read_family(self):
-        """Plan 9.1's band is binding: 40 s of 160k calls/s is 6.4M calls."""
+        """Plan 9.1's band is binding: 40 s of 160k calls/s is 6.4M calls.
+
+        The 8M ceiling could not lift the B1-c8 read cell over the 20 s floor,
+        so the owner raised it to 10M, about 23 s at that cell's rate.
+        """
         self.assertGreaterEqual(stage3_specs.CEILING, round(40 * 160_000))
-        self.assertEqual(stage3_specs.CEILING, 8_000_000)
+        self.assertEqual(stage3_specs.CEILING, 10_000_000)
         counts = stage3_specs.calibration_counts(
             {tier: {'read': 160_221.92, 'mixed': 128_008.85, 'write': 1.0,
                     'get_many': 1.0, 'put_batch': 1.0}

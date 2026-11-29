@@ -556,7 +556,7 @@ class Driver(unittest.TestCase):
         self.assertEqual(entry['attempts'], 2)
 
     def test_a_cache_on_reference_cell_is_a_labelled_band_exception(self):
-        """The frozen read count corrects to the 8M ceiling and still measures ~9 s."""
+        """The frozen read count corrects to the 10M ceiling and still measures under 20 s."""
         first = self.grid_cell('S3-C1-c16-native-cache1000', count=6_349_206)
         second_path = self.root / 'stage3' / 'spec' / 'S3-A1-c4-native-cache0.json'
         second = dict(id='S3-A1-c4-native-cache0', stage='stage3',
@@ -574,12 +574,12 @@ class Driver(unittest.TestCase):
         entry = self.ledger().load().entries[('stage3', first['id'])]
         self.assertEqual(entry['attempts'], 2)
         self.assertEqual([row['status'] for row in entry['superseded']], ['superseded'])
-        self.assertEqual(entry['superseded'][0]['scaled'], 8_000_000)
+        self.assertEqual(entry['superseded'][0]['scaled'], 10_000_000)
         self.assertIn('cache-on reference', entry['band_exception'])
         record = json.loads((self.root / 'stage3' / 'out' / first['id']
                              / 'rescale.json').read_text())
         self.assertTrue(record['rerun'])
-        self.assertEqual(record['scaled'], 8_000_000)
+        self.assertEqual(record['scaled'], 10_000_000)
         self.assertFalse(record['final_in_band'])
         self.assertIn('by the call ceiling', record['band_exception'])
 

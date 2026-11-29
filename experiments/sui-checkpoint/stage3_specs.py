@@ -75,10 +75,12 @@ FLOOR = 20_000
 GROUPED_FLOOR = 5_000
 # The plan names 3,000,000 as the harness ceiling, but its own 9.1 band needs
 # 40 s of a read family at about 160,000 calls/s, which is 6.4M calls: at 3M the
-# read cell is a 19 s cell and invalid. The band is the plan's binding rule, so
-# the call ceiling is 8,000,000; the 16 GiB byte ceiling and the 600 s cell
+# read cell is a 19 s cell and invalid. The band is the plan's binding rule. An
+# 8,000,000 ceiling left the B1-c8 read cell at 18.4 s when its rescale reached
+# that ceiling, below the 20 s floor, so the ceiling is 10,000,000: about 23 s
+# at that cell's ~435,000 calls/s. The 16 GiB byte ceiling and the 600 s cell
 # bound still clip every write-side family.
-CEILING = 8_000_000
+CEILING = 10_000_000
 MAX_BYTES = 16 << 30
 WINDOW_SECONDS = 40
 # Plan section 9.1: no valid cell below 20 s. Plan 9.4 step 4 corrects a cell
@@ -147,7 +149,7 @@ def operation_limit(measurement_operations):
 
     The engine admits `preload + warmup + measurement` (bootstrap `config.rs`),
     so the limit follows the calibrated count instead of a fixed ceiling: at the
-    calibration ceiling it is 65,536 + 1.1 x 3,000,000 operations.
+    call ceiling it is 65,536 + 1.1 x 10,000,000 operations.
     """
     if type(measurement_operations) is not int or measurement_operations < 1:
         raise ValueError(f'measurement operations out of range: {measurement_operations}')

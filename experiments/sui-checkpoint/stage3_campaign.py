@@ -1069,9 +1069,9 @@ def run_campaign(cells, *, local, root, ledger, remote=None, owners=None, bucket
                                 f'{stage3_specs.MIN_WINDOW_SECONDS}-'
                                 f'{stage3_specs.MAX_WINDOW_SECONDS} s')
                             # The real cache-on path starts at the frozen read
-                            # count (~6.4M), corrects to the 8M ceiling and still
-                            # measures ~9 s: the same labelled exception, gated
-                            # on the ceiling being what binds, passes the pair.
+                            # count (~6.4M), corrects to the 10M ceiling and still
+                            # measures below 20 s: the same labelled exception,
+                            # gated on the ceiling being what binds, passes the pair.
                             if is_reference(cell) and cap_bound(rescale):
                                 rescale['band_exception'] = (
                                     'cache-on reference, window below 20 s by the '
