@@ -142,7 +142,9 @@ fn generated_owner_connection_budget_covers_auto_and_explicit_lanes_with_overlap
     let root = guard.path();
     let input = root.join("input.json");
     let mut config = synthetic_input();
-    for (name, lanes, expected) in [("auto", None, 134), ("explicit", Some(100), 206)] {
+    // The explicit 100-lane case needs room for its lane read buffers.
+    config["coordinator_read_memory_allowance_bytes"] = serde_json::json!(1024_u64 * 1024 * 1024);
+    for (name, lanes, expected) in [("auto", None, 38), ("explicit", Some(100), 206)] {
         if let Some(lanes) = lanes {
             config["read_lanes"] = serde_json::json!(lanes);
         } else {

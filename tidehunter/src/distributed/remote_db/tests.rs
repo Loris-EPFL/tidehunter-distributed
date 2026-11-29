@@ -154,7 +154,11 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
     assert_eq!(config.read_lanes, None);
     assert_eq!(
         config.effective_read_lanes(),
-        crate::parallelism::available().min(RemoteDatabaseConfig::MAX_AUTO_READ_LANES)
+        RemoteDatabaseConfig::auto_read_lanes(
+            crate::parallelism::available(),
+            config.endpoints.len()
+        ),
+        "an absent read_lanes shares the host CPUs between the owners"
     );
     assert!(
         serde_json::to_value(&config)
@@ -162,14 +166,155 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
             .get("read_lanes")
             .is_none()
     );
+    // An explicit count wins over the automatic per-owner share. The allowance
+    // covers every lane so that this test covers the count bounds only.
+    config.read_memory_allowance_bytes = usize::MAX;
     for lanes in [1, 1024] {
         config.read_lanes = Some(lanes);
+        assert_eq!(
+            config.effective_read_lanes(),
+            lanes,
+            "an explicit lane count is not shared between owners"
+        );
         config.validate().unwrap();
     }
     for lanes in [0, 1025] {
         config.read_lanes = Some(lanes);
         assert!(config.validate().is_err());
     }
+}
+
+#[test]
+fn auto_read_lanes_share_the_host_cpus_between_owners() {
+    for (cores, owners, lanes) in [
+        (16, 2, 8),
+        (16, 5, 3),
+        (4, 8, 1),
+        (64, 2, 16),
+        (128, 8, 16),
+        (1, 1, 1),
+    ] {
+        assert_eq!(
+            RemoteDatabaseConfig::auto_read_lanes(cores, owners),
+            lanes,
+            "{cores} cores over {owners} owners"
+        );
+    }
+    assert_eq!(
+        RemoteDatabaseConfig::auto_read_lanes(16, 0),
+        16,
+        "an empty endpoint list still yields one lane set"
+    );
+}
+
+#[test]
+fn owner_connection_budget_covers_the_automatic_lane_cap() {
+    let auto = RemoteDatabaseConfig::generated_owner_connection_limit(None).unwrap();
+    assert_eq!(
+        auto,
+        2 * (RemoteDatabaseConfig::MAX_AUTO_READ_LANES
+            + RemoteDatabaseConfig::NON_READ_CONNECTIONS),
+        "an automatic coordinator must fit two session sets"
+    );
+    assert_eq!(
+        RemoteDatabaseConfig::generated_owner_connection_limit(Some(
+            RemoteDatabaseConfig::MAX_AUTO_READ_LANES
+        ))
+        .unwrap(),
+        auto,
+        "an explicit count at the cap needs the same budget"
+    );
+    assert_eq!(
+        RemoteDatabaseConfig::generated_owner_connection_limit(Some(1)).unwrap(),
+        2 * (1 + RemoteDatabaseConfig::NON_READ_CONNECTIONS),
+        "one lane still owns both session sets"
+    );
+    assert!(
+        RemoteDatabaseConfig::generated_owner_connection_limit(Some(125)).is_ok(),
+        "125 lanes keep two session sets within the owner ceiling"
+    );
+    let error = RemoteDatabaseConfig::generated_owner_connection_limit(Some(126))
+        .expect_err("126 lanes exceed the owner max_connections ceiling")
+        .to_string();
+    assert!(error.contains("ceiling 256"), "{error}");
+}
+
+#[test]
+fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.read_cache_bytes = 0;
+    config.max_pending_read_bytes = 16 * 1024 * 1024;
+    config.live_nvme.max_inflight_bytes = 4 * 1024 * 1024;
+    config.read_lanes = Some(2);
+    let owners = config.endpoints.len();
+    let need = 2 * owners * config.live_nvme.max_inflight_bytes + config.max_pending_read_bytes;
+    config.read_memory_allowance_bytes = need;
+    assert!(
+        config.validate().is_ok(),
+        "the exact lane charge fits the allowance"
+    );
+    config.read_memory_allowance_bytes = need - 1;
+    let error = config
+        .validate()
+        .expect_err("one byte less than the lane charge must refuse the open")
+        .to_string();
+    assert!(
+        error.contains("read lanes exceed the coordinator read memory allowance"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("2 lanes per owner x {owners} owners")),
+        "{error}"
+    );
+    config.read_lanes = Some(8);
+    config.read_memory_allowance_bytes = need;
+    let error = config
+        .validate()
+        .expect_err("a high explicit lane count must fail at open, not be clamped")
+        .to_string();
+    assert!(
+        error.contains(&format!("8 lanes per owner x {owners} owners")),
+        "{error}"
+    );
+}
+
+#[test]
+fn open_refuses_an_oversized_lane_count_before_authority_mutation() {
+    let temp = tempdir::TempDir::new("remote-open-lane-budget").unwrap();
+    let path = temp.path().join("coordinator");
+    let mut config = super::pipeline_tests::coordinator_config(
+        1,
+        16,
+        2,
+        TlsFiles {
+            transport: Default::default(),
+            ca: std::path::PathBuf::new(),
+            cert: std::path::PathBuf::new(),
+            key: std::path::PathBuf::new(),
+            server_name: "lane-budget".into(),
+        },
+    );
+    config.endpoints.push(RemoteEndpoint {
+        partition: 0,
+        address: "127.0.0.1:1".into(),
+        server_name: "lane-budget".into(),
+    });
+    let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
+    // 1024 lanes of 4 MiB rings need 4 GiB, above the 512 MiB default allowance.
+    config.read_lanes = Some(1024);
+    let Err(error) = RemoteDatabase::open(&path, &shape, config, recovery_metrics()) else {
+        panic!("an oversized lane count opened the database");
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("read lanes exceed the coordinator read memory allowance"),
+        "{error}"
+    );
+    assert!(
+        !path.exists(),
+        "the refused open must not create its directory"
+    );
 }
 
 /// Open keeps the caller's key shape: relocation filters and compactors are

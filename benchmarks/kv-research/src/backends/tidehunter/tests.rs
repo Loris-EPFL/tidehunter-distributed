@@ -434,7 +434,10 @@ fn external_coordinator_cache_requires_explicit_adequate_allowance() {
     write_input(&config);
     refusal(&input, &root.join("overflow"));
     config["coordinator_cache_bytes"] = serde_json::json!(1024_u64 * 1024 * 1024);
-    let allowance = 1024_u64 * 1024 * 1024 + 64 * 1024 * 1024;
+    // Five owners share the host CPUs. Reserve the automatic lane cap at 8 MiB
+    // per lane ring, so the allowance fits any host the preparation runs on.
+    let lanes = 5 * tidehunter::distributed::remote_db::RemoteDatabaseConfig::MAX_AUTO_READ_LANES;
+    let allowance = 1024_u64 * 1024 * 1024 + 64 * 1024 * 1024 + (lanes * 8 * 1024 * 1024) as u64;
     config["coordinator_read_memory_allowance_bytes"] = serde_json::json!(allowance);
     write_input(&config);
     let output = root.join("explicit");
