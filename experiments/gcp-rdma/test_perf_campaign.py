@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -173,6 +174,65 @@ class PreparedAdmissionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             self.assertEqual(self._admit(manual.two_tier_spec(), Path(temporary)),
                              manual.TWO_TIER_CELLS)
+
+    def test_five_owner_prepare_tide_runs_the_real_engine(self):
+        """The controller's own prepare path admits the real 5-owner remote document."""
+        import threading
+        import yaml
+        job = manual._reviewed_jobs(manual.two_tier_spec())[0]
+        snapshot = BINARY.parents[1]
+        libraries = [entry for entry in os.environ.get('LD_LIBRARY_PATH', '').split(':') if entry]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = {
+                'fleet': {'data_root': str(root / 'data'),
+                          'coordinator': {'address': '10.0.0.1'},
+                          'nodes': [{'address': f'10.0.0.{index + 2}'} for index in range(5)]},
+                'spec': {'mode': 'standard-with-live-nvmeof',
+                         'backends': ['tidehunter_nvme_rdma'], 'case_deadline_seconds': 60},
+                'binary': str(BINARY), 'repository_root': str(snapshot / 'source'),
+                'fdb_library_dir': libraries[0] if libraries else str(snapshot / 'lib'),
+                'source_revision': 'a' * 40, 'source_sha256': 'b' * 64, 'prefix': 'run'}
+            runtime = controller.Controller.__new__(controller.Controller)
+            runtime.config = config
+            runtime.clients = {}
+            runtime.root = root / 'results'
+            runtime.remaining = mock.Mock(return_value=300)
+            runtime.request = mock.Mock(return_value={'receipt': 'proof'})
+            runtime.sequence, runtime.active_tide = 0, None
+            runtime.sequence_lock = threading.Lock()
+            directory = runtime.root / 'cases' / job['case_id']
+            directory.mkdir(parents=True)
+
+            def command(argv, **kwargs):
+                result = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                                        env=kwargs.get('env'))
+                self.assertEqual(result.returncode, 0, result.stderr[-800:])
+
+            with mock.patch.object(controller, 'command', side_effect=command), \
+                 mock.patch.object(controller, 'upload_object'), \
+                 mock.patch.object(controller, 'persist_json', return_value={}), \
+                 mock.patch.object(controller, 'confirm_owner_durability',
+                                   side_effect=lambda proof, tier, index, nonce: {'partition': index}):
+                options = runtime.prepare_tide(job, directory)
+                checkpoint = runtime.checkpoint_case(job, {'status': 'completed'})
+            self.assertEqual(checkpoint, {})
+            with tarfile.open(root / 'case-checkpoints' / (job['case_id'] + '.tar.gz')) as bundle:
+                names = bundle.getnames()
+            self.assertIn('prepared/remote.json', names)
+            self.assertIn('prepared/node-4/launch.yaml', names)
+            self.assertEqual(options['owners'], 5)
+            self.assertEqual(len(options['external_owner_durability_receipts']), 5)
+            identities = options['external_remote_config']['live_nvme']['owner_identities']
+            self.assertEqual(sorted(identities), [str(index) for index in range(5)])
+            self.assertEqual(runtime.request.call_count, 5)
+            for index in range(5):
+                launch = yaml.safe_load(
+                    (directory / 'prepared' / f'node-{index}' / 'launch.yaml').read_text())
+                self.assertEqual(launch['partition'], index)
+                self.assertEqual(launch['host']['live_target_pool'],
+                                 controller.live_target_pool_for_owner(
+                                     config, job['case_id'], index, 'rdma'))
 
     def test_rehearsal_perf_spec_admits_the_tcp_route(self):
         rehearsal = dict(manual.perf_spec(), backends=['tidehunter_nvme_tcp'], rehearsal=True)

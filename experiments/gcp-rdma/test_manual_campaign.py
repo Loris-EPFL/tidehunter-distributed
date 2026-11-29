@@ -2386,5 +2386,209 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertEqual(list(root.iterdir()), [go])
 
 
+class FiveOwnerFleetEvidenceTest(unittest.TestCase):
+    """Replay the 5-owner driver after pair qualification on the recorded run."""
+
+    RUN = 'bench-328ca80343ce475f'
+    CAMPAIGN_PATH = ('checkpoint-work/cluster-campaign-2026-11-25/'
+                     'five-owner-2026-11-30b')
+    SEALED_PATH = 'scratch/SealKV/seal-1430937d-v2'
+    BUCKET = 'mysten-research-bench-artifacts'
+    DEADLINE = '2099-01-01T02:00:00Z'
+    SPEC = {'mode': 'standard-with-live-nvmeof', 'backends': ['tidehunter_nvme_rdma']}
+    # The engine draws prepared initiator identities at random; this seed stands
+    # for the identities the historical guest used and is bound into the
+    # rewritten proofs so the publication and its derivation stay consistent.
+    SEED = {'host_id': [7] * 16,
+            'host_nqn': 'nqn.2014-08.org.nvmexpress:uuid:07070707-0707-4707-8707-070707070707',
+            'owner_identities': {'0': {
+                'host_id': [7] * 16,
+                'host_nqn': 'nqn.2014-08.org.nvmexpress:uuid:07070707-0707-4707-8707-070707070707'}}}
+
+    @classmethod
+    def _evidence_root(cls):
+        # A linked worktree lives below the checkout that holds the evidence.
+        for candidate in Path(manual.__file__).resolve().parents[2:8]:
+            if ((candidate / cls.CAMPAIGN_PATH).is_dir()
+                    and (candidate / cls.SEALED_PATH / 'campaign-manifest.json').is_file()):
+                return candidate
+        return None
+
+    def setUp(self):
+        root = self._evidence_root()
+        if root is None:
+            self.skipTest('five-owner campaign evidence is unavailable')
+        self.CAMPAIGN = root / self.CAMPAIGN_PATH
+        self.SEALED = root / self.SEALED_PATH
+
+    def diagnostic(self, index):
+        return self.CAMPAIGN / 'driver-output' / f'{self.RUN}-{index}-diagnostic.json'
+
+    def records(self):
+        return [json.loads(self.diagnostic(index).read_text()) for index in range(2)]
+
+    def hosts(self, records):
+        return [{'name': f'{self.RUN}-{index}', 'id': records[index]['instance_id'],
+                 'zone': records[index]['zone'], 'internal_ip': f'10.128.0.{30 + index}',
+                 'rdma_ip': records[index]['local_rdma']} for index in range(2)]
+
+    def published(self, records):
+        """Re-derive the proof identities from one seed and publish that client."""
+        import gcp_live_qualification as live
+        cloud = manual.workflow_input.cloud_campaign
+        derived = copy.deepcopy(records)
+        for tier in ('native', 'synchronous'):
+            result = derived[0]['live_nvmeof']['rdma'][tier]
+            reuse = result['proof']['target_reuse']
+            replaced = {}
+            for database_key, initiator_key in (('dropped_database', 'dropped_initiators'),
+                                                ('database', 'initiators')):
+                configured = reuse[initiator_key][0]['host_nqn']
+                replaced[configured] = cloud.effective_live_owner(
+                    self.SEED, reuse[database_key], 0)
+            self.rewrite(result['proof'], replaced)
+            result['prepared_live_client'] = live.prepared_live_client(
+                {'live_nvme': self.SEED})
+        return derived
+
+    @classmethod
+    def other_seed(cls):
+        other = copy.deepcopy(cls.SEED)
+        other['host_id'] = [9] * 16
+        other['owner_identities']['0']['host_id'] = [9] * 16
+        return other
+
+    @staticmethod
+    def rewrite(value, replaced):
+        if isinstance(value, dict):
+            if value.get('host_nqn') in replaced:
+                identity = replaced[value['host_nqn']]
+                value.update(host_id=list(identity['host_id']),
+                             host_nqn=identity['host_nqn'])
+            for member in value.values():
+                FiveOwnerFleetEvidenceTest.rewrite(member, replaced)
+        elif isinstance(value, list):
+            for member in value:
+                FiveOwnerFleetEvidenceTest.rewrite(member, replaced)
+
+    def test_real_pair_evidence_readmits_with_published_identities(self):
+        records = self.records()
+        manual._admit_live_pair(self.published(records), self.hosts(records),
+                                self.SPEC, 'irdma0')
+
+    def test_real_pair_evidence_refuses_mismatched_or_missing_identities(self):
+        import gcp_live_qualification as live
+        records = self.records()
+        hosts = self.hosts(records)
+        published = self.published(records)
+        mutations = [
+            ('proof identity', lambda item: item[0]['live_nvmeof']['rdma']['native']['proof']
+                ['target_reuse']['initiators'][0].update(host_id=[5] * 16)),
+            ('missing publication', lambda item: item[0]['live_nvmeof']['rdma']['native']
+                .pop('prepared_live_client')),
+            ('altered publication', lambda item: item[0]['live_nvmeof']['rdma']['native']
+                ['prepared_live_client']['live_nvme']['owner_identities']['0']
+                .update(host_id=[8] * 16)),
+            ('other seed', lambda item: item[0]['live_nvmeof']['rdma']['native'].update(
+                prepared_live_client=live.prepared_live_client(
+                    {'live_nvme': self.other_seed()}))),
+            ('missing owner seed', lambda item: item[0]['live_nvmeof']['rdma']['native'].update(
+                prepared_live_client=live.prepared_live_client(
+                    {'live_nvme': {'host_nqn': self.SEED['host_nqn']}}))),
+        ]
+        for name, mutate in mutations:
+            item = copy.deepcopy(published)
+            mutate(item)
+            with self.subTest(name), self.assertRaises(ValueError):
+                manual._admit_live_pair(item, hosts, self.SPEC, 'irdma0')
+
+    def test_real_pair_evidence_mints_and_admits_the_image_receipt(self):
+        records = self.records()
+        evidence = []
+        for index in range(2):
+            path = self.diagnostic(index)
+            evidence.append({'file': str(path), 'reference': {
+                'bucket': self.BUCKET,
+                'object': f'runs/{self.RUN}/qualification/{self.RUN}-{index}/diagnostic.json',
+                'generation': '1',
+                'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}})
+        package = self.SEALED / 'campaigns/five-owner/package-root/package'
+        receipt = manual.gcp_image_receipt.make_receipt({
+            'image': records[0]['image'],
+            'runtime_sha256': hashlib.sha256((package / 'manifest.json').read_bytes()).hexdigest(),
+            'service_account': records[0]['service_account'], 'evidence': evidence})
+        self.assertEqual(receipt['runtime_sha256'],
+                         records[0]['outputs']['package']['manifest_sha256'])
+        self.assertEqual(receipt['recipes'], manual.gcp_image.recipe_hashes())
+        qualification = {**receipt, '_records': records}
+        sealed = json.loads((package.parent / 'package-receipt.json').read_text())
+        manual.gcp_image.admit_nvme_transports(
+            qualification, ['tidehunter_nvme_rdma'], live=True)
+        manual.gcp_image.admit_abi(qualification, sealed['abi'])
+
+    def test_real_five_owner_fleet_builds_the_admitted_controller_config(self):
+        import cloud_controller
+        root = self.SEALED / 'campaigns/five-owner/package-root'
+        manifest = json.loads((root / 'package/manifest.json').read_text())
+        sealed = json.loads((root / 'package-receipt.json').read_text())
+        spec = json.loads((root / 'spec.json').read_text())
+        records = self.records()
+        zone = records[0]['zone']
+        fleet = [
+            {'index': 0, 'role': 'coordinator', 'name': f'{self.RUN}-0',
+             'id': records[0]['instance_id'], 'zone': zone,
+             'internal_ip': '10.128.0.30', 'rdma_ip': records[0]['local_rdma']},
+            {'index': 1, 'role': 'owner', 'name': f'{self.RUN}-1',
+             'id': records[1]['instance_id'], 'zone': zone,
+             'internal_ip': '10.128.0.31', 'rdma_ip': records[1]['local_rdma']},
+        ] + [
+            {'index': index, 'role': 'owner', 'name': f'{self.RUN}-{index}',
+             'id': str(300 + index), 'zone': zone,
+             'internal_ip': f'10.128.0.{30 + index}', 'rdma_ip': f'10.20.15.{220 + index}'}
+            for index in range(2, 6)]
+        launch = {
+            'project_id': 'mysten-research', 'project_number': '514867804006',
+            'bucket': self.BUCKET, 'machine_type': 'z4m-highmem-16', 'run_id': self.RUN,
+            'live_qualification': {
+                'image': records[0]['image']['path'],
+                'image_qualification': {
+                    'bucket': self.BUCKET,
+                    'object': f'runs/{self.RUN}/qualification/image-receipt.json',
+                    'generation': '1', 'sha256': 'd' * 64},
+                'pair_hosts': [{key: fleet[index][key] for key in
+                                ('name', 'id', 'zone', 'internal_ip', 'rdma_ip')}
+                               for index in range(2)],
+                'rdma_device': 'irdma0',
+                'service_account': records[0]['service_account']}}
+        package = {'source_sha256': manifest['source_sha256'],
+                   'source_revision': manifest['revision'],
+                   'manifest_sha256': sealed['manifest_sha256'],
+                   'sha256': sealed['sha256'],
+                   'object_key': f'runs/{self.RUN}/package.tar', 'generation': '1'}
+        runtime = manual.gcp_runtime.build_runtime_config(
+            launch, fleet, package, spec, self.DEADLINE)
+        self.assertEqual(len(runtime['fleet']), 6)
+        controller = manual.gcp_runtime._controller_config(
+            dict(runtime, package_root=str(root / 'package')))
+        self.assertEqual(len(controller['fleet']['nodes']), 5)
+        self.assertEqual(controller['spec']['mode'], 'standard-with-live-nvmeof')
+        # The walk reads the sealed package locally, but the guest config binds
+        # the installed path the fleet actually carries.
+        installed = '/mnt/tidehunter/' + self.RUN + '/package'
+        controller['platform']['runtime']['package_root'] = installed
+        controller['repository_root'] = installed + '/source'
+        controller['binary'] = installed + '/runtime/bin/kv-research'
+        controller['fdb_library_dir'] = installed + '/runtime/lib'
+        manual.gcp_runtime.validate_runtime(controller)
+        pools = [cloud_controller.live_target_pool_for_owner(
+            controller, 'five-owner-case', index, 'rdma') for index in range(5)]
+        self.assertEqual([pool['address'] for pool in pools],
+                         [fleet[index + 1]['rdma_ip'] for index in range(5)])
+        self.assertEqual([pool['public_service_base'] for pool in pools],
+                         [4420 + 2 * index for index in range(5)])
+        self.assertEqual([pool['commissioning_service_base'] for pool in pools],
+                         [4421 + 2 * index for index in range(5)])
+
+
 if __name__ == '__main__':
     unittest.main()
