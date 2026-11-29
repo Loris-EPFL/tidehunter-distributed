@@ -192,15 +192,25 @@ class PreparedAdmissionTest(unittest.TestCase):
                          'backends': ['tidehunter_nvme_rdma'], 'case_deadline_seconds': 60},
                 'binary': str(BINARY), 'repository_root': str(snapshot / 'source'),
                 'fdb_library_dir': libraries[0] if libraries else str(snapshot / 'lib'),
-                'source_revision': 'a' * 40, 'source_sha256': 'b' * 64, 'prefix': 'run'}
+                'source_revision': 'a' * 40, 'source_sha256': 'b' * 64, 'prefix': 'run',
+                'deadline_utc': '2099-01-01T02:00:00Z', 'binary_blake2b512': 'd' * 128}
             runtime = controller.Controller.__new__(controller.Controller)
             runtime.config = config
             runtime.clients = {}
             runtime.root = root / 'results'
+            runtime.root_owned = True
             runtime.remaining = mock.Mock(return_value=300)
             runtime.request = mock.Mock(return_value={'receipt': 'proof'})
             runtime.sequence, runtime.active_tide = 0, None
             runtime.sequence_lock = threading.Lock()
+            for name in ('local_mode', 'active_backend', 'shared_tide', 'active_nvme',
+                         'perf_trace_case', 'expiry', 'package', 'resource_io_complete'):
+                setattr(runtime, name, None)
+            runtime.monitoring_attempted = False
+            runtime.monitoring_complete = True
+            runtime.monitoring_events = []
+            runtime.tide_cleanup_forbidden = False
+            runtime.perf_trace_pending = False
             directory = runtime.root / 'cases' / job['case_id']
             directory.mkdir(parents=True)
 
@@ -216,7 +226,13 @@ class PreparedAdmissionTest(unittest.TestCase):
                                    side_effect=lambda proof, tier, index, nonce: {'partition': index}):
                 options = runtime.prepare_tide(job, directory)
                 checkpoint = runtime.checkpoint_case(job, {'status': 'completed'})
+                report = runtime.export(None)
             self.assertEqual(checkpoint, {})
+            # No monitoring was attempted here, so the export is honestly incomplete.
+            self.assertFalse(report['complete'])
+            self.assertEqual(json.loads((runtime.root / 'receipt.json').read_text())['status'],
+                             'incomplete')
+            self.assertTrue((root / 'controller-export.tar.gz').is_file())
             with tarfile.open(root / 'case-checkpoints' / (job['case_id'] + '.tar.gz')) as bundle:
                 names = bundle.getnames()
             self.assertIn('prepared/remote.json', names)
