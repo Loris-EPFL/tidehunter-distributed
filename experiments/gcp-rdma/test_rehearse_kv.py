@@ -153,6 +153,8 @@ class ScopeTests(unittest.TestCase):
                                               configfs / "subsystems" / own))
                 if kind == "write":
                     self.assertEqual(path.name, "enable")
+                if kind == "delete_controller":
+                    self.assertIn(path.name, plan.controllers)
             with mock.patch.object(rehearse_kv, "remove_configfs_dir",
                                    side_effect=lambda path: shutil.rmtree(path)):
                 self.assertEqual(rehearse_kv.apply_cleanup(plan), [])
@@ -180,8 +182,50 @@ class ScopeTests(unittest.TestCase):
                 (sysfs / name / "subsysnqn").write_text(nqn)
             self.assertEqual(rehearse_kv.owned_controllers(configfs, sysfs, scope), ["nvme0"])
             steps = rehearse_kv.cleanup_plan(configfs, sysfs, scope).steps
-            self.assertEqual(len([step for step in steps if step[0] == "write"
-                                  and step[1].name == "delete_controller"]), 1)
+            self.assertEqual(len([step for step in steps
+                                  if step[0] == "delete_controller"
+                                  and step[1].name == "nvme0"]), 1)
+
+    def test_a_reused_controller_ordinal_is_not_deleted(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            controller = sysfs / "nvme0"
+            controller.mkdir()
+            (controller / "address").write_text(
+                f"traddr={scope.addresses[0]},trsvcid=4420,trtype=tcp")
+            (controller / "transport").write_text("tcp")
+            (controller / "subsysnqn").write_text(own)
+            (controller / "cntlid").write_text("7")
+            (controller / "delete_controller").write_text("")
+            expected = rehearse_kv.owned_controller_identities(
+                configfs, sysfs, scope)["nvme0"]
+            shutil.rmtree(controller)
+            controller.mkdir()
+            (controller / "address").write_text(
+                f"traddr={scope.addresses[0]},trsvcid=4420,trtype=tcp")
+            (controller / "transport").write_text("tcp")
+            (controller / "subsysnqn").write_text(own)
+            (controller / "cntlid").write_text("8")
+            (controller / "delete_controller").write_text("")
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.delete_pinned_controller(sysfs, "nvme0", expected)
+            self.assertEqual((controller / "delete_controller").read_text(), "")
+
+    def test_a_pinned_controller_is_deleted_through_its_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope, configfs, sysfs, own, foreign, own_host, foreign_host = self.tree(root)
+            controller = sysfs / "nvme0"
+            controller.mkdir()
+            (controller / "address").write_text(
+                f"traddr={scope.addresses[0]},trsvcid=4420,trtype=tcp")
+            (controller / "transport").write_text("tcp")
+            (controller / "subsysnqn").write_text(own)
+            (controller / "cntlid").write_text("7")
+            (controller / "delete_controller").write_text("")
+            expected = rehearse_kv.owned_controller_identities(
+                configfs, sysfs, scope)["nvme0"]
+            rehearse_kv.delete_pinned_controller(sysfs, "nvme0", expected)
+            self.assertEqual((controller / "delete_controller").read_text(), "1")
 
     def test_a_subsystem_linked_from_a_foreign_port_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
@@ -331,6 +375,27 @@ class HostPlanTests(unittest.TestCase):
                 source_sha256="ab" * 32)
             self.assertEqual(config["source_sha256"], "ab" * 32)
             self.assertIn("source_sha256", config)
+
+
+class FixtureAndRouteTests(unittest.TestCase):
+    def test_route_with_a_gateway_is_a_proxy(self):
+        self.assertTrue(rehearse_kv.route_is_proxy(
+            "198.18.0.10 via 10.75.76.77 dev obscuravpn src 10.75.76.78 uid 1000"))
+        self.assertFalse(rehearse_kv.route_is_proxy(
+            "local 198.18.0.10 dev lo table local src 198.18.0.10 uid 0"))
+        self.assertFalse(rehearse_kv.route_is_proxy(
+            "198.18.0.10 dev wlp0s20f3 src 192.168.1.2 uid 0"))
+
+    def test_fixture_survives_a_dirty_cleanup(self):
+        clean = {"empty": True}
+        dirty = {"empty": False}
+        self.assertEqual(rehearse_kv.fixture_decision(clean, [], False), "clear")
+        self.assertEqual(rehearse_kv.fixture_decision(clean, ["rmdir failed"], False), "retain")
+        self.assertEqual(rehearse_kv.fixture_decision(dirty, [], False), "retain")
+        self.assertEqual(rehearse_kv.fixture_decision(clean, [], True), "retain")
+        self.assertFalse(rehearse_kv.may_clear(dirty, []))
+        self.assertFalse(rehearse_kv.may_clear(clean, ["error"]))
+        self.assertTrue(rehearse_kv.may_clear(clean, []))
 
 
 class StopTests(unittest.TestCase):

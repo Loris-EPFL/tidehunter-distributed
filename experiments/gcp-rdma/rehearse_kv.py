@@ -448,29 +448,89 @@ def owned_endpoints(configfs, scope, *, strict=False):
     return triples
 
 
-def owned_controllers(configfs, sysfs_nvme, scope, *, strict=False):
-    """Controllers bound to one exact (NQN, address, service) triple we published.
+def _controller_attribute(descriptor, name):
+    attribute = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=descriptor)
+    try:
+        return os.read(attribute, 4096).decode("utf-8", "replace").strip()
+    finally:
+        os.close(attribute)
 
-    A matching address alone is not ownership: every process on the host can
-    reach the owner subnet. NQN and service must belong to the same owned port.
-    """
+
+def controller_identity(descriptor):
+    """Identity read through one O_DIRECTORY fd, pinned to that directory."""
+    stat = os.fstat(descriptor)
+    transport = _controller_attribute(descriptor, "transport")
+    address = _controller_attribute(descriptor, "address")
+    nqn = _controller_attribute(descriptor, "subsysnqn")
+    try:
+        cntlid = _controller_attribute(descriptor, "cntlid")
+    except OSError:
+        cntlid = None
+    fields = dict(part.split("=", 1) for part in address.split(",") if "=" in part)
+    return {"nqn": nqn,
+            "address": fields.get("traddr", address),
+            "service": fields.get("trsvcid", ""),
+            "transport": fields.get("trtype", transport),
+            "cntlid": cntlid,
+            "device_inode": [stat.st_dev, stat.st_ino]}
+
+
+def owned_controller_identities(configfs, sysfs_nvme, scope, *, strict=False):
+    """Identity of controllers bound to an exact triple this run published."""
     triples = owned_endpoints(configfs, scope, strict=strict)
-    result = []
+    result = {}
     for name in directory_entries(sysfs_nvme):
         path = Path(sysfs_nvme) / name
         try:
-            transport = (path / "transport").read_text().strip()
-            address = (path / "address").read_text().strip()
-            nqn = (path / "subsysnqn").read_text().strip()
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY
+                                 | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError:
             continue
-        fields = dict(part.split("=", 1) for part in address.split(",") if "=" in part)
-        target = fields.get("traddr", address)
-        service = fields.get("trsvcid", "")
-        kind = fields.get("trtype", transport)
-        if kind == "tcp" and (nqn, target, service) in triples:
-            result.append(name)
+        try:
+            identity = controller_identity(descriptor)
+        except OSError:
+            continue
+        finally:
+            os.close(descriptor)
+        if (identity["transport"] == "tcp"
+                and (identity["nqn"], identity["address"], identity["service"]) in triples):
+            result[name] = identity
     return result
+
+
+def owned_controllers(configfs, sysfs_nvme, scope, *, strict=False):
+    """Controllers bound to one exact (NQN, address, service) triple we published."""
+    return sorted(owned_controller_identities(configfs, sysfs_nvme, scope,
+                                              strict=strict))
+
+
+def delete_pinned_controller(sysfs_nvme, name, expected):
+    """Delete only the controller directory that was read, through the same fd.
+
+    The ordinal name is not an identity. The directory fd pins the object; the
+    attributes are re-read through it immediately before the delete write.
+    Any difference leaves the controller in place.
+    """
+    path = Path(sysfs_nvme) / name
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY
+                             | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise RehearsalError(f"cannot open controller {name}: {error}") from error
+    try:
+        if controller_identity(descriptor) != expected:
+            raise RehearsalError(f"controller {name} identity changed before deletion")
+        if controller_identity(descriptor) != expected:
+            raise RehearsalError(f"controller {name} identity changed before delete write")
+        target = os.open("delete_controller", os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=descriptor)
+        try:
+            os.write(target, b"1")
+        finally:
+            os.close(target)
+    finally:
+        os.close(descriptor)
 
 
 @dataclass
@@ -479,6 +539,8 @@ class CleanupPlan:
     hosts: list = field(default_factory=list)
     ports: list = field(default_factory=list)
     controllers: list = field(default_factory=list)
+    controller_identities: dict = field(default_factory=dict)
+    sysfs_nvme: Path = None
     steps: list = field(default_factory=list)
 
     def empty(self):
@@ -492,9 +554,12 @@ def cleanup_plan(configfs, sysfs_nvme, scope):
     plan.subsystems = owned_subsystems(configfs, scope)
     plan.hosts = owned_hosts(configfs, scope)
     plan.ports = owned_ports(configfs, scope)
-    plan.controllers = owned_controllers(configfs, sysfs_nvme, scope, strict=True)
+    plan.sysfs_nvme = Path(sysfs_nvme)
+    plan.controller_identities = owned_controller_identities(
+        configfs, sysfs_nvme, scope, strict=True)
+    plan.controllers = sorted(plan.controller_identities)
     for name in plan.controllers:
-        plan.steps.append(("write", Path(sysfs_nvme) / name / "delete_controller", "1"))
+        plan.steps.append(("delete_controller", Path(sysfs_nvme) / name))
     for port_id, links in plan.ports:
         port = configfs / "ports" / str(port_id)
         for link in links:
@@ -536,6 +601,9 @@ def apply_cleanup(plan):
                 Path(path).unlink()
             elif kind == "rmdir":
                 remove_configfs_dir(path)
+            elif kind == "delete_controller":
+                delete_pinned_controller(plan.sysfs_nvme, path.name,
+                                         plan.controller_identities[path.name])
             else:
                 raise RehearsalError("unknown cleanup step")
         except FileNotFoundError:
@@ -617,6 +685,29 @@ def host_ipv4_addresses():
     return result
 
 
+def route_is_proxy(output):
+    """A resolved route with a gateway means a proxy TUN owns this range."""
+    return " via " in " " + (output or "").strip() + " "
+
+
+def require_no_proxy_route(addresses):
+    for address in addresses:
+        result = run(["ip", "route", "get", address], check=False, timeout=10)
+        if result.returncode == 0 and route_is_proxy(result.stdout):
+            raise RehearsalError("proxy route owns " + address + ": "
+                                 + result.stdout.strip()[:300])
+
+
+def may_clear(report, cleanup_errors):
+    return bool(report.get("empty")) and not cleanup_errors
+
+
+def fixture_decision(report, cleanup_errors, keep):
+    if keep:
+        return "retain"
+    return "clear" if may_clear(report, cleanup_errors) else "retain"
+
+
 def create_dummy_interface(scope):
     """Create the scoped dummy link and its six /32 addresses."""
     if interface_present(scope.interface):
@@ -627,6 +718,7 @@ def create_dummy_interface(scope):
     if conflict:
         raise RehearsalError("rehearsal addresses already exist on the host: "
                              + ", ".join(conflict))
+    require_no_proxy_route((COORDINATOR_ADDRESS, *scope.addresses))
     created = False
     try:
         run(["ip", "link", "add", scope.interface, "type", "dummy"], timeout=15)
@@ -1608,6 +1700,22 @@ def run_rehearsal(args, scope, spec, cells):
     fixture = work / "fixture"
     store_dir = work / "store"
     engine = Path(ENGINE).resolve(strict=True)
+    previous = teardown_report(
+        NVMET, Path("/sys/class/nvme"), scope,
+        interfaces=([scope.interface] if interface_present(scope.interface) else ()))
+    previous_errors = []
+    if not previous["empty"]:
+        try:
+            previous_errors = apply_cleanup(cleanup_plan(NVMET, Path("/sys/class/nvme"), scope))
+        except Exception as error:
+            previous_errors = [type(error).__name__ + ": " + str(error)]
+        previous = teardown_report(
+            NVMET, Path("/sys/class/nvme"), scope,
+            interfaces=([scope.interface] if interface_present(scope.interface) else ()))
+    if fixture_decision(previous, previous_errors, False) != "clear":
+        raise RehearsalError("previous rehearsal state is not clean; evidence retained at "
+                             + str(work) + ": " + json.dumps(
+                                 {"report": previous, "errors": previous_errors}, sort_keys=True))
     for path in (fixture, store_dir):
         if path.exists():
             shutil.rmtree(path)
@@ -1712,8 +1820,10 @@ def run_rehearsal(args, scope, spec, cells):
         print("teardown: " + ("EMPTY" if report.get("empty") else json.dumps(
             {key: value for key, value in report.items() if key != "empty"}, sort_keys=True)),
             flush=True)
-        if not args.keep:
+        if fixture_decision(report, cleanup_errors, args.keep) == "clear":
             shutil.rmtree(fixture, ignore_errors=True)
+        else:
+            result["fixture_retained"] = str(fixture)
         release_global_lock(lock)
         work.joinpath("summary.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
         print(json.dumps({"complete": result.get("complete"),
