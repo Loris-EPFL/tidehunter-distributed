@@ -986,14 +986,19 @@ class NativeStageTests(unittest.TestCase):
                             'status': 'completed',
                             'source_sha256': package_manifest,
                             'archive': {'key': prefix + 'case-checkpoints/'
-                                        + job['case_id'] + '.tar.gz', **archive}}
+                                        + job['case_id'] + '.tar.gz',
+                                        'sha256': archive['sha256'],
+                                        'bytes': archive['size']}}
                 add(prefix + 'case-checkpoints/' + job['case_id'] + '.json',
                     json.dumps(manifest).encode(), number + 1000)
             archive = add(prefix + 'controller.tar.gz', b'controller', 3000)
-            inventory = add(prefix + 'controller-inventory.json', b'[]', 3001)
+            inventory_doc = {prefix + 'matrix.json': {
+                'bytes': 1, 'sha256': 'a' * 64}}
+            inventory = add(prefix + 'controller-inventory.json',
+                            json.dumps(inventory_doc).encode(), 3001)
             receipt = {'schema_version': 2, 'status': 'completed',
                        'source_sha256': package_manifest,
-                       'sha256': archive['sha256'],
+                       'sha256': archive['sha256'], 'bytes': archive['size'],
                        'inventory': {'key': prefix + 'controller-inventory.json',
                                      'bytes': inventory['size'],
                                      'sha256': inventory['sha256'],
@@ -1014,8 +1019,13 @@ class NativeStageTests(unittest.TestCase):
                 'complete': True, 'cells': 68, 'run_id': run,
                 'store': str(store_dir), 'output': str(output),
                 'teardown_path': str(teardown), 'checkpoints': 68})
+            seal = work / 'seal'
+            seal.mkdir()
+            (seal / 'package-receipt.json').write_text(json.dumps(
+                {'source_sha256': package_manifest}))
             result = rehearse_launch.stage_n3(
-                type('Args', (), {'cells': 'all'})(), work, None, None, 'c' * 40)
+                type('Args', (), {'cells': 'all'})(), work, None, str(seal),
+                'c' * 40)
             self.assertEqual(result['cells'], 68)
             self.assertEqual(result['checkpoints'], 68)
             self.assertTrue(result['teardown']['empty'])
@@ -1047,7 +1057,9 @@ class NativeStageTests(unittest.TestCase):
                     'generation': str(number), 'sha256': sha, 'size': len(data)}
                 manifest = {'case_id': 'c' + str(number), 'status': 'completed',
                             'source_sha256': 'b' * 64,
-                            'archive': {'sha256': '0' * 64, 'size': len(data)}}
+                            'archive': {'key': prefix + 'case-checkpoints/c'
+                                        + str(number) + '.tar.gz',
+                                        'sha256': '0' * 64, 'bytes': len(data)}}
                 raw = json.dumps(manifest).encode()
                 msha = hashlib.sha256(raw).hexdigest()
                 (root / 'objects' / msha).write_bytes(raw)
@@ -1058,13 +1070,15 @@ class NativeStageTests(unittest.TestCase):
             (root / 'objects' / asha).write_bytes(archive_raw)
             index['objects'][prefix + 'controller.tar.gz'] = {
                 'generation': '3000', 'sha256': asha, 'size': len(archive_raw)}
-            inv_raw = b'[]'
+            inv_raw = json.dumps({prefix + 'matrix.json': {
+                'bytes': 1, 'sha256': 'a' * 64}}).encode()
             isha = hashlib.sha256(inv_raw).hexdigest()
             (root / 'objects' / isha).write_bytes(inv_raw)
             index['objects'][prefix + 'controller-inventory.json'] = {
                 'generation': '3001', 'sha256': isha, 'size': len(inv_raw)}
             receipt = {'schema_version': 2, 'status': 'completed',
                        'source_sha256': 'b' * 64, 'sha256': asha,
+                       'bytes': len(archive_raw),
                        'inventory': {'generation': '3001', 'sha256': isha}}
             rraw = json.dumps(receipt).encode()
             rsha = hashlib.sha256(rraw).hexdigest()
@@ -1082,10 +1096,14 @@ class NativeStageTests(unittest.TestCase):
                 'complete': True, 'cells': 68, 'run_id': run,
                 'store': str(store_dir), 'output': str(output),
                 'teardown_path': str(work / 'missing-teardown.json')})
+            seal = work / 'seal'
+            seal.mkdir()
+            (seal / 'package-receipt.json').write_text(json.dumps(
+                {'source_sha256': 'b' * 64}))
             with self.assertRaisesRegex(rehearse_launch.RehearsalError,
                                         'manifest mismatch'):
                 rehearse_launch.stage_n3(
-                    type('Args', (), {'cells': 'all'})(), work, None, None,
+                    type('Args', (), {'cells': 'all'})(), work, None, str(seal),
                     'c' * 40)
 
 
