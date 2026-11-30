@@ -845,6 +845,11 @@ def finish_case(spec, job, result_dir, *, metrics=None, status='completed', writ
     if nvmeof_trace_evidence is not None:
         terminal['nvmeof_trace_evidence'] = nvmeof_trace_evidence
     import campaign_exporter
+    if 'read_evidence' in terminal:
+        terminal['read_evidence'] = campaign_exporter.project_read_evidence(terminal['read_evidence'])
+    if 'measurement_read_evidence' in terminal:
+        terminal['measurement_read_evidence'] = campaign_exporter.project_read_evidence(
+            terminal['measurement_read_evidence'])
     # Keep only compact metadata in the atomic selection, never trace text or CPU samples.
     # The case-root artifact is owner 0; the remaining owners retain their node identity.
     owner_traces = []

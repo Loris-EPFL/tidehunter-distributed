@@ -241,6 +241,25 @@ def scoped(payload, labels):
     return ("\n".join(output) + "\n").encode()
 
 
+def project_read_evidence(evidence):
+    """Drop raw boundary snapshots that the metrics and selection payloads never use.
+
+    `selection.json` is capped at MAX_SELECTION and the read-diagnostic artifact at
+    256KiB, while the raw `start`/`end` route and fence lists grow with live-read
+    geometry. The complete snapshots remain in `result/measurement-read-evidence.json`
+    and `read-evidence/read-evidence.json`; the metrics exporter reads only deltas,
+    peaks and counters.
+    """
+    if not isinstance(evidence, dict):
+        return evidence
+    projected = {key: value for key, value in evidence.items() if key not in ("start", "end")}
+    counters = projected.get("live_nvmeof")
+    if isinstance(counters, dict):
+        projected["live_nvmeof"] = {key: value for key, value in counters.items()
+                                    if key not in ("routes", "fences")}
+    return projected
+
+
 def read_path_metrics(evidence, labels):
     if evidence is None:
         return ""

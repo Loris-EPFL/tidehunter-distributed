@@ -1004,6 +1004,25 @@ class CaseIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds 256KiB"):
             campaign.read_diagnostic_metrics(evidence, {})
 
+    def test_read_diagnostic_projects_raw_route_and_fence_lists(self):
+        route = {"host_nqn": "nqn", "namespace_identity": {"nqn": "ns"}, "writer": None}
+        evidence = {"schema_version": 1, "scope": "measurement_boundary",
+                    "measurement_attempted": True, "measurement_drained": True,
+                    "retired_groups": ["owner_executor"],
+                    "start": {"live_nvmeof": {"routes": [route] * 128}},
+                    "end": {"live_nvmeof": {"routes": [route] * 128}},
+                    "live_nvmeof": {"available": False, "routes": [route] * 128,
+                                    "fences": [route] * 128},
+                    "deltas": {"coordinator": {"available": True, "counters": {"hits": 0}}}}
+        projected = campaign.project_read_evidence(evidence)
+        self.assertNotIn("start", projected)
+        self.assertNotIn("end", projected)
+        self.assertNotIn("routes", projected["live_nvmeof"])
+        self.assertNotIn("fences", projected["live_nvmeof"])
+        self.assertEqual(len(evidence["start"]["live_nvmeof"]["routes"]), 128)
+        self.assertIn("kv_case_read_evidence_available",
+                      campaign.measurement_read_metrics(projected, {}))
+
     def test_read_diagnostic_accepts_nested_owner_boundary_snapshots(self):
         evidence = read_diagnostics()
         snapshot = {"available": True, "owner_executor": {"available": True,

@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import campaign_exporter
 import campaign_monitor as monitor
 
 
@@ -231,6 +232,34 @@ class CampaignMonitorBoundaries(unittest.TestCase):
         self.assertIsNone(terminal['metrics'])
         self.assertIn(self.job['case_id'], monitor.load_json(state / 'session.json')['seen_case_ids'])
 
+    def test_selection_publication_projects_raw_route_snapshots(self):
+        state, _, result = self.initialize_selection()
+        monitor.select_case(self.spec, self.job, result)
+        route = {'host_nqn': 'nqn', 'namespace_identity': {'nqn': 'ns'},
+                 'writer': None, 'payload': 'x' * 4096}
+        raw = {'schema_version': 1, 'scope': 'measurement_boundary',
+               'measurement_attempted': True, 'measurement_drained': True,
+               'retired_groups': ['owner_executor'],
+               'start': {'live_nvmeof': {'routes': [route] * 300}},
+               'end': {'live_nvmeof': {'routes': [route] * 300}},
+               'live_nvmeof': {'available': False, 'routes': [route] * 300, 'fences': []},
+               'deltas': {'coordinator': {'available': True, 'counters': {'hits': 0}}}}
+        lifetime = {'live_nvmeof': {'available': False, 'routes': [route] * 300}}
+        self.assertGreater(len(json.dumps(raw, indent=2).encode()), campaign_exporter.MAX_SELECTION)
+        with patch.object(monitor, 'query', return_value={
+                'resultType': 'vector', 'result': [{'metric': {},
+                 'value': [time.time(), '1']}]}):
+            answer = monitor.finish_case(self.spec, self.job, result, status='completed',
+                                         measurement_read_evidence=raw, read_evidence=lifetime)
+        self.assertTrue(answer['complete'])
+        selection_file = state / 'benchmark/selection.json'
+        self.assertLessEqual(selection_file.stat().st_size, campaign_exporter.MAX_SELECTION)
+        terminal = monitor.load_json(selection_file)['terminal']
+        self.assertNotIn('start', terminal['measurement_read_evidence'])
+        self.assertNotIn('end', terminal['measurement_read_evidence'])
+        self.assertNotIn('routes', terminal['read_evidence']['live_nvmeof'])
+        self.assertEqual(terminal['measurement_read_evidence']['deltas'], raw['deltas'])
+
     def test_standalone_case_is_observed_through_its_terminal_record_and_a_kv_case_still_needs_its_snapshot(self):
         state, _, result = self.initialize_selection()
         expressions = []
@@ -353,7 +382,13 @@ class CampaignMonitorBoundaries(unittest.TestCase):
         observed = {'resultType': 'vector', 'result': [{'metric': {}, 'value': [time.time(), '1']}]}
         with patch.object(monitor, 'query', return_value=observed):
             answer = monitor.finish_case(self.spec, self.job, result, measurement_read_evidence=boundary,
-                                         read_diagnostics=diagnostics)
+                                         read_diagnostics=diagnostics,
+                                         metrics={'measurement_rows_complete': True, 'offered_calls': 0,
+                                                  'success_calls': 0, 'populations': [],
+                                                  'elapsed_seconds': 1, 'success_calls_per_second': 0,
+                                                  'success_logical_keys_per_second': 0,
+                                                  'success_value_mib_per_second': 0,
+                                                  'filler': 'x' * (300 * 1024)})
         self.assertTrue(answer['complete'])
         selection_path = state / 'benchmark/selection.json'
         self.assertGreater(selection_path.stat().st_size, 256 * 1024)
