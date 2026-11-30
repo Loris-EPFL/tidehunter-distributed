@@ -2887,38 +2887,45 @@ def _kernel_stage(args, stage):
             rehearse_kv.release_global_lock(lock)
 
 
-def _kernel_driver_argv(*, image, engine, work, seal, tag, inner, git_dirs):
-    """The privileged container that hosts the live kernel stages."""
+LIGHT_STAGES = frozenset({'S2', 'S3'})
+
+
+def _staged_driver_argv(*, image, engine, work, seal, tag, inner, git_dirs,
+                        kernel):
+    """The privileged container that hosts an unprivileged-host stage block."""
     name = CONTAINER_PREFIX + tag + '-driver'
     mounts = [
-        '-v', '/sys/kernel/config:/sys/kernel/config',
-        '-v', '/sys/class/nvme:/sys/class/nvme',
         '-v', '/sys:/sys:ro',
-        '-v', '/dev:/dev',
-        '-v', '/lib/modules:/lib/modules:ro',
         '-v', '/sys/fs/cgroup:/sys/fs/cgroup:ro',
+        '-v', '/dev:/dev',
         '-v', f'{DRIVER_WORK}:{DRIVER_WORK}',
         '-v', f'{engine}:{engine}:ro',
         '-v', f'{work}:{work}',
+        '-v', '/var/run/docker.sock:/var/run/docker.sock',
     ]
+    if kernel:
+        mounts[0:0] = ['-v', '/sys/kernel/config:/sys/kernel/config',
+                       '-v', '/sys/class/nvme:/sys/class/nvme']
+        mounts += ['-v', '/lib/modules:/lib/modules:ro']
     if Path(seal).resolve() != (Path(work) / 'S1' / 'seal').resolve():
         mounts += ['-v', f'{seal}:{seal}:ro']
     for path in git_dirs:
         mounts += ['-v', f'{path}:{path}:ro']
+    memory = '10g' if kernel else '6g'
+    pid = ['--pid', 'host', '--cgroupns', 'host'] if kernel else []
     return ['docker', 'run', '--rm', '-i', '--name', name,
-            '--privileged', '--network', 'host', '--pid', 'host',
-            '--cgroupns', 'host',
-            '--memory', '10g', '--memory-swap', '10g',
+            '--privileged', '--network', 'host', *pid,
+            '--memory', memory, '--memory-swap', memory,
             '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', 'GIT_OPTIONAL_LOCKS=0',
-            '-v', '/var/run/docker.sock:/var/run/docker.sock',
             *mounts, image,
             '/opt/tidehunter-python/bin/python3', *inner]
 
 
-def _kernel_driver(args, work, engine, seal, revision, first, last):
-    """Run S4-S6 in one privileged container so the fleet stays live."""
-    tag = sanitize_tag('km' + revision[:6])
+def _staged_driver(args, work, engine, seal, revision, first, last, *,
+                   kernel):
+    """Run one stage block in a privileged container (root / port 80 / nvmet)."""
+    tag = sanitize_tag(('km' if kernel else 'kl') + revision[:6])
     image = args.driver_image or args.image
     ensure_image(HERE.parents[1], image)
     docker('image', 'inspect', image)
@@ -2933,11 +2940,18 @@ def _kernel_driver(args, work, engine, seal, revision, first, last):
              '--driver-image', image, '--build-image', args.build_image,
              '--rdma-device', args.rdma_device, '--cells', str(args.cells),
              '--keep' if args.keep else '--no-keep']
-    command = _kernel_driver_argv(image=image, engine=engine, work=work,
+    command = _staged_driver_argv(image=image, engine=engine, work=work,
                                   seal=seal, tag=tag, inner=inner,
-                                  git_dirs=git_dirs)
-    print('kernel driver: ' + ' '.join(command), flush=True)
+                                  git_dirs=git_dirs, kernel=kernel)
+    print(('kernel' if kernel else 'light') + ' driver: '
+          + ' '.join(command), flush=True)
     return subprocess.run(command).returncode
+
+
+def _kernel_driver(args, work, engine, seal, revision, first, last):
+    """Run S4-S6 in one privileged container so the fleet stays live."""
+    return _staged_driver(args, work, engine, seal, revision, first, last,
+                          kernel=True)
 
 
 def staged(args):
@@ -2958,7 +2972,7 @@ def staged(args):
     stages = rehearse_stages.selected(args)
     kernel = [stage for stage in stages
               if stage in rehearse_stages.KERNEL_STAGES]
-    if args.dry_run or getattr(args, 'inside_driver', False) or not kernel:
+    if args.dry_run or getattr(args, 'inside_driver', False):
         if getattr(args, 'inside_driver', False) and kernel:
             # S4-S6 share one machine-wide kernel lock and one live fleet.
             import rehearse_kv
@@ -2974,25 +2988,32 @@ def staged(args):
                                        handlers=handlers, stages=stages)
         finally:
             _close_kernel_session()
-    first, last = kernel[0], kernel[-1]
-    before = [stage for stage in stages
-              if rehearse_stages.ORDER.index(stage)
-              < rehearse_stages.ORDER.index(first)]
-    after = [stage for stage in stages
-             if rehearse_stages.ORDER.index(stage)
-             > rehearse_stages.ORDER.index(last)]
+
+    def klass(stage):
+        if stage in rehearse_stages.KERNEL_STAGES:
+            return 'kernel'
+        if stage in LIGHT_STAGES:
+            return 'light'
+        return 'host'
+
+    runs = []
+    for stage in stages:
+        kind = klass(stage)
+        if runs and runs[-1][0] == kind:
+            runs[-1][1].append(stage)
+        else:
+            runs.append([kind, [stage]])
     try:
-        if before:
-            code = rehearse_stages.run(args, inputs=inputs,
-                                       handlers=handlers, stages=before)
+        for kind, group in runs:
+            if kind == 'host':
+                code = rehearse_stages.run(args, inputs=inputs,
+                                           handlers=handlers, stages=group)
+            else:
+                code = _staged_driver(args, work, engine, seal, revision,
+                                      group[0], group[-1],
+                                      kernel=(kind == 'kernel'))
             if code:
                 return code
-        code = _kernel_driver(args, work, engine, seal, revision, first, last)
-        if code:
-            return code
-        if after:
-            return rehearse_stages.run(args, inputs=inputs,
-                                       handlers=handlers, stages=after)
         return 0
     finally:
         _close_kernel_session()

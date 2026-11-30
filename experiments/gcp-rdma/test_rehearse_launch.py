@@ -1071,27 +1071,45 @@ class KernelStageTests(unittest.TestCase):
         with self.assertRaises(rehearse_launch.RehearsalError):
             rehearse_launch.verify_kernel_export(store, prefix, [case])
 
-    def test_the_kernel_block_runs_in_one_privileged_container(self):
-        import rehearse_stages
-        work = self.directory / 'work'
-        args = argparse.Namespace(work=work, from_stage=None, only=None,
-                                  through_stage='S6', dry_run=False,
+    def staged_args(self, through='S6'):
+        return argparse.Namespace(work=self.directory / 'work',
+                                  from_stage=None, only=None,
+                                  through_stage=through, dry_run=False,
                                   campaign='five-owner',
                                   image='tidehunter-rehearsal:latest',
                                   driver_image=None, build_image='build',
                                   rdma_device='rxe0', cells='all', keep=False,
                                   tag='t')
+
+    def run_staged(self, args):
+        import rehearse_stages
         inputs = lambda stage: {'stage': stage}
         with mock.patch.object(rehearse_launch, '_stage_work',
-                               return_value=(work, self.directory / 'engine',
+                               return_value=(self.directory / 'work',
+                                             self.directory / 'engine',
                                              self.seal, 'b' * 40)), \
              mock.patch.object(rehearse_launch, 'stage_inputs',
                                return_value=inputs), \
-             mock.patch.object(rehearse_launch, '_kernel_driver',
+             mock.patch.object(rehearse_launch, '_staged_driver',
                                return_value=0) as driver, \
              mock.patch.object(rehearse_stages, 'run', return_value=0) as run:
             code = rehearse_launch.staged(args)
+        return code, run, driver
+
+    def test_stage_blocks_run_in_privileged_containers(self):
+        # S1 on the host, S2-S3 light (port 80 metadata), S4-S6 kernel; each
+        # privileged block is one container so the fleet stays live.
+        code, run, driver = self.run_staged(self.staged_args())
         self.assertEqual(code, 0)
-        self.assertEqual(run.call_args_list[0].kwargs['stages'],
-                         ['S1', 'S2', 'S3'])
-        self.assertEqual(driver.call_args.args[5:], ('S4', 'S6'))
+        self.assertEqual(run.call_args_list[0].kwargs['stages'], ['S1'])
+        blocks = [(c.args[5], c.args[6], c.kwargs['kernel'])
+                  for c in driver.call_args_list]
+        self.assertEqual(blocks, [('S2', 'S3', False), ('S4', 'S6', True)])
+
+    def test_only_the_light_block_when_asked(self):
+        code, run, driver = self.run_staged(self.staged_args(through='S3'))
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args_list[0].kwargs['stages'], ['S1'])
+        self.assertEqual(driver.call_count, 1)
+        self.assertFalse(driver.call_args.kwargs['kernel'])
+        self.assertEqual(driver.call_args.args[5:], ('S2', 'S3'))
