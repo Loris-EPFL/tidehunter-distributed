@@ -136,11 +136,68 @@ if (os.environ.get('TIDEHUNTER_REHEARSAL') == '1'
     # enough. Keep the same probes, with a rehearsal-only 300 s scope.
     original_start_collector = campaign_monitor.start_collector
 
+    def _collector_probe(spec):
+        import subprocess
+        result = {}
+        for name, port in (('benchmark', spec['ports']['benchmark']),
+                           ('prometheus', spec['ports']['prometheus']),
+                           ('grafana', spec['ports']['grafana'])):
+            try:
+                connection = socket.create_connection(('127.0.0.1', port), timeout=2)
+                connection.close()
+                result[name] = 'connect'
+            except Exception as error:
+                result[name] = type(error).__name__ + ': ' + str(error)
+        try:
+            result['addresses'] = subprocess.run(
+                ['ip', '-o', 'addr'], capture_output=True, text=True, timeout=10).stdout
+            result['routes'] = subprocess.run(
+                ['ip', 'route'], capture_output=True, text=True, timeout=10).stdout
+        except Exception as error:
+            result['netns_error'] = repr(error)
+        try:
+            state, _ = campaign_monitor.state_for(spec)
+            (state / 'collector-probe.json').write_text(
+                json.dumps(result, indent=2, sort_keys=True))
+        except Exception as error:
+            print('rehearsal probe failed: ' + repr(error), file=sys.stderr, flush=True)
+
     def start_collector(spec, *, timeout_seconds=150):
-        return original_start_collector(
-            spec, timeout_seconds=max(300, int(timeout_seconds)))
+        try:
+            return original_start_collector(
+                spec, timeout_seconds=max(300, int(timeout_seconds)))
+        except BaseException:
+            try:
+                _collector_probe(spec)
+            except BaseException:
+                pass
+            raise
 
     campaign_monitor.start_collector = start_collector
+
+    # Keep the container logs the startup guard would otherwise destroy with
+    # the container, so a failed readiness probe is diagnosable.
+    original_stop_services = campaign_monitor.stop_services
+
+    def stop_services(spec, names):
+        try:
+            state, _ = campaign_monitor.state_for(spec)
+        except Exception:
+            state = None
+        if state is not None:
+            for name in names:
+                try:
+                    logs = campaign_monitor.docker(spec, 'logs', name)
+                except Exception as error:
+                    logs = 'docker logs failed: ' + repr(error)
+                try:
+                    (state / ('logs-' + name + '.txt')).write_text(
+                        str(logs)[-200000:])
+                except OSError:
+                    pass
+        return original_stop_services(spec, names)
+
+    campaign_monitor.stop_services = stop_services
 
     # No per-unit systemd slice exists in a container. The declared
     # cgroup_accounting gap is replaced by the same interval computed from the
@@ -215,10 +272,9 @@ if (os.environ.get('TIDEHUNTER_REHEARSAL') == '1'
 
     resource_accounting.capture = capture
 
-    # Disk rule: retain only evidence. A native cell's database is the bulk of
-    # its footprint and is already excluded from its checkpoint archive, so
-    # remove it as soon as the checkpoint upload returns. Before a cell, require
-    # free - estimate >= 100.5 GB; wait up to 20 min for space, then stop.
+    # Disk rule: the controller already removes each owned database after
+    # confirmed quiescence. Before a cell, require free - estimate >= 100.5 GB;
+    # wait up to 20 min for space, then stop.
     disk_floor = 100_500_000_000
 
     def estimated_cell_bytes(job):
@@ -229,23 +285,10 @@ if (os.environ.get('TIDEHUNTER_REHEARSAL') == '1'
         except (TypeError, ValueError):
             return 0
 
-    original_checkpoint_case = cloud_controller.Controller.checkpoint_case
+    # The controller already removes its owned case database after confirmed
+    # client quiescence and deliberately retains it when shutdown is
+    # unconfirmed. Only the before-cell space guard belongs to the rehearsal.
 
-    def checkpoint_case(self, job, receipt):
-        result = original_checkpoint_case(self, job, receipt)
-        if result is not None:
-            case = self.root / 'cases' / job['case_id']
-            for name in ('database', 'owners', 'wal'):
-                path = case / name
-                if path.is_dir() and path.parent == case:
-                    try:
-                        shutil.rmtree(path)
-                    except OSError as error:
-                        print('rehearsal: prune failed for ' + str(path) + ': '
-                              + str(error), file=sys.stderr, flush=True)
-        return result
-
-    cloud_controller.Controller.checkpoint_case = checkpoint_case
     original_run_case = cloud_controller.Controller.run_case
 
     def run_case(self, job):
