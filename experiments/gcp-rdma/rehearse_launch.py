@@ -2872,7 +2872,13 @@ def verify_kernel_export(store, prefix, case_ids):
 
 def _kernel_session(args, work, seal, revision, stage, backend='rdma'):
     session = KernelSession(args, work, seal, revision, stage, backend)
-    session.open()
+    try:
+        session.open()
+    except BaseException:
+        # A half-open session owns a fleet, interface and rxe; it is not
+        # registered for the block's finalizer, so it must close here.
+        _close_session(session, suppress=True)
+        raise
     return session
 
 
@@ -2991,7 +2997,13 @@ def _kernel_stage(args, stage):
                 _close_session(session)
                 session = _kernel_session(args, work, seal, revision, 'S4', 'tcp')
                 session.backends['fallback_error'] = route
-                receipts = session.qualify()
+                try:
+                    receipts = session.qualify()
+                except BaseException:
+                    # The fallback session is not registered either; a second
+                    # failure must not release the flock with a live fleet.
+                    _close_session(session, suppress=True)
+                    raise
             _close_session(session)
             return {'scope': session.tag, 'owners': 5,
                     'tiers': ['native', 'synchronous'],

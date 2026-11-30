@@ -1145,6 +1145,63 @@ class KernelStageTests(unittest.TestCase):
         self.assertIn((1000, '198.18.0.11', 4420), set(scope.ports()))
         self.assertIn((1008, '198.18.0.15', 4428), set(scope.ports()))
 
+    def test_a_failed_kernel_open_closes_the_half_open_fleet(self):
+        events = []
+
+        class FakeSession:
+            def __init__(self, *args, **kwargs):
+                self.backend = 'rdma'
+
+            def open(self):
+                raise RuntimeError('fleet open failed')
+
+            def close(self):
+                events.append('close')
+
+        with mock.patch.object(rehearse_launch, 'KernelSession', FakeSession):
+            with self.assertRaises(RuntimeError):
+                rehearse_launch._kernel_session(
+                    self.args, self.directory, self.seal, 'a' * 40, 'S4')
+        self.assertEqual(events, ['close'])
+
+    def test_a_failed_tcp_fallback_qualification_closes_the_fleet(self):
+        closed = []
+
+        class FakeSession:
+            def __init__(self, backend):
+                self.backend = backend
+                self.backends = {}
+
+            def qualify(self):
+                if self.backend == 'rdma':
+                    raise RuntimeError('nvme-rdma connect failed')
+                raise ValueError('tcp qualification failed')
+
+        rdma = FakeSession('rdma')
+        tcp = FakeSession('tcp')
+
+        def close(session, *, suppress=False):
+            closed.append(session.backend)
+
+        args = argparse.Namespace()
+        import rehearse_kv
+        with mock.patch.object(rehearse_launch,
+                               '_kernel_session_with_fallback',
+                               return_value=(rdma, 'route')), \
+             mock.patch.object(rehearse_launch, '_kernel_session',
+                               return_value=tcp), \
+             mock.patch.object(rehearse_launch, '_close_session', close), \
+             mock.patch.object(rehearse_launch, '_stage_work',
+                               return_value=(self.directory, self.directory,
+                                             self.seal, 'b' * 40)), \
+             mock.patch.object(rehearse_kv,
+                               'acquire_global_lock', return_value=object()), \
+             mock.patch.object(rehearse_kv, 'release_global_lock'), \
+             mock.patch.object(rehearse_kv, 'require_root_setup'):
+            with self.assertRaises(ValueError):
+                rehearse_launch._kernel_stage(args, 'S4')
+        self.assertEqual(closed, ['rdma', 'tcp'])
+
     def test_route_fallback_is_typed_and_s5_never_falls_back(self):
         route = RuntimeError('nvme-rdma connect failed')
         self.assertIn('rdma route', rehearse_launch._rdma_route_error('S4', route))
