@@ -1180,6 +1180,12 @@ class KernelStageTests(unittest.TestCase):
                   for c in driver.call_args_list]
         self.assertEqual(blocks, [('S2', 'S3', False), ('S4', 'S6', True)])
 
+    def test_the_synthetic_runtime_reference_binds_the_pair_run(self):
+        ref = rehearse_launch._synthetic_runtime_reference('bench-' + 'a' * 16)
+        self.assertEqual(ref['object'].split('/')[1], 'bench-' + 'a' * 16)
+        with self.assertRaises(rehearse_launch.RehearsalError):
+            rehearse_launch._synthetic_runtime_reference('bench-run')
+
     def test_the_driver_accepts_the_read_only_git_tree(self):
         argv = rehearse_launch._staged_driver_argv(
             image='image', engine='/e', work='/w', seal='/s1', tag='t',

@@ -1652,6 +1652,15 @@ def _s2_records(work):
     return receipt, records
 
 
+def _synthetic_runtime_reference(pair_run):
+    """The unwritten runtime reference bound to the S2 pair's own run id."""
+    if not re.fullmatch(r'bench-[0-9a-f]{16}', str(pair_run)):
+        raise RehearsalError('S2 pair run id is invalid')
+    return {'bucket': BUCKET,
+            'object': 'runs/' + pair_run + '/qualification/image-receipt.json',
+            'generation': '1', 'sha256': '0' * 64}
+
+
 def stage_s3(args, work, engine, seal, revision):
     """Six real guest bootstraps with the pair probe skipped."""
     import gcp_api
@@ -1691,9 +1700,10 @@ def stage_s3(args, work, engine, seal, revision):
         # pinned pair receipt. It only satisfies validate_runtime's shape so the
         # six bootstraps can run; it is never treated as live runtime gate
         # verification.
-        receipt_ref = {'bucket': BUCKET,
-                       'object': 'runs/' + run + '/qualification/image-receipt.json',
-                       'generation': '1', 'sha256': '0' * 64}
+        # The runtime validator binds the pair guests to the receipt object's
+        # run id, so the synthetic reference names the S2 pair run that the
+        # pair_hosts came from (it is never written).
+        receipt_ref = _synthetic_runtime_reference(s2_receipt['pairs'][0]['run_id'])
         config = {'project_id': PROJECT, 'project_number': '514867804006',
                   'bucket': BUCKET, 'service_account': SERVICE_ACCOUNT,
                   'machine_type': MACHINE_TYPE, 'idle_stop_seconds': 1800,
