@@ -101,12 +101,14 @@ REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_si
 # the synchronous tier, each repeated for the native tier, plus two extra
 # repeats of the four headline cells (8 KiB read-concurrent c16 and 8 KiB
 # write-concurrent c16, at both tiers), plus four native read cells that widen
-# the live NVMe-oF queues to 8 and 16: 72 cells in one four-hour window. The
-# r0 cells keep their exact ids and bytes. The coordinator read cache and the
-# value LRU stay disabled in every cell by owner decision. `legacy_case_ids`
-# keeps the old matrix numbers traceable; the digest below binds the exact cell
-# order, ids and fields.
-TWO_TIER_CELLS = 72
+# the live NVMe-oF queues to 8 and 16. The reviewed source matrix has 72 cells;
+# the launch matrix drops its two `cold_os_cache` cells because the admitted
+# image predates the TRACE_BOOT_ARG prepare recipe that storage bootstrap
+# requires for a cold trace. The remaining 70 cells keep their exact ids and
+# bytes. The coordinator read cache and the value LRU stay disabled in every
+# cell by owner decision. `legacy_case_ids` keeps the old matrix numbers
+# traceable; the digests below bind the exact cell order, ids and fields.
+TWO_TIER_SOURCE_CELLS = 72
 TWO_TIER_HEADLINE_REPEATS = {
     'profiles': ['read-concurrent', 'write-concurrent'], 'value_size': 8192,
     'concurrency': 16, 'repeats': [1, 2]}
@@ -120,12 +122,12 @@ TWO_TIER_WINDOW_HOURS = 4
 TWO_TIER_CELL_MINUTES = 2.2
 TWO_TIER_FLEET_MINUTES = 45
 TWO_TIER_MARGIN_MINUTES = 15
-TWO_TIER_SPEC = {
+TWO_TIER_SOURCE_SPEC = {
     'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
     'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],
     'backends': ['tidehunter_nvme_rdma'], 'keys': 4096,
     'native_durability_cohort': False,
-    'max_cases': TWO_TIER_CELLS, 'offered_rates': [1000, 10000, 50000],
+    'max_cases': TWO_TIER_SOURCE_CELLS, 'offered_rates': [1000, 10000, 50000],
     'offered_seconds': 8, 'case_deadline_seconds': 600,
     'hard_deadline_seconds': FLEET_SECONDS, 'export_reserve_seconds': 900,
     'headline_repeats': TWO_TIER_HEADLINE_REPEATS,
@@ -170,7 +172,17 @@ TWO_TIER_SPEC = {
         },
     },
 }
-TWO_TIER_MATRIX_SHA256 = '86848ace4e11a260b57bdc69bde8628c708fcc4511c6713437393397e50a9f43'
+TWO_TIER_SOURCE_MATRIX_SHA256 = '86848ace4e11a260b57bdc69bde8628c708fcc4511c6713437393397e50a9f43'
+# The launch matrix: the reviewed source without its two cold-OS-cache cells.
+# The legacy number 348 named only those cells, so it is not part of the 70-cell
+# mapping; every other cell keeps its exact id, fields and legacy number.
+TWO_TIER_CELLS = 70
+TWO_TIER_SPEC = copy.deepcopy(TWO_TIER_SOURCE_SPEC)
+TWO_TIER_SPEC['cohorts'] = ['primary_rf1']
+TWO_TIER_SPEC['max_cases'] = TWO_TIER_CELLS
+TWO_TIER_SPEC['legacy_case_ids']['numbers'].pop(
+    'tidehunter_nvme_rdma-65536-cold-os-large-cold_os_cache-r0')
+TWO_TIER_MATRIX_SHA256 = '9b39dc2c2d319667bcf5a9ccec37cee4eb8f3d34519064b19c093d7afd53014b'
 
 # Native single-host twin. The 68 mirrorable distributed cells map one to one
 # onto 68 native cells on one z4m-highmem-16 host: the same profile, operation
@@ -205,9 +217,9 @@ NATIVE_TWIN_SPEC = {
     'owner_hosts': 0, 'machine_type': workflow_input.cloud_campaign.NATIVE_TWIN_MACHINE,
     'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
     'native_twin': {
-        'source_spec': {key: copy.deepcopy(value) for key, value in TWO_TIER_SPEC.items()
+        'source_spec': {key: copy.deepcopy(value) for key, value in TWO_TIER_SOURCE_SPEC.items()
                         if key != 'suite'},
-        'source_matrix_sha256': TWO_TIER_MATRIX_SHA256,
+        'source_matrix_sha256': TWO_TIER_SOURCE_MATRIX_SHA256,
         'matrix_sha256': NATIVE_TWIN_MATRIX_SHA256,
         'case_prefix': workflow_input.cloud_campaign.NATIVE_TWIN_CASE_PREFIX,
         'durability': dict(workflow_input.cloud_campaign.NATIVE_TWIN_DURABILITY),
@@ -681,6 +693,38 @@ def _check_config(config, spec, surcharge_cents):
     _, compute, ceiling = reservation_quote(spec, machine)
     if type(surcharge_cents) is not int or not 0 <= surcharge_cents <= ceiling - compute:
         raise ValueError('non-compute quote exceeds the selected fleet ceiling')
+
+
+IMAGE_RECIPE = re.compile(r'(?:^|,)recipe=([0-9a-f]{64})(?:,|$)')
+
+
+def admit_image_trace(jobs, image_info):
+    """Refuse cold-trace jobs on an image baked from a different prepare recipe.
+
+    Storage-node bootstrap requires the boot-time trace ring whenever a job
+    requests cold trace (``cloud_controller.requests_cold_trace``). The image
+    description records the prepare recipe that baked it, so this admission
+    catches an image that predates the recipe adding ``TRACE_BOOT_ARG`` before
+    any lease, reservation or VM exists.
+    """
+    import cloud_controller
+    from gcp_image_prepare import TRACE_BOOT_ARG
+
+    requested = [job.get('case_id') for job in jobs
+                 if 'backend' in job and cloud_controller.requests_cold_trace(job)]
+    if not requested:
+        return None
+    description = image_info.get('description') if isinstance(image_info, dict) else None
+    match = IMAGE_RECIPE.search(description or '')
+    recipe = match.group(1) if match else None
+    expected = gcp_image.recipe_hashes()['prepare_sha256']
+    if recipe != expected:
+        raise ValueError(
+            'campaign jobs request cold trace (for example ' + requested[0] + ') but the '
+            'admitted image recipe ' + (recipe or 'is missing')
+            + ' does not match the local prepare recipe ' + expected
+            + '; rebuild the image with ' + TRACE_BOOT_ARG + ' or remove the trace cells')
+    return recipe
 
 
 def two_tier_spec():
@@ -1836,6 +1880,9 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         raise ValueError('a rehearsal run requires ' + gcp_api.REHEARSAL_API)
     _check_config(config, spec, surcharge_cents)
     spec = copy.deepcopy(spec)
+    # The reviewed jobs are admitted before the window fields below are
+    # normalized; the image trace admission uses this exact list.
+    reviewed_jobs = _reviewed_jobs(spec)
     host_count = spec.get('owner_hosts', 5) + 1
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
     if spec.get('native_twin') is not None:
@@ -1905,6 +1952,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             or image_info.get('status') != 'READY'
             or not str(image_info.get('selfLink', '')).endswith('/' + base_image)):
         raise ValueError('base image numeric ID or READY identity mismatch')
+    admit_image_trace(reviewed_jobs, image_info)
     await _blocking(_check_snapshot, frozen_source, revision)
     start = time.time()
     parent = {'run_id': _run_id(), 'project_id': config['project_id'], 'source_sha256': source,

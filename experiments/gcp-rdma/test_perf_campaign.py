@@ -129,7 +129,7 @@ class PerfSpecTest(unittest.TestCase):
         two_tier = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
         self.assertEqual(manual.TWO_TIER_MATRIX_SHA256,
-                         '86848ace4e11a260b57bdc69bde8628c708fcc4511c6713437393397e50a9f43')
+                         '9b39dc2c2d319667bcf5a9ccec37cee4eb8f3d34519064b19c093d7afd53014b')
 
     def test_case_admission_requires_the_planned_client_lane_count(self):
         jobs = manual._reviewed_jobs(manual.perf_spec())
@@ -254,7 +254,7 @@ class PreparedAdmissionTest(unittest.TestCase):
             self.assertEqual(self._admit(manual.perf_spec(), Path(temporary)), CELLS)
 
     def test_every_five_owner_cell_is_prepared_and_admitted(self):
-        """The 72-cell matrix shares this prepare path and its default limits."""
+        """The 70-cell launch matrix shares this prepare path and its default limits."""
         with tempfile.TemporaryDirectory() as temporary:
             self.assertEqual(self._admit(manual.two_tier_spec(), Path(temporary)),
                              manual.TWO_TIER_CELLS)

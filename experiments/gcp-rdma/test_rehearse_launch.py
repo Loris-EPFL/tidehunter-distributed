@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from unittest import mock
 
 import gcp_api
@@ -656,16 +657,21 @@ class LaunchPlanTests(unittest.TestCase):
     def test_plan_declares_the_five_owner_matrix(self):
         args = rehearse_launch.parse_args(['--dry-run'])
         document = rehearse_launch.plan(args, 'f' * 40)
-        self.assertEqual(document['spec']['cells'], 72)
+        self.assertEqual(document['spec']['cells'], 70)
         self.assertEqual(document['spec']['matrix_sha256'],
-                         '86848ace4e11a260b57bdc69bde8628c708fcc4511c6713437393397e50a9f43')
-        self.assertEqual(document['spec']['modeled_minutes'], 203.4)
+                         '9b39dc2c2d319667bcf5a9ccec37cee4eb8f3d34519064b19c093d7afd53014b')
+        self.assertEqual(document['spec']['modeled_minutes'], 199.0)
         self.assertEqual(document['fleet'], 6)
         self.assertTrue(document['root_steps'])
 
     def test_native_twin_plan_is_solo_and_needs_no_rdma(self):
         args = rehearse_launch.parse_args(['--dry-run', '--campaign', 'native-twin'])
-        document = rehearse_launch.plan(args, 'f' * 40)
+        # The completed twin last fitted the combined gate at 378.83; the launch
+        # budget is 382.76, so its plan is exercised at the historical total.
+        budget = manual_campaign.gcp_budget.load()['campaign']
+        with patch.object(manual_campaign.gcp_budget, 'load',
+                          return_value={'campaign': dict(budget, spent_usd=378.83)}):
+            document = rehearse_launch.plan(args, 'f' * 40)
         self.assertEqual(document['campaign'], 'native-twin')
         self.assertEqual(document['cells'], 68)
         self.assertEqual(document['matrix_sha256'],
@@ -1148,8 +1154,10 @@ class KernelStageTests(unittest.TestCase):
                           ('read-concurrent', 8192, 16, 16),
                           ('read-many32', 8192, 16, 8),
                           ('read-many32', 8192, 16, 16)])
-        cold = by_id[order['case_ids'][4]]
-        self.assertEqual(cold.get('cohort'), 'cold_os_cache')
+        after_probes = by_id[order['case_ids'][4]]
+        self.assertEqual((after_probes['profile'], after_probes['value_size'],
+                          after_probes['cohort']),
+                         ('write-concurrent', 1024, 'primary_rf1'))
         # The kernel session runs the reviewed RDMA cells unchanged, and the
         # evidence names both the requested and the executed backend.
         self.assertEqual(session.backends['reviewed'], ['tidehunter_nvme_rdma'])

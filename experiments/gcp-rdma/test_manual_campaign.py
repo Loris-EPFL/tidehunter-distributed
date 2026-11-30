@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.error
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import gcp_campaign
 import gcp_image_receipt
@@ -40,6 +40,12 @@ QUOTAS = [
     {'metric': 'LOCAL_SSD_TOTAL_GB', 'limit': 9.223372036854776e+18, 'usage': 0.0},
     {'metric': 'INSTANCES', 'limit': 24000.0, 'usage': 3.0},
 ]
+
+# A trace-capable image advertises the prepare recipe that baked it. Tests that
+# exercise later lifecycle phases use this fixture so the trace admission sees
+# the image the reviewed campaigns expect.
+TRACE_IMAGE_DESCRIPTION = (
+    'run=test,disk-id=42,recipe=' + manual.gcp_image.recipe_hashes()['prepare_sha256'])
 
 class Store:
     def __init__(self):
@@ -1450,6 +1456,41 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                                                   RuntimeError('original failure'))
             self.assertEqual((Path(tmp) / 'results/case/data').read_bytes(), b'partial')
 
+    async def test_cold_trace_refusal_stops_before_any_vm(self):
+        revision = 'b' * 40
+        image = 'projects/mysten-research/global/images/base-image'
+        receipt = {'source_revision': revision, 'source_sha256': 'a' * 64,
+                   'manifest_sha256': 'c' * 64, 'sha256': 'd' * 64}
+        calls = []
+
+        async def execute(argv):
+            calls.append(tuple(argv))
+            self.fail('cloud operation reached before the trace admission')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / 'package'
+            package.mkdir()
+            (package / 'spec.json').write_text(json.dumps(manual.REVIEWED_SPEC))
+            with patch.object(manual, '_admit_package',
+                              return_value=(receipt, {'tree_sha256': 'f' * 64, 'dirty': True})), \
+                 patch.object(manual, '_qualify_observer', return_value={}), \
+                 patch.object(manual, '_check_snapshot'), \
+                 patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
+                 patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight',
+                              new_callable=AsyncMock,
+                              return_value={'id': '42', 'status': 'READY',
+                                            'selfLink': 'https://example/' + image,
+                                            'description': 'run=old,disk-id=1,recipe='
+                                            + '0' * 64}):
+                with self.assertRaisesRegex(ValueError, 'cold trace'):
+                    await manual.run(CONFIG, package_dir=package, revision=revision,
+                                     spec=manual.REVIEWED_SPEC, wheels=[], base_image=image,
+                                     base_image_id='42', rdma_device='irdma0',
+                                     output=Path(tmp) / 'out', execute=execute,
+                                     surcharge_cents=0)
+            self.assertEqual(calls, [])
+            self.assertFalse((Path(tmp) / 'out/state.json').exists())
+
     async def test_frozen_observer_mismatch_stops_before_preflight_or_allocation(self):
         revision = 'b' * 40
         image = 'projects/mysten-research/global/images/base-image'
@@ -1522,7 +1563,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                  patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
                  patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                  patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
-                              return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://www.googleapis.com/compute/v1/' + image}), \
+                              return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://www.googleapis.com/compute/v1/' + image,
+                                            'description': TRACE_IMAGE_DESCRIPTION}), \
                  patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                  patch.object(manual, '_stage', return_value=({}, 'e' * 64)), \
                  patch('gcp_manual_compute.Compute', CancelCompute), \
@@ -1588,7 +1630,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                  patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
                  patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                  patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
-                              return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image}), \
+                              return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image,
+                                            'description': TRACE_IMAGE_DESCRIPTION}), \
                  patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                  patch.object(manual, '_stage', return_value=({'manifest_sha256': 'c' * 64}, 'e' * 64)), \
                  patch.object(manual, '_admit_boot_images', side_effect=stop_after_creation), \
@@ -1668,7 +1711,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                      patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
                      patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                      patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
-                                  return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image}), \
+                                  return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image,
+                                            'description': TRACE_IMAGE_DESCRIPTION}), \
                      patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                      patch.object(manual, '_stage', return_value=({'manifest_sha256': manifest}, 'f' * 64)), \
                      patch.object(manual, '_fleet_runtime', return_value={'package_root': '/package'}), \
@@ -1799,7 +1843,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                      patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
                      patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                      patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
-                                  return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image}), \
+                                  return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image,
+                                            'description': TRACE_IMAGE_DESCRIPTION}), \
                      patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                      patch.object(manual.qualify, 'fleet_startup_script', return_value='script'), \
                      patch.object(manual, '_suite', new_callable=AsyncMock) as suite:
@@ -2049,7 +2094,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                  patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                  patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
                               return_value={'id': '42', 'status': 'READY',
-                                  'selfLink': 'https://www.googleapis.com/compute/v1/' + base_image}), \
+                                  'selfLink': 'https://www.googleapis.com/compute/v1/' + base_image,
+                                  'description': TRACE_IMAGE_DESCRIPTION}), \
                  patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                  patch('gcp_manual_compute.Compute', SimulatedCompute):
                 result = await asyncio.wait_for(manual.run(CONFIG, package_dir=package_dir, revision=revision,
@@ -2174,7 +2220,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight',
                              new_callable=AsyncMock,
                              return_value={'id': '42', 'status': 'READY',
-                                           'selfLink': 'https://example/' + image}),
+                                           'selfLink': 'https://example/' + image,
+                                           'description': TRACE_IMAGE_DESCRIPTION}),
                 patch.object(manual.gcp_budget, 'reserve', return_value={}),
                 patch.object(manual.gcp_image_receipt, 'make_receipt', return_value={
                     'schema_version': 1, 'image': {'path': image, 'id': '42'},
@@ -2282,24 +2329,24 @@ class FiveOwnerCampaignTest(unittest.TestCase):
             'nanodollars_per_host_hour': 3287109973,
             'ceiling_numer': 14500, 'ceiling_denom': 11834}}
 
-    def test_reviewed_two_tier_matrix_is_exactly_72_cells(self):
+    def test_reviewed_two_tier_matrix_is_exactly_70_cells(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(len(jobs), manual.TWO_TIER_CELLS)
         digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
                                  separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(digest, manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(len({job['case_id'] for job in jobs}), 72)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 70)
         self.assertTrue(all(job['case_id'].startswith('5o-') for job in jobs))
         self.assertEqual(Counter(job['durability_tier'] for job in jobs),
-                         {'synchronous': 34, 'native': 38})
-        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 72})
+                         {'synchronous': 33, 'native': 37})
+        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 70})
         for job in jobs:
             self.assertEqual(job['coordinator_cache_bytes'], 0)
             self.assertNotIn('value_cache_size', job)
         self.assertIn('5o-0310-tidehunter_nvme_rdma-1024-point-mixed-primary_rf1-'
                       'synchronous-r0-legacy-presence', [job['case_id'] for job in jobs])
         self.assertEqual(len([job for job in jobs if job['profile'] == 'write-batch32']), 10)
-        self.assertEqual(len([job for job in jobs if job['profile'] == 'cold-os-large']), 2)
+        self.assertEqual(len([job for job in jobs if job['profile'] == 'cold-os-large']), 0)
         probes = [job for job in jobs if 'live_io_queues' in job]
         self.assertEqual(len(probes), 4)
         self.assertEqual([(job['profile'], job['value_size'], job['concurrency'],
@@ -2323,10 +2370,43 @@ class FiveOwnerCampaignTest(unittest.TestCase):
                              {key: value for key, value in source.items()
                               if key not in ('case_id', 'live_io_queues')})
 
+    def test_launch_matrix_is_the_source_without_the_two_cold_cells(self):
+        source = manual.workflow_input.cloud_campaign.make_matrix(
+            {key: value for key, value in manual.TWO_TIER_SOURCE_SPEC.items()
+             if key != 'suite'})
+        cold = [job for job in source if job['cohort'] == 'cold_os_cache']
+        self.assertEqual(len(source), 72)
+        self.assertEqual(len(cold), 2)
+        self.assertEqual(manual._reviewed_jobs(manual.two_tier_spec()),
+                         [job for job in source if job['cohort'] != 'cold_os_cache'])
+
+    def test_launch_jobs_request_no_cold_trace(self):
+        import cloud_controller
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        self.assertEqual(
+            [job['case_id'] for job in jobs if cloud_controller.requests_cold_trace(job)], [])
+
+    def test_cold_trace_jobs_require_the_matching_image_recipe(self):
+        jobs = manual.workflow_input.cloud_campaign.make_matrix(
+            {key: value for key, value in manual.TWO_TIER_SOURCE_SPEC.items()
+             if key != 'suite'})
+        stale = {'description': 'run=old,disk-id=1,recipe=' + '0' * 64}
+        with self.assertRaisesRegex(ValueError, 'cold trace'):
+            manual.admit_image_trace(jobs, stale)
+        with self.assertRaisesRegex(ValueError, 'cold trace'):
+            manual.admit_image_trace(jobs, {})
+        expected = manual.gcp_image.recipe_hashes()['prepare_sha256']
+        self.assertEqual(
+            manual.admit_image_trace(jobs, {'description': 'run=ok,recipe=' + expected}),
+            expected)
+        # The 70-cell launch matrix requests no cold trace, so any image admits.
+        self.assertIsNone(manual.admit_image_trace(
+            manual._reviewed_jobs(manual.two_tier_spec()), stale))
+
     def test_headline_repeats_keep_every_r0_cell_byte_identical(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         r0 = [job for job in jobs if job['repeat'] == 0 and 'live_io_queues' not in job]
-        self.assertEqual(len(r0), 60)
+        self.assertEqual(len(r0), 58)
         repeats = [job for job in jobs if job['repeat'] != 0]
         self.assertEqual(len(repeats), 8)
         headline = {(job['profile'], job['value_size'], job['concurrency'],
@@ -2384,8 +2464,8 @@ class FiveOwnerCampaignTest(unittest.TestCase):
 
     def test_dry_run_prints_the_reviewed_plan(self):
         plan = manual.dry_run()
-        self.assertEqual(plan['cells'], 72)
-        self.assertEqual(len(plan['ids']), 72)
+        self.assertEqual(plan['cells'], 70)
+        self.assertEqual(len(plan['ids']), 70)
         self.assertEqual(plan['ids'][0],
                          '5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0')
         self.assertEqual(plan['ids'][-1],
@@ -2395,21 +2475,21 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertEqual(plan['compute_cents'], 7890)
         self.assertEqual(plan['ceiling_cents'], 9668)
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(plan['modeled_minutes'], 203.4)
-        self.assertEqual(plan['spare_minutes'], 36.6)
+        self.assertEqual(plan['modeled_minutes'], 199.0)
+        self.assertEqual(plan['spare_minutes'], 41.0)
         self.assertGreaterEqual(plan['spare_minutes'], manual.TWO_TIER_MARGIN_MINUTES)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(manual.main(['--dry-run']), 0)
         printed = output.getvalue()
-        self.assertIn('"cells": 72', printed)
+        self.assertIn('"cells": 70', printed)
         self.assertIn('"reservation_seconds": 14400', printed)
         self.assertIn('"ceiling_cents": 9668', printed)
 
     def test_campaign_cap_gate_arithmetic(self):
-        admitted = manual.admit_campaign_cap(9666, value=self.budget(371.63))
-        self.assertEqual((admitted['total_cents'], admitted['limit_cents']), (46829, 49500))
+        admitted = manual.admit_campaign_cap(9666, value=self.budget(382.76))
+        self.assertEqual((admitted['total_cents'], admitted['limit_cents']), (47942, 49500))
         for spent in (398.35, 403.35):
             with self.subTest(spent=spent), self.assertRaisesRegex(ValueError, 'campaign cap'):
                 manual.admit_campaign_cap(9666, value=self.budget(spent))
@@ -2491,7 +2571,12 @@ class FiveOwnerCampaignTest(unittest.TestCase):
 
 
 class NativeTwinCampaignTest(unittest.TestCase):
-    """The native twin of the five-owner matrix, cell for cell."""
+    """The native twin of the five-owner matrix, cell for cell.
+
+    The twin completed under the sealed 378.83 total, which is the last spent
+    value that admitted the combined gate. The launch budget has since moved to
+    382.76; these tests pin the completed run's arithmetic, not a new admission.
+    """
 
     # The only fields a twin cell may change or add. `durability_tier`,
     # `nvmeof_route` and `owner_read_resident_first` are owner-transport fields
@@ -2534,7 +2619,11 @@ class NativeTwinCampaignTest(unittest.TestCase):
             self.assertNotIn('owner_read_resident_first', job)
 
     def test_every_pair_differs_only_in_the_listed_backend_fields(self):
-        distributed = manual._reviewed_jobs(manual.two_tier_spec())
+        # The twin pins the full 72-cell source; the launch matrix drops the two
+        # cold cells, so the pairing is checked against the source it derives from.
+        distributed = manual.workflow_input.cloud_campaign.make_matrix(
+            {key: value for key, value in manual.TWO_TIER_SOURCE_SPEC.items()
+             if key != 'suite'})
         native = manual._reviewed_jobs(manual.native_twin_spec())
         probes = [job for job in distributed if 'live_io_queues' in job]
         self.assertEqual(len(probes), 4)
@@ -2634,7 +2723,7 @@ class NativeTwinCampaignTest(unittest.TestCase):
         admitted = manual.admit_planned_cap(
             manual.native_twin_spec(), 'z4m-highmem-16', value=self.budget(378.83))
         self.assertEqual(admitted['total_cents'], 49163)
-        for spent in (390.0, 400.0):
+        for spent in (382.76, 390.0, 400.0):
             with self.subTest(spent=spent), \
                     self.assertRaisesRegex(ValueError, 'campaign cap'):
                 manual.admit_planned_cap(manual.native_twin_spec(), 'z4m-highmem-16',
@@ -2729,7 +2818,7 @@ class NativeTwinCampaignTest(unittest.TestCase):
                                        surcharge_cents=250))
         self.assertEqual(list(root.iterdir()), [])
 
-    def test_wrapper_accepts_the_twin_past_the_combined_gate(self):
+    def test_wrapper_refuses_the_completed_twin_at_the_current_spend(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
         repo = Path(manual.__file__).resolve().parents[2]
@@ -2745,9 +2834,9 @@ class NativeTwinCampaignTest(unittest.TestCase):
             [sys.executable, str(repo / 'experiments/gcp-rdma/run-focused-gcp-campaign.py'),
              '--go', str(go)], capture_output=True, text=True, timeout=120)
         self.assertNotEqual(process.returncode, 0)
-        # The combined gate admitted the plan; the missing package stopped it.
-        self.assertNotIn('campaign cap', process.stderr)
-        self.assertTrue((root / 'out-control-log').is_dir())
+        # 382.76 + 96.68 + 16.12 = 495.56 exceeds the 495.00 watch stop, so the
+        # wrapper refuses before creating any output directory.
+        self.assertIn('campaign cap', process.stderr)
         self.assertNotIn('out', [path.name for path in root.iterdir() if path.is_dir()])
 
     def test_native_window_is_four_hours(self):

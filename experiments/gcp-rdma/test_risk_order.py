@@ -78,7 +78,9 @@ class RiskOrderTests(unittest.TestCase):
                          [('read-concurrent', 8), ('read-concurrent', 16),
                           ('read-many32', 8), ('read-many32', 16)])
         self.assertTrue(all(job['durability_tier'] == 'native' for job in probes))
-        self.assertEqual(by_id[order['case_ids'][4]]['cohort'], 'cold_os_cache')
+        after_probes = by_id[order['case_ids'][4]]
+        self.assertEqual((after_probes['profile'], after_probes['cohort']),
+                         ('write-concurrent', 'primary_rf1'))
 
     def test_nvmeof_path_preserves_canaries_and_group_order(self):
         for selection in risk_order.cloud_campaign.NVMEOF_PATH_SELECTIONS:
