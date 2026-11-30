@@ -1180,6 +1180,13 @@ class KernelStageTests(unittest.TestCase):
                   for c in driver.call_args_list]
         self.assertEqual(blocks, [('S2', 'S3', False), ('S4', 'S6', True)])
 
+    def test_the_driver_accepts_the_read_only_git_tree(self):
+        argv = rehearse_launch._staged_driver_argv(
+            image='image', engine='/e', work='/w', seal='/s1', tag='t',
+            inner=['python'], git_dirs=[], kernel=False)
+        self.assertIn('GIT_CONFIG_KEY_0=safe.directory', argv)
+        self.assertIn('GIT_CONFIG_VALUE_0=*', argv)
+
     def test_only_the_light_block_when_asked(self):
         code, run, driver = self.run_staged(self.staged_args(through='S3'))
         self.assertEqual(code, 0)

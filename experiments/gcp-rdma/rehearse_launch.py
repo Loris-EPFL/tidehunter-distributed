@@ -248,6 +248,11 @@ def driver_argv(*, image, engine, work, tag, inner, docker_socket, git_dirs=(),
             '--memory', NODE_MEMORY, '--memory-swap', NODE_MEMORY,
             '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', 'GIT_OPTIONAL_LOCKS=0',
+            # The read-only bind mounts are owned by the host user; the
+            # driver runs as root and git refuses them as dubious otherwise.
+            '-e', 'GIT_CONFIG_COUNT=1',
+            '-e', 'GIT_CONFIG_KEY_0=safe.directory',
+            '-e', 'GIT_CONFIG_VALUE_0=*',
             *mounts, image,
             '/opt/tidehunter-python/bin/python3', *inner]
 
@@ -2938,6 +2943,11 @@ def _staged_driver_argv(*, image, engine, work, seal, tag, inner, git_dirs,
             '--memory', memory, '--memory-swap', memory,
             '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', 'GIT_OPTIONAL_LOCKS=0',
+            # The read-only bind mounts are owned by the host user; the
+            # driver runs as root and git refuses them as dubious otherwise.
+            '-e', 'GIT_CONFIG_COUNT=1',
+            '-e', 'GIT_CONFIG_KEY_0=safe.directory',
+            '-e', 'GIT_CONFIG_VALUE_0=*',
             *mounts, image,
             '/opt/tidehunter-python/bin/python3', *inner]
 
