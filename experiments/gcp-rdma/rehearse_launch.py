@@ -1603,14 +1603,20 @@ def stage_s2(args, work, engine, seal, revision):
                                        'live NVMe-oF RDMA target was not rehearsed '
                                        'locally, TCP live proof used'),
               'backend_libfabric_gap': (
-                  'the five-owner cells run backend tidehunter_nvme_rdma: the '
-                  'kernel NVMe-oF RDMA data path with TCP control, not the OFI '
-                  'verbs backend (tidehunter_verbs_native). The sealed CI '
-                  'libfabric has no verbs provider (built --enable-only '
-                  '--enable-tcp --enable-rxm); it is used only by the fi_info '
-                  'image probe, which records -61 FI_ENODATA and the debug '
-                  'reason in its substitutions. The cloud probe uses the '
-                  "image's verbs-enabled libfabric (launch #2 passed on irdma).")}
+                  'the submitted five-owner campaign uses backend '
+                  'tidehunter_nvme_rdma (kernel NVMe-oF RDMA data path, TCP '
+                  'control), not the OFI verbs backend '
+                  '(tidehunter_verbs_native). The sealed CI libfabric has no '
+                  'verbs provider (built --enable-only --enable-tcp '
+                  '--enable-rxm); it is used only by the fi_info image probe, '
+                  'which records -61 FI_ENODATA and the debug reason in its '
+                  'substitutions. The cloud probe uses the image\'s '
+                  'verbs-enabled libfabric (launch #2 passed on irdma).'),
+              'backend_execution_gap': (
+                  'the rehearsal rewrites every reviewed live cell to '
+                  'tidehunter_nvme_tcp (rehearse_kv.prepare_cell), because '
+                  'nvmet-rdma creates its CM id in init_net; the RDMA data '
+                  'path is not exercised by the local cells')}
     path = work / 'S2' / 'pair-receipt.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
@@ -2529,6 +2535,7 @@ class KernelSession:
         self.interface = None
         self.cells = []
         self.spec = {}
+        self.backends = {}
         self.config = None
         self.closed = False
 
@@ -2559,6 +2566,17 @@ class KernelSession:
                  for case_id in order['case_ids']]
         if len(cells) != manual_campaign.TWO_TIER_CELLS:
             raise RehearsalError('the risk order does not cover the reviewed matrix')
+        reviewed = sorted({str(job.get('backend')) for job in jobs})
+        executed = sorted({str(cell.get('backend')) for cell in cells})
+        self.backends = {
+            'reviewed': reviewed, 'executed': executed,
+            'rdma_data_path_exercised': any(
+                'rdma' in backend for backend in executed),
+            'substitution': (
+                'nvmet-rdma creates its CM id in init_net, so the rehearsal '
+                'live route is the kernel TCP target; the reviewed '
+                'tidehunter_nvme_rdma data path is not exercised locally'),
+        }
         self.spec = spec
         return cells, order
 
@@ -2635,7 +2653,8 @@ class KernelSession:
             {'spec_matrix_sha256': manual_campaign.TWO_TIER_MATRIX_SHA256,
              'order_sha256': normalised_digest(order['case_ids']),
              'order': order['case_ids'],
-             'case_ids': [cell['case_id'] for cell in cells]},
+             'case_ids': [cell['case_id'] for cell in cells],
+             'backends': self.backends},
             indent=2, sort_keys=True) + '\n')
 
     def close(self):
@@ -2866,7 +2885,8 @@ def _kernel_stage(args, stage):
                     'order': [row['case_id'] for row in progress],
                     'store': str(session.store_dir),
                     'prefix': session.config['prefix'],
-                    'work': str(session.work)}
+                    'work': str(session.work),
+                    'backends': session.backends}
         if stage == 'S6':
             session = _KERNEL_SESSIONS.get('S5')
             if session is not None:

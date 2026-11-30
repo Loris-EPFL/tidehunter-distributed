@@ -1099,6 +1099,11 @@ class KernelStageTests(unittest.TestCase):
         first = by_id[order['case_ids'][0]]
         self.assertEqual(first.get('cohort'), 'cold_os_cache')
         self.assertEqual(first.get('nvmeof_route'), 'live')
+        # The reviewed campaign is RDMA; the rehearsal executes TCP and says so.
+        self.assertEqual(session.backends['reviewed'], ['tidehunter_nvme_rdma'])
+        self.assertEqual(session.backends['executed'], ['tidehunter_nvme_tcp'])
+        self.assertFalse(session.backends['rdma_data_path_exercised'])
+        self.assertIn('init_net', session.backends['substitution'])
 
     def store(self):
         import rehearse_store
