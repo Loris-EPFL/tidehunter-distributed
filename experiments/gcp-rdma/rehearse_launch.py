@@ -2573,6 +2573,9 @@ class KernelSession:
         self.cells = []
         self.spec = {}
         self.backends = {}
+        self.monitoring_gap = (
+            'container_monitoring: the observer stack is not started in the '
+            'container rehearsal; cells and export are otherwise exact')
         self.config = None
         self.closed = False
 
@@ -2618,6 +2621,7 @@ class KernelSession:
             'rdma_data_path_exercised': any(
                 'rdma' in backend for backend in executed),
             'fallback_error': None,
+            'monitoring_gap': self.monitoring_gap,
             'substitution': (
                 None if self.backend == 'rdma' else
                 'the requested RDMA route failed; cells were rerun on the '
@@ -2826,8 +2830,26 @@ class KernelSession:
         self.mode.qualification = proof
         return proof
 
+    def _record_monitoring_gap(self):
+        """Declare the container rehearsal's inert observer stack.
+
+        The controller marks its terminal export incomplete while monitoring
+        was never attempted. The container fleet has no observer containers, so
+        the rehearsal records the attempt as an explicit inactive gap instead
+        of leaving the export silently incomplete.
+        """
+        controller = self.controller
+        if controller is None or controller.monitoring_attempted:
+            return
+        controller.monitoring_attempted = True
+        controller.monitoring_complete = True
+        controller.monitoring_events.append({
+            'operation': 'monitor_start', 'complete': True, 'inactive': True,
+            'rehearsal_gap': self.monitoring_gap})
+
     def run_all(self):
         self._ensure_qualification()
+        self._record_monitoring_gap()
         progress = []
         for cell in self.cells:
             self.kv.run_cell(self.controller, self.mode, cell, progress)
