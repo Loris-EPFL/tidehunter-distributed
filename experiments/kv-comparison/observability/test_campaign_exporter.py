@@ -769,6 +769,24 @@ class CaseIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected a nonnegative count"):
             campaign.read_diagnostic_metrics(evidence, {})
 
+    def test_read_diagnostics_project_live_route_snapshots_before_their_bounds(self):
+        # The producer retains start/end boundary snapshots in profile.read_evidence.
+        # The reviewed 5-owner cell carries 170 route entries per snapshot, above the
+        # bounded list population, and the cloud admits 8 lanes per owner.
+        route = {"address": "198.18.0.15", "host_id": list(range(16)),
+                 "host_nqn": "nqn.2026-01.local.tidehunter:db-test-p00000004-host",
+                 "namespace_identity": {"block_size": 4096, "bytes": 67108864,
+                                        "controller": {"queue_count": 8}, "nsid": 1,
+                                        "nqn": "nqn.2026-01.local.tidehunter:db-test-sub"},
+                 "service": 4428, "transport": "rdma", "writer": None}
+        snapshot = {"live_nvmeof": {"routes": [route] * 170, "fences": [{"epoch": 1}] * 170},
+                    "deltas": {"live_nvmeof": {"completed_read_ops": 170}}}
+        evidence = read_diagnostics()
+        evidence["profile"]["read_evidence"] = {"start": snapshot, "end": snapshot}
+        text = campaign.read_diagnostic_metrics(evidence, {})
+        self.assertIn("kv_case_read_diagnostic_operations", text)
+        self.assertNotIn("198.18.0.15", text)
+
     def test_retired_read_retry_counters_remain_admissible_without_exporting_them(self):
         evidence = read_diagnostics()
         evidence["profile"]["counters"].update(
@@ -1001,7 +1019,7 @@ class CaseIdentityTests(unittest.TestCase):
         evidence["profile"]["read_evidence"] = {str(i): "x" * 1024 for i in range(100)}
         self.assertIn("kv_case_read_diagnostic_available", campaign.read_diagnostic_metrics(evidence, {}))
         evidence["profile"]["read_evidence"] = {str(i): "x" * 1024 for i in range(260)}
-        with self.assertRaisesRegex(ValueError, "exceeds 256KiB"):
+        with self.assertRaisesRegex(ValueError, "exceeds its bounded size"):
             campaign.read_diagnostic_metrics(evidence, {})
 
     def test_read_diagnostic_projects_raw_route_and_fence_lists(self):

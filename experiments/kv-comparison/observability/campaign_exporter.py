@@ -19,6 +19,11 @@ OWNER_SLICE_CGROUP = re.compile(r"/kvowners[0-9a-f]{24}\.slice/kvcloud-[A-Za-z0-
 
 MAX_SELECTION = 1024 * 1024
 MAX_CGROUP_FILE = 256 * 1024
+# Bound on the projected read-diagnostic payload. The raw start/end boundary snapshots
+# are projected out first: they carry the producer's live route/fence lists (bounded at
+# MAX_ROUTES = MAX_FENCES = 1024 per snapshot) and are retained in the artifact and in
+# read-evidence/read-evidence.json, never consumed by these metrics.
+MAX_READ_DIAGNOSTIC_BYTES = 256 * 1024
 # Match the admitted physical owner fleet layouts (pinned in tests).
 SEALED_OWNER_COUNTS = (1, 2, 4, 5)
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
@@ -1281,8 +1286,15 @@ def read_diagnostic_metrics(evidence, labels):
                 "unsupported_stages", "profile", "error"}
     if not isinstance(evidence, dict) or set(evidence) != required:
         raise ValueError("invalid read diagnostic artifact fields")
-    if len(json.dumps(evidence, allow_nan=False, separators=(",", ":")).encode()) > 256 * 1024:
-        raise ValueError("read diagnostic artifact exceeds 256KiB")
+    profile = evidence.get("profile")
+    if isinstance(profile, dict) and isinstance(profile.get("read_evidence"), dict):
+        snapshots = profile["read_evidence"]
+        if "start" in snapshots or "end" in snapshots:
+            evidence = dict(evidence)
+            evidence["profile"] = dict(profile)
+            evidence["profile"]["read_evidence"] = project_read_evidence(snapshots)
+    if len(json.dumps(evidence, allow_nan=False, separators=(",", ":")).encode()) > MAX_READ_DIAGNOSTIC_BYTES:
+        raise ValueError("read diagnostic artifact exceeds its bounded size")
 
     def bounded(value, depth=0):
         if depth > 10:

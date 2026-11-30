@@ -3938,10 +3938,14 @@ class Controller:
                 observed["write_profile_enabled"] = diagnostics["runtime_enabled"]
             diagnostics = receipt.get("read_diagnostics", {}).get("observed")
             if isinstance(diagnostics, dict):
+                import campaign_exporter
                 monitor_diagnostics = copy.deepcopy(diagnostics)
                 profile = monitor_diagnostics.get("profile")
                 if isinstance(profile, dict):
                     profile.pop("caller_correlation", None)
+                    if isinstance(profile.get("read_evidence"), dict):
+                        profile["read_evidence"] = campaign_exporter.project_read_evidence(
+                            profile["read_evidence"])
                 observed["read_diagnostics"] = monitor_diagnostics
                 observed["read_profile_enabled"] = diagnostics["runtime_enabled"]
             correlation_summaries = []
