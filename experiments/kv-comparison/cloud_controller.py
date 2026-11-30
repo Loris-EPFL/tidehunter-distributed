@@ -3938,10 +3938,14 @@ class Controller:
                 observed["write_profile_enabled"] = diagnostics["runtime_enabled"]
             diagnostics = receipt.get("read_diagnostics", {}).get("observed")
             if isinstance(diagnostics, dict):
+                import campaign_exporter
                 monitor_diagnostics = copy.deepcopy(diagnostics)
                 profile = monitor_diagnostics.get("profile")
                 if isinstance(profile, dict):
                     profile.pop("caller_correlation", None)
+                    if isinstance(profile.get("read_evidence"), dict):
+                        profile["read_evidence"] = campaign_exporter.project_read_evidence(
+                            profile["read_evidence"])
                 observed["read_diagnostics"] = monitor_diagnostics
                 observed["read_profile_enabled"] = diagnostics["runtime_enabled"]
             correlation_summaries = []
@@ -4290,7 +4294,10 @@ class Controller:
             raise SafetyError("owner admission lacks a valid database-scoped initiator identity") from exc
         expected_by_nqn = {owner["host_nqn"]: owner for owner in admitted.values()}
         expected_nqns = set(expected_by_nqn)
-        evidence = json.loads((cell / "result/measurement-read-evidence.json").read_text())
+        evidence_path = cell / "result/measurement-read-evidence.json"
+        if evidence_path.stat().st_size > cloud_campaign.MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES:
+            raise SafetyError("measurement read evidence exceeds bounded artifact size")
+        evidence = json.loads(evidence_path.read_text())
         live = (evidence.get("end") or {}).get("live_nvmeof") or {}
         routes = live.get("routes", [])
         if binary_seal is None:
