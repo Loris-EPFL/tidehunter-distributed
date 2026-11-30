@@ -15,6 +15,7 @@ torn down without touching a real systemd.
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -24,6 +25,14 @@ import time
 STATE = Path(os.environ.get('TIDEHUNTER_REHEARSAL_UNITS',
                             '/run/tidehunter-rehearsal-units'))
 LOCK = threading.Lock()
+# A transient unit publishes its record before `systemd-run` returns. A start
+# that publishes nothing within this bound is reported as a failure, never as a
+# successful submission.
+START_TIMEOUT = 10.0
+
+
+class UnitSetupError(Exception):
+    """A unit property cannot be applied, so the unit must report a failed start."""
 
 
 def _key(name):
@@ -100,6 +109,64 @@ def _limit(properties, key):
     return value
 
 
+def _attach_supervisor_log(name, stderr_path):
+    """Route the supervisor's stderr to the unit log so a failed start is readable."""
+    if stderr_path.startswith('file:'):
+        path = Path(stderr_path[len('file:'):])
+    else:
+        path = STATE / (_key(name) + '.log')
+        try:
+            STATE.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            print('systemd-run: cannot create the unit log directory: ' + str(error),
+                  file=sys.stderr)
+            return
+    try:
+        handle = open(path, 'ab')
+    except OSError as error:
+        print('systemd-run: cannot open the unit log: ' + str(error), file=sys.stderr)
+        return
+    os.dup2(handle.fileno(), 2)
+
+
+def _apply_limits(properties, resource):
+    """Apply the unit limits, and record the effective NOFILE limit.
+
+    The campaign proves the production LimitNOFILE, so a requested limit above
+    the hard limit fails the unit instead of silently lowering the limit.
+    """
+    requested = properties.get('LimitNOFILE')
+    if requested is not None:
+        limit = int(requested)
+        _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and limit > hard:
+            raise UnitSetupError('LimitNOFILE=' + str(limit)
+                                 + ' exceeds the hard limit ' + str(hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
+        properties['LimitNOFILE'] = str(limit)
+    if properties.get('LimitMEMLOCK') == 'infinity':
+        resource.setrlimit(resource.RLIMIT_MEMLOCK,
+                           (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+
+
+def _write_failure(name, properties, command, pid, error):
+    """Publish a failed unit record, so a start that failed never looks successful."""
+    text = type(error).__name__ + ': ' + str(error)
+    result = 'resources' if isinstance(error, UnitSetupError) else 'exit-code'
+    record = {'name': name, 'properties': properties, 'argv': command, 'pid': pid,
+              'started': time.time(), 'active': False, 'exit': None,
+              'finished': time.time(), 'failure': {'text': text, 'result': result}}
+    published = True
+    try:
+        _write(record)
+    except OSError as write_error:
+        published = False
+        print('systemd-run: cannot record the failed unit: ' + str(write_error),
+              file=sys.stderr)
+    print('systemd-run: unit ' + name + ' failed to start: ' + text, file=sys.stderr)
+    return published
+
+
 def run_unit(argv):
     properties, env, command, wait = _properties(argv)
     name = properties.get('__unit')
@@ -131,6 +198,8 @@ def run_unit(argv):
     read_fd, write_fd = os.pipe()
     pid = os.fork()
     if pid == 0:
+        process = None
+        submitted = False
         try:
             os.close(read_fd)
             os.setsid()
@@ -143,13 +212,9 @@ def run_unit(argv):
             os.dup2(devnull.fileno(), 0)
             os.dup2(stdout.fileno(), 1)
             os.dup2(stderr.fileno(), 2)
+            _attach_supervisor_log(name, stderr_path)
             import resource
-            if 'LimitNOFILE' in properties:
-                limit = int(properties['LimitNOFILE'])
-                resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
-            if properties.get('LimitMEMLOCK') == 'infinity':
-                resource.setrlimit(resource.RLIMIT_MEMLOCK,
-                                   (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+            _apply_limits(properties, resource)
             process = subprocess.Popen(command, cwd=cwd, env=child_env,
                                        stdin=subprocess.DEVNULL, stdout=stdout,
                                        stderr=stderr, start_new_session=True)
@@ -158,6 +223,7 @@ def run_unit(argv):
                     'pid': process.pid, 'started': time.time(), 'active': True,
                     'exit': None, 'finished': None, 'sampled': sampled})
             os.write(write_fd, b'1')
+            submitted = True
             os.close(write_fd)
             deadline = time.monotonic() + seconds if seconds > 0 else None
             while True:
@@ -181,27 +247,51 @@ def run_unit(argv):
             final.update(active=False, exit=code, finished=time.time(),
                          sampled=sampled)
             _write(final)
-        finally:
-            os._exit(0)
+        except BaseException as error:
+            # A start that failed must never be reported as a submitted unit.
+            failed = _write_failure(name, properties, command,
+                                    process.pid if process is not None else None,
+                                    error)
+            if not submitted and failed:
+                try:
+                    os.write(write_fd, b'0')
+                    os.close(write_fd)
+                except OSError:
+                    pass
+            os._exit(1)
+        os._exit(0)
     os.close(write_fd)
+    outcome = b''
     try:
-        started = os.read(read_fd, 1)
+        ready, _, _ = select.select([read_fd], [], [], START_TIMEOUT)
+        if ready:
+            outcome = os.read(read_fd, 1)
     finally:
         os.close(read_fd)
-    if started != b'1':
+    if outcome not in (b'1', b'0'):
+        print('systemd-run: unit ' + name + ' published no state within '
+              + str(START_TIMEOUT) + ' s', file=sys.stderr)
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
         return 1
-    # The supervisor was detached with setsid; the CLI must return as soon as
-    # the unit exists, exactly like `systemd-run` without `--wait`. Waiting for
-    # the supervisor here would hold the caller for the whole unit lifetime.
+    # b'0' is a created unit whose start failed: systemctl show reports the
+    # failure, exactly like a transient unit that fails after submission.
     if wait:
-        while True:
-            record = _read(name)
-            if record is None:
-                return 1
-            if record.get('active') is False or _stopped(name):
-                code = record.get('exit')
-                return int(code) if isinstance(code, int) else 1
-            time.sleep(0.05)
+        # `--wait` blocks for the unit and returns its own exit status; without
+        # it the CLI returns as soon as the unit exists, exactly like
+        # `systemd-run` without `--wait`.
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        record = _read(name)
+        if record is None:
+            return 1
+        code = record.get('exit')
+        return int(code) if isinstance(code, int) else 1
+    return 0
     return 0
 
 
@@ -259,35 +349,41 @@ def show(name, requested):
                   'IOReadBytes': '0', 'IOWriteBytes': '0',
                   'CPUQuotaPerSecUSec': '0', 'MemoryMax': 'infinity',
                   'LimitMEMLOCK': 'infinity',
-                  'LimitNOFILE': '524288', 'LimitNOFILESoft': '524288'}
+                  'LimitNOFILE': '524288', 'LimitNOFILESoft': '524288',
+                  'RehearsalFailure': ''}
         return values
     properties = record.get('properties', {})
     active = record.get('active')
     exit_code = record.get('exit')
+    failure = record.get('failure') or {}
     remain = properties.get('RemainAfterExit') in ('yes', 'true', '1')
     if active:
-        state, substate = 'active', 'running'
+        state, substate, result = 'active', 'running', 'success'
     elif _stopped(name):
-        state, substate = 'inactive', 'dead'
-    elif remain and exit_code == 0:
-        state, substate = 'active', 'exited'
-    elif exit_code == 0:
-        state, substate = 'inactive', 'dead'
-    else:
+        state, substate, result = 'inactive', 'dead', 'success'
+    elif failure:
         state, substate = 'failed', 'failed'
+        result = failure.get('result', 'exit-code')
+    elif remain and exit_code == 0:
+        state, substate, result = 'active', 'exited', 'success'
+    elif exit_code == 0:
+        state, substate, result = 'inactive', 'dead', 'success'
+    else:
+        state, substate, result = 'failed', 'failed', 'exit-code'
     quota = properties.get('CPUQuota', '')
     cpu_quota = str(int(float(quota.rstrip('%')) * 10000)) if quota.rstrip('%').replace('.', '', 1).isdigit() else '0'
     values = {'LoadState': 'loaded',
               'MainPID': str(record.get('pid') or 0) if active else '0',
               'ActiveState': state, 'SubState': substate,
-              'Result': 'success' if exit_code in (None, 0) else 'exit-code',
+              'Result': result,
               'ExecMainStatus': str(exit_code) if exit_code is not None else '0',
               'ControlGroup': '/system.slice/' + _key(name) + '.service',
               'CPUQuotaPerSecUSec': cpu_quota,
               'MemoryMax': properties.get('MemoryMax', 'infinity'),
               'LimitMEMLOCK': properties.get('LimitMEMLOCK', 'infinity'),
               'LimitNOFILE': _limit(properties, 'LimitNOFILE'),
-              'LimitNOFILESoft': _limit(properties, 'LimitNOFILE')}
+              'LimitNOFILESoft': _limit(properties, 'LimitNOFILE'),
+              'RehearsalFailure': failure.get('text', '')}
     values.update(_accounting(record))
     if requested:
         values = {key: values.get(key, '') for key in requested}

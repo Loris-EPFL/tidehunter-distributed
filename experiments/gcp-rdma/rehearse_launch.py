@@ -2494,26 +2494,15 @@ _KERNEL_SESSIONS = {}
 
 
 def _kernel_scope(tag, work):
-    """The kernel scope whose ports cover the RDMA live target surface."""
+    """The kernel scope with the production per-owner port mapping.
+
+    The owner's public target binds its own RDMA address; the commissioning
+    port is always TCP on 127.0.0.1. Each port id maps to exactly one
+    (address, service), so strict cleanup never sees two candidates for one
+    occupied port.
+    """
     import rehearse_kv
-
-    class KernelScope(rehearse_kv.Scope):
-        def ports(self):
-            values = []
-            for index, address in enumerate(self.addresses):
-                for addr in (address, '127.0.0.1'):
-                    values.append((1000 + 2 * index, addr, 4420 + 2 * index))
-                    values.append((1001 + 2 * index, addr, 4421 + 2 * index))
-            for address in self.addresses:
-                values.append((19001, address, 19420))
-            return tuple(values)
-
-    tag = rehearse_kv.sanitize_tag(tag)
-    return KernelScope(tag=tag, addresses=tuple(rehearse_kv.OWNER_ADDRESSES),
-                       container_prefix=rehearse_kv.CONTAINER_PREFIX + tag + '-',
-                       interface=('reh' + re.sub(r'[^a-z0-9]', '', tag))[:15],
-                       work=Path(work),
-                       image_root=Path(work) / 'images' / ('reh-' + tag))
+    return rehearse_kv.scope_for(tag, work)
 
 
 def _free_disk_bytes(path='/home'):
