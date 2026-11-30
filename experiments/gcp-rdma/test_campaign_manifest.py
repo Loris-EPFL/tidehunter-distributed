@@ -16,8 +16,8 @@ class ManifestBindings(unittest.TestCase):
         self.assertEqual(value['campaign']['id'], 'campaign-hybrid-sui-2026-11-25')
         self.assertEqual(value['owner']['decided_utc'], '2026-11-26')
         self.assertEqual(value['budget']['cap_usd'], 500.00)
-        self.assertEqual(value['budget']['spent_usd'], 371.63)
-        self.assertEqual(value['budget']['remaining_usd'], 128.37)
+        self.assertEqual(value['budget']['spent_usd'], 378.83)
+        self.assertEqual(value['budget']['remaining_usd'], 121.17)
         self.assertEqual(value['owner']['cap_usd'], value['budget']['cap_usd'])
         ceilings = {stage['id']: stage['ceiling_usd'] for stage in value['stages']}
         self.assertEqual(ceilings, {'stage1': 60.42, 'stage2': 72.50, 'stage3': 24.17})
