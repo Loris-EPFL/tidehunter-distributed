@@ -670,7 +670,7 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
     optional = {"diagnostics", "mode", "valkey_reproduction_profiles", "native_durability_cohort",
                 "shapes", "arms", "durability_tier", "tiers", "cohorts", "cache",
                 "cache_on_tiers", "client_shards", "oracle_presence", "legacy_case_ids",
-                "headline_repeats"}
+                "headline_repeats", "queue_cells"}
     if not required <= set(spec) or set(spec) - required - optional:
         raise ValueError("cloud matrix requires its explicit schema")
     if spec["schema_version"] != 1 or isinstance(spec["seed"], bool) or not isinstance(spec["seed"], int):
@@ -878,6 +878,8 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
     jobs = _assign_case_ids(jobs, legacy, tiers)
     if spec.get("headline_repeats") is not None:
         jobs.extend(_headline_repeats(jobs, spec["headline_repeats"]))
+    if spec.get("queue_cells") is not None:
+        jobs.extend(_queue_cells(jobs, spec["queue_cells"]))
     if len(jobs) > spec["max_cases"]:
         raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
     return jobs
@@ -923,6 +925,46 @@ def _headline_repeats(jobs, selector):
     return clones
 
 
+QUEUE_CELL_KEYS = frozenset(("profiles", "value_size", "concurrency", "tier", "io_queues"))
+
+
+def _queue_cells(jobs, selector):
+    """Append queue-width probes cloned from their r0 cells.
+
+    Each clone keeps every field of the matching r0 cell and changes only the
+    live NVMe-oF queue count and the case id suffix. The native twin has no
+    NVMe-oF queues, so it never mirrors these cells.
+    """
+    if not isinstance(selector, dict) or set(selector) != QUEUE_CELL_KEYS:
+        raise ValueError("queue_cells requires its exact schema")
+    profiles = selector["profiles"]
+    size, concurrency = selector["value_size"], selector["concurrency"]
+    tier, queues = selector["tier"], selector["io_queues"]
+    if (not isinstance(profiles, list) or not profiles or len(set(profiles)) != len(profiles)
+            or any(not isinstance(name, str) for name in profiles)
+            or type(size) is not int or type(concurrency) is not int
+            or tier not in DURABILITY_TIERS
+            or not isinstance(queues, list) or not queues or len(set(queues)) != len(queues)
+            or any(type(count) is not int or not 1 <= count <= 16 for count in queues)):
+        raise ValueError("queue_cells requires named profiles, a size, a concurrency, a tier and queue counts")
+    selected = [job for job in jobs if job["profile"] in profiles
+                and job["value_size"] == size and job["concurrency"] == concurrency
+                and job["repeat"] == 0 and job.get("durability_tier") == tier]
+    if ({job["profile"] for job in selected} != set(profiles)
+            or any(job["repeat"] != 0 for job in selected)
+            or any(job.get("live_io_queues") is not None for job in selected)
+            or len({(job["profile"], job["cohort"]) for job in selected}) != len(selected)):
+        raise ValueError("queue_cells must name distinct r0 cells at the selected tier")
+    by_profile = {job["profile"]: job for job in selected}
+    clones = []
+    for profile in profiles:
+        source = by_profile[profile]
+        for count in queues:
+            clones.append({**copy.deepcopy(source), "live_io_queues": count,
+                           "case_id": source["case_id"] + f"-q{count}"})
+    return clones
+
+
 # Native single-host twin of the five-owner two-tier matrix. Every reviewed
 # distributed cell becomes one native cell on one host with the same workload
 # fields. The durability mapping keeps the comparison fair: the distributed
@@ -959,6 +1001,10 @@ def native_twin_jobs(source_jobs, twin):
     pattern = re.compile(re.escape(source_prefix) + r"(\d{4})-[A-Za-z0-9_-]+$")
     jobs = []
     for job in source_jobs:
+        if job.get("live_io_queues") is not None:
+            # Queue-width probes need an NVMe-oF initiator; the one-host native
+            # twin has no live queues and never mirrors them.
+            continue
         if job["backend"] not in NVME_BACKENDS:
             raise ValueError("native twin derives from live NVMe-oF cells only")
         tier = job.get("durability_tier")

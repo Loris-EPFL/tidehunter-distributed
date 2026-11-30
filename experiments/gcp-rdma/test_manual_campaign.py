@@ -2282,17 +2282,17 @@ class FiveOwnerCampaignTest(unittest.TestCase):
             'nanodollars_per_host_hour': 3287109973,
             'ceiling_numer': 14500, 'ceiling_denom': 11834}}
 
-    def test_reviewed_two_tier_matrix_is_exactly_68_cells(self):
+    def test_reviewed_two_tier_matrix_is_exactly_72_cells(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(len(jobs), manual.TWO_TIER_CELLS)
         digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
                                  separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(digest, manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(len({job['case_id'] for job in jobs}), 68)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 72)
         self.assertTrue(all(job['case_id'].startswith('5o-') for job in jobs))
         self.assertEqual(Counter(job['durability_tier'] for job in jobs),
-                         {'synchronous': 34, 'native': 34})
-        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 68})
+                         {'synchronous': 34, 'native': 38})
+        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 72})
         for job in jobs:
             self.assertEqual(job['coordinator_cache_bytes'], 0)
             self.assertNotIn('value_cache_size', job)
@@ -2300,10 +2300,32 @@ class FiveOwnerCampaignTest(unittest.TestCase):
                       'synchronous-r0-legacy-presence', [job['case_id'] for job in jobs])
         self.assertEqual(len([job for job in jobs if job['profile'] == 'write-batch32']), 10)
         self.assertEqual(len([job for job in jobs if job['profile'] == 'cold-os-large']), 2)
+        probes = [job for job in jobs if 'live_io_queues' in job]
+        self.assertEqual(len(probes), 4)
+        self.assertEqual([(job['profile'], job['value_size'], job['concurrency'],
+                           job['durability_tier'], job['cohort'], job['live_io_queues'])
+                          for job in probes],
+                         [('read-concurrent', 8192, 16, 'native', 'primary_rf1', 8),
+                          ('read-concurrent', 8192, 16, 'native', 'primary_rf1', 16),
+                          ('read-many32', 8192, 16, 'native', 'primary_rf1', 8),
+                          ('read-many32', 8192, 16, 'native', 'primary_rf1', 16)])
+        for probe in probes:
+            source = next(job for job in jobs if job['repeat'] == 0
+                          and 'live_io_queues' not in job
+                          and (job['profile'], job['value_size'], job['concurrency'],
+                               job['durability_tier'], job['cohort'])
+                          == (probe['profile'], probe['value_size'], probe['concurrency'],
+                              probe['durability_tier'], probe['cohort']))
+            self.assertEqual(probe['case_id'],
+                             source['case_id'] + f"-q{probe['live_io_queues']}")
+            self.assertEqual({key: value for key, value in probe.items()
+                              if key not in ('case_id', 'live_io_queues')},
+                             {key: value for key, value in source.items()
+                              if key not in ('case_id', 'live_io_queues')})
 
     def test_headline_repeats_keep_every_r0_cell_byte_identical(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
-        r0 = [job for job in jobs if job['repeat'] == 0]
+        r0 = [job for job in jobs if job['repeat'] == 0 and 'live_io_queues' not in job]
         self.assertEqual(len(r0), 60)
         repeats = [job for job in jobs if job['repeat'] != 0]
         self.assertEqual(len(repeats), 8)
@@ -2362,26 +2384,26 @@ class FiveOwnerCampaignTest(unittest.TestCase):
 
     def test_dry_run_prints_the_reviewed_plan(self):
         plan = manual.dry_run()
-        self.assertEqual(plan['cells'], 68)
-        self.assertEqual(len(plan['ids']), 68)
+        self.assertEqual(plan['cells'], 72)
+        self.assertEqual(len(plan['ids']), 72)
         self.assertEqual(plan['ids'][0],
                          '5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0')
         self.assertEqual(plan['ids'][-1],
-                         '5o-0320-tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-native-r2')
+                         '5o-0286-tidehunter_nvme_rdma-8192-read-many32-primary_rf1-native-r0-q16')
         self.assertEqual(plan['reservation_hours'], 4)
         self.assertEqual(plan['reservation_seconds'], 14400)
         self.assertEqual(plan['compute_cents'], 7890)
         self.assertEqual(plan['ceiling_cents'], 9668)
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(plan['modeled_minutes'], 194.6)
-        self.assertEqual(plan['spare_minutes'], 45.4)
+        self.assertEqual(plan['modeled_minutes'], 203.4)
+        self.assertEqual(plan['spare_minutes'], 36.6)
         self.assertGreaterEqual(plan['spare_minutes'], manual.TWO_TIER_MARGIN_MINUTES)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(manual.main(['--dry-run']), 0)
         printed = output.getvalue()
-        self.assertIn('"cells": 68', printed)
+        self.assertIn('"cells": 72', printed)
         self.assertIn('"reservation_seconds": 14400', printed)
         self.assertIn('"ceiling_cents": 9668', printed)
 
@@ -2514,9 +2536,14 @@ class NativeTwinCampaignTest(unittest.TestCase):
     def test_every_pair_differs_only_in_the_listed_backend_fields(self):
         distributed = manual._reviewed_jobs(manual.two_tier_spec())
         native = manual._reviewed_jobs(manual.native_twin_spec())
-        self.assertEqual(len(distributed), len(native))
+        probes = [job for job in distributed if 'live_io_queues' in job]
+        self.assertEqual(len(probes), 4)
+        self.assertEqual(len(distributed), len(native) + len(probes))
         remaining = list(native)
         for source in distributed:
+            if 'live_io_queues' in source:
+                # No native counterpart carries an NVMe-oF initiator queue.
+                continue
             tier = source['durability_tier']
             durability = manual.workflow_input.cloud_campaign.NATIVE_TWIN_DURABILITY[tier]
             match = [job for job in remaining

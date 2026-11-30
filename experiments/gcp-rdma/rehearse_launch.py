@@ -6,7 +6,7 @@ chain the cloud uses:
 
     seal -> package admission -> manual_campaign.run -> Compute create
     -> guest fleet bootstrap -> pair + live NVMe-oF qualification
-    -> image receipt mint/admit -> gcp_runtime -> Controller.run (68 cells)
+    -> image receipt mint/admit -> gcp_runtime -> Controller.run (72 cells)
     -> terminal export -> fleet delete -> scoped kernel teardown
 
 Only the cloud boundary is faked: the GCE metadata identity and JSON API, the
@@ -341,7 +341,7 @@ def plan(args, revision):
             'confirm /sys/kernel/config/nvmet, /dev/nvme-fabrics and /dev/infiniband/rdma_cm',
         ],
         'fakes': ['GCE metadata + JSON API', 'IAM/CRM permissions', 'GCS object store'],
-        'expected_wall_time': '5-8 h (seal 20-40 min, pair/live 30-50 min, 68 cells)',
+        'expected_wall_time': '5-8 h (seal 20-40 min, pair/live 30-50 min, 72 cells)',
         'expected_resources': '20 CPUs, 24-31 GiB RAM, 60-100 GiB free disk, one rxe device',
     }
 
@@ -614,8 +614,8 @@ def inner(args):
     spec = manual_campaign.two_tier_spec()
     if json.loads((package_root / 'spec.json').read_text()) != spec:
         raise RehearsalError('sealed spec differs from the reviewed five-owner matrix')
-    if args.cells not in ('all', '60'):
-        raise RehearsalError('the launch rehearsal runs the full reviewed 60-cell matrix')
+    if args.cells not in ('all', '72'):
+        raise RehearsalError('the launch rehearsal runs the full reviewed 72-cell matrix')
     nvmet = local_nvmet()
     rehearsal = {'nvmet_srcversion': nvmet['nvmet_srcversion'],
                  'nvmet_build_id': nvmet['nvmet_build_id'],

@@ -100,15 +100,22 @@ REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_si
 # Five-owner pairing matrix. The 30 Tidehunter cells the old GCP matrix ran at
 # the synchronous tier, each repeated for the native tier, plus two extra
 # repeats of the four headline cells (8 KiB read-concurrent c16 and 8 KiB
-# write-concurrent c16, at both tiers): 68 cells in one four-hour window. The
+# write-concurrent c16, at both tiers), plus four native read cells that widen
+# the live NVMe-oF queues to 8 and 16: 72 cells in one four-hour window. The
 # r0 cells keep their exact ids and bytes. The coordinator read cache and the
 # value LRU stay disabled in every cell by owner decision. `legacy_case_ids`
 # keeps the old matrix numbers traceable; the digest below binds the exact cell
 # order, ids and fields.
-TWO_TIER_CELLS = 68
+TWO_TIER_CELLS = 72
 TWO_TIER_HEADLINE_REPEATS = {
     'profiles': ['read-concurrent', 'write-concurrent'], 'value_size': 8192,
     'concurrency': 16, 'repeats': [1, 2]}
+# The native tier carries the live NVMe-oF initiator, so the queue-width probes
+# run there. Only the queue count changes from the matching r0 cell; the native
+# twin has no live queues and never mirrors these four cells.
+TWO_TIER_QUEUE_CELLS = {
+    'profiles': ['read-concurrent', 'read-many32'], 'value_size': 8192,
+    'concurrency': 16, 'tier': 'native', 'io_queues': [8, 16]}
 TWO_TIER_WINDOW_HOURS = 4
 TWO_TIER_CELL_MINUTES = 2.2
 TWO_TIER_FLEET_MINUTES = 45
@@ -122,6 +129,7 @@ TWO_TIER_SPEC = {
     'offered_seconds': 8, 'case_deadline_seconds': 600,
     'hard_deadline_seconds': FLEET_SECONDS, 'export_reserve_seconds': 900,
     'headline_repeats': TWO_TIER_HEADLINE_REPEATS,
+    'queue_cells': TWO_TIER_QUEUE_CELLS,
     'tiers': ['synchronous', 'native'],
     'cohorts': ['primary_rf1', 'cold_os_cache'],
     'cache': ['off'],
@@ -162,18 +170,19 @@ TWO_TIER_SPEC = {
         },
     },
 }
-TWO_TIER_MATRIX_SHA256 = '928cbc5b46cbf74d3221db6a90444f081ee05985fa4b501d721945a69b76d39a'
+TWO_TIER_MATRIX_SHA256 = '86848ace4e11a260b57bdc69bde8628c708fcc4511c6713437393397e50a9f43'
 
-# Native single-host twin. The 68 distributed cells map one to one onto 68
-# native cells on one z4m-highmem-16 host: the same profile, operation mix,
-# value size, keys, seed, concurrency, warmup and measurement counts, offered
-# rate and window, repeat index, oracle rule and one client shard, with both
-# caches off. The only differences are the backend, the case-id prefix and the
-# durability arm. The distributed `native` tier acknowledges before its sync,
-# so its native twin runs `page_cache`; the distributed `synchronous` tier
-# persists once per covering group, so its twin runs
-# `value_wal_group_barrier`. Native runs in one process on one host, which is
-# the topology difference this campaign labels.
+# Native single-host twin. The 68 mirrorable distributed cells map one to one
+# onto 68 native cells on one z4m-highmem-16 host: the same profile, operation
+# mix, value size, keys, seed, concurrency, warmup and measurement counts,
+# offered rate and window, repeat index, oracle rule and one client shard, with
+# both caches off. The four queue-width probes (live NVMe-oF queues 8 and 16)
+# have no native counterpart and are not mirrored. The only differences are the
+# backend, the case-id prefix and the durability arm. The distributed `native`
+# tier acknowledges before its sync, so its native twin runs `page_cache`; the
+# distributed `synchronous` tier persists once per covering group, so its twin
+# runs `value_wal_group_barrier`. Native runs in one process on one host, which
+# is the topology difference this campaign labels.
 NATIVE_TWIN_CELLS = 68
 NATIVE_TWIN_WINDOW_HOURS = 4
 # Same reviewed per-cell workload model as the distributed cells. Native never
