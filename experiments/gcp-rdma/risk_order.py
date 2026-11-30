@@ -116,6 +116,13 @@ def generate_order(jobs):
 
     def priority(block):
         job = block[0]
+        if (job.get('live_io_queues') in (8, 16)
+                and job.get('durability_tier') == 'native'
+                and job.get('profile') in ('read-concurrent', 'read-many32')
+                and job.get('value_size') == 8192 and job.get('concurrency') == 16):
+            # The queue-width probes exercise the live initiator's widest rings,
+            # so they run before every other live storage risk.
+            return -1
         if job.get('nvmeof_route') == 'live' and job.get('cohort') == 'cold_os_cache':
             return 0
         if (job.get('nvmeof_route') == 'live' and job.get('cohort') == 'primary_rf1'

@@ -656,7 +656,10 @@ class LaunchPlanTests(unittest.TestCase):
     def test_plan_declares_the_five_owner_matrix(self):
         args = rehearse_launch.parse_args(['--dry-run'])
         document = rehearse_launch.plan(args, 'f' * 40)
-        self.assertEqual(document['spec']['cells'], 68)
+        self.assertEqual(document['spec']['cells'], 72)
+        self.assertEqual(document['spec']['matrix_sha256'],
+                         '86848ace4e11a260b57bdc69bde8628c708fcc4511c6713437393397e50a9f43')
+        self.assertEqual(document['spec']['modeled_minutes'], 203.4)
         self.assertEqual(document['fleet'], 6)
         self.assertTrue(document['root_steps'])
 
@@ -1117,8 +1120,18 @@ class KernelStageTests(unittest.TestCase):
                             and cell['nvmeof_route'] == 'live' for cell in cells))
         by_id = {job['case_id']: job for job in jobs}
         first = by_id[order['case_ids'][0]]
-        self.assertEqual(first.get('cohort'), 'cold_os_cache')
-        self.assertEqual(first.get('nvmeof_route'), 'live')
+        self.assertEqual((first.get('profile'), first.get('live_io_queues'),
+                          first.get('durability_tier')),
+                         ('read-concurrent', 8, 'native'))
+        probes = [by_id[case] for case in order['case_ids'][:4]]
+        self.assertEqual([(job['profile'], job['value_size'], job['concurrency'],
+                           job['live_io_queues']) for job in probes],
+                         [('read-concurrent', 8192, 16, 8),
+                          ('read-concurrent', 8192, 16, 16),
+                          ('read-many32', 8192, 16, 8),
+                          ('read-many32', 8192, 16, 16)])
+        cold = by_id[order['case_ids'][4]]
+        self.assertEqual(cold.get('cohort'), 'cold_os_cache')
         # The kernel session runs the reviewed RDMA cells unchanged, and the
         # evidence names both the requested and the executed backend.
         self.assertEqual(session.backends['reviewed'], ['tidehunter_nvme_rdma'])

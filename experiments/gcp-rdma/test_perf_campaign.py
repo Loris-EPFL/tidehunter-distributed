@@ -129,7 +129,7 @@ class PerfSpecTest(unittest.TestCase):
         two_tier = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
         self.assertEqual(manual.TWO_TIER_MATRIX_SHA256,
-                         '928cbc5b46cbf74d3221db6a90444f081ee05985fa4b501d721945a69b76d39a')
+                         '86848ace4e11a260b57bdc69bde8628c708fcc4511c6713437393397e50a9f43')
 
     def test_case_admission_requires_the_planned_client_lane_count(self):
         jobs = manual._reviewed_jobs(manual.perf_spec())
@@ -213,6 +213,12 @@ class PreparedAdmissionTest(unittest.TestCase):
             config = cloud.make_run_config(job, case_dir, options, 'a' * 40)
             emitted = config['backend']['options']
             actual = emitted['external_remote_config']
+            if job.get('live_io_queues') is not None:
+                # The queue-width probes pin only the io queue count; the
+                # engine default queue size and poll count stay reviewed.
+                self.assertEqual(actual['live_nvme']['queue_geometry'],
+                                 {'io_queues': job['live_io_queues'], 'queue_size': 128,
+                                  'poll_queues': 0}, job['case_id'])
             if job.get('perf_family'):
                 planned = cloud.perf_planned_knobs(job)
                 self.assertEqual(emitted['coordinator_read_cache_bytes'],
@@ -248,7 +254,7 @@ class PreparedAdmissionTest(unittest.TestCase):
             self.assertEqual(self._admit(manual.perf_spec(), Path(temporary)), CELLS)
 
     def test_every_five_owner_cell_is_prepared_and_admitted(self):
-        """The 68-cell matrix shares this prepare path and its default limits."""
+        """The 72-cell matrix shares this prepare path and its default limits."""
         with tempfile.TemporaryDirectory() as temporary:
             self.assertEqual(self._admit(manual.two_tier_spec(), Path(temporary)),
                              manual.TWO_TIER_CELLS)

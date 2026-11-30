@@ -36,7 +36,7 @@ stays marked non-runnable:
 
 ## Command
 
-`--dry-run` prints the plan, the 68-cell matrix digest and the intended root
+`--dry-run` prints the plan, the 72-cell matrix digest and the intended root
 steps without touching a kernel object:
 
 ```
@@ -69,7 +69,7 @@ The dry-run plan is still supported and prints the 68-cell native matrix
 
 The intended (KVM) live sequence remains: detached engine worktree, tracked
 seal at that commit, fake metadata/control plane, six isolated guests, real
-`manual_campaign.run` through the 68-cell matrix, export, fleet delete and
+`manual_campaign.run` through the 72-cell matrix, export, fleet delete and
 scoped teardown.
 
 ## Staged, resumable plan
@@ -172,7 +172,7 @@ in the ordered run; `--only S3` was run separately to exercise the bootstrap.
 | Live qualification | `gcp_live_qualification.run` for rdma and tcp at `native` and `synchronous` | real kernel nvmet target and nvme initiator over rxe/tcp; real counters from `/sys/class/infiniband/rxe0` and `/sys/class/net/<dummy>`; real TLS capsule, owner receipt, crash recovery, fence and member transition |
 | Receipt | `_admit_live_pair`, `gcp_image_receipt.make_receipt`, `gcp_image.admit_image`, `admit_nvme_transports`, `admit_abi` | real, with the `rehearsal` qualification profile: every reproducible `validate_pair` check remains; the declared gaps are exact and the receipt can never qualify a cloud image |
 | Runtime | `_fleet_runtime`, `gcp_runtime.build_runtime_config`, `validate_runtime`, `serve`, `worker-ready` | real; the runtime carries the rehearsal nvmet identity |
-| Campaign | `_suite`, `RemoteMailbox`, `gcp_runtime.execute_campaign`, `cloud_controller.Controller.run`, `_headroom` | real 68-cell matrix on five owners; the controller's transient units run through the local supervisor shim |
+| Campaign | `_suite`, `RemoteMailbox`, `gcp_runtime.execute_campaign`, `cloud_controller.Controller.run`, `_headroom` | real 72-cell matrix on five owners; the controller's transient units run through the local supervisor shim |
 | Uploads/export | `Controller.checkpoint_case`, `Controller.export`, `_terminal_export`, `_collect` | real GCS JSON API path into the local store; exported tree lands in `output/` |
 | Deletion | `manual_campaign._cleanup`, `Compute.cleanup`, `_cleanup_live_capsules` | real; fake instance/disk/policy delete stops the containers and proves absence |
 | Teardown | `rehearse_kv.cleanup_plan`/`apply_cleanup`/`teardown_report` | scoped nvmet ports 1000-1009 and 19001, linked subsystems and hosts, containers, dummy link and rxe device; `teardown.json.empty` must be true |
@@ -345,7 +345,7 @@ The driver does the rest as root inside its own container: dummy link, /32s,
 | Seal (clean Cargo cache) | 20-40 min |
 | Six guest preparations + reciprocal pair + live rdma/tcp at two tiers | 30-50 min |
 | Headroom probe (135 controllers, five owners) | 5-10 min |
-| 68 cells | 2.2 min/cell modelled = 149.6 min; expect 3-5 h over soft-RoCE |
+| 72 cells | 2.2 min/cell modelled = 158.4 min; expect 3-5 h over soft-RoCE |
 | Export and teardown | 10-20 min |
 | **Five-owner total** | **5-8 h** |
 | **Native twin total** | **3-5 h** (194.6 min modelled, one host) |
@@ -410,7 +410,7 @@ Non-reproduced behaviours, explicitly listed:
 - Six VMs' independent memory/CPU budgets; the single host runs all roles.
 - The TCP live qualification is recorded under
   `qualification/rehearsal-live-tcp/` and is deliberately excluded from
-  `live_nvmeof`, because the reviewed 68-cell spec selects RDMA only and
+  `live_nvmeof`, because the reviewed 72-cell spec selects RDMA only and
   `_admit_live_pair` requires the receipt to name exactly the selected
   transports.
 
@@ -428,7 +428,7 @@ Non-reproduced behaviours, explicitly listed:
 - the unset-env cloud URLs and the refusal of a public rehearsal endpoint;
 - the exact rehearsal annotation and its refusal when tampered;
 - the systemd shim's exit, NOFILE, stop, runtime bound and poweroff refusal;
-- the 68-cell plan and the teardown scope for all ports and both transports.
+- the 72-cell plan and the teardown scope for all ports and both transports.
 
 `test_rehearse_guest`, `test_rehearse_store`, `test_gcp_live_qualification`,
 `test_runtime`, `test_gcp_lifecycle` and `test_manual_campaign` still pass.
