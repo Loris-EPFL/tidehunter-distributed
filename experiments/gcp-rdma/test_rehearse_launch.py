@@ -251,6 +251,27 @@ class SystemdShimTests(unittest.TestCase):
         values = self.show('probe', 'ActiveState,SubState')
         self.assertEqual(values['ActiveState'], 'inactive')
 
+    def test_unraisable_nofile_records_a_failed_unit(self):
+        # The campaign proves the production LimitNOFILE, so the shim must fail
+        # the unit loudly instead of silently lowering the requested limit.
+        result = subprocess.run(
+            ['/bin/sh', '-c', 'ulimit -Sn 1024; ulimit -Hn 8192; exec "$@"', 'sh',
+             str(self.directory / 'systemd-run'), '--unit=limited',
+             '--property=LimitNOFILE=524288', '--', '/bin/true'],
+            text=True, capture_output=True, env=self.environment, timeout=30)
+        # A created unit that fails at start is submitted, like real systemd.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        values = self.show(
+            'limited', 'ActiveState,SubState,Result,MainPID,RehearsalFailure')
+        self.assertEqual(values['ActiveState'], 'failed')
+        self.assertEqual(values['SubState'], 'failed')
+        self.assertEqual(values['Result'], 'resources')
+        self.assertEqual(values['MainPID'], '0')
+        self.assertIn('LimitNOFILE=524288 exceeds the hard limit 8192',
+                      values['RehearsalFailure'])
+        log = (self.directory / 'state' / 'limited.log').read_text()
+        self.assertIn('LimitNOFILE=524288 exceeds the hard limit 8192', log)
+
     def test_runtime_bound_kills_unit(self):
         result = subprocess.run(
             [str(self.directory / 'systemd-run'), '--unit=bounded',
