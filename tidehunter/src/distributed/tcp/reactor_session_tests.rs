@@ -409,3 +409,60 @@ impl Client {
         self.reactor.control = None;
     }
 }
+
+#[test]
+fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
+    // Adoption and checkpoint position are independent at the owner, so the
+    // session must not let an adoption request hold a dispatch slot ahead of a
+    // checkpoint. The lane merge is that rule: controls first, one adoption per
+    // sweep while a control waits, the whole lane when none waits.
+    let adoption = |id| {
+        (
+            id,
+            Request::AdoptLiveExtent {
+                epoch: 1,
+                token: [1; 16],
+                through: 4096,
+                close: false,
+                lease_next: false,
+            },
+        )
+    };
+    let mut controls: std::collections::VecDeque<(u64, Request)> =
+        std::collections::VecDeque::from([(
+            9_u64,
+            Request::CheckpointPosition {
+                authority_epoch: 1,
+                epoch: 1,
+                through: 4096,
+            },
+        )]);
+    let mut adoptions: std::collections::VecDeque<(u64, Request)> =
+        std::collections::VecDeque::from([adoption(1), adoption(2)]);
+    merge_adoption_lane(&mut controls, &mut adoptions);
+    let order: Vec<u64> = controls.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        order,
+        vec![9, 1],
+        "the checkpoint dispatches before the adoption, and exactly one adoption follows"
+    );
+    assert_eq!(
+        adoptions.len(),
+        1,
+        "the rest of the lane waits for the next sweep"
+    );
+    // Next sweep, both merged requests dispatched: with no control waiting, the
+    // whole lane is offered.
+    controls.clear();
+    merge_adoption_lane(&mut controls, &mut adoptions);
+    assert_eq!(
+        controls.len(),
+        1,
+        "an idle control queue drains the rest of the lane"
+    );
+    assert!(adoptions.is_empty(), "the lane is empty after the drain");
+    // An empty lane adds nothing, so a quiet session still parks.
+    controls.clear();
+    merge_adoption_lane(&mut controls, &mut adoptions);
+    assert!(controls.is_empty(), "an empty lane queues no work");
+}

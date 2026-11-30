@@ -177,11 +177,73 @@ def wait_gate(store, prefix, identity, deadline):
                 or hashlib.sha256(script.encode()).hexdigest() != gate.get('sha256')):
             raise ValueError('gate checksum mismatch')
         # The real gate verifies the identity, reads this script's object and
-        # executes it. Its body must be the bootstrap that starts the worker.
-        if 'gate.json' not in script or 'exec' not in script:
+        # executes it. Its body must be the bootstrap that starts the worker:
+        # the production fleet startup script embeds its bootstrap here, while
+        # the synthetic solo stage still fetches its gate object by name.
+        if 'exec' not in script or not ('gate.json' in script
+                                        or 'TIDEHUNTER_BOOTSTRAP' in script):
             raise ValueError('gate script does not release the bootstrap')
         return gate
     raise TimeoutError('gate was not released before the deadline')
+
+
+def unpack_package(store, identity, root):
+    """Fetch and unpack the sealed package before any runtime exists.
+
+    The fleet bootstrap waits for `package.json`, qualifies, and only then
+    waits for `runtime.json`; the package half must stand alone.
+    """
+    prefix = 'runs/' + identity['run_id'] + '/'
+    package = json.loads(fetch(store, prefix + 'package.json', limit=4 * 1024 * 1024))
+    if (package.get('run_id') not in (None, identity['run_id'])
+            or package.get('source_sha256') not in (None, identity['source_sha256'])
+            or package.get('object_key') != prefix + 'package.tar'):
+        raise ValueError('package binding mismatch')
+    raw = fetch(store, package['object_key'], package['generation'])
+    if hashlib.sha256(raw).hexdigest() != package['sha256']:
+        raise ValueError('package checksum mismatch')
+    target = root / 'package'
+    if target.exists():
+        raise ValueError('package target already exists')
+    target.mkdir(mode=0o700)
+    archive = root / 'package.tar'
+    archive.write_bytes(raw)
+    del raw
+    with tarfile.open(archive, 'r:gz') as tar:
+        names, size = set(), 0
+        for member in tar:
+            path = Path(member.name)
+            size += member.size
+            if (path.is_absolute() or '..' in path.parts or not member.isfile()
+                    or member.name in names or size > MAX_PACKAGE or len(names) >= 20000):
+                raise ValueError('unsafe package archive')
+            names.add(member.name)
+            destination = target.joinpath(*path.parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as source, destination.open('xb') as output:
+                shutil.copyfileobj(source, output)
+            destination.chmod(0o755 if member.mode & 0o111 else 0o644)
+    if hashlib.sha256((target / 'source.zip').read_bytes()).hexdigest() != identity['source_sha256']:
+        raise ValueError('source snapshot checksum mismatch')
+    with zipfile.ZipFile(target / 'source.zip') as source:
+        entries = source.infolist()
+        if len(entries) > 20000 or sum(entry.file_size for entry in entries) > MAX_SOURCE:
+            raise ValueError('source archive exceeds bound')
+        names = set()
+        for entry in entries:
+            path = Path(entry.filename)
+            if (path.is_absolute() or '..' in path.parts or entry.filename in names
+                    or entry.file_size > 16 * 1024 * 1024):
+                raise ValueError('unsafe source entry')
+            names.add(entry.filename)
+            installed = (target / 'source').joinpath(*path.parts).read_bytes()
+            if hashlib.sha256(source.read(entry)).digest() != hashlib.sha256(installed).digest():
+                raise ValueError('installed source differs from admitted snapshot')
+        actual = {path.relative_to(target / 'source').as_posix()
+                  for path in (target / 'source').rglob('*') if not path.is_dir()}
+        if actual != names:
+            raise ValueError('source inventory mismatch')
+    return package
 
 
 def install_package(store, identity, root):

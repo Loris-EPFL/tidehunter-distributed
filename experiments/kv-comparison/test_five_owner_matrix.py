@@ -107,6 +107,116 @@ class CellDimensionTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 campaign.make_matrix(spec(**overrides))
 
+    def test_headline_repeats_append_without_moving_the_r0_cells(self):
+        base = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                         cohorts=["primary_rf1", "cold_os_cache"]))
+        selector = {"profiles": ["read-concurrent", "write-concurrent"],
+                    "value_size": 8192, "concurrency": 16, "repeats": [1, 2]}
+        jobs = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                         cohorts=["primary_rf1", "cold_os_cache"],
+                                         headline_repeats=selector))
+        self.assertEqual(len(base), 60)
+        self.assertEqual(len(jobs), 68)
+        self.assertEqual(jobs[:60], base)
+        self.assertEqual({job["repeat"] for job in jobs[60:]}, {1, 2})
+        self.assertEqual(len({job["case_id"] for job in jobs}), 68)
+        for job in jobs[60:]:
+            source = next(other for other in base
+                          if other["profile"] == job["profile"]
+                          and other["value_size"] == job["value_size"]
+                          and other["durability_tier"] == job["durability_tier"])
+            self.assertEqual(job["case_id"],
+                             source["case_id"].replace("-r0", f"-r{job['repeat']}", 1))
+
+    def test_queue_cells_clone_their_r0_cells(self):
+        base = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                         cohorts=["primary_rf1", "cold_os_cache"]))
+        selector = {"profiles": ["read-concurrent", "read-many32"],
+                    "value_size": 8192, "concurrency": 16,
+                    "tier": "native", "io_queues": [8, 16]}
+        jobs = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                         cohorts=["primary_rf1", "cold_os_cache"],
+                                         queue_cells=selector))
+        self.assertEqual(len(jobs), 64)
+        self.assertEqual(jobs[:60], base)
+        probes = jobs[60:]
+        self.assertEqual([job["live_io_queues"] for job in probes], [8, 16, 8, 16])
+        self.assertEqual([job["profile"] for job in probes],
+                         ["read-concurrent", "read-concurrent",
+                          "read-many32", "read-many32"])
+        for job in probes:
+            source = next(other for other in base
+                          if other["profile"] == job["profile"]
+                          and other["value_size"] == job["value_size"]
+                          and other["concurrency"] == job["concurrency"]
+                          and other["durability_tier"] == job["durability_tier"])
+            self.assertEqual(source["case_id"] + f"-q{job['live_io_queues']}",
+                             job["case_id"])
+            self.assertEqual({key: value for key, value in job.items()
+                              if key not in ("case_id", "live_io_queues")},
+                             {key: value for key, value in source.items()
+                              if key not in ("case_id", "live_io_queues")})
+
+    def test_queue_cells_require_reviewed_r0_selection(self):
+        cases = (
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "tier": "native", "io_queues": [0]},
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "tier": "native", "io_queues": [17]},
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "tier": "native", "io_queues": [8, 8]},
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "tier": "durable", "io_queues": [8]},
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "tier": "native"},
+        )
+        for selector in cases:
+            with self.subTest(selector=selector), self.assertRaises(ValueError):
+                campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                          cohorts=["primary_rf1", "cold_os_cache"],
+                                          queue_cells=selector))
+
+    def test_native_twin_never_mirrors_the_queue_cells(self):
+        selector = {"profiles": ["read-concurrent", "read-many32"],
+                    "value_size": 8192, "concurrency": 16,
+                    "tier": "native", "io_queues": [8, 16]}
+        source = campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                           cohorts=["primary_rf1", "cold_os_cache"],
+                                           queue_cells=selector))
+        twin = campaign.native_twin_jobs(source, {
+            "source_spec": {"legacy_case_ids": {"prefix": ""}},
+            "durability": campaign.NATIVE_TWIN_DURABILITY,
+            "case_labels": campaign.NATIVE_TWIN_CASE_LABELS,
+            "case_prefix": campaign.NATIVE_TWIN_CASE_PREFIX,
+            "native_wal_geometry": campaign.NATIVE_TWIN_WAL_GEOMETRY})
+        self.assertEqual(len(twin), len(source) - 4)
+        self.assertFalse(any("live_io_queues" in job for job in twin))
+        self.assertFalse(any(job["case_id"].endswith(("-q8", "-q16")) for job in twin))
+
+    def test_headline_repeats_require_an_exact_r0_selection(self):
+        cases = (
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "repeats": [0]},
+            {"profiles": ["unknown"], "value_size": 8192,
+             "concurrency": 16, "repeats": [1]},
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16, "repeats": [1, 1]},
+            {"profiles": ["read-concurrent"], "value_size": 8192,
+             "concurrency": 16},
+        )
+        for selector in cases:
+            with self.subTest(selector=selector), self.assertRaises(ValueError):
+                campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                          cohorts=["primary_rf1", "cold_os_cache"],
+                                          headline_repeats=selector))
+        with self.assertRaises(ValueError):
+            campaign.make_matrix(spec(tiers=["synchronous", "native"],
+                                      cohorts=["primary_rf1", "cold_os_cache"],
+                                      max_cases=63,
+                                      headline_repeats={"profiles": ["read-concurrent"],
+                                                        "value_size": 8192,
+                                                        "concurrency": 16, "repeats": [1, 2]}))
+
     def test_legacy_presence_is_labelled_in_the_case_id(self):
         jobs = campaign.make_matrix(spec(tiers=["synchronous"], cohorts=["primary_rf1", "cold_os_cache"],
                                          oracle_presence="legacy"))

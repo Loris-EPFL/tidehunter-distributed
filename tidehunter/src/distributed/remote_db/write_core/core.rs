@@ -12,6 +12,7 @@ use super::inflight::InFlight;
 use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::key_shape::KeyShape;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
@@ -221,6 +222,11 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub durable_cut: OnceLock<super::super::durable_cut::DurableCut>,
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
+    /// Evidence counters for the publisher-lock stall split and the readable
+    /// wait, registered once on `live_metrics` so both the evidence JSON and
+    /// the Prometheus forwarder carry them. Inert when no registry was given.
+    pub(super) stall_counters:
+        Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>>,
     #[cfg(test)]
     pub test_hooks: Mutex<TestHooks>,
     owner_controls: Vec<(u32, ControlHandle)>,
@@ -248,6 +254,12 @@ impl WriteCore {
             .zip(&open.config.endpoints)
             .map(|(worker, endpoint)| (endpoint.partition, worker.control_handle()))
             .collect();
+        // Evidence-only registration; a refused producer leaves the counters
+        // absent and never fails the open.
+        let stall_counters = open
+            .live_metrics
+            .as_ref()
+            .and_then(|metrics| metrics.register().ok());
         Arc::new(Self {
             config: open.config,
             shape: open.shape,
@@ -279,6 +291,7 @@ impl WriteCore {
             durable_cut: OnceLock::new(),
             live_pool: open.live_pool,
             live_metrics: open.live_metrics,
+            stall_counters,
             #[cfg(test)]
             test_hooks: Mutex::new(TestHooks::default()),
             sequencer: Sequencer::new(capacity),
@@ -380,7 +393,8 @@ impl WriteCore {
     /// overhead and the separately reported index. Publisher, in-flight and key
     /// shards are locked one at a time.
     pub(in crate::distributed::remote_db) fn metadata_history_bytes(&self) -> usize {
-        let publisher = Self::publisher_resident_bytes(&self.publisher.lock());
+        let publisher =
+            Self::publisher_resident_bytes(&self.publisher_lock(PublisherLockClass::Other));
         publisher + self.in_flight.resident_bytes() + self.dependencies.resident_bytes()
     }
 
@@ -507,12 +521,11 @@ impl WriteCore {
         next: u64,
         deadline: std::time::Instant,
     ) -> Result<(), LocalDbError> {
-        let mut publisher = self.publisher.lock();
+        let (mut publisher, mut charge) = self.publisher_lock_parking(PublisherLockClass::Other);
         while publisher.published_next < next {
             self.ensure_healthy()?;
-            if self
-                .floor_changed
-                .wait_until(&mut publisher, deadline)
+            if charge
+                .wait_until(&mut publisher, &self.floor_changed, deadline)
                 .timed_out()
                 && publisher.published_next < next
             {
@@ -543,14 +556,23 @@ impl WriteCore {
             return Ok(version);
         }
         #[cfg(test)]
-        if self.publisher.lock().published_next <= version.sequence {
+        if self
+            .publisher_lock(PublisherLockClass::Other)
+            .published_next
+            <= version.sequence
+        {
             // The same signal a drain sends before it waits for the prefix.
             let entered = self.test_hooks.lock().drain_wait_entered.take();
             if let Some(entered) = entered {
                 let _ = entered.try_send(());
             }
         }
-        self.wait_floor_covers(version.sequence + 1, deadline)
+        let started = std::time::Instant::now();
+        let result = self.wait_floor_covers(version.sequence + 1, deadline);
+        if let Some(counters) = &self.stall_counters {
+            counters.record_wait_readable(super::super::elapsed(started));
+        }
+        result
             .map(|()| version)
             .map_err(|error| LocalDbError::unknown(version, error))
     }
@@ -632,7 +654,7 @@ impl WriteCore {
         {
             // Pair the failure wake with the floor waiter's predicate mutex,
             // so failure between its health check and wait cannot be lost.
-            let _publisher = self.publisher.lock();
+            let _publisher = self.publisher_lock(PublisherLockClass::Other);
             self.floor_changed.notify_all();
         }
         for (_, owner) in &self.owner_controls {
@@ -680,11 +702,15 @@ impl WriteCore {
             return self.sequencer.resolution(version.sequence) == Some(Resolution::Published);
         }
         version.sequence < self.sequencer.reuse_next()
-            && version.sequence < self.publisher.lock().published_next
+            && version.sequence
+                < self
+                    .publisher_lock(PublisherLockClass::Other)
+                    .published_next
     }
 
     pub(in crate::distributed::remote_db) fn published_next(&self) -> u64 {
-        self.publisher.lock().published_next
+        self.publisher_lock(PublisherLockClass::Other)
+            .published_next
     }
 
     /// Allocated generations whose slot has not yet returned to the ring.
@@ -728,7 +754,7 @@ impl WriteCore {
     /// unresolved predecessor. The publisher lock orders this observation
     /// after the view install of the same publication pass.
     pub(in crate::distributed::remote_db) fn publication_settled(&self, sequence: u64) -> bool {
-        let publisher = self.publisher.lock();
+        let publisher = self.publisher_lock(PublisherLockClass::Other);
         self.sequencer.resolved(sequence)
             || (self.sequencer.resolution(sequence) == Some(Resolution::Durable)
                 && publisher

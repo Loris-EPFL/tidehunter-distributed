@@ -375,7 +375,10 @@ struct AdoptionRound {
 }
 
 const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-const ADOPTION_ROUND_FRAMES: usize = 32;
+/// Frames one adoption round validates and publishes. The coordinator coalesces
+/// one request per this many frames too, so one round usually answers one
+/// request.
+pub(crate) const ADOPTION_ROUND_FRAMES: usize = 32;
 const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
 const ADOPTION_PARALLEL_BYTES: u64 = 256 * 1024;
 
@@ -588,6 +591,9 @@ pub(crate) struct LiveTestAdoption {
     pub validate_worker_ns: u64,
     pub validate_wall_ns: u64,
     pub publish_state_ns: u64,
+    /// State-lock acquisitions of the publish phase. The contiguous validated
+    /// prefix publishes under one acquisition per round.
+    pub publish_locks: u64,
 }
 
 #[cfg(test)]
@@ -1823,92 +1829,116 @@ impl PartitionLog {
                 let _ = (first_ns, second_ns);
                 #[cfg(test)]
                 self.pause_live_at(LivePausePoint::ValidatedBeforePublish);
+                #[cfg(feature = "test-utils")]
+                {
+                    let validated_frames = prepared
+                        .iter()
+                        .filter(|frame| frame.as_ref().is_some_and(|frame| frame.validated.is_ok()))
+                        .count();
+                    self.test_adoption_pause(cursor, through, validated_frames);
+                }
                 let mut pressure = None;
                 let mut incomplete_summary = None;
                 #[cfg(test)]
                 let frames_before = profile.frames;
-                let mut adopted_end = cursor;
+                #[cfg(test)]
+                let publish_started = Instant::now();
+                // Publish the whole contiguous validated prefix under ONE state
+                // acquisition. Only the bytes above ran without it; a frame
+                // past the first validation failure was never prepared, so the
+                // adopted cursor stops at the last validated frame and the next
+                // round retries the rest. Identity, cursor and lifecycle are
+                // rechecked here, after the unlocked work, under that lock.
+                let mut state = self.state.lock();
+                #[cfg(test)]
+                {
+                    state.live_test_diagnostics.adoption.publish_locks += 1;
+                }
+                if let Some(summary) =
+                    Self::adoption_status(&state, token, through, close, opportunistic.as_ref())?
+                {
+                    adoption_round_span.end_at(summary.adopted_end);
+                    return Ok(summary);
+                }
+                let cursor_now = state
+                    .open_live_extent
+                    .as_ref()
+                    .ok_or(StorageError::Poisoned)?
+                    .adoption
+                    .adopted_end;
+                if cursor_now != cursor {
+                    // A concurrent control moved the cursor after the unlocked
+                    // validation. Discard the stale prefix; the next round
+                    // replans from the real cursor.
+                    drop(state);
+                    adoption_round_span.end_at(cursor_now);
+                    continue 'rounds;
+                }
+                let mut open = state
+                    .open_live_extent
+                    .take()
+                    .ok_or(StorageError::Poisoned)?;
+                let mut failure = None;
                 for PreparedLiveFrame {
                     start,
                     len,
                     validated,
                 } in prepared.into_iter().flatten()
                 {
-                    let mut state = self.state.lock();
-                    #[cfg(test)]
-                    let publish_started = Instant::now();
-                    if let Some(summary) = Self::adoption_status(
-                        &state,
-                        token,
-                        through,
-                        close,
-                        opportunistic.as_ref(),
-                    )? {
-                        adoption_round_span.end_at(summary.adopted_end);
-                        return Ok(summary);
-                    }
-                    let open = state
-                        .open_live_extent
-                        .as_ref()
-                        .ok_or(StorageError::Poisoned)?;
-                    if open.adoption.adopted_end != start {
-                        adoption_round_span.end_at(open.adoption.adopted_end);
-                        continue 'rounds;
-                    }
-                    let mut open = state
-                        .open_live_extent
-                        .take()
-                        .ok_or(StorageError::Poisoned)?;
                     let result = validated.and_then(|validated| {
                         self.publish_adoption_frame(&mut state, &mut open, start, len, validated)
                     });
-                    let cursor = open.adoption.adopted_end;
-                    adopted_end = cursor;
-                    adoption_round_span.set_end_a(cursor);
-                    let summary = open.adoption.clone();
-                    state.open_live_extent = Some(open);
+                    adoption_round_span.set_end_a(open.adoption.adopted_end);
                     #[cfg(test)]
-                    {
+                    if matches!(result, Ok(LiveFrameStep::Adopted)) {
                         let diagnostics = &mut state.live_test_diagnostics.adoption;
-                        diagnostics.publish_state_ns += duration_ns(publish_started.elapsed());
-                        if matches!(result, Ok(LiveFrameStep::Adopted)) {
-                            diagnostics.frames += 1;
-                            diagnostics.bytes += len;
-                        }
+                        diagnostics.frames += 1;
+                        diagnostics.bytes += len;
                     }
                     match result {
-                        Ok(LiveFrameStep::Adopted) => {
-                            profile.frames += 1;
-                            drop(state);
-                        }
+                        Ok(LiveFrameStep::Adopted) => profile.frames += 1,
                         Ok(LiveFrameStep::Pressure(demand)) => {
-                            pressure = Some((state, demand));
+                            pressure = Some(demand);
                             break;
                         }
                         Err(StorageError::IncompleteLiveFrame) if opportunistic.is_some() => {
-                            incomplete_summary = Some(summary);
+                            incomplete_summary = Some(open.adoption.clone());
                             break;
                         }
                         Err(error) => {
-                            state.poison =
-                                Some(if matches!(error, StorageError::IncompleteLiveFrame) {
-                                    WriterPoison::IncompleteLiveFrame
-                                } else {
-                                    WriterPoison::Fatal
-                                });
-                            adoption_round_span.end_at(adopted_end);
-                            return Err(error);
+                            failure = Some(error);
+                            break;
                         }
-                        Ok(LiveFrameStep::End) => {
-                            adoption_round_span.end_at(summary.adopted_end);
-                            return Ok(summary);
-                        }
+                        // A publish never reports `End`: the caller's frontier
+                        // check owns it. Stopping here re-plans once and answers
+                        // from the adopted summary.
+                        Ok(LiveFrameStep::End) => break,
                     }
+                }
+                let adopted_end = open.adoption.adopted_end;
+                state.open_live_extent = Some(open);
+                if let Some(error) = failure {
+                    // The validated prefix above stays published; only the
+                    // frame that failed and everything after it is unadopted.
+                    state.poison = Some(if matches!(error, StorageError::IncompleteLiveFrame) {
+                        WriterPoison::IncompleteLiveFrame
+                    } else {
+                        WriterPoison::Fatal
+                    });
+                    adoption_round_span.end_at(adopted_end);
+                    return Err(error);
+                }
+                #[cfg(test)]
+                {
+                    state.live_test_diagnostics.adoption.publish_state_ns +=
+                        duration_ns(publish_started.elapsed());
                 }
                 adoption_round_span.end_at(adopted_end);
                 drop(round);
-                if let Some((state, demand)) = pressure {
+                if let Some(demand) = pressure {
                     self.drain_adoption_pressure(state, demand)?;
+                } else {
+                    drop(state);
                 }
                 #[cfg(test)]
                 if profile.frames > frames_before {
@@ -2349,6 +2379,82 @@ impl PartitionLog {
         if let Some(hook) = self.take_live_pause(point) {
             Self::run_live_pause(hook);
         }
+    }
+
+    /// Test-only crash rendezvous between frame validation and publication.
+    ///
+    /// With `TIDEHUNTER_TEST_ADOPTION_PAUSE` set, the first round that declares
+    /// at least eight validated frames while the previous adopted prefix is
+    /// fully durable publishes a JSON summary of the durable prefix and stops
+    /// the process with `SIGSTOP`. A kernel crash proof then sends `SIGKILL`,
+    /// so the crash lands exactly in the validated-but-unpublished window.
+    /// A production build compiles this method out.
+    #[cfg(feature = "test-utils")]
+    fn test_adoption_pause(&self, cursor: u64, through: u64, validated_frames: usize) {
+        use std::sync::OnceLock;
+        static DUMP: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        let Some(path) = DUMP.get_or_init(|| {
+            std::env::var_os("TIDEHUNTER_TEST_ADOPTION_PAUSE").map(std::path::PathBuf::from)
+        }) else {
+            return;
+        };
+        if validated_frames < 8 {
+            return;
+        }
+        let (summary, progress) = {
+            let state = self.state.lock();
+            let Some(open) = state.open_live_extent.as_ref() else {
+                return;
+            };
+            (
+                open.adoption.clone(),
+                state.progress.snapshot(state.appended_end),
+            )
+        };
+        if summary.receipt_count == 0 || progress.synced_end < summary.adopted_end {
+            // The crash must recover a non-empty published prefix, so wait for
+            // a round whose predecessor is already durable.
+            return;
+        }
+        let record = serde_json::json!({
+            "cursor": cursor,
+            "through": through,
+            "planned_frames": validated_frames,
+            "summary_before": {
+                "token": summary.token,
+                "adopted_end": summary.adopted_end,
+                "receipt_count": summary.receipt_count,
+                "receipt_digest": summary.receipt_digest,
+                "closed": summary.closed,
+            },
+            "appended_end": progress.appended_end,
+            "synced_end": progress.synced_end,
+            "synced_sequence": progress.synced.map(|version| {
+                serde_json::json!({"epoch": version.epoch, "sequence": version.sequence})
+            }),
+            "process_id": std::process::id(),
+        });
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            // One dump per proof; a later round must not overwrite the record.
+            Err(_) => return,
+        };
+        use std::io::Write as _;
+        if file
+            .write_all(&serde_json::to_vec_pretty(&record).unwrap_or_default())
+            .and_then(|_| file.sync_all())
+            .is_err()
+        {
+            return;
+        }
+        drop(file);
+        // SIGSTOP is uncatchable; the driver owns SIGCONT/SIGKILL.
+        // SAFETY: raise only takes this process's signal number.
+        unsafe { libc::raise(libc::SIGSTOP) };
     }
 
     /// Take the armed hook of `point`, if any. The caller runs it, so it can

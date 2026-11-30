@@ -1,5 +1,8 @@
 //! Bounded, owner-pinned live WAL member reads. Only a dedicated lane worker
 //! (or a caller owning its client) may run these blocking control and CQ waits.
+//! Inline scalar reads may share one grant's ring: each submission is a short
+//! section under the lane's driver lock, and one caller per grant reaps the
+//! ring's CQEs for every inline flight on it.
 //!
 //! # Multi-flight lane
 //!
@@ -35,7 +38,9 @@ use crate::distributed::nvmeof::live_metrics::{
     LiveNamespaceIdentity, LiveNvmeCounters, LiveRouteEvidence, LiveTimingStage,
 };
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
-use crate::distributed::nvmeof::live_pool::{LiveControllerLease, LivePoolAcquisition};
+use crate::distributed::nvmeof::live_pool::{
+    LiveControllerLease, LiveControllerPool, LivePoolAcquisition,
+};
 use crate::distributed::nvmeof::live_storage::{
     FILES_PER_SUBSYSTEM, LiveWalSegment, wal_export_name,
 };
@@ -46,6 +51,7 @@ use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) const LIVE_READ_CACHE_CAPACITY: usize = 8;
@@ -317,6 +323,50 @@ fn wait_ready<'a>(
     Ok(LiveReadWait::Woken)
 }
 
+/// Blocks until an inline flight's ring has a CQE or `timeout` passes.
+/// Returns `Ok(())` on readiness or timeout; `Err` only when `poll(2)` itself
+/// fails, which means the ring cannot be trusted to wake.
+pub(crate) fn inline_wait_ready(
+    fd: std::os::fd::RawFd,
+    waker: Option<std::os::fd::RawFd>,
+    timeout: Duration,
+) -> Result<(), TcpError> {
+    let until = Instant::now() + timeout;
+    let mut remaining = timeout;
+    // A wake on the lane eventfd means the flight's role or the authority
+    // changed; the caller rechecks both after this returns.
+    let mut entries = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: waker.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    for _ in 0..EINTR_RETRIES {
+        let millis = i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+        // SAFETY: `entries` are initialized pollfds for descriptors that stay
+        // open for this call; an absent waker uses fd -1, which poll ignores.
+        let ready = unsafe { libc::poll(entries.as_mut_ptr(), 2, millis) };
+        if ready >= 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(TcpError::component(error));
+        }
+        remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 struct Grant {
     id: u64,
     scope: GrantScope,
@@ -436,6 +486,19 @@ impl Grant {
         self.inline_io.as_mut().unwrap_or(&mut self.io)
     }
 
+    /// A held terminal completion is not yet delivered; the read-path gates
+    /// must wait for it exactly like a CQE still in the ring. Test builds
+    /// count it, production counts the rings' operations only.
+    #[cfg(test)]
+    fn outstanding(&self) -> usize {
+        self.io.outstanding_with_held()
+            + self
+                .inline_io
+                .as_ref()
+                .map_or(0, LiveIo::outstanding_with_held)
+    }
+
+    #[cfg(not(test))]
     fn outstanding(&self) -> usize {
         self.io.outstanding() + self.inline_io.as_ref().map_or(0, LiveIo::outstanding)
     }
@@ -547,10 +610,34 @@ fn fold_stats(counters: Option<&LiveNvmeCounters>, grant: &mut Grant) {
     }
 }
 
-fn drain_failed_io(grant: &mut Grant) {
-    let _ = grant.io.shutdown();
-    if let Some(io) = &mut grant.inline_io {
-        let _ = io.shutdown();
+/// The operations a ring still owes its owner.
+///
+/// A test hook can hold a harvested completion before it is delivered; the
+/// read path then treats it as outstanding, exactly like the CQE a real ring
+/// still holds. Production counts the ring's operations only.
+#[cfg(test)]
+fn ring_outstanding(io: &LiveIo) -> usize {
+    io.outstanding_with_held()
+}
+
+#[cfg(not(test))]
+fn ring_outstanding(io: &LiveIo) -> usize {
+    io.outstanding()
+}
+
+/// Drain both rings and return the ids of the completions it harvested.
+///
+/// A caller that keeps unharvested inline ids removes the returned ids: their
+/// CQEs no longer exist, so the ids must not stay reserved.
+fn drain_failed_io(grant: &mut Grant) -> SmallVec<[u64; 8]> {
+    let mut drained = SmallVec::new();
+    if let Ok(completions) = grant.io.shutdown() {
+        drained.extend(completions.into_iter().map(|completion| completion.id));
+    }
+    if let Some(io) = &mut grant.inline_io
+        && let Ok(completions) = io.shutdown()
+    {
+        drained.extend(completions.into_iter().map(|completion| completion.id));
     }
     // Index/file pins may retire only after all terminal CQEs. A failed drain
     // with outstanding DMA cannot return safely; match LiveIo's fail-stop rule.
@@ -562,6 +649,7 @@ fn drain_failed_io(grant: &mut Grant) {
         );
         std::process::abort();
     }
+    drained
 }
 
 /// Whether a grant's pinned controller is verifiably gone.
@@ -608,9 +696,90 @@ fn read_controller_lost(
     retryable_lost_read(error, probe())
 }
 
+/// One lane's long driver hold: a control exchange that can keep the lane
+/// driver for the whole controller teardown bound (a lost-controller eviction,
+/// an idle grant close or the final drain). A caller of the same owner on
+/// another lane observes it and declines the inline route, instead of queueing
+/// on that driver — and on its own owner's flight registry — for the hold.
+///
+/// A lane has at most one holder: the driver lock serializes every worker and
+/// inline leader that enters a control turn.
+#[derive(Clone, Default)]
+pub(crate) struct ControlTurn {
+    /// Release when a holder enters, Acquire by a caller deciding to wait.
+    flag: Arc<AtomicBool>,
+    /// Test-only rendezvous inside the hold, after the flag is published but
+    /// before the long exchange starts.
+    #[cfg(test)]
+    pause: ControlTurnPause,
+}
+
+/// A test's hold on the next control turn: the notice the holder sends and the
+/// release handle it waits on.
+#[cfg(test)]
+type ControlTurnPause = Arc<
+    std::sync::Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+>;
+
+impl ControlTurn {
+    /// Whether a control turn is in progress. Acquire: pairs with the Release
+    /// store in [`Self::enter`], so a caller that observes this hold sees the
+    /// lane state the holder published before starting it.
+    pub(crate) fn held(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Publish the hold for as long as the returned guard lives. The guard
+    /// clears the flag on every exit path, including a panic.
+    pub(crate) fn enter(&self) -> ControlTurnGuard<'_> {
+        self.flag.store(true, Ordering::Release);
+        let guard = ControlTurnGuard(&self.flag);
+        // Take the rendezvous out from under its lock before parking, so a
+        // concurrent `pause` neither blocks on this thread nor is consumed.
+        #[cfg(test)]
+        let paused = self.pause.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some((entered, resume)) = paused {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+        }
+        guard
+    }
+
+    /// Test-only: pause the next control turn after it publishes its hold.
+    /// Returns the notice it sends and the release handle.
+    #[cfg(test)]
+    pub(crate) fn pause(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, parked) = std::sync::mpsc::sync_channel(1);
+        let (resume, released) = std::sync::mpsc::sync_channel(1);
+        *self.pause.lock().unwrap() = Some((entered, released));
+        (parked, resume)
+    }
+}
+
+/// Clears a [`ControlTurn`] on drop, so no exit path leaves the hold published.
+pub(crate) struct ControlTurnGuard<'a>(&'a AtomicBool);
+
+impl Drop for ControlTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Lane state: file grants, requests in flight and unreleased owner pins.
 ///
-/// Owner: the lane's driver lock, borrowed by its worker or an idle caller.
+/// Owner: the lane's driver lock. The worker borrows it for a whole turn; an
+/// inline caller borrows it only for a submission or a CQE drain.
 /// Bounds: `max_requests` requests, `LIVE_READ_CACHE_CAPACITY` grants and each
 /// grant's `LiveIo` credit. A full lane returns the request to the caller.
 pub(crate) struct LiveReadCache {
@@ -626,6 +795,33 @@ pub(crate) struct LiveReadCache {
     flights: HashMap<u64, Flight>,
     /// Requests with at least one flight outstanding.
     active_requests: usize,
+    /// Inline flights per cached grant (A3), keyed by grant id. Reached only
+    /// under the lane's driver lock, so no separate lock guards the map.
+    inline_grants: HashMap<u64, inline::InlineGrant>,
+    /// Inline request ids that may still produce a CQE after their owner
+    /// returned. A later progress call discards those completions instead of
+    /// treating them as an unknown lane flight.
+    inline_pending_ids: HashSet<u64>,
+    /// Read counters of this lane's client, captured so an inline submission
+    /// never takes the client lock.
+    lane_counters: Option<Arc<LiveNvmeCounters>>,
+    /// This lane's transport I/O timeout.
+    lane_io_timeout: Option<Duration>,
+    /// This lane's controller pool, for evicting a verifiably lost lease.
+    lane_pool: Option<Arc<LiveControllerPool>>,
+    /// This lane's connect timeout, for the lost-controller teardown bound.
+    lane_connect_timeout_ms: u64,
+    /// This lane's control hold, shared with the worker and every inline
+    /// caller of the lane. Setup once at lane build; never under the lock.
+    control_turn: ControlTurn,
+    /// Test-only rendezvous after an inline submission; see `InlineHandle`.
+    #[cfg(test)]
+    inline_submit_barrier: Option<Arc<std::sync::Barrier>>,
+    /// Test-only override of the follower wake slice. A large value makes a
+    /// missed handoff sleep until the read deadline, so a test sees the
+    /// timeout the bug produces instead of a short delay.
+    #[cfg(test)]
+    inline_wake_slice: Option<Duration>,
     max_requests: usize,
     next_token: u64,
     next_flight: u64,
@@ -682,6 +878,17 @@ impl LiveReadCache {
             requests: BTreeMap::new(),
             flights: HashMap::new(),
             active_requests: 0,
+            inline_grants: HashMap::new(),
+            inline_pending_ids: HashSet::new(),
+            lane_counters: None,
+            lane_io_timeout: None,
+            lane_pool: None,
+            lane_connect_timeout_ms: 0,
+            control_turn: ControlTurn::default(),
+            #[cfg(test)]
+            inline_submit_barrier: None,
+            #[cfg(test)]
+            inline_wake_slice: None,
             max_requests,
             next_token: 1,
             next_flight: 1,
@@ -791,17 +998,23 @@ impl LiveReadCache {
         epoch: u64,
         done: &mut Vec<LiveReadDone>,
     ) -> Result<(), TcpError> {
-        if self.requests.is_empty() {
+        if self.requests.is_empty() && self.inline_pending_ids.is_empty() {
             return Ok(());
         }
+        // Inline reads whose owner already returned own no result slot here;
+        // their CQEs only release the ring's buffers.
+        self.reap_inline_residue(client.live_counters.as_deref());
         for index in 0..self.grants.len() {
-            if self.grants[index].io.outstanding() == 0 {
+            if ring_outstanding(&self.grants[index].io) == 0 {
                 continue;
             }
             match self.grants[index].io.progress() {
                 Ok(completions) => {
                     fold_stats(client.live_counters.as_deref(), &mut self.grants[index]);
                     for completion in completions {
+                        if self.inline_pending_ids.remove(&completion.id) {
+                            continue;
+                        }
                         self.complete_flight(client, completion)?;
                     }
                 }
@@ -848,7 +1061,7 @@ impl LiveReadCache {
         wait_ready(
             self.grants
                 .iter_mut()
-                .filter(|grant| grant.io.outstanding() > 0)
+                .filter(|grant| ring_outstanding(&grant.io) > 0)
                 .map(|grant| &mut grant.io),
             self.waker.as_ref(),
             timeout,
@@ -863,6 +1076,9 @@ impl LiveReadCache {
         epoch: u64,
         done: &mut Vec<LiveReadDone>,
     ) -> Result<(), TcpError> {
+        if self.inline_grants.values().any(|grant| !grant.is_empty()) {
+            return Err(TcpError::new("live read lane has inline reads in flight"));
+        }
         let tokens: Vec<LiveReadToken> = self.requests.keys().copied().collect();
         for token in tokens {
             if let Some(state) = self.requests.get_mut(&token) {
@@ -871,9 +1087,11 @@ impl LiveReadCache {
             self.cancel_flights(token);
         }
         let bound = Instant::now() + DRAIN_BOUND;
-        while !self.requests.is_empty() {
+        // Abandoned inline ids own a ring operation with no result slot; the
+        // drain retires them too so no queue keeps a DMA buffer after close.
+        while !self.requests.is_empty() || !self.inline_pending_ids.is_empty() {
             self.poll(client, epoch, done)?;
-            if self.requests.is_empty() {
+            if self.requests.is_empty() && self.inline_pending_ids.is_empty() {
                 break;
             }
             if Instant::now() >= bound {
@@ -900,8 +1118,16 @@ impl LiveReadCache {
         if !self.requests.is_empty() {
             return Err(TcpError::new("live read lane has requests in flight"));
         }
+        // An inline flight keeps the cache in the driver. A close that races
+        // its admission defers the grant release instead of failing the lane;
+        // the worker retries after its idle interval.
+        if self.inline_grants.values().any(|grant| !grant.is_empty()) {
+            return Ok(());
+        }
+        self.inline_grants.clear();
+        self.inline_pending_ids.clear();
         for mut grant in self.grants.drain(..) {
-            drain_failed_io(&mut grant);
+            let _ = drain_failed_io(&mut grant);
             fold_stats(client.live_counters.as_deref(), &mut grant);
             let token = grant.token;
             drop(grant);
@@ -927,7 +1153,12 @@ impl LiveReadCache {
         let mut index = 0;
         while index < self.grants.len() {
             let grant = &self.grants[index];
-            if grant.scope.covers_retirement(generation, files) && grant.outstanding() == 0 {
+            let idle = grant.outstanding() == 0
+                && self
+                    .inline_grants
+                    .get(&grant.id)
+                    .is_none_or(inline::InlineGrant::is_empty);
+            if grant.scope.covers_retirement(generation, files) && idle {
                 self.retire(client, epoch, index)?;
             } else {
                 index += 1;
@@ -941,10 +1172,17 @@ impl LiveReadCache {
     }
 
     fn retire(&mut self, client: &mut Client, epoch: u64, index: usize) -> Result<(), TcpError> {
-        if self.grants[index].outstanding() != 0 {
+        if self.grants[index].outstanding() != 0
+            || self
+                .inline_grants
+                .get(&self.grants[index].id)
+                .is_some_and(|state| !state.is_empty())
+        {
             return Err(TcpError::new("live read grant has I/O in flight"));
         }
+        let grant_id = self.grants[index].id;
         let mut grant = self.grants.remove(index);
+        self.inline_grants.remove(&grant_id);
         if grant.broken
             && !grant.lost
             && let GrantScope::Subsystem {
@@ -2076,7 +2314,7 @@ impl LiveReadCache {
         let grant = &mut self.grants[index];
         // Drained completions are dropped: every flight on this grant fails.
         // Do not release any flight's index pin until its terminal CQE retired.
-        drain_failed_io(grant);
+        let drained = drain_failed_io(grant);
         grant.broken = true;
         if let GrantScope::Subsystem {
             generation,
@@ -2088,6 +2326,10 @@ impl LiveReadCache {
         }
         fold_stats(client.live_counters.as_deref(), grant);
         let id = grant.id;
+        // The drain harvested these CQEs; their ids must not stay reserved.
+        for id in drained {
+            self.inline_pending_ids.remove(&id);
+        }
         let failed: Vec<u64> = self
             .flights
             .iter()
@@ -2199,6 +2441,9 @@ impl Client {
 
 mod connect;
 mod inline;
+pub(crate) use inline::{
+    InlineBeginError, InlineFlight, InlineHandle, InlineProgressError, InlineReapRole,
+};
 
 #[cfg(test)]
 pub(crate) mod tests;

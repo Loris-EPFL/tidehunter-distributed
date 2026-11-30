@@ -125,6 +125,11 @@ def admitted_host_count(count):
     return count - 1 in cloud_layout.OWNER_HOST_COUNTS
 
 
+def native_twin_fleet(config):
+    """The one-host native layout; every distributed layout stays multi-host."""
+    return config.get("fleet", {}).get("native_twin") is True
+
+
 def logical_owner_hosts(config, job):
     """Map logical WAL owners to physical fleet nodes without sharing state."""
     count = job.get("owner_count", len(config["fleet"]["nodes"]))
@@ -1503,7 +1508,7 @@ def unit_status(name):
 def monitoring_spec(config, results_root):
     """Derive targets only from the same admitted fleet used by the controller."""
     fleet = config["fleet"]
-    return {"schema_version": 1, "run_id": config["prefix"],
+    spec = {"schema_version": 1, "run_id": config["prefix"],
         "state_dir": "/var/lib/tidehunter-observation/" + config["prefix"],
         "results_root": str(results_root), "deadline_utc": config["deadline_utc"],
         "hosts": [{"index": index, "address": host["address"],
@@ -1511,6 +1516,9 @@ def monitoring_spec(config, results_root):
                   for index, host in enumerate([fleet["coordinator"], *fleet["nodes"]], start=-1)],
         "ports": {"prometheus": 19090, "grafana": 13000, "benchmark": 19899,
                   "node": 19100, "host": 19898}, "allow_loopback_hosts": False}
+    if config.get("spec", {}).get("native_twin") is not None:
+        spec["native_twin"] = True
+    return spec
 
 
 def monitoring_access(config, proofs=()):
@@ -1758,10 +1766,11 @@ def snapshot(config, name=None, *, drop=False, completed=False):
     return result
 
 
-def host_cpu_interval(before, after):
+def host_cpu_interval(before, after, *, solo=False):
     """Host-wide CPU, including kernel workers, not a cgroup or target attribution."""
-    if not admitted_host_count(len(before)) or len(after) != len(before):
-        raise ValueError("matching two or six host CPU snapshots required")
+    if ((not admitted_host_count(len(before)) and not (solo and len(before) == 1))
+            or len(after) != len(before)):
+        raise ValueError("matching one, two or six host CPU snapshots required")
     rows = []
     for index, (start, end) in enumerate(zip(before, after), start=-1):
         row = {"host_index": index, "available": False}
@@ -1872,7 +1881,8 @@ def live_nvme_preparation(config, case, transport):
     jobs = (cloud_campaign.make_focused_matrix(config["spec"]["selection"])
             if config["spec"].get("mode") == "focused" else config.get("jobs", []))
     job = next((job for job in jobs if job["case_id"] == case), {})
-    requests = job.get("live_max_inflight_requests", 32)
+    requests = job.get("live_max_inflight_requests",
+                       cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS)
     if type(requests) is not int or not 1 <= requests <= 1024:
         raise SafetyError("live_max_inflight_requests must be an integer in 1..1024")
     field = "rdma_address" if platform_module(config) and transport == "rdma" else "address"
@@ -1883,7 +1893,7 @@ def live_nvme_preparation(config, case, transport):
     return {"addresses": [host[field] for host in logical_owner_hosts(config, job)],
             "transport": transport, "service": 4420, "port_id": 1000,
             "max_inflight_requests": requests,
-            "max_inflight_bytes": min(1024**3, requests * 512 * 1024),
+            "max_inflight_bytes": cloud_campaign.live_inflight_bytes(requests),
             "leased_write_window": None, "connect_timeout_ms": 30000, "io_timeout_ms": 30000}
 
 
@@ -2002,7 +2012,7 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
                                                    "queue_size": job.get("live_io_queue_size", 128),
                                                    "poll_queues": job.get("live_poll_queues", 0)})
-        for key in ("leased_sync", "leased_flush_min_frame_bytes", "leased_write_lanes"):
+        for key in ("leased_sync", "leased_flush_min_frame_bytes"):
             if "live_" + key in job:
                 prep["live_nvmeof"][key] = job["live_" + key]
         if binary_seal is not None:
@@ -2022,12 +2032,58 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         prep["pin_read_lanes"] = job["live_pin_read_lanes"]
     if "read_lanes" in job:
         prep["read_lanes"] = job["read_lanes"]
+    if job.get("perf_family") and prep.get("read_lanes") is None:
+        # A perf cell runs on the reviewed six-host layout. Name its automatic
+        # count in the prepared document so the engine validates the same
+        # count on any host; the RunConfig keeps the arm automatic.
+        prep["read_lanes"] = cloud_campaign.resolved_read_lanes(
+            None, cloud_campaign.PERF_COORDINATOR_VCPUS,
+            len(owner_hosts))
     if "coordinator_read_memory_allowance_bytes" in job:
         memory = job["coordinator_read_memory_allowance_bytes"]
         if (job.get("selection") in cloud_campaign.NVMEOF_PATH_SELECTIONS
                 and (type(memory) is not int or not 512 * 1024**2 <= memory <= 16 * 1024**3)):
             raise SafetyError("coordinator_read_memory_allowance_bytes must be an integer in 512 MiB..16 GiB")
         prep["coordinator_read_memory_allowance_bytes"] = memory
+    if prep.get("live_nvmeof") is not None and binary_seal is None:
+        # The engine charges every lane its full grant cache: lanes x owners x
+        # grants x rings x max_inflight_bytes, plus the cache and the pending
+        # window. Derive that budget from the coordinator host, never the
+        # preparing host. A declared value below it, or a charge above the host
+        # cap, fails the plan instead of over-committing.
+        live = prep["live_nvmeof"]
+        fleet = config["fleet"]
+        # A fleet that names no client CPU count budgets the automatic worst
+        # case: half the CPUs that resolve to MAX_AUTO_READ_LANES, per owner.
+        cpus = fleet.get("client_cpus")
+        if job.get("perf_family"):
+            # The perf campaign's coordinator is the reviewed machine.
+            cpus = cloud_campaign.PERF_COORDINATOR_VCPUS
+        elif type(cpus) is not int or cpus < 1:
+            cpus = cloud_campaign.MAX_AUTO_READ_LANES * 2
+        derived = cloud_campaign.coordinator_read_allowance_bytes(
+            owners=len(owner_hosts), read_lanes=prep.get("read_lanes"),
+            coordinator_cpus=cpus,
+            requests=live.get("max_inflight_requests",
+                              cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
+            poll_queues=(live.get("queue_geometry") or {}).get("poll_queues", 0),
+            cache_bytes=prep["coordinator_cache_bytes"])
+        declared = prep.get("coordinator_read_memory_allowance_bytes")
+        if declared is not None and declared < derived:
+            raise SafetyError(
+                f"coordinator_read_memory_allowance_bytes {declared} is below the lane "
+                f"charge {derived}")
+        allowance = derived if declared is None else declared
+        memory_mib = fleet.get("client_memory_mib")
+        if type(memory_mib) is int and memory_mib > 0:
+            cap = memory_mib * 1024**2 * 3 // 4
+            if allowance > cap:
+                raise SafetyError(
+                    f"coordinator read allowance {allowance} exceeds three quarters of the "
+                    f"coordinator host memory ({cap})")
+        if allowance > cloud_campaign.MAX_COORDINATOR_READ_ALLOWANCE_BYTES:
+            raise SafetyError("coordinator read allowance exceeds the 16 GiB campaign cap")
+        prep["coordinator_read_memory_allowance_bytes"] = allowance
     return prep
 
 
@@ -3882,10 +3938,14 @@ class Controller:
                 observed["write_profile_enabled"] = diagnostics["runtime_enabled"]
             diagnostics = receipt.get("read_diagnostics", {}).get("observed")
             if isinstance(diagnostics, dict):
+                import campaign_exporter
                 monitor_diagnostics = copy.deepcopy(diagnostics)
                 profile = monitor_diagnostics.get("profile")
                 if isinstance(profile, dict):
                     profile.pop("caller_correlation", None)
+                    if isinstance(profile.get("read_evidence"), dict):
+                        profile["read_evidence"] = campaign_exporter.project_read_evidence(
+                            profile["read_evidence"])
                 observed["read_diagnostics"] = monitor_diagnostics
                 observed["read_profile_enabled"] = diagnostics["runtime_enabled"]
             correlation_summaries = []
@@ -4234,7 +4294,10 @@ class Controller:
             raise SafetyError("owner admission lacks a valid database-scoped initiator identity") from exc
         expected_by_nqn = {owner["host_nqn"]: owner for owner in admitted.values()}
         expected_nqns = set(expected_by_nqn)
-        evidence = json.loads((cell / "result/measurement-read-evidence.json").read_text())
+        evidence_path = cell / "result/measurement-read-evidence.json"
+        if evidence_path.stat().st_size > cloud_campaign.MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES:
+            raise SafetyError("measurement read evidence exceeds bounded artifact size")
+        evidence = json.loads(evidence_path.read_text())
         live = (evidence.get("end") or {}).get("live_nvmeof") or {}
         routes = live.get("routes", [])
         if binary_seal is None:
@@ -4458,7 +4521,8 @@ class Controller:
             ]
             # Match RemoteDatabaseConfig::MAX_AUTO_READ_LANES. Missing/None
             # stays automatic on each reader, but owners reserve for its cap.
-            read_lanes = max(64 if candidate.get("read_lanes") is None
+            read_lanes = max(cloud_campaign.MAX_AUTO_READ_LANES
+                             if candidate.get("read_lanes") is None
                              else candidate["read_lanes"] for candidate in group)
             dump(block / "preparation-sizing.json", {
                 "read_lanes": read_lanes,
@@ -5094,21 +5158,29 @@ class Controller:
             return fleet_tools.run_case(self, job, sys.modules[__name__])
         host_count = len(self.config["fleet"]["nodes"])
         owner_count = job.get("owner_count", host_count)
-        if host_count == 1:
-            selection = self.config["spec"].get("selection")
-            if (self.config["spec"].get("mode") != "focused"
-                    or (cloud_campaign.selection_owner_hosts(selection) != 1
-                        and selection not in ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5'))):
-                raise ValueError("compact fleet requires a compact focused selection")
-            expected = next((candidate for candidate in cloud_campaign.make_focused_matrix(selection)
-                             if candidate["case_id"] == job.get("case_id")), None)
-            if (expected is None or not cloud_campaign._focused_exact(job, expected)
-                    or cloud_campaign.job_owner_hosts(job) > host_count):
-                raise ValueError("case is not in the reviewed compact selection")
-        if type(owner_count) is not int or owner_count not in cloud_layout.LOGICAL_OWNER_COUNTS:
-            raise ValueError("unsupported logical owner_count")
-        if ("owner_count" in job or owner_count == 1 and job.get("backend") in cloud_campaign.NVME_BACKENDS):
-            cloud_campaign.active_owner_count(job)
+        if native_twin_fleet(self.config):
+            # The twin has no owner hosts: its single native client runs on the
+            # coordinator. No logical owner partition exists to address.
+            if (host_count != 0 or job.get("backend") != "native"
+                    or "owner_count" in job or "owner_topology" in job):
+                raise ValueError("native twin case must be a zero-owner native case")
+            owner_count = 0
+        else:
+            if host_count == 1:
+                selection = self.config["spec"].get("selection")
+                if (self.config["spec"].get("mode") != "focused"
+                        or (cloud_campaign.selection_owner_hosts(selection) != 1
+                            and selection not in ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5'))):
+                    raise ValueError("compact fleet requires a compact focused selection")
+                expected = next((candidate for candidate in cloud_campaign.make_focused_matrix(selection)
+                                 if candidate["case_id"] == job.get("case_id")), None)
+                if (expected is None or not cloud_campaign._focused_exact(job, expected)
+                        or cloud_campaign.job_owner_hosts(job) > host_count):
+                    raise ValueError("case is not in the reviewed compact selection")
+            if type(owner_count) is not int or owner_count not in cloud_layout.LOGICAL_OWNER_COUNTS:
+                raise ValueError("unsupported logical owner_count")
+            if ("owner_count" in job or owner_count == 1 and job.get("backend") in cloud_campaign.NVME_BACKENDS):
+                cloud_campaign.active_owner_count(job)
         if job.get("backend") in cloud_campaign.NVME_BACKENDS and job.get("nvmeof_route") != "live":
             raise ValueError("Tidehunter NVMe-oF cases require the leased live route")
         if job.get("case_kind") in ("net_floor", "ssd_floor", "ssd_write_floor"):
@@ -5542,7 +5614,8 @@ class Controller:
                             [host["resource_accounting"] for host in before],
                             [host["resource_accounting"] for host in ended])
                         dump(directory / "resource-interval.json", resources)
-                        host_cpu = host_cpu_interval(before, ended)
+                        host_cpu = host_cpu_interval(
+                            before, ended, solo=native_twin_fleet(self.config))
                         dump(directory / "host-cpu-interval.json", host_cpu)
                         receipt["host_cpu_evidence"] = {"path": "host-cpu-interval.json",
                             "sha256": digest(directory / "host-cpu-interval.json"), "observed": host_cpu}
@@ -6415,9 +6488,9 @@ class Controller:
         return report
 
 
-def validate_physical_proofs(proofs, *, provider="aws", expected_instance_ids=None):
-    if not admitted_host_count(len(proofs)):
-        raise SafetyError("two or six physical host proofs required")
+def validate_physical_proofs(proofs, *, provider="aws", expected_instance_ids=None, solo=False):
+    if not (admitted_host_count(len(proofs)) or (solo and len(proofs) == 1)):
+        raise SafetyError("one, two or six physical host proofs required")
     if provider not in ("aws", "gcp"):
         raise SafetyError("unknown physical storage provider")
     if expected_instance_ids is not None and (provider != "gcp" or len(expected_instance_ids) != len(proofs)):
@@ -6463,6 +6536,15 @@ def verify_counter_evidence(job, evidence, owner_count=None):
         actual = evidence.get("effective_configuration", {}).get("coordinator", {}).get("read_memory_allowance_bytes")
         if actual != job["coordinator_read_memory_allowance_bytes"]:
             raise SafetyError("actual coordinator read allowance differs from declared cohort")
+    if job.get("perf_family"):
+        # A perf arm states its lane count in the plan, automatic or fixed. The
+        # engine resolves the automatic arm on the coordinator, so its recorded
+        # count is the only proof that the plan and the run agree.
+        planned = cloud_campaign.perf_planned_knobs(job)["read_lanes_resolved"]
+        actual = (evidence.get("effective_configuration", {})
+                  .get("client", {}).get("read_lanes"))
+        if type(actual) is not int or actual != planned:
+            raise SafetyError("actual client read lanes differ from the planned lane count")
     # Frozen job metadata may still describe the retired owner read settings.
     # Only archived evidence carries that population.
     if "owner_read_configuration" in evidence or job.get("selection") == cloud_campaign.Q0_SELECTION:

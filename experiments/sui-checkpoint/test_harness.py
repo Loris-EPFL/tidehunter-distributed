@@ -337,6 +337,8 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                              base / 'experiments/resident_config.py')
                 shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'portable_transport.py',
                              base / 'experiments/portable_transport.py')
+                shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'read_allowance.py',
+                             base / 'experiments/read_allowance.py')
             else:
                 (base / 'Cargo.toml').write_text('[workspace]\n')
             identities[owner] = dict(revision='frozen', files={

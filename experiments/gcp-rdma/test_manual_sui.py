@@ -77,6 +77,7 @@ class FakeBuild:
             shutil.copy2(CHECKPOINT / name, scripts / name)
         shutil.copy2(EXPERIMENTS / 'resident_config.py', sources / 'resident_config.py')
         shutil.copy2(EXPERIMENTS / 'portable_transport.py', sources / 'portable_transport.py')
+        shutil.copy2(EXPERIMENTS / 'read_allowance.py', sources / 'read_allowance.py')
         # Keep the real validator importable for the fake runner.
         shutil.copy2(CHECKPOINT / 'run.py', scripts / 'run_contract.py')
         for name in ('sui-node-native', 'sui-node-remote', 'state-audit', 'rocksdb-audit'):

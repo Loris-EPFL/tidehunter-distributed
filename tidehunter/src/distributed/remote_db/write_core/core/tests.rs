@@ -324,3 +324,102 @@ fn sparse_view_excludes_exactly_unpublished_and_floor_passes_resolved() {
     drop(core);
     database.shutdown().unwrap();
 }
+
+/// The publisher stall split charges each acquisition to its caller class. A
+/// checkpoint acquisition held across a paused publication forces that
+/// publication to wait, and both classes then record one acquisition with a
+/// nonzero hold. The write's readable wait lands on the same counters.
+#[test]
+fn publisher_stall_split_charges_publication_and_checkpoint_classes() {
+    use crate::distributed::codec::Mutation;
+    use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
+    use crate::key_shape::KeySpace;
+
+    let fixture = Fixture::new();
+    let database = fixture.open();
+    let core = Arc::clone(&database.core);
+    let (entered, entering) = mpsc::sync_channel(1);
+    let (resuming, resume) = mpsc::sync_channel(1);
+    core.test_hooks.lock().before_publish = Some((entered, resume));
+    let operation = fixture.operation(0, 31);
+    let writing = {
+        let core = Arc::clone(&core);
+        std::thread::spawn(move || {
+            core.write(
+                operation,
+                vec![Mutation::Put {
+                    keyspace: KeySpace(0),
+                    key: 31u32.to_be_bytes().to_vec().into(),
+                    value: vec![7; 32].into(),
+                }],
+                None,
+            )
+        })
+    };
+    entering
+        .recv_timeout(WAIT)
+        .expect("the owner worker reaches the publication pause");
+    let before = database
+        .live_nvmeof_stats()
+        .expect("the fixture opens live metric counters")
+        .counts;
+    {
+        // The paused publication takes the publisher lock only after this
+        // checkpoint-class guard drops, so the two acquisitions overlap.
+        let _held = core.publisher_lock(PublisherLockClass::Checkpoint);
+        resuming.send(()).expect("the publication pause is armed");
+        wait_for("the publication finds the publisher lock busy", || {
+            database.live_nvmeof_stats().is_some_and(|stats| {
+                stats.counts.publisher_publication_contended
+                    > before.publisher_publication_contended
+            })
+        });
+    }
+    writing.join().unwrap().unwrap();
+    let after = database.live_nvmeof_stats().unwrap().counts;
+    assert_eq!(
+        after.publisher_publication_acquisitions,
+        before.publisher_publication_acquisitions + 1,
+        "one publication pass takes the publisher lock once"
+    );
+    assert_eq!(
+        after.publisher_checkpoint_acquisitions,
+        before.publisher_checkpoint_acquisitions + 1,
+        "the held guard is the one checkpoint acquisition"
+    );
+    assert_eq!(
+        after.publisher_publication_contended,
+        before.publisher_publication_contended + 1,
+        "the publication found the publisher lock held by the checkpoint class"
+    );
+    assert!(
+        after.publisher_publication_hold_ns > before.publisher_publication_hold_ns,
+        "the publication hold is charged: {} -> {}",
+        before.publisher_publication_hold_ns,
+        after.publisher_publication_hold_ns
+    );
+    assert!(
+        after.publisher_checkpoint_hold_ns > before.publisher_checkpoint_hold_ns,
+        "the checkpoint hold is charged: {} -> {}",
+        before.publisher_checkpoint_hold_ns,
+        after.publisher_checkpoint_hold_ns
+    );
+    assert!(
+        after.publisher_publication_wait_ns > before.publisher_publication_wait_ns,
+        "the publication wait is charged: {} -> {}",
+        before.publisher_publication_wait_ns,
+        after.publisher_publication_wait_ns
+    );
+    assert_eq!(
+        after.wait_readable_samples,
+        before.wait_readable_samples + 1,
+        "one acknowledged write records one readable wait"
+    );
+    assert!(
+        after.wait_readable_ns > before.wait_readable_ns,
+        "the readable wait is charged: {} -> {}",
+        before.wait_readable_ns,
+        after.wait_readable_ns
+    );
+    database.shutdown().unwrap();
+}

@@ -398,6 +398,21 @@ impl LiveIo {
     pub(crate) fn outstanding(&self) -> usize {
         self.operations.len()
     }
+
+    /// Terminal CQEs observed but not yet delivered, for the read path only.
+    ///
+    /// The test hook `hold_completions` retires an operation and postpones
+    /// its delivery. A reader must treat that completion as outstanding: its
+    /// result has not been harvested, exactly like a CQE the ring still holds.
+    #[cfg(test)]
+    pub(crate) fn outstanding_with_held(&self) -> usize {
+        self.operations.len() + self.held_completions.len()
+    }
+    /// Whether this queue polls completions instead of sleeping on its ring.
+    pub(crate) fn polled(&self) -> bool {
+        self.polled
+    }
+
     /// Whether any CQE awaits harvest. A progress call is then non-blocking work.
     pub(crate) fn completion_ready(&mut self) -> bool {
         self.ring.completion_ready()

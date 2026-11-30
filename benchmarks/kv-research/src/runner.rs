@@ -1049,6 +1049,33 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "resume_rewrites",
     "resume_frames",
     "resume_refused",
+    // Publisher-lock stall split and readable wait: monotonic `fetch_add`
+    // counters in live_metrics.rs, so they are measurement deltas.
+    "publisher_publication_wait_ns",
+    "publisher_publication_hold_ns",
+    "publisher_publication_acquisitions",
+    "publisher_publication_contended",
+    "publisher_checkpoint_wait_ns",
+    "publisher_checkpoint_hold_ns",
+    "publisher_checkpoint_acquisitions",
+    "publisher_checkpoint_contended",
+    "publisher_control_wait_ns",
+    "publisher_control_hold_ns",
+    "publisher_control_acquisitions",
+    "publisher_control_contended",
+    "publisher_other_wait_ns",
+    "publisher_other_hold_ns",
+    "publisher_other_acquisitions",
+    "publisher_other_contended",
+    "adoption_queue_wait_ns",
+    "adoption_queue_wait_samples",
+    "adoption_queue_deferrals",
+    "adoption_frontier_frames",
+    "adoption_frontier_samples",
+    "control_adoption_waits",
+    "control_adoption_wait_ns",
+    "wait_readable_ns",
+    "wait_readable_samples",
 ];
 /// Lifetime maxima of `LiveNvmeCounts`: gauge peaks recorded at both boundaries, never deltas.
 const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
@@ -1967,6 +1994,26 @@ pub(crate) async fn wait_for_measurement_gate(
     }
 }
 
+// The raw boundary snapshots carry route and fence lists that grow with live-read
+// geometry. The read-diagnostic artifact is bounded at 256KiB with lists of at most
+// 32, and its consumers read only the deltas. The complete snapshots stay in
+// measurement-read-evidence.json.
+fn compact_read_evidence(read_evidence: &serde_json::Value) -> serde_json::Value {
+    let mut compact = read_evidence.clone();
+    if let Some(object) = compact.as_object_mut() {
+        object.remove("start");
+        object.remove("end");
+        if let Some(counters) = object
+            .get_mut("live_nvmeof")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            counters.remove("routes");
+            counters.remove("fences");
+        }
+    }
+    compact
+}
+
 // Keep the measurement boundaries and selected diagnostic state explicit at export.
 #[allow(clippy::too_many_arguments)]
 async fn export_read_diagnostics<B: KvBackend>(
@@ -2072,7 +2119,7 @@ async fn export_read_diagnostics<B: KvBackend>(
                 "no remote read requests selected; measurement observed {hits} coordinator cache hits and {rpcs} remote read RPCs"
             )));
         }
-        object.insert("read_evidence".to_owned(), read_evidence.clone());
+        object.insert("read_evidence".to_owned(), compact_read_evidence(read_evidence));
     }
     let field = |name: &str| profile.as_ref().and_then(|value| value.get(name));
     let evidence = serde_json::json!({

@@ -172,8 +172,9 @@ def owner_host_counts():
     return OWNER_HOST_COUNTS
 
 
-def _fleet(fleet):
-    if not isinstance(fleet, list) or len(fleet) - 1 not in owner_host_counts():
+def _fleet(fleet, *, solo=False):
+    if not isinstance(fleet, list) or (len(fleet) - 1 not in owner_host_counts()
+                                       and not (solo and len(fleet) == 1)):
         raise RuntimeSafetyError('fleet must have one or five owner hosts')
     ids, names, addresses = set(), set(), set()
     for index, host in enumerate(fleet):
@@ -206,7 +207,9 @@ def validate_runtime(config):
     for name in ('project_id', 'bucket'):
         if not isinstance(config.get(name), str) or not config[name]:
             raise RuntimeSafetyError('missing ' + name)
-    _run(config.get('run_id')); _sha(config.get('source_sha256')); _fleet(config.get('fleet'))
+    spec = config.get('spec') if isinstance(config.get('spec'), dict) else {}
+    _run(config.get('run_id')); _sha(config.get('source_sha256'))
+    _fleet(config.get('fleet'), solo=spec.get('mode') == 'native-twin')
     if _deadline(config.get('deadline_utc')) <= time.time():
         raise RuntimeSafetyError('runtime has expired')
     if not time.time() < _deadline(config.get('campaign_deadline_utc')) <= _deadline(config['deadline_utc']) - 60:
@@ -241,9 +244,14 @@ def validate_runtime(config):
         raise RuntimeSafetyError('invalid GCP backend selection')
     sui = suite == 'sui'
     mode = config['spec'].get('mode', 'standard')
-    admitted_modes = {'sui'} if sui else {'standard', 'standard-with-live-nvmeof', 'focused'}
+    admitted_modes = ({'sui'} if sui else
+                      {'standard', 'standard-with-live-nvmeof', 'focused', 'native-twin'})
     if mode not in admitted_modes:
         raise RuntimeSafetyError('invalid matrix mode')
+    if mode == 'native-twin' and (len(config['fleet']) != 1
+                                  or config['spec'].get('owner_hosts') != 0
+                                  or config['spec'].get('backends') != ['native']):
+        raise RuntimeSafetyError('native twin requires its one-host native fleet')
     if sui:
         # The Sui campaign owns its transport admission in its own drivers; this
         # runtime only bounds the mailbox worker, so it must name the owner count.
@@ -444,7 +452,8 @@ class RemoteMailbox:
     def __init__(self, api, bucket, run_id, fleet, source_sha256, deadline_utc):
         self.store = api.objects(bucket)
         self.run_id = _run(run_id)
-        self.fleet = _fleet(fleet)
+        # A one-host list is admitted only after the native-twin runtime gate.
+        self.fleet = _fleet(fleet, solo=isinstance(fleet, list) and len(fleet) == 1)
         self.source_sha256 = _sha(source_sha256)
         self.deadline = _deadline(deadline_utc)
         self.deadline_utc = deadline_utc
@@ -644,6 +653,31 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
 def admit_nvmet_fix(runtime, host, package):
     """Load the selected sealed candidate only after local and fleet admission."""
     candidate = package.get('nvmet_fix')
+    rehearsal = runtime.get('rehearsal')
+    if rehearsal is not None:
+        import gcp_api
+        if gcp_api.rehearsal_api() is None:
+            # A runtime carrying the rehearsal profile must come from the
+            # explicit local control plane, never from a cloud launch.
+            raise RuntimeSafetyError(
+                'a rehearsal runtime requires ' + gcp_api.REHEARSAL_API)
+        # The rehearsal kernel already runs its own patched nvmet build. Record
+        # that exact local identity; never load the cloud candidate here.
+        srcversion = Path('/sys/module/nvmet/srcversion').read_text().strip()
+        if srcversion != rehearsal['nvmet_srcversion']:
+            raise RuntimeSafetyError('rehearsal kernel nvmet srcversion differs from the admitted build')
+        if candidate is None:
+            raise RuntimeSafetyError('rehearsal package carries no nvmet candidate')
+        loaded = {'candidate': candidate,
+                  'local_module': True,
+                  'loaded_nvmet': {'srcversion': srcversion,
+                                   'build_id': rehearsal.get('nvmet_build_id')},
+                  'guest': {'instance_name': host['name'], 'instance_id': str(host['id']),
+                            'run_id': runtime['run_id'],
+                            'owner_nonce': rehearsal.get('owner_nonce')},
+                  'policy': {'mode': 'rehearsal: local patched build, candidate recorded only'},
+                  'stock_modules': {}, 'provider_transports': {}, 'already_loaded': True}
+        return {'candidate': candidate, 'loaded': loaded}
     if candidate is None:
         return None
     if package.get('manifest_sha256') != runtime['package']['manifest_sha256']:
@@ -801,7 +835,8 @@ def bootstrap_controller(controller):
     proofs = controller.all_hosts({'action': 'bootstrap'}, timeout=300)
     cloud_controller.validate_physical_proofs(
         [proof['snapshot']['nvme'] for proof in proofs], provider='gcp',
-        expected_instance_ids=[str(host['id']) for host in controller.config['platform']['runtime']['fleet']])
+        expected_instance_ids=[str(host['id']) for host in controller.config['platform']['runtime']['fleet']],
+        solo=cloud_controller.native_twin_fleet(controller.config))
     cloud_controller.dump(controller.root / 'bootstrap-proofs.json', proofs)
     controller.persist('startup.json', {'status': 'admitted', 'identity': identity,
                                         'config': controller.config, 'package': controller.package,
@@ -947,6 +982,8 @@ def _controller_config(runtime):
              'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': 16384, 'client_memory_mib': 16384}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True
+    if runtime['spec'].get('native_twin') is not None:
+        fleet['native_twin'] = True
     spec = _controller_spec(runtime['spec'])
     return {'fleet': fleet, 'bucket': runtime['bucket'], 'bucket_region': region, 'prefix': runtime['run_id'],
             'account': runtime['project_number'], 'source_revision': manifest['revision'],

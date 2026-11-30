@@ -11,6 +11,7 @@ use super::super::native_publication::member_positions;
 #[allow(clippy::wildcard_imports)]
 // Private implementation shares its parent's internal types.
 use super::*;
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 mod reads;
@@ -684,7 +685,11 @@ impl ConcurrentRemoteDatabase {
         &self,
     ) -> Result<Option<crate::distributed::types::MutationVersion>, LocalDbError> {
         self.ensure_healthy()?;
-        Ok(self.database.core.publisher.lock().latest)
+        Ok(self
+            .database
+            .core
+            .publisher_lock(PublisherLockClass::Other)
+            .latest)
     }
 
     pub fn live_nvmeof_stats(&self) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {

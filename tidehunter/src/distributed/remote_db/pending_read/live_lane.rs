@@ -27,6 +27,15 @@ use std::sync::OnceLock;
 const IDLE_GRANT_RELEASE: Duration = Duration::from_secs(1);
 /// Longest sleep with requests in flight; the cache also stops at retry times.
 const MAX_POLL_WAIT: Duration = Duration::from_secs(1);
+/// How often the worker rechecks that inline flights released the lane. Lane
+/// work cannot be admitted while an inline flight runs, so this wait delays
+/// only control work, never a queued lane read.
+const INLINE_HOLD_POLL: Duration = Duration::from_micros(100);
+/// Longest a stopping worker keeps the cache reachable for inline callers.
+/// Their own deadline or the poison wake bounds them well below it; a caller
+/// that never retires is a fail-stop, because dropping the cache would free
+/// DMA it still owns.
+const INLINE_SHUTDOWN_BOUND: Duration = Duration::from_secs(35);
 
 /// The waker the actor uses after queueing a request on this lane.
 pub(super) type LaneWaker = Arc<OnceLock<LiveReadWaker>>;
@@ -102,8 +111,16 @@ impl LaneInbox<'_> {
         }
     }
     /// Complete every request the cache returned. Returns whether any did.
+    ///
+    /// One poll can complete several flights. Publish every result first, then
+    /// retire the whole batch with one wake per distinct caller collection and
+    /// one admission wake. A result is published before the batch wakes, so
+    /// batching never delays a deadline.
     fn deliver(&mut self) -> bool {
-        let delivered = !self.done.is_empty();
+        if self.done.is_empty() {
+            return false;
+        }
+        let mut signals = SmallVec::new();
         for finished in self.done.drain(..) {
             let Some(request) = self.flying.remove(&finished.token) else {
                 // A token the cache returned that this lane never admitted.
@@ -116,21 +133,46 @@ impl LaneInbox<'_> {
                     .state
                     .note_read_retries(request.flight.node, finished.retries);
             }
-            request.complete_nvme(finished.result.map_err(super::transport_error));
+            let slot = request.publish_completion(finished.result.map_err(super::transport_error));
+            self.state.retire_flight(slot, &mut signals);
         }
-        delivered
+        self.state.notify_completion_batch(signals);
+        true
     }
     /// Fail every request still held: the lane is stopping.
     fn fail_all(&mut self, message: &str) {
+        let state = self.state;
+        let mut signals = SmallVec::new();
+        let mut completed = 0u64;
         for (_, request) in self.flying.drain() {
-            request.complete_nvme(Err(LocalDbError::new(message)));
+            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            state.retire_flight(slot, &mut signals);
+            completed += 1;
         }
-        self.fail_waiting(message);
+        for request in self.waiting.drain(..) {
+            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            state.retire_flight(slot, &mut signals);
+            completed += 1;
+        }
+        // The lane exit path calls this even when it holds nothing. A batch
+        // with no completed flight must not bump the counter or the
+        // generation: that would inflate wake-ups per completion.
+        if completed != 0 {
+            state.notify_completion_batch(signals);
+        }
     }
     /// Fail the requests not yet submitted; they own no device I/O.
     fn fail_waiting(&mut self, message: &str) {
+        let state = self.state;
+        let mut signals = SmallVec::new();
+        let mut completed = 0u64;
         for request in self.waiting.drain(..) {
-            request.complete_nvme(Err(LocalDbError::new(message)));
+            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            state.retire_flight(slot, &mut signals);
+            completed += 1;
+        }
+        if completed != 0 {
+            state.notify_completion_batch(signals);
         }
     }
     /// Stop taking requests and complete every request already counted.
@@ -244,7 +286,11 @@ pub(super) fn run(
             if inbox.disconnected || state.failed.load(Ordering::Acquire) {
                 break;
             }
-            if !inbox.wait_one(IDLE_GRANT_RELEASE) {
+            if !inbox.wait_one(IDLE_GRANT_RELEASE) && !lane.scheduling.has_inline() {
+                // Release: publish the hold before the driver is taken, so a
+                // caller of this owner declines the inline route on this lane
+                // instead of queueing behind the grant close.
+                let _control = lane.control_turn.enter();
                 let mut driver = lane.driver.lock();
                 if let Some(cache) = driver.live_cache.as_mut()
                     && cache.close(&mut lane.client.lock(), epoch).is_err()
@@ -254,12 +300,25 @@ pub(super) fn run(
             }
         }
         #[cfg(test)]
-        if let Some((entered, resume)) = state.reactor_pause[node].lock().take() {
-            // Reuse the reactor test hook before taking either lane mutex.
+        if let Some((entered, resume)) = state.reactor_pause[lane.index].lock().take() {
+            // Reuse the per-lane test hook before taking either lane mutex.
             entered.send(()).unwrap();
             resume.recv().unwrap();
         }
         let mut driver = lane.driver.lock();
+        // An inline flight owns the cache through the driver lock. Taking it
+        // out would strand that flight's CQEs, so wait for the flights to
+        // retire; lane admission is already refused meanwhile.
+        if sleeping_cache.is_none() && lane.scheduling.has_inline() {
+            drop(driver);
+            while lane.scheduling.has_inline()
+                && !state.failed.load(Ordering::Acquire)
+                && !state.stopped.load(Ordering::Acquire)
+            {
+                thread::sleep(INLINE_HOLD_POLL);
+            }
+            continue;
+        }
         let Some(mut cache) = sleeping_cache.take().or_else(|| driver.live_cache.take()) else {
             // The worker owns the cache here, sleeping or installed in the
             // driver; its absence is an invariant break, not an I/O failure.
@@ -403,7 +462,43 @@ pub(super) fn run(
     // inbox's `Drop` repeats this on the early returns.
     inbox.close();
     inbox.fail_waiting("live read lane stopped");
+    // No new admission may race the final drain. Flights admitted before this
+    // point still hold the lane; wait for them below.
+    lane.scheduling.close_inline();
+    // Release: the final drain keeps the driver across the inline retire wait
+    // and the ring shutdown, so a caller on another lane must decline instead
+    // of queueing here. Cleared when this worker returns.
+    let _control = lane.control_turn.enter();
     let mut driver = lane.driver.lock();
+    // An inline caller still needs this cache to retire its flight. Taking it
+    // out here would fail `shutdown`'s drain and drop the ring with the
+    // caller's DMA outstanding. Keep it reachable until the caller releases
+    // its flight, then drain the real CQEs below.
+    if lane.scheduling.has_inline() {
+        // The caller can only retire through a cache in the driver. The
+        // worker holds the cache out only while no inline flight exists, so
+        // this restores an invariant rather than changing the normal path.
+        if let Some(cache) = sleeping_cache.take() {
+            driver.live_cache = Some(cache);
+        }
+        #[cfg(test)]
+        state.worker_shutdown_waiting[node].store(true, Ordering::Release);
+        let until = Instant::now() + INLINE_SHUTDOWN_BOUND;
+        drop(driver);
+        while lane.scheduling.has_inline() {
+            if Instant::now() >= until {
+                eprintln!(
+                    "live read lane: inline flights did not retire within the shutdown bound"
+                );
+                // Never drop a ring that may still own DMA.
+                std::process::abort();
+            }
+            thread::sleep(INLINE_HOLD_POLL);
+        }
+        #[cfg(test)]
+        state.worker_shutdown_waiting[node].store(false, Ordering::Release);
+        driver = lane.driver.lock();
+    }
     let Some(mut cache) = sleeping_cache.take().or_else(|| driver.live_cache.take()) else {
         // Same invariant as the loop exit above: the worker still owns the
         // cache, so a missing cache is a broken shutdown contract.

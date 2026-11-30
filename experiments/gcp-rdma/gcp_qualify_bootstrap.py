@@ -175,8 +175,13 @@ def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_s
     gcp_runtime._sha(preparation_sha256)
     if qualification_profile not in ('full', 'focused'):
         raise ValueError('unknown qualification profile')
-    if not isinstance(members, (list, tuple)) or len(members) - 1 not in gcp_runtime.owner_host_counts():
+    if not isinstance(members, (list, tuple)):
+        raise ValueError('fleet members must be a list')
+    solo = len(members) == 1
+    if len(members) - 1 not in gcp_runtime.owner_host_counts() and not solo:
         raise ValueError('fleet must have one or five owner hosts')
+    if solo and qualification_profile != 'full':
+        raise ValueError('a one-host fleet admits only the full qualification profile')
     if selection in WRITE_ENGINE_FLEETS and len(members) != 3:
         raise ValueError('write-engine fleet requires one coordinator and two owner hosts')
     if qualification_profile == 'focused' and (live_transports or live_spdk):
@@ -200,10 +205,11 @@ def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_s
     for key in ('name', 'id', 'rdma_ip'):
         if len({member[key] for member in normalized}) != len(normalized):
             raise ValueError('fleet members must have distinct identities and RDMA addresses')
-    pair_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256,
-                        normalized[1]['name'], normalized[1]['rdma_ip'], rdma_device,
-                        peer_instance_id=normalized[1]['id'], machine_type=machine_type,
-                        live_transports=live_transports, live_spdk=live_spdk)
+    if not solo:
+        pair_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256,
+                            normalized[1]['name'], normalized[1]['rdma_ip'], rdma_device,
+                            peer_instance_id=normalized[1]['id'], machine_type=machine_type,
+                            live_transports=live_transports, live_spdk=live_spdk)
     extra = {'qualification_profile': 'focused', 'selection': selection} if qualification_profile == 'focused' else {}
     return _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, 'fleet',
                    preparation_sha256=preparation_sha256, members=normalized,
@@ -578,14 +584,15 @@ def _fleet_guest(cfg, package, deadline, store, own, identity, metadata):
     if nvmet_fix is not None:
         proof['nvmet_fix'] = nvmet_fix
     _put(store, prefix + 'preparation.json', {**host_identity, 'complete': True, 'proof': proof})
-    if index < 2:
+    paired = len(cfg["members"]) > 1 and index < 2
+    if paired:
         peer = cfg["members"][1 - index]
         pair_cfg = {**cfg, "peer_instance": peer["name"], "peer_instance_id": peer["id"],
                     "peer_ip": peer["rdma_ip"], "own_instance": own, "own_instance_id": own_id}
         _fleet_pair(package, pair_cfg, deadline)
     _fleet_cleanup(cfg['run_id'])
     _put(store, prefix + 'status.json', {**host_identity, 'complete': True,
-                                         'cleanup_complete': True, 'pair': index < 2})
+                                         'cleanup_complete': True, 'pair': paired})
     return proof
 
 

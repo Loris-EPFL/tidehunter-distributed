@@ -13,9 +13,9 @@ F6_MATRIX_SHA256 = '1186674f1706550f0faaac6d7852dcee711b43dba8c87b22be4dd071d768
 F6B_MATRIX_SHA256 = 'f5e680e6959f3a74369bae97c21354b6dc2911f0b6e15f048c6e7172e4c823de'
 F8_MATRIX_SHA256 = '30e7121a926003ebe18e691425db063c4093a942efdf5528913003720b9d5e1a'
 F7_MATRIX_SHA256 = '25ef27bc334edc0d07a84061427893063e162f16f8f1a986ea99d758ca2c05dd'
-READS_GEOMETRY_MATRIX_SHA256 = 'c27b1598f34949d642d3cc518985a2f92f5c388e77e2742da9ce780ce8b41aea'
-READS_REST_MATRIX_SHA256 = 'b5db99b28d0faf8386e5b885e25c55d50b74f732e9b220ef552bd6c90a761935'
-READS_REST2_MATRIX_SHA256 = 'c80e079b256fad0c765dc66fec387cdb7bac160c90aa0747ac184347cb5bbed4'
+READS_GEOMETRY_MATRIX_SHA256 = '1bd52092a5575a1d90ed20d22fd338266faa5a5520d5c48984e3d8b4ce460e62'
+READS_REST_MATRIX_SHA256 = 'c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e'
+READS_REST2_MATRIX_SHA256 = '1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7'
 VALKEY_READS_MATRIX_SHA256 = 'fbbecb9ecba897a624c388dc7ab51fe080fd2ce3363edfebf4b6069c5454c0a2'
 
 
@@ -116,6 +116,13 @@ def generate_order(jobs):
 
     def priority(block):
         job = block[0]
+        if (job.get('live_io_queues') in (8, 16)
+                and job.get('durability_tier') == 'native'
+                and job.get('profile') in ('read-concurrent', 'read-many32')
+                and job.get('value_size') == 8192 and job.get('concurrency') == 16):
+            # The queue-width probes exercise the live initiator's widest rings,
+            # so they run before every other live storage risk.
+            return -1
         if job.get('nvmeof_route') == 'live' and job.get('cohort') == 'cold_os_cache':
             return 0
         if (job.get('nvmeof_route') == 'live' and job.get('cohort') == 'primary_rf1'
@@ -147,8 +154,14 @@ def main():
     parser.add_argument('--generate', action='store_true', help='create a new order file without overwriting')
     parser.add_argument('--selection', choices=cloud_campaign.FOCUSED_SELECTIONS,
                         help='use a reviewed focused matrix instead of the original campaign')
+    parser.add_argument('--spec', type=Path,
+                        help='use a reviewed matrix specification file, for example the native twin')
     args = parser.parse_args()
-    if args.selection is None:
+    if args.selection is not None and args.spec is not None:
+        parser.error('choose one of --selection and --spec')
+    if args.spec is not None:
+        jobs = manual_campaign._reviewed_jobs(json.loads(args.spec.read_text()))
+    elif args.selection is None:
         spec = {key: value for key, value in manual_campaign.REVIEWED_SPEC.items() if key != 'suite'}
         jobs = cloud_campaign.make_matrix(spec)
     else:

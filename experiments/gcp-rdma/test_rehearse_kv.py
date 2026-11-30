@@ -1454,5 +1454,65 @@ class PerfRehearsalSpecTest(unittest.TestCase):
                          manual_campaign.PERF_MATRIX_SHA256)
 
 
+class NativeTwinRehearsalTest(unittest.TestCase):
+    """The twin is rehearsed on the local perf-lab path, not the owner fleet."""
+
+    def test_the_owner_rehearsal_refuses_the_native_twin(self):
+        import manual_campaign
+        with tempfile.TemporaryDirectory() as root:
+            args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
+                             binary=Path(sys.executable), libs=Path(sys.executable).parent,
+                             work=Path(root), tag="t1")
+            with mock.patch.object(rehearse_kv, "catalogue_spec",
+                                   return_value=manual_campaign.native_twin_spec()):
+                with self.assertRaisesRegex(rehearse_kv.RehearsalError, "local_dry_run.py"):
+                    rehearse_kv.load_cells(args, "t1")
+
+    def test_the_catalogue_keeps_native_cells_native(self):
+        import manual_campaign
+        jobs = rehearse_kv.catalogue_jobs(
+            rehearse_kv.generation_spec(manual_campaign.native_twin_spec()))
+        self.assertEqual(len(jobs), manual_campaign.NATIVE_TWIN_CELLS)
+        self.assertEqual({job["backend"] for job in jobs}, {"native"})
+        self.assertEqual(manual_campaign._digest(manual_campaign._json(jobs)),
+                         manual_campaign.NATIVE_TWIN_MATRIX_SHA256)
+
+    def test_a_real_native_cell_completes_in_each_durability_arm(self):
+        import manual_campaign
+        binary = Path(os.environ.get(
+            "KV_RESEARCH_BIN",
+            Path(rehearse_kv.ENGINE) / "target" / "debug" / "kv-research"))
+        if not binary.is_file():
+            self.skipTest("build kv-research or set KV_RESEARCH_BIN")
+        cells = ["5n-0314-native-64-write-concurrent-primary_rf1-group_barrier-r0",
+                 "5n-0314-native-64-write-concurrent-primary_rf1-page_cache-r0"]
+        with tempfile.TemporaryDirectory() as root:
+            spec = Path(root) / "spec.json"
+            spec.write_text(json.dumps(manual_campaign.native_twin_spec()))
+            self.assertEqual(rehearse_kv.main([
+                "--native-cells", ",".join(cells), "--spec", str(spec),
+                "--binary", str(binary), "--work", str(Path(root) / "work"),
+                "--tag", "t1", "--source-revision", "a" * 40]), 0)
+            receipt = json.loads(
+                (Path(root) / "work/native/t1/native-rehearsal.json").read_text())
+        self.assertTrue(receipt["complete"])
+        self.assertEqual(receipt["matrix_sha256"], manual_campaign.NATIVE_TWIN_MATRIX_SHA256)
+        self.assertEqual({cell["native_durability"] for cell in receipt["cells"]},
+                         {"value_wal_group_barrier", "page_cache"})
+        self.assertTrue(all(cell["status"] == "completed" for cell in receipt["cells"]))
+
+    def test_the_local_perf_lab_orders_every_native_cell(self):
+        import local_dry_run
+        import manual_campaign
+        import risk_order
+        spec = manual_campaign.native_twin_spec()
+        jobs = manual_campaign._reviewed_jobs(spec)
+        order = risk_order.generate_order(jobs)
+        self.assertEqual(order["planned_cases"], manual_campaign.NATIVE_TWIN_CELLS)
+        self.assertTrue(risk_order.validate_order(jobs, order))
+        self.assertEqual([job["case_id"] for job in local_dry_run.ordered_jobs(spec, order)],
+                         order["case_ids"])
+
+
 if __name__ == "__main__":
     unittest.main()

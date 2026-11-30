@@ -10,6 +10,7 @@
 //! immutable position; no index pin, cut or reference descriptor crosses it.
 use super::*;
 use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::tcp::live_read::{ControlTurn, InlineFlight};
 use smallvec::SmallVec;
 use std::hash::BuildHasher;
 use std::sync::Weak;
@@ -20,6 +21,12 @@ struct PlannedMember {
     position: VersionPosition,
     plan: MemberPlan,
 }
+mod admission;
+// `Credit` is held by flights, requests and batches alike; `Admission` owns
+// the one global budget.
+use self::admission::Admission;
+use self::admission::Credit;
+use self::admission::ReserveRefusal;
 mod live_inline;
 mod live_lane;
 mod read_trace;
@@ -53,7 +60,13 @@ struct FlightIndexEntry {
 // Fixed-capacity separate chaining avoids hash-table growth and retains no
 // uncharged allocations when the last consumer drops a flight. Stale entries
 // are removed when their slot is reused or when index capacity is needed.
+//
+// One registry exists per owner. Coalescing is per position, and a position
+// names exactly one owner, so callers of different owners never share this
+// lock. Slots keep a global index into the flat `State::flight_ready` array:
+// owner `n` owns `[base, base + slots)`.
 struct FlightRegistry {
+    base: usize,
     slots: Box<[Weak<ReadFlight>]>,
     slot_heads: Box<[usize]>,
     buckets: Box<[usize]>,
@@ -61,14 +74,24 @@ struct FlightRegistry {
     free: Vec<usize>,
     next_slot: usize,
     hasher: std::collections::hash_map::RandomState,
+    /// Test-only: members coalesced through the hash index instead of the
+    /// scan, so a test can prove which side of the threshold ran.
+    #[cfg(test)]
+    indexed_coalesced: usize,
 }
 
 impl FlightRegistry {
     const ENTRY_BYTES: usize =
         std::mem::size_of::<Option<FlightIndexEntry>>() + 3 * std::mem::size_of::<usize>(); // free stack and two buckets
 
-    fn new(slots: usize, capacity: usize) -> Self {
+    /// Members at or below which duplicate coalescing scans the distinct
+    /// prefix. The scan is cheaper than a preallocated hash index for a short
+    /// request, and a request holds at most [`MAX_REQUEST_MEMBERS`].
+    const SMALL_REQUEST_MEMBERS: usize = 32;
+
+    fn new(base: usize, slots: usize, capacity: usize) -> Self {
         Self {
+            base,
             slots: (0..slots).map(|_| Weak::new()).collect(),
             slot_heads: vec![NO_INDEX; slots].into_boxed_slice(),
             buckets: vec![NO_INDEX; capacity * 2].into_boxed_slice(),
@@ -76,14 +99,23 @@ impl FlightRegistry {
             free: (0..capacity).rev().collect(),
             next_slot: 0,
             hasher: std::collections::hash_map::RandomState::new(),
+            #[cfg(test)]
+            indexed_coalesced: 0,
         }
+    }
+
+    /// Turn a global slot index into this owner's local index.
+    fn local(&self, slot: usize) -> Option<usize> {
+        slot.checked_sub(self.base)
+            .filter(|slot| *slot < self.slots.len())
     }
 
     fn available_slot(&mut self, ready: &[FlightSignal]) -> Option<usize> {
         for offset in 0..self.slots.len() {
-            let slot = (self.next_slot + offset) % self.slots.len();
-            if self.slots[slot].strong_count() == 0 && ready[slot].is_ready() {
-                self.next_slot = (slot + 1) % self.slots.len();
+            let local = (self.next_slot + offset) % self.slots.len();
+            let slot = self.base + local;
+            if self.slots[local].strong_count() == 0 && ready[slot].is_ready() {
+                self.next_slot = (local + 1) % self.slots.len();
                 return Some(slot);
             }
         }
@@ -106,7 +138,8 @@ impl FlightRegistry {
                 .expect("allocated flight entry");
             if entry.node == node
                 && entry.position == *position
-                && let Some(flight) = self.slots[entry.slot].upgrade()
+                && let Some(local) = self.local(entry.slot)
+                && let Some(flight) = self.slots[local].upgrade()
             {
                 return Some((flight, entry.member));
             }
@@ -140,7 +173,8 @@ impl FlightRegistry {
                 .expect("allocated flight entry");
             if entry.node == node
                 && entry.position == *position
-                && let Some(flight) = self.slots[entry.slot].upgrade()
+                && let Some(local) = self.local(entry.slot)
+                && let Some(flight) = self.slots[local].upgrade()
                 && !flight.inline
             {
                 return Some((flight, entry.member));
@@ -155,7 +189,10 @@ impl FlightRegistry {
         reason = "the bucket chain only holds allocated entries, so every index resolves"
     )]
     fn clear_slot(&mut self, slot: usize) {
-        let mut index = std::mem::replace(&mut self.slot_heads[slot], NO_INDEX);
+        let Some(local) = self.local(slot) else {
+            return;
+        };
+        let mut index = std::mem::replace(&mut self.slot_heads[local], NO_INDEX);
         while index != NO_INDEX {
             let entry = self.entries[index].take().expect("allocated flight entry");
             let bucket = self.bucket(entry.node, &entry.position);
@@ -179,13 +216,14 @@ impl FlightRegistry {
             self.free.push(index);
             index = entry.slot_next;
         }
-        self.slots[slot] = Weak::new();
+        self.slots[local] = Weak::new();
     }
 
     fn reserve_entries(&mut self, count: usize, ready: &[FlightSignal]) -> bool {
         if self.free.len() < count {
-            for (slot, signal) in ready.iter().enumerate() {
-                if self.slots[slot].strong_count() == 0 && signal.is_ready() {
+            for local in 0..self.slots.len() {
+                let slot = self.base + local;
+                if self.slots[local].strong_count() == 0 && ready[slot].is_ready() {
                     self.clear_slot(slot);
                     if self.free.len() >= count {
                         break;
@@ -202,8 +240,11 @@ impl FlightRegistry {
     )]
     fn insert(&mut self, flight: &Arc<ReadFlight>) {
         let slot = flight.slot;
+        let Some(local) = self.local(slot) else {
+            return;
+        };
         self.clear_slot(slot);
-        self.slots[slot] = Arc::downgrade(flight);
+        self.slots[local] = Arc::downgrade(flight);
         for (member, position) in flight.positions.iter().enumerate() {
             let bucket = self.bucket(flight.node, position);
             let index = self.free.pop().expect("flight index capacity reserved");
@@ -213,13 +254,17 @@ impl FlightRegistry {
                 slot,
                 member,
                 bucket_next: self.buckets[bucket],
-                slot_next: self.slot_heads[slot],
+                slot_next: self.slot_heads[local],
             });
             self.buckets[bucket] = index;
-            self.slot_heads[slot] = index;
+            self.slot_heads[local] = index;
         }
     }
 }
+
+/// Most members one owner request may carry. A page is split into waves of at
+/// most this many members.
+const MAX_REQUEST_MEMBERS: usize = 256;
 
 const BACKPRESSURE: &str = "remote read admission is full";
 const BYTE_BUDGET: &str = "request exceeds pending read byte budget";
@@ -322,6 +367,15 @@ impl ReadBatch {
             }
             planned.push_back((node, members));
         }
+        // A page with no member to fetch (all cache hits or all absent) costs
+        // no owner read; only a page with work counts toward waves per page.
+        if !planned.is_empty() {
+            service
+                .state
+                .diagnostics
+                .batch_pages
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Self {
             values,
             reads: VecDeque::new(),
@@ -368,11 +422,13 @@ impl ReadBatch {
         let mut skipped = 0;
         while skipped < self.groups.len() {
             let (node, group) = self.groups.front_mut().expect("nonempty groups");
-            let retained = *service.state.retained.lock();
-            let available = service.max_bytes() - retained.1;
+            // The owner's remaining share, or the whole global remainder when
+            // it retains nothing. A snapshot only: `submit_until_planned`
+            // reserves the real pair and may still refuse this wave.
+            let available = service.available_wave_bytes(*node);
             let mut bytes = 512usize;
             let mut count = 0;
-            for member in group.iter().take(256) {
+            for member in group.iter().take(MAX_REQUEST_MEMBERS) {
                 let charge = member.plan.charge;
                 if charge > available.saturating_sub(bytes) {
                     break;
@@ -431,6 +487,12 @@ impl ReadBatch {
             request.subscribe(signal);
             drop(group.drain(..count));
             skipped = 0;
+            // One admitted owner request is one wave of the page.
+            service
+                .state
+                .diagnostics
+                .batch_waves
+                .fetch_add(1, Ordering::Relaxed);
             self.reads.push_back((slots, request));
             if group.is_empty() {
                 self.groups.pop_front();
@@ -585,10 +647,15 @@ impl FlightSignal {
     fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
-    fn retire(&self) {
-        // Publish retirement only while holding the subscription lock. A
-        // reused slot may begin immediately after ready becomes visible, but
-        // its subscriber cannot enter this generation's drain.
+    /// Publish retirement to this flight's direct waiters and collect its
+    /// batch subscribers for one batched wake.
+    ///
+    /// Publish retirement only while holding the subscription lock. A reused
+    /// slot may begin immediately after ready becomes visible, but its
+    /// subscriber cannot enter this generation's drain. A signal already in
+    /// `signals` is not collected twice: several flights of one completed
+    /// batch share it, and the batch wakes it once.
+    fn retire_into(&self, signals: &mut SmallVec<[Arc<BatchSignal>; 2]>) {
         #[cfg(test)]
         self.retiring.fetch_add(1, Ordering::Release);
         let mut subscribers = self.wait_lock.lock();
@@ -597,8 +664,11 @@ impl FlightSignal {
         self.ready.store(true, Ordering::Release);
         self.changed.notify_all();
         for subscriber in std::mem::take(&mut *subscribers) {
-            if let Some(signal) = subscriber.upgrade() {
-                signal.notify();
+            let Some(signal) = subscriber.upgrade() else {
+                continue;
+            };
+            if !signals.iter().any(|known| Arc::ptr_eq(known, &signal)) {
+                signals.push(signal);
             }
         }
     }
@@ -662,30 +732,41 @@ struct State {
     failed: AtomicBool,
     first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
     live_inline_reads: bool,
+    /// Inline flights one lane admits at the same time.
+    max_inline_reads_per_lane: usize,
     pin_read_lanes: bool,
     /// Drain commands accepted by live workers and not yet completed.
     live_drains: AtomicUsize,
     live_unreleased: Mutex<Vec<UnreleasedLiveGrant>>,
     stopped: AtomicBool,
-    retained: Mutex<(usize, usize)>,
+    admission: Admission,
     admission_paused: AtomicBool,
-    admission_generation: AtomicU64,
-    admission_changed: parking_lot::Condvar,
     /// Test-only one-shot pause at the admission wait, reporting the credit
-    /// count and generation the waiter observed under the retained lock.
+    /// count and generation the waiter observed under the park lock.
     #[cfg(test)]
     admission_wait_pause: Mutex<Option<AdmissionWaitPause>>,
     // Fixed flight signals, weak slots and exact-reference index are reserved from pending bytes.
     flight_ready: Box<[FlightSignal]>,
+    /// One weak slot per flight slot, owned by an inline flight while it runs.
+    /// Poison wakes every registered flight: a fixed-size fan-out.
+    inline_wakers: Box<[Mutex<Weak<InlineFlight>>]>,
     live_read_submissions: AtomicU64,
     diagnostics: ReadDiagnostics,
     trace: Arc<ReadTrace>,
     owner_diagnostics: Box<[(u32, ReadDiagnostics)]>,
-    flights: Mutex<FlightRegistry>,
+    /// One registry per owner. A position names one owner, so coalescing and
+    /// slot reuse never share this lock across owners.
+    flights: Box<[Mutex<FlightRegistry>]>,
     coalesced_members: AtomicU64,
     flight_metadata_bytes: usize,
     #[cfg(test)]
-    inline_mutex_fallbacks: AtomicUsize,
+    inline_leader_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    #[cfg(test)]
+    inline_follower_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    /// Set by a stopping lane worker while it keeps its cache reachable for
+    /// inline callers; one flag per owner.
+    #[cfg(test)]
+    worker_shutdown_waiting: Box<[AtomicBool]>,
     #[cfg(test)]
     inline_retirement_pause: ReactorPause,
     #[cfg(test)]
@@ -700,17 +781,50 @@ impl State {
     fn poison(&self) {
         self.failed.store(true, Ordering::Release);
         self.notify_batches();
-        self.notify_admission();
+        self.wake_inline_flights();
+        self.wake_all_admission_waiters();
+    }
+    /// Wake every registered inline flight. Bounded by the fixed slot array.
+    fn wake_inline_flights(&self) {
+        for slot in &self.inline_wakers {
+            if let Some(flight) = slot.lock().upgrade() {
+                flight.wake();
+            }
+        }
     }
     fn notify_batches(&self) {
         for flight in &self.flight_ready {
             flight.notify_batches();
         }
     }
-    fn notify_admission(&self) {
-        let _retained = self.retained.lock();
-        self.admission_generation.fetch_add(1, Ordering::Release);
-        self.admission_changed.notify_all();
+    /// Retire a completed flight's signal into `signals` without waking yet.
+    fn retire_flight(&self, slot: usize, signals: &mut SmallVec<[Arc<BatchSignal>; 2]>) {
+        self.flight_ready[slot].retire_into(signals);
+    }
+    /// One completion batch: one wake per distinct caller collection, one
+    /// admission wake, and one counter update for both. Never delays a
+    /// deadline, because every result was published before this call.
+    fn notify_completion_batch(&self, signals: SmallVec<[Arc<BatchSignal>; 2]>) {
+        let mut wakes = 0u64;
+        for signal in &signals {
+            signal.notify();
+            wakes += 1;
+        }
+        let admission_woke = self.note_admission_progress();
+        wakes += u64::from(admission_woke);
+        // Relaxed: cumulative diagnostics; no data is published through them.
+        self.diagnostics
+            .completion_batches
+            .fetch_add(1, Ordering::Relaxed);
+        self.diagnostics
+            .completion_wakes
+            .fetch_add(wakes, Ordering::Relaxed);
+    }
+    /// Retire and notify one completed flight.
+    fn retire_flight_and_notify(&self, slot: usize) {
+        let mut signals = SmallVec::new();
+        self.retire_flight(slot, &mut signals);
+        self.notify_completion_batch(signals);
     }
 }
 struct PoisonOnPanic<'a>(&'a State);
@@ -721,53 +835,149 @@ impl Drop for PoisonOnPanic<'_> {
         }
     }
 }
-struct Credit {
-    state: Arc<State>,
-    bytes: usize,
-    requests: usize,
-}
-impl Drop for Credit {
-    fn drop(&mut self) {
-        let mut retained = self.state.retained.lock();
-        retained.0 -= self.requests;
-        retained.1 -= self.bytes;
-        self.state
-            .admission_generation
-            .fetch_add(1, Ordering::Release);
-        self.state.admission_changed.notify_all();
-    }
-}
 #[cfg(test)]
 pub(super) struct AdmissionPause(Arc<State>);
 #[cfg(test)]
 impl Drop for AdmissionPause {
     fn drop(&mut self) {
-        let _retained = self.0.retained.lock();
         if !self.0.failed.load(Ordering::Acquire) && !self.0.stopped.load(Ordering::Acquire) {
-            self.0.admission_paused.store(false, Ordering::Release);
-            self.0.admission_generation.fetch_add(1, Ordering::Release);
-            self.0.admission_changed.notify_all();
+            // SeqCst: the reverse of the admission handshake in `try_reserve`.
+            self.0.admission_paused.store(false, Ordering::SeqCst);
+            self.0.wake_all_admission_waiters();
         }
     }
 }
 
+/// One lane's admission gate: lane-worker requests and inline flights are
+/// mutually exclusive, and inline flights are bounded by the configured
+/// per-lane limit. Both counts live in one atomic so an admission of either
+/// kind is a single compare-and-exchange: a lane-worker request cannot land
+/// while an inline flight runs, and an inline flight cannot land while lane
+/// work is admitted.
+///
+/// The low half counts inline flights; the high half counts admitted
+/// lane-worker requests. Every CAS loop is bounded.
 struct LaneScheduling {
-    inline_reserved: bool,
+    state: AtomicUsize,
 }
-struct InlineLaneReservation(Arc<Mutex<LaneScheduling>>);
+impl LaneScheduling {
+    const WORK_STEP: usize = 1 << (usize::BITS / 2);
+    const INLINE_MASK: usize = Self::WORK_STEP - 1;
+    /// Set when the lane worker stops. It refuses every new admission, so no
+    /// inline flight can start after the worker decides to take the cache for
+    /// its final drain.
+    const CLOSED: usize = 1 << (usize::BITS - 2);
+    /// Bounded CAS attempts per admission. Contention on one lane is bounded
+    /// by its callers, so exhausting the attempts means the lane is busy.
+    const ATTEMPTS: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+        }
+    }
+
+    /// Admit one inline flight when no lane work is admitted and fewer than
+    /// `limit` flights are running. Returns the new inline count.
+    fn try_admit_inline(&self, limit: usize) -> Option<usize> {
+        for _ in 0..Self::ATTEMPTS {
+            // Acquire: observe a released lane-work admission before admitting.
+            let state = self.state.load(Ordering::Acquire);
+            if state >= Self::WORK_STEP {
+                return None;
+            }
+            let inline = state & Self::INLINE_MASK;
+            if inline >= limit {
+                return None;
+            }
+            // AcqRel: publish this flight and observe the previous admission.
+            if self
+                .state
+                .compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(inline + 1);
+            }
+        }
+        None
+    }
+
+    fn release_inline(&self) {
+        // Release: pair with the Acquire load of the next admission.
+        self.state.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Admit one lane-worker request when no inline flight is running.
+    fn try_admit_lane_work(&self) -> bool {
+        for _ in 0..Self::ATTEMPTS {
+            // Acquire: observe a released inline flight before admitting work.
+            let state = self.state.load(Ordering::Acquire);
+            if state & (Self::INLINE_MASK | Self::CLOSED) != 0 {
+                return false;
+            }
+            let Some(next) = state.checked_add(Self::WORK_STEP) else {
+                return false;
+            };
+            // AcqRel: publish this request and observe the previous admission.
+            if self
+                .state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn release_lane_work(&self) {
+        // Release: pair with the Acquire load of the next admission.
+        self.state.fetch_sub(Self::WORK_STEP, Ordering::Release);
+    }
+
+    /// Refuse every new admission on this lane. The worker sets this before
+    /// its final drain; `has_inline` still reports the flights that were
+    /// admitted before the close.
+    pub(super) fn close_inline(&self) {
+        // AcqRel: publish the refusal and observe earlier admissions.
+        self.state.fetch_or(Self::CLOSED, Ordering::AcqRel);
+    }
+
+    /// Whether an inline flight holds this lane. The lane worker must not take
+    /// the cache out of the driver while one does.
+    pub(super) fn has_inline(&self) -> bool {
+        // Acquire: observe a flight published before the worker decides.
+        self.state.load(Ordering::Acquire) & Self::INLINE_MASK != 0
+    }
+}
+struct InlineLaneReservation(Arc<LaneScheduling>);
 impl Drop for InlineLaneReservation {
     fn drop(&mut self) {
-        self.0.lock().inline_reserved = false;
+        self.0.release_inline();
     }
 }
 
 struct LaneCredit {
     outstanding: Arc<AtomicUsize>,
+    /// Present for a lane-worker request: releases the lane's work admission.
+    work: Option<Arc<LaneScheduling>>,
 }
 impl Drop for LaneCredit {
     fn drop(&mut self) {
         self.outstanding.fetch_sub(1, Ordering::Release);
+        if let Some(work) = &self.work {
+            work.release_lane_work();
+        }
     }
+}
+
+/// One selected lane and the outstanding count that releases it.
+///
+/// The pair is built together so a refusal after lane selection cannot leak a
+/// lane credit: dropping the pair releases it.
+struct LaneAdmission {
+    lane: Lane,
+    credit: LaneCredit,
 }
 struct Request {
     lane: usize,
@@ -815,7 +1025,9 @@ impl Request {
         }
     }
 
-    fn complete_nvme(self, result: ReadCompletion) {
+    /// Publish one terminal result and return its flight slot for a batched
+    /// retirement. The caller retires and wakes the whole batch once.
+    fn publish_completion(self, result: ReadCompletion) -> usize {
         if self.sampled {
             let duration = self.submitted.map(elapsed);
             self._credit
@@ -856,12 +1068,11 @@ impl Request {
         }
         // Transport has relinquished this request's application buffers. The
         // endpoint separately owns any fixed registered slots still in DMA.
-        let state = self._credit.state.clone();
         let flight_slot = self.flight.slot;
         let credit = self._credit.clone();
         *self.flight.completion.result.lock() = Some(result);
         #[cfg(test)]
-        if let Some((entered, resume)) = state.completion_pause.lock().take() {
+        if let Some((entered, resume)) = self._credit.state.completion_pause.lock().take() {
             entered.send(()).unwrap();
             resume.recv().unwrap();
         }
@@ -869,8 +1080,14 @@ impl Request {
         // completed payload; live flights keep their own charge for consumers.
         drop(self);
         drop(credit);
-        state.flight_ready[flight_slot].retire();
-        state.notify_admission();
+        flight_slot
+    }
+
+    /// Publish and wake one completion as a batch of one.
+    fn complete_nvme(self, result: ReadCompletion) {
+        let state = self._credit.state.clone();
+        let flight_slot = self.publish_completion(result);
+        state.retire_flight_and_notify(flight_slot);
     }
 }
 
@@ -924,8 +1141,13 @@ struct Lane {
     index: usize,
     client: Arc<Mutex<Client>>,
     outstanding: Arc<AtomicUsize>,
-    scheduling: Arc<Mutex<LaneScheduling>>,
+    scheduling: Arc<LaneScheduling>,
     driver: Arc<Mutex<ReactorLane>>,
+    /// Long driver holds of this lane (worker close or drain, inline leader
+    /// eviction). Read by a caller outside the lane before it waits on the
+    /// driver; shared with the lane's cache so an inline leader publishes its
+    /// eviction too.
+    control_turn: ControlTurn,
 }
 // Live processing takes `driver` before `client`. Callers try both locks;
 // the live endpoint actor uses neither, so one inline I/O cannot stall it.
@@ -1220,10 +1442,32 @@ fn drive_live_reads(
     }
 }
 
+/// One owner's reactor submission handle.
+///
+/// Callers of other owners never lock it, and a cleared handle is a stale
+/// service: a submission fails with the same error as before a reactor existed.
+struct ReactorHandle(Mutex<Option<mpsc::SyncSender<ReadCommand>>>);
+impl ReactorHandle {
+    fn new(sender: mpsc::SyncSender<ReadCommand>) -> Self {
+        Self(Mutex::new(Some(sender)))
+    }
+    /// Clone this owner's sender. The clone keeps the channel open after the
+    /// lock is dropped, so the hot path holds no handle lock across the send.
+    fn sender(&self) -> Option<mpsc::SyncSender<ReadCommand>> {
+        self.0.lock().clone()
+    }
+    fn clear(&self) {
+        *self.0.lock() = None;
+    }
+}
+
 pub(crate) struct ReadService {
     state: Arc<State>,
-    lanes: RwLock<Vec<Vec<Lane>>>,
-    sender: Mutex<Vec<mpsc::SyncSender<ReadCommand>>>,
+    /// One lane set per owner, so admission of different owners never shares
+    /// this lock.
+    lanes: Box<[RwLock<Vec<Lane>>]>,
+    /// One submission handle per owner.
+    reactors: Box<[ReactorHandle]>,
     thread: Mutex<Vec<JoinHandle<()>>>,
     next: Vec<AtomicUsize>,
     max_requests: usize,
@@ -1471,6 +1715,64 @@ impl ReadService {
         LocalDbError::new(BACKPRESSURE)
     }
 
+    /// Backpressure from the per-owner byte share, counted on the owner whose
+    /// retained bytes split the wave.
+    fn owner_backpressure(&self, node: usize) -> LocalDbError {
+        self.state
+            .diagnostics
+            .admission_retry_owner_bytes
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some((_, owner)) = self.state.owner_diagnostics.get(node) {
+            owner
+                .admission_retry_owner_bytes
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        LocalDbError::new(BACKPRESSURE)
+    }
+
+    /// Byte charge this owner may take in one wave now.
+    ///
+    /// An owner that retains nothing may use the whole global remainder, so a
+    /// page wider than the share still goes in one wave. Otherwise the wave is
+    /// bounded by the owner's remaining share and by the global remainder.
+    fn available_wave_bytes(&self, node: usize) -> usize {
+        let max_bytes = self.max_bytes();
+        let global = max_bytes.saturating_sub(self.state.retained_bytes());
+        let owner = self.state.retained_owner_bytes(node);
+        if owner == 0 {
+            global
+        } else {
+            self.state
+                .owner_byte_share(max_bytes)
+                .saturating_sub(owner)
+                .min(global)
+        }
+    }
+
+    /// One batched page decoded by the fixed decode pool.
+    pub(crate) fn note_decode_pool_batch(&self) {
+        self.state
+            .diagnostics
+            .decode_pool_batches
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One batched page decoded inline on the caller.
+    pub(crate) fn note_decode_inline_batch(&self) {
+        self.state
+            .diagnostics
+            .decode_inline_batches
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Queue wait of one pooled batch, summed over its chunks.
+    pub(crate) fn note_decode_pool_wait(&self, nanos: u64) {
+        self.state
+            .diagnostics
+            .decode_pool_queue_wait_ns
+            .fetch_add(nanos, Ordering::Relaxed);
+    }
+
     const FLIGHT_SLOT_BYTES: usize = std::mem::size_of::<Weak<ReadFlight>>()
         + std::mem::size_of::<ReadFlight>()
         + std::mem::size_of::<FlightCompletion>()
@@ -1495,36 +1797,63 @@ impl ReadService {
         recovery_stats: &mut RecoveryStats,
         first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
     ) -> Result<Self, LocalDbError> {
-        let index_capacity = (config.max_pending_read_bytes
-            - std::mem::size_of::<FlightRegistry>()
-            - Self::FLIGHT_SLOT_BYTES
-            - 512)
+        let owners = config.endpoints.len().max(1);
+        // The index and slot allowances divide by owner because each owner
+        // owns its own registry. The byte cap below stays one global number:
+        // it charges coordinator memory, not per-owner work. Admission also
+        // keeps one byte counter per owner as a fairness reservation inside
+        // that cap, so one page wave is not split by another owner's charge.
+        let index_capacity = config
+            .max_pending_read_bytes
+            .saturating_sub(std::mem::size_of::<FlightRegistry>() * owners)
+            .saturating_sub(Self::FLIGHT_SLOT_BYTES)
+            .saturating_sub(512)
             .div_ceil(MIN_MEMBER_BYTES + FlightRegistry::ENTRY_BYTES)
             .min(config.max_pending_reads.saturating_mul(256))
-            .max(1);
-        let index_bytes =
-            std::mem::size_of::<FlightRegistry>() + index_capacity * FlightRegistry::ENTRY_BYTES;
+            .max(1)
+            / owners;
+        let index_capacity = index_capacity.max(1);
+        let index_bytes = owners * std::mem::size_of::<FlightRegistry>()
+            + index_capacity * owners * FlightRegistry::ENTRY_BYTES;
         let flight_slots = config.max_pending_reads.min(
-            (config.max_pending_read_bytes - index_bytes - MIN_MEMBER_BYTES - 3 * 256)
+            config
+                .max_pending_read_bytes
+                .saturating_sub(index_bytes)
+                .saturating_sub(MIN_MEMBER_BYTES)
+                .saturating_sub(3 * 256)
                 / (Self::FLIGHT_SLOT_BYTES + 512),
         );
+        let owner_flight_slots = (flight_slots / owners).max(1);
+        let flight_slots = owner_flight_slots * owners;
         let flight_metadata_bytes = flight_slots * Self::FLIGHT_SLOT_BYTES + index_bytes;
+        if flight_metadata_bytes >= config.max_pending_read_bytes {
+            // Per-owner registries make this reachable at the configured
+            // minimum budget with many owners. Fail the open by name instead
+            // of opening an authority whose every read is refused.
+            return Err(LocalDbError::new(
+                "read flight metadata exceeds the pending read byte budget",
+            ));
+        }
+        let read_lanes = config.effective_read_lanes();
         let state = Arc::new(State {
             failed: AtomicBool::new(false),
             first_failure,
             pin_read_lanes: config.pin_read_lanes,
             live_inline_reads: config.live_nvme.inline_reads,
+            max_inline_reads_per_lane: config.max_inline_reads_per_lane,
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
-            retained: Mutex::new((0, 0)),
+            admission: Admission::new(owners),
             admission_paused: AtomicBool::new(false),
-            admission_generation: AtomicU64::new(0),
-            admission_changed: parking_lot::Condvar::new(),
             #[cfg(test)]
             admission_wait_pause: Mutex::new(None),
             flight_ready: (0..flight_slots)
                 .map(|_| FlightSignal::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            inline_wakers: (0..flight_slots)
+                .map(|_| Mutex::new(Weak::new()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             live_read_submissions: AtomicU64::new(0),
@@ -1536,11 +1865,27 @@ impl ReadService {
                 .map(|endpoint| (endpoint.partition, ReadDiagnostics::default()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            flights: Mutex::new(FlightRegistry::new(flight_slots, index_capacity)),
+            flights: (0..owners)
+                .map(|node| {
+                    Mutex::new(FlightRegistry::new(
+                        node * owner_flight_slots,
+                        owner_flight_slots,
+                        index_capacity,
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             coalesced_members: AtomicU64::new(0),
             flight_metadata_bytes,
             #[cfg(test)]
-            inline_mutex_fallbacks: AtomicUsize::new(0),
+            inline_leader_pause: Mutex::new(None),
+            #[cfg(test)]
+            inline_follower_pause: Mutex::new(None),
+            #[cfg(test)]
+            worker_shutdown_waiting: (0..owners)
+                .map(|_| AtomicBool::new(false))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             #[cfg(test)]
             inline_retirement_pause: Mutex::new(None),
             #[cfg(test)]
@@ -1548,19 +1893,17 @@ impl ReadService {
             #[cfg(test)]
             completion_pause: Mutex::new(None),
             #[cfg(test)]
-            reactor_pause: (0..config.endpoints.len())
+            reactor_pause: (0..owners * read_lanes)
                 .map(|_| Mutex::new(None))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         });
         let mut service = Self {
             state,
-            lanes: RwLock::new(Vec::new()),
-            sender: Mutex::new(Vec::new()),
+            lanes: Vec::new().into_boxed_slice(),
+            reactors: Vec::new().into_boxed_slice(),
             thread: Mutex::new(Vec::new()),
-            next: (0..config.endpoints.len())
-                .map(|_| AtomicUsize::new(0))
-                .collect(),
+            next: (0..owners).map(|_| AtomicUsize::new(0)).collect(),
             max_requests: config.max_pending_reads,
             max_bytes: config
                 .max_pending_read_bytes
@@ -1574,22 +1917,26 @@ impl ReadService {
             test_inline_reads: std::sync::atomic::AtomicU8::new(0),
         };
         let mut clients = clients.into_iter();
-        let read_lanes = config.effective_read_lanes();
-        for node in 0..config.endpoints.len() {
+        let mut lanes_by_owner = Vec::with_capacity(owners);
+        let mut reactors = Vec::with_capacity(owners);
+        for node in 0..owners {
             let base = node * read_lanes;
             let mut lanes = Vec::with_capacity(read_lanes);
             for _ in 0..read_lanes {
                 let client = clients.next().expect("sized client list");
                 recovery_stats.add_connection(client.connect_profile());
+                let (counters, io_timeout, pool, connect_timeout_ms) = client.read_lane_context();
                 let client = Arc::new(Mutex::new(client));
                 let index = base + lanes.len();
-                let scheduling = Arc::new(Mutex::new(LaneScheduling {
-                    inline_reserved: false,
-                }));
+                let scheduling = Arc::new(LaneScheduling::new());
+                let control_turn = ControlTurn::default();
+                let mut live_cache = super::super::tcp::live_read::LiveReadCache::default();
+                live_cache.set_lane_context(counters, io_timeout, pool, connect_timeout_ms);
+                live_cache.set_control_turn(control_turn.clone());
                 let driver = Arc::new(Mutex::new(ReactorLane {
                     #[cfg(test)]
                     node,
-                    live_cache: Some(super::super::tcp::live_read::LiveReadCache::default()),
+                    live_cache: Some(live_cache),
                 }));
                 let lane = Lane {
                     index,
@@ -1597,47 +1944,73 @@ impl ReadService {
                     outstanding: Arc::new(AtomicUsize::new(0)),
                     scheduling,
                     driver,
+                    control_turn,
                 };
                 lanes.push(lane);
             }
-            service.lanes.get_mut().push(lanes.clone());
-            // At most endpoints * (flight_slots + 1) fixed channel slots.
-            // Global flight credits bound aggregate request occupancy; each
-            // owner can still use the full global allowance.
-            let (sender, receiver) = mpsc::sync_channel(flight_slots + 1);
+            // At most owners * (owner_flight_slots + 1) fixed channel slots.
+            // The global request credit bounds aggregate occupancy; one owner
+            // can use only its own share of the fixed slots.
+            let (sender, receiver) = mpsc::sync_channel(owner_flight_slots + 1);
             let state = service.state.clone();
+            let worker_lanes = lanes.clone();
             let thread = thread::Builder::new()
                 .name(format!("wal-read-reactor-{node}"))
                 .spawn(move || {
-                    drive_live_reads(state, receiver, lanes, node, base, epoch, flight_slots);
+                    drive_live_reads(
+                        state,
+                        receiver,
+                        worker_lanes,
+                        node,
+                        base,
+                        epoch,
+                        owner_flight_slots,
+                    );
                 });
             match thread {
                 Ok(thread) => {
                     service.thread.get_mut().push(thread);
-                    service.sender.get_mut().push(sender);
+                    lanes_by_owner.push(RwLock::new(lanes));
+                    reactors.push(ReactorHandle::new(sender));
                 }
                 Err(error) => return Err(LocalDbError::component(error)),
             }
         }
+        service.lanes = lanes_by_owner.into_boxed_slice();
+        service.reactors = reactors.into_boxed_slice();
         Ok(service)
     }
     #[cfg(test)]
     fn pause_idle_nvmeof(&self, allow_failed: bool) -> Result<AdmissionPause, LocalDbError> {
-        let retained = self.state.retained.lock();
         if (!allow_failed && self.failed()) || self.state.stopped.load(Ordering::Acquire) {
             return Err(LocalDbError::new("read authority is poisoned or closed"));
         }
-        if retained.0 != 0
-            || retained.1 != 0
-            || self.state.admission_paused.swap(true, Ordering::AcqRel)
-        {
+        // SeqCst: the pause handshake compares these counters in a total order
+        // with `admission_paused`; the second read closes the window in which a
+        // reservation lands after the flag is set.
+        if self.state.retained_counts_seqcst() != (0, 0) {
             return Err(LocalDbError::new(
                 "finish or drop outstanding reads before changing NVMe-oF",
             ));
         }
-        let pause = AdmissionPause(self.state.clone());
-        drop(retained);
-        Ok(pause)
+        // SeqCst: an admission reserves with SeqCst and rechecks this flag
+        // with SeqCst, so one side of the handshake always observes the other.
+        if self.state.admission_paused.swap(true, Ordering::SeqCst) {
+            return Err(LocalDbError::new(
+                "finish or drop outstanding reads before changing NVMe-oF",
+            ));
+        }
+        if self.state.retained_counts_seqcst() != (0, 0) {
+            // SeqCst: same handshake; this caller owns the flag it just set.
+            self.state.admission_paused.store(false, Ordering::SeqCst);
+            // Admissions refused by the transient pause refunded silently, so
+            // they did not wake anyone. Wake waiters now that the pause ended.
+            self.state.wake_all_admission_waiters();
+            return Err(LocalDbError::new(
+                "finish or drop outstanding reads before changing NVMe-oF",
+            ));
+        }
+        Ok(AdmissionPause(self.state.clone()))
     }
 
     /// Ask one owner's bounded lane actors to release idle victim grants.
@@ -1648,8 +2021,8 @@ impl ReadService {
         generation: u64,
         files: &[u64],
     ) -> bool {
-        let lanes = self.lanes.read().get(node).map_or(0, Vec::len);
-        let sender = self.sender.lock().get(node).cloned();
+        let lanes = self.lanes.get(node).map_or(0, |lanes| lanes.read().len());
+        let sender = self.reactors.get(node).and_then(ReactorHandle::sender);
         let Some(sender) = sender.filter(|_| lanes != 0) else {
             return false;
         };
@@ -1681,8 +2054,16 @@ impl ReadService {
     #[cfg(test)]
     pub(super) fn pause_live_for_retirement(&self) -> Result<AdmissionPause, LocalDbError> {
         let pause = self.pause_idle_nvmeof(false)?;
-        let lanes = self.lanes.read().iter().map(Vec::len).sum::<usize>();
-        let senders = self.sender.lock().clone();
+        let lanes = self
+            .lanes
+            .iter()
+            .map(|lanes| lanes.read().len())
+            .sum::<usize>();
+        let senders = self
+            .reactors
+            .iter()
+            .filter_map(ReactorHandle::sender)
+            .collect::<Vec<_>>();
         if lanes == 0 || senders.is_empty() {
             return Err(LocalDbError::new(
                 "live read lanes unavailable for retirement",
@@ -1731,7 +2112,7 @@ impl ReadService {
     }
 
     pub(super) fn ensure_idle(&self) -> Result<(), LocalDbError> {
-        if self.state.retained.lock().0 != 0 {
+        if self.state.retained_requests() != 0 {
             return Err(LocalDbError::new(
                 "finish or drop outstanding reads before diagnostics",
             ));
@@ -1754,7 +2135,7 @@ impl ReadService {
     }
     #[cfg(test)]
     pub(super) fn lane_client(&self, node: usize, lane: usize) -> Arc<Mutex<Client>> {
-        self.lanes.read()[node][lane].client.clone()
+        self.lanes[node].read()[lane].client.clone()
     }
     /// Live read submissions so far, inline and lane alike.
     #[cfg(test)]
@@ -1763,7 +2144,7 @@ impl ReadService {
     }
     /// Park the next admission wait before it blocks. Returns (entered,
     /// resume): the waiter reports the credit count and generation it observed
-    /// under the retained lock, then blocks until `resume` is sent. One shot.
+    /// under the park lock, then blocks until `resume` is sent. One shot.
     #[cfg(test)]
     pub(super) fn pause_admission_wait(
         &self,
@@ -1779,11 +2160,10 @@ impl ReadService {
         reset: bool,
     ) -> Result<Vec<super::super::tcp::ConnectionProfile>, LocalDbError> {
         self.lanes
-            .read()
             .iter()
             .map(|lanes| {
                 let mut profile = super::super::tcp::ConnectionProfile::default();
-                for lane in lanes {
+                for lane in lanes.read().iter() {
                     profile.add(
                         lane.client
                             .lock()
@@ -1797,13 +2177,18 @@ impl ReadService {
     }
     pub(super) fn stop(&self) {
         self.stop_actor();
-        self.lanes.write().clear();
+        for lanes in &self.lanes {
+            lanes.write().clear();
+        }
     }
     fn stop_actor(&self) {
         self.state.stopped.store(true, Ordering::Release);
         self.state.notify_batches();
+        self.state.wake_inline_flights();
         self.notify_admission();
-        self.sender.lock().clear();
+        for reactor in &self.reactors {
+            reactor.clear();
+        }
         // Serialize all shutdown callers through the join, so a second caller
         // returns only after the reactor's terminal completions.
         let mut thread_guard = self.thread.lock();
@@ -1813,8 +2198,10 @@ impl ReadService {
             }
         }
         // Join any caller-owned lane before the authority directory lock drops.
-        for lane in self.lanes.read().iter().flatten() {
-            drop(lane.client.lock());
+        for lanes in &self.lanes {
+            for lane in lanes.read().iter() {
+                drop(lane.client.lock());
+            }
         }
     }
 
@@ -1829,12 +2216,13 @@ impl ReadService {
         self.state.poison();
     }
 
+    /// Close must wake every waiter, registered or not yet parked.
     fn notify_admission(&self) {
-        self.state.notify_admission();
+        self.state.wake_all_admission_waiters();
     }
 
     pub(crate) fn admission_generation(&self) -> u64 {
-        self.state.admission_generation.load(Ordering::Acquire)
+        self.state.admission_generation()
     }
 
     /// Start a read-trace call record; `state` is private to this module, so the
@@ -1851,42 +2239,13 @@ impl ReadService {
     /// a load deadline, as a native read never fails because of load: every
     /// held credit is released by its read's completion, failure or per-I/O
     /// timeout, and every release, poison, stop and unpause bumps the
-    /// generation under `retained` before notifying, so no wakeup is lost.
+    /// generation before notifying, so no wakeup is lost.
     pub(crate) fn wait_admission(
         &self,
         observed: u64,
         deadline: Option<Instant>,
     ) -> Result<(), LocalDbError> {
-        let mut retained = self.state.retained.lock();
-        loop {
-            if self.failed() || self.state.stopped.load(Ordering::Acquire) {
-                return Err(LocalDbError::new("read authority is poisoned or closed"));
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                // A spent admission budget is a deadline the caller may retry.
-                return Err(deadline_error("remote read admission deadline expired"));
-            }
-            if self.admission_generation() != observed {
-                return Ok(());
-            }
-            // One-shot test pause: the waiter has checked the state under the
-            // retained lock and is about to block, so the caller can observe
-            // the parked wait instead of sampling a timing bound.
-            #[cfg(test)]
-            if let Some((entered, resume)) = self.state.admission_wait_pause.lock().take() {
-                let _ = entered.send((retained.0, self.admission_generation()));
-                let _ = resume.recv();
-            }
-            match deadline {
-                Some(deadline) => {
-                    let _ = self
-                        .state
-                        .admission_changed
-                        .wait_until(&mut retained, deadline);
-                }
-                None => self.state.admission_changed.wait(&mut retained),
-            }
-        }
+        self.state.wait_admission(observed, deadline)
     }
     /// A blocking scalar caller can own an idle lane directly. Deferred reads
     /// retain the reactor path; no active lane or outstanding credit is stolen.
@@ -1993,7 +2352,7 @@ impl ReadService {
         if self.failed() || self.state.stopped.load(Ordering::Acquire) {
             return Err(LocalDbError::new("read authority is poisoned or closed"));
         }
-        if positions.is_empty() || positions.len() > 256 {
+        if positions.is_empty() || positions.len() > MAX_REQUEST_MEMBERS {
             return Err(LocalDbError::new("read request count exceeds bound"));
         }
         // Each member's charge is computed once here, or by the batch that
@@ -2018,30 +2377,58 @@ impl ReadService {
         if bytes > self.max_bytes() {
             return Err(LocalDbError::new(BYTE_BUDGET));
         }
-        let mut flights = self.state.flights.lock();
+        let Some(registry) = self.state.flights.get(node) else {
+            return Err(LocalDbError::new("read reactor stopped"));
+        };
+        let mut flights = registry.lock();
         let mut missing = Vec::new();
         let mut parts: SmallVec<[(Option<Arc<ReadFlight>>, usize); 1]> =
             SmallVec::with_capacity(positions.len());
-        let mut missing_index = (positions.len() > 1).then(HashMap::new);
+        // Duplicate positions of one request coalesce onto one flight member,
+        // so the owner reads the position once and every slot answers from that
+        // frame. A short request scans its distinct prefix, which stops at the
+        // first differing field. A long request hashes instead: the scan is
+        // quadratic, 32,640 comparisons for a full 256-member wave, while the
+        // index stays linear. The index is preallocated to this wave's member
+        // count with the registry's hasher, so it never grows inside the
+        // admission; it is not retained past the wave, because the pending byte
+        // budget reserves only fixed metadata at open and the per-member charge
+        // already counts three hash buckets per member.
+        let mut dedupe: Option<HashMap<VersionPosition, usize>> = (positions.len()
+            > FlightRegistry::SMALL_REQUEST_MEMBERS)
+            .then(|| HashMap::with_capacity_and_hasher(positions.len(), flights.hasher.clone()));
         for position in positions {
-            let existing = flights.find_lane(node, position);
-            if let Some((flight, slot)) = existing {
+            if let Some((flight, slot)) = flights.find_lane(node, position) {
                 if let Some(trace) = &trace {
                     trace.event_io("coalesced_flight_slot", 0, flight.slot as u64);
                 }
                 parts.push((Some(flight), slot));
-            } else {
-                let slot = if let Some(index) = missing_index.as_mut() {
-                    *index.entry(*position).or_insert_with(|| {
+                continue;
+            }
+            let member = match dedupe.as_mut() {
+                Some(index) => {
+                    let member = missing.len();
+                    let member = *index.entry(*position).or_insert_with(|| {
+                        missing.push(*position);
+                        member
+                    });
+                    #[cfg(test)]
+                    {
+                        flights.indexed_coalesced += 1;
+                    }
+                    member
+                }
+                None => {
+                    let known = missing.iter().position(|known| known == position);
+                    if let Some(member) = known {
+                        member
+                    } else {
                         missing.push(*position);
                         missing.len() - 1
-                    })
-                } else {
-                    missing.push(*position);
-                    0
-                };
-                parts.push((None, slot));
-            }
+                    }
+                }
+            };
+            parts.push((None, member));
         }
         if let Some(trace) = &trace {
             trace.classify_members(
@@ -2067,68 +2454,91 @@ impl ReadService {
         if !flights.reserve_entries(missing.len(), &self.state.flight_ready) {
             return Err(self.backpressure(&self.state.diagnostics.admission_retry_flight));
         }
-        let (credit, lane) = {
-            let mut retained = self.state.retained.lock();
+        let (reservation, lane) = {
+            if self.state.admission_paused.load(Ordering::SeqCst) {
+                return Err(self.backpressure(&self.state.diagnostics.admission_retry_paused));
+            }
+            let Some(lane_set) = self.lanes.get(node) else {
+                return Err(LocalDbError::new("read reactor stopped"));
+            };
+            let lane_guard = lane_set.read();
+            // Prefer an idle lane. Busy grouped reservations accept joined
+            // work but ask their caller to hand progress back to the actor.
+            // Relaxed: round robin is only a fairness hint, not ownership.
+            let next = self.next[node].fetch_add(1, Ordering::Relaxed);
+            let lane = if new_request == 0 {
+                None
+            } else {
+                let lane = [true, false]
+                    .into_iter()
+                    .find_map(|idle_only| {
+                        (0..lane_guard.len()).find_map(|offset| {
+                            let lane = &lane_guard[next.wrapping_add(offset) % lane_guard.len()];
+                            if idle_only && lane.outstanding.load(Ordering::Acquire) != 0 {
+                                return None;
+                            }
+                            // The atomic admission keeps lane work and inline
+                            // flights exclusive; a busy lane is skipped.
+                            if !lane.scheduling.try_admit_lane_work() {
+                                return None;
+                            }
+                            // AcqRel: publish lane occupancy before the
+                            // scheduling admission is relied on.
+                            lane.outstanding.fetch_add(1, Ordering::AcqRel);
+                            Some(lane.clone())
+                        })
+                    })
+                    .ok_or_else(|| {
+                        self.backpressure(&self.state.diagnostics.admission_retry_lane)
+                    })?;
+                // The credit exists before any refusal can return, so every
+                // early exit below releases the lane's outstanding count.
+                Some(LaneAdmission {
+                    credit: LaneCredit {
+                        outstanding: lane.outstanding.clone(),
+                        work: Some(lane.scheduling.clone()),
+                    },
+                    lane,
+                })
+            };
+            drop(lane_guard);
+            // Any refusal below refunds this reservation silently, so it does
+            // not signal progress to the caller that is retrying. The owner
+            // share is charged with the global pair in one step, so a page
+            // wave is not split by another owner's retained bytes.
+            let reservation = match self.state.reserve_for_owner(
+                node,
+                new_request,
+                bytes,
+                self.max_requests,
+                self.max_bytes(),
+            ) {
+                Ok(reservation) => reservation,
+                Err(ReserveRefusal::Owner) => {
+                    return Err(self.owner_backpressure(node));
+                }
+                Err(ReserveRefusal::Global) => {
+                    return Err(self.backpressure(&self.state.diagnostics.admission_retry_credit));
+                }
+            };
+            // SeqCst: the pause sets its flag and then reads both counters, so
+            // one side of this handshake always observes the other.
+            if self.state.admission_paused.load(Ordering::SeqCst) {
+                return Err(self.backpressure(&self.state.diagnostics.admission_retry_paused));
+            }
             if self.failed() {
                 return Err(LocalDbError::new("read authority is poisoned"));
             }
             if self.state.stopped.load(Ordering::Acquire) {
                 return Err(LocalDbError::new("read authority is closed"));
             }
-            if self.state.admission_paused.load(Ordering::Acquire) {
-                return Err(self.backpressure(&self.state.diagnostics.admission_retry_paused));
-            }
-            if (new_request != 0 && retained.0 == self.max_requests)
-                || bytes > self.max_bytes() - retained.1
-            {
-                // Real shortage: the request or byte credit is exhausted now,
-                // checked under the same mutex that reserves it.
-                return Err(self.backpressure(&self.state.diagnostics.admission_retry_credit));
-            }
-            let lane_guard = self.lanes.read();
-            let lanes = lane_guard
-                .get(node)
-                .ok_or_else(|| LocalDbError::new("read reactor stopped"))?;
-            // Prefer an idle lane. Busy grouped reservations accept joined
-            // work but ask their caller to hand progress back to the actor.
-            let next = self.next[node].fetch_add(1, Ordering::Relaxed);
-            let lane = if new_request == 0 {
-                None
-            } else {
-                Some(
-                    [true, false]
-                        .into_iter()
-                        .find_map(|idle_only| {
-                            (0..lanes.len()).find_map(|offset| {
-                                let lane = &lanes[next.wrapping_add(offset) % lanes.len()];
-                                let scheduling = lane.scheduling.lock();
-                                if scheduling.inline_reserved
-                                    || (idle_only && lane.outstanding.load(Ordering::Acquire) != 0)
-                                {
-                                    return None;
-                                }
-                                lane.outstanding.fetch_add(1, Ordering::AcqRel);
-                                Some(lane.clone())
-                            })
-                        })
-                        .ok_or_else(|| {
-                            self.backpressure(&self.state.diagnostics.admission_retry_lane)
-                        })?,
-                )
-            };
-            retained.0 += new_request;
-            retained.1 += bytes;
-            let credit = Arc::new(Credit {
-                state: self.state.clone(),
-                bytes,
-                requests: new_request,
-            });
-            (credit, lane)
+            (reservation, lane)
         };
+        let credit = reservation.into_credit();
         if let Some(trace) = &trace {
             if let Some(lane) = &lane {
                 trace.lane(
-                    lane.index,
+                    lane.lane.index,
                     flight_slot.expect("new request reserved its slot"),
                 );
                 trace.event("admitted");
@@ -2151,7 +2561,7 @@ impl ReadService {
             });
             flights.insert(&flight);
             let request = Request {
-                lane: lane.index,
+                lane: lane.lane.index,
                 positions: missing,
                 deadline,
                 io_deadline: None,
@@ -2160,19 +2570,13 @@ impl ReadService {
                 trace: trace.clone(),
                 flight: flight.clone(),
                 _credit: credit.clone(),
-                _lane_credit: LaneCredit {
-                    outstanding: lane.outstanding.clone(),
-                },
+                _lane_credit: lane.credit,
             };
-            let sender_guard = self.sender.lock();
-            let Some(sender) = sender_guard.get(node) else {
+            let Some(sender) = self.reactors.get(node).and_then(ReactorHandle::sender) else {
                 drop(request);
-                drop(sender_guard);
-                self.state.flight_ready[slot].retire();
+                self.state.retire_flight_and_notify(slot);
                 return Err(LocalDbError::new("read reactor stopped"));
             };
-            let sender = sender.clone();
-            drop(sender_guard);
             let sent = sender.try_send(ReadCommand::Request(request));
             if let Err(error) = sent {
                 if sampled {
@@ -2205,7 +2609,7 @@ impl ReadService {
                 if disconnected {
                     self.state.poison();
                 }
-                self.state.flight_ready[slot].retire();
+                self.state.retire_flight_and_notify(slot);
                 return Err(error);
             }
             // One remote value request handed to the live lane worker. Relaxed:
@@ -2248,6 +2652,8 @@ impl Drop for ReadService {
 
 mod concurrent;
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod lane_tests;
 #[cfg(test)]

@@ -15,6 +15,7 @@
 //!
 //! [`WalEntry`]: crate::db::WalEntry
 
+use super::decode_pool::{DecodeOutcome, DecodePool, DecodeTask, worth_pooling};
 use crate::db::decode_record_frame;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::ResolvedValue;
@@ -29,6 +30,7 @@ use minibytes::Bytes;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::LazyLock;
 #[cfg(test)]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -138,6 +140,10 @@ pub(crate) struct ValueReader {
     /// typed timeout instead of parking the calling thread forever; the live
     /// stream is selected from the position's address, so no open epoch is kept.
     read_timeout: Duration,
+    /// Fixed decode pool for pages large enough to be worth one handoff.
+    /// Created on the first such page, so a point-read workload starts no
+    /// threads.
+    decode_pool: LazyLock<DecodePool>,
     hits: AtomicU64,
     misses: AtomicU64,
     decode_failures: AtomicU64,
@@ -161,6 +167,7 @@ impl ValueReader {
             shape,
             partitions,
             read_timeout,
+            decode_pool: LazyLock::new(DecodePool::new),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -442,14 +449,33 @@ impl ValueReader {
             Instant::now() + self.read_timeout,
         )?;
         self.drain(&mut batch)?;
-        for (slot, key_and_position) in rows.iter().enumerate() {
-            let Some(position) = remote[slot] else {
+        let desc = self.shape.ks(ks);
+        let mut slots = Vec::with_capacity(rows.len());
+        let mut tasks = Vec::with_capacity(rows.len());
+        for (slot, (indexed_key, position)) in rows.iter().enumerate() {
+            if remote[slot].is_none() {
                 continue;
-            };
+            }
             let frame = batch.values[slot]
                 .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
-            let value = self.decode(ks, &key_and_position.0, position, &frame)?;
+            slots.push(slot);
+            tasks.push(DecodeTask {
+                indexed_key: indexed_key.clone(),
+                position: *position,
+                frame,
+            });
+        }
+        let outcomes = self.decode_page(desc, tasks);
+        if slots.len() != outcomes.len() {
+            return Err(LocalDbError::new("decode page returned the wrong count"));
+        }
+        for (slot, outcome) in slots.into_iter().zip(outcomes) {
+            let position = rows[slot].1;
+            let entry = outcome.inspect_err(|_| {
+                self.decode_failures.fetch_add(1, Ordering::Relaxed);
+            })?;
+            let value = entry.map(|(_, value)| value);
             if let Some(value) = &value {
                 let prepared = self.cache.prepare(position.identity(), ks.0, value);
                 self.cache.insert_prepared(prepared);
@@ -497,15 +523,29 @@ impl ValueReader {
             Instant::now() + self.read_timeout,
         )?;
         self.drain(&mut batch)?;
-        let mut entries: Vec<Option<(Bytes, Bytes)>> = vec![None; rows.len()];
+        let desc = self.shape.ks(ks);
+        let mut slots = Vec::with_capacity(rows.len());
+        let mut tasks = Vec::with_capacity(rows.len());
         for (slot, (indexed_key, position)) in rows.iter().enumerate() {
             let frame = batch.values[slot]
                 .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
-            entries[slot] = decode_member_entry(&self.shape, ks, indexed_key, *position, &frame)
-                .inspect_err(|_| {
-                    self.decode_failures.fetch_add(1, Ordering::Relaxed);
-                })?;
+            slots.push(slot);
+            tasks.push(DecodeTask {
+                indexed_key: indexed_key.clone(),
+                position: *position,
+                frame,
+            });
+        }
+        let outcomes = self.decode_page(desc, tasks);
+        if slots.len() != outcomes.len() {
+            return Err(LocalDbError::new("decode page returned the wrong count"));
+        }
+        let mut entries: Vec<Option<(Bytes, Bytes)>> = vec![None; rows.len()];
+        for (slot, outcome) in slots.into_iter().zip(outcomes) {
+            entries[slot] = outcome.inspect_err(|_| {
+                self.decode_failures.fetch_add(1, Ordering::Relaxed);
+            })?;
         }
         Ok(entries)
     }
@@ -559,6 +599,31 @@ impl ValueReader {
         })
     }
 
+    /// Decode one page of fetched members, in task order.
+    ///
+    /// A page at or above the pool thresholds is decoded on the fixed pool; a
+    /// small page, and every point read (which never reaches here), decodes on
+    /// the caller, so no handoff is added where it cannot pay for itself. The
+    /// pool is created on the first pooled page only.
+    fn decode_page(&self, desc: &KeySpaceDesc, tasks: Vec<DecodeTask>) -> Vec<DecodeOutcome> {
+        // A page with nothing to decode (all cache hits) is not a decode batch
+        // on either path, so it counts on neither.
+        if tasks.is_empty() {
+            return Vec::new();
+        }
+        let payload = tasks
+            .iter()
+            .fold(0usize, |bytes, task| bytes.saturating_add(task.frame.len()));
+        if !worth_pooling(tasks.len(), payload) || self.decode_pool.worker_count() == 0 {
+            self.lanes.note_decode_inline_batch();
+            return decode_inline(desc, &tasks);
+        }
+        let (outcomes, wait_ns) = self.decode_pool.decode(desc, tasks);
+        self.lanes.note_decode_pool_batch();
+        self.lanes.note_decode_pool_wait(wait_ns);
+        outcomes
+    }
+
     fn node(&self, position: VersionPosition) -> Result<usize, LocalDbError> {
         self.partitions
             .get(&position.address.partition)
@@ -604,6 +669,14 @@ impl ValueReader {
     pub(crate) fn decode_failure_count(&self) -> u64 {
         self.decode_failures.load(Ordering::Relaxed)
     }
+}
+
+/// Decode a page on the calling thread, in task order.
+fn decode_inline(desc: &KeySpaceDesc, tasks: &[DecodeTask]) -> Vec<DecodeOutcome> {
+    tasks
+        .iter()
+        .map(|task| decode_entry_at(desc, &task.indexed_key, task.position, &task.frame))
+        .collect()
 }
 
 /// Verify and decode one member frame.
@@ -652,7 +725,7 @@ fn decode_member_entry(
 ///
 /// Where the frame comes from, and what keeping a slice of it costs, is
 /// documented once on [`ReadRequest::finish_member`].
-fn decode_entry_at(
+pub(super) fn decode_entry_at(
     desc: &KeySpaceDesc,
     indexed_key: &[u8],
     position: VersionPosition,

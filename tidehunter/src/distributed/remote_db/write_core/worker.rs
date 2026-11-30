@@ -132,7 +132,13 @@ impl ClientWorker {
                         let result = match command {
                             WorkerItem::Control(Command::Seal(..))
                             | WorkerItem::Control(Command::Control(_)) => {
-                                client.close_leased_extent(released, Some(&write_timeline))
+                                // A checkpoint or lifecycle exchange settles the
+                                // leased route first and records what it waited
+                                // for a pending asynchronous adoption.
+                                client.close_leased_extent_for_control(
+                                    released,
+                                    Some(&write_timeline),
+                                )
                             }
                             WorkerItem::Control(Command::Stats(_))
                             | WorkerItem::Control(Command::ArmProfile(..))
@@ -292,7 +298,7 @@ impl ClientWorker {
                             if matches!(queued.front(), Some(WorkerItem::Append(..)) | None) {
                                 client.leased_step(
                                     crate::distributed::tcp::BreakKind::Session,
-                                    |client| client.submit_leased_adoption(),
+                                    |client| client.submit_leased_adoption(false),
                                 )?;
                             }
                             Ok::<(), crate::distributed::tcp::TcpError>(())

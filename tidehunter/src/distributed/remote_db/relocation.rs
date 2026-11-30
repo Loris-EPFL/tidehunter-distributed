@@ -58,6 +58,7 @@ use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::storage::RelocationBatch;
 use crate::wal::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
@@ -832,7 +833,7 @@ impl ConcurrentRemoteDatabase {
     ) -> Result<(Option<BatchVersion>, Vec<StreamScan>), LocalDbError> {
         let core = self.write_core();
         let q = core.table.last_processed();
-        let mut publisher = core.publisher.lock();
+        let mut publisher = core.publisher_lock(PublisherLockClass::Checkpoint);
         let published_next = publisher.published_next;
         let state = publisher.checkpoint_state();
         // Cuts are exclusive (`below(cut) = version < cut`) and `published_next`

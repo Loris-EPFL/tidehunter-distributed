@@ -33,6 +33,8 @@
 //! | `a_copied_flight_result_keeps_its_error_kind` | `error.kind()` in `copied_read_error` (`pending_read.rs`) | the stored deadline reaches the caller as `Other` |
 //! | `an_inline_read_i_o_deadline_must_stay_typed_and_retryable` | `live_error`'s `Timeout` arm (`tcp/live_read.rs`) and the `TimedOut` arm in `read_live_inline` (`live_inline.rs`) | the error is `Other` and the inline path poisons the authority |
 //! | `a_submission_time_timeout_is_retried_within_the_call_deadline` | the retry loop in `LiveReadCache::advance` (`tcp/live_read.rs`) | the forced timeout surfaces and `read_retries == 0` |
+//! | `a_held_control_turn_does_not_stall_the_owners_other_lane` | the `lane.control_turn.held()` skip in `read_live_inline`'s lane selection (`live_inline.rs`) | the joining read waits on the held lane's driver, so it does not return before the hold is released and the test fails at its `recv_timeout` |
+//! | `a_read_declines_a_held_control_turn_before_the_registry` | `ControlTurn::enter` in the lane worker's idle close (`live_lane.rs`) and the pre-registry hold check of `read_live_inline` (`live_inline.rs`) | no hold is published, `live_inline_fallback_busy` stays 0, and the test fails at its bound instead of parking |
 
 use super::*;
 use crate::distributed::codec::{CompleteBatch, Mutation};
@@ -44,6 +46,7 @@ use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::remote_db::RemoteEndpoint;
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::tcp::leased_tests::Fixture;
+use crate::distributed::tcp::live_read::tests::{OWNER_LOCAL_PIN, owner_holds_live_pin};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::{KeyShape, KeySpace};
@@ -70,6 +73,9 @@ struct Case {
     /// The member frame each position names, derived from the batch encoding.
     frames: Vec<Bytes>,
     key: Bytes,
+    /// The index key of each batch, so a test can read distinct positions
+    /// without tripping the member's key check.
+    keys: Vec<Bytes>,
     values: Vec<Bytes>,
     /// Keeps the controller registry alive for the pool the lanes use.
     _registry: tempdir::TempDir,
@@ -81,6 +87,26 @@ impl Case {
     }
 
     fn with_timeout(batches: usize, read_timeout: Duration) -> Self {
+        Self::with_inline_limit(
+            batches,
+            read_timeout,
+            crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        )
+    }
+
+    fn with_inline_limit(batches: usize, read_timeout: Duration, inline_limit: usize) -> Self {
+        Self::with_lanes(batches, read_timeout, inline_limit, 1)
+    }
+
+    /// One owner with `lanes` read lanes, each on its own connection over the
+    /// fixture partition, as a production open builds them.
+    fn with_lanes(
+        batches: usize,
+        read_timeout: Duration,
+        inline_limit: usize,
+        lanes: usize,
+    ) -> Self {
+        assert!(lanes >= 1, "an owner has at least one read lane");
         let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
         let mut client = fixture.writer();
         // The pool must exist before the first submission: the write route
@@ -93,7 +119,7 @@ impl Case {
         )
         .unwrap();
         let pool = Arc::new(LiveControllerPool::new(registry, 64, 8).unwrap());
-        client.set_live_pool(pool);
+        client.set_live_pool(Arc::clone(&pool));
         let partition = fixture.config.partition.partition;
         let mut batches_written = Vec::with_capacity(batches);
         let mut positions = Vec::with_capacity(batches);
@@ -116,6 +142,7 @@ impl Case {
             .map(|(batch, position)| member_frame(batch, position))
             .collect();
         let values = batches_written.iter().map(put_value).collect();
+        let keys = batches_written.iter().map(put_key).collect();
         let key = put_key(&batches_written[0]);
         // The leased write route leaves its prelease exchange outstanding on
         // the control channel; a read lane's own control exchange would then
@@ -144,17 +171,27 @@ impl Case {
             server_name: fixture.tls.server_name.clone(),
         }];
         config.tls = fixture.tls.clone();
-        config.read_lanes = Some(1);
+        config.read_lanes = Some(lanes);
+        config.max_inline_reads_per_lane = inline_limit;
         config.max_pending_reads = 32;
         config.max_pending_read_bytes = 8 * 1024 * 1024;
         config.timeout = WAIT;
         config.live_nvme = client.live_config_for_test().unwrap();
 
+        // Additional read lanes connect like the production read set: one
+        // connection each over the same owner, sharing the controller pool.
+        let mut clients = Vec::with_capacity(lanes);
+        clients.push(client);
+        for _ in 1..lanes {
+            let mut lane_client = fixture.writer();
+            lane_client.set_live_pool(Arc::clone(&pool));
+            clients.push(lane_client);
+        }
         let reads = Arc::new(
             ReadService::from_clients(
                 &config,
                 1,
-                vec![client],
+                clients,
                 &mut RecoveryStats::default(),
                 Arc::new(std::sync::OnceLock::new()),
             )
@@ -184,6 +221,7 @@ impl Case {
             positions,
             frames,
             key,
+            keys,
             values,
             _registry: registry_dir,
         }
@@ -223,6 +261,27 @@ impl Case {
 
     fn coalesced(&self) -> u64 {
         self.reads.state.coalesced_members.load(Ordering::Relaxed)
+    }
+
+    fn pooled_decodes(&self) -> u64 {
+        self.reads
+            .state
+            .diagnostics
+            .decode_pool_batches
+            .load(Ordering::Relaxed)
+    }
+
+    fn inline_decodes(&self) -> u64 {
+        self.reads
+            .state
+            .diagnostics
+            .decode_inline_batches
+            .load(Ordering::Relaxed)
+    }
+
+    /// Members the long-request hash index coalesced; zero proves the scan ran.
+    fn indexed_coalesced(&self) -> usize {
+        self.reads.state.flights[0].lock().indexed_coalesced
     }
 }
 
@@ -452,7 +511,7 @@ fn coalesced_submissions_share_one_flight() {
     assert_eq!(first.finish_member().unwrap(), case.frames[0]);
     assert_eq!(second.finish_member().unwrap(), case.frames[0]);
     assert_eq!(
-        case.reads.state.retained.lock().0,
+        case.reads.state.retained_requests(),
         0,
         "both callers released their credits"
     );
@@ -759,8 +818,8 @@ fn an_inline_read_i_o_deadline_must_stay_typed_and_retryable() {
 fn a_submission_time_timeout_is_retried_within_the_call_deadline() {
     let case = Case::new(1);
     {
-        let lanes = case.reads.lanes.read();
-        let mut driver = lanes[0][0].driver.lock();
+        let lanes = case.reads.lanes[0].read();
+        let mut driver = lanes[0].driver.lock();
         driver
             .live_cache
             .as_mut()
@@ -1024,5 +1083,708 @@ fn a_coalesced_page_does_not_join_an_inline_controller_decline() {
         page.expect("the joining page returns its values"),
         vec![Some(case.values[0].clone()), Some(case.values[0].clone())],
         "the page reads the member twice through the lane"
+    );
+}
+
+/// A page at or above the decode threshold decodes on the fixed pool, and its
+/// values land in caller slot order.
+#[test]
+fn a_large_page_decodes_on_the_pool_in_slot_order() {
+    let case = Case::new(8);
+    let rows: Vec<(Bytes, VersionPosition)> = case
+        .positions
+        .iter()
+        .map(|position| (case.key.clone(), *position))
+        .collect();
+    let values = case
+        .reader
+        .read_many(KeySpace(0), &rows)
+        .expect("the page reads");
+    let expected: Vec<Option<Bytes>> = case.values.iter().cloned().map(Some).collect();
+    assert_eq!(
+        values, expected,
+        "values land in their caller slots, not in completion order"
+    );
+    assert_eq!(
+        case.pooled_decodes(),
+        1,
+        "an eight-member page takes the decode pool"
+    );
+    assert_eq!(
+        case.inline_decodes(),
+        0,
+        "a pooled page must not decode inline as well"
+    );
+}
+
+/// A page below both decode thresholds decodes on the caller: no handoff is
+/// added where it cannot pay for itself.
+#[test]
+fn a_small_page_decodes_inline_on_the_caller() {
+    let case = Case::new(3);
+    let rows: Vec<(Bytes, VersionPosition)> = case
+        .positions
+        .iter()
+        .map(|position| (case.key.clone(), *position))
+        .collect();
+    let values = case
+        .reader
+        .read_many(KeySpace(0), &rows)
+        .expect("the small page reads");
+    let expected: Vec<Option<Bytes>> = case.values.iter().cloned().map(Some).collect();
+    assert_eq!(values, expected, "the small page answers every slot");
+    assert_eq!(
+        case.inline_decodes(),
+        1,
+        "a small page decodes on the caller"
+    );
+    assert_eq!(
+        case.pooled_decodes(),
+        0,
+        "a small page must not take the decode pool"
+    );
+}
+
+/// A point read never takes the decode pool: it is not a batch and decodes on
+/// the caller.
+#[test]
+fn a_point_read_never_uses_the_decode_pool() {
+    let case = Case::new(1);
+    let value = case
+        .reader
+        .read(KeySpace(0), &case.key, case.positions[0])
+        .expect("the point read succeeds")
+        .expect("the member is a put");
+    assert_eq!(value, case.values[0], "the point read returns the value");
+    assert_eq!(
+        case.pooled_decodes(),
+        0,
+        "a point read is not a decode batch"
+    );
+    assert_eq!(
+        case.inline_decodes(),
+        0,
+        "a point read is not a decode batch either"
+    );
+}
+
+/// A pooled page names the member whose frame fails, and fails only that read:
+/// the error carries the corrupted slot's position.
+#[test]
+fn a_pooled_page_names_the_member_that_fails() {
+    let case = Case::new(8);
+    let mut rows: Vec<(Bytes, VersionPosition)> = case
+        .positions
+        .iter()
+        .map(|position| (case.key.clone(), *position))
+        .collect();
+    let corrupt = 5;
+    let position = rows[corrupt].1;
+    rows[corrupt].1.payload_crc ^= 0xFFFF_FFFF;
+    let failures = case.reader.decode_failure_count();
+    let error = case
+        .reader
+        .read_many(KeySpace(0), &rows)
+        .expect_err("a corrupted member fails the page");
+    assert!(
+        error.message().contains(&format!(
+            "version {}:{}",
+            position.batch.epoch, position.batch.sequence
+        )),
+        "the error names the corrupted slot's position: {error}"
+    );
+    assert_eq!(
+        case.reader.decode_failure_count() - failures,
+        1,
+        "one member check failed"
+    );
+    assert_eq!(
+        case.pooled_decodes(),
+        1,
+        "the failing page still decoded on the pool"
+    );
+}
+
+/// A 256-member request whose positions repeat coalesces onto one flight
+/// member per distinct position: one owner read per position and every slot
+/// answered in request order. 256 members is above the scan threshold, so the
+/// preallocated hash index does the coalescing.
+#[test]
+fn a_duplicate_heavy_page_coalesces_to_one_member_per_position() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    let members = 256;
+    let distinct = case.positions.len();
+    let positions: Vec<VersionPosition> = (0..members)
+        .map(|index| case.positions[index % distinct])
+        .collect();
+    let request = case
+        .reads
+        .submit_positions(0, &positions, None)
+        .expect("the page is admitted");
+    assert_eq!(
+        case.coalesced(),
+        (members - distinct) as u64,
+        "every duplicate joined its distinct position"
+    );
+    assert_eq!(
+        case.indexed_coalesced(),
+        members,
+        "a request above the threshold coalesces through the hash index"
+    );
+    drop(parked);
+    let frames = request.finish().expect("the page completes");
+    assert_eq!(frames.len(), members, "one frame per request slot");
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            frame,
+            &case.frames[index % distinct],
+            "slot {index} answers from its own distinct position"
+        );
+    }
+}
+
+/// A short duplicate request coalesces with the scan of its distinct prefix,
+/// not the hash index: one flight member per distinct position and every slot
+/// answered in request order.
+#[test]
+fn a_short_duplicate_page_coalesces_by_scanning_its_distinct_prefix() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    let members = 26;
+    let distinct = case.positions.len();
+    let positions: Vec<VersionPosition> = (0..members)
+        .map(|index| case.positions[index % distinct])
+        .collect();
+    let request = case
+        .reads
+        .submit_positions(0, &positions, None)
+        .expect("the short page is admitted");
+    assert_eq!(
+        case.coalesced(),
+        (members - distinct) as u64,
+        "every duplicate joined its distinct position"
+    );
+    assert_eq!(
+        case.indexed_coalesced(),
+        0,
+        "a request at or below the threshold scans, it does not hash"
+    );
+    drop(parked);
+    let frames = request.finish().expect("the page completes");
+    assert_eq!(frames.len(), members, "one frame per request slot");
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            frame,
+            &case.frames[index % distinct],
+            "slot {index} answers from its own distinct position"
+        );
+    }
+}
+
+/// Observed-progress wait with the module's one patience bound.
+fn wait_for(case: &Case, what: &str, mut ready: impl FnMut(&Case) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !ready(case) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::yield_now();
+    }
+}
+
+/// A3: several callers run inline reads on one lane at the same time, and the
+/// lane worker never sees a request. The submission barrier holds exactly K
+/// flights in flight before any of them waits.
+#[test]
+fn k_inline_reads_share_one_lane_without_the_worker() {
+    let case = Case::new(4);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let _barrier = case.reads.bench_arm_inline_barrier(4);
+    let results = std::thread::scope(|scope| {
+        let case = &case;
+        let handles = (0..4)
+            .map(|index| {
+                scope.spawn(move || {
+                    case.reader
+                        .read(KeySpace(0), &case.keys[index], case.positions[index])
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("an inline reader does not panic"))
+            .collect::<Vec<_>>()
+    });
+    drop(parked);
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(
+            result.expect("an inline flight returns its member"),
+            Some(case.values[index].clone()),
+            "reader {index} returns the value its position names"
+        );
+    }
+    assert_eq!(
+        case.inline_reads(),
+        4,
+        "all four reads took the inline route"
+    );
+    assert_eq!(
+        case.busy_fallbacks(),
+        0,
+        "short contention between inline callers is not a control turn: every caller stays inline"
+    );
+    assert_eq!(case.actor_reads(), 0, "no reactor lane touched a read");
+    let depth = case
+        .reads
+        .state
+        .diagnostics
+        .live_inline_max_per_lane
+        .load(Ordering::Relaxed);
+    assert_eq!(depth, 4, "four inline flights were in flight together");
+}
+
+/// A3 with the exclusive-limit value: K = 1 keeps one inline flight at a time
+/// and serializes the rest behind admission. It is the old behavior's bound.
+#[test]
+fn one_inline_flight_at_a_time_is_the_exclusive_limit() {
+    let case = Case::with_inline_limit(4, WAIT, 1);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let results = std::thread::scope(|scope| {
+        let case = &case;
+        let handles = (0..4)
+            .map(|index| {
+                scope.spawn(move || {
+                    case.reader
+                        .read(KeySpace(0), &case.keys[index], case.positions[index])
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("an inline reader does not panic"))
+            .collect::<Vec<_>>()
+    });
+    drop(parked);
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(
+            result.expect("a serialized inline flight returns its member"),
+            Some(case.values[index].clone()),
+            "reader {index} returns the value its position names"
+        );
+    }
+    assert_eq!(
+        case.inline_reads(),
+        4,
+        "each read eventually took the inline route"
+    );
+    assert_eq!(
+        case.actor_reads(),
+        0,
+        "the limit serializes, it does not hand off"
+    );
+    assert_eq!(
+        case.reads
+            .state
+            .diagnostics
+            .live_inline_max_per_lane
+            .load(Ordering::Relaxed),
+        1,
+        "K = 1 admits exactly one inline flight at a time"
+    );
+}
+
+/// A poison fails an inline waiter instead of leaving it to its deadline. The
+/// CQE is held, so the flight cannot complete on its own.
+#[test]
+fn poison_wakes_an_inline_waiter() {
+    let case = Case::new(1);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    // Hold the terminal completion of the flight the next inline read takes,
+    // so it cannot complete on its own.
+    let id = case.reads.bench_next_inline_id();
+    case.reads.bench_hold_inline_completions(&[id]);
+    let error = std::thread::scope(|scope| {
+        let case = &case;
+        let reader = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        wait_for(case, "the inline flight to start", |case| {
+            case.inline_reads() == 1
+        });
+        case.reads.poison();
+        reader.join().expect("the inline reader does not panic")
+    });
+    case.reads.bench_release_inline_held();
+    drop(parked);
+    let error = error.expect_err("a poisoned authority fails the inline read");
+    assert!(
+        error.to_string().contains("poisoned"),
+        "the waiter reports the poison, not a timeout: {error}"
+    );
+}
+
+/// A3: a leader that finishes while another flight is pending hands the reap
+/// turn to that flight, and the handed-off flight completes on its CQE.
+#[test]
+fn inline_reap_hands_off_to_a_pending_flight() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    // The second inline flight cannot retire until the test releases it.
+    let first_id = case.reads.bench_next_inline_id();
+    case.reads.bench_hold_inline_completions(&[first_id + 1]);
+    let (leader_entered, leader_waiting) = mpsc::sync_channel(1);
+    let (leader_resume, leader_release) = mpsc::sync_channel(1);
+    *case.reads.state.inline_leader_pause.lock() = Some((leader_entered, leader_release));
+    let (first, second) = std::thread::scope(|scope| {
+        let case = &case;
+        let first = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        leader_waiting
+            .recv_timeout(WAIT)
+            .expect("the first inline flight becomes the reap leader");
+        let second = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[1], case.positions[1])
+        });
+        wait_for(case, "the second inline flight to start", |case| {
+            case.inline_reads() == 2
+        });
+        leader_resume.send(()).expect("the paused leader resumes");
+        let first = first
+            .join()
+            .expect("the first inline reader does not panic");
+        // The first flight left while the second was pending: one handoff.
+        assert!(
+            case.reads
+                .state
+                .diagnostics
+                .live_inline_reap_handoffs
+                .load(Ordering::Relaxed)
+                >= 1,
+            "the reaper handed its turn to the pending flight"
+        );
+        case.reads.bench_release_inline_held();
+        let second = second
+            .join()
+            .expect("the second inline reader does not panic");
+        (first, second)
+    });
+    drop(parked);
+    let first = first.expect("the first flight returns its member");
+    let second = second.expect("the handed-off flight returns its member");
+    assert_eq!(first, Some(case.values[0].clone()), "the first value");
+    assert_eq!(second, Some(case.values[1].clone()), "the second value");
+}
+
+/// A stopping lane worker must keep its cache reachable while an inline caller
+/// still owns a flight. Taking the cache would fail the drain and drop the
+/// ring with the caller's DMA outstanding, which aborts the process.
+#[test]
+fn shutdown_keeps_the_cache_until_an_inline_call_retires_its_flight() {
+    let case = Case::new(1);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let (leader_entered, leader_waiting) = mpsc::sync_channel(1);
+    let (leader_resume, leader_release) = mpsc::sync_channel(1);
+    *case.reads.state.inline_leader_pause.lock() = Some((leader_entered, leader_release));
+    let error = std::thread::scope(|scope| {
+        let case = &case;
+        let reader = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        leader_waiting
+            .recv_timeout(WAIT)
+            .expect("the inline flight claims the reap turn");
+        assert!(
+            owner_holds_live_pin(&case.fixture.node, OWNER_LOCAL_PIN),
+            "the owner pin is held while the inline flight owns its grant"
+        );
+        case.reads.poison();
+        // Let the parked worker run its exit path while the flight is still
+        // registered and its CQE unharvested.
+        drop(parked);
+        wait_for(
+            case,
+            "the worker to keep the cache for the inline flight",
+            |case| case.reads.state.worker_shutdown_waiting[0].load(Ordering::Acquire),
+        );
+        assert_eq!(
+            case.inline_reads(),
+            1,
+            "the flight is still registered when the worker waits"
+        );
+        leader_resume.send(()).expect("the paused leader resumes");
+        reader.join().expect("the inline reader does not panic")
+    });
+    // Joining the reactor joins the worker; the cache must have drained the
+    // real CQE after the caller retired its flight.
+    case.reads.stop();
+    assert!(
+        !owner_holds_live_pin(&case.fixture.node, OWNER_LOCAL_PIN),
+        "the lane releases the owner pin after its final drain"
+    );
+    let error = error.expect_err("a poisoned authority fails the inline read");
+    assert!(
+        error.to_string().contains("poisoned"),
+        "the waiter reports the poison, not a timeout: {error}"
+    );
+}
+
+/// A3: a follower samples its wake epoch under the driver lock, so a handoff
+/// that lands between the role claim and the wait is not missed. The leader
+/// hands its reap turn to the follower and wakes it; the follower must observe
+/// that wake instead of sleeping until its read deadline.
+#[test]
+fn a_follower_handoff_wake_is_not_missed() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    // A missed wake would sleep up to this slice. Make it larger than the
+    // follower's deliberate short deadline, so the bug reports a timeout
+    // instead of a delay the follower can still absorb.
+    case.reads
+        .bench_set_inline_wake_slice(WAIT + Duration::from_secs(20));
+    // The follower reads with a short deadline, shorter than the leader's
+    // one-second I/O timeout, so its own deadline is the earliest on the
+    // grant and a missed wake cannot wake before it.
+    let short = ValueReader::new(
+        Arc::clone(&case.reads),
+        Arc::new(ReadCache::new(1024 * 1024)),
+        Arc::clone(&case.shape),
+        Arc::new(HashMap::from([(
+            case.fixture.config.partition.partition,
+            0usize,
+        )])),
+        SHORT_READ_TIMEOUT,
+    );
+    let first_id = case.reads.bench_next_inline_id();
+    // The follower's completion is held, so only a handoff can make it the
+    // reaper after the leader leaves.
+    case.reads.bench_hold_inline_completions(&[first_id + 1]);
+    let (leader_entered, leader_waiting) = mpsc::sync_channel(1);
+    let (leader_resume, leader_release) = mpsc::sync_channel(1);
+    *case.reads.state.inline_leader_pause.lock() = Some((leader_entered, leader_release));
+    let (follower_entered, follower_resume) = case.reads.bench_pause_inline_follower();
+    let (first, second) = std::thread::scope(|scope| {
+        let case = &case;
+        let first = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        leader_waiting
+            .recv_timeout(WAIT)
+            .expect("the first inline flight claims the reap turn");
+        let second = scope.spawn(move || short.read(KeySpace(0), &case.keys[1], case.positions[1]));
+        follower_entered
+            .recv_timeout(WAIT)
+            .expect("the second inline flight waits as a follower");
+        // The leader leaves while the follower is parked between its epoch
+        // sample and its wait, so the handoff wake lands after that sample.
+        leader_resume.send(()).expect("the paused leader resumes");
+        wait_for(case, "the leader to hand off its reap turn", |case| {
+            case.reads
+                .state
+                .diagnostics
+                .live_inline_reap_handoffs
+                .load(Ordering::Relaxed)
+                >= 1
+        });
+        follower_resume
+            .send(())
+            .expect("the parked follower resumes");
+        // The handed-off flight is now the only reaper. Release its held
+        // completion; the wake makes it reap instead of sleeping to its
+        // deadline.
+        case.reads.bench_release_inline_held();
+        let first = first
+            .join()
+            .expect("the first inline reader does not panic");
+        let second = second
+            .join()
+            .expect("the second inline reader does not panic");
+        (first, second)
+    });
+    drop(parked);
+    let first = first.expect("the first flight returns its member");
+    let second = second.expect("the follower returns its member after the handoff");
+    assert_eq!(first, Some(case.values[0].clone()), "the first value");
+    assert_eq!(second, Some(case.values[1].clone()), "the second value");
+}
+
+/// Releases a paused control turn on drop, so a failing assertion cannot
+/// strand the lane's worker or inline leader inside the hold.
+struct HeldControlTurn(Option<mpsc::SyncSender<()>>);
+
+impl HeldControlTurn {
+    fn release(mut self) {
+        Self::clear(&mut self.0);
+    }
+
+    fn clear(release: &mut Option<mpsc::SyncSender<()>>) {
+        if let Some(release) = release.take() {
+            let _ = release.try_send(());
+        }
+    }
+}
+
+impl Drop for HeldControlTurn {
+    fn drop(&mut self) {
+        Self::clear(&mut self.0);
+    }
+}
+
+/// A lane held by a controller-loss eviction keeps its driver for the whole
+/// teardown bound. A read of the same owner must not wait for that driver: its
+/// first lane candidate is the held lane, it skips it, and the owner's other
+/// lane serves the read inline while the hold is still in place.
+#[test]
+fn a_held_control_turn_does_not_stall_the_owners_other_lane() {
+    /// The second lane's owner pin: the inventory keeps one pin per token.
+    const OTHER_LANE_PIN: [u8; 16] = [43; 16];
+    let case = Case::with_lanes(
+        2,
+        WAIT,
+        crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        2,
+    );
+    let held_position = case.positions[0];
+    let other_position = case.positions[1];
+    // Park both lanes so each cache is in its driver for the fixture grants.
+    let held_lane = case.reads.bench_park_live_lane(0);
+    let idle_lane = case.reads.bench_park_live_lane(1);
+    assert!(
+        case.reads
+            .bench_install_owner_local_leased(&case.fixture.node, held_position),
+        "the fixture installs the owner's WAL on the first lane"
+    );
+    assert!(
+        case.reads.bench_install_owner_local_leased_on(
+            &case.fixture.node,
+            1,
+            other_position,
+            OTHER_LANE_PIN,
+        ),
+        "the fixture installs the owner's WAL on the second lane"
+    );
+    assert!(
+        case.reads
+            .bench_arm_inline_short_read_loss(0, &held_position),
+        "the first lane's cached grant holds a controller lease to report lost"
+    );
+    // The leader's eviction publishes a control turn; the hold keeps lane 0's
+    // driver until the test releases it.
+    let (entered, release) = case.reads.bench_pause_control_turn(0, 0);
+    let held = HeldControlTurn(Some(release));
+    let (first, second) = std::thread::scope(|scope| {
+        case.reads.next[0].store(0, Ordering::Relaxed);
+        let first = scope.spawn(|| case.reader.read(KeySpace(0), &case.key, held_position));
+        entered
+            .recv_timeout(WAIT)
+            .expect("the inline leader entered its controller-loss control turn");
+        assert!(
+            case.reads.bench_control_turn_held(0, 0),
+            "the eviction published its hold before the teardown"
+        );
+        // The joining read's first lane candidate is the held lane.
+        case.reads.next[0].store(0, Ordering::Relaxed);
+        let (done, outcome) = mpsc::sync_channel(1);
+        let reader = &case.reader;
+        let key = &case.keys[1];
+        scope.spawn(move || {
+            let _ = done.send(reader.read(KeySpace(0), key, other_position));
+        });
+        let second = outcome.recv_timeout(WAIT).expect(
+            "a read of the held owner completes on the idle lane while the control turn is held",
+        );
+        held.release();
+        // Both lane workers are parked; each read's declined or queued lane
+        // request needs only its own worker once the hold has ended.
+        drop(held_lane);
+        drop(idle_lane);
+        let first = first.join().expect("the inline reader does not panic");
+        (first, second)
+    });
+    assert_eq!(
+        second.expect("the idle lane returns its member"),
+        Some(case.values[1].clone()),
+        "the second lane served its position inline during the hold"
+    );
+    assert_eq!(
+        first.expect("the leader's declined attempt reaches the same member"),
+        Some(case.values[0].clone()),
+        "the leader returns its member after the lane reconnect"
+    );
+    assert!(
+        case.inline_reads() >= 2,
+        "both reads took the inline route, the second on the idle lane"
+    );
+    assert!(
+        case.grant_fallbacks() >= 1,
+        "the leader's lost controller declined to its own lane"
+    );
+    assert_eq!(
+        case.busy_fallbacks(),
+        0,
+        "an idle lane was available, so no read declined for busy"
+    );
+    assert!(
+        !case.reads.failed(),
+        "a held control turn must not poison the read authority"
+    );
+}
+
+/// With one lane of the owner in a held control turn (here the worker's grant
+/// close), a read declines at the published hold before the owner's flight
+/// registry and completes through the lane once the hold ends.
+#[test]
+fn a_read_declines_a_held_control_turn_before_the_registry() {
+    let case = Case::new(1);
+    let (entered, release) = case.reads.bench_pause_control_turn(0, 0);
+    entered
+        .recv_timeout(WAIT)
+        .expect("the idle lane worker entered its grant-close control turn");
+    assert!(
+        case.reads.bench_control_turn_held(0, 0),
+        "the close published its hold before taking the driver"
+    );
+    let held = HeldControlTurn(Some(release));
+    let (done, outcome) = mpsc::sync_channel(1);
+    let value = std::thread::scope(|scope| {
+        let reader = &case.reader;
+        let key = &case.key;
+        let position = case.positions[0];
+        scope.spawn(move || {
+            let _ = done.send(reader.read(KeySpace(0), key, position));
+        });
+        let deadline = Instant::now() + WAIT;
+        while case.busy_fallbacks() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the read never declined the held lane"
+            );
+            std::thread::yield_now();
+        }
+        held.release();
+        outcome
+            .recv_timeout(WAIT)
+            .expect("the declined read completes through the lane worker")
+    });
+    assert_eq!(
+        value.expect("the lane serves the declined read"),
+        Some(case.values[0].clone()),
+        "the read returns its member after the hold ended"
     );
 }

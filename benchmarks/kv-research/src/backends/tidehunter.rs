@@ -149,8 +149,10 @@ struct ExternalPreparationInput {
     owner_wal_file_bytes: Option<u64>,
     max_admitted_batches: usize,
     coordinator_cache_bytes: usize,
-    #[serde(default = "default_coordinator_read_memory_allowance_bytes")]
-    coordinator_read_memory_allowance_bytes: usize,
+    /// Absent resolves to the worst-case live read lane charge for this owner
+    /// count, so a prepared document opens on any coordinator host.
+    #[serde(default)]
+    coordinator_read_memory_allowance_bytes: Option<usize>,
     #[serde(default)]
     read_lanes: Option<usize>,
     #[serde(default)]
@@ -166,8 +168,35 @@ fn default_resident_first() -> bool {
     true
 }
 
-fn default_coordinator_read_memory_allowance_bytes() -> usize {
-    512 * 1024 * 1024
+/// Engine live read constants: `remote_db.rs` `validate_lane_memory` charges
+/// `LIVE_READ_CACHE_CAPACITY` grant rings, `tcp/live_read.rs` sets the capacity,
+/// and an omitted `read_lanes` never exceeds `MAX_AUTO_READ_LANES` per owner.
+const LIVE_READ_CACHE_CAPACITY: usize = 8;
+const MAX_AUTO_READ_LANES: usize = 16;
+const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
+const MIN_COORDINATOR_READ_ALLOWANCE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Worst-case coordinator read memory of the prepared live configuration: every
+/// lane of every owner holds its full grant cache, plus the cache and the
+/// pending window. The coordinator resolves its automatic lanes at open, so the
+/// automatic case budget the maximum. An explicit smaller input value fails the
+/// admission below instead of being raised silently.
+fn coordinator_read_allowance(input: &ExternalPreparationInput) -> usize {
+    let lanes = input.read_lanes.unwrap_or(MAX_AUTO_READ_LANES);
+    let rings = if input.live_nvmeof.queue_geometry.poll_queues > 0 {
+        2
+    } else {
+        1
+    };
+    let per_lane = LIVE_READ_CACHE_CAPACITY
+        .saturating_mul(rings)
+        .saturating_mul(input.live_nvmeof.max_inflight_bytes);
+    lanes
+        .saturating_mul(input.addresses.len())
+        .saturating_mul(per_lane)
+        .saturating_add(input.coordinator_cache_bytes)
+        .saturating_add(READ_PENDING_BYTES)
+        .max(MIN_COORDINATOR_READ_ALLOWANCE_BYTES)
 }
 
 fn default_owner_max_databases() -> usize {
@@ -285,6 +314,9 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             max_encoded_bytes: RESEARCH_BATCH_BYTES,
         });
     batch_limits.validate()?;
+    let coordinator_allowance = input
+        .coordinator_read_memory_allowance_bytes
+        .unwrap_or_else(|| coordinator_read_allowance(&input));
     if !input.guest_root.is_absolute()
         || !matches!(input.addresses.len(), 1 | 2 | 4 | 5 | 16)
         || input.max_batches_per_partition == 0
@@ -296,8 +328,8 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             .is_some_and(|lanes| !(1..=1024).contains(&lanes))
         || input
             .coordinator_cache_bytes
-            .checked_add(64 * 1024 * 1024)
-            .is_none_or(|bytes| bytes > input.coordinator_read_memory_allowance_bytes)
+            .checked_add(READ_PENDING_BYTES)
+            .is_none_or(|bytes| bytes > coordinator_allowance)
     {
         return Err("external case requires one, two, four, five or sixteen owners, absolute guest_root, supported positive limits, and budgets including the 64MiB in-flight allowance".into());
     }
@@ -451,7 +483,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     remote.pin_read_lanes = input.pin_read_lanes;
     remote.read_lanes = input.read_lanes;
     remote.read_cache_bytes = input.coordinator_cache_bytes;
-    remote.read_memory_allowance_bytes = input.coordinator_read_memory_allowance_bytes;
+    remote.read_memory_allowance_bytes = coordinator_allowance;
     if remote
         .read_cache_bytes
         .checked_add(remote.max_pending_read_bytes)

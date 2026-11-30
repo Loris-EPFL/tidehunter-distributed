@@ -13,6 +13,7 @@
 use super::relocation::merge_callback_starts;
 use super::write_core::core::WriteCore;
 use super::{CallbackStart, CoordinatorIoCategory, LocalDbError, persist_manifest};
+use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use std::collections::BTreeMap;
 
 impl WriteCore {
@@ -36,7 +37,7 @@ impl WriteCore {
     ) -> Result<(), LocalDbError> {
         let _writer = self.retirement.lock();
         let (manifest, merged) = {
-            let publisher = self.publisher.lock();
+            let publisher = self.publisher_lock(PublisherLockClass::Other);
             let merged = merge_callback_starts(
                 &publisher.callback_starts,
                 proposed,
@@ -52,7 +53,7 @@ impl WriteCore {
             (manifest, merged)
         };
         persist_manifest(&self.path, &manifest, CoordinatorIoCategory::ManifestAdopt)?;
-        let mut publisher = self.publisher.lock();
+        let mut publisher = self.publisher_lock(PublisherLockClass::Other);
         publisher.manifest.callback_starts = manifest.callback_starts;
         publisher.callback_starts = merged;
         Ok(())

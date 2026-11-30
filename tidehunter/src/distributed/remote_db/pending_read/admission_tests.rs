@@ -1,0 +1,716 @@
+//! Admission credit and per-owner flight registry coverage.
+//!
+//! These are unit tests of the in-module types: the credit reservation races,
+//! the park protocol, the per-owner registries and the owner submission handle.
+//! They need no owner connection and no fixture file, so they are deterministic
+//! and cheap. A wait that must happen follows an observed counter or signal;
+//! no test uses a sleep as a premise.
+
+use super::*;
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use std::sync::Barrier;
+
+/// The one patience bound of this module: how long a test waits for progress
+/// that must happen.
+const WAIT: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+impl State {
+    /// A state with `owners` registries of `slots_per_owner` flight slots and
+    /// no lanes or reactors. Only admission, registry and signal behaviour
+    /// uses it.
+    fn for_test(owners: usize, slots_per_owner: usize) -> Arc<Self> {
+        let owners = owners.max(1);
+        let slots_per_owner = slots_per_owner.max(1);
+        Arc::new(Self {
+            failed: AtomicBool::new(false),
+            first_failure: Arc::new(std::sync::OnceLock::new()),
+            live_inline_reads: false,
+            max_inline_reads_per_lane:
+                crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+            pin_read_lanes: false,
+            live_drains: AtomicUsize::new(0),
+            live_unreleased: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+            admission: super::admission::Admission::new(owners),
+            admission_paused: AtomicBool::new(false),
+            admission_wait_pause: Mutex::new(None),
+            flight_ready: (0..slots_per_owner * owners)
+                .map(|_| FlightSignal::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            inline_wakers: (0..slots_per_owner * owners)
+                .map(|_| Mutex::new(Weak::new()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            live_read_submissions: AtomicU64::new(0),
+            diagnostics: ReadDiagnostics::default(),
+            trace: Arc::new(ReadTrace::default()),
+            owner_diagnostics: (0..owners)
+                .map(|owner| (owner as u32, ReadDiagnostics::default()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            flights: (0..owners)
+                .map(|owner| {
+                    Mutex::new(FlightRegistry::new(
+                        owner * slots_per_owner,
+                        slots_per_owner,
+                        slots_per_owner * 4,
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            coalesced_members: AtomicU64::new(0),
+            flight_metadata_bytes: 0,
+            inline_leader_pause: Mutex::new(None),
+            inline_follower_pause: Mutex::new(None),
+            worker_shutdown_waiting: (0..owners)
+                .map(|_| AtomicBool::new(false))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            inline_retirement_pause: Mutex::new(None),
+            inline_pause: Mutex::new(None),
+            completion_pause: Mutex::new(None),
+            reactor_pause: (0..owners)
+                .map(|_| Mutex::new(None))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        })
+    }
+}
+
+fn position(partition: u32, offset: u64) -> VersionPosition {
+    VersionPosition {
+        batch: BatchVersion {
+            epoch: 1,
+            sequence: offset,
+        },
+        operation_index: 0,
+        payload_crc: 0,
+        address: PhysicalValueAddress {
+            partition,
+            segment_generation: 1,
+            offset,
+            len: 8,
+        },
+    }
+}
+
+/// Reserve and release from many threads at once. The pair never shows more
+/// than the configured limit, every reservation is released, and an oversized
+/// single reservation is refused.
+#[test]
+fn reserve_and_release_races_keep_one_budget() {
+    const THREADS: usize = 8;
+    const MAX_REQUESTS: usize = 8;
+    const UNIT: usize = 4096;
+    let max_bytes = MAX_REQUESTS * UNIT;
+    let state = State::for_test(1, 8);
+    let saw_oversized = state
+        .reserve(1, max_bytes + 1, MAX_REQUESTS, max_bytes)
+        .is_none();
+    assert!(saw_oversized, "a charge above the byte budget is refused");
+    let saw_too_many = state
+        .reserve(MAX_REQUESTS + 1, 1, MAX_REQUESTS, max_bytes)
+        .is_none();
+    assert!(
+        saw_too_many,
+        "a request count above the request budget is refused"
+    );
+
+    for _ in 0..64 {
+        let held = state
+            .reserve(1, UNIT, MAX_REQUESTS, max_bytes)
+            .expect("the budget is empty at the start of a round")
+            .into_credit();
+        assert_eq!(
+            state.retained_requests(),
+            1,
+            "one reservation is charged once"
+        );
+        assert_eq!(
+            state.retained_bytes(),
+            UNIT,
+            "one reservation charges its bytes"
+        );
+        drop(held);
+        assert_eq!(
+            state.retained_requests(),
+            0,
+            "the last owner releases the request credit"
+        );
+        assert_eq!(
+            state.retained_bytes(),
+            0,
+            "the last owner releases the byte charge"
+        );
+    }
+
+    // Two barriers make the held state observable: every thread reserves and
+    // waits for the count check, and the main thread asserts before it releases
+    // the threads to drop their credits.
+    let reserved = Barrier::new(THREADS + 1);
+    let release = Barrier::new(THREADS + 1);
+    let observed_max = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            handles.push(scope.spawn(|| {
+                let credit = loop {
+                    observed_max.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                    if let Some(credit) = state.reserve(1, UNIT, MAX_REQUESTS, max_bytes) {
+                        break credit.into_credit();
+                    }
+                };
+                observed_max.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                reserved.wait();
+                release.wait();
+                drop(credit);
+            }));
+        }
+        reserved.wait();
+        assert_eq!(
+            state.retained_requests(),
+            THREADS,
+            "every thread holds exactly one credit"
+        );
+        assert_eq!(
+            state.retained_bytes(),
+            THREADS * UNIT,
+            "the live byte charge equals the held credits"
+        );
+        assert!(
+            state.reserve(1, UNIT, MAX_REQUESTS, max_bytes).is_none(),
+            "a full budget refuses one more reservation"
+        );
+        release.wait();
+        for handle in handles {
+            handle.join().expect("a reservation thread does not panic");
+        }
+    });
+    assert!(
+        observed_max.load(Ordering::Relaxed) <= max_bytes,
+        "the observed live charge never exceeds the byte budget"
+    );
+    assert_eq!(
+        state.retained_requests(),
+        0,
+        "all credits released after the threads exited"
+    );
+}
+
+/// One completion wakes every registered waiter exactly once, and no waiter
+/// misses the wake.
+#[test]
+fn one_progress_wake_reaches_sixty_four_waiters() {
+    const WAITERS: usize = 64;
+    let state = State::for_test(1, WAITERS);
+    let observed = state.admission_generation();
+    let deadline = Instant::now() + WAIT;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(WAITERS);
+        for _ in 0..WAITERS {
+            handles.push(scope.spawn(|| state.wait_admission(observed, Some(deadline))));
+        }
+        // Progress, not time: wait until every thread has registered.
+        while state.admission_waiters() < WAITERS {
+            assert!(
+                Instant::now() < deadline,
+                "every waiter registers within the test bound"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            state.note_admission_progress(),
+            "one wake is emitted for the registered waiters"
+        );
+        for handle in handles {
+            handle
+                .join()
+                .expect("a waiter thread does not panic")
+                .expect("admission progress ends the park with success");
+        }
+    });
+    assert_eq!(
+        state.admission_waiters(),
+        0,
+        "every waiter unregisters on return"
+    );
+    assert_eq!(
+        state.diagnostics.admission_wakes.load(Ordering::Relaxed),
+        1,
+        "one progress report emits one wake"
+    );
+}
+
+/// Many waiters and a producer race the register/release handshake with no
+/// deadline. Every waiter must finish every round: a lost wake-up would strand
+/// a parked reader forever.
+///
+/// The producer bumps until every waiter reports completion, so the loop is
+/// progress-bound rather than time-bound. A fixed bump budget turns a stranded
+/// reader into a failure instead of a hung test, and the safety wake reports
+/// it as `lost`.
+#[test]
+fn waiters_and_progress_race_without_stranding_a_reader() {
+    const WAITERS: usize = 16;
+    const ROUNDS: usize = 64;
+    let state = State::for_test(1, 8);
+    let done = AtomicUsize::new(0);
+    let lost = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..WAITERS {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    let observed = state.admission_generation();
+                    if state.wait_admission(observed, None).is_err() {
+                        // Only the safety wake stops a wait with `None`; a
+                        // correct handshake never reaches it.
+                        return;
+                    }
+                }
+                done.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        // One bump per waiter round plus alignment slack. A correct handshake
+        // needs at most one bump per wait, so the budget cannot expire.
+        let mut budget = WAITERS * ROUNDS * 8 + 1024;
+        while done.load(Ordering::Acquire) < WAITERS {
+            if budget == 0 {
+                lost.store(true, Ordering::Release);
+                // Release every stranded waiter so the scope can join.
+                state.poison();
+                break;
+            }
+            state.note_admission_progress();
+            budget -= 1;
+            std::thread::yield_now();
+        }
+    });
+    assert!(
+        !lost.load(Ordering::Acquire),
+        "the producer never exhausted its wake budget: no waiter was stranded"
+    );
+    assert_eq!(
+        done.load(Ordering::Acquire),
+        WAITERS,
+        "every waiter finished every round"
+    );
+    assert_eq!(
+        state.admission_waiters(),
+        0,
+        "every waiter unregisters on return"
+    );
+}
+
+/// Poison wakes every registered waiter, and each reports the typed failure
+/// instead of returning success.
+#[test]
+fn poison_wakes_every_waiter() {
+    const WAITERS: usize = 64;
+    let state = State::for_test(1, WAITERS);
+    let observed = state.admission_generation();
+    let deadline = Instant::now() + WAIT;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(WAITERS);
+        for _ in 0..WAITERS {
+            handles.push(scope.spawn(|| state.wait_admission(observed, Some(deadline))));
+        }
+        while state.admission_waiters() < WAITERS {
+            assert!(
+                Instant::now() < deadline,
+                "every waiter registers within the test bound"
+            );
+            std::thread::yield_now();
+        }
+        state.poison();
+        for handle in handles {
+            let error = handle
+                .join()
+                .expect("a waiter thread does not panic")
+                .expect_err("poison ends every park with an error");
+            assert!(
+                error.message().contains("poisoned"),
+                "the waiter reports the poison: {error}"
+            );
+        }
+    });
+    assert_eq!(
+        state.admission_waiters(),
+        0,
+        "every waiter unregisters on return"
+    );
+}
+
+fn flight_for(
+    state: &Arc<State>,
+    node: usize,
+    slot: usize,
+    positions: Vec<VersionPosition>,
+) -> Arc<ReadFlight> {
+    let credit = state
+        .reserve(0, 0, usize::MAX, usize::MAX)
+        .expect("a zero charge always reserves")
+        .into_credit();
+    Arc::new(ReadFlight {
+        node,
+        positions,
+        slot,
+        inline: false,
+        completion: FlightCompletion::new(),
+        io_deadline: Mutex::new(None),
+        _credit: credit,
+    })
+}
+
+/// A position names one owner: the same position coalesces inside its owner's
+/// registry and never across two owners.
+#[test]
+fn coalescing_is_exact_per_owner() {
+    let state = State::for_test(2, 2);
+    let shared = position(7, 4096);
+    let other = position(7, 8192);
+    let first = flight_for(&state, 0, 0, vec![shared]);
+    let second = flight_for(&state, 1, 2, vec![shared]);
+    let third = flight_for(&state, 0, 1, vec![other]);
+    state.flights[0].lock().insert(&first);
+    state.flights[1].lock().insert(&second);
+    state.flights[0].lock().insert(&third);
+
+    let (found, member) = state.flights[0]
+        .lock()
+        .find(0, &shared)
+        .expect("owner 0 serves its own flight");
+    assert!(
+        Arc::ptr_eq(&found, &first),
+        "owner 0 returns its own flight for the shared position"
+    );
+    assert_eq!(member, 0, "the member index is exact");
+    let (found, _) = state.flights[1]
+        .lock()
+        .find(1, &shared)
+        .expect("owner 1 serves its own flight");
+    assert!(
+        Arc::ptr_eq(&found, &second),
+        "owner 1 returns its own flight, not owner 0's"
+    );
+    assert!(
+        state.flights[1].lock().find(0, &shared).is_none(),
+        "owner 1 never answers for owner 0"
+    );
+    assert!(
+        state.flights[0].lock().find(0, &other).is_some(),
+        "a second position in one owner stays addressable"
+    );
+    // Slots are per owner: owner 1's global slot 2 maps to local slot 0 of
+    // owner 1's registry, never to a slot of owner 0.
+    assert_eq!(second.slot, 2, "owner 1's first slot is the global slot 2");
+    assert_eq!(
+        state.flights[1].lock().local(second.slot),
+        Some(0),
+        "owner 1's registry maps the global slot to its local slot"
+    );
+    assert_eq!(
+        state.flights[0].lock().local(second.slot),
+        None,
+        "owner 0's registry does not own owner 1's slot"
+    );
+}
+
+/// A cleared owner handle is stale: it fails closed and never reaches another
+/// owner's reactor, and a reopened service uses a new handle.
+#[test]
+fn a_stale_owner_handle_fails_after_close() {
+    let (first, _first_rx) = mpsc::sync_channel::<ReadCommand>(1);
+    let (second, _second_rx) = mpsc::sync_channel::<ReadCommand>(1);
+    let handles = vec![ReactorHandle::new(first), ReactorHandle::new(second)].into_boxed_slice();
+    assert!(
+        handles[0].sender().is_some(),
+        "an open owner handle submits"
+    );
+    handles[0].clear();
+    assert!(
+        handles[0].sender().is_none(),
+        "a cleared owner handle is stale and must fail"
+    );
+    assert!(
+        handles[1].sender().is_some(),
+        "closing one owner leaves every other owner usable"
+    );
+    // Reopen: the new service owns a fresh handle; the stale one stays closed.
+    let (reopened, _reopened_rx) = mpsc::sync_channel::<ReadCommand>(1);
+    let reopened = ReactorHandle::new(reopened);
+    assert!(
+        reopened.sender().is_some(),
+        "a reopened service submits through its new handle"
+    );
+    assert!(
+        handles[0].sender().is_none(),
+        "the stale handle never becomes usable again"
+    );
+}
+
+/// Concurrent byte reservations never exceed the budget under fixed
+/// contention.
+///
+/// Every thread starts at one barrier and performs a fixed number of
+/// reserve/release attempts, so the test has no rendezvous, no sleep and no
+/// wall-clock bound. Each reservation asks for three units of a budget that
+/// holds eight, so successes and refusals both occur on the compare-and-exchange
+/// pair. The state counters are sampled after every attempt while the charge is
+/// live, and each sample must stay within the budget.
+#[test]
+fn byte_budget_is_never_over_reserved_under_contention() {
+    const THREADS: usize = 8;
+    const ATTEMPTS: usize = 1000;
+    const UNIT: usize = 8192;
+    const CHARGE: usize = 3 * UNIT;
+    let max_bytes = THREADS * UNIT;
+    let state = State::for_test(1, THREADS);
+    let observed_bytes = AtomicUsize::new(0);
+    let observed_requests = AtomicUsize::new(0);
+    let admitted = AtomicUsize::new(0);
+    // Live credits the test itself holds. The engine releases a credit's bytes
+    // before its request slot, so a paired read of the two counters can show a
+    // larger request count than the byte charge supports; the credit count is
+    // the consistent measure of concurrent reservations.
+    let live = AtomicUsize::new(0);
+    let observed_live = AtomicUsize::new(0);
+    let start = Barrier::new(THREADS);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..ATTEMPTS {
+                    let Some(reservation) = state.reserve(1, CHARGE, THREADS, max_bytes) else {
+                        // A refusal is load: the pair refused instead of
+                        // over-reserving, which the samples below prove.
+                        observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                        observed_requests.fetch_max(state.retained_requests(), Ordering::Relaxed);
+                        continue;
+                    };
+                    let credit = reservation.into_credit();
+                    admitted.fetch_add(1, Ordering::Relaxed);
+                    let held = live.fetch_add(1, Ordering::AcqRel) + 1;
+                    observed_live.fetch_max(held, Ordering::Relaxed);
+                    observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                    observed_requests.fetch_max(state.retained_requests(), Ordering::Relaxed);
+                    live.fetch_sub(1, Ordering::AcqRel);
+                    drop(credit);
+                }
+            });
+        }
+    });
+    assert!(
+        observed_bytes.load(Ordering::Relaxed) <= max_bytes,
+        "the observed live byte charge never exceeds the budget"
+    );
+    assert!(
+        admitted.load(Ordering::Relaxed) > 0,
+        "the contended pair must admit at least one reservation"
+    );
+    assert!(
+        observed_live.load(Ordering::Relaxed) <= 2,
+        "a three-of-eight charge holds at most two credits at once, saw {}",
+        observed_live.load(Ordering::Relaxed)
+    );
+    assert!(
+        observed_requests.load(Ordering::Relaxed) <= THREADS,
+        "the observed live request charge never exceeds its limit"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        0,
+        "every byte reservation is released"
+    );
+    assert_eq!(
+        state.retained_requests(),
+        0,
+        "every request credit is released"
+    );
+}
+
+/// Two owners against one tight budget: each owner is admitted up to its own
+/// byte share, a share overflow is refused as owner pressure, and the global
+/// cap still refuses every reservation that would exceed it.
+#[test]
+fn an_owner_is_admitted_up_to_its_share_under_one_budget() {
+    const UNIT: usize = 4096;
+    let state = State::for_test(2, 8);
+    let max_requests = 64;
+    let max_bytes = 8 * UNIT;
+    let unit = |units: usize, owner: usize| {
+        state.reserve_for_owner(owner, units, units * UNIT, max_requests, max_bytes)
+    };
+
+    // Owner 0 fills exactly its share of four units.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(unit(1, 0).expect("an owner is admitted up to its share"));
+    }
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        4 * UNIT,
+        "owner 0 holds exactly its share"
+    );
+    assert!(
+        matches!(unit(1, 0), Err(ReserveRefusal::Owner)),
+        "one unit above the owner share is refused as owner pressure"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        4 * UNIT,
+        "the refused owner reservation leaves the global charge unchanged"
+    );
+
+    // Owner 1 has its own share inside the remaining global budget.
+    for _ in 0..3 {
+        held.push(unit(1, 1).expect("owner 1 has its own share"));
+    }
+    assert!(
+        matches!(unit(2, 1), Err(ReserveRefusal::Global)),
+        "a reservation that would exceed the global cap is refused as global pressure"
+    );
+    held.push(unit(1, 1).expect("the last unit fits the share and the cap"));
+    assert_eq!(
+        state.retained_bytes(),
+        max_bytes,
+        "the global cap is exactly reached, never exceeded"
+    );
+    assert!(
+        matches!(unit(1, 0), Err(ReserveRefusal::Global)),
+        "a full global budget refuses even an owner that is under no share pressure"
+    );
+    drop(held);
+    assert_eq!(
+        (state.retained_bytes(), state.retained_requests()),
+        (0, 0),
+        "every credit releases both its owner charge and the global pair"
+    );
+    assert_eq!(
+        (state.retained_owner_bytes(0), state.retained_owner_bytes(1)),
+        (0, 0),
+        "every owner charge is released with its credit"
+    );
+}
+
+/// The progress rule: an owner that holds nothing may take more than its share
+/// in one reservation, bounded by the global cap, so one wide page goes in one
+/// wave. The next reservation for that owner is back under the share rule.
+#[test]
+fn an_empty_owner_may_exceed_its_share_once() {
+    const UNIT: usize = 4096;
+    let state = State::for_test(2, 8);
+    let max_requests = 64;
+    let max_bytes = 8 * UNIT;
+    let wide = state
+        .reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes)
+        .expect("an empty owner may take more than its share");
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        5 * UNIT,
+        "the wide page is charged to its owner"
+    );
+    assert!(
+        matches!(
+            state.reserve_for_owner(0, 1, UNIT, max_requests, max_bytes),
+            Err(ReserveRefusal::Owner)
+        ),
+        "the owner is back under its share rule while it retains bytes"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        5 * UNIT,
+        "the refused reservation holds nothing"
+    );
+    drop(wide);
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        0,
+        "dropping the wide page releases its owner charge"
+    );
+    assert!(
+        state
+            .reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes)
+            .is_ok(),
+        "the progress rule applies again once the owner holds nothing"
+    );
+}
+
+/// Both owners reserve and release concurrently under a tight budget: the
+/// global charge never exceeds the cap and neither owner's charge exceeds its
+/// share. Each thread holds one unit at a time, so the held charge is bounded
+/// by the thread count and the wait for a unit follows observed releases.
+#[test]
+fn two_owners_never_exceed_the_cap_or_their_share() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 64;
+    const UNIT: usize = 4096;
+    const MAX_REQUESTS: usize = 64;
+    const SHARE_UNITS: usize = 4;
+    // A thread that cannot reserve for this many attempts is not waiting on a
+    // release but is starved by an accounting bug.
+    const ATTEMPT_BOUND: usize = 1_000_000;
+    let max_bytes = 2 * SHARE_UNITS * UNIT;
+    let state = State::for_test(2, 8);
+    let observed_bytes = AtomicUsize::new(0);
+    let observed_owner = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let state = &state;
+            let observed_bytes = &observed_bytes;
+            let observed_owner = &observed_owner;
+            scope.spawn(move || {
+                let owner = thread % 2;
+                for round in 0..ROUNDS {
+                    let mut attempts = 0;
+                    let reservation = loop {
+                        match state.reserve_for_owner(owner, 1, UNIT, MAX_REQUESTS, max_bytes) {
+                            Ok(reservation) => break reservation,
+                            Err(_) => {
+                                attempts += 1;
+                                assert!(
+                                    attempts < ATTEMPT_BOUND,
+                                    "thread {thread} round {round} was starved of a released unit"
+                                );
+                                observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                                observed_owner[owner].fetch_max(
+                                    state.retained_owner_bytes(owner),
+                                    Ordering::Relaxed,
+                                );
+                                std::thread::yield_now();
+                            }
+                        }
+                    };
+                    let credit = reservation.into_credit();
+                    observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
+                    observed_owner[owner]
+                        .fetch_max(state.retained_owner_bytes(owner), Ordering::Relaxed);
+                    drop(credit);
+                }
+            });
+        }
+    });
+    assert!(
+        observed_bytes.load(Ordering::Relaxed) <= max_bytes,
+        "the observed global charge never exceeded the cap"
+    );
+    for (owner, observed) in observed_owner.iter().enumerate() {
+        assert!(
+            observed.load(Ordering::Relaxed) <= SHARE_UNITS * UNIT,
+            "owner {owner} never exceeded its share: {} > {}",
+            observed.load(Ordering::Relaxed),
+            SHARE_UNITS * UNIT
+        );
+    }
+    assert_eq!(
+        state.retained_bytes(),
+        0,
+        "every concurrent credit released its charge"
+    );
+    assert_eq!(
+        (state.retained_owner_bytes(0), state.retained_owner_bytes(1)),
+        (0, 0),
+        "every concurrent credit released its owner charge"
+    );
+}

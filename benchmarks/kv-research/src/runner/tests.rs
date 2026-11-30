@@ -667,6 +667,33 @@ fn deltas_reject_resets() {
     );
 }
 
+#[test]
+fn read_diagnostic_evidence_drops_raw_boundary_routes() {
+    let route = serde_json::json!({
+        "host_nqn": "nqn.2026-01.local.tidehunter:host",
+        "namespace_identity": {"nqn": "nqn.2026-01.local.tidehunter:sub"},
+        "writer": {"file_identity": {"path": "/var/lib/th/wal"}}
+    });
+    let routes = serde_json::Value::Array(vec![route; 40]);
+    let fences = serde_json::Value::Array(vec![serde_json::json!({"partition": 0})]);
+    let evidence = serde_json::json!({
+        "schema_version": 1,
+        "scope": "measurement_boundary",
+        "measurement_attempted": true,
+        "start": {"live_nvmeof": {"routes": routes.clone()}},
+        "end": {"live_nvmeof": {"routes": routes.clone(), "fences": fences.clone()}},
+        "live_nvmeof": {"available": true, "routes": routes, "fences": fences, "counters": {}},
+        "deltas": {"coordinator": {"available": true, "counters": {"hits": 3, "read_rpc_count": 2}}}
+    });
+    let compact = compact_read_evidence(&evidence);
+    assert!(compact.get("start").is_none());
+    assert!(compact.get("end").is_none());
+    assert!(compact["live_nvmeof"].get("routes").is_none());
+    assert!(compact["live_nvmeof"].get("fences").is_none());
+    assert_eq!(compact["measurement_attempted"], true);
+    assert_eq!(compact["deltas"]["coordinator"]["counters"]["hits"], 3);
+}
+
 #[tokio::test]
 async fn read_evidence_excludes_warmup_and_postqualification() {
     let guard = result_directory("read-boundary");
@@ -3390,6 +3417,31 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "resume_rewrites",
         "resume_frames",
         "resume_refused",
+        "publisher_publication_wait_ns",
+        "publisher_publication_hold_ns",
+        "publisher_publication_acquisitions",
+        "publisher_publication_contended",
+        "publisher_checkpoint_wait_ns",
+        "publisher_checkpoint_hold_ns",
+        "publisher_checkpoint_acquisitions",
+        "publisher_checkpoint_contended",
+        "publisher_control_wait_ns",
+        "publisher_control_hold_ns",
+        "publisher_control_acquisitions",
+        "publisher_control_contended",
+        "publisher_other_wait_ns",
+        "publisher_other_hold_ns",
+        "publisher_other_acquisitions",
+        "publisher_other_contended",
+        "adoption_queue_wait_ns",
+        "adoption_queue_wait_samples",
+        "adoption_queue_deferrals",
+        "adoption_frontier_frames",
+        "adoption_frontier_samples",
+        "control_adoption_waits",
+        "control_adoption_wait_ns",
+        "wait_readable_ns",
+        "wait_readable_samples",
     ] {
         stats[name] = serde_json::json!(0);
     }
@@ -3422,6 +3474,32 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adopt_profile_samples",
         "extent_preleases",
         "extent_switch_waits",
+        // Publisher-lock stall split and readable wait deltas.
+        "publisher_publication_wait_ns",
+        "publisher_publication_hold_ns",
+        "publisher_publication_acquisitions",
+        "publisher_publication_contended",
+        "publisher_checkpoint_wait_ns",
+        "publisher_checkpoint_hold_ns",
+        "publisher_checkpoint_acquisitions",
+        "publisher_checkpoint_contended",
+        "publisher_control_wait_ns",
+        "publisher_control_hold_ns",
+        "publisher_control_acquisitions",
+        "publisher_control_contended",
+        "publisher_other_wait_ns",
+        "publisher_other_hold_ns",
+        "publisher_other_acquisitions",
+        "publisher_other_contended",
+        "adoption_queue_wait_ns",
+        "adoption_queue_wait_samples",
+        "adoption_queue_deferrals",
+        "adoption_frontier_frames",
+        "adoption_frontier_samples",
+        "control_adoption_waits",
+        "control_adoption_wait_ns",
+        "wait_readable_ns",
+        "wait_readable_samples",
     ] {
         let mut measured = end.clone();
         measured["live_nvmeof"][name] = serde_json::json!(7);

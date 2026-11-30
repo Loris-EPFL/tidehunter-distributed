@@ -2248,3 +2248,191 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeTwinSingleHostTests(unittest.TestCase):
+    """The reviewed native twin reaches the completion gate on one host."""
+
+    def gcp_proof(self):
+        return {"qualification_only": False, "independent_nvme_admitted": True,
+                "host_identity": {"boot_id": "boot-0", "instance_id": "1000"},
+                "block_devices": {"blockdevices": [
+                    {"model": "nvme_card0", "serial": "local-nvme-ssd-0"}]}}
+
+    def test_physical_proofs_admit_one_validated_host(self):
+        proof = self.gcp_proof()
+        self.assertTrue(controller.validate_physical_proofs(
+            [proof], provider="gcp", expected_instance_ids=["1000"], solo=True))
+        with self.assertRaises(controller.SafetyError):
+            controller.validate_physical_proofs([proof], provider="gcp",
+                                               expected_instance_ids=["1000"])
+        wrong = copy.deepcopy(proof)
+        wrong["host_identity"]["instance_id"] = "1001"
+        with self.assertRaises(controller.SafetyError):
+            controller.validate_physical_proofs([wrong], provider="gcp",
+                                               expected_instance_ids=["1000"], solo=True)
+
+    def test_host_cpu_interval_admits_one_snapshot(self):
+        snap = {"nvme": {"host_identity": {"boot_id": "boot-0"}},
+                "host_cpu_hz": 100, "host_cpu_stat": "cpu  1 2 3 4 5 6 7 8\n"}
+        rows = controller.host_cpu_interval([snap], [snap], solo=True)["hosts"]
+        self.assertEqual([row["host_index"] for row in rows], [-1])
+        self.assertTrue(rows[0]["available"])
+        with self.assertRaises(ValueError):
+            controller.host_cpu_interval([snap], [snap])
+
+    def test_run_case_reaches_the_completion_gate_with_zero_owners(self):
+        sys.path.insert(0, str(HERE.parent / "gcp-rdma"))
+        import manual_campaign
+        job = next(job for job in manual_campaign._reviewed_jobs(
+            manual_campaign.native_twin_spec())
+            if job["case_id"].endswith("group_barrier-r0")
+            and job["profile"] == "write-concurrent")
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            case_dir = root / "results" / "cases" / job["case_id"]
+
+            class Mode:
+                def start_client(self, name, executable, budget, seconds):
+                    case = Path(executable[-1]).parent
+                    (case / "measurement.ready").write_text("")
+                    (case / "measurement.complete").write_text("")
+
+                def snapshot_client(self, name, completed=False):
+                    return {"available": False}
+
+                def stop_client(self, name):
+                    return None
+
+                def client_logs(self, name):
+                    return ""
+
+                def guard(self):
+                    return {}
+
+            def status(name):
+                if (case_dir / "measurement.observed").exists():
+                    return {"SubState": "exited", "ActiveState": "inactive",
+                            "MainPID": "0", "ExecMainStatus": "0", "Result": "success"}
+                return {"SubState": "running", "ActiveState": "active",
+                        "MainPID": "1", "ControlGroup": ""}
+
+            def snapshot():
+                return {"nvme": {"host_identity": {"boot_id": "boot-0"}},
+                        "resource_accounting": {"schema_version": 1, "host_index": -1,
+                                                "processes": []}}
+
+            runtime = controller.Controller.__new__(controller.Controller)
+            runtime.config = {
+                "prefix": "reh-twin", "binary": sys.executable,
+                "binary_blake2b512": "d" * 128, "source_revision": "a" * 40,
+                "repository_root": str(HERE.parents[1]),
+                "fdb_library_dir": str(HERE.parents[1]),
+                "deadline_utc": "2099-01-01T02:00:00Z", "source_sha256": "b" * 64,
+                "spec": {"mode": "native-twin", "native_twin": {},
+                         "case_deadline_seconds": 60, "export_reserve_seconds": 60},
+                "fleet": {"native_twin": True, "nodes": [],
+                          "coordinator": {"address": "10.0.0.1"},
+                          "client_cpus": 16, "client_memory_mib": 16384,
+                          "server_cpus": 16, "server_memory_mib": 16384}}
+            runtime.root = root / "results"
+            runtime.root_owned = True
+            runtime.clients = {}
+            runtime.local_mode = Mode()
+            runtime.package = {}
+            runtime.sequence = 0
+            runtime.active_backend = None
+            runtime.active_tide = None
+            runtime.stop_tide = Mock()
+            runtime.stop_backend = Mock()
+            runtime.shared_tide = None
+            runtime.active_nvme = None
+            runtime.perf_trace_case = None
+            runtime.perf_trace_pending = False
+            runtime.perf_fio_attempted = False
+            runtime.tide_cleanup_forbidden = False
+            runtime.resource_io_complete = None
+            runtime.expiry = None
+            runtime.monitoring_attempted = False
+            runtime.monitoring_complete = True
+            runtime.monitoring_events = []
+            runtime.clock = Mock(return_value=0)
+            runtime.remaining = Mock(return_value=600)
+            runtime.end = runtime.work_end = 600
+            runtime.guard = Mock(return_value={})
+            runtime.observe = Mock()
+            runtime.observe_resource_interval = Mock(return_value={})
+            runtime.finish_monitoring = Mock()
+            runtime.select_monitoring = Mock()
+            runtime.all_hosts = Mock(return_value=[snapshot()])
+
+            with patch.object(controller, "unit_status", side_effect=status), \
+                    patch.object(controller.campaign, "admit_config",
+                                 side_effect=lambda binary, path, directory, env, timeout:
+                                 json.loads(Path(path).read_text())), \
+                    patch.object(controller.analyze, "verify_normalization"), \
+                    patch.object(controller, "environment", return_value={}), \
+                    patch.object(controller, "require_supported_nvme_route"), \
+                    patch.object(controller, "host_cpu_interval",
+                                 return_value=[]) as cpu:
+                with self.assertRaises(controller.SafetyError):
+                    runtime.run_case(job)
+            cpu.assert_called_once()
+            self.assertIs(cpu.call_args.kwargs["solo"], True)
+            self.assertTrue((case_dir / "host-cpu-interval.json").is_file())
+            self.assertEqual(json.loads((case_dir / "config.json").read_text())
+                             ["backend"]["options"]["durability"],
+                             "value_wal_group_barrier")
+
+
+class NativeTwinLayoutTests(unittest.TestCase):
+    """A native twin is the only layout without owner nodes."""
+
+    @staticmethod
+    def fleet(**changes):
+        value = {"schema_version": 1, "run_id": "th-0123456789abcdef", "provider": "gcp",
+                 "qualification_only": False, "replication_factor": 1,
+                 "data_root": "/mnt/tidehunter-kv-comparison/th-0123456789abcdef",
+                 "coordinator": {"instance_id": "100", "address": "10.0.0.1"},
+                 "nodes": [], "server_cpus": 16, "client_cpus": 16,
+                 "server_memory_mib": 16384, "client_memory_mib": 16384}
+        value.update(changes)
+        return value
+
+    def test_native_twin_admits_no_owner_nodes(self):
+        import cloud_layout
+        accepted = cloud_layout.validate_fleet(self.fleet(native_twin=True))
+        self.assertEqual(accepted["nodes"], [])
+        self.assertEqual(len([accepted["coordinator"]]), 1)
+
+    def test_distributed_layouts_refuse_no_owner_nodes(self):
+        import cloud_layout
+        with self.assertRaises(ValueError):
+            cloud_layout.validate_fleet(self.fleet())
+
+    def test_native_twin_requires_the_gcp_one_host_layout(self):
+        import cloud_layout
+        for changes in ({"native_twin": "yes"},
+                        {"native_twin": True, "provider": "aws"},
+                        {"native_twin": True, "nodes": [
+                            {"index": 0, "instance_id": "101", "address": "10.0.0.2"}]}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                cloud_layout.validate_fleet(self.fleet(**changes))
+
+    def test_single_host_monitoring_spec_is_admitted(self):
+        config = {"prefix": "bench-0123456789abcdef",
+                  "repository_root": str(HERE.parents[1]),
+                  "deadline_utc": "2099-01-01T02:00:00Z",
+                  "spec": {"mode": "native-twin", "native_twin": {}},
+                  "fleet": {"coordinator": {"address": "10.0.0.1"}, "nodes": []}}
+        monitor = controller.monitor_module(config)
+        spec = controller.monitoring_spec(config, "/mnt/tidehunter/results")
+        self.assertIs(spec["native_twin"], True)
+        self.assertEqual([host["index"] for host in spec["hosts"]], [-1])
+        monitor.validate_spec(spec)
+        distributed = controller.monitoring_spec(
+            {**config, "spec": {"mode": "standard-with-live-nvmeof"},
+             "fleet": {"coordinator": {"address": "10.0.0.1"},
+                       "nodes": [{"address": f"10.0.0.{i + 2}"} for i in range(5)]}},
+            "/mnt/tidehunter/results")
+        self.assertNotIn("native_twin", distributed)

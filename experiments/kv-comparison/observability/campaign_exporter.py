@@ -19,6 +19,11 @@ OWNER_SLICE_CGROUP = re.compile(r"/kvowners[0-9a-f]{24}\.slice/kvcloud-[A-Za-z0-
 
 MAX_SELECTION = 1024 * 1024
 MAX_CGROUP_FILE = 256 * 1024
+# Bound on the projected read-diagnostic payload. The raw start/end boundary snapshots
+# are projected out first: they carry the producer's live route/fence lists (bounded at
+# MAX_ROUTES = MAX_FENCES = 1024 per snapshot) and are retained in the artifact and in
+# read-evidence/read-evidence.json, never consumed by these metrics.
+MAX_READ_DIAGNOSTIC_BYTES = 256 * 1024
 # Match the admitted physical owner fleet layouts (pinned in tests).
 SEALED_OWNER_COUNTS = (1, 2, 4, 5)
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
@@ -73,6 +78,24 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # W1 write resume: monotonic attempt, rewrite, frame and refusal counts
     # (fetch_add in live_metrics.rs), so they are measurement deltas too.
     "resume_attempts", "resume_rewrites", "resume_frames", "resume_refused",
+    # Publisher-lock stall split (wait, hold and acquisitions per caller class),
+    # the adoption request queue wait, the control wait behind an adoption and
+    # the readable wait. All are monotonic sums or counts in live_metrics.rs.
+    "publisher_publication_wait_ns", "publisher_publication_hold_ns",
+    "publisher_publication_acquisitions", "publisher_publication_contended",
+    "publisher_checkpoint_wait_ns", "publisher_checkpoint_hold_ns",
+    "publisher_checkpoint_acquisitions", "publisher_checkpoint_contended",
+    "publisher_control_wait_ns", "publisher_control_hold_ns",
+    "publisher_control_acquisitions", "publisher_control_contended",
+    "publisher_other_wait_ns", "publisher_other_hold_ns",
+    "publisher_other_acquisitions", "publisher_other_contended",
+    "adoption_queue_wait_ns",
+    "adoption_queue_wait_samples", "adoption_queue_deferrals",
+    # Adoption coalescing: frames carried by a submitted `through` frontier and
+    # the number of such requests (monotonic counts in live_metrics.rs).
+    "adoption_frontier_frames", "adoption_frontier_samples",
+    "control_adoption_waits", "control_adoption_wait_ns",
+    "wait_readable_ns", "wait_readable_samples",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes")
 LIVE_NVMEOF_EXTRA_STAGES = ("delivery", "controller_connect", "controller_disconnect", "leased_write",
@@ -221,6 +244,25 @@ def scoped(payload, labels):
         output.append(line[:matched.end()] + "{" + (original + "," if original else "")
                       + label_text(labels) + "}" + line[end:])
     return ("\n".join(output) + "\n").encode()
+
+
+def project_read_evidence(evidence):
+    """Drop raw boundary snapshots that the metrics and selection payloads never use.
+
+    `selection.json` is capped at MAX_SELECTION and the read-diagnostic artifact at
+    256KiB, while the raw `start`/`end` route and fence lists grow with live-read
+    geometry. The complete snapshots remain in `result/measurement-read-evidence.json`
+    and `read-evidence/read-evidence.json`; the metrics exporter reads only deltas,
+    peaks and counters.
+    """
+    if not isinstance(evidence, dict):
+        return evidence
+    projected = {key: value for key, value in evidence.items() if key not in ("start", "end")}
+    counters = projected.get("live_nvmeof")
+    if isinstance(counters, dict):
+        projected["live_nvmeof"] = {key: value for key, value in counters.items()
+                                    if key not in ("routes", "fences")}
+    return projected
 
 
 def read_path_metrics(evidence, labels):
@@ -1244,8 +1286,15 @@ def read_diagnostic_metrics(evidence, labels):
                 "unsupported_stages", "profile", "error"}
     if not isinstance(evidence, dict) or set(evidence) != required:
         raise ValueError("invalid read diagnostic artifact fields")
-    if len(json.dumps(evidence, allow_nan=False, separators=(",", ":")).encode()) > 256 * 1024:
-        raise ValueError("read diagnostic artifact exceeds 256KiB")
+    profile = evidence.get("profile")
+    if isinstance(profile, dict) and isinstance(profile.get("read_evidence"), dict):
+        snapshots = profile["read_evidence"]
+        if "start" in snapshots or "end" in snapshots:
+            evidence = dict(evidence)
+            evidence["profile"] = dict(profile)
+            evidence["profile"]["read_evidence"] = project_read_evidence(snapshots)
+    if len(json.dumps(evidence, allow_nan=False, separators=(",", ":")).encode()) > MAX_READ_DIAGNOSTIC_BYTES:
+        raise ValueError("read diagnostic artifact exceeds its bounded size")
 
     def bounded(value, depth=0):
         if depth > 10:
