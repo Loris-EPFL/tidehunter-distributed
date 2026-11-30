@@ -278,9 +278,20 @@ Changes to production modules are narrow seams:
   campaign because `cloud_layout.validate_fleet` refuses a physical fleet on
   the 198.18/19 pair-bridge space; the observer spec rewrites those identities
   to loopback (`127.0.0.1`, `127.0.0.x`) so the monitoring containers and
-  readiness probes bind a local address; and the observer state's root-volume
+  readiness probes bind a local address; the observer state's root-volume
   device check is replaced by the same owned state creation, because the
-  container root is an overlay and the state is a root-volume substitute.
+  container root is an overlay and the state is a root-volume substitute; the
+  collector scope is raised to 300 s because a fresh Grafana database runs
+  700+ migrations and registers 51 plugins on the shared host (the probes and
+  evidence are unchanged). Collector and unit logs are kept in the observer
+  state before a failed container is removed.
+- Disk: the controller already removes each owned case database after
+  confirmed client quiescence and retains it when shutdown is unconfirmed; the
+  rehearsal does not prune case databases itself. It adds a before-cell guard:
+  `free - estimate >= 100.5e9`, where a cold-os-large cell is estimated at 9e9
+  and other cells at `keys x value_size x 1.2`; a cell that does not fit
+  waits (60 s poll, up to 20 min) and then stops the run. The driver refuses to
+  start N2 below 100.5e9 free.
 - Run on the dcf14765 package with the lab cell runner: N1 passed (solo guest,
   `nvmet_guard` no mutators), N2 passed 68/68 in 34 min (2031 s cell time), N3
   passed 68 checkpoints with an empty teardown; no kernel lock was taken. The
