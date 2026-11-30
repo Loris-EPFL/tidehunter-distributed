@@ -304,8 +304,18 @@ specs = {'five-owner': manual_campaign.two_tier_spec(),
          'perf': manual_campaign.perf_spec(),
          'native-twin': manual_campaign.native_twin_spec()}
 plans = {'five-owner': manual_campaign.dry_run(None),
-         'perf': manual_campaign.dry_run(manual_campaign.perf_spec()),
-         'native-twin': manual_campaign.dry_run(manual_campaign.native_twin_spec())}
+         'perf': manual_campaign.dry_run(manual_campaign.perf_spec())}
+# The native twin is complete. Its plan is recorded at the spent total that
+# admitted the combined gate when it ran; today's larger spend cannot admit a
+# second twin and must not rewrite the completed run's arithmetic.
+completed_budget = json.loads(json.dumps(manual_campaign.gcp_budget.load()))
+completed_budget['campaign']['spent_usd'] = 378.83
+original_load = manual_campaign.gcp_budget.load
+manual_campaign.gcp_budget.load = lambda path=None: completed_budget
+try:
+    plans['native-twin'] = manual_campaign.dry_run(manual_campaign.native_twin_spec())
+finally:
+    manual_campaign.gcp_budget.load = original_load
 surcharges = {'five-owner': surcharge, 'perf': surcharge,
               'native-twin': native_surcharge}
 stage_keys = {'five-owner': 'five-owner-' + stage_date,
@@ -380,6 +390,8 @@ for name in ('five-owner', 'perf', 'native-twin'):
         'modeled_minutes': plan['modeled_minutes'],
         'gate_line': gate_line(plan['campaign']),
         'gate': plan['campaign'],
+        **({'gate_basis': 'historical: the completed twin was admitted at the '
+                          '378.83 spent total'} if name == 'native-twin' else {}),
         'dry_run_file': str(out / ('dry-run-' + name + '.json')),
         **({'pinned_image_qualification_required': True}
            if name == 'native-twin' else {}),
