@@ -434,9 +434,12 @@ def install():
                     'route identity and zero netdev counters recorded')
             paths = ['/sys/class/net/eth0/statistics/tx_bytes',
                      '/sys/class/net/eth0/statistics/rx_bytes']
-            key = (source, peer, transport)
+            key = (peer, source, transport)
             _route_calls[key] = _route_calls.get(key, 0) + 1
-            value = 0 if _route_calls[key] == 1 else 1
+            # Every sample must advance on both tx and rx: the production
+            # admission checks a strict increase within each tier, and the
+            # guest runs one before/after pair per tier in the same process.
+            value = _route_calls[key]
             families = {'netdev_bytes': {'unit': 'octets', 'paths': paths,
                                           'tx': value, 'rx': value}}
             result = {'source': source, 'peer': peer, 'transport': transport,

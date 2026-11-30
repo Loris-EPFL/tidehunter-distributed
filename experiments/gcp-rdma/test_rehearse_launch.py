@@ -540,6 +540,22 @@ class RouteEvidenceTests(unittest.TestCase):
         self.assertEqual(row['peer'], '198.18.99.11')
         self.assertEqual(row['transport'], 'tcp')
         self.assertEqual(row['port_identity'], [0, 0])
+        series = subprocess.run(
+            [sys.executable, '-c',
+             'import json,time\n'
+             'import gcp_live_qualification as q\n'
+             'rows = [q._route("198.18.99.11", "198.18.99.10", "tcp", '
+             '"rxe0", time.time() + 60) for _ in range(4)]\n'
+             'print(json.dumps([(r["counter_samples"]["netdev_bytes"]["tx"], '
+             'r["counter_samples"]["netdev_bytes"]["rx"]) for r in rows]))'],
+            cwd=directory, env=environment, capture_output=True, text=True,
+            timeout=60)
+        self.assertEqual(series.returncode, 0, series.stderr)
+        values = json.loads(series.stdout)
+        self.assertTrue(all(tx == rx for tx, rx in values))
+        for first, last in zip(values, values[1:]):
+            self.assertGreater(last[0], first[0])
+            self.assertGreater(last[1], first[1])
 
 
 class LaunchPlanTests(unittest.TestCase):
