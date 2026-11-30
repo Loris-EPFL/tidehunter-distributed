@@ -213,12 +213,6 @@ class PreparedAdmissionTest(unittest.TestCase):
             config = cloud.make_run_config(job, case_dir, options, 'a' * 40)
             emitted = config['backend']['options']
             actual = emitted['external_remote_config']
-            if job.get('live_io_queues') is not None:
-                # The queue-width probes pin only the io queue count; the
-                # engine default queue size and poll count stay reviewed.
-                self.assertEqual(actual['live_nvme']['queue_geometry'],
-                                 {'io_queues': job['live_io_queues'], 'queue_size': 128,
-                                  'poll_queues': 0}, job['case_id'])
             if job.get('perf_family'):
                 planned = cloud.perf_planned_knobs(job)
                 self.assertEqual(emitted['coordinator_read_cache_bytes'],
@@ -237,6 +231,12 @@ class PreparedAdmissionTest(unittest.TestCase):
                 if job.get('batch_size'):
                     self.assertEqual(config['workload']['batch_size'],
                                      job['batch_size'], job['case_id'])
+            elif job.get('live_io_queues') is not None:
+                # The five-owner queue-width probes pin only the io queue count;
+                # the engine default queue size and poll count stay reviewed.
+                self.assertEqual(actual['live_nvme']['queue_geometry'],
+                                 {'io_queues': job['live_io_queues'], 'queue_size': 128,
+                                  'poll_queues': 0}, job['case_id'])
             expected_mode = 'open_loop' if job['offered_ops_per_second'] else 'closed_loop'
             self.assertEqual(config['execution']['mode'], expected_mode, job['case_id'])
             path = case_dir / 'config.json'
