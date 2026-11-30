@@ -2412,6 +2412,15 @@ def stage_n3(args, work, engine, seal, revision):
     index = json.loads((store_dir / BUCKET / 'index.json').read_text())
     objects = index.get('objects') or {}
     prefix = run + '/results/'
+    # The controller receipt and every checkpoint manifest bind the package
+    # *source* digest, exactly as manual_campaign._terminal_export requires of
+    # state['source_sha256']. The seal's manifest_sha256 is a different digest
+    # (the package manifest), so it cannot prove the export's provenance.
+    sealed = json.loads((Path(seal) / 'package-receipt.json').read_text())
+    sealed_source = sealed.get('source_sha256')
+    if (not isinstance(sealed_source, str)
+            or not re.fullmatch(r'[0-9a-f]{64}', sealed_source)):
+        raise RehearsalError('the seal names no package source digest')
 
     def pinned(key):
         row = objects.get(key)
@@ -2423,7 +2432,7 @@ def stage_n3(args, work, engine, seal, revision):
     receipt_row, receipt_raw = pinned(prefix + 'receipt.json')
     receipt = json.loads(receipt_raw)
     if (receipt.get('schema_version') != 2 or receipt.get('status') != 'completed'
-            or receipt.get('source_sha256') != n1.get('package_manifest')
+            or receipt.get('source_sha256') != sealed_source
             or not isinstance(receipt.get('inventory'), dict)):
         raise RehearsalError('the terminal controller receipt is not a completed export')
     inventory_row, inventory_raw = pinned(prefix + 'controller-inventory.json')
@@ -2452,7 +2461,7 @@ def stage_n3(args, work, engine, seal, revision):
         if (document.get('archive', {}).get('sha256') != row['sha256']
                 or document.get('archive', {}).get('size') != row['size']
                 or document.get('status') != 'completed'
-                or document.get('source_sha256') != n1.get('package_manifest')):
+                or document.get('source_sha256') != sealed_source):
             raise RehearsalError('case checkpoint manifest mismatch: ' + key)
         cases.add(document['case_id'])
         if len(data) != row['size']:
@@ -2472,6 +2481,7 @@ def stage_n3(args, work, engine, seal, revision):
     review = {'schema_version': 1, 'kind': 'native-twin-terminal-export-review',
               'status': 'completed', 'run_id': run,
               'package_manifest': n1.get('package_manifest'),
+              'package_source_sha256': sealed_source,
               'cells': 68, 'checkpoints': len(checkpoints),
               'controller_archive': {'generation': archive_row['generation'],
                                      'size': archive_row['size'],
