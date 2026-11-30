@@ -1176,6 +1176,35 @@ class KernelStageTests(unittest.TestCase):
         self.assertIn((1000, '198.18.0.11', 4420), set(scope.ports()))
         self.assertIn((1008, '198.18.0.15', 4428), set(scope.ports()))
 
+    def test_s5_declares_the_inert_monitoring_gap(self):
+        class FakeController:
+            monitoring_attempted = False
+            monitoring_complete = True
+            monitoring_events = []
+
+        class FakeMode:
+            qualification = {'complete': True, 'binary_sha256': 'b' * 128}
+
+        class FakeSession:
+            def __init__(self):
+                self.controller = FakeController()
+                self.mode = FakeMode()
+                self.monitoring_gap = 'container_monitoring: test'
+                self.cells = []
+                self.work = Path(tempfile.mkdtemp(prefix='rehearse-gap-'))
+                self.kv = type('KV', (), {
+                    'run_cell': staticmethod(
+                        lambda controller, mode, job, progress: None)})()
+
+        session = FakeSession()
+        session._ensure_qualification = lambda: None
+        session._record_monitoring_gap = lambda: (
+            rehearse_launch.KernelSession._record_monitoring_gap(session))
+        rehearse_launch.KernelSession.run_all(session)
+        self.assertTrue(session.controller.monitoring_attempted)
+        self.assertEqual(session.controller.monitoring_events[0]['rehearsal_gap'],
+                         'container_monitoring: test')
+
     def test_s5_runs_its_own_qualification_before_cells(self):
         calls = []
 
