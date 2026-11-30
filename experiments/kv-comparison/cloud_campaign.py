@@ -64,6 +64,15 @@ M3_OWNER_ADMISSION_TIMEOUT_SECONDS = 95
 M3_OWNER_ADMISSION_MARGIN_SECONDS = 5
 NVMEOF_PATH_SELECTIONS += M3_SELECTIONS
 TOOL_SELECTIONS = ("nvmeof_f9_tools",)
+# The engine caps one live-NVMe boundary snapshot at MAX_ROUTES = MAX_FENCES = 1024
+# (tidehunter/src/distributed/nvmeof/live_metrics.rs), so start plus end hold at most
+# 2048 route entries. That is the harness's worst live-read geometry too: the 16 logical
+# owners of LOGICAL_OWNER_COUNTS times MAX_AUTO_READ_LANES 16 times
+# LIVE_READ_CACHE_CAPACITY 8 grants = 2048 entries. The failed 441,461-byte cell held
+# 213 route entries, 2,073 bytes of file per entry; 2048 entries need 4.05 MiB. A fixed
+# 8 MiB limit gives a 1.97x margin and stays below the 16 MiB monitor and 32 MiB
+# controller JSON read bounds.
+MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES = 8 * 1024 * 1024
 
 
 
@@ -2638,7 +2647,7 @@ def admit_measurement_read_evidence(directory):
         if marker == 1:
             raise ValueError("advertised measurement read evidence artifact is missing")
         return None  # Older source revisions did not advertise this artifact.
-    if path.stat().st_size > 256 * 1024:
+    if path.stat().st_size > MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES:
         raise ValueError("measurement read evidence exceeds bounded artifact size")
     data = json.loads(path.read_text())
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int

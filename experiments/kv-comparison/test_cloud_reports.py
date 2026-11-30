@@ -340,6 +340,84 @@ class CloudMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "advertised measurement read evidence"):
                 cloud.admit_measurement_read_evidence(directory)
 
+    @staticmethod
+    def _read_evidence_route(owner, lane, grant, boundary):
+        path = (f"/var/lib/th-reh/rehearsal/reh-b0fec5fe/kernel/s5-rdma/fixture/cells/"
+                f"case/node-{owner}/storage/db-df07d70832610b011cba42b2636166f1/"
+                f"epoch_0000000000000001/wal_{grant:016d}")
+        return {
+            "transport": "rdma",
+            "address": f"198.18.0.{11 + owner}",
+            "service": 4420 + 2 * owner,
+            "host_nqn": ("nqn.2026-01.local.tidehunter:db-df07d70832610b011cba42b2636166f1-"
+                         f"p{owner:08d}-host"),
+            "host_id": list(range(16)),
+            "namespace_identity": {
+                "block_size": 4096, "bytes": 67108864,
+                "controller": {"keep_alive_tmo": 5, "queue_count": 5, "sqsize": 127,
+                               "sysfs_device": 24, "sysfs_inode": 5653196},
+                "controller_instance": lane,
+                "namespace_path": f"/dev/nvme{lane}n{grant + 1}",
+                "nqn": ("nqn.2026-01.local.tidehunter:db-df07d70832610b011cba42b2636166f1-"
+                        f"p{owner:08d}-sub-b1f20e2a-39ed-3393-2fc8-136f314a97fd"),
+                "nsid": 1, "uuid": [252, 11, 32, 227, 237, 248, 77, 114,
+                                    25, 44, 48, 211, 215, 97, 48, 62]},
+            "writer": None if boundary == "start" else {
+                "epoch": 1, "file_index": grant,
+                "file_identity": {"block_size": 4096, "bytes": 67108864, "device": 66314,
+                                  "inode": 54696975 + grant, "path": path}},
+        }
+
+    def _write_read_evidence(self, directory, evidence):
+        result = Path(directory) / "result"
+        result.mkdir()
+        (result / "manifest.json").write_text(json.dumps(
+            {"run": {"measurement_read_evidence_schema_version": 1}}))
+        path = result / "measurement-read-evidence.json"
+        path.write_text(json.dumps(evidence, indent=2, sort_keys=True))
+        return path
+
+    def test_five_owner_worst_case_read_evidence_is_admitted(self):
+        # 5 owners x MAX_AUTO_READ_LANES 16 x LIVE_READ_CACHE_CAPACITY 8 grants.
+        routes = [self._read_evidence_route(owner, lane, grant, boundary)
+                  for boundary in ("start", "end")
+                  for owner in range(5) for lane in range(16) for grant in range(8)]
+        evidence = {
+            "schema_version": 1, "scope": "measurement_boundary",
+            "measurement_attempted": True, "measurement_drained": True,
+            "retired_groups": ["owner_executor"],
+            "start": {"live_nvmeof": {"routes": routes[:640]}},
+            "end": {"live_nvmeof": {"routes": routes[640:]}},
+            "deltas": {"coordinator": {"available": True, "counters": {"hits": 0}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_read_evidence(directory, evidence)
+            self.assertEqual(cloud.admit_measurement_read_evidence(directory)["observed"],
+                             evidence)
+
+    def test_oversized_read_evidence_is_refused_before_load(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result"
+            path.mkdir()
+            (path / "manifest.json").write_text(json.dumps(
+                {"run": {"measurement_read_evidence_schema_version": 1}}))
+            (path / "measurement-read-evidence.json").write_bytes(
+                b" " * (cloud.MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES + 1))
+            with self.assertRaisesRegex(ValueError, "exceeds bounded artifact size"):
+                cloud.admit_measurement_read_evidence(directory)
+
+    def test_failed_five_owner_cell_read_evidence_is_admitted(self):
+        fixture = Path(__file__).parent / "fixtures" / "measurement-read-evidence-5o-0300.json"
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "result"
+            result.mkdir()
+            (result / "manifest.json").write_text(json.dumps(
+                {"run": {"measurement_read_evidence_schema_version": 1}}))
+            path = result / "measurement-read-evidence.json"
+            path.write_bytes(fixture.read_bytes())
+            self.assertGreater(path.stat().st_size, 256 * 1024)
+            self.assertEqual(cloud.admit_measurement_read_evidence(directory)["observed"],
+                             json.loads(fixture.read_text()))
+
     def test_retired_owner_executor_group_is_admitted_from_its_declaration(self):
         evidence = {"schema_version": 1, "scope": "measurement_boundary",
                     "measurement_attempted": True, "measurement_drained": True,
