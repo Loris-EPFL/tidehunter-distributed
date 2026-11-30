@@ -484,6 +484,64 @@ class SiteCustomizeGuardTests(unittest.TestCase):
         self.assertIn('-p verbs\n', invoked)
 
 
+class RouteEvidenceTests(unittest.TestCase):
+    """The guest fallback must keep `_route(peer, source, ...)` argument roles."""
+
+    def test_fallback_names_the_peer_and_the_source(self):
+        directory = Path(tempfile.mkdtemp(prefix='rehearse-route-'))
+        self.addCleanup(shutil.rmtree, directory, True)
+        binary = directory / 'bin'
+        binary.mkdir()
+        fake = binary / 'ip'
+        fake.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-j" ] && [ "$2" = "route" ]; then\n'
+            '  echo \'[{"dev":"eth9","prefsrc":"198.18.99.10","type":"unicast"}]\'\n'
+            'elif [ "$1" = "-j" ] && [ "$2" = "address" ]; then\n'
+            '  echo \'[{"ifname":"eth9","addr_info":[{"local":"198.18.99.10"}]}]\'\n'
+            'else\n'
+            '  exit 1\n'
+            'fi\n')
+        fake.chmod(0o755)
+        identity = directory / 'identity.json'
+        identity.write_text(json.dumps({
+            'index': 0, 'name': 'bench-' + 'a' * 16 + '-0', 'id': '9100',
+            'zone': 'us-central1-a', 'internal_ip': '198.18.99.10',
+            'rdma_ip': '198.18.99.10', 'project_id': 'mysten-research',
+            'project_number': '514867804006',
+            'bucket': 'mysten-research-bench-artifacts',
+            'service_account': 'bench-guest@mysten-research.iam.gserviceaccount.com',
+            'machine_type': 'z4m-highmem-16', 'rdma_device': 'rxe0',
+            'nvmet_srcversion': 'X', 'nvmet_build_id': '00',
+            'metadata_ip': '127.0.0.60', 'host_observation_root': str(directory),
+            'host_mnt_root': str(directory), 'host_data_root': str(directory),
+            'owner_nonce': 'abc', 'run_id': 'bench-' + 'a' * 16,
+            'source_sha256': 'c' * 64, 'deadline_utc': '2030-01-01T00:00:00Z'}))
+        environment = dict(
+            os.environ, PYTHONPATH=str(ROOT / 'rehearsal-harness'),
+            TIDEHUNTER_REHEARSAL='1',
+            TIDEHUNTER_REHEARSAL_SOURCE=str(ROOT),
+            TIDEHUNTER_REHEARSAL_GUEST=str(identity),
+            TIDEHUNTER_REHEARSAL_API='http://127.0.0.1:9',
+            TIDEHUNTER_REHEARSAL_STORE='http://127.0.0.1:9',
+            PYTHONDONTWRITEBYTECODE='1',
+            PATH=str(binary) + ':' + os.environ['PATH'])
+        result = subprocess.run(
+            [sys.executable, '-c',
+             'import json,time\n'
+             'import gcp_live_qualification as q\n'
+             'print(json.dumps(q._route("198.18.99.11", "198.18.99.10", '
+             '"tcp", "rxe0", time.time() + 60)))'],
+            cwd=directory, env=environment, capture_output=True, text=True,
+            timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(result.stdout)
+        self.assertEqual(row['source'], '198.18.99.10')
+        self.assertEqual(row['peer'], '198.18.99.11')
+        self.assertEqual(row['transport'], 'tcp')
+        self.assertEqual(row['port_identity'], [0, 0])
+
+
 class LaunchPlanTests(unittest.TestCase):
     def test_scope_covers_both_transports(self):
         scope = rehearse_launch.LaunchScope(

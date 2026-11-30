@@ -421,9 +421,11 @@ def install():
     _route_calls = {}
     original_route = gcp_live_qualification._route
 
-    def rehearsal_route(source, peer, transport, rdma_device, deadline):
+    def rehearsal_route(peer, source, transport, rdma_device, deadline):
+        # `_route(peer, source, ...)`: the peer is the destination, the source
+        # is the admitted local address the route must own.
         try:
-            return original_route(source, peer, transport, rdma_device, deadline)
+            return original_route(peer, source, transport, rdma_device, deadline)
         except FileNotFoundError as error:
             if '/sys/class/net/' not in str(error):
                 raise
