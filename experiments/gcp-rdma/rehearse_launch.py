@@ -20,6 +20,7 @@ scoped kernel work (one dummy link, one rxe device, nvmet cleanup) exactly as
 """
 import argparse
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -2890,17 +2891,23 @@ def _kernel_stage(args, stage):
 LIGHT_STAGES = frozenset({'S2', 'S3'})
 
 
-def _acquire_staged_lock(timeout=600):
-    """Wait a bounded time for the machine-wide rehearsal lock."""
+def _acquire_staged_lock():
+    """Block on the machine-wide rehearsal lock for a whole stage block.
+
+    Main's ordering is S2/S3 first, then the perf gate, then S4-S6: every
+    nvmet object of a block exists only while this lock is held, so a waiter
+    (the gate or the next block) never starts beside one.
+    """
     import rehearse_kv
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            return rehearse_kv.acquire_global_lock(DRIVER_WORK)
-        except rehearse_kv.RehearsalError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(5)
+    path = Path(DRIVER_WORK) / rehearse_kv.GLOBAL_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open('a+')
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
 
 
 def _staged_driver_argv(*, image, engine, work, seal, tag, inner, git_dirs,
