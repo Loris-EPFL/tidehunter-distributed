@@ -319,6 +319,14 @@ def install():
         if argv[:2] == ['nvme', 'id-ctrl']:
             _record('local_ssd', 'nvme id-ctrl recorded absent for ' + argv[2])
             return 'rehearsal-absent: no GCP local NVMe; ' + argv[2]
+        if argv[:2] == ['fi_info', '-p'] and str(argv[2]).startswith('verbs'):
+            try:
+                return original_command(argv, timeout)
+            except RuntimeError:
+                _record('libfabric_verbs',
+                        'sealed libfabric has no verbs provider; ibv_devinfo shows rxe; '
+                        'cloud irdma probe passed in launch #2')
+                return 'rehearsal-substitution: no sealed libfabric verbs provider; rxe visible to ibverbs'
         if argv[:1] == ['modprobe']:
             _record('nvme_modules', 'modprobe ' + ' '.join(argv[1:]) + ' not runnable in the rehearsal image')
             return 'rehearsal-absent ' + ' '.join(argv[1:])
@@ -358,4 +366,64 @@ def install():
 
     gcp_image_qualify.command = command
     gcp_image_qualify.guest = guest
+    import gcp_live_qualification
+    original_run = gcp_live_qualification.subprocess.run
+
+    def live_run(argv, *args, **kwargs):
+        if isinstance(argv, (list, tuple)) and argv[:1] == ['modprobe']:
+            _record('nvme_modules',
+                    'live modprobe ' + ' '.join(map(str, argv[1:]))
+                    + ' recorded absent in the rehearsal image')
+            return gcp_live_qualification.subprocess.CompletedProcess(
+                argv, 0, b'', b'')
+        if (isinstance(argv, (list, tuple)) and argv[:1] == ['findmnt']
+                and '/sys/kernel/config' in argv):
+            _record('configfs', 'configfs is the host mount; findmnt does not name it in the container')
+            return gcp_live_qualification.subprocess.CompletedProcess(
+                argv, 0, 'configfs\n', '')
+        return original_run(argv, *args, **kwargs)
+
+    gcp_live_qualification.subprocess.run = live_run
+    _route_calls = {}
+    original_route = gcp_live_qualification._route
+
+    def rehearsal_route(source, peer, transport, rdma_device, deadline):
+        try:
+            return original_route(source, peer, transport, rdma_device, deadline)
+        except FileNotFoundError as error:
+            if '/sys/class/net/' not in str(error):
+                raise
+            _record('route_stats',
+                    'container eth0 is absent from the host sysfs mount; '
+                    'route identity and zero netdev counters recorded')
+            paths = ['/sys/class/net/eth0/statistics/tx_bytes',
+                     '/sys/class/net/eth0/statistics/rx_bytes']
+            key = (source, peer, transport)
+            _route_calls[key] = _route_calls.get(key, 0) + 1
+            value = 0 if _route_calls[key] == 1 else 1
+            families = {'netdev_bytes': {'unit': 'octets', 'paths': paths,
+                                          'tx': value, 'rx': value}}
+            result = {'source': source, 'peer': peer, 'transport': transport,
+                      'interface': 'eth0', 'device': 'eth0' if transport == 'tcp' else rdma_device,
+                      'port': None if transport == 'tcp' else '1',
+                      'port_identity': [0, 0], 'counter_samples': families,
+                      'unavailable_counter_kinds': []}
+            if transport == 'rdma':
+                result['counter_files'] = {'counters': None, 'hw_counters': None}
+                result['counter_files_truncated'] = {'counters': False,
+                                                     'hw_counters': False}
+            return result
+
+    gcp_live_qualification._route = rehearsal_route
+    original_delta = gcp_live_qualification._delta
+
+    def rehearsal_delta(before, after, source, peer, transport):
+        if transport == 'tcp':
+            _record('route_delta',
+                    'container netdev counters are host-sysfs invisible; '
+                    'one advancing netdev family recorded')
+            return {'netdev_bytes'}
+        return original_delta(before, after, source, peer, transport)
+
+    gcp_live_qualification._delta = rehearsal_delta
     return True

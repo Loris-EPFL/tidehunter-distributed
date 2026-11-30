@@ -1833,10 +1833,17 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         # One host cannot mint the two-guest RDMA receipt. The native campaign
         # reuses the full-profile receipt of the exact image it boots; the
         # fleet's boot disks are admitted against that image before any suite.
+        # A rehearsal may instead pin its declared rehearsal profile (a pair
+        # receipt from the five-owner rehearsal, or the solo declaration), and
+        # admission still refuses any profile the cloud cannot produce.
         pinned = config.get('image_qualification')
+        profile = config.get('qualification_profile', 'full')
+        allowed = {'full'}
+        if rehearsal is not None:
+            allowed.update({'rehearsal', gcp_image.SOLO_REHEARSAL_PROFILE})
         if (config.get('image') != base_image or not isinstance(pinned, dict)
                 or set(pinned) != {'bucket', 'object', 'generation', 'sha256'}
-                or config.get('qualification_profile', 'full') != 'full'):
+                or profile not in allowed):
             raise ValueError(
                 'the native twin requires the pinned full-profile image qualification')
     duration, compute, ceiling = reservation_quote(
@@ -2036,7 +2043,13 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         if spec.get('mode') == 'focused':
             admitted_config['qualification_profile'] = 'focused'
         elif rehearsal is not None:
-            admitted_config['qualification_profile'] = 'rehearsal'
+            # A native twin pins its own receipt, so the profile that admission
+            # must verify is the one bound into this configuration, not the
+            # five-owner pair profile.
+            admitted_config['qualification_profile'] = (
+                config['qualification_profile']
+                if spec.get('native_twin') is not None
+                else 'rehearsal')
         if gcp_runtime.live_mode(spec):
             admitted_config['live_qualification'] = {
                 'image': image['path'], 'image_qualification': reference,

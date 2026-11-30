@@ -2644,6 +2644,49 @@ class NativeTwinCampaignTest(unittest.TestCase):
                                            surcharge_cents=250))
             self.assertEqual(list(root.iterdir()), [])
 
+    def test_run_requires_the_rehearsal_flag_for_a_solo_receipt(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        config = {**self.image_config(), 'qualification_profile': 'rehearsal-solo'}
+        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(378.83)):
+            with self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                asyncio.run(manual.run(config, package_dir=str(root / 'missing-package'),
+                                       revision='b' * 40,
+                                       spec=manual.native_twin_spec(), wheels=[],
+                                       base_image='projects/mysten-research/global/images/img',
+                                       base_image_id='42', rdma_device='none',
+                                       output=root / 'out', execute=None,
+                                       surcharge_cents=250))
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_run_admits_a_solo_receipt_only_under_the_rehearsal_keyword(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        config = {**self.image_config(), 'qualification_profile': 'rehearsal-solo'}
+        previous = os.environ.get(manual.gcp_api.REHEARSAL_API)
+        os.environ[manual.gcp_api.REHEARSAL_API] = 'http://127.0.0.1:1'
+        try:
+            with patch.object(manual.gcp_budget, 'load', return_value=self.budget(378.83)):
+                # The admission gate accepts the declared solo profile and the
+                # run stops at the absent package, not at image qualification.
+                with self.assertRaises(FileNotFoundError):
+                    asyncio.run(manual.run(config, package_dir=str(root / 'missing-package'),
+                                           revision='b' * 40,
+                                           spec=manual.native_twin_spec(), wheels=[],
+                                           base_image='projects/mysten-research/global/images/img',
+                                           base_image_id='42', rdma_device='none',
+                                           output=root / 'out', execute=None,
+                                           surcharge_cents=250,
+                                           rehearsal={'nvmet_srcversion': 'X',
+                                                      'nvmet_build_id': '00',
+                                                      'rdma_device': 'none',
+                                                      'machine_type': 'z4m-highmem-16'}))
+        finally:
+            if previous is None:
+                os.environ.pop(manual.gcp_api.REHEARSAL_API, None)
+            else:
+                os.environ[manual.gcp_api.REHEARSAL_API] = previous
+
     def test_run_admits_the_one_host_plan_until_the_package(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)

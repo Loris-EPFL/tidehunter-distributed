@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -107,6 +108,48 @@ class ImageAdmissionTests(unittest.TestCase):
                          gcp_image.canonical_image_digest('docker.io/library/cassandra@sha256:' + digest))
         self.assertNotEqual(gcp_image.canonical_image_digest('other/cassandra@sha256:' + digest),
                             gcp_image.canonical_image_digest('cassandra@sha256:' + digest))
+
+    def test_solo_rehearsal_receipt_carries_no_physical_evidence(self):
+        receipt = gcp_image_receipt.make_solo_rehearsal_receipt(
+            image={'path': self.config['image'], 'id': '123'},
+            runtime_sha256='a' * 64, reason='one-host rehearsal',
+            nvmet_srcversion='ABC', run_id='bench-' + 'b' * 16)
+        api = self.put_receipt(receipt)
+        self.config['qualification_profile'] = 'rehearsal-solo'
+        previous = os.environ.get(gcp_image.gcp_api.REHEARSAL_API) if hasattr(gcp_image, 'gcp_api') else None
+        os.environ['TIDEHUNTER_REHEARSAL_API'] = 'http://127.0.0.1:1'
+        try:
+            admitted = gcp_image.admit_image(api, self.config, self.image)
+            self.assertEqual(admitted['_records'], [])
+            self.assertEqual(admitted['qualification_profile'], 'rehearsal-solo')
+            gcp_image.admit_abi(admitted, {'needed': ['libc.so.6'],
+                                           'version_requirements': {'CXXABI': [], 'GLIBC': [],
+                                                                    'GLIBCXX': [], 'OPENSSL': []}})
+            with self.assertRaisesRegex(ValueError, 'validated image guest records'):
+                gcp_image.admit_nvme_transports(admitted, ['tidehunter_nvme_rdma'])
+            with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+                gcp_image.admit_image(api, {**self.config,
+                                            'qualification_profile': 'full'}, self.image)
+        finally:
+            if previous is None:
+                os.environ.pop('TIDEHUNTER_REHEARSAL_API', None)
+            else:
+                os.environ['TIDEHUNTER_REHEARSAL_API'] = previous
+
+    def test_solo_rehearsal_receipt_refuses_without_the_endpoint(self):
+        receipt = gcp_image_receipt.make_solo_rehearsal_receipt(
+            image={'path': self.config['image'], 'id': '123'},
+            runtime_sha256='a' * 64, reason='one-host rehearsal',
+            nvmet_srcversion='ABC', run_id='bench-' + 'b' * 16)
+        api = self.put_receipt(receipt)
+        previous = os.environ.pop('TIDEHUNTER_REHEARSAL_API', None)
+        try:
+            with self.assertRaisesRegex(ValueError, 'requires TIDEHUNTER_REHEARSAL_API'):
+                gcp_image.admit_image(api, {**self.config, 'qualification_profile': 'rehearsal-solo'},
+                                      self.image)
+        finally:
+            if previous is not None:
+                os.environ['TIDEHUNTER_REHEARSAL_API'] = previous
 
     def test_selected_nvme_image_modules_are_required_on_both_guests(self):
         modules = {'nvmet': 'modinfo', 'nvme_fabrics': 'modinfo', 'rdma_cm': 'modinfo',

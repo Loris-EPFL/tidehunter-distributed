@@ -177,8 +177,11 @@ def wait_gate(store, prefix, identity, deadline):
                 or hashlib.sha256(script.encode()).hexdigest() != gate.get('sha256')):
             raise ValueError('gate checksum mismatch')
         # The real gate verifies the identity, reads this script's object and
-        # executes it. Its body must be the bootstrap that starts the worker.
-        if 'gate.json' not in script or 'exec' not in script:
+        # executes it. Its body must be the bootstrap that starts the worker:
+        # the production fleet startup script embeds its bootstrap here, while
+        # the synthetic solo stage still fetches its gate object by name.
+        if 'exec' not in script or not ('gate.json' in script
+                                        or 'TIDEHUNTER_BOOTSTRAP' in script):
             raise ValueError('gate script does not release the bootstrap')
         return gate
     raise TimeoutError('gate was not released before the deadline')

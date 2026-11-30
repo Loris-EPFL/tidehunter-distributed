@@ -124,6 +124,8 @@ def run_unit(argv):
         seconds = float(runtime) if runtime else 0.0
     except ValueError:
         seconds = 0.0
+    # The child writes its log before the record, so the state root must exist.
+    STATE.mkdir(parents=True, exist_ok=True)
     # Double-fork so the unit outlives this CLI, exactly like a transient unit.
     # The supervisor is the child's parent, so it can record the real exit code.
     read_fd, write_fd = os.pipe()
@@ -133,8 +135,9 @@ def run_unit(argv):
             os.close(read_fd)
             os.setsid()
             devnull = open(os.devnull, 'rb')
+            default_log = STATE / (_key(name) + '.log')
             stdout = (open(stdout_path[5:], 'ab') if stdout_path.startswith('file:')
-                      else open(os.devnull, 'wb'))
+                      else open(default_log, 'ab'))
             stderr = (open(stderr_path[5:], 'ab') if stderr_path.startswith('file:')
                       else stdout)
             os.dup2(devnull.fileno(), 0)
@@ -150,36 +153,76 @@ def run_unit(argv):
             process = subprocess.Popen(command, cwd=cwd, env=child_env,
                                        stdin=subprocess.DEVNULL, stdout=stdout,
                                        stderr=stderr, start_new_session=True)
+            sampled = _sample(process.pid)
             _write({'name': name, 'properties': properties, 'argv': command,
                     'pid': process.pid, 'started': time.time(), 'active': True,
-                    'exit': None, 'finished': None})
+                    'exit': None, 'finished': None, 'sampled': sampled})
             os.write(write_fd, b'1')
             os.close(write_fd)
-            try:
-                code = process.wait(timeout=seconds if seconds > 0 else None)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                code = process.wait()
+            deadline = time.monotonic() + seconds if seconds > 0 else None
+            while True:
+                latest = _sample(process.pid)
+                if latest is not None:
+                    sampled = latest
+                code = process.poll()
+                if code is not None:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    code = process.wait()
+                    break
+                time.sleep(0.2)
             final = _read(name) or {'name': name, 'properties': properties,
                                     'argv': command, 'pid': process.pid,
                                     'started': time.time()}
-            final.update(active=False, exit=code, finished=time.time())
+            final.update(active=False, exit=code, finished=time.time(),
+                         sampled=sampled)
             _write(final)
         finally:
             os._exit(0)
     os.close(write_fd)
     try:
-        os.read(read_fd, 1)
+        started = os.read(read_fd, 1)
     finally:
         os.close(read_fd)
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
+    if started != b'1':
+        return 1
+    # The supervisor was detached with setsid; the CLI must return as soon as
+    # the unit exists, exactly like `systemd-run` without `--wait`. Waiting for
+    # the supervisor here would hold the caller for the whole unit lifetime.
+    if wait:
+        while True:
+            record = _read(name)
+            if record is None:
+                return 1
+            if record.get('active') is False or _stopped(name):
+                code = record.get('exit')
+                return int(code) if isinstance(code, int) else 1
+            time.sleep(0.05)
     return 0
+
+
+def _sample(pid):
+    """Snapshot the live process counters; the last one survives its exit."""
+    try:
+        stat = Path('/proc', str(pid), 'stat').read_text().split()
+        ticks = int(stat[13]) + int(stat[14])
+        hz = os.sysconf('SC_CLK_TCK')
+        io = dict(line.split(': ', 1) for line in
+                  Path('/proc', str(pid), 'io').read_text().splitlines())
+        status = dict(line.split(':', 1) for line in
+                      Path('/proc', str(pid), 'status').read_text().splitlines()
+                      if ':' in line)
+        return {'monotonic_ns': time.monotonic_ns(),
+                'usage_usec': int(ticks * 1000000 / hz),
+                'read_bytes': int(io['read_bytes']),
+                'write_bytes': int(io['write_bytes']),
+                'vmhwm_kb': int(status['VmHWM'].split()[0])}
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
 
 
 def _accounting(record):
@@ -285,6 +328,33 @@ def stop(name):
     return 0
 
 
+def journalctl(argv):
+    """Serve `journalctl --unit NAME` from the unit's captured output.
+
+    The container has no journal. The supervisor keeps each unit's stdout and
+    stderr in `<unit>.log`, so the controller's evidence read is the unit's
+    real output, not a fabricated line.
+    """
+    name = None
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        if value == '--unit' and index + 1 < len(argv):
+            name = argv[index + 1]
+            index += 2
+            continue
+        if value.startswith('--unit='):
+            name = value[len('--unit='):]
+        index += 1
+    if not name:
+        print('journalctl: --unit is required', file=sys.stderr)
+        return 2
+    path = STATE / (_key(name) + '.log')
+    if path.is_file():
+        sys.stdout.write(path.read_text(errors='replace'))
+    return 0
+
+
 def systemctl(argv):
     if not argv:
         return 2
@@ -327,6 +397,8 @@ def systemctl(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     invoked = Path(sys.argv[0]).name
+    if invoked == 'journalctl':
+        return journalctl(argv)
     if invoked == 'systemctl':
         return systemctl(argv)
     return run_unit(argv)
