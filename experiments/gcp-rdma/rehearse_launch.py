@@ -2876,23 +2876,55 @@ def _kernel_session(args, work, seal, revision, stage, backend='rdma'):
     return session
 
 
-def _kernel_session_with_fallback(args, work, seal, revision, stage):
-    """Open the RDMA session; a live-route failure falls back to TCP once.
+ROUTE_TOKENS = ('rdma', 'rxe', 'nvmet', 'nvme-rdma', 'nvme_rdma',
+                'connect', 'route', 'link', 'infiniband', 'ibv')
 
-    The RDMA failure is recorded verbatim in `backends.fallback_error`; only
-    then are the reviewed cells rerun on the kernel TCP target.
+
+def _rdma_route_error(stage, error):
+    """The recorded route failure, or None when this is not a route error.
+
+    Only the S4 route proof may fall back: a workload, checkpoint or interrupt
+    failure stops the stage instead of being relabelled as a route gap.
+    """
+    if stage != 'S4' or isinstance(error, KeyboardInterrupt):
+        return None
+    if isinstance(error, (ConnectionError, TimeoutError, OSError)):
+        route = True
+    else:
+        message = str(error).lower()
+        route = any(token in message for token in ROUTE_TOKENS)
+    if not route:
+        return None
+    return ('rdma route: ' + type(error).__name__ + ': ' + str(error))
+
+
+def _s4_backend(work):
+    """The backend S4 proved: TCP only if it recorded the route fallback."""
+    outputs = _stage_outputs(work, 'S4') or {}
+    backends = outputs.get('backends') or {}
+    executed = backends.get('executed') or []
+    return 'tcp' if executed == ['tidehunter_nvme_tcp'] else 'rdma'
+
+
+def _kernel_session_with_fallback(args, work, seal, revision, stage):
+    """Open the S4 RDMA session; a typed route failure falls back to TCP once.
+
+    Teardown must be verified empty before the fallback session starts; a
+    failed teardown propagates and stops the stage.
     """
     session = KernelSession(args, work, seal, revision, stage, 'rdma')
     try:
         session.open()
     except BaseException as error:
-        rdma_error = ('rdma session open: ' + type(error).__name__ + ': '
-                      + str(error))
-        _close_session(session, suppress=True)
+        route = _rdma_route_error(stage, error)
+        if route is None:
+            _close_session(session, suppress=True)
+            raise
+        _close_session(session)
         session = KernelSession(args, work, seal, revision, stage, 'tcp')
         session.open()
-        session.backends['fallback_error'] = rdma_error
-        return session, rdma_error
+        session.backends['fallback_error'] = route
+        return session, route
     return session, None
 
 
@@ -2951,14 +2983,14 @@ def _kernel_stage(args, stage):
             try:
                 receipts = session.qualify()
             except BaseException as error:
-                if session.backend != 'rdma':
+                route = _rdma_route_error('S4', error)
+                if session.backend != 'rdma' or route is None:
                     _close_session(session, suppress=True)
                     raise
-                rdma_error = ('rdma qualification: ' + type(error).__name__
-                              + ': ' + str(error))
-                _close_session(session, suppress=True)
+                # The fallback needs a verified-empty teardown first.
+                _close_session(session)
                 session = _kernel_session(args, work, seal, revision, 'S4', 'tcp')
-                session.backends['fallback_error'] = rdma_error
+                session.backends['fallback_error'] = route
                 receipts = session.qualify()
             _close_session(session)
             return {'scope': session.tag, 'owners': 5,
@@ -2968,24 +3000,17 @@ def _kernel_stage(args, stage):
                     'backends': session.backends,
                     'teardown': str(session.work / 'teardown.json')}
         if stage == 'S5':
-            session, fallback = _kernel_session_with_fallback(
-                args, work, seal, revision, 'S5')
+            # S4 proved the route (or recorded its fallback); a cell failure is
+            # never relabelled as a route gap and never retried on TCP.
+            session = _kernel_session(args, work, seal, revision, 'S5',
+                                      _s4_backend(work))
             _KERNEL_SESSIONS['S5'] = session
             try:
                 progress = session.run_all()
-            except BaseException as error:
-                if session.backend != 'rdma':
-                    _KERNEL_SESSIONS.pop('S5', None)
-                    _close_session(session, suppress=True)
-                    raise
-                rdma_error = ('rdma cells: ' + type(error).__name__ + ': '
-                              + str(error))
+            except BaseException:
                 _KERNEL_SESSIONS.pop('S5', None)
                 _close_session(session, suppress=True)
-                session = _kernel_session(args, work, seal, revision, 'S5', 'tcp')
-                session.backends['fallback_error'] = rdma_error
-                _KERNEL_SESSIONS['S5'] = session
-                progress = session.run_all()
+                raise
             return {'scope': session.tag, 'cells': len(progress),
                     'order': [row['case_id'] for row in progress],
                     'store': str(session.store_dir),

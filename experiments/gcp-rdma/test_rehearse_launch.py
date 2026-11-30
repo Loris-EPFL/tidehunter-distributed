@@ -1145,6 +1145,26 @@ class KernelStageTests(unittest.TestCase):
         self.assertIn((1000, '198.18.0.11', 4420), set(scope.ports()))
         self.assertIn((1008, '198.18.0.15', 4428), set(scope.ports()))
 
+    def test_route_fallback_is_typed_and_s5_never_falls_back(self):
+        route = RuntimeError('nvme-rdma connect failed')
+        self.assertIn('rdma route', rehearse_launch._rdma_route_error('S4', route))
+        self.assertIsNone(rehearse_launch._rdma_route_error('S5', route))
+        self.assertIsNone(rehearse_launch._rdma_route_error(
+            'S4', ValueError('checkpoint manifest mismatch')))
+
+    def test_s5_uses_the_backend_s4_proved(self):
+        work = self.directory / 'receipts'
+        work.mkdir(exist_ok=True)
+        path = work / 'stage-receipts.json'
+        path.write_text(json.dumps({'S4': {
+            'status': 'passed', 'inputs_digest': 'a' * 64,
+            'outputs': {'backends': {'executed': ['tidehunter_nvme_tcp']}}}}))
+        self.assertEqual(rehearse_launch._s4_backend(work), 'tcp')
+        path.write_text(json.dumps({'S4': {
+            'status': 'passed', 'inputs_digest': 'a' * 64,
+            'outputs': {'backends': {'executed': ['tidehunter_nvme_rdma']}}}}))
+        self.assertEqual(rehearse_launch._s4_backend(work), 'rdma')
+
     def test_strict_cleanup_accepts_an_occupied_commissioning_port(self):
         import rehearse_kv
         configfs = self.directory / 'configfs'
