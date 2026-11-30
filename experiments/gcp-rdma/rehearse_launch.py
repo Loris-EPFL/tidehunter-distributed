@@ -2961,9 +2961,16 @@ def _kernel_stage(args, stage):
                 args, work, seal, revision, 'S4')
             try:
                 receipts = session.qualify()
-            except BaseException:
+            except BaseException as error:
+                if session.backend != 'rdma':
+                    _close_session(session, suppress=True)
+                    raise
+                rdma_error = ('rdma qualification: ' + type(error).__name__
+                              + ': ' + str(error))
                 _close_session(session, suppress=True)
-                raise
+                session = _kernel_session(args, work, seal, revision, 'S4', 'tcp')
+                session.backends['fallback_error'] = rdma_error
+                receipts = session.qualify()
             _close_session(session)
             return {'scope': session.tag, 'owners': 5,
                     'tiers': ['native', 'synchronous'],
@@ -2977,10 +2984,19 @@ def _kernel_stage(args, stage):
             _KERNEL_SESSIONS['S5'] = session
             try:
                 progress = session.run_all()
-            except BaseException:
+            except BaseException as error:
+                if session.backend != 'rdma':
+                    _KERNEL_SESSIONS.pop('S5', None)
+                    _close_session(session, suppress=True)
+                    raise
+                rdma_error = ('rdma cells: ' + type(error).__name__ + ': '
+                              + str(error))
                 _KERNEL_SESSIONS.pop('S5', None)
                 _close_session(session, suppress=True)
-                raise
+                session = _kernel_session(args, work, seal, revision, 'S5', 'tcp')
+                session.backends['fallback_error'] = rdma_error
+                _KERNEL_SESSIONS['S5'] = session
+                progress = session.run_all()
             return {'scope': session.tag, 'cells': len(progress),
                     'order': [row['case_id'] for row in progress],
                     'store': str(session.store_dir),
