@@ -42,7 +42,7 @@ class CampaignCap(unittest.TestCase):
     def test_the_reviewed_cap_and_spent_total_are_in_the_document(self):
         campaign = gcp_budget.load()['campaign']
         self.assertEqual(campaign['cap_usd'], 500.0)
-        self.assertEqual(campaign['spent_usd'], 371.63)
+        self.assertEqual(campaign['spent_usd'], 378.83)
         self.assertEqual(campaign['hosts'], 3)
 
     def test_a_fleet_ceiling_is_the_price_based_rounded_up_bound(self):
@@ -61,10 +61,10 @@ class CampaignCap(unittest.TestCase):
         for hours, ceiling in ((5, 60.42), (6, 72.50), (2, 24.17)):
             admitted = gcp_budget.admit_campaign(hours, 3)
             self.assertEqual(admitted['fleet_ceiling_usd'], ceiling)
-            self.assertEqual(admitted['spent_usd'], 371.63)
+            self.assertEqual(admitted['spent_usd'], 378.83)
             self.assertEqual(admitted['cap_usd'], 500.00)
             self.assertAlmostEqual(
-                admitted['remaining_after_usd'], 128.37 - ceiling, places=2)
+                admitted['remaining_after_usd'], 121.17 - ceiling, places=2)
 
     def test_a_window_that_crosses_the_cap_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'campaign cap'):
