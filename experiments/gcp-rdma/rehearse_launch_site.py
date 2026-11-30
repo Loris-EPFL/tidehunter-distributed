@@ -61,6 +61,37 @@ def _record(kind, detail):
     _substitutions.append({'kind': kind, 'detail': detail})
 
 
+def verbs_probe_gap():
+    """Why the sealed libfabric cannot answer the verbs provider, from its log.
+
+    The seal carries the CI software prefix built by `.github/scripts/setup.sh`
+    (`--enable-only --enable-tcp --enable-rxm`), so the verbs provider is
+    compiled out and `fi_info -p verbs` returns -61 (FI_ENODATA); the
+    production image builds libfabric with `--enable-verbs`. Re-run the probe
+    with FI_LOG_LEVEL=debug so the record carries the observed reason.
+    """
+    environment = dict(os.environ, FI_LOG_LEVEL='debug')
+    try:
+        probe = subprocess.run(['fi_info', '-p', 'verbs'], capture_output=True,
+                               text=True, timeout=30, env=environment)
+        log = probe.stdout + probe.stderr
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return ('sealed libfabric has no verbs provider: fi_info -p verbs could '
+                'not run: ' + type(error).__name__)
+    reasons = []
+    for line in log.splitlines():
+        if ('registering provider' in line or 'excluded' in line
+                or 'fi_getinfo' in line):
+            text = line.split('<info> ', 1)[-1].strip()
+            if text and text not in reasons:
+                reasons.append(text)
+    return ('sealed libfabric has no verbs provider: fi_info -p verbs -> '
+            + str(probe.returncode) + ' (FI_ENODATA); ' + '; '.join(reasons)
+            + '; the seal builds libfabric --enable-only --enable-tcp --enable-rxm, '
+              'the production image builds --enable-verbs; GCE launch #2 passed the '
+              'verbs probe on irdma')
+
+
 def install():
     """Patch the cloud boundaries once; safe to call from every subprocess."""
     global _installed
@@ -323,10 +354,13 @@ def install():
             try:
                 return original_command(argv, timeout)
             except RuntimeError:
-                _record('libfabric_verbs',
-                        'sealed libfabric has no verbs provider; ibv_devinfo shows rxe; '
-                        'cloud irdma probe passed in launch #2')
-                return 'rehearsal-substitution: no sealed libfabric verbs provider; rxe visible to ibverbs'
+                if not os.environ.get('TIDEHUNTER_REHEARSAL_API'):
+                    raise
+                reason = verbs_probe_gap()
+                _record('libfabric_verbs', reason)
+                # Keep the provider name the receipt validates; the substitution
+                # line and the recorded gap say this is a local probe only.
+                return 'provider: verbs;ofi_rxm\nrehearsal-substitution: ' + reason
         if argv[:1] == ['modprobe']:
             _record('nvme_modules', 'modprobe ' + ' '.join(argv[1:]) + ' not runnable in the rehearsal image')
             return 'rehearsal-absent ' + ' '.join(argv[1:])

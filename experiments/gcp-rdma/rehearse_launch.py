@@ -276,7 +276,11 @@ def parse_args(argv):
     parser.add_argument('--staged', action='store_true',
                         help='run the risk-ordered resumable stage plan')
     parser.add_argument('--from', dest='from_stage', default=None)
+    parser.add_argument('--through', dest='through_stage', default=None,
+                        help='last stage of an inclusive --from range')
     parser.add_argument('--only', default=None)
+    parser.add_argument('--inside-driver', action='store_true',
+                        help='internal: the privileged kernel-stage driver')
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--evidence', type=Path, default=None,
                         help='launch #2 diagnostic directory for S2')
@@ -1291,6 +1295,19 @@ def stage_inputs(args, work, engine, seal, revision):
                         package_manifest=(json.loads(
                             (seal / 'package-receipt.json').read_text())['manifest_sha256']
                             if (seal / 'package-receipt.json').exists() else None))
+        elif stage in ('S4', 'S5', 'S6'):
+            base['image'] = args.image
+            base['package_manifest'] = (json.loads(
+                (seal / 'package-receipt.json').read_text())['manifest_sha256']
+                if (seal / 'package-receipt.json').exists() else None)
+            base['harness_files'] = {
+                name: sha256_file(HERE / name) for name in (
+                    'rehearse_launch.py', 'rehearse_kv.py',
+                    'rehearse_stages.py', 'manual_campaign.py',
+                    'risk_order.py', 'gcp_runtime.py')}
+            base['harness_revision'] = git('rev-parse', 'HEAD', cwd=HERE)
+            upstream = {'S4': 'S3', 'S5': 'S4', 'S6': 'S5'}[stage]
+            base[upstream.lower()] = _receipt_inputs(work, upstream)
         elif stage in ('N1', 'N2', 'N3'):
             base['native_spec'] = manual_campaign._digest(
                 manual_campaign._json(manual_campaign.native_twin_spec()))
@@ -2442,15 +2459,470 @@ def stage_n3(args, work, engine, seal, revision):
             'export': str(export), 'teardown': report, 'lock': 'none', **guard}
 
 
+_KERNEL_SESSIONS = {}
+
+
+def _free_disk_bytes(path='/home'):
+    stat = os.statvfs(path)
+    return stat.f_bavail * stat.f_frsize
+
+
+def _kernel_scope_tag(stage, revision):
+    return sanitize_tag('k' + stage.lower() + revision[:6])
+
+
+class KernelSession:
+    """One live five-owner fleet for the staged kernel stages S4-S6.
+
+    The containers share the host network namespace because nvmet listens in
+    the initial namespace; each owner owns its own nvmet port ids through
+    `rehearse_kv.Scope`. S4 runs the live qualification on both durability
+    tiers, S5 runs every reviewed cell risk-first, S6 exports the terminal
+    controller artifact, verifies every checkpoint, deletes the fleet and
+    proves an empty teardown.
+    """
+
+    MIN_FREE_BYTES = 100_500_000_000
+
+    def __init__(self, args, work, seal, revision, stage):
+        import rehearse_kv
+        self.kv = rehearse_kv
+        self.args = args
+        self.stage = stage
+        self.work = Path(work) / 'kernel' / stage.lower()
+        self.seal = Path(seal)
+        self.revision = revision
+        self.tag = _kernel_scope_tag(stage, revision)
+        self.scope = rehearse_kv.scope_for(self.tag, self.work)
+        self.store_dir = self.scope.work / 'store'
+        self.fixture = self.scope.work / 'fixture'
+        self.server = None
+        self.fleet = None
+        self.mode = None
+        self.controller = None
+        self.clients = None
+        self.interface = None
+        self.cells = []
+        self.spec = {}
+        self.config = None
+        self.closed = False
+
+    # ---- inputs ------------------------------------------------------
+    def _runtime(self):
+        package = self.seal / 'package'
+        binary = (package / 'runtime' / 'bin' / 'kv-research').resolve(strict=True)
+        libs = self.work / 'libs'
+        libs.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(package / 'runtime' / 'lib' / 'libfdb_c.so',
+                     libs / 'libfdb_c.so')
+        fabric = (self.seal / 'fabric' / 'lib' / 'libfabric.so.1').resolve(strict=True)
+        target = libs / 'libfabric.so.1'
+        if target.exists():
+            target.unlink()
+        shutil.copy2(fabric, target)
+        return binary, libs
+
+    def _cells(self):
+        import manual_campaign
+        import risk_order
+        spec = json.loads((self.seal / 'campaigns' / 'five-owner'
+                           / 'package-root' / 'spec.json').read_text())
+        jobs = manual_campaign._reviewed_jobs(spec)
+        order = risk_order.generate_order(jobs)
+        by_id = {job['case_id']: job for job in jobs}
+        cells = [self.kv.prepare_cell(by_id[case_id], self.tag, 4096)
+                 for case_id in order['case_ids']]
+        if len(cells) != manual_campaign.TWO_TIER_CELLS:
+            raise RehearsalError('the risk order does not cover the reviewed matrix')
+        self.spec = spec
+        return cells, order
+
+    # ---- lifecycle ---------------------------------------------------
+    def open(self):
+        import gcp_api
+        import rehearse_store
+        import rehearse_kv
+        import cloud_controller
+        if _free_disk_bytes() < self.MIN_FREE_BYTES:
+            raise RehearsalError('free disk fell below the rehearsal floor: '
+                                 + str(_free_disk_bytes()) + ' bytes')
+        self.work.mkdir(parents=True, exist_ok=True)
+        interfaces = ([self.scope.interface]
+                      if rehearse_kv.interface_present(self.scope.interface) else ())
+        previous, errors, decision = rehearse_kv.settle_previous(
+            self.scope, False, interfaces=interfaces)
+        if decision != 'clear' or errors:
+            raise RehearsalError('the kernel rehearsal scope is not clean: '
+                                 + json.dumps({'teardown': previous,
+                                               'errors': errors}, sort_keys=True))
+        for path in (self.fixture, self.store_dir):
+            if path.exists():
+                shutil.rmtree(path)
+        self.fixture.mkdir(parents=True)
+        self.server = rehearse_store.Server(self.store_dir, BUCKET,
+                                            host='127.0.0.1', port=0)
+        self.server.__enter__()
+        os.environ[gcp_api.REHEARSAL_ENDPOINT] = (
+            'http://127.0.0.1:' + str(self.server.port))
+        binary, libs = self._runtime()
+        cells, order = self._cells()
+        self.cells = cells
+        env = {'LD_LIBRARY_PATH': str(libs),
+               'FDB_CLIENT_LIB_DIR': str(libs),
+               'FDB_CLIENT_LIB_PATH': str(libs)}
+        self.interface = rehearse_kv.create_dummy_interface(self.scope)
+        self.fleet = rehearse_kv.ContainerFleet(
+            self.scope, self.args.image, self.fixture,
+            [(HERE.parents[1], str(HERE.parents[1]), 'ro'),
+             (binary.parent, str(binary.parent), 'ro'),
+             (libs, str(libs), 'ro')], env)
+        self.fleet.start()
+        self.clients = {'objects': gcp_api.campaign_client(
+            {'project_id': PROJECT}).objects(BUCKET)}
+        deadline = time.strftime('%Y-%m-%dT%H:%M:%SZ',
+                                 time.gmtime(time.time() + 6 * 3600))
+        receipt = json.loads((self.seal / 'package-receipt.json').read_text())
+        self.config = rehearse_kv.build_config(
+            scope=self.scope, spec=rehearse_kv.normalise_spec(self.spec),
+            cells=cells, binary=binary, libs=libs,
+            engine=HERE.parents[1], revision=self.revision,
+            deadline=deadline, source_sha256=receipt['source_sha256'])
+        self.mode = rehearse_kv.ContainerMode(
+            self.fleet, self.config, self.fixture,
+            record=lambda: rehearse_kv.record_owned_hosts(rehearse_kv.NVMET,
+                                                          self.scope),
+            record_launch=lambda launch: rehearse_kv.record_launch_identity(
+                self.scope, launch))
+        self.controller = cloud_controller.Controller(
+            self.config, self.clients, local_mode=self.mode)
+        self.mode.controller = self.controller
+        self.controller.root.mkdir(mode=0o700)
+        self.controller.root_owned = True
+        self.controller.package = {}
+        self.controller.monitoring_attempted = False
+        (self.controller.root / 'matrix.json').write_text(json.dumps(
+            {'schema_version': 1, 'spec': self.spec, 'jobs': cells},
+            indent=2) + '\n')
+        (self.controller.root / 'image-receipt.json').write_text(json.dumps(
+            {'image': self.args.image}, indent=2) + '\n')
+        import manual_campaign
+        (self.work / 'cells.json').write_text(json.dumps(
+            {'spec_matrix_sha256': manual_campaign.TWO_TIER_MATRIX_SHA256,
+             'order_sha256': normalised_digest(order['case_ids']),
+             'order': order['case_ids'],
+             'case_ids': [cell['case_id'] for cell in cells]},
+            indent=2, sort_keys=True) + '\n')
+
+    def close(self):
+        import rehearse_kv
+        if self.closed:
+            return None
+        self.closed = True
+        live = []
+        errors = []
+        if self.mode is not None:
+            try:
+                live = self.mode.stop_owners(rehearse_kv.OWNER_STOP_SECONDS)
+            except Exception as error:
+                errors.append('stop_owners: ' + repr(error))
+                live = [{'error': errors[-1]}]
+        if self.controller is not None and not live:
+            try:
+                self.controller.stop_tide()
+            except Exception as error:
+                errors.append('stop_tide: ' + repr(error))
+        if self.mode is not None:
+            try:
+                self.mode.close()
+            except Exception as error:
+                errors.append('mode.close: ' + repr(error))
+        if self.fleet is not None and not self.args.keep:
+            try:
+                self.fleet.stop()
+            except Exception as error:
+                errors.append('fleet.stop: ' + repr(error))
+        if self.server is not None:
+            try:
+                self.server.__exit__(None, None, None)
+            except Exception as error:
+                errors.append('store: ' + repr(error))
+        if not live:
+            try:
+                rehearse_kv.record_owned_hosts(rehearse_kv.NVMET, self.scope)
+            except Exception as error:
+                errors.append('record hosts: ' + repr(error))
+            if not rehearse_kv.root_setup_problems():
+                try:
+                    errors += rehearse_kv.apply_cleanup(rehearse_kv.cleanup_plan(
+                        rehearse_kv.NVMET, Path('/sys/class/nvme'), self.scope))
+                except Exception as error:
+                    errors.append('configfs cleanup: ' + repr(error))
+        leftover = (rehearse_kv.remove_dummy_interface(self.scope.interface)
+                    if self.interface is not None else None)
+        try:
+            report = rehearse_kv.teardown_report(
+                rehearse_kv.NVMET, Path('/sys/class/nvme'), self.scope,
+                interfaces=([leftover] if leftover else ()), live_owners=live)
+        except Exception as error:
+            report = {'empty': False, 'error': repr(error)}
+        report['cleanup_errors'] = errors
+        if errors:
+            report['empty'] = False
+        path = self.work / 'teardown.json'
+        path.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+        if report['empty'] and not self.args.keep:
+            shutil.rmtree(self.fixture, ignore_errors=True)
+        if not report['empty']:
+            raise RehearsalError('the kernel teardown is not empty: '
+                                 + json.dumps({key: value for key, value in
+                                               report.items() if key != 'empty'},
+                                              sort_keys=True)[:2000])
+        return report
+
+    # ---- stages ------------------------------------------------------
+    def qualify(self):
+        receipts = []
+        for tier in ('native', 'synchronous'):
+            job = next(cell for cell in self.cells
+                       if cell['durability_tier'] == tier)
+            receipts.append(self.kv.run_qualification(
+                self.controller, self.mode, job))
+        document = {'schema_version': 1, 'scope': self.tag,
+                    'owners': 5, 'tiers': ['native', 'synchronous'],
+                    'receipts': receipts}
+        path = self.work / 'qualification.json'
+        path.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n')
+        return receipts
+
+    def run_all(self):
+        progress = []
+        for cell in self.cells:
+            self.kv.run_cell(self.controller, self.mode, cell, progress)
+        path = self.work / 'cells-complete.json'
+        path.write_text(json.dumps(progress, indent=2, sort_keys=True) + '\n')
+        return progress
+
+    def finish(self):
+        """Export the terminal controller artifact, verify it, then delete."""
+        prefix = self.config['prefix']
+        self.controller.export(None)
+        document = verify_kernel_export(self.clients['objects'], prefix,
+                                        [cell['case_id'] for cell in self.cells])
+        document['run_id'] = prefix
+        path = self.work / 'export.json'
+        path.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n')
+        report = self.close()
+        document['teardown'] = report
+        return document
+
+
+def normalised_digest(value):
+    """The digest of an exact JSON value, as the campaign digests its matrix."""
+    raw = json.dumps(value, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _store_bytes(store, key, max_bytes=8 << 20):
+    head = store.head(key)
+    generation = head.get('generation')
+    reader = getattr(store, 'read', None)
+    if reader is not None:
+        return head, reader(key, generation=generation, max_bytes=max_bytes)
+    return head, store.get(key, generation=generation, max_bytes=max_bytes)
+
+
+def verify_kernel_export(store, prefix, case_ids):
+    """Verify every terminal export object and checkpoint of one store."""
+
+    def fetch(key, max_bytes=8 << 20):
+        return _store_bytes(store, key, max_bytes)
+
+    receipt_head, receipt_raw = fetch(prefix + '/results/receipt.json')
+    receipt = json.loads(receipt_raw)
+    if receipt.get('status') != 'completed':
+        raise RehearsalError('the terminal receipt did not complete: '
+                             + json.dumps(receipt.get('status')))
+    inventory_head, inventory_raw = fetch(prefix + '/results/controller-inventory.json')
+    archive_head, archive_raw = fetch(prefix + '/results/controller.tar.gz',
+                                      1 << 30)
+    if (len(archive_raw) != int(archive_head['size'])
+            or receipt.get('sha256') != archive_head.get('metadata', {}).get('sha256')
+            or receipt.get('bytes') != int(archive_head['size'])):
+        raise RehearsalError('the controller archive differs from its receipt')
+    checkpoints = []
+    for case_id in case_ids:
+        key = prefix + '/results/case-checkpoints/' + case_id + '.tar.gz'
+        head = store.head(key)
+        stack_head, stack_raw = fetch(key + '.json')
+        manifest = json.loads(stack_raw)
+        if (manifest.get('case_id') != case_id
+                or manifest.get('archive', {}).get('key') != key
+                or manifest.get('archive', {}).get('bytes') != int(head['size'])
+                or manifest.get('archive', {}).get('sha256')
+                != head.get('metadata', {}).get('sha256')
+                or manifest.get('status') != 'completed'):
+            raise RehearsalError('case checkpoint mismatch: ' + case_id)
+        checkpoints.append({'case_id': case_id, 'bytes': int(head['size']),
+                            'sha256': head['metadata']['sha256']})
+    if len(checkpoints) != len(case_ids):
+        raise RehearsalError('the store holds fewer checkpoints than cells')
+    return {'schema_version': 1, 'prefix': prefix,
+            'receipt': {'generation': receipt_head.get('generation'),
+                        'sha256': hashlib.sha256(receipt_raw).hexdigest()},
+            'inventory': {'generation': inventory_head.get('generation'),
+                          'sha256': hashlib.sha256(inventory_raw).hexdigest()},
+            'controller_archive': {
+                'generation': archive_head.get('generation'),
+                'bytes': int(archive_head['size']),
+                'sha256': archive_head['metadata']['sha256']},
+            'checkpoints': checkpoints, 'cells': len(checkpoints)}
+
+
+def _kernel_session(args, work, seal, revision, stage):
+    session = KernelSession(args, work, seal, revision, stage)
+    session.open()
+    return session
+
+
+def _close_kernel_session():
+    for stage in list(_KERNEL_SESSIONS):
+        session = _KERNEL_SESSIONS.pop(stage)
+        try:
+            session.close()
+        except Exception:
+            traceback.print_exc()
+
+
 def _kernel_stage(args, stage):
     import rehearse_kv
     lock = rehearse_kv.acquire_global_lock(DRIVER_WORK)
     try:
         rehearse_kv.require_root_setup(True)
-        raise RehearsalError(stage + ': the kernel live engine is not implemented in '
-                            'this staged port; run this stage only after S3 passes')
+        work, engine, seal, revision = _stage_work(args)
+        if stage == 'S4':
+            session = _kernel_session(args, work, seal, revision, 'S4')
+            try:
+                receipts = session.qualify()
+            finally:
+                session.close()
+            return {'scope': session.tag, 'owners': 5,
+                    'tiers': ['native', 'synchronous'],
+                    'qualification': str(session.work / 'qualification.json'),
+                    'cells': [row['cell'] for row in receipts],
+                    'rdma_live_target_gap': (
+                        'nvmet-rdma creates its CM id in init_net; the live '
+                        'NVMe-oF target is the kernel TCP route'),
+                    'teardown': str(session.work / 'teardown.json')}
+        if stage == 'S5':
+            session = _kernel_session(args, work, seal, revision, 'S5')
+            _KERNEL_SESSIONS['S5'] = session
+            progress = session.run_all()
+            return {'scope': session.tag, 'cells': len(progress),
+                    'order': [row['case_id'] for row in progress],
+                    'store': str(session.store_dir),
+                    'prefix': session.config['prefix'],
+                    'work': str(session.work)}
+        if stage == 'S6':
+            session = _KERNEL_SESSIONS.get('S5')
+            if session is not None:
+                document = session.finish()
+                _KERNEL_SESSIONS.pop('S5', None)
+                return {'scope': session.tag, 'cells': document['cells'],
+                        'export': document['controller_archive'],
+                        'checkpoints': len(document['checkpoints']),
+                        'teardown': document['teardown'],
+                        'teardown_path': str(session.work / 'teardown.json')}
+            # A resumed run has no live fleet: verify the stopped S5 store and
+            # prove the scope holds no object.
+            import rehearse_store
+            outputs = _stage_outputs(work, 'S5')
+            if not outputs.get('store') or not outputs.get('order'):
+                raise RehearsalError('S6 needs the S5 receipt store and cell order')
+            store = rehearse_store.Store(Path(outputs['store']), BUCKET)
+            document = verify_kernel_export(store, outputs['prefix'],
+                                            outputs['order'])
+            return {'scope': outputs.get('scope'), 'cells': document['cells'],
+                    'export': document['controller_archive'],
+                    'checkpoints': len(document['checkpoints']),
+                    'resumed': True,
+                    'empty_scope': _kernel_scope_empty(outputs.get('scope'),
+                                                       revision)}
+        raise RehearsalError('unknown kernel stage: ' + stage)
     finally:
         rehearse_kv.release_global_lock(lock)
+
+
+def _kernel_scope_empty(tag, revision):
+    """Prove no container, port or interface of a stopped kernel scope remains."""
+    import rehearse_kv
+    if not tag:
+        return False
+    scope = rehearse_kv.scope_for(tag, Path('/tmp/no-kernel-work'))
+    names = docker('ps', '-a', '--format', '{{.Names}}', check=False).stdout.split()
+    leftovers = [name for name in names if name in scope.containers()]
+    ports = rehearse_kv.owned_ports(rehearse_kv.NVMET, scope, strict=False)
+    interface = rehearse_kv.interface_present(scope.interface)
+    if leftovers or ports or interface:
+        raise RehearsalError('a stopped kernel scope still owns '
+                             + json.dumps({'containers': leftovers,
+                                           'ports': list(ports),
+                                           'interface': interface},
+                                          sort_keys=True))
+    return True
+
+
+def _kernel_driver_argv(*, image, engine, work, seal, tag, inner, git_dirs):
+    """The privileged container that hosts the live kernel stages."""
+    name = CONTAINER_PREFIX + tag + '-driver'
+    mounts = [
+        '-v', '/sys/kernel/config:/sys/kernel/config',
+        '-v', '/sys/class/nvme:/sys/class/nvme',
+        '-v', '/sys:/sys:ro',
+        '-v', '/dev:/dev',
+        '-v', '/lib/modules:/lib/modules:ro',
+        '-v', '/sys/fs/cgroup:/sys/fs/cgroup:ro',
+        '-v', f'{DRIVER_WORK}:{DRIVER_WORK}',
+        '-v', f'{engine}:{engine}:ro',
+        '-v', f'{work}:{work}',
+    ]
+    if Path(seal).resolve() != (Path(work) / 'S1' / 'seal').resolve():
+        mounts += ['-v', f'{seal}:{seal}:ro']
+    for path in git_dirs:
+        mounts += ['-v', f'{path}:{path}:ro']
+    return ['docker', 'run', '--rm', '-i', '--name', name,
+            '--privileged', '--network', 'host', '--pid', 'host',
+            '--cgroupns', 'host',
+            '--memory', '10g', '--memory-swap', '10g',
+            '-e', 'PYTHONDONTWRITEBYTECODE=1',
+            '-e', 'GIT_OPTIONAL_LOCKS=0',
+            '-v', '/var/run/docker.sock:/var/run/docker.sock',
+            *mounts, image,
+            '/opt/tidehunter-python/bin/python3',
+            str(HERE / 'rehearse_launch.py'), *inner]
+
+
+def _kernel_driver(args, work, engine, seal, revision, first, last):
+    """Run S4-S6 in one privileged container so the fleet stays live."""
+    tag = sanitize_tag('km' + revision[:6])
+    image = args.driver_image or args.image
+    ensure_image(HERE.parents[1], image)
+    docker('image', 'inspect', image)
+    git_dirs = sorted({git('rev-parse', '--absolute-git-dir', cwd=engine),
+                       git('rev-parse', '--path-format=absolute',
+                           '--git-common-dir', cwd=engine)})
+    inner = [str(Path(engine) / 'experiments/gcp-rdma/rehearse_launch.py'),
+             '--staged', '--inside-driver', '--from', first, '--through', last,
+             '--work', str(work), '--engine', str(engine), '--seal', str(seal),
+             '--tag', tag, '--revision', revision,
+             '--campaign', args.campaign, '--image', args.image,
+             '--driver-image', image, '--build-image', args.build_image,
+             '--rdma-device', args.rdma_device, '--cells', str(args.cells),
+             '--keep' if args.keep else '--no-keep']
+    command = _kernel_driver_argv(image=image, engine=engine, work=work,
+                                  seal=seal, tag=tag, inner=inner,
+                                  git_dirs=git_dirs)
+    print('kernel driver: ' + ' '.join(command), flush=True)
+    return subprocess.run(command).returncode
 
 
 def staged(args):
@@ -2468,7 +2940,37 @@ def staged(args):
         'N2': lambda _d: stage_n2(args, work, engine, seal, revision),
         'N3': lambda _d: stage_n3(args, work, engine, seal, revision),
     }
-    return rehearse_stages.run(args, inputs=inputs, handlers=handlers)
+    stages = rehearse_stages.selected(args)
+    kernel = [stage for stage in stages
+              if stage in rehearse_stages.KERNEL_STAGES]
+    if getattr(args, 'inside_driver', False) or not kernel:
+        try:
+            return rehearse_stages.run(args, inputs=inputs,
+                                       handlers=handlers, stages=stages)
+        finally:
+            _close_kernel_session()
+    first, last = kernel[0], kernel[-1]
+    before = [stage for stage in stages
+              if rehearse_stages.ORDER.index(stage)
+              < rehearse_stages.ORDER.index(first)]
+    after = [stage for stage in stages
+             if rehearse_stages.ORDER.index(stage)
+             > rehearse_stages.ORDER.index(last)]
+    try:
+        if before:
+            code = rehearse_stages.run(args, inputs=inputs,
+                                       handlers=handlers, stages=before)
+            if code:
+                return code
+        code = _kernel_driver(args, work, engine, seal, revision, first, last)
+        if code:
+            return code
+        if after:
+            return rehearse_stages.run(args, inputs=inputs,
+                                       handlers=handlers, stages=after)
+        return 0
+    finally:
+        _close_kernel_session()
 
 
 if __name__ == '__main__':

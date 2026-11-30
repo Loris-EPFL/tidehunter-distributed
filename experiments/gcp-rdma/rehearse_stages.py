@@ -87,12 +87,15 @@ def selected(args):
             raise StageFailure(args.only, 'unknown stage')
         return [args.only]
     begin = ORDER.index(start) if start else 0
-    return list(ORDER[begin:])
+    end = ORDER.index(args.through_stage) + 1 if getattr(args, 'through_stage', None) else len(ORDER)
+    if end <= begin:
+        raise StageFailure(start or ORDER[0], 'empty stage range')
+    return list(ORDER[begin:end])
 
 
-def run(args, *, inputs, handlers):
+def run(args, *, inputs, handlers, stages=None):
     receipts = Receipts(Path(args.work) / 'stage-receipts.json')
-    stages = selected(args)
+    stages = list(stages) if stages is not None else selected(args)
     if args.dry_run:
         print(json.dumps({'stages': receipts.plan(stages, inputs)},
                          indent=2, sort_keys=True))

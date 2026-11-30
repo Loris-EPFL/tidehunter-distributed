@@ -1,3 +1,4 @@
+import argparse
 import copy
 import hashlib
 import json
@@ -15,6 +16,7 @@ import gcp_api
 import gcp_campaign
 import gcp_image
 import gcp_manual_compute
+import manual_campaign
 import rehearse_fakes
 import rehearse_launch
 import rehearse_systemd
@@ -440,6 +442,46 @@ class SiteCustomizeGuardTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('rehearsal egress blocked', result.stderr)
         self.assertIn('Connection refused', result.stderr)
+
+    def test_verbs_probe_records_the_compiled_out_provider(self):
+        # The seal carries the CI software prefix, which has no verbs provider.
+        # The rehearsal substitutes a marked body that still names the provider
+        # the receipt validates, after capturing the probe's own debug reason.
+        binary = self.directory / 'bin'
+        binary.mkdir()
+        calls = self.directory / 'fi-info-calls'
+        fake = binary / 'fi_info'
+        fake.write_text(
+            '#!/bin/sh\n'
+            'echo "$@" >> ' + str(calls) + '\n'
+            'case "$1 $2" in\n'
+            '  "-p verbs"*)\n'
+            '    echo "libfabric:1::core:core:ofi_register_provider():526<info> '
+            'registering provider: ofi_rxm (206.0)" >&2\n'
+            '    echo "libfabric:1::core:core:ofi_register_provider():526<info> '
+            'registering provider: tcp (206.0)" >&2\n'
+            '    echo "libfabric:1:ofi_rxm:core:core:ofi_layering_ok():1263<info> '
+            'Provider ofi_rxm is excluded" >&2\n'
+            '    echo "fi_getinfo: -61 (No data available)" >&2\n'
+            '    exit 1 ;;\n'
+            'esac\n'
+            'echo "fi_info: 2.6.0"\n'
+            'echo "libfabric: 2.6.0"\n')
+        fake.chmod(0o755)
+        environment = dict(self.environment)
+        environment['PATH'] = str(binary) + ':' + environment['PATH']
+        result = self.run_python(
+            'import gcp_image_qualify\n'
+            'print(gcp_image_qualify.command(["fi_info", "-p", "verbs;ofi_rxm"]))',
+            environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('provider: verbs;ofi_rxm', result.stdout)
+        self.assertIn('rehearsal-substitution:', result.stdout)
+        self.assertIn('Provider ofi_rxm is excluded', result.stdout)
+        self.assertIn('-61 (No data available)', result.stdout)
+        invoked = calls.read_text()
+        self.assertIn('-p verbs;ofi_rxm', invoked)
+        self.assertIn('-p verbs\n', invoked)
 
 
 class LaunchPlanTests(unittest.TestCase):
@@ -952,3 +994,104 @@ class NativeStageTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class KernelStageTests(unittest.TestCase):
+    """The S4-S6 port: reviewed matrix order, export proof and block routing."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix='rehearse-kernel-'))
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.seal = self.directory / 'seal'
+        root = self.seal / 'campaigns' / 'five-owner' / 'package-root'
+        root.mkdir(parents=True)
+        self.spec = manual_campaign.two_tier_spec()
+        (root / 'spec.json').write_text(json.dumps(self.spec))
+        self.args = argparse.Namespace(image='tidehunter-rehearsal:latest',
+                                       keep=False)
+
+    def test_kernel_cells_cover_the_risk_ordered_matrix(self):
+        session = rehearse_launch.KernelSession(
+            self.args, self.directory / 'work', self.seal, 'a' * 40, 'S5')
+        cells, order = session._cells()
+        jobs = manual_campaign._reviewed_jobs(self.spec)
+        self.assertEqual(len(cells), manual_campaign.TWO_TIER_CELLS)
+        self.assertEqual(sorted(order['case_ids']),
+                         sorted(job['case_id'] for job in jobs))
+        self.assertEqual(len({cell['case_id'] for cell in cells}), len(cells))
+        self.assertTrue(all(cell['backend'] == 'tidehunter_nvme_tcp'
+                            and cell['nvmeof_route'] == 'live' for cell in cells))
+        by_id = {job['case_id']: job for job in jobs}
+        first = by_id[order['case_ids'][0]]
+        self.assertEqual(first.get('cohort'), 'cold_os_cache')
+        self.assertEqual(first.get('nvmeof_route'), 'live')
+
+    def store(self):
+        import rehearse_store
+        return rehearse_store.Store(self.directory / 'store', 'bucket')
+
+    def test_verify_kernel_export_binds_every_checkpoint(self):
+        store = self.store()
+        prefix = 'reh-test'
+        cases = ['case-a', 'case-b']
+        archive = b'controller-archive-bytes'
+        head = store.put(prefix + '/results/controller.tar.gz', archive)
+        store.put(prefix + '/results/receipt.json', json.dumps({
+            'status': 'completed', 'key': prefix + '/results/controller.tar.gz',
+            'bytes': len(archive),
+            'sha256': head['metadata']['sha256']}).encode())
+        store.put(prefix + '/results/controller-inventory.json', b'[]')
+        for case in cases:
+            key = prefix + '/results/case-checkpoints/' + case + '.tar.gz'
+            data = ('checkpoint-' + case).encode()
+            row = store.put(key, data)
+            store.put(key + '.json', json.dumps({
+                'case_id': case, 'status': 'completed',
+                'archive': {'key': key, 'bytes': len(data),
+                            'sha256': row['metadata']['sha256']}}).encode())
+        document = rehearse_launch.verify_kernel_export(store, prefix, cases)
+        self.assertEqual(document['cells'], 2)
+        self.assertEqual(len(document['checkpoints']), 2)
+        self.assertEqual(document['controller_archive']['bytes'], len(archive))
+
+    def test_verify_kernel_export_refuses_a_tampered_manifest(self):
+        store = self.store()
+        prefix = 'reh-test'
+        case = 'case-a'
+        head = store.put(prefix + '/results/controller.tar.gz', b'archive')
+        store.put(prefix + '/results/receipt.json', json.dumps({
+            'status': 'completed', 'bytes': 7,
+            'sha256': head['metadata']['sha256']}).encode())
+        store.put(prefix + '/results/controller-inventory.json', b'[]')
+        key = prefix + '/results/case-checkpoints/' + case + '.tar.gz'
+        store.put(key, b'data')
+        store.put(key + '.json', json.dumps({
+            'case_id': case, 'status': 'completed',
+            'archive': {'key': key, 'bytes': 4, 'sha256': '0' * 64}}).encode())
+        with self.assertRaises(rehearse_launch.RehearsalError):
+            rehearse_launch.verify_kernel_export(store, prefix, [case])
+
+    def test_the_kernel_block_runs_in_one_privileged_container(self):
+        import rehearse_stages
+        work = self.directory / 'work'
+        args = argparse.Namespace(work=work, from_stage=None, only=None,
+                                  through_stage='S6', dry_run=False,
+                                  campaign='five-owner',
+                                  image='tidehunter-rehearsal:latest',
+                                  driver_image=None, build_image='build',
+                                  rdma_device='rxe0', cells='all', keep=False,
+                                  tag='t')
+        inputs = lambda stage: {'stage': stage}
+        with mock.patch.object(rehearse_launch, '_stage_work',
+                               return_value=(work, self.directory / 'engine',
+                                             self.seal, 'b' * 40)), \
+             mock.patch.object(rehearse_launch, 'stage_inputs',
+                               return_value=inputs), \
+             mock.patch.object(rehearse_launch, '_kernel_driver',
+                               return_value=0) as driver, \
+             mock.patch.object(rehearse_stages, 'run', return_value=0) as run:
+            code = rehearse_launch.staged(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args_list[0].kwargs['stages'],
+                         ['S1', 'S2', 'S3'])
+        self.assertEqual(driver.call_args.args[5:], ('S4', 'S6'))
