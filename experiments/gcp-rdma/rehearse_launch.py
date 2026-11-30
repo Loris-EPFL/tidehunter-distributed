@@ -2493,6 +2493,29 @@ def stage_n3(args, work, engine, seal, revision):
 _KERNEL_SESSIONS = {}
 
 
+def _kernel_scope(tag, work):
+    """The kernel scope whose ports cover the RDMA live target surface."""
+    import rehearse_kv
+
+    class KernelScope(rehearse_kv.Scope):
+        def ports(self):
+            values = []
+            for index, address in enumerate(self.addresses):
+                for addr in (address, '127.0.0.1'):
+                    values.append((1000 + 2 * index, addr, 4420 + 2 * index))
+                    values.append((1001 + 2 * index, addr, 4421 + 2 * index))
+            for address in self.addresses:
+                values.append((19001, address, 19420))
+            return tuple(values)
+
+    tag = rehearse_kv.sanitize_tag(tag)
+    return KernelScope(tag=tag, addresses=tuple(rehearse_kv.OWNER_ADDRESSES),
+                       container_prefix=rehearse_kv.CONTAINER_PREFIX + tag + '-',
+                       interface=('reh' + re.sub(r'[^a-z0-9]', '', tag))[:15],
+                       work=Path(work),
+                       image_root=Path(work) / 'images' / ('reh-' + tag))
+
+
 def _free_disk_bytes(path='/home'):
     stat = os.statvfs(path)
     return stat.f_bavail * stat.f_frsize
@@ -2515,18 +2538,22 @@ class KernelSession:
 
     MIN_FREE_BYTES = 100_500_000_000
 
-    def __init__(self, args, work, seal, revision, stage):
+    def __init__(self, args, work, seal, revision, stage, backend='rdma'):
         import rehearse_kv
         self.kv = rehearse_kv
         self.args = args
         self.stage = stage
-        self.work = Path(work) / 'kernel' / stage.lower()
+        self.backend = backend
+        suffix = 'r' if backend == 'rdma' else 't'
+        self.work = Path(work) / 'kernel' / (stage.lower() + '-' + backend)
         self.seal = Path(seal)
         self.revision = revision
-        self.tag = _kernel_scope_tag(stage, revision)
-        self.scope = rehearse_kv.scope_for(self.tag, self.work)
+        self.tag = _kernel_scope_tag(stage, revision)[:11] + suffix
+        self.scope = _kernel_scope(self.tag, self.work)
         self.store_dir = self.scope.work / 'store'
         self.fixture = self.scope.work / 'fixture'
+        self.rxe = 'rxreh' + self.tag[-6:]
+        self.rdma_device = self.rxe
         self.server = None
         self.fleet = None
         self.mode = None
@@ -2562,20 +2589,29 @@ class KernelSession:
         jobs = manual_campaign._reviewed_jobs(spec)
         order = risk_order.generate_order(jobs)
         by_id = {job['case_id']: job for job in jobs}
-        cells = [self.kv.prepare_cell(by_id[case_id], self.tag, 4096)
-                 for case_id in order['case_ids']]
+        cells = []
+        for case_id in order['case_ids']:
+            job = by_id[case_id]
+            cell = self.kv.prepare_cell(job, self.tag, 4096)
+            if self.backend == 'rdma':
+                # Reviewed cells run unchanged on the kernel NVMe-oF RDMA
+                # route; only the local tag/keys budget is rehearsed.
+                cell['backend'] = job['backend']
+            cells.append(cell)
         if len(cells) != manual_campaign.TWO_TIER_CELLS:
             raise RehearsalError('the risk order does not cover the reviewed matrix')
         reviewed = sorted({str(job.get('backend')) for job in jobs})
         executed = sorted({str(cell.get('backend')) for cell in cells})
         self.backends = {
             'reviewed': reviewed, 'executed': executed,
+            'requested': 'rdma' if self.backend == 'rdma' else 'tcp',
             'rdma_data_path_exercised': any(
                 'rdma' in backend for backend in executed),
+            'fallback_error': None,
             'substitution': (
-                'nvmet-rdma creates its CM id in init_net, so the rehearsal '
-                'live route is the kernel TCP target; the reviewed '
-                'tidehunter_nvme_rdma data path is not exercised locally'),
+                None if self.backend == 'rdma' else
+                'the requested RDMA route failed; cells were rerun on the '
+                'kernel TCP target (recorded fallback_error)'),
         }
         self.spec = spec
         return cells, order
@@ -2614,6 +2650,8 @@ class KernelSession:
                'FDB_CLIENT_LIB_DIR': str(libs),
                'FDB_CLIENT_LIB_PATH': str(libs)}
         self.interface = rehearse_kv.create_dummy_interface(self.scope)
+        if self.backend == 'rdma':
+            self._create_rxe()
         self.fleet = rehearse_kv.ContainerFleet(
             self.scope, self.args.image, self.fixture,
             [(HERE.parents[1], str(HERE.parents[1]), 'ro'),
@@ -2625,8 +2663,10 @@ class KernelSession:
         deadline = time.strftime('%Y-%m-%dT%H:%M:%SZ',
                                  time.gmtime(time.time() + 6 * 3600))
         receipt = json.loads((self.seal / 'package-receipt.json').read_text())
+        spec = (self.spec if self.backend == 'rdma'
+                else rehearse_kv.normalise_spec(self.spec))
         self.config = rehearse_kv.build_config(
-            scope=self.scope, spec=rehearse_kv.normalise_spec(self.spec),
+            scope=self.scope, spec=spec,
             cells=cells, binary=binary, libs=libs,
             engine=HERE.parents[1], revision=self.revision,
             deadline=deadline, source_sha256=receipt['source_sha256'])
@@ -2656,6 +2696,18 @@ class KernelSession:
              'case_ids': [cell['case_id'] for cell in cells],
              'backends': self.backends},
             indent=2, sort_keys=True) + '\n')
+
+    def _create_rxe(self):
+        import rehearse_kv
+        if Path('/sys/class/infiniband', self.rxe).exists():
+            raise RehearsalError('the rehearsal RDMA device already exists: '
+                                 + self.rxe)
+        rehearse_kv.run(['rdma', 'link', 'add', self.rxe, 'type', 'rxe',
+                         'netdev', self.scope.interface], timeout=30)
+        state = Path('/sys/class/infiniband', self.rxe, 'ports/1/state')
+        if not state.read_text().strip().startswith('4:'):
+            raise RehearsalError('the rehearsal RDMA device is not ACTIVE')
+        self._rxe_created = True
 
     def close(self):
         import rehearse_kv
@@ -2701,6 +2753,13 @@ class KernelSession:
                         rehearse_kv.NVMET, Path('/sys/class/nvme'), self.scope))
                 except Exception as error:
                     errors.append('configfs cleanup: ' + repr(error))
+        if getattr(self, '_rxe_created', False):
+            try:
+                rehearse_kv.run(['rdma', 'link', 'delete', self.rxe],
+                                check=False, timeout=15)
+            except Exception as error:
+                errors.append('rxe delete: ' + repr(error))
+            self._rxe_created = False
         leftover = (rehearse_kv.remove_dummy_interface(self.scope.interface)
                     if self.interface is not None else None)
         try:
@@ -2730,7 +2789,7 @@ class KernelSession:
             job = next(cell for cell in self.cells
                        if cell['durability_tier'] == tier)
             receipts.append(self.kv.run_qualification(
-                self.controller, self.mode, job))
+                self.controller, self.mode, job, transport=self.backend))
         document = {'schema_version': 1, 'scope': self.tag,
                     'owners': 5, 'tiers': ['native', 'synchronous'],
                     'receipts': receipts}
@@ -2822,10 +2881,51 @@ def verify_kernel_export(store, prefix, case_ids):
             'checkpoints': checkpoints, 'cells': len(checkpoints)}
 
 
-def _kernel_session(args, work, seal, revision, stage):
-    session = KernelSession(args, work, seal, revision, stage)
+def _kernel_session(args, work, seal, revision, stage, backend='rdma'):
+    session = KernelSession(args, work, seal, revision, stage, backend)
     session.open()
     return session
+
+
+def _kernel_session_with_fallback(args, work, seal, revision, stage):
+    """Open the RDMA session; a live-route failure falls back to TCP once.
+
+    The RDMA failure is recorded verbatim in `backends.fallback_error`; only
+    then are the reviewed cells rerun on the kernel TCP target.
+    """
+    session = KernelSession(args, work, seal, revision, stage, 'rdma')
+    try:
+        session.open()
+    except BaseException as error:
+        rdma_error = ('rdma session open: ' + type(error).__name__ + ': '
+                      + str(error))
+        _close_session(session, suppress=True)
+        session = KernelSession(args, work, seal, revision, stage, 'tcp')
+        session.open()
+        session.backends['fallback_error'] = rdma_error
+        return session, rdma_error
+    return session, None
+
+
+def _kernel_scope_empty(tag, revision):
+    """Prove no container, port, rxe device or interface of a scope remains."""
+    import rehearse_kv
+    if not tag:
+        return False
+    scope = _kernel_scope(tag, Path('/tmp/no-kernel-work'))
+    names = docker('ps', '-a', '--format', '{{.Names}}', check=False).stdout.split()
+    leftovers = [name for name in names if name in scope.containers()]
+    ports = rehearse_kv.owned_ports(rehearse_kv.NVMET, scope, strict=False)
+    interface = rehearse_kv.interface_present(scope.interface)
+    rxe = Path('/sys/class/infiniband', 'rxreh' + scope.tag[-6:]).exists()
+    if leftovers or ports or interface or rxe:
+        raise RehearsalError('a stopped kernel scope still owns '
+                             + json.dumps({'containers': leftovers,
+                                           'ports': [tuple(row) for row in ports],
+                                           'interface': interface,
+                                           'rxe': rxe},
+                                          sort_keys=True))
+    return True
 
 
 def _close_kernel_session():
@@ -2857,7 +2957,8 @@ def _kernel_stage(args, stage):
         rehearse_kv.require_root_setup(True)
         work, engine, seal, revision = _stage_work(args)
         if stage == 'S4':
-            session = _kernel_session(args, work, seal, revision, 'S4')
+            session, fallback = _kernel_session_with_fallback(
+                args, work, seal, revision, 'S4')
             try:
                 receipts = session.qualify()
             except BaseException:
@@ -2868,12 +2969,11 @@ def _kernel_stage(args, stage):
                     'tiers': ['native', 'synchronous'],
                     'qualification': str(session.work / 'qualification.json'),
                     'cells': [row['cell'] for row in receipts],
-                    'rdma_live_target_gap': (
-                        'nvmet-rdma creates its CM id in init_net; the live '
-                        'NVMe-oF target is the kernel TCP route'),
+                    'backends': session.backends,
                     'teardown': str(session.work / 'teardown.json')}
         if stage == 'S5':
-            session = _kernel_session(args, work, seal, revision, 'S5')
+            session, fallback = _kernel_session_with_fallback(
+                args, work, seal, revision, 'S5')
             _KERNEL_SESSIONS['S5'] = session
             try:
                 progress = session.run_all()

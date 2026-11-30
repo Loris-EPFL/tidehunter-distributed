@@ -2164,7 +2164,7 @@ def load_cells(args, tag):
     return spec, cells
 
 
-def run_qualification(controller, mode, job):
+def run_qualification(controller, mode, job, transport="tcp"):
     """Start all five owners and run a tiny real client through the live route."""
     import analyze
     import campaign
@@ -2234,9 +2234,9 @@ def run_qualification(controller, mode, job):
             raise RehearsalError("qualification client did not complete: "
                                  + json.dumps({"status": summary.get("status"),
                                                "exit": status.get("ExecMainStatus")}))
-        prep = cloud_controller.live_nvme_preparation(controller.config, small["case_id"], "tcp")
+        prep = cloud_controller.live_nvme_preparation(controller.config, small["case_id"], transport)
         identity = options["external_remote_config"]["live_nvme"]
-        expected = {"addresses": prep["addresses"], "transport": "tcp",
+        expected = {"addresses": prep["addresses"], "transport": transport,
                     "service": prep["service"], "host_nqn": identity["host_nqn"],
                     "host_id": identity["host_id"], "identity_scope": "database",
                     "owners": {str(index): {"address": address,

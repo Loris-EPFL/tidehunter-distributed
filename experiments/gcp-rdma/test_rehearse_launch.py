@@ -1093,17 +1093,38 @@ class KernelStageTests(unittest.TestCase):
         self.assertEqual(sorted(order['case_ids']),
                          sorted(job['case_id'] for job in jobs))
         self.assertEqual(len({cell['case_id'] for cell in cells}), len(cells))
-        self.assertTrue(all(cell['backend'] == 'tidehunter_nvme_tcp'
+        self.assertTrue(all(cell['backend'] == 'tidehunter_nvme_rdma'
                             and cell['nvmeof_route'] == 'live' for cell in cells))
         by_id = {job['case_id']: job for job in jobs}
         first = by_id[order['case_ids'][0]]
         self.assertEqual(first.get('cohort'), 'cold_os_cache')
         self.assertEqual(first.get('nvmeof_route'), 'live')
-        # The reviewed campaign is RDMA; the rehearsal executes TCP and says so.
+        # The kernel session runs the reviewed RDMA cells unchanged, and the
+        # evidence names both the requested and the executed backend.
         self.assertEqual(session.backends['reviewed'], ['tidehunter_nvme_rdma'])
+        self.assertEqual(session.backends['executed'], ['tidehunter_nvme_rdma'])
+        self.assertEqual(session.backends['requested'], 'rdma')
+        self.assertTrue(session.backends['rdma_data_path_exercised'])
+        self.assertIsNone(session.backends['substitution'])
+
+    def test_tcp_fallback_names_its_substitution(self):
+        session = rehearse_launch.KernelSession(
+            self.args, self.directory / 'work', self.seal, 'a' * 40, 'S5',
+            backend='tcp')
+        cells, _order = session._cells()
         self.assertEqual(session.backends['executed'], ['tidehunter_nvme_tcp'])
         self.assertFalse(session.backends['rdma_data_path_exercised'])
-        self.assertIn('init_net', session.backends['substitution'])
+        self.assertIn('fallback', session.backends['substitution'])
+        self.assertTrue(all(cell['backend'] == 'tidehunter_nvme_tcp'
+                            for cell in cells))
+
+    def test_kernel_scope_covers_rdma_and_commissioning_ports(self):
+        scope = rehearse_launch._kernel_scope('ks5abc1234r', self.directory)
+        ports = set(scope.ports())
+        self.assertIn((1000, '198.18.0.11', 4420), ports)
+        self.assertIn((1001, '198.18.0.11', 4421), ports)
+        self.assertIn((1008, '198.18.0.15', 4428), ports)
+        self.assertIn((1001, '127.0.0.1', 4421), ports)
 
     def store(self):
         import rehearse_store
