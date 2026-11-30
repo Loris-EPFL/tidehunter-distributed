@@ -276,6 +276,27 @@ class IdleStopTests(unittest.TestCase):
             self.assertFalse(poweroff.driver_process_active(config, proc_root=root))
         self.assertTrue(poweroff.driver_process_active({}))
 
+    def test_a_longer_path_that_contains_the_marker_is_not_a_driver(self):
+        # A guard configured for '/package' must ignore a guest process whose
+        # own package lives under another root and merely ends with the same
+        # trailing components.
+        import os
+        import tempfile
+        config = {'run_id': 'run-x', 'package_root': '/package'}
+        with tempfile.TemporaryDirectory() as root:
+            foreign = os.path.join(root, '20')
+            own = os.path.join(root, '21')
+            for path in (foreign, own):
+                os.mkdir(path)
+            with open(os.path.join(foreign, 'cmdline'), 'wb') as stream:
+                stream.write(b'/usr/bin/python3\0'
+                             b'/mnt/tidehunter/bench-81de95aaa17c4de0/package/source/'
+                             b'experiments/gcp-rdma/gcp_qualify_bootstrap.py\0--guest\0{}')
+            self.assertFalse(poweroff.driver_process_active(config, proc_root=root))
+            with open(os.path.join(own, 'cmdline'), 'wb') as stream:
+                stream.write(b'/usr/bin/python3\0/package/source/run.py\0')
+            self.assertTrue(poweroff.driver_process_active(config, proc_root=root))
+
     def test_the_guard_poweroff_action_is_one_acpi_stop(self):
         with mock.patch('subprocess.run') as run:
             poweroff.poweroff('poweroff_idle')
@@ -311,7 +332,7 @@ class IdleGuardTests(unittest.TestCase):
         os.utime(directory / 'mailbox-state.sqlite3', (modified, modified))
         return root
 
-    def guard(self, state_root):
+    def guard(self, state_root, driver_check=lambda config: False):
         action, clock = [], [0]
         api = mock.Mock()
         api.objects.return_value = self.store
@@ -319,8 +340,19 @@ class IdleGuardTests(unittest.TestCase):
             self.config, host=self.host, api=api, state_root=state_root,
             clock=lambda: clock[0],
             sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
-            poweroff_action=lambda reason: action.append((clock[0], reason)))
+            poweroff_action=lambda reason: action.append((clock[0], reason)),
+            driver_check=driver_check)
         return result, action
+
+    def test_a_coordinator_driver_holds_the_guard_until_the_deadline(self):
+        # The probe is injected, so this test never reads the host process
+        # table and the host's own processes cannot change the outcome.
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(poweroff.gcp_runtime, 'validate_runtime'), \
+                mock.patch.object(poweroff.gcp_runtime, '_deadline', return_value=10000):
+            result, action = self.guard(root, driver_check=lambda config: True)
+        self.assertEqual(result, 'poweroff_deadline')
+        self.assertEqual(action, [(10020, 'poweroff_deadline')])
 
     def test_the_guard_stops_an_idle_coordinator(self):
         with tempfile.TemporaryDirectory() as root, \

@@ -248,9 +248,9 @@ def driver_process_active(config, *, proc_root='/proc'):
     and outlive the mailbox request that started them; if they counted, an
     owner whose driver crashed would never stop. Owners follow the coordinator
     heartbeat instead. The coordinator counts only admitted driver scripts
-    under `<package_root>/source/`; a leftover workload binary does not keep an
-    abandoned fleet up. When the package root is unknown, the guard cannot
-    prove absence and keeps the guest up.
+    whose argument starts with `<package_root>/source/`; a leftover workload
+    binary does not keep an abandoned fleet up. When the package root is
+    unknown, the guard cannot prove absence and keeps the guest up.
     """
     package_root = config.get('package_root')
     if not isinstance(package_root, str) or not package_root:
@@ -273,7 +273,10 @@ def driver_process_active(config, *, proc_root='/proc'):
             if any(argument.endswith(b'/gcp_worker.py')
                    or argument.endswith(b'/gcp_poweroff.py') for argument in arguments):
                 continue
-            if any(marker in argument for argument in arguments):
+            # A driver runs as an argument that starts with the package root.
+            # A longer path that merely contains the marker belongs to another
+            # package, for example a guest root under a different bench prefix.
+            if any(argument.startswith(marker) for argument in arguments):
                 return True
     return False
 
@@ -447,7 +450,7 @@ def _poweroff_marked(config, host, store, reason, action):
 
 def serve_idle(config, *, host=None, api=None, poll_seconds=None, poweroff_action=None,
                clock=time.time, sleep=time.sleep, state_root=STATE_ROOT,
-               mode='campaign'):
+               mode='campaign', driver_check=None):
     """Guest poweroff guard: terminal evidence, idle window, absolute deadline.
 
     This runs as its own process, not inside the mailbox worker. It survives a
@@ -458,9 +461,14 @@ def serve_idle(config, *, host=None, api=None, poll_seconds=None, poweroff_actio
     `gcp_qualify_bootstrap` from the same admitted runtime the worker uses, so
     the full validation below still applies; the mode records that this fleet
     has no campaign terminal receipt and must stop on the idle window.
+
+    `driver_check` is the coordinator driver probe. It defaults to
+    `driver_process_active`; a caller that must not read the host process table
+    injects its own probe.
     """
     if mode not in ('campaign', 'fleet'):
         raise ValueError('invalid idle guard mode')
+    check_driver = driver_process_active if driver_check is None else driver_check
     gcp_runtime.validate_runtime(config)
     host = host or identify(config)
     api = api or gcp_api.GoogleApi(config['project_id'], token_provider=gcp_api.metadata_token)
@@ -498,7 +506,7 @@ def serve_idle(config, *, host=None, api=None, poll_seconds=None, poweroff_actio
             return terminal
         if terminal != 'operator_takeover':
             try:
-                driver = (driver_process_active(config)
+                driver = (check_driver(config)
                           if is_coordinator(config, host) else False)
                 idle = evaluate_idle(config, host, store, active=active, driver=driver,
                                      last_activity=last_activity, now=now)
