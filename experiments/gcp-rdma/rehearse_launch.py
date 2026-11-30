@@ -2786,7 +2786,27 @@ class KernelSession:
         path.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n')
         return receipts
 
+    def _ensure_qualification(self):
+        """The fresh fleet owns its live route proof before cell 1.
+
+        The cloud path admits every live cell through the campaign's live
+        qualification; the local controller mirrors that with
+        `ContainerMode.qualification`. A new block/fleet has none, so it runs
+        the same real qualification the cloud uses (both tiers, RDMA).
+        """
+        proof = getattr(self.mode, 'qualification', None)
+        if isinstance(proof, dict) and proof.get('complete') is True:
+            return proof
+        receipts = self.qualify()
+        proof = receipts[0] if receipts else None
+        if not isinstance(proof, dict) or proof.get('complete') is not True:
+            raise RehearsalError(
+                'the S5 fleet live qualification did not complete')
+        self.mode.qualification = proof
+        return proof
+
     def run_all(self):
+        self._ensure_qualification()
         progress = []
         for cell in self.cells:
             self.kv.run_cell(self.controller, self.mode, cell, progress)

@@ -1158,6 +1158,31 @@ class KernelStageTests(unittest.TestCase):
         self.assertIn((1000, '198.18.0.11', 4420), set(scope.ports()))
         self.assertIn((1008, '198.18.0.15', 4428), set(scope.ports()))
 
+    def test_s5_runs_its_own_qualification_before_cells(self):
+        calls = []
+
+        class FakeMode:
+            qualification = None
+
+        class FakeSession:
+            def __init__(self):
+                self.mode = FakeMode()
+                self.cells = []
+                self.kv = type('KV', (), {
+                    'run_cell': staticmethod(
+                        lambda controller, mode, job, progress: None)})()
+
+            def qualify(self):
+                calls.append('qualify')
+                return [{'complete': True, 'binary_sha256': 'b' * 128}]
+
+        session = FakeSession()
+        proof = rehearse_launch.KernelSession._ensure_qualification(session)
+        self.assertEqual(calls, ['qualify'])
+        self.assertIs(session.mode.qualification, proof)
+        rehearse_launch.KernelSession._ensure_qualification(session)
+        self.assertEqual(calls, ['qualify'])
+
     def test_a_failed_kernel_open_closes_the_half_open_fleet(self):
         events = []
 
