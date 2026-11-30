@@ -153,23 +153,33 @@ def run_unit(argv):
             process = subprocess.Popen(command, cwd=cwd, env=child_env,
                                        stdin=subprocess.DEVNULL, stdout=stdout,
                                        stderr=stderr, start_new_session=True)
+            sampled = _sample(process.pid)
             _write({'name': name, 'properties': properties, 'argv': command,
                     'pid': process.pid, 'started': time.time(), 'active': True,
-                    'exit': None, 'finished': None})
+                    'exit': None, 'finished': None, 'sampled': sampled})
             os.write(write_fd, b'1')
             os.close(write_fd)
-            try:
-                code = process.wait(timeout=seconds if seconds > 0 else None)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                code = process.wait()
+            deadline = time.monotonic() + seconds if seconds > 0 else None
+            while True:
+                latest = _sample(process.pid)
+                if latest is not None:
+                    sampled = latest
+                code = process.poll()
+                if code is not None:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    code = process.wait()
+                    break
+                time.sleep(0.2)
             final = _read(name) or {'name': name, 'properties': properties,
                                     'argv': command, 'pid': process.pid,
                                     'started': time.time()}
-            final.update(active=False, exit=code, finished=time.time())
+            final.update(active=False, exit=code, finished=time.time(),
+                         sampled=sampled)
             _write(final)
         finally:
             os._exit(0)
@@ -193,6 +203,26 @@ def run_unit(argv):
                 return int(code) if isinstance(code, int) else 1
             time.sleep(0.05)
     return 0
+
+
+def _sample(pid):
+    """Snapshot the live process counters; the last one survives its exit."""
+    try:
+        stat = Path('/proc', str(pid), 'stat').read_text().split()
+        ticks = int(stat[13]) + int(stat[14])
+        hz = os.sysconf('SC_CLK_TCK')
+        io = dict(line.split(': ', 1) for line in
+                  Path('/proc', str(pid), 'io').read_text().splitlines())
+        status = dict(line.split(':', 1) for line in
+                      Path('/proc', str(pid), 'status').read_text().splitlines()
+                      if ':' in line)
+        return {'monotonic_ns': time.monotonic_ns(),
+                'usage_usec': int(ticks * 1000000 / hz),
+                'read_bytes': int(io['read_bytes']),
+                'write_bytes': int(io['write_bytes']),
+                'vmhwm_kb': int(status['VmHWM'].split()[0])}
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
 
 
 def _accounting(record):

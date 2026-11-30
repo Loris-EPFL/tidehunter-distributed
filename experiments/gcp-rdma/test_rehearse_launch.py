@@ -291,6 +291,28 @@ class SystemdShimTests(unittest.TestCase):
         values = self.show('probe', 'ActiveState,SubState')
         self.assertEqual(values['ActiveState'], 'inactive')
 
+    def test_finished_unit_keeps_its_last_counters(self):
+        result = subprocess.run(
+            [str(self.directory / 'systemd-run'), '--unit=sampled',
+             '--', '/bin/sh', '-c', 'sleep 0.3'],
+            text=True, capture_output=True, env=self.environment, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 5
+        record = None
+        while time.monotonic() < deadline:
+            path = self.directory / 'state' / 'sampled.json'
+            if path.is_file():
+                record = json.loads(path.read_text())
+                if record.get('active') is False:
+                    break
+            time.sleep(0.05)
+        self.assertIsNotNone(record)
+        sample = record.get('sampled')
+        self.assertIsInstance(sample, dict)
+        for key in ('monotonic_ns', 'usage_usec', 'read_bytes',
+                    'write_bytes', 'vmhwm_kb'):
+            self.assertIn(key, sample)
+
     def test_journalctl_serves_the_unit_output(self):
         result = subprocess.run(
             [str(self.directory / 'systemd-run'), '--unit=logged',

@@ -2101,6 +2101,18 @@ def _bind_native_receipt(n1, work, store):
             'sha256': hashlib.sha256(raw).hexdigest()}
 
 
+DISK_FLOOR_BYTES = 100_500_000_000
+
+
+def require_disk(path, floor=DISK_FLOOR_BYTES):
+    """Refuse a writing stage while the filesystem is below the disk floor."""
+    free = shutil.disk_usage(path).free
+    if free < floor:
+        raise RehearsalError('disk guard: %d bytes free under %s, floor %d'
+                             % (free, path, floor))
+    return free
+
+
 def native_quick_check(seal, spec, jobs, work, revision):
     """Risk-first lab check of the three first cells before the real campaign.
 
@@ -2175,6 +2187,7 @@ def stage_n2(args, work, engine, seal, revision):
     n1 = _stage_outputs(work, 'N1')
     if not n1:
         raise RehearsalError('N2 needs a passed N1 receipt')
+    require_disk(work)
     seal_dir = Path(seal)
     receipt = json.loads((seal_dir / 'package-receipt.json').read_text())
     package_root = seal_dir / 'campaigns' / 'native-twin' / 'package-root'
