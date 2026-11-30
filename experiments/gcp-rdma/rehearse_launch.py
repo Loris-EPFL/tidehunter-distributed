@@ -1595,7 +1595,16 @@ def stage_s2(args, work, engine, seal, revision):
                                for p in plans for i in (0, 1)],
               'rdma_live_target_gap': ('nvmet-rdma creates its CM id in init_net; '
                                        'live NVMe-oF RDMA target was not rehearsed '
-                                       'locally, TCP live proof used')}
+                                       'locally, TCP live proof used'),
+              'backend_libfabric_gap': (
+                  'the five-owner cells run backend tidehunter_nvme_rdma: the '
+                  'kernel NVMe-oF RDMA data path with TCP control, not the OFI '
+                  'verbs backend (tidehunter_verbs_native). The sealed CI '
+                  'libfabric has no verbs provider (built --enable-only '
+                  '--enable-tcp --enable-rxm); it is used only by the fi_info '
+                  'image probe, which records -61 FI_ENODATA and the debug '
+                  'reason in its substitutions. The cloud probe uses the '
+                  "image's verbs-enabled libfabric (launch #2 passed on irdma).")}
     path = work / 'S2' / 'pair-receipt.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
@@ -2793,9 +2802,22 @@ def _close_kernel_session():
             traceback.print_exc()
 
 
+def _close_session(session, *, suppress=False):
+    try:
+        return session.close()
+    except BaseException:
+        if not suppress:
+            raise
+        traceback.print_exc()
+        return None
+
+
 def _kernel_stage(args, stage):
     import rehearse_kv
-    lock = rehearse_kv.acquire_global_lock(DRIVER_WORK)
+    lock = getattr(args, '_kernel_lock', None)
+    owned = lock is None
+    if owned:
+        lock = rehearse_kv.acquire_global_lock(DRIVER_WORK)
     try:
         rehearse_kv.require_root_setup(True)
         work, engine, seal, revision = _stage_work(args)
@@ -2803,8 +2825,10 @@ def _kernel_stage(args, stage):
             session = _kernel_session(args, work, seal, revision, 'S4')
             try:
                 receipts = session.qualify()
-            finally:
-                session.close()
+            except BaseException:
+                _close_session(session, suppress=True)
+                raise
+            _close_session(session)
             return {'scope': session.tag, 'owners': 5,
                     'tiers': ['native', 'synchronous'],
                     'qualification': str(session.work / 'qualification.json'),
@@ -2816,7 +2840,12 @@ def _kernel_stage(args, stage):
         if stage == 'S5':
             session = _kernel_session(args, work, seal, revision, 'S5')
             _KERNEL_SESSIONS['S5'] = session
-            progress = session.run_all()
+            try:
+                progress = session.run_all()
+            except BaseException:
+                _KERNEL_SESSIONS.pop('S5', None)
+                _close_session(session, suppress=True)
+                raise
             return {'scope': session.tag, 'cells': len(progress),
                     'order': [row['case_id'] for row in progress],
                     'store': str(session.store_dir),
@@ -2825,7 +2854,12 @@ def _kernel_stage(args, stage):
         if stage == 'S6':
             session = _KERNEL_SESSIONS.get('S5')
             if session is not None:
-                document = session.finish()
+                try:
+                    document = session.finish()
+                except BaseException:
+                    _KERNEL_SESSIONS.pop('S5', None)
+                    _close_session(session, suppress=True)
+                    raise
                 _KERNEL_SESSIONS.pop('S5', None)
                 return {'scope': session.tag, 'cells': document['cells'],
                         'export': document['controller_archive'],
@@ -2849,26 +2883,8 @@ def _kernel_stage(args, stage):
                                                        revision)}
         raise RehearsalError('unknown kernel stage: ' + stage)
     finally:
-        rehearse_kv.release_global_lock(lock)
-
-
-def _kernel_scope_empty(tag, revision):
-    """Prove no container, port or interface of a stopped kernel scope remains."""
-    import rehearse_kv
-    if not tag:
-        return False
-    scope = rehearse_kv.scope_for(tag, Path('/tmp/no-kernel-work'))
-    names = docker('ps', '-a', '--format', '{{.Names}}', check=False).stdout.split()
-    leftovers = [name for name in names if name in scope.containers()]
-    ports = rehearse_kv.owned_ports(rehearse_kv.NVMET, scope, strict=False)
-    interface = rehearse_kv.interface_present(scope.interface)
-    if leftovers or ports or interface:
-        raise RehearsalError('a stopped kernel scope still owns '
-                             + json.dumps({'containers': leftovers,
-                                           'ports': list(ports),
-                                           'interface': interface},
-                                          sort_keys=True))
-    return True
+        if owned:
+            rehearse_kv.release_global_lock(lock)
 
 
 def _kernel_driver_argv(*, image, engine, work, seal, tag, inner, git_dirs):
@@ -2897,8 +2913,7 @@ def _kernel_driver_argv(*, image, engine, work, seal, tag, inner, git_dirs):
             '-e', 'GIT_OPTIONAL_LOCKS=0',
             '-v', '/var/run/docker.sock:/var/run/docker.sock',
             *mounts, image,
-            '/opt/tidehunter-python/bin/python3',
-            str(HERE / 'rehearse_launch.py'), *inner]
+            '/opt/tidehunter-python/bin/python3', *inner]
 
 
 def _kernel_driver(args, work, engine, seal, revision, first, last):
@@ -2943,7 +2958,17 @@ def staged(args):
     stages = rehearse_stages.selected(args)
     kernel = [stage for stage in stages
               if stage in rehearse_stages.KERNEL_STAGES]
-    if getattr(args, 'inside_driver', False) or not kernel:
+    if args.dry_run or getattr(args, 'inside_driver', False) or not kernel:
+        if getattr(args, 'inside_driver', False) and kernel:
+            # S4-S6 share one machine-wide kernel lock and one live fleet.
+            import rehearse_kv
+            args._kernel_lock = rehearse_kv.acquire_global_lock(DRIVER_WORK)
+            try:
+                return rehearse_stages.run(args, inputs=inputs,
+                                           handlers=handlers, stages=stages)
+            finally:
+                _close_kernel_session()
+                rehearse_kv.release_global_lock(args._kernel_lock)
         try:
             return rehearse_stages.run(args, inputs=inputs,
                                        handlers=handlers, stages=stages)
