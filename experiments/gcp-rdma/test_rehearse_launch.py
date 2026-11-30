@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import subprocess
 import sys
@@ -273,6 +274,10 @@ class SystemdShimTests(unittest.TestCase):
         return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
 
     def test_transient_unit_observes_exit_and_nofile(self):
+        # The campaign proves 524288. A host hard limit below it must fail the
+        # unit instead of silently lowering the limit.
+        _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        allows_production_limit = hard == resource.RLIM_INFINITY or hard >= 524288
         result = subprocess.run(
             [str(self.directory / 'systemd-run'), '--unit=probe',
              '--property=RemainAfterExit=yes', '--property=LimitNOFILE=524288',
@@ -281,14 +286,25 @@ class SystemdShimTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         deadline = time.monotonic() + 5
         while True:
-            values = self.show('probe', 'ActiveState,SubState,MainPID,LimitNOFILE')
-            if values['SubState'] == 'exited' or time.monotonic() > deadline:
+            values = self.show(
+                'probe',
+                'ActiveState,SubState,MainPID,LimitNOFILE,Result,RehearsalFailure')
+            if (values['ActiveState'] != 'active'
+                    or values['SubState'] == 'exited'
+                    or time.monotonic() > deadline):
                 break
             time.sleep(0.05)
-        self.assertEqual(values['ActiveState'], 'active')
-        self.assertEqual(values['SubState'], 'exited')
-        self.assertEqual(values['MainPID'], '0')
-        self.assertEqual(values['LimitNOFILE'], '524288')
+        if allows_production_limit:
+            self.assertEqual(values['ActiveState'], 'active')
+            self.assertEqual(values['SubState'], 'exited')
+            self.assertEqual(values['MainPID'], '0')
+            self.assertEqual(values['LimitNOFILE'], '524288')
+        else:
+            self.assertEqual(values['ActiveState'], 'failed')
+            self.assertEqual(values['SubState'], 'failed')
+            self.assertEqual(values['Result'], 'resources')
+            self.assertIn('LimitNOFILE=524288 exceeds the hard limit',
+                          values['RehearsalFailure'])
         subprocess.run([str(self.directory / 'systemctl'), 'stop', 'probe'],
                        env=self.environment, timeout=10, check=True)
         values = self.show('probe', 'ActiveState,SubState')
@@ -742,6 +758,13 @@ class NativeStageTests(unittest.TestCase):
         import manual_campaign
         self.spec = manual_campaign.native_twin_spec()
         self.jobs = manual_campaign._reviewed_jobs(self.spec)
+        # Unit tests must not read the host nvmet module identity.
+        nvmet = mock.patch.object(
+            rehearse_launch, 'local_nvmet',
+            return_value={'nvmet_srcversion': 'REHEARSALTEST',
+                          'nvmet_build_id': '0' * 40})
+        nvmet.start()
+        self.addCleanup(nvmet.stop)
 
     def test_native_risk_order_puts_64k_write_and_cold_os_first(self):
         ordered = rehearse_launch.native_cell_order(self.jobs)
