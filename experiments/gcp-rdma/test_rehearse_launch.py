@@ -1206,10 +1206,12 @@ class KernelStageTests(unittest.TestCase):
 
         session = FakeSession()
         session._ensure_qualification = lambda: None
-        session._record_monitoring_gap = lambda: (
-            rehearse_launch.KernelSession._record_monitoring_gap(session))
+        session._declare_monitoring_gap = lambda: (
+            rehearse_launch.KernelSession._declare_monitoring_gap(session))
         rehearse_launch.KernelSession.run_all(session)
-        self.assertTrue(session.controller.monitoring_attempted)
+        # Monitoring must stay unattempted: an attempt would enable the real
+        # select/export/stop calls without a collector.
+        self.assertFalse(session.controller.monitoring_attempted)
         self.assertEqual(session.controller.monitoring_events[0]['rehearsal_gap'],
                          'container_monitoring: test')
 
@@ -1358,6 +1360,51 @@ class KernelStageTests(unittest.TestCase):
         import rehearse_store
         return rehearse_store.Store(self.directory / 'store', 'bucket')
 
+    def _export_store(self, *, status, observability, error=None):
+        import io
+        import tarfile
+        import rehearse_store
+        store = rehearse_store.Store(self.directory / 'gap-store', 'bucket')
+        prefix = 'reh-test'
+        case = 'case-a'
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+            raw = json.dumps(observability).encode()
+            info = tarfile.TarInfo('observability/receipt.json')
+            info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+        data = archive.getvalue()
+        head = store.put(prefix + '/results/controller.tar.gz', data)
+        store.put(prefix + '/results/receipt.json', json.dumps({
+            'status': status, 'error': error, 'bytes': len(data),
+            'monitoring_complete': False,
+            'sha256': head['metadata']['sha256']}).encode())
+        store.put(prefix + '/results/controller-inventory.json', json.dumps(
+            {'matrix.json': {'bytes': 1, 'sha256': 'a' * 64}}).encode())
+        key = prefix + '/results/case-checkpoints/' + case + '.tar.gz'
+        row = store.put(key, b'checkpoint')
+        store.put(key.removesuffix('.tar.gz') + '.json', json.dumps({
+            'case_id': case, 'status': 'completed',
+            'archive': {'key': key, 'bytes': 10,
+                        'sha256': row['metadata']['sha256']}}).encode())
+        return store, prefix, [case]
+
+    def test_verify_kernel_export_accepts_the_declared_monitoring_gap(self):
+        store, prefix, cases = self._export_store(
+            status='incomplete',
+            observability={'attempted': False, 'complete': False})
+        document = rehearse_launch.verify_kernel_export(store, prefix, cases)
+        self.assertEqual(document['status'], 'incomplete')
+        self.assertIn('container_monitoring', document['monitoring_gap'])
+        self.assertEqual(document['cells'], 1)
+
+    def test_verify_kernel_export_refuses_an_attempted_monitoring_gap(self):
+        store, prefix, cases = self._export_store(
+            status='incomplete',
+            observability={'attempted': True, 'complete': False})
+        with self.assertRaises(rehearse_launch.RehearsalError):
+            rehearse_launch.verify_kernel_export(store, prefix, cases)
+
     def test_verify_kernel_export_binds_every_checkpoint(self):
         store = self.store()
         prefix = 'reh-test'
@@ -1373,7 +1420,7 @@ class KernelStageTests(unittest.TestCase):
             key = prefix + '/results/case-checkpoints/' + case + '.tar.gz'
             data = ('checkpoint-' + case).encode()
             row = store.put(key, data)
-            store.put(key + '.json', json.dumps({
+            store.put(key.removesuffix('.tar.gz') + '.json', json.dumps({
                 'case_id': case, 'status': 'completed',
                 'archive': {'key': key, 'bytes': len(data),
                             'sha256': row['metadata']['sha256']}}).encode())
@@ -1393,7 +1440,7 @@ class KernelStageTests(unittest.TestCase):
         store.put(prefix + '/results/controller-inventory.json', b'[]')
         key = prefix + '/results/case-checkpoints/' + case + '.tar.gz'
         store.put(key, b'data')
-        store.put(key + '.json', json.dumps({
+        store.put(key.removesuffix('.tar.gz') + '.json', json.dumps({
             'case_id': case, 'status': 'completed',
             'archive': {'key': key, 'bytes': 4, 'sha256': '0' * 64}}).encode())
         with self.assertRaises(rehearse_launch.RehearsalError):
