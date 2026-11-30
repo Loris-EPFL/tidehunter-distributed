@@ -500,6 +500,11 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
                 Some(4421 + 2 * partition)
             );
         }
+        // The automatic lane count is per owner, so the 16-owner colocated
+        // shape would outgrow the reviewed 8 GiB declaration on a wide
+        // coordinator. Pin it: this loop proves the colocated owner identities
+        // and port bases, not lane sizing.
+        config["read_lanes"] = serde_json::json!(2);
         for count in [1, 2, 4, 16] {
             config["addresses"] = serde_json::json!(
                 (0..count)
