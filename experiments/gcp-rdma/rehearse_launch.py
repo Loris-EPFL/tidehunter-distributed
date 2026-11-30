@@ -2890,6 +2890,19 @@ def _kernel_stage(args, stage):
 LIGHT_STAGES = frozenset({'S2', 'S3'})
 
 
+def _acquire_staged_lock(timeout=600):
+    """Wait a bounded time for the machine-wide rehearsal lock."""
+    import rehearse_kv
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return rehearse_kv.acquire_global_lock(DRIVER_WORK)
+        except rehearse_kv.RehearsalError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(5)
+
+
 def _staged_driver_argv(*, image, engine, work, seal, tag, inner, git_dirs,
                         kernel):
     """The privileged container that hosts an unprivileged-host stage block."""
@@ -2972,11 +2985,13 @@ def staged(args):
     stages = rehearse_stages.selected(args)
     kernel = [stage for stage in stages
               if stage in rehearse_stages.KERNEL_STAGES]
+    privileged = bool(kernel) or any(stage in LIGHT_STAGES for stage in stages)
     if args.dry_run or getattr(args, 'inside_driver', False):
-        if getattr(args, 'inside_driver', False) and kernel:
-            # S4-S6 share one machine-wide kernel lock and one live fleet.
+        if getattr(args, 'inside_driver', False) and privileged:
+            # S2/S3 run real live NVMe-oF targets and S4-S6 one live fleet:
+            # every nvmet object's whole life is under the machine-wide lock.
             import rehearse_kv
-            args._kernel_lock = rehearse_kv.acquire_global_lock(DRIVER_WORK)
+            args._kernel_lock = _acquire_staged_lock()
             try:
                 return rehearse_stages.run(args, inputs=inputs,
                                            handlers=handlers, stages=stages)
