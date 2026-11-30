@@ -1,10 +1,15 @@
-"""N3 must bind the terminal export to the package SOURCE digest.
+"""N3 must verify the terminal export with the controller's real provenance.
 
 The controller receipt and every case-checkpoint manifest carry
 ``source_sha256``, which manual_campaign._terminal_export requires to equal the
 campaign's ``state['source_sha256']`` -- the seal's package source digest. The
 seal's ``manifest_sha256`` is a different digest, so the old N3 comparison
 rejected a perfectly complete export.
+
+The stopped store also keeps the receipt's string generation beside an integer
+index generation, and the controller writes a path -> {bytes, sha256}
+inventory and checkpoint archives keyed by ``bytes``. N3 must bind those
+production shapes rather than its own older ones.
 """
 import hashlib
 import json
@@ -22,6 +27,7 @@ RUN = 'bench-0123456789abcdef'
 SOURCE = 'a' * 64
 MANIFEST = 'b' * 64
 CASE_IDS = ['case-%02d' % index for index in range(68)]
+PREFIX = RUN + '/results/'
 
 
 def _digest(data):
@@ -29,6 +35,8 @@ def _digest(data):
 
 
 class _Store:
+    """A stopped rehearsal store: integer index generations, hash blobs."""
+
     def __init__(self, root):
         self.root = Path(root)
         (self.root / 'objects').mkdir(parents=True)
@@ -39,7 +47,7 @@ class _Store:
         self.generation += 1
         sha = _digest(data)
         (self.root / 'objects' / sha).write_bytes(data)
-        self.objects[key] = {'generation': str(self.generation),
+        self.objects[key] = {'generation': self.generation,
                              'size': len(data), 'sha256': sha}
         return self.objects[key]
 
@@ -48,32 +56,39 @@ class _Store:
             json.dumps({'objects': self.objects}, sort_keys=True))
 
 
-def _fixture(tmp, *, receipt_source=SOURCE, checkpoint_source=SOURCE):
+def _fixture(tmp, *, receipt_source=SOURCE, checkpoint_source=SOURCE,
+             inventory_shape='dict', inventory_generation=None):
     store_dir = Path(tmp) / 'store'
     store = _Store(store_dir / BUCKET)
-    prefix = RUN + '/results/'
-    inventory = [{'case_id': case} for case in CASE_IDS]
+    if inventory_shape == 'dict':
+        inventory = {case + '/measurement.json':
+                     {'bytes': 1, 'sha256': _digest(case.encode())}
+                     for case in CASE_IDS}
+    else:
+        inventory = [{'case_id': case} for case in CASE_IDS]
     inventory_raw = json.dumps(inventory, sort_keys=True).encode()
-    inventory_row = store.put(prefix + 'controller-inventory.json', inventory_raw)
+    inventory_row = store.put(PREFIX + 'controller-inventory.json', inventory_raw)
     archive_raw = b'controller-archive' * 1024
-    archive_row = store.put(prefix + 'controller.tar.gz', archive_raw)
+    archive_row = store.put(PREFIX + 'controller.tar.gz', archive_raw)
     receipt = {'schema_version': 2, 'status': 'completed',
                'source_sha256': receipt_source,
                'sha256': archive_row['sha256'], 'bytes': archive_row['size'],
-               'inventory': {'key': prefix + 'controller-inventory.json',
-                             'generation': inventory_row['generation'],
-                             'size': inventory_row['size'],
+               'inventory': {'key': PREFIX + 'controller-inventory.json',
+                             'generation': str(inventory_generation
+                                               or inventory_row['generation']),
+                             'bytes': inventory_row['size'],
                              'sha256': inventory_row['sha256']}}
-    store.put(prefix + 'receipt.json', json.dumps(receipt, sort_keys=True).encode())
+    store.put(PREFIX + 'receipt.json', json.dumps(receipt, sort_keys=True).encode())
     for case in CASE_IDS:
-        entry_raw = ('checkpoint-' + case).encode()
-        entry_row = store.put(prefix + 'case-checkpoints/' + case + '.tar.gz',
-                              entry_raw)
-        manifest = {'case_id': case, 'status': 'completed',
+        key = PREFIX + 'case-checkpoints/' + case + '.tar.gz'
+        entry_row = store.put(key, ('checkpoint-' + case).encode())
+        manifest = {'schema_version': 1, 'case_id': case, 'status': 'completed',
                     'source_sha256': checkpoint_source,
-                    'archive': {'sha256': entry_row['sha256'],
-                                'size': entry_row['size']}}
-        store.put(prefix + 'case-checkpoints/' + case + '.json',
+                    'archive': {'key': key,
+                                'generation': str(entry_row['generation']),
+                                'bytes': entry_row['size'],
+                                'sha256': entry_row['sha256']}}
+        store.put(PREFIX + 'case-checkpoints/' + case + '.json',
                   json.dumps(manifest, sort_keys=True).encode())
     store.write_index()
 
@@ -88,7 +103,7 @@ def _fixture(tmp, *, receipt_source=SOURCE, checkpoint_source=SOURCE):
     (work / 'stage-receipts.json').write_text(json.dumps({
         'N1': {'status': 'passed', 'inputs_digest': '0' * 64,
                'outputs': {'package_manifest': MANIFEST,
-                           'guest_names': ['bench-0123456789abcdef-0']}},
+                           'guest_names': [RUN + '-0']}},
         'N2': {'status': 'passed', 'inputs_digest': '1' * 64,
                'outputs': {'complete': True, 'cells': 68, 'run_id': RUN,
                            'store': str(store_dir),
@@ -107,13 +122,15 @@ class _Teardown:
                 'guest_names': self.guest_names}
 
 
+HERE_ENGINE = Path(__file__).resolve().parents[2]
+
+
 class N3ExportProvenanceTest(unittest.TestCase):
     def _run(self, tmp, **fixture):
         work, seal = _fixture(tmp, **fixture)
-        spec = {}
         jobs = [{'case_id': case} for case in CASE_IDS]
         with mock.patch.object(manual_campaign, 'native_twin_spec',
-                               return_value=spec), \
+                               return_value={}), \
              mock.patch.object(manual_campaign, '_reviewed_jobs',
                                return_value=jobs), \
              mock.patch.object(rehearse_pairs, 'assert_native_no_nvmet',
@@ -142,6 +159,20 @@ class N3ExportProvenanceTest(unittest.TestCase):
                     'case checkpoint manifest mismatch'):
                 self._run(tmp, checkpoint_source=MANIFEST)
 
+    def test_rejects_an_inventory_bound_to_another_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(
+                    rehearse_launch.RehearsalError,
+                    'not the receipt-bound inventory'):
+                self._run(tmp, inventory_generation=999)
+
+    def test_rejects_an_inventory_of_another_shape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(
+                    rehearse_launch.RehearsalError,
+                    'not the receipt-bound inventory'):
+                self._run(tmp, inventory_shape='list')
+
     def test_review_records_the_sealed_source_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._run(tmp)
@@ -151,8 +182,6 @@ class N3ExportProvenanceTest(unittest.TestCase):
         self.assertEqual(review['package_manifest'], MANIFEST)
         self.assertEqual(review['package_source_sha256'], SOURCE)
 
-
-HERE_ENGINE = Path(__file__).resolve().parents[2]
 
 if __name__ == '__main__':
     unittest.main()

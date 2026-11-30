@@ -2437,12 +2437,21 @@ def stage_n3(args, work, engine, seal, revision):
         raise RehearsalError('the terminal controller receipt is not a completed export')
     inventory_row, inventory_raw = pinned(prefix + 'controller-inventory.json')
     inventory = json.loads(inventory_raw)
-    if (not isinstance(inventory, list)
-            or receipt['inventory'].get('generation') != inventory_row['generation']
+    # The controller writes a path -> {bytes, sha256} map; the receipt keeps a
+    # string generation while the stopped store's index keeps an integer.
+    if (not isinstance(inventory, dict) or not inventory
+            or not all(isinstance(entry, dict)
+                       and type(entry.get('bytes')) is int
+                       and isinstance(entry.get('sha256'), str)
+                       and re.fullmatch(r'[0-9a-f]{64}', entry['sha256'])
+                       for entry in inventory.values())
+            or str(receipt['inventory'].get('generation'))
+            != str(inventory_row['generation'])
             or receipt['inventory'].get('sha256') != inventory_row['sha256']):
         raise RehearsalError('the terminal inventory is not the receipt-bound inventory')
     archive_row, archive_raw = pinned(prefix + 'controller.tar.gz')
     if (len(archive_raw) != archive_row['size']
+            or receipt.get('bytes') != archive_row['size']
             or receipt.get('sha256') != archive_row['sha256']):
         raise RehearsalError('the terminal controller archive differs from its receipt')
     checkpoints = sorted(key for key in objects
@@ -2458,8 +2467,10 @@ def stage_n3(args, work, engine, seal, revision):
         manifest_key = key.removesuffix('.tar.gz') + '.json'
         manifest_row, manifest_raw = pinned(manifest_key)
         document = json.loads(manifest_raw)
-        if (document.get('archive', {}).get('sha256') != row['sha256']
-                or document.get('archive', {}).get('size') != row['size']
+        archive = document.get('archive') or {}
+        if (archive.get('key') != key
+                or archive.get('sha256') != row['sha256']
+                or archive.get('bytes') != row['size']
                 or document.get('status') != 'completed'
                 or document.get('source_sha256') != sealed_source):
             raise RehearsalError('case checkpoint manifest mismatch: ' + key)
