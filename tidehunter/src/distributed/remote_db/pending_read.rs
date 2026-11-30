@@ -10,7 +10,7 @@
 //! immutable position; no index pin, cut or reference descriptor crosses it.
 use super::*;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::tcp::live_read::InlineFlight;
+use crate::distributed::tcp::live_read::{ControlTurn, InlineFlight};
 use smallvec::SmallVec;
 use std::hash::BuildHasher;
 use std::sync::Weak;
@@ -1143,6 +1143,11 @@ struct Lane {
     outstanding: Arc<AtomicUsize>,
     scheduling: Arc<LaneScheduling>,
     driver: Arc<Mutex<ReactorLane>>,
+    /// Long driver holds of this lane (worker close or drain, inline leader
+    /// eviction). Read by a caller outside the lane before it waits on the
+    /// driver; shared with the lane's cache so an inline leader publishes its
+    /// eviction too.
+    control_turn: ControlTurn,
 }
 // Live processing takes `driver` before `client`. Callers try both locks;
 // the live endpoint actor uses neither, so one inline I/O cannot stall it.
@@ -1829,6 +1834,7 @@ impl ReadService {
                 "read flight metadata exceeds the pending read byte budget",
             ));
         }
+        let read_lanes = config.effective_read_lanes();
         let state = Arc::new(State {
             failed: AtomicBool::new(false),
             first_failure,
@@ -1887,7 +1893,7 @@ impl ReadService {
             #[cfg(test)]
             completion_pause: Mutex::new(None),
             #[cfg(test)]
-            reactor_pause: (0..owners)
+            reactor_pause: (0..owners * read_lanes)
                 .map(|_| Mutex::new(None))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
@@ -1911,7 +1917,6 @@ impl ReadService {
             test_inline_reads: std::sync::atomic::AtomicU8::new(0),
         };
         let mut clients = clients.into_iter();
-        let read_lanes = config.effective_read_lanes();
         let mut lanes_by_owner = Vec::with_capacity(owners);
         let mut reactors = Vec::with_capacity(owners);
         for node in 0..owners {
@@ -1924,8 +1929,10 @@ impl ReadService {
                 let client = Arc::new(Mutex::new(client));
                 let index = base + lanes.len();
                 let scheduling = Arc::new(LaneScheduling::new());
+                let control_turn = ControlTurn::default();
                 let mut live_cache = super::super::tcp::live_read::LiveReadCache::default();
                 live_cache.set_lane_context(counters, io_timeout, pool, connect_timeout_ms);
+                live_cache.set_control_turn(control_turn.clone());
                 let driver = Arc::new(Mutex::new(ReactorLane {
                     #[cfg(test)]
                     node,
@@ -1937,6 +1944,7 @@ impl ReadService {
                     outstanding: Arc::new(AtomicUsize::new(0)),
                     scheduling,
                     driver,
+                    control_turn,
                 };
                 lanes.push(lane);
             }

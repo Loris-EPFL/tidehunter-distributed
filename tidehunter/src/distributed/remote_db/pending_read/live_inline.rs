@@ -50,17 +50,42 @@ impl ReadService {
         (held, BenchHeldCompletion(Some(release)))
     }
 
-    /// Park outside the driver lock before installing a cached fixture grant.
+    /// Park one lane's worker outside the driver lock before installing a
+    /// cached fixture grant. `lane` is the lane's global index
+    /// (`owner * read_lanes + lane`), so 0 is the first lane of the first
+    /// owner.
     pub(in crate::distributed::remote_db) fn bench_park_live_lane(
         &self,
-        node: usize,
+        lane: usize,
     ) -> BenchIdleLiveLane {
         let (entered, waiting) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::sync_channel(1);
         let parked = BenchIdleLiveLane(release);
-        *self.state.reactor_pause[node].lock() = Some((entered, resume));
+        *self.state.reactor_pause[lane].lock() = Some((entered, resume));
         waiting.recv_timeout(self.timeout).unwrap();
         parked
+    }
+
+    /// Pause the next control turn of one lane after it publishes its hold.
+    /// Returns the notice it sends and the release handle.
+    pub(in crate::distributed::remote_db) fn bench_pause_control_turn(
+        &self,
+        node: usize,
+        lane: usize,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let lanes = self.lanes[node].read();
+        lanes[lane].control_turn.pause()
+    }
+
+    /// Whether one lane has published a control turn (it is inside, or about
+    /// to take its driver for, a close, a drain or an eviction).
+    pub(in crate::distributed::remote_db) fn bench_control_turn_held(
+        &self,
+        node: usize,
+        lane: usize,
+    ) -> bool {
+        let lanes = self.lanes[node].read();
+        lanes[lane].control_turn.held()
     }
 
     pub(in crate::distributed::remote_db) fn bench_install_owner_local(
@@ -109,8 +134,26 @@ impl ReadService {
         node: &crate::distributed::tcp::StorageNode,
         position: VersionPosition,
     ) -> bool {
+        self.bench_install_owner_local_leased_on(
+            node,
+            0,
+            position,
+            crate::distributed::tcp::live_read::tests::OWNER_LOCAL_PIN,
+        )
+    }
+
+    /// [`Self::bench_install_owner_local_leased`] on one lane of owner 0, with
+    /// an explicit owner pin token: the inventory keeps one pin per token, so
+    /// two lanes of one owner need two. The lane must be parked.
+    pub(in crate::distributed::remote_db) fn bench_install_owner_local_leased_on(
+        &self,
+        node: &crate::distributed::tcp::StorageNode,
+        lane: usize,
+        position: VersionPosition,
+        token: [u8; 16],
+    ) -> bool {
         let lanes = self.lanes[0].read();
-        let lane = &lanes[0];
+        let lane = &lanes[lane];
         let mut driver = lane.driver.lock();
         let client = lane.client.lock();
         let cache = driver
@@ -118,7 +161,7 @@ impl ReadService {
             .as_mut()
             .expect("the parked lane owns its cache");
         crate::distributed::tcp::live_read::tests::install_owner_local_leased(
-            cache, &client, node, position,
+            cache, &client, node, position, token,
         )
     }
 
@@ -276,6 +319,23 @@ impl ReadService {
             return Err(LocalDbError::new(BYTE_BUDGET));
         }
         let fallback = |counter, reason| self.live_inline_fallback(node, counter, reason, trace);
+        // A lane in a control turn can keep its driver for the controller
+        // teardown bound. Decline before touching the owner registry when no
+        // lane of this owner is free: a caller that waited there would hold a
+        // lock every other read of the owner needs, for the whole hold.
+        let Some(lanes) = self.lanes.get(node) else {
+            return Err(LocalDbError::new("read reactor stopped"));
+        };
+        {
+            // Acquire: pair with the Release store of the holder's guard.
+            let lanes = lanes.read();
+            if !lanes.is_empty() && lanes.iter().all(|lane| lane.control_turn.held()) {
+                return fallback(
+                    |d| &d.live_inline_fallback_busy,
+                    "live_inline_fallback_busy",
+                );
+            }
+        }
         let Some(registry) = self.state.flights.get(node) else {
             return Err(LocalDbError::new("read reactor stopped"));
         };
@@ -328,6 +388,12 @@ impl ReadService {
             let mut selected = None;
             for offset in 0..lanes.len() {
                 let lane = &lanes[next.wrapping_add(offset) % lanes.len()];
+                // A lane in a control turn would block this caller on a driver
+                // its hold can keep for the whole teardown bound: try the next
+                // lane. Acquire, as in the pre-registry check.
+                if lane.control_turn.held() {
+                    continue;
+                }
                 // One atomic admission: no lane-worker request is admitted
                 // while an inline flight runs, and no inline flight is
                 // admitted past `limit`.
@@ -376,6 +442,15 @@ impl ReadService {
             }
             (lane, reservation, lane_credit, admission, inline_count)
         };
+        // Re-check under the registry: a control turn can start between the
+        // selection above and this lock, and waiting for it here would hold
+        // the owner's registry for its whole duration. Acquire, as before.
+        if lane.control_turn.held() {
+            return fallback(
+                |d| &d.live_inline_fallback_busy,
+                "live_inline_fallback_busy",
+            );
+        }
         // Relaxed: operator counters; the value is the deepest concurrent
         // inline occupancy this lane served.
         for diagnostics in [

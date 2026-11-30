@@ -158,13 +158,17 @@ pub(crate) fn register_permanent_local(
 /// lease, and register that controller's fixture namespace so the lane retry
 /// reconnects it. Drives the inline route and its controller verdict without a
 /// kernel controller and without depending on a warm lane read.
+///
+/// `token` is this lane's owner pin: the inventory keeps one live pin per
+/// token, so two lanes of one owner pass two tokens.
 pub(crate) fn install_owner_local_leased(
     cache: &mut LiveReadCache,
     client: &Client,
     node: &super::super::StorageNode,
     position: VersionPosition,
+    token: [u8; 16],
 ) -> bool {
-    let path = install_owner_local(cache, node, position);
+    let path = install_owner_local_token(cache, node, position, token);
     register_permanent_local(client, &position, &path);
     let config = client
         .live_config
@@ -229,6 +233,17 @@ pub(crate) fn install_owner_local(
     node: &super::super::StorageNode,
     position: VersionPosition,
 ) -> std::path::PathBuf {
+    install_owner_local_token(cache, node, position, OWNER_LOCAL_PIN)
+}
+
+/// [`install_owner_local`] with an explicit owner pin token. The inventory
+/// keeps one live pin per token, so two lanes of one owner need two tokens.
+pub(crate) fn install_owner_local_token(
+    cache: &mut LiveReadCache,
+    node: &super::super::StorageNode,
+    position: VersionPosition,
+    token: [u8; 16],
+) -> std::path::PathBuf {
     use crate::distributed::nvmeof::live_storage::LiveTargetBinding;
     // The position names the member frame itself: no descriptor to derive it from.
     let member = position.address;
@@ -254,7 +269,6 @@ pub(crate) fn install_owner_local(
         },
         segment,
     };
-    let token = OWNER_LOCAL_PIN;
     let mut inventory = node.inventory.lock();
     assert!(
         inventory

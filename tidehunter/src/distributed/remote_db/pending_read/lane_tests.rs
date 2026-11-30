@@ -33,6 +33,8 @@
 //! | `a_copied_flight_result_keeps_its_error_kind` | `error.kind()` in `copied_read_error` (`pending_read.rs`) | the stored deadline reaches the caller as `Other` |
 //! | `an_inline_read_i_o_deadline_must_stay_typed_and_retryable` | `live_error`'s `Timeout` arm (`tcp/live_read.rs`) and the `TimedOut` arm in `read_live_inline` (`live_inline.rs`) | the error is `Other` and the inline path poisons the authority |
 //! | `a_submission_time_timeout_is_retried_within_the_call_deadline` | the retry loop in `LiveReadCache::advance` (`tcp/live_read.rs`) | the forced timeout surfaces and `read_retries == 0` |
+//! | `a_held_control_turn_does_not_stall_the_owners_other_lane` | the `lane.control_turn.held()` skip in `read_live_inline`'s lane selection (`live_inline.rs`) | the joining read waits on the held lane's driver, so it does not return before the hold is released and the test fails at its `recv_timeout` |
+//! | `a_read_declines_a_held_control_turn_before_the_registry` | `ControlTurn::enter` in the lane worker's idle close (`live_lane.rs`) and the pre-registry hold check of `read_live_inline` (`live_inline.rs`) | no hold is published, `live_inline_fallback_busy` stays 0, and the test fails at its bound instead of parking |
 
 use super::*;
 use crate::distributed::codec::{CompleteBatch, Mutation};
@@ -93,6 +95,18 @@ impl Case {
     }
 
     fn with_inline_limit(batches: usize, read_timeout: Duration, inline_limit: usize) -> Self {
+        Self::with_lanes(batches, read_timeout, inline_limit, 1)
+    }
+
+    /// One owner with `lanes` read lanes, each on its own connection over the
+    /// fixture partition, as a production open builds them.
+    fn with_lanes(
+        batches: usize,
+        read_timeout: Duration,
+        inline_limit: usize,
+        lanes: usize,
+    ) -> Self {
+        assert!(lanes >= 1, "an owner has at least one read lane");
         let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
         let mut client = fixture.writer();
         // The pool must exist before the first submission: the write route
@@ -105,7 +119,7 @@ impl Case {
         )
         .unwrap();
         let pool = Arc::new(LiveControllerPool::new(registry, 64, 8).unwrap());
-        client.set_live_pool(pool);
+        client.set_live_pool(Arc::clone(&pool));
         let partition = fixture.config.partition.partition;
         let mut batches_written = Vec::with_capacity(batches);
         let mut positions = Vec::with_capacity(batches);
@@ -157,18 +171,27 @@ impl Case {
             server_name: fixture.tls.server_name.clone(),
         }];
         config.tls = fixture.tls.clone();
-        config.read_lanes = Some(1);
+        config.read_lanes = Some(lanes);
         config.max_inline_reads_per_lane = inline_limit;
         config.max_pending_reads = 32;
         config.max_pending_read_bytes = 8 * 1024 * 1024;
         config.timeout = WAIT;
         config.live_nvme = client.live_config_for_test().unwrap();
 
+        // Additional read lanes connect like the production read set: one
+        // connection each over the same owner, sharing the controller pool.
+        let mut clients = Vec::with_capacity(lanes);
+        clients.push(client);
+        for _ in 1..lanes {
+            let mut lane_client = fixture.writer();
+            lane_client.set_live_pool(Arc::clone(&pool));
+            clients.push(lane_client);
+        }
         let reads = Arc::new(
             ReadService::from_clients(
                 &config,
                 1,
-                vec![client],
+                clients,
                 &mut RecoveryStats::default(),
                 Arc::new(std::sync::OnceLock::new()),
             )
@@ -1306,6 +1329,11 @@ fn k_inline_reads_share_one_lane_without_the_worker() {
         4,
         "all four reads took the inline route"
     );
+    assert_eq!(
+        case.busy_fallbacks(),
+        0,
+        "short contention between inline callers is not a control turn: every caller stays inline"
+    );
     assert_eq!(case.actor_reads(), 0, "no reactor lane touched a read");
     let depth = case
         .reads
@@ -1594,4 +1622,169 @@ fn a_follower_handoff_wake_is_not_missed() {
     let second = second.expect("the follower returns its member after the handoff");
     assert_eq!(first, Some(case.values[0].clone()), "the first value");
     assert_eq!(second, Some(case.values[1].clone()), "the second value");
+}
+
+/// Releases a paused control turn on drop, so a failing assertion cannot
+/// strand the lane's worker or inline leader inside the hold.
+struct HeldControlTurn(Option<mpsc::SyncSender<()>>);
+
+impl HeldControlTurn {
+    fn release(mut self) {
+        Self::clear(&mut self.0);
+    }
+
+    fn clear(release: &mut Option<mpsc::SyncSender<()>>) {
+        if let Some(release) = release.take() {
+            let _ = release.try_send(());
+        }
+    }
+}
+
+impl Drop for HeldControlTurn {
+    fn drop(&mut self) {
+        Self::clear(&mut self.0);
+    }
+}
+
+/// A lane held by a controller-loss eviction keeps its driver for the whole
+/// teardown bound. A read of the same owner must not wait for that driver: its
+/// first lane candidate is the held lane, it skips it, and the owner's other
+/// lane serves the read inline while the hold is still in place.
+#[test]
+fn a_held_control_turn_does_not_stall_the_owners_other_lane() {
+    /// The second lane's owner pin: the inventory keeps one pin per token.
+    const OTHER_LANE_PIN: [u8; 16] = [43; 16];
+    let case = Case::with_lanes(
+        2,
+        WAIT,
+        crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        2,
+    );
+    let held_position = case.positions[0];
+    let other_position = case.positions[1];
+    // Park both lanes so each cache is in its driver for the fixture grants.
+    let held_lane = case.reads.bench_park_live_lane(0);
+    let idle_lane = case.reads.bench_park_live_lane(1);
+    assert!(
+        case.reads
+            .bench_install_owner_local_leased(&case.fixture.node, held_position),
+        "the fixture installs the owner's WAL on the first lane"
+    );
+    assert!(
+        case.reads.bench_install_owner_local_leased_on(
+            &case.fixture.node,
+            1,
+            other_position,
+            OTHER_LANE_PIN,
+        ),
+        "the fixture installs the owner's WAL on the second lane"
+    );
+    assert!(
+        case.reads
+            .bench_arm_inline_short_read_loss(0, &held_position),
+        "the first lane's cached grant holds a controller lease to report lost"
+    );
+    // The leader's eviction publishes a control turn; the hold keeps lane 0's
+    // driver until the test releases it.
+    let (entered, release) = case.reads.bench_pause_control_turn(0, 0);
+    let held = HeldControlTurn(Some(release));
+    let (first, second) = std::thread::scope(|scope| {
+        case.reads.next[0].store(0, Ordering::Relaxed);
+        let first = scope.spawn(|| case.reader.read(KeySpace(0), &case.key, held_position));
+        entered
+            .recv_timeout(WAIT)
+            .expect("the inline leader entered its controller-loss control turn");
+        assert!(
+            case.reads.bench_control_turn_held(0, 0),
+            "the eviction published its hold before the teardown"
+        );
+        // The joining read's first lane candidate is the held lane.
+        case.reads.next[0].store(0, Ordering::Relaxed);
+        let (done, outcome) = mpsc::sync_channel(1);
+        let reader = &case.reader;
+        let key = &case.keys[1];
+        scope.spawn(move || {
+            let _ = done.send(reader.read(KeySpace(0), key, other_position));
+        });
+        let second = outcome.recv_timeout(WAIT).expect(
+            "a read of the held owner completes on the idle lane while the control turn is held",
+        );
+        held.release();
+        // Both lane workers are parked; each read's declined or queued lane
+        // request needs only its own worker once the hold has ended.
+        drop(held_lane);
+        drop(idle_lane);
+        let first = first.join().expect("the inline reader does not panic");
+        (first, second)
+    });
+    assert_eq!(
+        second.expect("the idle lane returns its member"),
+        Some(case.values[1].clone()),
+        "the second lane served its position inline during the hold"
+    );
+    assert_eq!(
+        first.expect("the leader's declined attempt reaches the same member"),
+        Some(case.values[0].clone()),
+        "the leader returns its member after the lane reconnect"
+    );
+    assert!(
+        case.inline_reads() >= 2,
+        "both reads took the inline route, the second on the idle lane"
+    );
+    assert!(
+        case.grant_fallbacks() >= 1,
+        "the leader's lost controller declined to its own lane"
+    );
+    assert_eq!(
+        case.busy_fallbacks(),
+        0,
+        "an idle lane was available, so no read declined for busy"
+    );
+    assert!(
+        !case.reads.failed(),
+        "a held control turn must not poison the read authority"
+    );
+}
+
+/// With one lane of the owner in a held control turn (here the worker's grant
+/// close), a read declines at the published hold before the owner's flight
+/// registry and completes through the lane once the hold ends.
+#[test]
+fn a_read_declines_a_held_control_turn_before_the_registry() {
+    let case = Case::new(1);
+    let (entered, release) = case.reads.bench_pause_control_turn(0, 0);
+    entered
+        .recv_timeout(WAIT)
+        .expect("the idle lane worker entered its grant-close control turn");
+    assert!(
+        case.reads.bench_control_turn_held(0, 0),
+        "the close published its hold before taking the driver"
+    );
+    let held = HeldControlTurn(Some(release));
+    let (done, outcome) = mpsc::sync_channel(1);
+    let value = std::thread::scope(|scope| {
+        let reader = &case.reader;
+        let key = &case.key;
+        let position = case.positions[0];
+        scope.spawn(move || {
+            let _ = done.send(reader.read(KeySpace(0), key, position));
+        });
+        let deadline = Instant::now() + WAIT;
+        while case.busy_fallbacks() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the read never declined the held lane"
+            );
+            std::thread::yield_now();
+        }
+        held.release();
+        outcome
+            .recv_timeout(WAIT)
+            .expect("the declined read completes through the lane worker")
+    });
+    assert_eq!(
+        value.expect("the lane serves the declined read"),
+        Some(case.values[0].clone()),
+        "the read returns its member after the hold ended"
+    );
 }

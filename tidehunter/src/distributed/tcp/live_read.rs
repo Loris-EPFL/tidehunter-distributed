@@ -51,6 +51,7 @@ use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) const LIVE_READ_CACHE_CAPACITY: usize = 8;
@@ -695,6 +696,86 @@ fn read_controller_lost(
     retryable_lost_read(error, probe())
 }
 
+/// One lane's long driver hold: a control exchange that can keep the lane
+/// driver for the whole controller teardown bound (a lost-controller eviction,
+/// an idle grant close or the final drain). A caller of the same owner on
+/// another lane observes it and declines the inline route, instead of queueing
+/// on that driver — and on its own owner's flight registry — for the hold.
+///
+/// A lane has at most one holder: the driver lock serializes every worker and
+/// inline leader that enters a control turn.
+#[derive(Clone, Default)]
+pub(crate) struct ControlTurn {
+    /// Release when a holder enters, Acquire by a caller deciding to wait.
+    flag: Arc<AtomicBool>,
+    /// Test-only rendezvous inside the hold, after the flag is published but
+    /// before the long exchange starts.
+    #[cfg(test)]
+    pause: ControlTurnPause,
+}
+
+/// A test's hold on the next control turn: the notice the holder sends and the
+/// release handle it waits on.
+#[cfg(test)]
+type ControlTurnPause = Arc<
+    std::sync::Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+>;
+
+impl ControlTurn {
+    /// Whether a control turn is in progress. Acquire: pairs with the Release
+    /// store in [`Self::enter`], so a caller that observes this hold sees the
+    /// lane state the holder published before starting it.
+    pub(crate) fn held(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Publish the hold for as long as the returned guard lives. The guard
+    /// clears the flag on every exit path, including a panic.
+    pub(crate) fn enter(&self) -> ControlTurnGuard<'_> {
+        self.flag.store(true, Ordering::Release);
+        let guard = ControlTurnGuard(&self.flag);
+        // Take the rendezvous out from under its lock before parking, so a
+        // concurrent `pause` neither blocks on this thread nor is consumed.
+        #[cfg(test)]
+        let paused = self.pause.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some((entered, resume)) = paused {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+        }
+        guard
+    }
+
+    /// Test-only: pause the next control turn after it publishes its hold.
+    /// Returns the notice it sends and the release handle.
+    #[cfg(test)]
+    pub(crate) fn pause(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, parked) = std::sync::mpsc::sync_channel(1);
+        let (resume, released) = std::sync::mpsc::sync_channel(1);
+        *self.pause.lock().unwrap() = Some((entered, released));
+        (parked, resume)
+    }
+}
+
+/// Clears a [`ControlTurn`] on drop, so no exit path leaves the hold published.
+pub(crate) struct ControlTurnGuard<'a>(&'a AtomicBool);
+
+impl Drop for ControlTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Lane state: file grants, requests in flight and unreleased owner pins.
 ///
 /// Owner: the lane's driver lock. The worker borrows it for a whole turn; an
@@ -730,6 +811,9 @@ pub(crate) struct LiveReadCache {
     lane_pool: Option<Arc<LiveControllerPool>>,
     /// This lane's connect timeout, for the lost-controller teardown bound.
     lane_connect_timeout_ms: u64,
+    /// This lane's control hold, shared with the worker and every inline
+    /// caller of the lane. Setup once at lane build; never under the lock.
+    control_turn: ControlTurn,
     /// Test-only rendezvous after an inline submission; see `InlineHandle`.
     #[cfg(test)]
     inline_submit_barrier: Option<Arc<std::sync::Barrier>>,
@@ -800,6 +884,7 @@ impl LiveReadCache {
             lane_io_timeout: None,
             lane_pool: None,
             lane_connect_timeout_ms: 0,
+            control_turn: ControlTurn::default(),
             #[cfg(test)]
             inline_submit_barrier: None,
             #[cfg(test)]

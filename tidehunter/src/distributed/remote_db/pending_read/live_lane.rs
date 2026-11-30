@@ -287,6 +287,10 @@ pub(super) fn run(
                 break;
             }
             if !inbox.wait_one(IDLE_GRANT_RELEASE) && !lane.scheduling.has_inline() {
+                // Release: publish the hold before the driver is taken, so a
+                // caller of this owner declines the inline route on this lane
+                // instead of queueing behind the grant close.
+                let _control = lane.control_turn.enter();
                 let mut driver = lane.driver.lock();
                 if let Some(cache) = driver.live_cache.as_mut()
                     && cache.close(&mut lane.client.lock(), epoch).is_err()
@@ -296,8 +300,8 @@ pub(super) fn run(
             }
         }
         #[cfg(test)]
-        if let Some((entered, resume)) = state.reactor_pause[node].lock().take() {
-            // Reuse the reactor test hook before taking either lane mutex.
+        if let Some((entered, resume)) = state.reactor_pause[lane.index].lock().take() {
+            // Reuse the per-lane test hook before taking either lane mutex.
             entered.send(()).unwrap();
             resume.recv().unwrap();
         }
@@ -461,6 +465,10 @@ pub(super) fn run(
     // No new admission may race the final drain. Flights admitted before this
     // point still hold the lane; wait for them below.
     lane.scheduling.close_inline();
+    // Release: the final drain keeps the driver across the inline retire wait
+    // and the ring shutdown, so a caller on another lane must decline instead
+    // of queueing here. Cleared when this worker returns.
+    let _control = lane.control_turn.enter();
     let mut driver = lane.driver.lock();
     // An inline caller still needs this cache to retire its flight. Taking it
     // out here would fail `shutdown`'s drain and drop the ring with the

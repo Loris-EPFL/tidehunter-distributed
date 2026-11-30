@@ -41,6 +41,7 @@ fn inline_controller_lost(
     error: &LiveIoError,
     deadline: Instant,
     trace: Option<&ReadTraceChild>,
+    control_turn: Option<&super::ControlTurn>,
 ) -> bool {
     let LiveIoError::Io(error) = error else {
         return false;
@@ -60,6 +61,11 @@ fn inline_controller_lost(
     // reconnects; the next connect reconciles an unconfirmed intent.
     if let Some(pool) = pool {
         let teardown = crate::distributed::tcp::controller_teardown_deadline(connect_timeout_ms);
+        // Release: publish the hold before the teardown starts, so a caller on
+        // another lane of this owner declines instead of queueing behind a
+        // driver this eviction can keep for the whole teardown bound. The
+        // guard clears it on every exit path, panic included.
+        let _control = control_turn.map(super::ControlTurn::enter);
         let _ = pool.evict_lost(&nqn, teardown);
     }
     if let Some(counters) = counters {
@@ -91,6 +97,7 @@ fn inline_controller_lost_client(
         error,
         deadline,
         trace,
+        None,
     )
 }
 
@@ -577,6 +584,12 @@ impl LiveReadCache {
         self.lane_connect_timeout_ms = connect_timeout_ms;
     }
 
+    /// Share the lane's control hold, so a caller on another lane sees an
+    /// inline leader's eviction and a worker's close or final drain.
+    pub(crate) fn set_control_turn(&mut self, control_turn: super::ControlTurn) {
+        self.control_turn = control_turn;
+    }
+
     /// Counters captured at lane construction.
     pub(crate) fn lane_counters(&self) -> Option<&Arc<LiveNvmeCounters>> {
         self.lane_counters.as_ref()
@@ -852,6 +865,7 @@ impl LiveReadCache {
             error,
             deadline,
             trace,
+            Some(&self.control_turn),
         );
         let mut mapped = match error {
             LiveIoError::Timeout => TcpError::with_kind(
