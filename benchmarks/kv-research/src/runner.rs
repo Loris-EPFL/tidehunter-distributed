@@ -1158,6 +1158,15 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_flush_samples",
     "leased_flush_covered_frames",
     "leased_flush_bytes",
+    // Packed layout: device bytes of whole-page writes and the page count they
+    // took (write amplification, distinct from `leased_bytes`' released file
+    // bytes). Both are monotonic `fetch_add` counters.
+    "leased_page_bytes",
+    "leased_pages",
+    // Member copies taken by a copy lane versus copied inline by the ordering
+    // thread; the ratio is the copy-lane hit rate. Monotonic `fetch_add`.
+    "leased_copy_lane_jobs",
+    "leased_copy_inline",
     "read_lane_pin_failures",
     "leased_bytes",
     "leased_skip_markers",

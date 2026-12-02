@@ -1336,12 +1336,19 @@ impl PartitionLog {
                 },
                 Err(_) => None,
             };
-            // Packed extent tail: zeros pad the last page; the marker is at
-            // the next page boundary (design §15.4). A block-layout stream
-            // stops only at page boundaries, so it never takes this branch.
-            if let Some(next) = header.as_ref().and_then(|header| {
-                crate::distributed::group::packed::packed_tail_skip(cursor, header)
-            }) {
+            // Live packed extent tail: zeros pad the last page; the marker is
+            // at the next page boundary (design §15.4). Only a live extent has
+            // that page-rounded marker placement: an ordinary stream (live or
+            // not) stops a fragment at the exact append end, so a zero header
+            // there is a lost skip marker and the fragment gap rule below must
+            // advance to `fragment_end`, never to a page boundary past it.
+            // Block-layout live frames end page-aligned and never take this
+            // branch.
+            if live
+                && let Some(next) = header.as_ref().and_then(|header| {
+                    crate::distributed::group::packed::packed_tail_skip(cursor, header)
+                })
+            {
                 cursor = next;
                 continue;
             }
