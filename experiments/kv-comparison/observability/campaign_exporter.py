@@ -69,6 +69,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "leased_worker_spin_hits",
     "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
     "read_lane_pin_failures",
+    # Read-path io_uring enter calls (submit, wait or a polled reap); the
+    # monotonic syscall count that shows the merged inline submit+wait.
+    "read_enters",
     # Sync-overhead fix (d2c19c4): packing and owner-drain counters. All are monotonic event
     # counts (fetch_add in live_metrics.rs), so they are measurement deltas, not gauges.
     "leased_frame_batches", "write_submit_calls", "owner_drains", "owner_drain_batches",
@@ -1046,6 +1049,7 @@ LIVE_NVME_WRITE_COUNTERS = {
     "leased_worker_spin_hits",
     "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
     "read_lane_pin_failures",
+    "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",
     *LIVE_NVME_WRITE_SHARED_CLOCKS, *LIVE_NVME_WRITE_SHARED_SAMPLES,
     *(stage + suffix for stage in ("queue", "submit", "cq", "control", "validation",

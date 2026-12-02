@@ -43,6 +43,7 @@ const COUNTERS: &[&str] = &[
     "grant_misses",
     "grant_evictions",
     "copy_bytes_avoided",
+    "read_enters",
     "lease_exchanges",
     "leased_frames",
     "leased_eventfd_unavailable",

@@ -3742,6 +3742,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "grant_misses",
         "grant_evictions",
         "copy_bytes_avoided",
+        "read_enters",
         "leased_frame_batches",
         "write_submit_calls",
         "owner_drains",

@@ -127,6 +127,11 @@ pub struct LiveIoStats {
     /// io_uring enter calls that consumed at least one SQE.
     #[serde(default)]
     pub submit_calls: u64,
+    /// Every io_uring enter this queue issued: a submit, a wait, or a polled
+    /// reap with nothing queued. The inline read path merges its submit and its
+    /// wait into one enter, so this counter is where that saving is visible.
+    #[serde(default)]
+    pub enters: u64,
     /// The queue's ring was created with `IORING_SETUP_IOPOLL` in effect.
     /// Filled once at creation from the ring itself: a feature probe, not an
     /// error.
@@ -160,6 +165,7 @@ pub(crate) struct ReadIoDelta {
     pub(crate) copy_bytes_avoided: u64,
     pub(crate) submissions: u64,
     pub(crate) completions: u64,
+    pub(crate) enters: u64,
     /// Nanoseconds, clamped to `u64` as the counter records them.
     pub(crate) queue_ns: u64,
     pub(crate) submit_ns: u64,
@@ -173,6 +179,7 @@ impl LiveIoStats {
         ReadIoDelta {
             active: self.submissions != before.submissions
                 || self.completions != before.completions
+                || self.enters != before.enters
                 || self.copy_bytes_avoided != before.copy_bytes_avoided,
             operations: self
                 .completed_read_ops
@@ -185,6 +192,7 @@ impl LiveIoStats {
                 .saturating_sub(before.copy_bytes_avoided),
             submissions: self.submissions.saturating_sub(before.submissions),
             completions: self.completions.saturating_sub(before.completions),
+            enters: self.enters.saturating_sub(before.enters),
             queue_ns: ns(self.queue_ns.saturating_sub(before.queue_ns)),
             submit_ns: ns(self.submit_ns.saturating_sub(before.submit_ns)),
             submit_to_cq_ns: ns(self.submit_to_cq_ns.saturating_sub(before.submit_to_cq_ns)),
@@ -288,6 +296,11 @@ pub struct LiveIo {
     fatal_at: Option<Instant>,
     stats: LiveIoStats,
     used_bytes: usize,
+    /// Instant at which the latest enter that consumed at least one SQE
+    /// started. The inline read leader takes it to stamp the flights that
+    /// enter posted, so their I/O stage starts at the submit syscall even when
+    /// the submission was merged into the leader's waiting enter.
+    last_submit_at: Option<Instant>,
     #[cfg(test)]
     fail_buffer_after: Option<usize>,
     #[cfg(test)]
@@ -297,6 +310,10 @@ pub struct LiveIo {
     /// Fails the next `submit_pending_write` like the kernel submit syscall.
     #[cfg(test)]
     next_pending_submit_result: Option<i32>,
+    /// Fails the next waiting enter like a submit the kernel refuses; the
+    /// queued SQEs stay queued so a later progress call can submit them.
+    #[cfg(test)]
+    next_enter_result: Option<i32>,
     /// `(offset, len)` of every accepted write, in submission order. Test only:
     /// a resume test proves where a rewrite landed.
     #[cfg(test)]
@@ -370,6 +387,7 @@ impl LiveIo {
                 ..LiveIoStats::default()
             },
             used_bytes: 0,
+            last_submit_at: None,
             #[cfg(test)]
             fail_buffer_after: None,
             #[cfg(test)]
@@ -378,6 +396,8 @@ impl LiveIo {
             next_submit_result: None,
             #[cfg(test)]
             next_pending_submit_result: None,
+            #[cfg(test)]
+            next_enter_result: None,
             #[cfg(test)]
             submitted_writes: Vec::new(),
             #[cfg(test)]
@@ -533,11 +553,43 @@ impl LiveIo {
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        self.submit_planned_at(id, slot, plan, deadline, trace, true)
+    }
+
+    /// Submit one inline read. A polled ring leaves the SQE queued so the
+    /// leader's next non-blocking enter posts it and reaps in one
+    /// `io_uring_enter`; its spin loop reaches that enter within microseconds.
+    /// An interrupt ring posts the SQE now: its loser waits on the ring
+    /// descriptor, which only a posted SQE can wake.
+    pub(crate) fn submit_planned_reads_inline(
+        &mut self,
+        id: u64,
+        slot: Option<NamespaceSlot>,
+        plan: ReadPlan,
+        deadline: Instant,
+        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        let submit_now = !self.polled;
+        match slot {
+            Some(slot) => self.submit_planned_at(id, slot, plan, deadline, trace, submit_now),
+            None => self.submit_planned(0, id, plan, deadline, trace, submit_now),
+        }
+    }
+
+    fn submit_planned_at(
+        &mut self,
+        id: u64,
+        slot: NamespaceSlot,
+        plan: ReadPlan,
+        deadline: Instant,
+        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+        submit_now: bool,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
         // Validate the slot here; `submit` resolves the descriptor by index.
         if self.attached.get(slot.0 as usize).is_none() {
             return Err(LiveIoError::Invalid("invalid namespace slot"));
         }
-        self.submit_planned(slot.0 as usize + 1, id, plan, deadline, trace)
+        self.submit_planned(slot.0 as usize + 1, id, plan, deadline, trace, submit_now)
     }
 
     /// Submit a read planned against this queue's own namespace.
@@ -548,7 +600,7 @@ impl LiveIo {
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(0, id, plan, deadline, trace)
+        self.submit_planned(0, id, plan, deadline, trace, true)
     }
 
     fn submit_planned(
@@ -558,11 +610,13 @@ impl LiveIo {
         plan: ReadPlan,
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+        submit_now: bool,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         let outcome = self.submit(file_index, id, plan.reads, None, deadline, trace)?;
-        if outcome == LiveSubmitOutcome::Submitted {
+        if submit_now && outcome == LiveSubmitOutcome::Submitted {
             // Start the I/O now: a lane keeps several requests in flight and
-            // must not wait for its next progress call to submit.
+            // must not wait for its next progress call to submit. A deferred
+            // caller leaves the SQE for its waiting enter instead.
             let _ = self.flush_submissions();
         }
         Ok(outcome)
@@ -595,6 +649,13 @@ impl LiveIo {
     /// Accepted SQE operations without a terminal CQE.
     pub(crate) fn outstanding(&self) -> usize {
         self.operations.len()
+    }
+    /// The instant at which the latest enter that consumed at least one SQE
+    /// started, taken once. The inline read leader stamps the flights that
+    /// enter posted with it, so their I/O stage starts at the submit syscall,
+    /// not at the earlier queuing of the SQE.
+    pub(crate) fn take_submission_instant(&mut self) -> Option<Instant> {
+        self.last_submit_at.take()
     }
     /// Whether this queue polls completions instead of sleeping on its ring.
     pub(crate) fn polled(&self) -> bool {
@@ -1114,6 +1175,17 @@ impl LiveIo {
         }
         let pending = self.ring.queued();
         let started = Instant::now();
+        #[cfg(test)]
+        if let Some(errno) = self.next_enter_result.take() {
+            // The kernel refused this submit-and-wait enter. The SQEs stay
+            // queued, exactly as after a failed submit, so this is a
+            // submission error and not a wait timeout. The enter itself is
+            // still a syscall, so it is accounted like one.
+            let error = io::Error::from_raw_os_error(errno);
+            self.account_submissions(pending, started);
+            self.mark_submission_error(&error);
+            return Err(LiveIoError::Io(error));
+        }
         let result = self.ring.submit_and_wait_timeout(timeout);
         self.account_submissions(pending, started);
         match result {
@@ -1167,13 +1239,22 @@ impl LiveIo {
         Ok(())
     }
     fn account_submissions(&mut self, pending: usize, started: Instant) {
+        // One enter per call: both callers issue exactly one ring enter.
+        self.stats.enters += 1;
         // Even ETIME/EINTR may follow consumed SQEs. With no SQPOLL and one
         // queue owner, the SQ head gives the exact number consumed by this enter.
         let submitted = pending - self.ring.queued();
         // A polled enter with no queued SQE only reaps completions: it is not
         // submission time. The interrupt ring keeps its accounting unchanged.
         if pending > 0 || !self.polled {
-            self.stats.submit_ns += started.elapsed().as_nanos();
+            let elapsed = started.elapsed();
+            self.stats.submit_ns += elapsed.as_nanos();
+            if submitted != 0 {
+                // An inline flight's I/O stage starts when the enter that posts
+                // it starts, so a merged submit-and-wait enter stays inside the
+                // stage exactly as the separate wait enter did before.
+                self.last_submit_at = Some(started);
+            }
         }
         self.stats.submissions += submitted as u64;
         self.stats.submit_calls += u64::from(submitted != 0);

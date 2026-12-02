@@ -283,6 +283,10 @@ counter_fields!(
     leased_frame_batches,
     /// io_uring submit system calls of the write queue (frames per submission).
     write_submit_calls,
+    /// io_uring enter calls on the read path: submit, wait, or a polled reap
+    /// with nothing queued. The inline read merges its submit and its wait into
+    /// one enter, so enters per completed read falls from two to one.
+    read_enters,
     /// Owner-worker group drains that took a batch or stopped at a nonempty
     /// head (empty polls excluded), and the batches they took.
     owner_drains,
@@ -485,6 +489,10 @@ impl LiveNvmeCounters {
     pub(crate) fn record_write_submit_calls(&self, calls: u64) {
         // Relaxed: syscall evidence, not SQE ownership publication.
         self.write_submit_calls.fetch_add(calls, Ordering::Relaxed);
+    }
+    pub(crate) fn record_read_enters(&self, enters: u64) {
+        // Relaxed: syscall evidence, not SQE ownership publication.
+        self.read_enters.fetch_add(enters, Ordering::Relaxed);
     }
     pub(crate) fn record_owner_drain(&self, batches: u64, stop: OwnerDrainStop) {
         let counter = match stop {

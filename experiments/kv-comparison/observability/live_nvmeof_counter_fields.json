@@ -123,6 +123,7 @@
         "queue_ns",
         "queue_samples",
         "read_controller_resumes",
+        "read_enters",
         "read_io_inline_ns",
         "read_io_inline_samples",
         "read_io_ns",
