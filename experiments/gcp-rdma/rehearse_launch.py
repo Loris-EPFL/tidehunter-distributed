@@ -2573,6 +2573,9 @@ class KernelSession:
         self.cells = []
         self.spec = {}
         self.backends = {}
+        self.monitoring_gap = (
+            'container_monitoring: the observer stack is not started in the '
+            'container rehearsal; cells and export are otherwise exact')
         self.config = None
         self.closed = False
 
@@ -2618,6 +2621,7 @@ class KernelSession:
             'rdma_data_path_exercised': any(
                 'rdma' in backend for backend in executed),
             'fallback_error': None,
+            'monitoring_gap': self.monitoring_gap,
             'substitution': (
                 None if self.backend == 'rdma' else
                 'the requested RDMA route failed; cells were rerun on the '
@@ -2826,8 +2830,23 @@ class KernelSession:
         self.mode.qualification = proof
         return proof
 
+    def _declare_monitoring_gap(self):
+        """Record the container rehearsal's inert observer stack in the export.
+
+        Monitoring stays *unattempted*: claiming an attempt would enable the
+        real observer select/export/stop calls without a collector. The gap is
+        recorded as an inactive event and accepted by the S6 verifier only.
+        """
+        controller = self.controller
+        if controller is None or controller.monitoring_attempted:
+            return
+        controller.monitoring_events.append({
+            'operation': 'monitor_start', 'complete': True, 'inactive': True,
+            'rehearsal_gap': self.monitoring_gap})
+
     def run_all(self):
         self._ensure_qualification()
+        self._declare_monitoring_gap()
         progress = []
         for cell in self.cells:
             self.kv.run_cell(self.controller, self.mode, cell, progress)
@@ -2872,9 +2891,19 @@ def verify_kernel_export(store, prefix, case_ids):
 
     receipt_head, receipt_raw = fetch(prefix + '/results/receipt.json')
     receipt = json.loads(receipt_raw)
-    if receipt.get('status') != 'completed':
-        raise RehearsalError('the terminal receipt did not complete: '
-                             + json.dumps(receipt.get('status')))
+    status = receipt.get('status')
+    monitoring_gap = None
+    if status != 'completed':
+        # The container rehearsal never starts the observer stack, so the
+        # controller honestly writes "incomplete" with a null error. Accept
+        # that state only for the declared, unattempted monitoring gap; every
+        # cell, checkpoint, archive and inventory is still verified below.
+        if (status != 'incomplete' or receipt.get('error') is not None
+                or receipt.get('monitoring_complete') is not False):
+            raise RehearsalError('the terminal receipt did not complete: '
+                                 + json.dumps(status))
+        monitoring_gap = ('container_monitoring: the observer stack is not '
+                          'started in the container rehearsal')
     inventory_head, inventory_raw = fetch(prefix + '/results/controller-inventory.json')
     archive_head, archive_raw = fetch(prefix + '/results/controller.tar.gz',
                                       1 << 30)
@@ -2882,11 +2911,24 @@ def verify_kernel_export(store, prefix, case_ids):
             or receipt.get('sha256') != archive_head.get('metadata', {}).get('sha256')
             or receipt.get('bytes') != int(archive_head['size'])):
         raise RehearsalError('the controller archive differs from its receipt')
+    if monitoring_gap is not None:
+        import io
+        import tarfile
+        observed = None
+        with tarfile.open(fileobj=io.BytesIO(archive_raw)) as archive:
+            for member in archive.getmembers():
+                if member.name.endswith('observability/receipt.json'):
+                    observed = json.loads(archive.extractfile(member).read())
+                    break
+        if (not isinstance(observed, dict) or observed.get('attempted') is not False
+                or observed.get('complete') is not False):
+            raise RehearsalError('the terminal receipt is incomplete for an '
+                                 'undeclared reason')
     checkpoints = []
     for case_id in case_ids:
         key = prefix + '/results/case-checkpoints/' + case_id + '.tar.gz'
         head = store.head(key)
-        stack_head, stack_raw = fetch(key + '.json')
+        stack_head, stack_raw = fetch(key.removesuffix('.tar.gz') + '.json')
         manifest = json.loads(stack_raw)
         if (manifest.get('case_id') != case_id
                 or manifest.get('archive', {}).get('key') != key
@@ -2908,6 +2950,7 @@ def verify_kernel_export(store, prefix, case_ids):
                 'generation': archive_head.get('generation'),
                 'bytes': int(archive_head['size']),
                 'sha256': archive_head['metadata']['sha256']},
+            'status': status, 'monitoring_gap': monitoring_gap,
             'checkpoints': checkpoints, 'cells': len(checkpoints)}
 
 

@@ -2119,7 +2119,10 @@ async fn export_read_diagnostics<B: KvBackend>(
                 "no remote read requests selected; measurement observed {hits} coordinator cache hits and {rpcs} remote read RPCs"
             )));
         }
-        object.insert("read_evidence".to_owned(), compact_read_evidence(read_evidence));
+        object.insert(
+            "read_evidence".to_owned(),
+            compact_read_evidence(read_evidence),
+        );
     }
     let field = |name: &str| profile.as_ref().and_then(|value| value.get(name));
     let evidence = serde_json::json!({
