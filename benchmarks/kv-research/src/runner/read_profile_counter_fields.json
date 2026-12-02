@@ -34,6 +34,7 @@
     "read_profile_live_inline_fallback_drain",
     "read_profile_live_inline_fallback_grant",
     "read_profile_live_inline_fallback_paused",
+    "read_profile_live_inline_fallback_ring",
     "read_profile_live_inline_max_per_lane",
     "read_profile_live_inline_reap_contentions",
     "read_profile_live_inline_reap_handoffs",

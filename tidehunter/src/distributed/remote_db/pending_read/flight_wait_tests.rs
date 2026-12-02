@@ -207,3 +207,33 @@ fn a_busy_subscription_lock_records_a_contended_acquisition() {
         "a contended acquisition armed no hold sample, before {before:?} after {after:?}"
     );
 }
+
+/// A batch notify that races the waiter's park is never lost.
+///
+/// The notifier and the waiter meet at a barrier, so the notify can land
+/// before or after `park_timeout`. `park_timeout` consumes an `unpark` token,
+/// so either order ends the park; only a lost wake would leave the waiter
+/// asleep for the full (deliberately long) timeout.
+#[test]
+fn a_batch_notify_racing_the_park_is_never_lost() {
+    for _ in 0..64 {
+        let signal = Arc::new(BatchSignal::new());
+        let go = Arc::new(std::sync::Barrier::new(2));
+        let notifier = {
+            let signal = Arc::clone(&signal);
+            let go = Arc::clone(&go);
+            std::thread::spawn(move || {
+                go.wait();
+                signal.notify();
+            })
+        };
+        go.wait();
+        let started = Instant::now();
+        std::thread::park_timeout(Duration::from_secs(10));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a notify that raced the park was lost"
+        );
+        notifier.join().expect("the notifier does not panic");
+    }
+}
