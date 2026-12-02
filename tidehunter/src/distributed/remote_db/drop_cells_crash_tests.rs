@@ -355,13 +355,29 @@ fn spawn(directory: &Path, stage: &str) -> Output {
     }
 }
 
-/// Root of the retained drop-cells crash artifacts. The first case of a test
-/// process removes the root, so repeated failing runs cannot accumulate
-/// artifacts while the artifacts of the current run stay readable.
+/// Root of the retained drop-cells crash artifacts of this test process.
+///
+/// Each process owns `<temp>/tidehunter-drop-cells-artifacts/<pid>`, so a
+/// concurrently running test process (another worktree or test binary) can
+/// never remove this run's case directories. The first case removes the roots
+/// of processes that no longer exist, so repeated failing runs cannot
+/// accumulate artifacts while the artifacts of the current run stay readable.
 fn artifacts_root() -> &'static std::path::Path {
     static ROOT: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(|| {
-        let root = std::env::temp_dir().join("tidehunter-drop-cells-artifacts");
-        let _ = fs::remove_dir_all(&root);
+        let parent = std::env::temp_dir().join("tidehunter-drop-cells-artifacts");
+        if let Ok(entries) = fs::read_dir(&parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let stale = name
+                    .to_str()
+                    .and_then(|pid| pid.parse::<u32>().ok())
+                    .is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists());
+                if stale {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let root = parent.join(std::process::id().to_string());
         fs::create_dir_all(&root).expect("create the drop-cells artifact root");
         root
     });
