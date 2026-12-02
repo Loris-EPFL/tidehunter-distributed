@@ -21,6 +21,29 @@ The tiers have this crash-loss difference. After an owner kernel crash or power 
 
 Native source of the `native` contract: Tidehunter paper §3.1 and §5 (`papers/parsed/Tidehunter-2026-v2.md`). The writer allocates a WAL position. It copies the data into the mmap WAL (page cache). It updates the index. It completes without a wait for fsync. A tracker advances the highest WAL offset below which every entry is processed. A syncer batches fsyncs. Durability against an application crash is immediate. Durability against a kernel crash needs the fsync. Applications that need more call an explicit flush.
 
+## Visibility is orthogonal to durability
+
+`RemoteDatabaseConfig::visibility` (serde `snake_case`, absent means `native`)
+is a read-visibility setting, not a durability setting. It selects what a live
+point or batch read sees and what the acknowledgement waits for. Both tiers
+support both modes.
+
+| | `native` (default) | `global_prefix` |
+|---|---|---|
+| Acknowledgement | The batch's own slot outcome, installed after its index insert; no wait for another owner or batch | The published prefix covering the batch |
+| Live read cut | All inserted entries, behind the batch fence | Published watermark |
+| Batch atomic for live readers | Yes (fence) | Yes (cut) |
+| Cross-key order between concurrent batches | Insert order | Version order |
+| Snapshots, held checkpoints, durable cut, recovery | Published/durable prefix | Published/durable prefix |
+| Crash-loss set per tier | Unchanged | Unchanged |
+
+The crash-loss table above is unaffected: an acknowledged `native`-tier batch
+can be lost above the owner's synced frontier in both visibility modes, and a
+`synchronous`-tier batch is never lost after its acknowledgement. Native
+visibility makes a batch visible earlier in wall time, so the window in which a
+reader can observe a batch that a later crash removes is longer; the set of
+batches that can be lost is the same.
+
 ## Frontiers
 
 Positions are byte offsets in the owner WAL. A completed range is `[start, end)`. A frontier is an exclusive end.

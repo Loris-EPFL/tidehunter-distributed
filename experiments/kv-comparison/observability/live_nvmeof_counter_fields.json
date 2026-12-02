@@ -175,6 +175,8 @@
         "namespace_connects",
         "namespace_setup_ns",
         "namespace_setup_samples",
+        "native_ack_waits_avoided",
+        "native_fence_reresolves",
         "owner_drain_batches",
         "owner_drain_stop_allocated",
         "owner_drain_stop_credit",

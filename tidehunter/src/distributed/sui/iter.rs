@@ -57,6 +57,10 @@ struct HybridIterSource {
     /// Rows returned by iterators of this database: the `scan_records` counter
     /// the Sui metrics sampler reads from the adapter.
     scanned: Arc<AtomicU64>,
+    /// Why the view could not be pinned, if the drain before the pin failed.
+    /// The view then refuses every step instead of reading a cut that may
+    /// exclude an acknowledged write.
+    failure: Option<String>,
 }
 
 /// The live ordered view of `ks`: no latch, so writes published while the
@@ -72,6 +76,7 @@ pub(super) fn live_iterator(
         _latch: None,
         latched_skips: None,
         scanned,
+        failure: None,
     };
     DbIterator::new(IterationSource::Distributed(Arc::new(source)), ks)
 }
@@ -96,6 +101,11 @@ impl RemoteCheckpoint {
         scanned: Arc<AtomicU64>,
         latched_skips: Arc<AtomicU64>,
     ) -> Self {
+        // The checkpoint must cover every acknowledged write. In `native`
+        // visibility an acknowledgement does not wait for the published floor,
+        // so drain first, as `RemoteDatabase::checkpoint` does; the pinned cut
+        // is then the prefix after every earlier submission published.
+        let failure = db.drain().err().map(|error| error.message().to_string());
         let (cut, latch) = db.hybrid_table().pin_checkpoint();
         Self {
             source: Arc::new(HybridIterSource {
@@ -104,6 +114,7 @@ impl RemoteCheckpoint {
                 _latch: Some(latch),
                 latched_skips: Some(latched_skips),
                 scanned,
+                failure,
             }),
         }
     }
@@ -131,6 +142,9 @@ impl DistributedIterSource for HybridIterSource {
         reverse: bool,
         cache: &mut IndexIterCaches,
     ) -> DbResult<Option<IteratorResult<Bytes>>> {
+        if let Some(failure) = &self.failure {
+            return Err(remote_error(LocalDbError::new(failure.clone())));
+        }
         // The fail-stop gate the old row-at-a-time scan applied: a failed
         // authority must stop an open iterator, not keep serving its view.
         self.db.validate_cached_read().map_err(remote_error)?;

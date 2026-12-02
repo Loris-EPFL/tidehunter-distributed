@@ -98,7 +98,9 @@ entry on the premise that it holds the latest value. A remove pops it and a
 dropped cell clears it.
 
 Every read is cut-checked: it samples a cut (the live cut is the publication
-watermark) and the index answers the position as of that cut. The LRU is
+watermark in `global_prefix` visibility and the unbounded inserted set in
+`native` visibility, see below) and the index answers the position as of that
+cut. The LRU is
 consulted only when the key's as-of position is also its latest, so a read never
 returns a value a later cut has not published yet. The one path native has and
 the hybrid deliberately drops is native `Db::get`'s LRU-before-index lookup
@@ -149,6 +151,49 @@ A key length or shape that the store cannot hold returns `Ok(None)`, as native
 does: there is no read-side key-length rule, and the hybrid read path adds
 none. Empty keys stay legal on hashed and variable-length keyspaces. The
 parity row "zero-length and malformed-key reads" records the evidence.
+
+### 4.1 Live visibility: `native` (default) and `global_prefix`
+
+`RemoteDatabaseConfig::visibility` (serde `snake_case`, absent means `native`)
+selects what a live point or batch read sees and what an acknowledgement waits
+for. `native` is the contract of single-host Tidehunter (`db.rs`
+`do_write_batch`: one `Transaction` per batch, committed once). `global_prefix`
+is the earlier contract, unchanged.
+
+| Property | `native` (default) | `global_prefix` |
+|---|---|---|
+| A returned put guarantees | Its own batch is inserted | Its batch is inserted and every earlier batch of every owner is published |
+| Live read cut | All inserted entries (`HybridTable::live_cut`, a maximum epoch and sequence) | Published watermark (`HybridTable::current`) |
+| Batch atomic for live readers | Yes: the batch fence (`TableInner::insert_fence`) makes a resolution inside one member loop resolve again after it | Yes: the cut excludes the whole batch |
+| Same-key versions visible out of order | No: the dependency registry inserts a lower version first | No |
+| Cross-key order between concurrent batches | Insert order (any order) | Version order |
+| Snapshot, held checkpoint, iterator at a held cut, relocation, `DropCells`, durable cut, recovery | Global published floor (unchanged) | Global published floor |
+| Sui `Db::checkpoint()` | Drains, then pins (as `RemoteDatabase::checkpoint`) | Drains, then pins |
+| Acknowledgement waits for another owner or batch | No: the slot outcome is installed after its own insert | Yes, for the published prefix |
+
+The fence is one `AtomicU64` on the table. The publication actor sets bit 0
+before the first member of one batch lands and clears it with a `Release` store
+after the last; the remaining bits are a monotone insert generation. A live
+read samples the word, resolves, and samples it again: an unchanged even value
+proves that no batch insert completed during the resolution, so the answer is
+one whole-batch state. Otherwise it resolves again, and after a bounded number
+of attempts it parks on the insert gate (`RwLock`), which the actor holds for
+exactly one member loop. `global_prefix` takes neither side of the gate.
+Lock order is gate then `LargeTable` row lock; flush, promotion, relocation and
+replay take row locks without the gate, so the two cannot form a cycle. The
+fence needs one publication thread; the engine has one publication actor and no
+insert fan-out setting, so both modes satisfy it.
+
+Native visibility makes a live reader observe a batch before the global
+published floor covers it, and an acknowledgement return before the floor
+covers it. The durable cut, the stored control region and recovery are
+unchanged: recovery keeps a prefix of the version order, and the set of batches
+that can be visible and then lost is the same set, only visible for longer. A
+live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) keeps its previous
+behaviour: it walks the live index with no fence and can observe one member of
+an in-progress batch. The `native` fence covers point and batch reads; a held
+checkpoint never covers an in-progress batch, because the published floor
+advances only after the insert.
 
 ## 5. Recovery
 

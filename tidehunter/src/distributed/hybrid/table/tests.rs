@@ -11,6 +11,7 @@ use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::remote_db::VisibilityMode;
 use crate::distributed::types::{
     BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor,
 };
@@ -620,6 +621,7 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         cuts.clone(),
         Metrics::new(),
         &[0, 1],
+        VisibilityMode::Native,
     )
     .expect("open table");
     // A first open has stored nothing, so any configuration is acceptable.
@@ -638,6 +640,7 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         CutSources::new(2, DurabilityTier::Native),
         Metrics::new(),
         &[0, 1],
+        VisibilityMode::Native,
     )
     .expect("reopen table");
     assert_eq!(reopened.opened_fronts().len(), 2);
@@ -660,6 +663,7 @@ fn the_stream_fronts_follow_the_partitions_the_table_was_opened_with() {
         CutSources::new(1, DurabilityTier::Native),
         Metrics::new(),
         &[7, 3],
+        VisibilityMode::Native,
     )
     .expect("open table");
     let fronts = table.stream_fronts();

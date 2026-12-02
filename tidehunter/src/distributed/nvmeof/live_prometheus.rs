@@ -200,6 +200,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Acknowledged writes that waited for the published prefix",
         ),
         (
+            "native_fence_reresolves_total",
+            c.native_fence_reresolves,
+            false,
+            "Live resolutions that re-resolved or parked because a native-visibility batch insert overlapped them",
+        ),
+        (
+            "native_ack_waits_avoided_total",
+            c.native_ack_waits_avoided,
+            false,
+            "Acknowledged writes that skipped the published-floor wait in native visibility",
+        ),
+        (
             "publication_lag_seconds_total",
             c.publication_lag_ns,
             false,
