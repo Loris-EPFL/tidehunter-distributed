@@ -2081,6 +2081,17 @@ def terminal_metrics(terminal, labels):
     for metric, value in (("kv_case_offered_calls", offered), ("kv_case_success_calls", successes),
                           ("kv_case_rejected_calls", rejected)):
         result += sample(metric, value, labels)
+    bound = metrics.get("generator_bound")
+    if bound is not None:
+        if type(bound) is not bool:
+            raise ValueError("generator-bound flag must be a boolean")
+        result += sample("kv_case_generator_bound", int(bound), labels)
+    inflight = metrics.get("mean_inflight_calls")
+    if inflight is not None:
+        result += sample("kv_case_mean_inflight_calls", number(inflight), labels)
+    gap = metrics.get("mean_dispatch_gap_us")
+    if gap is not None:
+        result += sample("kv_case_mean_dispatch_gap_us", number(gap), labels)
     result += floor_metrics(terminal.get("focused_evidence"), labels)
     result += counter_delta_metrics(terminal.get("measurement_counter_deltas"), labels, offered)
     result += timeline_metrics(metrics, labels)

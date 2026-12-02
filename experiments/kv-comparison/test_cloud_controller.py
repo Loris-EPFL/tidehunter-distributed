@@ -2839,3 +2839,85 @@ class FloorRouteAdmissionTests(unittest.TestCase):
             if job["backend"] in engine.NVME_BACKENDS:
                 self.assertEqual(job.get("nvmeof_route"), "live", job["case_id"])
                 controller.require_supported_nvme_route(job)
+
+class AbortedExportBoundTests(unittest.TestCase):
+    def test_aborted_report_reads_receipts_only(self):
+        import cloud_campaign
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jobs = [{"case_id": "done"}, {"case_id": "failed"}, {"case_id": "later"}]
+            (root / "matrix.json").write_text(json.dumps({"jobs": jobs}))
+            for case_id, status, error in (("done", "completed", None),
+                                           ("failed", "failed", "SafetyError: admission")):
+                directory = root / "cases" / case_id
+                directory.mkdir(parents=True)
+                (directory / "receipt.json").write_text(json.dumps(
+                    {"status": status, "error": error}))
+                # A sample row that would break any full analysis: the bounded
+                # report must never open it.
+                (directory / "result").mkdir()
+                (directory / "result" / "samples.csv").write_text("not,a,valid\nrow")
+            with patch.object(cloud_campaign, "summarize_case",
+                                   side_effect=AssertionError("must not analyze")):
+                report = cloud_campaign.aborted_report(root)
+        self.assertFalse(report["complete"])
+        self.assertTrue(report["aborted"])
+        self.assertEqual(report["planned_cases"], 3)
+        self.assertEqual(report["completed_cases"], 1)
+        self.assertEqual([row["status"] for row in report["cases"]],
+                         ["completed", "failed", "not_run"])
+        self.assertIn("admission", report["cases"][1]["error"])
+
+    def test_failure_archive_bound_omits_payloads_but_keeps_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "matrix.json").write_text("{}")
+            (root / "receipt.json").write_text("{}")
+            (root / "big.csv").write_bytes(b"x" * 4096)
+            omitted = []
+            archive = root.parent / (root.name + ".tar.gz")
+            try:
+                records = controller.archive_results(
+                    root, archive, maximum_bytes=1024, omitted=omitted)
+            finally:
+                archive.unlink(missing_ok=True)
+        self.assertNotIn("big.csv", records)
+        self.assertEqual(omitted, [{"path": "big.csv", "bytes": 4096}])
+        self.assertIn("matrix.json", records)
+        self.assertIn("receipt.json", records)
+
+    def test_failed_export_uses_the_bounded_report(self):
+        instance = controller.Controller.__new__(controller.Controller)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "controller"
+            root.mkdir()
+            (root / "matrix.json").write_text("{}")
+            instance.root = root
+            instance.root_owned = True
+            instance.config = {"spec": {}, "prefix": "p", "source_sha256": "a" * 64,
+                               "binary_blake2b512": "b" * 128}
+            instance.clients = {}
+            instance.monitoring_attempted = False
+            instance.monitoring_complete = False
+            instance.monitoring_events = []
+            instance.remaining = Mock(return_value=100)
+            instance.resource_io_complete = False
+            instance.local_mode = None
+            sentinel = {"complete": False, "aborted": True}
+            with patch.object(controller.cloud_campaign, "report",
+                                   side_effect=AssertionError("full report on failure")), \
+                 patch.object(controller.cloud_campaign, "aborted_report",
+                                   return_value=sentinel) as bounded, \
+                 patch.object(controller, "archive_results",
+                              side_effect=lambda root, archive, **kw: (
+                                  Path(archive).write_bytes(b"archive") and {})), \
+                 patch.object(controller, "upload_object"), \
+                 patch.object(controller, "digest", return_value="d" * 64), \
+                 patch.object(instance, "monitoring_receipt",
+                              return_value={"complete": False}), \
+                 patch.object(controller, "persist_json",
+                              return_value={"generation": "1"}), \
+                 patch.object(instance, "persist", return_value={}):
+                report = instance.export("SafetyError: admission")
+        self.assertIs(report, sentinel)
+        bounded.assert_called_once_with(root)
