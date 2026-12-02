@@ -9,6 +9,7 @@ mod leased_declared_invalid_frames_cases;
 mod leased_prefix_round_cases;
 mod leased_split_block_cases;
 mod leased_validation_and_cold_grant_cases;
+mod live_witness;
 
 fn fixture() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
     fixture_in_partition(live_config().partition)

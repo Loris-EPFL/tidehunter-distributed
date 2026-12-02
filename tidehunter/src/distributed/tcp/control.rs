@@ -1076,9 +1076,11 @@ fn run(shared: &Shared) {
                     let frontier = shared.frontier_for(&log)?;
                     #[cfg(test)]
                     let prelog_frontier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let adoption = matches!(&request, Request::AdoptLiveExtent { .. });
+                    let adoption = matches!(&request, Request::AdoptLiveExtent { ..
+});
                     let closes_extent =
-                        matches!(&request, Request::AdoptLiveExtent { close: true, .. });
+                        matches!(&request, Request::AdoptLiveExtent { close: true, ..
+});
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
                     #[cfg(test)]
@@ -1786,13 +1788,20 @@ impl ControlContext {
                 through,
                 close,
                 lease_next,
+                witness,
             } => {
                 if lease_next && !close {
                     return Err(TcpError::new("next live extent requires close"));
                 }
                 let log = self.inventory.lock().active(epoch)?;
                 let (adoption, profile) = log
-                    .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
+                    .adopt_live_extent_witnessed(
+                        RequestAuthority { epoch },
+                        token,
+                        through,
+                        close,
+                        witness.as_ref(),
+                    )
                     .map_err(|error| {
                         // A close is executing for this extent and its reply is
                         // not readable yet. It changed nothing, so the caller
@@ -2013,6 +2022,7 @@ impl ControlContext {
                 from,
                 limit,
                 require_end,
+                through,
             } => {
                 let log = self
                     .inventory
@@ -2023,11 +2033,12 @@ impl ControlContext {
                 }
                 let (receipts, plans, next) = if let Some(log) = log {
                     let page = log
-                        .replay_page(
+                        .replay_page_through(
                             from,
                             limit,
                             limits.max_frame_bytes.saturating_sub(32),
                             require_end,
+                            through,
                         )
                         .map_err(TcpError::component)?;
                     let mut receipts = Vec::new();

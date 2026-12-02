@@ -1284,6 +1284,31 @@ impl RemoteDatabase {
             fencing_generations::check_owner_status(status.partition.partition, status, &manifest)?;
             recovery_stats.add_connection(client.connect_profile());
         }
+        // S5: every client opens its owner's committed-prefix ledger before
+        // anything is replayed. The replay of a crashed generation is then
+        // bounded by the coordinator's last durable commit, not by the owner's
+        // CRC-valid scan end, and the worker that later owns this client keeps
+        // appending the same file.
+        // Only retained fencing generations are ever replayed, so the ledger
+        // keeps one record per retained epoch plus the epoch being opened; an
+        // epoch the control region trimmed has no reader.
+        let retain_from = manifest
+            .generations
+            .iter()
+            .map(|generation| generation.generation)
+            .min()
+            .unwrap_or(manifest.next_generation);
+        for (client, endpoint) in clients.iter_mut().zip(&config.endpoints) {
+            client
+                .set_live_commit_ledger(&durable_cut::live_commit_ledger_path(
+                    &path,
+                    endpoint.partition,
+                ))
+                .map_err(LocalDbError::component)?;
+            client
+                .retain_live_commit_ledger(retain_from)
+                .map_err(LocalDbError::component)?;
+        }
         // The one place the stream bound is enforced before anything is
         // persisted: a reservation that would take `owners x (retained + 1)
         // past the control-region bound is refused here, with the manifest
@@ -1338,7 +1363,12 @@ impl RemoteDatabase {
                 .map(|entry| OwnerTail {
                     partition,
                     generation: entry.generation,
-                    durable_end: entry.durable_end,
+                    // I9: the witness bounds every reader, including relocation
+                    // and trim. A generation with no commit record keeps the
+                    // owner's own end (a stream this change never wrote).
+                    durable_end: client
+                        .live_committed_end(entry.generation)
+                        .map_or(entry.durable_end, |end| entry.durable_end.min(end)),
                     // Every older generation was fenced before this sweep, so its
                     // reported tail is final: Sealed and Abandoned are complete.
                     complete: matches!(

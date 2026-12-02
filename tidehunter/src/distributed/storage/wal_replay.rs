@@ -720,6 +720,20 @@ impl PartitionLog {
         max_bytes: usize,
         require_end: u64,
     ) -> Result<ReplayPage, StorageError> {
+        self.replay_page_through(from, limit, max_bytes, require_end, None)
+    }
+
+    /// [`Self::replay_page`] bounded by the committed-prefix witness: no group
+    /// ending above `through` is returned, so a frame the coordinator never
+    /// acknowledged cannot reach the recovering index.
+    pub fn replay_page_through(
+        &self,
+        from: u64,
+        limit: usize,
+        max_bytes: usize,
+        require_end: u64,
+        through: Option<u64>,
+    ) -> Result<ReplayPage, StorageError> {
         let (end, retired, live, strict_end) = {
             let state = self.state.lock();
             if !state.sealed || state.writer.is_some() {
@@ -739,6 +753,21 @@ impl PartitionLog {
                 "sealed WAL ends below the required position",
             ));
         }
+        // The committed-prefix witness is the replay cut: a group ending above
+        // it is beyond what the coordinator ever acknowledged. It must be a
+        // frame boundary; a witness inside a frame is corruption, never a
+        // silent truncation.
+        let end = match through.filter(|through| *through < end) {
+            Some(through) => {
+                if !through.is_multiple_of(8) || through < from {
+                    return Err(StorageError::Invalid(
+                        "committed witness is not a replay boundary",
+                    ));
+                }
+                through
+            }
+            None => end,
+        };
         self.replay_groups(
             from..end,
             end,
