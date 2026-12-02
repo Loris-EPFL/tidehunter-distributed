@@ -97,6 +97,24 @@ impl Client {
         if limit == 0 || limit > 1024 {
             return Err(TcpError::new("invalid recovery page limit"));
         }
+        // I9: the replay cut is the committed-prefix witness, not the owner's
+        // CRC-valid scan end. A frame above it was never acknowledged, so no
+        // page may carry it into the index. A front above the witness is an
+        // inconsistency: fail closed instead of replaying an unbounded suffix.
+        let through = self.live_committed_end(source_epoch);
+        if let Some(end) = through {
+            if require_end > end || from > end {
+                return Err(TcpError::new(format!(
+                    "live replay front {require_end} is above the committed witness {end}"
+                )));
+            }
+            if from == end {
+                return Ok(RecoveryPage {
+                    batches: Vec::new(),
+                    next: None,
+                });
+            }
+        }
         let config = self
             .live_config
             .clone()
@@ -135,6 +153,7 @@ impl Client {
                 source_epoch,
                 from,
                 require_end,
+                through,
                 page_limit,
                 per_batch,
                 cursor,
@@ -190,6 +209,7 @@ impl Client {
         source_epoch: u64,
         from: u64,
         require_end: u64,
+        through: Option<u64>,
         page_limit: usize,
         per_batch: usize,
         cursor: usize,
@@ -209,6 +229,7 @@ impl Client {
                     from,
                     limit: page_limit,
                     require_end,
+                    through,
                 })
                 .map_err(RecoveryAttemptError::fatal)?;
             self.validate_live_recovery_page(

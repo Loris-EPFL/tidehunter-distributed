@@ -382,6 +382,14 @@ pub(super) fn persist_open_record(path: &Path, record: &CutRecord) -> Result<(),
     record.persist(path)
 }
 
+/// The committed-prefix witness ledger of one owner stream. It lives next to
+/// the cut record in the authority directory because both are the coordinator's
+/// durable claim about what its owners hold: the cut bounds what is visible by
+/// sequence, the ledger bounds each owner stream by byte end.
+pub(super) fn live_commit_ledger_path(authority: &Path, partition: u32) -> PathBuf {
+    authority.join(format!("commit-{partition}.log"))
+}
+
 /// Test hook: edit the persisted owner marks (for example, to model an owner restart).
 #[cfg(test)]
 pub(super) fn rewrite_marks_for_test(path: &Path, edit: impl FnOnce(&mut [OwnerMark])) {

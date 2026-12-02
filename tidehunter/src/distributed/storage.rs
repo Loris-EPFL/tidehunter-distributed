@@ -351,6 +351,14 @@ struct OpenLiveExtent {
     allocation: crate::wal::ExternalWalAllocation,
     adoption: super::nvmeof::live_storage::LiveAdoption,
     closing: bool,
+    /// The coordinator's committed-prefix witness: no own scan, adoption round
+    /// or replay may publish or read a frame ending above it. It starts at the
+    /// extent end (today's unbounded behaviour) and each declaration replaces
+    /// it with the declared frontier, never below what is already adopted.
+    committed_end: u64,
+    /// The declared tuple at `committed_end`, verified when an adoption round
+    /// reaches that frontier.
+    declared: Option<(u64, u64, [u8; 32])>,
     // Independent scratch for close and the revoked-tail seal scan.
     buffer: Vec<u8>,
     round: Arc<Mutex<AdoptionRound>>,
@@ -1573,6 +1581,8 @@ impl PartitionLog {
             },
             extent: extent.clone(),
             closing: false,
+            committed_end: extent.end,
+            declared: None,
             allocation,
             buffer: Vec::new(),
             round: Arc::new(Mutex::new(AdoptionRound::default())),
@@ -1607,7 +1617,29 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.adopt_live_extent_impl(authority, token, through, close, None)
+        self.adopt_live_extent_impl(authority, token, through, close, None, None)
+    }
+
+    /// Adoption bounded and verified by the coordinator's committed-prefix
+    /// witness (design §6.2): nothing above `witness.committed_end` is adopted,
+    /// and an adoption that reaches that frontier must reproduce its receipt
+    /// count and digest exactly, or the round is refused instead of silently
+    /// truncated.
+    pub fn adopt_live_extent_witnessed(
+        &self,
+        authority: RequestAuthority,
+        token: [u8; 16],
+        through: u64,
+        close: bool,
+        witness: Option<&super::nvmeof::live_storage::LiveCommitWitness>,
+    ) -> Result<
+        (
+            super::nvmeof::live_storage::LiveAdoption,
+            super::tcp::AdoptProfile,
+        ),
+        StorageError,
+    > {
+        self.adopt_live_extent_impl(authority, token, through, close, None, witness)
     }
 
     pub fn self_adopt_live_extent(&self) -> Result<(), StorageError> {
@@ -1627,6 +1659,11 @@ impl PartitionLog {
         #[cfg(test)]
         self.pause_live_at(LivePausePoint::ScanSnapshot);
         if let Some((token, end, observed)) = pending {
+            // The owner's own scan is the read-path durability helper, not the
+            // coordinator's declaration: it publishes receipts this owner can
+            // name, and nothing it publishes becomes coordinator-visible
+            // (replay is bounded by the witness). The declaration bounds the
+            // adoption requests it answers and the sealed replay.
             self.adopt_live_extent_impl(
                 RequestAuthority {
                     epoch: self.config().inventory.epoch,
@@ -1635,7 +1672,89 @@ impl PartitionLog {
                 end,
                 false,
                 Some(observed),
+                None,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Apply one committed-prefix witness declaration to the open extent.
+    ///
+    /// The witness is monotone (I10): each declaration of the same extent cuts
+    /// at least as far as the previous one, so the adopted frontier never
+    /// regresses. When the already-adopted prefix reaches the declared
+    /// frontier, the receipt count and digest must match it exactly, so a
+    /// coordinator that disagrees with the owner about what was committed
+    /// learns it here instead of publishing a different prefix.
+    fn declare_live_witness(
+        &self,
+        state: &mut State,
+        token: [u8; 16],
+        through: u64,
+        witness: &super::nvmeof::live_storage::LiveCommitWitness,
+    ) -> Result<(), StorageError> {
+        if witness.token != token {
+            return Err(StorageError::Invalid(
+                "committed witness names another extent",
+            ));
+        }
+        if witness.epoch != self.config().inventory.epoch {
+            return Err(StorageError::Invalid(
+                "committed witness names another epoch",
+            ));
+        }
+        let Some(open) = state
+            .open_live_extent
+            .as_mut()
+            .filter(|open| open.extent.token == token)
+        else {
+            // A stale declaration for an extent this owner already retired
+            // bounds nothing; the adoption status check answers the request.
+            return Ok(());
+        };
+        if witness.start != open.extent.start
+            || witness.committed_end > open.extent.end
+            || !witness.committed_end.is_multiple_of(4096)
+        {
+            return Err(StorageError::Invalid(
+                "committed witness geometry differs from the extent",
+            ));
+        }
+        // The owner's own opportunistic scan can run ahead of the first
+        // declaration; it cannot un-adopt what it already published. The bound
+        // is therefore the witness, never below the adopted frontier, and it
+        // only ever tightens from the extent end.
+        let bound = witness.committed_end.max(open.adoption.adopted_end);
+        open.committed_end = bound;
+        if witness.committed_end >= open.adoption.adopted_end {
+            open.declared = Some((
+                witness.committed_end,
+                witness.receipt_count,
+                witness.receipt_digest,
+            ));
+        } else {
+            // The declared frontier is behind what this owner already
+            // published: nothing at it can be verified, and the frame above it
+            // never becomes visible through the coordinator (the replay is
+            // itself bounded by this witness).
+            open.declared = None;
+        }
+        if through > open.committed_end {
+            return Err(StorageError::Invalid(
+                "adoption extends beyond the committed witness",
+            ));
+        }
+        // The owner may have adopted exactly this prefix before the witness
+        // arrived (its own scan is unbounded until the first declaration). The
+        // digest then decides, and a mismatch is a lost-ack disagreement, not
+        // a truncation.
+        if open.adoption.adopted_end == witness.committed_end
+            && (open.adoption.receipt_count != witness.receipt_count
+                || open.adoption.receipt_digest != witness.receipt_digest)
+        {
+            return Err(StorageError::Invalid(
+                "live adoption receipt count or digest differs from the committed witness",
+            ));
         }
         Ok(())
     }
@@ -1647,6 +1766,7 @@ impl PartitionLog {
         through: u64,
         close: bool,
         opportunistic: Option<super::nvmeof::live_storage::LiveAdoption>,
+        witness: Option<&super::nvmeof::live_storage::LiveCommitWitness>,
     ) -> Result<
         (
             super::nvmeof::live_storage::LiveAdoption,
@@ -1659,6 +1779,13 @@ impl PartitionLog {
         let result = (|| {
             if authority.epoch != self.config().inventory.epoch {
                 return Err(StorageError::Fenced);
+            }
+            // I9: the declaration bounds this adoption before any byte is
+            // planned, and an adoption declared past the witness is refused
+            // rather than silently truncated.
+            if let Some(witness) = witness {
+                let mut state = self.state.lock();
+                self.declare_live_witness(&mut state, token, through, witness)?;
             }
             // A round publishes up to 32 frames or drains pressure. Larger
             // rounds reduce attempts; each successful frame still advances by
@@ -1981,6 +2108,21 @@ impl PartitionLog {
                 // pins the round's read allocations any more.
                 restore_adoption_owners(&mut round, [first_owner, second_owner]);
                 let adopted_end = open.adoption.adopted_end;
+                // The round reached the declared frontier: the digest must be
+                // the one the coordinator committed. A mismatch means the two
+                // sides disagree about the committed prefix, so the round is
+                // refused instead of publishing it (design §6.2, test 6).
+                let witness_mismatch = open.declared.is_some_and(|(end, count, digest)| {
+                    open.adoption.adopted_end == end
+                        && (open.adoption.receipt_count != count
+                            || open.adoption.receipt_digest != digest)
+                });
+                if witness_mismatch && failure.is_none() {
+                    open.declared = None;
+                    failure = Some(StorageError::Invalid(
+                        "live adoption receipt count or digest differs from the committed witness",
+                    ));
+                }
                 state.open_live_extent = Some(open);
                 if let Some(error) = failure {
                     // The validated prefix above stays published; only the

@@ -8,10 +8,12 @@ are the median of the two repetitions unless the row names one cell. LOCAL numbe
 locks; they are not fleet numbers.
 
 **Metric used for decisions: wait ns per operation** (total wait on the lock / operations),
-compared with the mean operation latency (mean in-flight / rate). The report's "hold share"
-column is not usable as is: it does not scale the 1-in-64 hold samples, and it exceeds 100 %
-for locks held concurrently (shared `RwLock` reads, one `lane.client` per lane). Hold times
-below are means per sampled acquisition.
+compared with the mean operation latency (mean in-flight / rate). Hold share (corrected
+report: hold sum estimated as mean sampled hold x acquisitions, divided by the window and by
+the instance count where it is known) confirms the ranking: point reads c16 1 KiB lane driver
+47 % and flight registry 34 % of each instance's window; c36 flight registry 70 %, lane driver
+60 %. The Sui write gate is held (shared) for 97-99 % of the write window with no waiter.
+Hold times in the table are means per sampled acquisition.
 
 Scope: every lock, condvar, park point and single-thread stage on the distributed
 TideHunter hot paths (`put`, `put_batch`, `get`, `get_many`, `exists`, iterator), plus the
