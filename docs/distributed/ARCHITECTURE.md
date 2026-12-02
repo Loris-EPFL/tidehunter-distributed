@@ -283,6 +283,16 @@ The bound check runs before the fence sweep. The trim runs only at open, after
 the reservation (`fencing_generations` `maintain`, one caller). No trim runs
 while the database is open.
 
+The fence sweep is the open step whose work is sized by an owner's WAL
+geometry: each owner creates the new generation's first WAL file and maps its
+first fragment. A stream the open itself created holds no stale byte, so its
+first writer does not clear the fragment tail (`wal/mod.rs`
+`into_writer_with_last_processed`). Only a writer that starts over bytes an
+earlier open could have written clears above its start. Clearing a created
+fragment costs one faulted and journaled page per 4 KiB, seconds at a 1 GiB
+fragment, and it ran per owner inside one fencing request; that work, not the
+request's own bookkeeping, is what the owner's lifecycle deadline must cover.
+
 - An open at bound−1 reserves its generation and trims what is eligible.
 - A coordinator that finds the database at the bound refuses the open with a
   typed error. The error names the owner count, the retained count and the

@@ -113,25 +113,26 @@ fn a_covered_caller_takes_no_lock_on_the_publish_path() {
     db.shutdown().unwrap();
 }
 
-/// The actor's bounded inbox pushes back on its producers: with the actor
-/// parked, a worker's hand-off is refused after the inbox capacity, the worker
-/// retains the receipts instead of dropping them (they are already durable at
-/// the owner), it stops submitting, and every write completes once the actor
-/// resumes.
+/// The actor's bounded inbox pushes back on its producers *before* the
+/// hand-off: with the actor parked, the owner worker can reserve no more
+/// receipt-message slots, so it seals no further frame. Nothing durable waits
+/// behind publication (no receipt is retained), and every write completes once
+/// the actor resumes.
 #[test]
-fn a_full_actor_inbox_backpressures_the_worker_and_loses_nothing() {
+fn a_full_actor_inbox_backpressures_the_worker_before_the_hand_off() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        // One frame in flight, so each write contributes exactly one receipt
-        // message and the inbox fills at a known count.
+        // One frame in flight, so each harvested frame hands over its messages
+        // before the next one is sealed and the inbox fills at a known count.
         config.live_nvme.leased_write_window = Some(1);
     });
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     let (hook, parked, resume) = gate();
     core.test_hooks.lock().actor_pause = Some(hook);
-    // One message per harvested frame, and a frame carries at most this
-    // fixture's two batches: more than 16 frames are needed to fill the inbox.
-    let offers = 48usize;
+    // The fixture admits 64 batches (its sequencer ring) and a group carries at
+    // most two batches, so the frames that reach the parked actor hand over at
+    // least the inbox capacity in messages.
+    let offers = 64usize;
     let writers: Vec<_> = (0..offers)
         .map(|seed| {
             spawn_write(
@@ -145,15 +146,21 @@ fn a_full_actor_inbox_backpressures_the_worker_and_loses_nothing() {
     // consumes anything; the writers exist first because a parked actor has
     // nothing to wake it except their hand-offs.
     parked.recv_timeout(WAIT).unwrap();
-    // The inbox holds `RECEIPT_INBOX` messages; the next hand-off is refused and
-    // retained by the worker, which then submits no further frame.
-    wait_for("the inbox filled and a hand-off was refused", || {
-        core.publisher.shared.retained() >= 1
+    // The inbox holds `RECEIPT_INBOX` messages; the next frame cannot reserve
+    // a slot, so the worker seals nothing more and no hand-off is refused.
+    let capacity = crate::distributed::tcp::APPEND_COMMAND_WINDOW + 1;
+    wait_for("the inbox filled", || {
+        core.publisher.shared.queue_depth() == capacity
     });
-    assert!(
-        core.publisher.shared.queue_depth() <= 16,
-        "the inbox exceeded its bound: {}",
-        core.publisher.shared.queue_depth()
+    assert_eq!(
+        core.publisher.receipt_room(0),
+        0,
+        "the permit room must be exhausted when the inbox is full"
+    );
+    assert_eq!(
+        core.publisher.shared.retained(),
+        0,
+        "a reserved hand-off was refused"
     );
     assert_eq!(
         core.publisher.shared.published(),

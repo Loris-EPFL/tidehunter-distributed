@@ -13,7 +13,7 @@
 //!
 //! | channel | producer → consumer | capacity | full policy |
 //! |---|---|---|---|
-//! | `receipts[owner]` | that owner's worker → actor | `RECEIPT_INBOX` messages, one per harvested frame | shed to the producer: `try_send` returns the receipts and the worker stops submitting until it hands them over, so nothing is dropped and memory stays bounded |
+//! | `receipts[owner]` | that owner's worker → actor | `RECEIPT_INBOX` messages, one per caller group of a harvested frame | applied before the seal: the worker reserves a slot per message from the owner's [`PublicationBudget`] and the actor returns the slot when it consumes the message, so the inbox fills only from frames that were already submitted, and a reserved hand-off is never refused |
 //! | `control` | cold callers and worker wakes → actor | `CONTROL_CAPACITY` | the caller waits with its deadline (`send_control`); `Wake` is coalescing, so a full inbox already guarantees a wake |
 //!
 //! Shutdown: `ControlMsg::Stop` drains both inboxes, publishes what is still
@@ -38,6 +38,7 @@ use super::super::{
     AuthorityManifest, CompleteBatch, DurableBatch, LocalDbError, Mutation, MutationVersion,
     StreamPosition, WriteTimelineStage,
 };
+use super::completion::{PublicationBudget, PublicationPermit};
 use super::core::{PendingExtent, PublisherState, WriteCore};
 use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
@@ -57,10 +58,15 @@ use std::time::{Duration, Instant};
 /// behind a burst; the producer waits with its own deadline instead of growing
 /// this queue.
 const CONTROL_CAPACITY: usize = 64;
-/// Receipt messages per owner. One message is one harvested frame; the leased
-/// window is 31 frames at the campaign configuration, so this bound plus the one
-/// frame a worker may retain is a small fraction of a window.
-const RECEIPT_INBOX: usize = 16;
+/// Receipt messages per owner. One message is one caller group of a harvested
+/// frame; a frame holds its reserved slots from the seal until the actor
+/// consumes its messages, so this bound must cover the largest leased window
+/// the owner occupancy allows (`APPEND_COMMAND_WINDOW`, 31). Each frame carries
+/// one message per caller group, so a frame with fewer groups than the window
+/// leaves the rest for other frames; the owner worker caps one frame at the
+/// room left (`PublicationBudget::available`). Derived from the window bound so
+/// a larger control window can never silently shrink the frames in flight.
+const RECEIPT_INBOX: usize = crate::distributed::tcp::APPEND_COMMAND_WINDOW + 1;
 /// Receipt messages one publication pass consumes. Bounds how long a control
 /// request waits behind a burst; a leftover is drained by the next pass before
 /// the actor blocks.
@@ -157,8 +163,10 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
 /// What [`PublisherHandle::offer`] did with one frame's receipts.
 pub(crate) enum Offered {
     Accepted,
-    /// The owner's inbox is full: the caller keeps the receipts and stops
-    /// submitting until it can hand them over.
+    /// The owner's inbox is full. A producer that reserved its slots with
+    /// [`PublisherHandle::try_reserve`] never sees this: it means the permit
+    /// accounting and the channel disagree, so the owner worker fail-stops its
+    /// stream instead of retaining the receipts.
     Retained(Vec<(u64, DurableBatch)>),
     /// The actor is gone, or the authority failed: the receipts are not needed,
     /// because every caller's outcome is already installed as unknown.
@@ -169,6 +177,10 @@ pub(crate) enum Offered {
 pub(in crate::distributed::remote_db) struct PublisherShared {
     pub(super) floor: Arc<PublishedFloor>,
     pub(super) range: Arc<RangeGate>,
+    /// Per-owner receipt-inbox capacity. The owner worker takes a token per
+    /// message it will hand over before it seals a frame; the actor returns
+    /// one token as it consumes a message (this module, `drain_receipts`).
+    pub(super) budgets: Vec<Arc<PublicationBudget>>,
     /// Receipt messages queued but not yet consumed by a pass (gauge).
     queue_depth: AtomicUsize,
     /// `PublisherState.recent` resident bytes, published so the metadata
@@ -279,9 +291,13 @@ impl PublisherHandle {
             receivers.push(receive);
         }
         let (control, inbox) = mpsc::sync_channel(CONTROL_CAPACITY);
+        let budgets = (0..owners)
+            .map(|_| PublicationBudget::new(RECEIPT_INBOX))
+            .collect();
         let shared = Arc::new(PublisherShared {
             floor,
             range,
+            budgets,
             queue_depth: AtomicUsize::new(0),
             resident_bytes: AtomicUsize::new(state.recent.resident_bytes()),
             counters,
@@ -340,6 +356,36 @@ impl PublisherHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Running { join });
         Ok(())
+    }
+
+    /// Reserves `messages` receipt-inbox slots for one owner, or `None` when
+    /// the bound is reached. Runs on the owner worker before it seals a frame:
+    /// holding the slots is what makes its later hand-off unrefusable, so a
+    /// durable frame never waits behind the actor.
+    pub(in crate::distributed::remote_db) fn try_reserve(
+        &self,
+        owner: u32,
+        messages: usize,
+    ) -> Option<PublicationPermit> {
+        if self.stopped() {
+            // Every later offer is discarded, so no inbox slot is needed.
+            return Some(PublicationPermit::unmetered());
+        }
+        let index = *self.partition_indexes.get(&owner)?;
+        self.shared.budgets.get(index)?.take(messages)
+    }
+
+    /// Receipt messages one owner's inbox can admit now. The owner worker
+    /// sizes a frame's message count with it, so `try_reserve` never asks for
+    /// more slots than the whole inbox holds.
+    pub(in crate::distributed::remote_db) fn receipt_room(&self, owner: u32) -> usize {
+        if self.stopped() {
+            return usize::MAX;
+        }
+        self.partition_indexes
+            .get(&owner)
+            .and_then(|index| self.shared.budgets.get(*index))
+            .map_or(0, |budget| budget.available())
     }
 
     /// Hands one frame's receipts over without blocking. Runs on the owner
@@ -730,12 +776,18 @@ impl PublisherActor {
         let mut burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = SmallVec::new();
         while burst.len() < RECEIPT_BURST {
             let mut progressed = false;
-            for receiver in receipts {
+            for (index, receiver) in receipts.iter().enumerate() {
                 if burst.len() == RECEIPT_BURST {
                     break;
                 }
                 if let Ok(message) = receiver.try_recv() {
                     self.shared.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                    // The message left the inbox: its slot is free for the
+                    // owner's next frame, which is the whole bound the
+                    // publication permit applies.
+                    if let Some(budget) = self.shared.budgets.get(index) {
+                        budget.release();
+                    }
                     burst.push(message);
                     progressed = true;
                 }

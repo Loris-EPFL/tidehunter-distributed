@@ -32,7 +32,10 @@ PROFILE_COUNTERS = {'lease_reserve_ns': 'lease_profile_samples',
                     'lease_publish_ns': 'lease_profile_samples',
                     'adopt_owner_ns': 'adopt_profile_samples',
                     'adopt_close_scan_ns': 'adopt_profile_samples',
-                    'adopt_close_scan_bytes': 'adopt_profile_samples'}
+                    'adopt_close_scan_bytes': 'adopt_profile_samples',
+                    # Frames in flight right after each submission: the sum over
+                    # samples is the mean window occupancy K of the case.
+                    'leased_slots_in_flight': 'leased_slots_in_flight_samples'}
 RESULTS += tuple(name + '_mean' for name in PROFILE_COUNTERS) + (
     'lease_profile_samples', 'adopt_profile_samples', 'extent_preleases', 'extent_switch_waits',
     'leased_worker_waits', 'leased_worker_wait_timeouts', 'worker_timeouts_per_frame')
