@@ -353,9 +353,186 @@ enum PendingTarget {
     Prelease,
 }
 
-struct ExtentState {
+/// One caller group of a sealed frame: the version its receipts start at, how
+/// many receipts it covers, and the handle its callers park on.
+///
+/// It rides the frame's [`Slot`] from seal to release, so the worker keeps no
+/// parallel submission-order deque of its own.
+pub(crate) type LeasedMembers = Vec<(
+    crate::distributed::codec::BatchVersion,
+    usize,
+    crate::distributed::remote_db::write_core::completion::GroupCompletion,
+)>;
+
+/// One reserved frame, from seal until its receipts are released.
+///
+/// A slot names the extent grant that owns its bytes, so a rollover never moves
+/// a frame's bookkeeping to an extent the frame was not written to.
+struct Slot {
+    /// The completion-queue identity the submission returns.
+    id: u64,
+    token: [u8; 16],
+    start: u64,
+    end: u64,
+    prefix: LeasedPrefix,
+    receipts: Vec<super::DurableBatch>,
+    members: LeasedMembers,
+    deadline: Instant,
+    submitted_at: Instant,
+    completed: bool,
+    durable_at_completion: bool,
+    sample: Option<crate::distributed::write_timeline::LiveGroupSample>,
+    /// The frame carries a sampled put, so its completion is that put's stage.
+    sampled: bool,
+    frame_len: usize,
+}
+
+/// The frames in reservation order, bounded by the number of slots.
+///
+/// `next_seq - release_seq` is the in-flight count. The assembler is the only
+/// writer: reservation appends at `next_seq` and release pops at `release_seq`,
+/// so the physical order of the ring is the owner's sequence order (I1).
+struct SlotRing {
+    slots: Box<[Option<Slot>]>,
+    next_seq: u64,
+    release_seq: u64,
+}
+
+/// Maximum live slots. Every owner append window is bounded by
+/// `APPEND_COMMAND_WINDOW`, so a larger window only makes the ring full sooner
+/// and defers submission; it never grows the ring.
+const LEASED_SLOT_COUNT: usize = crate::distributed::tcp::APPEND_COMMAND_WINDOW;
+
+impl Default for SlotRing {
+    fn default() -> Self {
+        Self {
+            slots: Box::new(std::array::from_fn::<Option<Slot>, LEASED_SLOT_COUNT, _>(
+                |_| None,
+            )),
+            next_seq: 0,
+            release_seq: 0,
+        }
+    }
+}
+
+impl SlotRing {
+    fn len(&self) -> usize {
+        usize::try_from(self.next_seq - self.release_seq).unwrap_or(usize::MAX)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.next_seq == self.release_seq
+    }
+
+    fn is_full(&self) -> bool {
+        self.len() == self.slots.len()
+    }
+
+    /// Append one sealed frame. Full is the caller's admission decision, so it
+    /// is an error here: a silent drop would strand the frame's callers.
+    fn push(&mut self, slot: Slot) -> Result<(), super::TcpError> {
+        let index = usize::try_from(self.next_seq % self.slots.len() as u64)
+            .map_err(|_| super::TcpError::new("leased slot index overflow"))?;
+        if self.slots[index].is_some() {
+            return Err(super::TcpError::new("leased slot ring is full"));
+        }
+        self.slots[index] = Some(slot);
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| super::TcpError::new("leased slot sequence overflow"))?;
+        Ok(())
+    }
+
+    fn front(&self) -> Option<&Slot> {
+        if self.is_empty() {
+            return None;
+        }
+        let index = usize::try_from(self.release_seq % self.slots.len() as u64).ok()?;
+        self.slots[index].as_ref()
+    }
+
+    /// The frame `offset` places behind the release front, for tests.
+    #[cfg(test)]
+    fn at(&self, offset: usize) -> Option<&Slot> {
+        let seq = self.release_seq.checked_add(offset as u64)?;
+        if seq >= self.next_seq {
+            return None;
+        }
+        let index = usize::try_from(seq % self.slots.len() as u64).ok()?;
+        self.slots[index].as_ref()
+    }
+
+    /// Mutable form of [`SlotRing::at`], for tests.
+    #[cfg(test)]
+    fn at_mut(&mut self, offset: usize) -> Option<&mut Slot> {
+        let seq = self.release_seq.checked_add(offset as u64)?;
+        if seq >= self.next_seq {
+            return None;
+        }
+        let index = usize::try_from(seq % self.slots.len() as u64).ok()?;
+        self.slots[index].as_mut()
+    }
+
+    /// The newest reservation, for a test that mutates the frame it just
+    /// submitted.
+    #[cfg(test)]
+    fn back_mut(&mut self) -> Option<&mut Slot> {
+        if self.is_empty() {
+            return None;
+        }
+        let seq = self.next_seq.checked_sub(1)?;
+        let index = usize::try_from(seq % self.slots.len() as u64).ok()?;
+        self.slots[index].as_mut()
+    }
+
+    #[cfg(test)]
+    fn front_mut(&mut self) -> Option<&mut Slot> {
+        if self.is_empty() {
+            return None;
+        }
+        let index = usize::try_from(self.release_seq % self.slots.len() as u64).ok()?;
+        self.slots[index].as_mut()
+    }
+
+    /// Remove the release-order front. The caller has already proven it
+    /// durable and committed.
+    fn pop_front(&mut self) -> Option<Slot> {
+        let index = usize::try_from(self.release_seq % self.slots.len() as u64).ok()?;
+        let slot = self.slots[index].take()?;
+        self.release_seq = self.release_seq.checked_add(1)?;
+        Some(slot)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Slot> {
+        (self.release_seq..self.next_seq).filter_map(|seq| {
+            let index = usize::try_from(seq % self.slots.len() as u64).ok()?;
+            self.slots[index].as_ref()
+        })
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
+        self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+
+    fn find_mut(&mut self, id: u64) -> Option<&mut Slot> {
+        self.iter_mut()
+            .find(|slot| slot.id == id && !slot.completed)
+    }
+
+    /// Whether any frame of `token` is still in the ring. A closing extent is
+    /// adopted and recycled only when this is false.
+    fn has_token(&self, token: [u8; 16]) -> bool {
+        self.iter().any(|slot| slot.token == token)
+    }
+}
+
+struct Extent {
     lease: super::LiveLeased,
-    cursor: u64,
+    /// Reservation front: the next byte no frame has claimed. One CAS per
+    /// sealed frame (design §5.4); the assembler is the only writer today, and
+    /// the atomic keeps a second sealer legal without a redesign.
+    wal_cursor: std::sync::atomic::AtomicU64,
     written_end: u64,
     acknowledged: LeasedPrefix,
     reserved: LeasedPrefix,
@@ -379,20 +556,37 @@ struct ExtentState {
     prefixes: std::collections::VecDeque<LeasedPrefix>,
 }
 
-struct LeasedFlight {
-    id: u64,
-    start: u64,
-    end: u64,
-    prefix: LeasedPrefix,
-    receipts: Vec<super::DurableBatch>,
-    deadline: Instant,
-    submitted_at: Instant,
-    completed: bool,
-    durable_at_completion: bool,
-    sample: Option<crate::distributed::write_timeline::LiveGroupSample>,
-    /// The frame carries a sampled put, so its completion is that put's stage.
-    sampled: bool,
-    frame_len: usize,
+impl Extent {
+    /// The reservation front, read once. Only the assembler reserves today, so
+    /// this is a plain read on the fast path.
+    fn cursor(&self) -> u64 {
+        // Acquire pairs with the releasing CAS below and with any reader that
+        // derives committed bytes from the reservation.
+        self.wal_cursor.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Reserve `len` bytes at the front of this grant. `None` when the frame
+    /// does not fit: the caller switches or defers, never rewinds (I2).
+    fn reserve(&self, len: u64) -> Option<u64> {
+        let mut cursor = self.cursor();
+        loop {
+            let end = cursor.checked_add(len)?;
+            if end > self.lease.extent.end {
+                return None;
+            }
+            match self.wal_cursor.compare_exchange_weak(
+                cursor,
+                end,
+                // AcqRel publishes the reservation and observes a competing
+                // one; a failed attempt only needs the fresh value.
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(cursor),
+                Err(actual) => cursor = actual,
+            }
+        }
+    }
 }
 
 pub(crate) enum LeasedSubmit {
@@ -441,8 +635,8 @@ struct ResumeRewrite {
 /// The existing per-owner worker owns this state, with no additional lock.
 #[derive(Default)]
 pub(super) struct LeasedWriter {
-    current: Option<ExtentState>,
-    closing: Option<ExtentState>,
+    current: Option<Extent>,
+    closing: Option<Extent>,
     next: Option<super::LiveLeased>,
     receipt_config: Option<super::PartitionConfig>,
     pending: Option<PendingAdoption>,
@@ -472,7 +666,13 @@ pub(super) struct LeasedWriter {
     committer: Option<CommitCommitter>,
     /// Two deques, allocated at configuration and recycled after validated close.
     prefix_buffers: [std::collections::VecDeque<LeasedPrefix>; 2],
-    flights: std::collections::VecDeque<LeasedFlight>,
+    /// Frames sealed and not yet released, in reservation order. A slot owns
+    /// its extent token, its receipt prefix and its caller handles.
+    slots: SlotRing,
+    /// Caller handles exported by one release walk, keyed by the frame they
+    /// belong to. Only frames that carried caller groups appear: a direct
+    /// client's own submissions have none. The worker takes them once per turn.
+    released_members: Vec<(u64, LeasedMembers)>,
     completions: Vec<crate::distributed::nvmeof::live_io::LiveCompletion>,
     flight_bound: usize,
     next_flight_id: u64,
@@ -670,6 +870,19 @@ impl LiveWriteQueue {
             self.controller_lost,
         )
     }
+
+    /// The same probe for one completion's captured errno. A pass that reaps
+    /// several writes no longer leaves the failure's errno in the queue-level
+    /// record, so the frame's own verdict must drive the classification.
+    fn completion_controller_lost(&self, errno: Option<i32>) -> bool {
+        lost_controller(
+            &crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
+            errno,
+            self.lease.as_ref(),
+            #[cfg(test)]
+            self.controller_lost,
+        )
+    }
 }
 
 /// Whether `error` names a break of `lease`'s controller rather than a device
@@ -837,7 +1050,6 @@ impl super::Client {
         }
         let capacity = config.max_inflight_requests.min(owner_append_occupancy);
         self.live_leased.flight_bound = capacity;
-        self.live_leased.flights.reserve(capacity);
         self.live_leased.completions.reserve(capacity);
         for buffer in &mut self.live_leased.prefix_buffers {
             if buffer.capacity() == 0 {
@@ -849,7 +1061,7 @@ impl super::Client {
         if self.live_config.as_ref() != Some(config) {
             {
                 assert!(
-                    self.live_leased.flights.is_empty(),
+                    self.live_leased.slots.is_empty(),
                     "queue change has waiting leased replies"
                 );
                 self.drain_live_writer(&mut Vec::new(), None)?;
@@ -895,9 +1107,9 @@ impl LeasedWriter {
         let start = leased.extent.start;
         let prefixes = std::mem::take(&mut self.prefix_buffers[0]);
         self.prefix_buffers.swap(0, 1);
-        self.current = Some(ExtentState {
+        self.current = Some(Extent {
             lease: leased,
-            cursor: start,
+            wal_cursor: std::sync::atomic::AtomicU64::new(start),
             written_end: start,
             acknowledged: LeasedPrefix {
                 end: start,
@@ -926,7 +1138,7 @@ impl LeasedWriter {
         });
     }
 
-    fn recycle(&mut self, mut extent: ExtentState) {
+    fn recycle(&mut self, mut extent: Extent) {
         // A closed extent adopted its whole prefix, so its retained frames were
         // pruned already; drop any residue so a later resume cannot rewrite a
         // grant that no longer exists.
@@ -948,9 +1160,37 @@ impl LeasedWriter {
         };
         self.prefix_buffers[index] = extent.prefixes;
     }
+
+    /// The open grant `token` names, if it is still installed. At most two
+    /// extents are alive, so the search is two comparisons.
+    fn extent(&self, token: [u8; 16]) -> Option<&Extent> {
+        [self.current.as_ref(), self.closing.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|extent| extent.lease.extent.token == token)
+    }
 }
 
-impl ExtentState {
+/// The mutable grant `token` names. Split out of [`LeasedWriter`] so a caller
+/// that still needs another field (the commit ledger, the counters) does not
+/// borrow the whole state.
+fn extent_mut<'a>(
+    current: &'a mut Option<Extent>,
+    closing: &'a mut Option<Extent>,
+    token: [u8; 16],
+) -> Option<&'a mut Extent> {
+    if current
+        .as_ref()
+        .is_some_and(|extent| extent.lease.extent.token == token)
+    {
+        return current.as_mut();
+    }
+    closing
+        .as_mut()
+        .filter(|extent| extent.lease.extent.token == token)
+}
+
+impl Extent {
     /// The committed-prefix witness this extent declares to its owner.
     fn witness(&self) -> crate::distributed::nvmeof::live_storage::LiveCommitWitness {
         crate::distributed::nvmeof::live_storage::LiveCommitWitness {
@@ -1350,6 +1590,13 @@ impl super::Client {
     /// Retire a closing extent the owner closed. The harvest path and the
     /// resume's declaration both run this one bookkeeping.
     fn recycle_closing(&mut self) -> Result<(), super::TcpError> {
+        if let Some(closing) = self.live_leased.closing.as_ref()
+            && self.live_leased.slots.has_token(closing.lease.extent.token)
+        {
+            return Err(super::TcpError::new(
+                "closed extent still has frames in flight",
+            ));
+        }
         let closing = self
             .live_leased
             .closing
@@ -1566,7 +1813,13 @@ impl super::Client {
     /// `flush` drops that threshold for a lifecycle event, and a retained-frame
     /// deferral asks for the same flush so it can never wait forever.
     fn adoption_target(&self, flush: bool) -> Option<PendingTarget> {
-        if self.live_leased.closing.is_some() {
+        if let Some(closing) = self.live_leased.closing.as_ref() {
+            // A close declares the extent's written prefix. A slot still in
+            // flight was submitted above that prefix, so the owner must not
+            // retire the grant before the release walk proves it.
+            if self.live_leased.slots.has_token(closing.lease.extent.token) {
+                return None;
+            }
             return Some(PendingTarget::Closing);
         }
         let current = self.live_leased.current.as_ref()?;
@@ -1631,6 +1884,19 @@ impl super::Client {
         while self.live_leased.closing.is_some()
             || (require_next && self.live_leased.next.is_none())
         {
+            // Every caller settles its frames first. A close cannot be
+            // declared while one is in flight, so waiting here would never
+            // make progress: name the invariant instead of spinning.
+            if self
+                .live_leased
+                .closing
+                .as_ref()
+                .is_some_and(|closing| self.live_leased.slots.has_token(closing.lease.extent.token))
+            {
+                return Err(super::TcpError::new(
+                    "closing extent still has frames in flight",
+                ));
+            }
             self.submit_leased_adoption(true)?;
             self.progress_session()?;
             self.harvest_leased_adoption()?;
@@ -1782,6 +2048,8 @@ impl super::Client {
             if client.live_leased.current.is_none() {
                 return Ok(());
             }
+            // The ring is empty here, so `write_leased_skip` reaps its marker
+            // before this close declares the prefix below it.
             client.write_leased_skip()?;
             client.adopt_leased_sync(true, false)?;
             if let Some(next) = client.live_leased.next.take() {
@@ -1816,8 +2084,8 @@ impl super::Client {
             // waits on it. After a resume detached that queue, no flight is
             // owed a CQE by the one now bound, so the check does not apply.
             if !self.live_leased.queue_detached {
-                debug_assert!(self.live_leased.flights.is_empty());
-                if !self.live_leased.flights.is_empty() {
+                debug_assert!(self.live_leased.slots.is_empty());
+                if !self.live_leased.slots.is_empty() {
                     return Err(super::TcpError::new(
                         "leased queue rebind with writes in flight",
                     ));
@@ -2138,7 +2406,7 @@ impl super::Client {
                 || config.polled_writes
                 || self.leased_write_window() == 1
                 || len < config.leased_flush_min_frame_bytes
-                || (self.live_leased.flights.is_empty() && queue_empty);
+                || (self.live_leased.slots.is_empty() && queue_empty);
             let sync = if tier == crate::distributed::durability::DurabilityTier::Synchronous
                 && durable_at_completion
             {
@@ -2394,7 +2662,63 @@ impl super::Client {
     }
 
     pub(crate) fn leased_flights_in_flight(&self) -> usize {
-        self.live_leased.flights.len()
+        self.live_leased.slots.len()
+    }
+
+    /// Attach a submitted frame's caller groups to its slot. Called by the
+    /// worker on the submitting thread, before the next harvest, so the slot
+    /// owns the handles for the whole time they can be released.
+    pub(crate) fn attach_leased_members(
+        &mut self,
+        id: u64,
+        members: LeasedMembers,
+    ) -> Result<(), (LeasedMembers, super::TcpError)> {
+        let Some(slot) = self.live_leased.slots.iter_mut().find(|slot| slot.id == id) else {
+            return Err((
+                members,
+                super::TcpError::new("submitted frame has no leased slot"),
+            ));
+        };
+        if slot.frame_len == 0 || !slot.members.is_empty() {
+            return Err((
+                members,
+                super::TcpError::new("leased slot cannot take caller groups"),
+            ));
+        }
+        slot.members = members;
+        Ok(())
+    }
+
+    /// The oldest unresolved batch version of this stream, when one is known.
+    /// A failure record names it so the authority can mark exactly the writes
+    /// whose outcome is unknown.
+    pub(crate) fn leased_first_unresolved(&self) -> Option<BatchVersion> {
+        self.live_leased
+            .slots
+            .iter()
+            .find_map(|slot| slot.members.first().map(|(version, _, _)| *version))
+    }
+
+    /// The caller groups of the frames released since the last call, in the
+    /// same order as the receipts that release walk returned.
+    pub(crate) fn take_released_members(&mut self) -> Vec<(u64, LeasedMembers)> {
+        std::mem::take(&mut self.live_leased.released_members)
+    }
+
+    /// Every caller group this writer still owes an answer for: released but
+    /// not yet handed to publication, then the frames still in the ring.
+    pub(crate) fn take_unresolved_members(&mut self) -> Vec<LeasedMembers> {
+        let mut members: Vec<LeasedMembers> =
+            std::mem::take(&mut self.live_leased.released_members)
+                .into_iter()
+                .map(|(_, members)| members)
+                .collect();
+        for slot in self.live_leased.slots.iter_mut() {
+            if !slot.members.is_empty() {
+                members.push(std::mem::take(&mut slot.members));
+            }
+        }
+        members
     }
 
     pub(crate) fn progress_leased_flights(
@@ -2448,7 +2772,7 @@ impl super::Client {
         use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
-        if self.live_leased.flights.is_empty() {
+        if self.live_leased.slots.is_empty() {
             return Ok(());
         }
         // The pre-harvest probe and the trailing probes take separate samples:
@@ -2457,10 +2781,10 @@ impl super::Client {
         let now = Instant::now();
         if self
             .live_leased
-            .flights
+            .slots
             .iter()
-            .find(|flight| !flight.completed)
-            .is_some_and(|flight| now >= flight.deadline)
+            .find(|slot| !slot.completed)
+            .is_some_and(|slot| now >= slot.deadline)
         {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
@@ -2574,12 +2898,7 @@ impl super::Client {
                 crate::failpoints::write_model::boundary("leased_flush_completed");
                 continue;
             }
-            let Some(flight) = self
-                .live_leased
-                .flights
-                .iter_mut()
-                .find(|flight| flight.id == completion.id && !flight.completed)
-            else {
+            let Some(slot) = self.live_leased.slots.find_mut(completion.id) else {
                 if let Some(counters) = &self.live_counters {
                     counters.record_leased_write_failure(LiveWriteFailure::Failed);
                     counters.record_unknown_write();
@@ -2593,7 +2912,7 @@ impl super::Client {
                 ));
             };
             if let Some(timeline) = timeline {
-                timeline.live_group_event(flight.sample, Stage::LiveIoCompleted);
+                timeline.live_group_event(slot.sample, Stage::LiveIoCompleted);
             }
             if !matches!(completion.result, Ok(LiveIoResult::Written)) {
                 if let Some(counters) = &self.live_counters {
@@ -2607,26 +2926,31 @@ impl super::Client {
                     counters.record_leased_write_failure(failure);
                     counters.record_unknown_write();
                 }
+                // Classify with this completion's own errno: a pass that
+                // reaps several writes clears the queue-level record on each
+                // success, so the pass value may belong to a later frame.
+                let errno = completion.errno;
+                let lost = writer.completion_controller_lost(errno);
                 return Err(resume::classify_io_error(
                     crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
-                    write_errno,
-                    write_lost,
+                    errno,
+                    lost,
                 ));
             }
             if let Some(counters) = &self.live_counters {
                 let elapsed = completion
                     .completed_at
-                    .saturating_duration_since(flight.submitted_at)
+                    .saturating_duration_since(slot.submitted_at)
                     .as_nanos()
                     .min(u64::MAX as u128) as u64;
                 counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
-                if flight.sampled {
+                if slot.sampled {
                     // The sampled put's own completion wait: the same span as
                     // `leased_write`, but restricted to the sampled cohort.
                     counters.record_timing(LiveTimingStage::LeasedPutCompletion, elapsed, 1);
                 }
             }
-            flight.completed = true;
+            slot.completed = true;
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_frame_completed");
         }
@@ -2636,10 +2960,10 @@ impl super::Client {
         let harvested_at = Instant::now();
         if self
             .live_leased
-            .flights
+            .slots
             .iter()
-            .find(|flight| !flight.completed)
-            .is_some_and(|flight| harvested_at >= flight.deadline)
+            .find(|slot| !slot.completed)
+            .is_some_and(|slot| harvested_at >= slot.deadline)
         {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
@@ -2682,15 +3006,14 @@ impl super::Client {
             // this capture is never covered, even if the physical flush sees it.
             let mut covers_seq = self.live_leased.flushed_through_seq;
             let mut covered_frames = 0;
-            for flight in self
+            for slot in self
                 .live_leased
-                .flights
+                .slots
                 .iter()
-                .take_while(|flight| flight.completed)
+                .take_while(|slot| slot.completed)
             {
-                covers_seq = covers_seq.max(flight.id);
-                if !flight.durable_at_completion && flight.id > self.live_leased.flushed_through_seq
-                {
+                covers_seq = covers_seq.max(slot.id);
+                if !slot.durable_at_completion && slot.id > self.live_leased.flushed_through_seq {
                     covered_frames += 1;
                 }
             }
@@ -2740,47 +3063,60 @@ impl super::Client {
             &self.live_counters,
         )?;
         loop {
-            let Some(front) = self.live_leased.flights.front() else {
+            let Some(front) = self.live_leased.slots.front() else {
                 break;
             };
             let durable = front.completed
                 && (front.durable_at_completion
                     || front.id <= self.live_leased.flushed_through_seq);
             // `min(written, committed)`: a frame is released only when both the
-            // tier proved it and a durable commit record covers it.
+            // tier proved it and a durable commit record covers it. The gate
+            // selects the extent by the slot's token, so a frame of a closing
+            // extent is proven by that extent's own witness.
             let committed = self
                 .live_leased
-                .current
-                .as_ref()
-                .is_some_and(|current| front.prefix.end <= current.committed.end);
+                .extent(front.token)
+                .is_some_and(|extent| front.prefix.end <= extent.committed.end);
             if !(durable && committed) {
                 break;
             }
-            let Some(flight) = self.live_leased.flights.pop_front() else {
+            let Some(slot) = self.live_leased.slots.pop_front() else {
                 break;
             };
-            let current = self
-                .live_leased
-                .current
-                .as_mut()
-                .ok_or_else(|| super::TcpError::new("lease missing"))?;
-            debug_assert_eq!(current.written_end, flight.start);
-            current.written_end = flight.end;
-            current.acknowledged = flight.prefix;
-            if flight.frame_len != 0 {
+            let extent = extent_mut(
+                &mut self.live_leased.current,
+                &mut self.live_leased.closing,
+                slot.token,
+            )
+            .ok_or_else(|| super::TcpError::new("released slot names no open extent"))?;
+            // Prefix order within one grant: the release walk is global
+            // reservation order, so a token's slots always arrive in offset
+            // order. A mismatch would acknowledge a range the extent never
+            // reserved.
+            debug_assert_eq!(
+                extent.written_end, slot.start,
+                "leased release is not the extent's written prefix"
+            );
+            extent.written_end = slot.end;
+            extent.acknowledged = slot.prefix;
+            if slot.frame_len != 0 {
                 if let Some(counters) = &self.live_counters {
-                    counters
-                        .record_leased_frame(flight.frame_len as u64, flight.receipts.len() as u64);
+                    counters.record_leased_frame(slot.frame_len as u64, slot.receipts.len() as u64);
                 }
                 if let Some(timeline) = timeline {
-                    timeline.live_group_event(flight.sample, Stage::LiveReceiptsValidated);
+                    timeline.live_group_event(slot.sample, Stage::LiveReceiptsValidated);
                 }
-                released.push((flight.id, flight.receipts));
+                released.push((slot.id, slot.receipts));
+                if !slot.members.is_empty() {
+                    self.live_leased
+                        .released_members
+                        .push((slot.id, slot.members));
+                }
                 #[cfg(test)]
                 crate::failpoints::write_model::boundary("leased_receipt_released");
             }
         }
-        if self.live_leased.flights.is_empty() {
+        if self.live_leased.slots.is_empty() {
             writer.failed_accounting = None;
         }
         Ok(())
@@ -2815,7 +3151,8 @@ impl super::Client {
         }
         // A synchronous witness record is synced by the committer; observe its
         // progress before deriving the next record, so the release gate only
-        // ever advances on durable records.
+        // ever advances on durable records. The record names its grant: during
+        // a rollover the durable frontier can belong to the closing extent.
         if let Some(committer) = leased.committer.as_ref() {
             if let Some(error) = committer.shared().failure() {
                 *failed = true;
@@ -2831,34 +3168,42 @@ impl super::Client {
                 .as_ref()
                 .map(|current| current.lease.extent.segment.epoch);
             if let Some(record) = epoch.and_then(|epoch| committer.shared().synced(epoch))
-                && let Some(current) = leased.current.as_mut()
-                && record.token == current.lease.extent.token
-                && record.committed_end > current.committed.end
+                && let Some(extent) =
+                    extent_mut(&mut leased.current, &mut leased.closing, record.token)
+                && record.committed_end > extent.committed.end
             {
-                current.committed = LeasedPrefix {
+                extent.committed = LeasedPrefix {
                     end: record.committed_end,
                     count: record.frame_count,
                     digest: record.receipt_digest,
                 };
             }
         }
-        let Some(current) = leased.current.as_ref() else {
+        // Advance one grant per pass, in release order. The front slot names
+        // the grant; only its own contiguous durable run can be witnessed,
+        // because a rollover's newer grant lies above the old one and must not
+        // be credited to it. Once the front grant's slots are released the next
+        // pass witnesses the successor.
+        let Some(token) = leased.slots.front().map(|slot| slot.token) else {
             return Ok(());
         };
-        let mut front = None;
-        for flight in &leased.flights {
-            if !flight.completed {
-                break;
-            }
-            if !(flight.durable_at_completion || flight.id <= leased.flushed_through_seq) {
-                break;
-            }
-            front = Some(flight.prefix);
-        }
-        let Some(front) = front else {
+        let Some(front) = leased
+            .slots
+            .iter()
+            .take_while(|slot| {
+                slot.token == token
+                    && slot.completed
+                    && (slot.durable_at_completion || slot.id <= leased.flushed_through_seq)
+            })
+            .last()
+            .map(|slot| slot.prefix)
+        else {
             return Ok(());
         };
-        if front.end <= current.committed.end {
+        let Some(extent) = extent_mut(&mut leased.current, &mut leased.closing, token) else {
+            return Ok(());
+        };
+        if front.end <= extent.committed.end {
             return Ok(());
         }
         if !leased.recovery.is_committed_witness() {
@@ -2870,23 +3215,18 @@ impl super::Client {
             // released and therefore on disk before it, and a later frame
             // cannot pass this one. Recovery keeps frames up to the first hole
             // and can never keep one after a hole instead of a released one.
-            if let Some(current) = leased.current.as_mut() {
-                current.committed = front;
-            }
+            extent.committed = front;
             return Ok(());
         }
-        if current.contiguous {
+        if extent.contiguous {
             // No ledger record: the install record already bounds the epoch,
             // and the tier's own durability is the acknowledgement contract.
-            if let Some(current) = leased.current.as_mut() {
-                current.committed = front;
-            }
+            extent.committed = front;
             return Ok(());
         }
-        let epoch = current.lease.extent.segment.epoch;
-        let token = current.lease.extent.token;
+        let epoch = extent.lease.extent.segment.epoch;
         let synchronous =
-            current.lease.tier == crate::distributed::durability::DurabilityTier::Synchronous;
+            extent.lease.tier == crate::distributed::durability::DurabilityTier::Synchronous;
         let record = CommitRecord {
             mode: commit::MODE_WITNESS,
             epoch,
@@ -2899,17 +3239,13 @@ impl super::Client {
             // One hand-off per front: a record already in flight is not
             // resent, and a full queue keeps the frame unreleased until the
             // next pass (bounded by the write window).
-            if front.end > current.sent {
+            if front.end > extent.sent {
                 let committer = leased
                     .committer
                     .as_ref()
                     .ok_or_else(|| super::TcpError::new("commit committer missing"))?;
                 match committer.try_commit(record) {
-                    Ok(()) => {
-                        if let Some(current) = leased.current.as_mut() {
-                            current.sent = front.end;
-                        }
-                    }
+                    Ok(()) => extent.sent = front.end,
                     Err(std::sync::mpsc::TrySendError::Full(_)) => {}
                     Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                         *failed = true;
@@ -2970,8 +3306,8 @@ impl super::Client {
                 "live commit ledger record differs from the released prefix",
             ));
         }
-        if let Some(current) = leased.current.as_mut() {
-            current.committed = LeasedPrefix {
+        if let Some(extent) = extent_mut(&mut leased.current, &mut leased.closing, token) {
+            extent.committed = LeasedPrefix {
                 end: durable.committed_end,
                 count: durable.frame_count,
                 digest: durable.receipt_digest,
@@ -2986,7 +3322,7 @@ impl super::Client {
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = (|| {
-            while !self.live_leased.flights.is_empty() {
+            while !self.live_leased.slots.is_empty() {
                 match self.wait_leased_flights(false) {
                     Ok(()) => {}
                     Err(error) => match self.break_kind(&error) {
@@ -3014,10 +3350,10 @@ impl super::Client {
     pub(crate) fn wait_leased_flights(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
         let deadline = self
             .live_leased
-            .flights
+            .slots
             .iter()
-            .find(|flight| !flight.completed)
-            .map(|flight| flight.deadline)
+            .find(|slot| !slot.completed)
+            .map(|slot| slot.deadline)
             .or_else(|| {
                 self.live_leased
                     .flush_in_flight
@@ -3235,21 +3571,30 @@ impl super::Client {
         }
     }
 
+    /// Write the 4 KiB tail marker of the extent that is about to stop taking
+    /// frames, so the owner's scan can bridge the unused tail.
+    ///
+    /// The marker consumes the block at the extent's reservation front, above
+    /// every frame already in flight, so it is reserved with the same cursor
+    /// CAS and released in the same prefix order. It does not wait for those
+    /// frames: waiting would serialize a rollover that the slot ring makes
+    /// safe, and the marker cannot overtake a frame below it.
     pub(crate) fn write_leased_skip(&mut self) -> Result<(), super::TcpError> {
-        debug_assert!(self.live_leased.flights.is_empty());
-        if !self.live_leased.flights.is_empty() {
-            return Err(super::TcpError::new(
-                "leased queue rebind with writes in flight",
-            ));
-        }
-        let Some(current) = &self.live_leased.current else {
+        let Some(current) = self.live_leased.current.as_ref() else {
             return Ok(());
         };
-        if current.cursor == current.lease.extent.end {
+        if current.cursor() == current.lease.extent.end {
             return Ok(());
         }
-        let cursor = current.cursor;
-        let prefix = current.acknowledged;
+        // Peek, do not reserve: the owner consumes the marker as a tail skip
+        // beyond the written prefix (`validate_live_extent_close`), not as a
+        // declared frame boundary. Advancing the reservation front past it
+        // would make every `cursor()`-derived declaration cover a block the
+        // owner cannot parse as a frame. No later frame can take these bytes:
+        // the extent stops accepting them at the switch that follows.
+        let cursor = current.cursor();
+        let token = current.lease.extent.token;
+        let prefix = current.reserved;
         let offset = cursor % current.lease.extent.segment.bytes;
         let (id, deadline, submitted_at, durable_at_completion) = self.submit_leased_frame(
             offset,
@@ -3262,12 +3607,14 @@ impl super::Client {
             },
             None,
         )?;
-        self.live_leased.flights.push_back(LeasedFlight {
+        self.live_leased.slots.push(Slot {
             id,
+            token,
             start: cursor,
             end: cursor,
             prefix,
             receipts: Vec::new(),
+            members: Vec::new(),
             deadline,
             submitted_at,
             completed: false,
@@ -3275,8 +3622,16 @@ impl super::Client {
             sample: None,
             sampled: false,
             frame_len: 0,
-        });
-        self.drain_leased_flights(&mut Vec::new(), None)?;
+        })?;
+        // The common rollover has no other frame in flight: reap the marker now,
+        // as the pre-slot implementation did, so a failed or timed-out marker
+        // poisons the submission itself and the owner reads the tail only after
+        // the marker landed. The sink is safe because this is the only slot and
+        // a skip carries no receipts. With frames in flight the marker takes
+        // its place in the release order instead and is reaped by the worker.
+        if self.live_leased.slots.len() == 1 {
+            self.drain_leased_flights(&mut Vec::new(), None)?;
+        }
         if let Some(counters) = &self.live_counters {
             counters.record_leased_skip();
         }
@@ -3356,17 +3711,19 @@ impl super::Client {
             ));
         }
         let retention_full = self.retention_full(frame_len);
-        if self.live_leased.flights.len() == self.leased_write_window()
+        if self.live_leased.slots.len() == self.leased_write_window()
+            || self.live_leased.slots.is_full()
             || retention_full
-            || (!self.live_leased.flights.is_empty()
+            || (!self.live_leased.slots.is_empty()
                 && (self
                     .live_writer
                     .as_ref()
                     .is_some_and(|writer| !writer.io.has_credit(frame_len))
-                    || self.live_leased.current.as_ref().is_some_and(|current| {
-                        frame_len as u64 > current.lease.extent.end - current.cursor
-                            || current.prefixes.len() == 1024
-                    })))
+                    || self
+                        .live_leased
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.prefixes.len() == 1024)))
         {
             if retention_full {
                 // Retained frames free only on adoption. A legal frame that no
@@ -3423,8 +3780,28 @@ impl super::Client {
             .live_leased
             .current
             .as_ref()
-            .is_some_and(|current| frame_len as u64 > current.lease.extent.end - current.cursor)
+            .is_some_and(|current| frame_len as u64 > current.lease.extent.end - current.cursor())
         {
+            // A close or a witness epoch is stated in terms of the extent's
+            // written prefix, so the old grant must have no frame in flight
+            // when it is retired. Wait one harvest turn instead of blocking:
+            // the worker reaps and submits again, and no position is reserved
+            // for a frame that then has to be withdrawn.
+            let drain_required =
+                !self.lease_ahead() || self.live_leased.recovery.is_committed_witness();
+            let current_token = self
+                .live_leased
+                .current
+                .as_ref()
+                .map(|current| current.lease.extent.token);
+            if drain_required
+                && current_token.is_some_and(|token| self.live_leased.slots.has_token(token))
+            {
+                if let Some(counters) = &self.live_counters {
+                    counters.record_extent_switch_wait();
+                }
+                return Ok(LeasedSubmit::Deferred(group.into_batches()));
+            }
             timeline.live_group_event(sample, Stage::LiveExtentSwitchStarted);
             let started = std::time::Instant::now();
             if self.lease_ahead() {
@@ -3432,16 +3809,40 @@ impl super::Client {
                     if let Some(counters) = &self.live_counters {
                         counters.record_extent_switch_wait();
                     }
+                    // No frame is in flight, so this thread can drive the
+                    // prelease or the previous close itself, exactly as the
+                    // serial submit did. With slots in flight the same step
+                    // would need a harvest this thread cannot do, so it defers
+                    // and the worker's next turn drives the adoption.
+                    if !self.live_leased.slots.is_empty() {
+                        return Ok(LeasedSubmit::Deferred(group.into_batches()));
+                    }
                     self.leased_step(BreakKind::Session, |client| {
                         client.wait_closing_extent(true)
                     })?;
+                    if self.live_leased.closing.is_some() || self.live_leased.next.is_none() {
+                        return Ok(LeasedSubmit::Deferred(group.into_batches()));
+                    }
+                }
+                let Some(next) = self.live_leased.next.take() else {
+                    return Err(super::TcpError::new("preleased extent missing"));
+                };
+                // A successor in another namespace or file cannot share the
+                // bound queue: rebinding with closing frames still owed CQEs is
+                // not allowed, so wait for the release walk to empty the ring.
+                if !self
+                    .live_writer
+                    .as_ref()
+                    .is_some_and(|writer| writer.matches(&next.binding))
+                    && !self.live_leased.slots.is_empty()
+                {
+                    self.live_leased.next = Some(next);
+                    if let Some(counters) = &self.live_counters {
+                        counters.record_extent_switch_wait();
+                    }
+                    return Ok(LeasedSubmit::Deferred(group.into_batches()));
                 }
                 self.leased_step(BreakKind::Session, |client| client.write_leased_skip())?;
-                let next = self
-                    .live_leased
-                    .next
-                    .take()
-                    .ok_or_else(|| super::TcpError::new("preleased extent missing"))?;
                 let current = self
                     .live_leased
                     .current
@@ -3464,6 +3865,9 @@ impl super::Client {
                     counters.record_extent_lease();
                 }
             } else {
+                // No frame with receipts can be in the ring here (the switch
+                // deferred until the grant's slots were released), so the
+                // marker is reaped by the skip itself.
                 self.leased_step(BreakKind::Session, |client| client.write_leased_skip())?;
                 self.leased_step(BreakKind::Session, |client| {
                     client.adopt_leased_sync(true, true)
@@ -3479,18 +3883,31 @@ impl super::Client {
             timeline.live_group_event(sample, Stage::LiveExtentSwitchCompleted);
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_extent_switched");
+            // The tail marker took the last free slot of the window. The new
+            // grant is installed, so the retry only needs the next harvest;
+            // submitting here would exceed the queue's bound write pool.
+            if self.live_leased.slots.len() >= self.leased_write_window()
+                || self.live_leased.slots.is_full()
+            {
+                return Ok(LeasedSubmit::Deferred(group.into_batches()));
+            }
         }
         let current = self
             .live_leased
             .current
             .as_ref()
             .ok_or_else(|| super::TcpError::new("lease missing"))?;
-        if frame_len as u64 > current.lease.extent.end - current.cursor {
-            return Err(super::TcpError::new("frame does not fit granted extent"));
-        }
         timeline.live_group_token(sample, current.lease.extent.token);
         let token = current.lease.extent.token;
-        let cursor = current.cursor;
+        // Bytes before position (I5): the frame is encoded and submitted at
+        // the reservation front, and only its successful submission reserves
+        // the range with one CAS. A resume that runs inside the submission
+        // (a lost queue open or a rebind) therefore still sees `cursor()` as
+        // the written prefix, not a range whose frame is still owed.
+        let cursor = current.cursor();
+        if frame_len as u64 > current.lease.extent.end - cursor {
+            return Err(super::TcpError::new("frame does not fit granted extent"));
+        }
         let offset = cursor % current.lease.extent.segment.bytes;
         let end = cursor
             .checked_add(frame_len as u64)
@@ -3597,7 +4014,17 @@ impl super::Client {
                 .namespace()
                 .block_size,
         );
-        current.cursor = end;
+        // The single sealer reserved exactly where it wrote. A second sealer
+        // would make the peek stale; S3 keeps one, and the CAS stays the
+        // authority so that fact is checked rather than assumed.
+        match current.reserve(frame_len as u64) {
+            Some(reserved) if reserved == cursor => {}
+            _ => {
+                return Err(super::TcpError::new(
+                    "leased reservation moved under a single sealer",
+                ));
+            }
+        }
         current.reserved = prefix;
         // Publish the owner allocations only for an accepted frame, and only
         // when the hybrid index writer has enabled recording: a failed
@@ -3609,12 +4036,16 @@ impl super::Client {
                 (appended.version(), appended.address())
             }));
         }
-        self.live_leased.flights.push_back(LeasedFlight {
+        self.live_leased.slots.push(Slot {
             id,
+            token,
             start: cursor,
             end,
             prefix,
             receipts,
+            // The worker attaches the caller handles immediately after the
+            // submission returns, on this same thread and before any harvest.
+            members: LeasedMembers::new(),
             deadline,
             submitted_at,
             completed: false,
@@ -3622,9 +4053,9 @@ impl super::Client {
             sample,
             sampled,
             frame_len,
-        });
+        })?;
         if let Some(counters) = &self.live_counters {
-            counters.record_max_leased_in_flight(self.live_leased.flights.len() as u64);
+            counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
         }
         // Retain the group, not a copy of its bytes: `encode_into` is
         // deterministic, so a resume regenerates the identical frame, and the
@@ -3650,6 +4081,12 @@ impl super::Client {
             && let Some(current) = &mut self.live_leased.current
         {
             current.lease.extent.token[0] ^= 1;
+            // The frame really was written to this grant, so its slot keeps
+            // naming it: the adoption request must be the exchange that
+            // disagrees with the owner, not the local release walk.
+            if let Some(slot) = self.live_leased.slots.back_mut() {
+                slot.token = current.lease.extent.token;
+            }
         }
         if let (Some(started), Some(counters)) = (submit_started, self.live_counters.as_ref()) {
             // Encode work is the group build plus the byte copy into the queue
@@ -3702,33 +4139,42 @@ impl super::Client {
     /// Passive byte frontiers: CQ-complete, released, and synchronous-covered.
     pub(crate) fn leased_test_completion_prefixes(&self) -> (u64, u64, Option<u64>) {
         use crate::distributed::durability::DurabilityTier;
-        let released = self
-            .live_leased
-            .current
-            .as_ref()
-            .or(self.live_leased.closing.as_ref())
-            .map_or(0, |extent| extent.written_end);
+        // Base the walk on the grant that owns the release front: while a
+        // rollover's closing slots are still owed, the successor's
+        // `written_end` is already at its start and not comparable with them.
+        let released = match self.live_leased.slots.front() {
+            Some(slot) => self
+                .live_leased
+                .extent(slot.token)
+                .map_or(0, |extent| extent.written_end),
+            None => self
+                .live_leased
+                .current
+                .as_ref()
+                .or(self.live_leased.closing.as_ref())
+                .map_or(0, |extent| extent.written_end),
+        };
         let mut completed = released;
-        for flight in self
+        for slot in self
             .live_leased
-            .flights
+            .slots
             .iter()
-            .take_while(|flight| flight.completed)
+            .take_while(|slot| slot.completed)
         {
-            completed = flight.end;
+            completed = slot.end;
         }
         let durable = self.live_config.as_ref().and_then(|config| {
             (config.leased_durability == DurabilityTier::Synchronous).then(|| {
                 self.live_leased
-                    .flights
+                    .slots
                     .iter()
-                    .take_while(|flight| {
-                        flight.completed
-                            && (flight.durable_at_completion
-                                || flight.id <= self.live_leased.flushed_through_seq)
+                    .take_while(|slot| {
+                        slot.completed
+                            && (slot.durable_at_completion
+                                || slot.id <= self.live_leased.flushed_through_seq)
                     })
                     .last()
-                    .map_or(released, |flight| flight.end)
+                    .map_or(released, |slot| slot.end)
             })
         });
         (completed, released, durable)
@@ -3857,7 +4303,6 @@ impl super::Client {
     }
     pub(crate) fn leased_test_set_window(&mut self, window: usize) {
         self.live_config.as_mut().unwrap().leased_write_window = Some(window);
-        self.live_leased.flights.reserve(window);
         self.live_leased.completions.reserve(window);
     }
     /// Pin the periodic adoption trigger to one frame. Tests of the worker's
@@ -4059,7 +4504,7 @@ impl super::Client {
         self.live_leased.current.as_ref().map(|extent| {
             (
                 extent.lease.extent.start,
-                extent.cursor,
+                extent.cursor(),
                 extent.written_end,
                 extent.adopted.end,
             )

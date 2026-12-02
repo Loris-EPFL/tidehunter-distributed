@@ -502,7 +502,7 @@ impl Client {
         Ok(())
     }
 
-    fn extent_mut(&mut self, target: PendingTarget) -> Option<&mut super::ExtentState> {
+    fn extent_mut(&mut self, target: PendingTarget) -> Option<&mut super::Extent> {
         match target {
             PendingTarget::Closing => self.live_leased.closing.as_mut(),
             PendingTarget::Current | PendingTarget::Prelease => self.live_leased.current.as_mut(),
@@ -807,9 +807,9 @@ impl Client {
         let window = Duration::from_millis(timeout_ms);
         let now = Instant::now();
         if let Some(deadline) = now.checked_add(window) {
-            for flight in &mut self.live_leased.flights {
-                if !flight.completed {
-                    flight.deadline = deadline;
+            for slot in self.live_leased.slots.iter_mut() {
+                if !slot.completed {
+                    slot.deadline = deadline;
                 }
             }
             if let Some((id, covers, _)) = self.live_leased.flush_in_flight {
@@ -839,11 +839,24 @@ impl Client {
             // A skip still needs the budget: the settlement below runs on the
             // proof this step would have refreshed.
             self.remaining_resume(deadline)?;
+            let Some((_, token, _)) = self.extent_adoption(target) else {
+                continue;
+            };
+            // A closing extent is closed at its whole written prefix: the close
+            // is what moves the owner's open extent to the current one, so the
+            // current extent's own declaration is accepted. It is idempotent:
+            // when the owner already applied the close, the reply is the closed
+            // summary and the extent is retired here. A close states the whole
+            // written prefix, so a slot still in flight (submitted above
+            // `written_end`) keeps the grant open; the worker closes it once
+            // its last slot is released.
+            let close =
+                target == PendingTarget::Closing && !self.live_leased.slots.has_token(token);
             let Some(extent) = self.extent_mut(target) else {
                 continue;
             };
             let through = if complete {
-                extent.cursor
+                extent.cursor()
             } else {
                 extent.written_end
             };
@@ -853,13 +866,7 @@ impl Client {
                 extent.lease.extent.start,
                 extent.declared_through,
             );
-            // A closing extent is closed at its whole written prefix: the close
-            // is what moves the owner's open extent to the current one, so the
-            // current extent's own declaration is accepted. It is idempotent:
-            // when the owner already applied the close, the reply is the closed
-            // summary and the extent is retired here.
-            let close = target == PendingTarget::Closing;
-            let declare = if close { extent.cursor } else { through };
+            let declare = if close { extent.cursor() } else { through };
             // `declared_through` is the owner's validated frontier (the probe
             // set it), so a skip below it proves the same prefix the request
             // would have. A close never skips: nothing else retires the extent.
@@ -911,9 +918,9 @@ impl Client {
             } else {
                 through
             };
-            for flight in &mut self.live_leased.flights {
-                if flight.start >= start && flight.end <= frontier {
-                    flight.completed = true;
+            for slot in self.live_leased.slots.iter_mut() {
+                if slot.start >= start && slot.end <= frontier {
+                    slot.completed = true;
                 }
             }
         }
@@ -991,7 +998,7 @@ impl Client {
     /// closing extent when the current one had no retained frame. The queue
     /// then owns no DMA, so it is drained and rebound rather than detached.
     fn reopen_detached_queue(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        if self.live_leased.flights.is_empty() {
+        if self.live_leased.slots.is_empty() {
             return Ok(());
         }
         let Some(leased) = self

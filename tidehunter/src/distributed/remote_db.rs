@@ -85,7 +85,7 @@ pub(crate) mod pending_read;
 pub use checkpoint_read::ReadCheckpoint;
 pub(crate) use pending_read::ReadTraceChild;
 pub use pending_read::ReadTraceSnapshot;
-mod write_core;
+pub(crate) mod write_core;
 use write_core::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
 use write_core::owner_queue::OwnerQueue;
 use write_core::owner_sender::{OrderedCommand, OwnerSender};
@@ -2868,7 +2868,9 @@ impl ControlHandle {
             .map_err(|_| LocalDbError::new("owner timeline control deadline expired"))?
     }
 }
-type LeasedMembers = Vec<(BatchVersion, usize, GroupCompletion)>;
+/// One caller group of a sealed frame. The type is the one the slot ring
+/// stores; the alias keeps the worker's signatures readable.
+type LeasedMembers = crate::distributed::tcp::LeasedMembers;
 /// A submitted frame's reserved slots in its owner's publication inbox, keyed
 /// by frame id and kept in submission order beside `LeasedMembers`.
 type LeasedPermits = VecDeque<(u64, write_core::completion::PublicationPermit)>;
@@ -2878,23 +2880,36 @@ type LeasedPermits = VecDeque<(u64, write_core::completion::PublicationPermit)>;
 /// (`HarvestToDurable`) here and leave it in `WriteCore::on_durable`, which
 /// runs on this worker inside `reply.send`, so the handoff never needs a hint.
 ///
-/// The frame's publication permit is consumed one message at a time, and both
-/// deques are popped in the same prefix order, so a permit authorises exactly
-/// the frame at the release frontier. The hand-off is therefore never refused:
-/// the inbox bound was applied before the seal.
+/// The frame's publication permit and its caller groups are consumed in the
+/// same prefix order, so a permit authorises exactly the frame at the release
+/// frontier. The hand-off is therefore never refused: the inbox bound was
+/// applied before the seal.
 fn release_leased_replies(
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
-    replies: &mut VecDeque<(u64, LeasedMembers)>,
+    members: Vec<(u64, LeasedMembers)>,
     permits: &mut LeasedPermits,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
+    let mut members = members.into_iter().peekable();
     for (id, receipts) in released.drain(..) {
-        if replies.front().is_none_or(|entry| entry.0 != id) {
-            return Err(std::io::Error::other("leased receipt release order differs").into());
+        // Exported groups name their frame. A direct client's earlier release
+        // (a warmup before this worker) left entries for frames this walk does
+        // not own, so skip those instead of mispairing them.
+        while members.peek().is_some_and(|(exported, _)| *exported != id) {
+            members.next();
         }
-        let Some((_, mut members)) = replies.pop_front() else {
-            unreachable!();
+        let Some((_, mut frame_members)) = members.next() else {
+            return Err(std::io::Error::other(
+                "leased release exported no caller groups for a frame",
+            )
+            .into());
         };
+        if frame_members.iter().map(|(_, len, _)| len).sum::<usize>() != receipts.len() {
+            return Err(std::io::Error::other(
+                "leased release exported the wrong caller groups for a frame",
+            )
+            .into());
+        }
         let Some((permit_id, mut permit)) = permits.pop_front() else {
             return Err(
                 std::io::Error::other("leased publication permit release order differs").into(),
@@ -2908,17 +2923,19 @@ fn release_leased_replies(
         }
         write_timeline.wait_enter(WriteWait::HarvestToDurable, receipts.len());
         write_timeline.wait_wake(WriteWait::HarvestToDurable, true);
-        if members.len() == 1 {
-            if let Some((_, _, reply)) = members.pop() {
+        if frame_members.len() == 1 {
+            if let Some((_, _, reply)) = frame_members.pop() {
                 hand_off(reply, receipts, &mut permit)?;
             }
         } else {
             let mut receipts = receipts.into_iter();
-            for (_, len, reply) in members {
+            for (_, len, reply) in frame_members {
                 hand_off(reply, receipts.by_ref().take(len).collect(), &mut permit)?;
             }
         }
     }
+    // Exported groups above this walk's ids are left for the shutdown drain:
+    // they belong to frames released by a direct client, not to this worker.
     Ok(())
 }
 
@@ -2960,7 +2977,6 @@ fn hand_off(
 fn settle_leased_for_control(
     client: &mut Client,
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
-    replies: &mut VecDeque<(u64, LeasedMembers)>,
     permits: &mut LeasedPermits,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
@@ -2968,7 +2984,8 @@ fn settle_leased_for_control(
         return Ok(());
     }
     client.wait_leased_control(released, Some(write_timeline))?;
-    release_leased_replies(released, replies, permits, write_timeline)
+    let members = client.take_released_members();
+    release_leased_replies(released, members, permits, write_timeline)
 }
 
 /// The first unresolved leased version of one owner: the oldest frame in
@@ -2976,15 +2993,12 @@ fn settle_leased_for_control(
 /// leaves the outcome of every such frame unknown, so a failure record names
 /// this version as its uncertain version.
 fn first_unresolved_leased(
-    replies: &VecDeque<(u64, LeasedMembers)>,
+    client: &Client,
     deferred: Option<&LeasedMembers>,
 ) -> Option<BatchVersion> {
-    replies
-        .front()
-        .map(|(_, members)| members)
-        .or(deferred)
-        .and_then(|members| members.first())
-        .map(|(version, _, _)| *version)
+    client
+        .leased_first_unresolved()
+        .or_else(|| deferred.and_then(|members| members.first().map(|(version, _, _)| *version)))
 }
 
 fn signal_worker_wake(fd: &std::os::fd::OwnedFd) -> Result<(), LocalDbError> {

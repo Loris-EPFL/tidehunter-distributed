@@ -114,13 +114,9 @@ impl ClientWorker {
                 let mut controls: VecDeque<OrderedCommand> =
                     VecDeque::with_capacity(queue_capacity);
                 let mut disconnected = false;
-                // One harvested frame's replies can still be pending when the
-                // next frame is submitted (F1a), so the deferred-release queue
-                // holds at most the flight window plus that one frame. The
-                // permit deque is parallel to it: one publication reservation
-                // per submitted frame, in the same order.
-                let mut leased_replies: VecDeque<(u64, LeasedMembers)> =
-                    VecDeque::with_capacity(leased_write_window + 1);
+                // One publication reservation per submitted frame, in
+                // submission order. The caller handles themselves live in the
+                // frame's leased slot until the release walk exports them.
                 let mut permits: VecDeque<(u64, PublicationPermit)> =
                     VecDeque::with_capacity(leased_write_window + 1);
                 let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
@@ -129,7 +125,6 @@ impl ClientWorker {
                     |client: &mut Client,
                      command: &WorkerItem,
                      released: &mut Vec<(u64, Vec<DurableBatch>)>,
-                     replies: &mut VecDeque<(u64, LeasedMembers)>,
                      permits: &mut VecDeque<(u64, PublicationPermit)>| {
                         if !client.live_nvme_configured() {
                             return true;
@@ -163,14 +158,19 @@ impl ClientWorker {
                             }
                         };
                         let result = result.and_then(|()| {
-                            release_leased_replies(released, replies, permits, &write_timeline)
+                            release_leased_replies(
+                                released,
+                                client.take_released_members(),
+                                permits,
+                                &write_timeline,
+                            )
                         });
                         if let Err(error) = result {
                             client.record_live_write_error();
                             record_first_failure(
                                 &first_failure,
                                 Some(partition),
-                                first_unresolved_leased(replies, None),
+                                first_unresolved_leased(client, None),
                                 "leased_command",
                                 &error,
                             );
@@ -293,7 +293,7 @@ impl ClientWorker {
                                 &first_failure,
                                 Some(partition),
                                 first_unresolved_leased(
-                                    &leased_replies,
+                                    &client,
                                     deferred.as_ref().map(|(_, _, members)| members),
                                 ),
                                 stage,
@@ -315,8 +315,8 @@ impl ClientWorker {
                         // the adopted prefix.
                         //
                         // A failure after N+1 is submitted still fail-stops: N+1
-                        // is already in `leased_replies`, so the teardown resolves
-                        // it as unknown and its frame is replayed after a restart.
+                        // is already in the slot ring, so the teardown resolves it
+                        // as unknown and its frame is replayed after a restart.
                         let mut submitted_frame = false;
                         if deferred.is_none()
                             && client.leased_flights_in_flight() < client.leased_write_window()
@@ -340,7 +340,6 @@ impl ClientWorker {
                                 if let Err(error) = settle_leased_for_control(
                                     &mut client,
                                     &mut released,
-                                    &mut leased_replies,
                                     &mut permits,
                                     &write_timeline,
                                 ) {
@@ -348,7 +347,7 @@ impl ClientWorker {
                                     record_first_failure(
                                         &first_failure,
                                         Some(partition),
-                                        first_unresolved_leased(&leased_replies, None),
+                                        first_unresolved_leased(&client, None),
                                         "leased_profile",
                                         &error,
                                     );
@@ -535,7 +534,30 @@ impl ClientWorker {
                                             profile_requests += 1;
                                             write_profile.lock().sampled_requests += 1;
                                         }
-                                        leased_replies.push_back((id, members));
+                                        // The frame's caller handles live in its
+                                        // slot from here until the release walk
+                                        // exports them with its receipts.
+                                        if let Err((members, error)) =
+                                            client.attach_leased_members(id, members)
+                                        {
+                                            let message = error.to_string();
+                                            for (version, _, reply) in members {
+                                                let _ = reply.send(Err(LocalDbError::unknown(
+                                                    version, &message,
+                                                )));
+                                            }
+                                            client.record_live_write_error();
+                                            record_first_failure(
+                                                &first_failure,
+                                                Some(partition),
+                                                None,
+                                                "leased_slot",
+                                                &error,
+                                            );
+                                            failure
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                            break;
+                                        }
                                         permits.push_back((id, permit));
                                         submitted_frame = true;
                                     }
@@ -565,14 +587,14 @@ impl ClientWorker {
                         // F1a moved in front of it.
                         if let Err(error) = release_leased_replies(
                             &mut released,
-                            &mut leased_replies,
+                            client.take_released_members(),
                             &mut permits,
                             &write_timeline,
                         ) {
                             record_first_failure(
                                 &first_failure,
                                 Some(partition),
-                                first_unresolved_leased(&leased_replies, None),
+                                first_unresolved_leased(&client, None),
                                 "leased_release_order",
                                 &error,
                             );
@@ -612,7 +634,7 @@ impl ClientWorker {
                                 &first_failure,
                                 Some(partition),
                                 first_unresolved_leased(
-                                    &leased_replies,
+                                    &client,
                                     deferred.as_ref().map(|(_, _, members)| members),
                                 ),
                                 stage,
@@ -738,7 +760,25 @@ impl ClientWorker {
                                     profile_requests += 1;
                                     write_profile.lock().sampled_requests += 1;
                                 }
-                                leased_replies.push_back((id, members));
+                                if let Err((members, error)) =
+                                    client.attach_leased_members(id, members)
+                                {
+                                    let message = error.to_string();
+                                    for (version, _, reply) in members {
+                                        let _ = reply
+                                            .send(Err(LocalDbError::unknown(version, &message)));
+                                    }
+                                    client.record_live_write_error();
+                                    record_first_failure(
+                                        &first_failure,
+                                        Some(partition),
+                                        None,
+                                        "leased_slot",
+                                        &error,
+                                    );
+                                    failure.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
                                 permits.push_back((id, permit));
                                 continue;
                             }
@@ -783,7 +823,7 @@ impl ClientWorker {
                                 &first_failure,
                                 Some(partition),
                                 first_unresolved_leased(
-                                    &leased_replies,
+                                    &client,
                                     deferred.as_ref().map(|(_, _, members)| members),
                                 ),
                                 stage,
@@ -849,7 +889,6 @@ impl ClientWorker {
                         if let Err(error) = settle_leased_for_control(
                             &mut client,
                             &mut released,
-                            &mut leased_replies,
                             &mut permits,
                             &write_timeline,
                         ) {
@@ -857,7 +896,7 @@ impl ClientWorker {
                             record_first_failure(
                                 &first_failure,
                                 Some(partition),
-                                first_unresolved_leased(&leased_replies, None),
+                                first_unresolved_leased(&client, None),
                                 "leased_profile",
                                 &error,
                             );
@@ -885,7 +924,6 @@ impl ClientWorker {
                                     &mut client,
                                     command,
                                     &mut released,
-                                    &mut leased_replies,
                                     &mut permits,
                                 )
                             {
@@ -995,7 +1033,13 @@ impl ClientWorker {
                         &first_failure,
                         "leased worker stopped with unknown write outcome",
                     );
-                    for (_, members) in leased_replies.drain(..) {
+                    // Every frame still in the ring, and every walk whose
+                    // receipts were not yet handed to publication, resolves
+                    // its callers as unknown. Take them under the lock, then
+                    // reply after it is released: a reply runs caller and
+                    // publisher callbacks that must not run under this mutex.
+                    let unresolved = worker_client.lock().take_unresolved_members();
+                    for members in unresolved {
                         for (version, _, reply) in members {
                             let _ = reply.send(Err(LocalDbError::unknown(version, &message)));
                         }
