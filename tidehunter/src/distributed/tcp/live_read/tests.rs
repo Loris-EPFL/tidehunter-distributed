@@ -375,6 +375,42 @@ fn cached_scalar_uses_separate_inline_queue_and_folds_stats() {
 }
 
 #[test]
+fn cached_scalar_inline_read_uses_a_single_ring_enter() {
+    let mut lane = lane(4);
+    let namespace = LiveNamespace::open_local_file(
+        &lane._dir.path().join("wal-0"),
+        8192,
+        4096,
+        LiveNamespaceAccess::ReadOnly,
+    )
+    .unwrap();
+    // The interrupt fixture is the one every host can run: no IOPOLL probe.
+    lane.cache.grants[0].inline_io = Some(LiveIo::new(namespace, 1, 8191, false).unwrap());
+    assert!(lane.cache.inline_ready(&lane.a));
+    let before = lane.cache.grants[0].inline_io.as_ref().unwrap().stats();
+    let inline = lane
+        .cache
+        .read_inline_cached(
+            &lane.client,
+            &lane.a,
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    let after = lane.cache.grants[0].inline_io.as_ref().unwrap().stats();
+    assert_eq!(
+        after.enters - before.enters,
+        1,
+        "one inline read must issue exactly one io_uring enter"
+    );
+    assert_eq!(after.submissions - before.submissions, 1);
+    assert_eq!(after.submit_calls - before.submit_calls, 1);
+    lane.submit(vec![lane.a]);
+    let mut done = lane.collect(1);
+    assert_eq!(done.pop().unwrap().result.unwrap(), inline);
+}
+
+#[test]
 fn cached_scalar_corruption_returns_credit_and_the_hybrid_decode_refuses() {
     let mut lane = lane(4);
     let before = local_snapshot(&lane.cache);

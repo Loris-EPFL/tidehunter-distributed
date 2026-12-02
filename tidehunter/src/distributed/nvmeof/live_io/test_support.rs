@@ -42,6 +42,12 @@ impl LiveIo {
         self.next_pending_submit_result = Some(errno);
     }
 
+    /// Fail the next waiting enter with `errno`, as a submit the kernel refuses
+    /// does. SQEs already queued stay queued for the next progress call.
+    pub(crate) fn override_enter_result(&mut self, errno: i32) {
+        self.next_enter_result = Some(errno);
+    }
+
     /// `(offset, len)` of every accepted write, in order.
     pub(crate) fn submitted_writes(&self) -> &[(u64, usize)] {
         &self.submitted_writes
@@ -71,9 +77,10 @@ impl LiveIo {
             .ok_or(LiveIoError::Invalid("request charge overflow"))
     }
 
-    /// Plan and submit one read against an attached namespace. The production
-    /// paths plan once and submit the plan.
-    pub(crate) fn submit_reads_at(
+    /// Plan and submit one read against an attached namespace, with the submit
+    /// left to the caller's next waiting enter. The production inline paths
+    /// plan once and submit the plan; this is the ranges form for fixtures.
+    pub(crate) fn submit_reads_at_deferred(
         &mut self,
         id: u64,
         slot: NamespaceSlot,
@@ -82,6 +89,31 @@ impl LiveIo {
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         let plan = self.plan_read_request_at(slot, ranges)?;
-        self.submit_planned_reads_at(id, slot, plan, deadline, trace)
+        self.submit_planned_at(id, slot, plan, deadline, trace, false)
+    }
+
+    /// [`LiveIo::submit_reads_traced`] with the submit left to the caller's
+    /// next waiting enter.
+    pub(crate) fn submit_reads_traced_deferred(
+        &mut self,
+        id: u64,
+        ranges: &[(u64, usize)],
+        deadline: Instant,
+        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        let plan = self.plan_read_request(ranges)?;
+        self.submit_planned(0, id, plan, deadline, trace, false)
+    }
+
+    /// [`LiveIo::submit_planned_reads_traced`] with the submit left to the
+    /// caller's next waiting enter.
+    pub(crate) fn submit_planned_reads_traced_deferred(
+        &mut self,
+        id: u64,
+        plan: ReadPlan,
+        deadline: Instant,
+        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        self.submit_planned(0, id, plan, deadline, trace, false)
     }
 }
