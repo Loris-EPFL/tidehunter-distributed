@@ -1,8 +1,17 @@
 # Lock inventory of the distributed hot paths (2026-12-01)
 
-Status: inventory complete, **measurements pending**. Fill the "Measured" and "Decision"
-columns after the lock-counter A/B (instrumentation by LockMetrics; counters named
-`lock_<name>_{acquisitions,contended,wait_ns,hold_ns,hold_samples}`).
+Status: **measured (LOCAL, 2026-12-02)**. Source: lock-profile run
+`scratch/Wave3/gate/lockprof/` (report `lockprof/lockprof.md`, data `lockprof/lockprof.json`),
+binary `arm-lockprof-lab` (integration snapshot `364c29e7`, sha256 `f0da9500…`), laptop,
+5 owners on nvmet loopback, single arm, 22 cells x 2 repetitions, all passed. Values below
+are the median of the two repetitions unless the row names one cell. LOCAL numbers rank the
+locks; they are not fleet numbers.
+
+**Metric used for decisions: wait ns per operation** (total wait on the lock / operations),
+compared with the mean operation latency (mean in-flight / rate). The report's "hold share"
+column is not usable as is: it does not scale the 1-in-64 hold samples, and it exceeds 100 %
+for locks held concurrently (shared `RwLock` reads, one `lane.client` per lane). Hold times
+below are means per sampled acquisition.
 
 Scope: every lock, condvar, park point and single-thread stage on the distributed
 TideHunter hot paths (`put`, `put_batch`, `get`, `get_many`, `exists`, iterator), plus the
@@ -19,10 +28,8 @@ at the integration tree of 2026-12-01. Full audit in the appendix.
 
 ## How to decide
 
-- A lock is a **bottleneck** when, in a non-contended-by-other-load cell at 16 callers,
-  its wait time per operation is a measurable share of the operation's latency, or its
-  hold-time sum is a large share of the window (the publisher mutex reference point:
-  42 % of the 64 B window held, 7.78 µs wait, 47 % contended).
+- A lock is a **bottleneck** when, at 16 or 36 callers, its wait time per operation is a
+  measurable share (more than about 5 %) of the mean operation latency.
 - **Keep** a lock when it is cold, control-only, already sharded and uncontended, or a
   parity lock that native has too (per-cell index locks).
 - **Fix** following the design order: share nothing > actor with a bounded channel >
@@ -33,20 +40,33 @@ at the integration tree of 2026-12-01. Full audit in the appendix.
 
 | # | Path | Lock / serial point (file:line) | Origin | Counter (LockMetrics) | Measured | Decision | Planned fix / owner |
 |---|---|---|---|---|---|---|---|
-| 1 | write | publisher `Mutex<PublisherState>` (`write_core/core.rs:226`) | **DIST** | `publisher_publication_*` (existing) | 30 Nov: hold 5.62 µs, wait 7.78 µs, 47 % contended, 42 % of window (64 B) | **remove** | publication actor (Option C S1, OptC1) |
-| 2 | write | `floor_changed` condvar visibility wait (`core.rs:578-660`) | **DIST** | `wait_readable_*`, `publisher_other_*` (existing) | 30 Nov: 31.97 µs/put total, 10.16 µs mutex acquisition | **remove** | atomic floor (F1b, merged) + eventcount (OptC1) |
+| 1 | write | publisher `Mutex<PublisherState>` (`write_core/core.rs:226`) | **DIST** | `publisher_publication_*` (existing) | 2 Dec LOCAL write-c16-64: hold 5.6 µs, wait 10.7 µs per acquisition, 48.8 % contended; publisher wait 16.4 µs per put = 10 % of the 157.7 µs mean put latency (c36: 35.3 µs per put, 11 %) | **remove** | publication actor (Option C S1, OptC1) |
+| 2 | write | `floor_changed` condvar visibility wait (`core.rs:578-660`) | **DIST** | `wait_readable_*`, `publisher_other_*` (existing) | 2 Dec LOCAL: `wait_readable` 48.3 µs per put at write-c16-64 (31 % of latency), 121.3 µs at c36 | **remove** | atomic floor (F1b, merged) + eventcount (OptC1); the remaining wait is the frame cycle (row 3) |
 | 3 | write | one owner worker cycle: submit → harvest → publish → submit (`worker.rs`) | **DIST** | frame rate, `max_leased_in_flight` | 30 Nov: 78.3 µs/frame, 1.4 frames in flight per owner | **fix** | F1a (merged), Option C S2-S6 |
-| 4 | read | lane `driver: Mutex<ReactorLane>`, held across `io_uring_enter` (`remote_db/pending_read.rs:1312`; `live_inline.rs:215/465/592`) | **DIST** | `lock_lane_driver_*`, `live_inline_reap_contentions` | pending | pending | share nothing: per-flight completion, lane actor reaps |
-| 5 | read | per-owner `flights: Mutex<FlightRegistry>` (`pending_read.rs:859`; `live_inline.rs:76/330`; lane route `pending_read.rs:2634` held across inbox `try_send`) | **DIST** | `lock_flight_registry_*`, `admission_parks/wakes` | pending | pending | lock-free registry (CAS per position) or position-hash stripes |
-| 6 | read | `InlineFlight.signal` mutex + condvar (`tcp/live_read/inline.rs:456-457`, `wait_until_from:547`) | **DIST** | `lock_inline_signal_*`, `live_inline_reap_handoffs` | pending | pending | futex/eventfd per flight |
-| 7 | read+write | index row shards `ShardedMutex<Row>` (`large_table.rs:166`; read `get_checkpoint:868`); distributed publish takes it from `distributed/hybrid/table.rs:1141` | **NATIVE** (single-host per-cell row locks) | `lock_index_row_*`, `large_table_contention` | pending | likely keep | measure only; if contended, move the distributed insert off the publication section (inserter pool) |
-| 8 | read | `BatchSignal.wait_lock` / `FlightSignal.wait_lock` (`pending_read.rs:717/733`) | **DIST** | `lock_batch_signal_*`, `lock_flight_signal_*` | pending | pending | per-request futex; atomic readiness |
-| 9 | read | `lane.client: Mutex<Client>` per lane turn (`pending_read.rs:1309`; `live_lane.rs:377-425`) | **DIST** | `lock_lane_client_*` | pending | likely keep | split submission from control if contended |
-| 10 | write | `Sequencer Slot.data` / `Admission.budget` / `stats` / `OwnerQueue.order` (`write_core/sequencer.rs:58`, `remote_db/concurrent.rs:90`, `write_core/core.rs:234`, `write_core/owner_queue.rs:33`) | **DIST** | `lock_sequencer_slot_*`, `lock_admission_*`, `lock_owner_queue_*` | pending (stats: not measured, removed) | stats: **remove** (atomics); others pending | stats atomics (OptC1); per-owner admission shards if measured contended |
-| 11 | read+write | Sui `writes: RwLock<()>` (`distributed/sui.rs:499`) | **DIST** (Sui adapter of the distributed backend) | `lock_sui_write_gate_*` | pending | pending | remove for the immutable remote backend |
-| 12 | read | `inline_wakers[slot]`, `lanes: RwLock<Vec<Lane>>` (`pending_read.rs:852/1672`), coordinator `ReadCache` shard (`remote_db/read_cache.rs:907`), decode pool (`hybrid/decode_pool.rs:322`) | **DIST** | `lock_inline_waker_*`, `lock_lanes_*`, `ShardLockStats`, `decode_pool_queue_wait_ns` | pending | pending | freeze lanes at open; `ArcSwap` per slot; cache already sharded |
+| 4 | read | lane `driver: Mutex<ReactorLane>`, held across `io_uring_enter` (`remote_db/pending_read.rs:1312`; `live_inline.rs:215/465/592`) | **DIST** | `lock_lane_driver_*` | read-c16-1024: 3.75 acq/op, 10.2 % contended, 20.4 µs wait per contended acquisition, mean hold 5.4 µs; **7.7 µs per op = 12 % of latency** (c16, all sizes 11-12 %); c36 17.0 µs per op = 11 %; 0 at c1 | **fix (bottleneck #2 on reads)** | no syscall under the lock: SQ push and CQ drain under the lock, `io_uring_enter` outside it |
+| 5 | read | per-owner `flights: Mutex<FlightRegistry>` (`pending_read.rs:859`; `live_inline.rs:76/330`; lane route `pending_read.rs:2634` held across inbox `try_send`) | **DIST** | `lock_flight_registry_*` | read-c16-1024: 2.0 acq/op, 21.8 % contended, 33.1 µs wait per contended acquisition, mean hold 3.7 µs; **14.4 µs per op = 22 % of latency** (c16, all sizes 17-23 %); **c36: 78 µs per op = 50 %** (37.4 % contended, 101 µs per contended wait); getmany32: 77 µs per call = 8 %; 0 at c1 | **fix (bottleneck #1 on reads)** | position-hash stripes for the coalescing index, atomic slot credit, nothing held across `try_send` |
+| 6 | read | `InlineFlight.signal` mutex + condvar (`tcp/live_read/inline.rs:456-457`, `wait_until_from:547`) | **DIST** | `lock_inline_signal_*` | read-c16-1024: 1.55 acq/op, 0.0 % contended, hold 0.6 µs; wait ≤ 1.5 ns per op | **keep** | — |
+| 7 | read+write | index row shards `ShardedMutex<Row>` (`large_table.rs:166`; read `get_checkpoint:868`); distributed publish takes it from `distributed/hybrid/table.rs:1141` | **NATIVE** (single-host per-cell row locks) | `lock_index_row_*`, `large_table_contention` | reads c16: 1.0 acq/op, 1.3 % contended, ≤ 0.1 µs per op (≤ 0.1 %); writes c16-64: 2.0 acq/op, 1.0 % contended; getmany32: 12.6 µs per call = 1 % | **keep** (parity) | — |
+| 8 | read | `BatchSignal.wait_lock` / `FlightSignal.wait_lock` (`pending_read.rs:717/733`) | **DIST** | `lock_batch_signal_*`, `lock_flight_signal_*` | getmany32-c16-1024: batch_signal 14.1 acq/call, 3.3 % contended, 119 µs per contended wait, **55 µs per call = 6 % of latency**; flight_signal 0 % contended, 16-39 ns per call; point reads: 0 | batch_signal: **fix (get_many only)**; flight_signal: **keep** | batch readiness through the existing atomic `flight_ready` array plus a per-batch park word; lower priority than rows 4-5 |
+| 9 | read | `lane.client: Mutex<Client>` per lane turn (`pending_read.rs:1309`; `live_lane.rs:377-425`) | **DIST** | `lock_lane_client_*` | getmany32: 7.1 acq/call, 0.0 % contended (mean hold 35 µs, one lane thread per lane); point reads: 0 wait | **keep** | — |
+| 10 | write | `Sequencer Slot.data` / `Admission.budget` / `stats` / `OwnerQueue.order` (`write_core/sequencer.rs:58`, `remote_db/concurrent.rs:90`, `write_core/core.rs:234`, `write_core/owner_queue.rs:33`) | **DIST** | `lock_sequencer_slot_*`, `lock_admission_*`, `lock_owner_queue_*` | write-c16-64: sequencer_slot 10 acq/put, 8.9 % contended, 3.4 µs per put (2 %); owner_queue 3.7 acq/put, 3.5 % contended, 0.4 µs (0.3 %); admission 3.7 acq/put, 4.6 % contended, 0.3 µs (0.2 %); mixed-c16: sequencer_slot 3.9 µs per op (3 %); stats: removed, not measured | stats: **remove** (atomics); sequencer_slot, admission, owner_queue: **keep** (re-measure after Option C raises the put rate) | stats atomics (OptC1) |
+| 11 | read+write | Sui `writes: RwLock<()>` (`distributed/sui.rs:499`) | **DIST** (Sui adapter of the distributed backend) | `lock_sui_write_gate_*` | writes: 1 shared acq/put held for the whole remote commit (160-200 µs), 0 % contended, 0 wait (no exclusive holder in these cells) | **keep** | re-check when flush/evict (exclusive) runs during load (Sui TPS runs) |
+| 12 | read | `inline_wakers[slot]`, `lanes: RwLock<Vec<Lane>>` (`pending_read.rs:852/1672`), coordinator `ReadCache` shard (`remote_db/read_cache.rs:907`), decode pool (`hybrid/decode_pool.rs:322`) | **DIST** | `lock_inline_waker_*`, `lock_lanes_*`, `ShardLockStats`, `decode_pool_queue_wait_ns` | read-c16-1024: inline_waker 2 acq/op, 0 % contended, hold 66 ns; lanes 2 acq/op, 0 % contended, hold 168 ns; decode pool queue wait 0; read cache disabled (0 acq) | **keep** | — |
 | — | write | leased writer park, one frame in flight per owner (`tcp/live_client.rs:128-146`) | **DIST** | `leased_worker_wait_*` (existing) | 30 Nov: 14.1 % of parks hit the 1 ms clamp (64 KiB) | **fix** | Option C (multiple frames in flight) |
 | — | cold | `Client` mutex, `PartitionLog.state`/`persistence` (`storage.rs`), `Frontier` (`durability/frontier.rs`), nvmeof pool/registry, `owner_events`, `CutLatches` (`hybrid/loader.rs`) | **DIST** | none | cold/control-only | **keep** | — |
+
+### Result summary (LOCAL)
+
+| Rank | Lock | Origin | Wait per op, share of latency | Decision |
+|---|---|---|---|---|
+| 1 | flight registry (row 5) | DIST | 22 % at 16 callers, 50 % at 36 callers (point reads) | fix |
+| 2 | lane driver (row 4) | DIST | 11-12 % (point reads, 16 and 36 callers) | fix |
+| 3 | publisher mutex (row 1) | DIST | 10-11 % (puts) | remove (OptC1) |
+| 4 | batch signal (row 8) | DIST | 6 % (`get_many` only) | fix, after rows 4-5 |
+| 5 | sequencer slot (row 10) | DIST | 2-3 % (puts, mixed) | keep, re-measure after Option C |
+| — | all others | DIST / NATIVE | ≤ 1 % | keep |
+
+At one caller every lock wait is 0: single-caller latency (13.5-30 µs) is not lock-bound.
 
 ## Native single-host locks (reference)
 

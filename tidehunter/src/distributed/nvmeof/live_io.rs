@@ -243,6 +243,9 @@ struct Operation {
     members: SmallVec<[MemberSlice; 1]>,
     buffer: Buffer,
     write: bool,
+    /// The buffer was an owned DMA write loan, so it returns to the write pool
+    /// and not to the queue's block pool.
+    owned: bool,
     queued: Instant,
     submitted: Option<Instant>,
 }
@@ -276,6 +279,10 @@ pub struct LiveIo {
     /// every reference into it, including past a ring that is being torn down.
     /// File descriptors are registered instead; see [`Self::register_files`].
     pool: Vec<Buffer>,
+    /// Owned DMA write buffers. Empty until configured; then one buffer per
+    /// slot of the leased write window, each one maximum frame long. A buffer
+    /// can return from any thread, so the pool is shared with its loans.
+    write_pool: Arc<WritePool>,
     /// Blocks returned by dropped member slices; drained only by this queue.
     returns: mpsc::Receiver<Buffer>,
     lane: Arc<ReturnLane>,
@@ -360,15 +367,23 @@ impl LiveIo {
             queued_bytes: AtomicUsize::new(0),
             max_bytes: max_inflight_bytes,
         });
+        let namespace = namespace.into();
+        let alignment = (namespace.block_size as usize).max(4096);
+        let write_pool = Arc::new(WritePool::new(
+            max_inflight_slots,
+            alignment,
+            max_inflight_bytes,
+        ));
         let mut io = Self {
             ring,
-            namespace: namespace.into(),
+            namespace,
             attached: Vec::new(),
             polled,
             slots: max_inflight_slots,
             max_bytes: max_inflight_bytes,
             allocated_bytes: 0,
             pool: Vec::new(),
+            write_pool,
             returns,
             lane,
             operations: HashMap::with_capacity(max_inflight_slots),
@@ -817,6 +832,15 @@ impl LiveIo {
         self.allocated_bytes += b.data.len();
         Ok(b)
     }
+    /// Returns a prepared operation's DMA buffer to the pool that owns it. Only
+    /// called before an SQE names it, so no device reference exists.
+    fn release_prepared(&mut self, op: Operation) {
+        if op.owned {
+            self.write_pool.release(op.buffer);
+        } else {
+            self.pool.push(op.buffer);
+        }
+    }
     /// Tests slot and byte credit without borrowing a buffer.
     pub(crate) fn has_credit(&self, len: usize) -> bool {
         self.operations.len() < self.slots
@@ -826,10 +850,44 @@ impl LiveIo {
                 .is_some_and(|bytes| bytes <= self.max_bytes)
     }
 
-    /// Borrows one exact-charge aligned buffer, or returns Full without taking
-    /// memory. Bytes are initialized but may hold a prior write. Callers must
-    /// fill the whole frame, including padding, before submitting the loan.
-    pub fn write_buffer(&mut self, len: usize) -> Result<LiveWriteBuffer<'_>, LiveIoError> {
+    /// Sizes the owned DMA write pool at open: `slots` buffers of `frame_bytes`
+    /// usable bytes, which is one buffer per slot of the leased write window.
+    ///
+    /// The capacity is fixed here and never grows. A buffer is allocated on
+    /// first use up to that capacity, so the pool holds at most
+    /// `slots * (frame_bytes + alignment - 1)` bytes and the steady-state frame
+    /// path allocates nothing. Call this once, while the queue is idle and
+    /// before the first write buffer exists. A queue that never configures one
+    /// keeps the dynamic exact-length write budget of `max_inflight_bytes`.
+    pub fn configure_write_pool(
+        &mut self,
+        slots: usize,
+        frame_bytes: usize,
+    ) -> Result<(), LiveIoError> {
+        if self.closed || self.fatal_at.is_some() {
+            return Err(LiveIoError::Invalid("queue closed"));
+        }
+        if slots == 0 || slots > self.slots {
+            return Err(LiveIoError::Invalid(
+                "write pool exceeds the queue slot count",
+            ));
+        }
+        let pool = Arc::get_mut(&mut self.write_pool)
+            .ok_or(LiveIoError::Invalid("write pool already in use"))?;
+        pool.configure(slots, frame_bytes)
+    }
+
+    /// Takes one owned aligned write buffer of at least `len` bytes, or returns
+    /// Full without waiting. On a queue with a configured pool the buffer holds
+    /// one maximum frame; otherwise it holds exactly `len` bytes under the
+    /// queue's byte budget. Bytes are initialized but may hold a prior write.
+    /// Callers must fill the whole frame, including padding, before submitting.
+    ///
+    /// The value owns its allocation and does not borrow this queue, so a filler
+    /// thread can hold it and the queue's owner can submit it afterwards. It
+    /// returns to the pool only when its CQE is harvested, when submission is
+    /// refused, or when it is dropped before submission.
+    pub fn write_buffer(&mut self, len: usize) -> Result<LiveWriteBuffer, LiveIoError> {
         if self.closed || self.fatal_at.is_some() {
             return Err(LiveIoError::Invalid("queue closed"));
         }
@@ -856,10 +914,10 @@ impl LiveIo {
         {
             return Err(LiveIoError::Full);
         }
-        let buffer = self.buffer(len)?;
+        let buffer = self.write_pool.acquire(len)?;
         Ok(LiveWriteBuffer {
-            queue: self,
             buffer: Some(buffer),
+            pool: Arc::clone(&self.write_pool),
         })
     }
 
@@ -891,6 +949,61 @@ impl LiveIo {
                 }],
             }],
             Some((WriteData::Borrowed(data), sync)),
+            deadline,
+            None,
+        )
+    }
+
+    /// Submits a buffer taken by [`Self::write_buffer`]. Called through
+    /// [`LiveWriteBuffer::submit_write_buffer`], which owns the buffer. Every
+    /// error path returns the buffer to its pool before this function returns:
+    /// no SQE names it then, so the device cannot read it.
+    fn submit_write_buffer(
+        &mut self,
+        buffer: Buffer,
+        id: u64,
+        offset: u64,
+        sync: LiveWriteSync,
+        deadline: Instant,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        let len = buffer.len;
+        let mut owned = Some(buffer);
+        let result = self.submit_owned_write(id, offset, len, sync, deadline, &mut owned);
+        if let Some(buffer) = owned.take() {
+            self.write_pool.release(buffer);
+        }
+        result
+    }
+
+    fn submit_owned_write(
+        &mut self,
+        id: u64,
+        offset: u64,
+        len: usize,
+        sync: LiveWriteSync,
+        deadline: Instant,
+        buffer: &mut Option<Buffer>,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        if self.namespace.access != LiveNamespaceAccess::ReadWrite {
+            return Err(LiveIoError::Invalid("namespace is read only"));
+        }
+        let (start, size, member) = self.range(self.namespace.bytes, offset, len)?;
+        if member != 0 || size != len {
+            return Err(LiveIoError::Invalid("write must cover aligned whole frame"));
+        }
+        self.submit(
+            0,
+            id,
+            smallvec::smallvec![PlannedRead {
+                offset: start,
+                len: size,
+                members: smallvec::smallvec![MemberSlice {
+                    index: 0,
+                    start: 0,
+                    len: size,
+                }],
+            }],
+            Some((WriteData::Owned(buffer), sync)),
             deadline,
             None,
         )
@@ -995,6 +1108,7 @@ impl LiveIo {
         let read_bytes: u64 = ranges.iter().map(|read| read.len as u64).sum();
         let operations = ranges.len();
         let flush = data.is_some() && read_bytes == 0;
+        let owned = matches!(data, Some((WriteData::Owned(_), _)));
         // Scalar reads and writes keep all transient SQE metadata inline.
         let mut entries = SmallVec::<[(Sqe, u64); 1]>::with_capacity(ranges.len());
         let mut prepared = SmallVec::<[(u64, Operation); 1]>::with_capacity(ranges.len());
@@ -1022,7 +1136,7 @@ impl LiveIo {
                 Ok(buffer) => buffer,
                 Err(error) => {
                     for (_, op) in prepared {
-                        self.pool.push(op.buffer);
+                        self.release_prepared(op);
                     }
                     return Err(error);
                 }
@@ -1068,6 +1182,7 @@ impl LiveIo {
                     members,
                     buffer,
                     write: data.is_some(),
+                    owned,
                     queued: Instant::now(),
                     submitted: None,
                 },
@@ -1078,7 +1193,7 @@ impl LiveIo {
         // Attached handles stay in `attached` until drop, which aborts if operations remain.
         if !unsafe { self.ring.push(&entries) } {
             for (_, op) in prepared {
-                self.pool.push(op.buffer);
+                self.release_prepared(op);
             }
             return Ok(LiveSubmitOutcome::Full);
         }
@@ -1344,6 +1459,7 @@ impl LiveIo {
                 members,
                 buffer,
                 write,
+                owned,
                 submitted,
                 ..
             } = op;
@@ -1431,6 +1547,10 @@ impl LiveIo {
                     req.records[member.index] =
                         Some(whole.slice(member.start..member.start + member.len));
                 }
+            } else if owned {
+                // The CQE retired the device reference: only now may the
+                // allocation serve another frame.
+                self.write_pool.release(buffer);
             } else if !req.flush {
                 self.pool.push(buffer);
             }

@@ -1616,13 +1616,15 @@ impl super::Client {
                 LiveNamespaceAccess::ReadWrite,
             )
             .map_err(super::TcpError::component)?;
-            let io = LiveIo::new(
+            let mut io = LiveIo::new(
                 namespace,
                 config.max_inflight_requests,
                 config.max_inflight_bytes,
                 false,
             )
             .map_err(super::TcpError::component)?;
+            io.configure_write_pool(self.leased_write_window(), self.leased_write_frame_bytes()?)
+                .map_err(super::TcpError::component)?;
             self.live_writer = Some(LiveWriteQueue {
                 target,
                 io,
@@ -1683,13 +1685,15 @@ impl super::Client {
             // evicts the dead lease and reconnects. A live identity mismatch
             // keeps its fatal class.
             .map_err(super::namespace_open_error)?;
-        let io = LiveIo::new(
+        let mut io = LiveIo::new(
             namespace,
             config.max_inflight_requests,
             config.max_inflight_bytes,
             config.polled_writes,
         )
         .map_err(super::TcpError::component)?;
+        io.configure_write_pool(self.leased_write_window(), self.leased_write_frame_bytes()?)
+            .map_err(super::TcpError::component)?;
         if let Some(counters) = &self.live_counters
             && matches!(
                 acquisition,
@@ -1938,9 +1942,9 @@ impl super::Client {
         }
         let before = writer.io.stats();
         // The admission failure below classifies with the same probe as a
-        // completion, but the buffer borrow outlives the match arms. Borrow the
-        // lease field instead of the queue: a disjoint field borrow costs
-        // nothing on the frame path, and the probe runs only on a failure.
+        // completion. Borrow the lease field instead of the queue: a disjoint
+        // field borrow costs nothing on the frame path, and the probe runs only
+        // on a failure.
         let lease = writer.lease.as_ref();
         #[cfg(test)]
         let override_lost = writer.controller_lost;
@@ -1979,8 +1983,9 @@ impl super::Client {
                 crate::distributed::write_timeline::WriteTimelineStage::LiveFrameEncoded,
             );
         }
-        // Consuming the buffer ends its borrow of the queue.
-        let outcome = buffer.submit_write_buffer(id, offset, sync, deadline);
+        // The buffer owns its allocation, so submitting it hands that
+        // allocation to the queue without borrowing the queue here.
+        let outcome = buffer.submit_write_buffer(&mut writer.io, id, offset, sync, deadline);
         match outcome {
             Ok(LiveSubmitOutcome::Submitted) => {}
             outcome => {
@@ -2099,6 +2104,18 @@ impl super::Client {
                 .leased_write_window
                 .unwrap_or(self.live_leased.flight_bound)
         })
+    }
+
+    /// Largest frame one lease can seal: the group byte limit, plus the frame
+    /// header, rounded up to a block, exactly as `RemoteDatabase::validate`
+    /// bounds `max_inflight_bytes`. It sizes the owned DMA write pool.
+    fn leased_write_frame_bytes(&self) -> Result<usize, super::TcpError> {
+        self.expected
+            .group_limits
+            .max_encoded_bytes
+            .checked_add(8 + 4095)
+            .map(|bytes| bytes & !4095)
+            .ok_or_else(|| super::TcpError::new("live frame size overflow"))
     }
 
     pub(crate) fn leased_flights_in_flight(&self) -> usize {
