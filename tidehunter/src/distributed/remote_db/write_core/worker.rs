@@ -2,7 +2,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::super::*;
 use super::allocation::ExtentQueue;
-use super::publisher_actor::Offered;
+use super::completion::PublicationPermit;
 use crate::distributed::hybrid::loader::AllocationView;
 
 /// Move every per-batch extent the leased writer allocated since the last call
@@ -116,23 +116,21 @@ impl ClientWorker {
                 let mut disconnected = false;
                 // One harvested frame's replies can still be pending when the
                 // next frame is submitted (F1a), so the deferred-release queue
-                // holds at most the flight window plus that one frame.
+                // holds at most the flight window plus that one frame. The
+                // permit deque is parallel to it: one publication reservation
+                // per submitted frame, in the same order.
                 let mut leased_replies: VecDeque<(u64, LeasedMembers)> =
+                    VecDeque::with_capacity(leased_write_window + 1);
+                let mut permits: VecDeque<(u64, PublicationPermit)> =
                     VecDeque::with_capacity(leased_write_window + 1);
                 let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
                 let mut released = Vec::with_capacity(leased_write_window);
-                // Receipts a full publication inbox returned to this worker.
-                // Bound: the leased flight window plus the one frame this turn
-                // harvested. While it is non-empty the worker submits no new
-                // frame, so only frames already in flight can add to it.
-                let mut receipt_retry: VecDeque<RetainedReceipts> =
-                    VecDeque::with_capacity(leased_write_window + 1);
                 let prepare_leased_command =
                     |client: &mut Client,
                      command: &WorkerItem,
                      released: &mut Vec<(u64, Vec<DurableBatch>)>,
                      replies: &mut VecDeque<(u64, LeasedMembers)>,
-                     retry: &mut VecDeque<RetainedReceipts>| {
+                     permits: &mut VecDeque<(u64, PublicationPermit)>| {
                         if !client.live_nvme_configured() {
                             return true;
                         }
@@ -165,13 +163,7 @@ impl ClientWorker {
                             }
                         };
                         let result = result.and_then(|()| {
-                            release_leased_replies(
-                                released,
-                                replies,
-                                retry,
-                                partition,
-                                &write_timeline,
-                            )
+                            release_leased_replies(released, replies, permits, &write_timeline)
                         });
                         if let Err(error) = result {
                             client.record_live_write_error();
@@ -194,38 +186,6 @@ impl ClientWorker {
                     if failure.load(std::sync::atomic::Ordering::Acquire) {
                         worker_client.lock().record_live_write_error();
                         break;
-                    }
-                    // Hand over receipts the publication inbox refused last
-                    // turn. No `Client` guard is held, so a full inbox cannot
-                    // deadlock shutdown, and no frame is submitted while any
-                    // receipt is still retained: the actor's inbox drains at
-                    // publication pace, which is the backpressure this worker
-                    // applies. The actor wakes this worker (QueueReady +
-                    // eventfd) after it consumes a message, so the wait below
-                    // is a lost-wake bound, not a poll interval.
-                    while let Some((owner, receipts)) = receipt_retry.pop_front() {
-                        match completion.durable(owner, receipts) {
-                            Offered::Retained(receipts) => {
-                                receipt_retry.push_front((owner, receipts));
-                                break;
-                            }
-                            Offered::Accepted | Offered::Discarded => {}
-                        }
-                    }
-                    if !receipt_retry.is_empty() {
-                        if disconnected || queued.len() + controls.len() >= queue_capacity {
-                            // No room for another control while the retained
-                            // receipts drain: bound the pause only.
-                            thread::park_timeout(Duration::from_micros(200));
-                        } else {
-                            match receiver.recv_timeout(Duration::from_micros(200)) {
-                                Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
-                                Ok(ordered) => controls.push_back(ordered),
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
-                            }
-                        }
-                        continue;
                     }
                     let mut client = worker_client.lock();
                     // Failure may have arrived while a control/test holder kept
@@ -381,8 +341,7 @@ impl ClientWorker {
                                     &mut client,
                                     &mut released,
                                     &mut leased_replies,
-                                    &mut receipt_retry,
-                                    partition,
+                                    &mut permits,
                                     &write_timeline,
                                 ) {
                                     client.record_live_write_error();
@@ -492,6 +451,30 @@ impl ClientWorker {
                                 }
                             }
                             if take != 0 {
+                                // Publication admission: one inbox slot per
+                                // message this frame will hand over, taken
+                                // before the seal. A frame that is submitted
+                                // therefore never waits for publication after
+                                // its receipts are durable; the bound applies
+                                // here, where nothing is yet on the wire. The
+                                // actor unparks this worker after a pass, so the
+                                // timeout only bounds a lost wake.
+                                let owner = policy.storage.partition;
+                                let room = completion.publication_room(owner);
+                                if room == 0 {
+                                    drop(client);
+                                    thread::park_timeout(Duration::from_micros(200));
+                                    continue;
+                                }
+                                // A frame never asks for more messages than the
+                                // inbox can hold at once: one that did could
+                                // never reserve them and would never seal.
+                                let take = take.min(room);
+                                let Some(permit) = completion.reserve(owner, take) else {
+                                    drop(client);
+                                    thread::park_timeout(Duration::from_micros(200));
+                                    continue;
+                                };
                                 let mut merged = Vec::new();
                                 let mut members: LeasedMembers = Vec::with_capacity(take);
                                 for _ in 0..take {
@@ -553,6 +536,7 @@ impl ClientWorker {
                                             write_profile.lock().sampled_requests += 1;
                                         }
                                         leased_replies.push_back((id, members));
+                                        permits.push_back((id, permit));
                                         submitted_frame = true;
                                     }
                                     Ok(crate::distributed::tcp::LeasedSubmit::Deferred(
@@ -582,8 +566,7 @@ impl ClientWorker {
                         if let Err(error) = release_leased_replies(
                             &mut released,
                             &mut leased_replies,
-                            &mut receipt_retry,
-                            partition,
+                            &mut permits,
                             &write_timeline,
                         ) {
                             record_first_failure(
@@ -596,13 +579,6 @@ impl ClientWorker {
                             client.record_live_write_error();
                             failure.store(true, std::sync::atomic::Ordering::Release);
                             break;
-                        }
-                        if !receipt_retry.is_empty() {
-                            // Backpressure: the publication inbox refused part
-                            // of this turn's release, so no further frame is
-                            // submitted until the next turn hands it over (with
-                            // no Client guard held).
-                            continue;
                         }
                         // Adoption follows publication. `written_end` advances
                         // only on harvested completions, so a request never names
@@ -721,6 +697,19 @@ impl ClientWorker {
                         continue;
                     }
                     if let Some((epoch, batches, members)) = deferred.take() {
+                        // The frame was capped at the inbox capacity when it
+                        // was sealed, so this reservation only waits for the
+                        // actor to consume older messages.
+                        let Some(permit) =
+                            completion.reserve(policy.storage.partition, members.len())
+                        else {
+                            // Keep the frame for the next turn: publication has
+                            // no room for its messages yet.
+                            deferred = Some((epoch, batches, members));
+                            drop(client);
+                            thread::park_timeout(Duration::from_micros(200));
+                            continue;
+                        };
                         let sampled = members
                             .iter()
                             .any(|(_, _, completion)| completion.sampled());
@@ -750,6 +739,7 @@ impl ClientWorker {
                                     write_profile.lock().sampled_requests += 1;
                                 }
                                 leased_replies.push_back((id, members));
+                                permits.push_back((id, permit));
                                 continue;
                             }
                             Ok(crate::distributed::tcp::LeasedSubmit::Deferred(batches)) => {
@@ -771,10 +761,15 @@ impl ClientWorker {
                             }
                         }
                     }
+                    // Wait for a completion only when this turn cannot make
+                    // progress. A deferred frame needs a free slot and a full
+                    // window has none to give. A queued control is progress:
+                    // it drains the flights itself, so the "front is not an
+                    // append" park is dropped while the window has room.
                     if client.leased_flights_in_flight() != 0
                         && (deferred.is_some()
-                            || !matches!(queued.front(), Some(WorkerItem::Append(..)))
-                            || client.leased_flights_in_flight() >= client.leased_write_window())
+                            || client.leased_flights_in_flight() >= client.leased_write_window()
+                            || !matches!(queued.front(), Some(WorkerItem::Control(_))))
                     {
                         if !worker_queue.park() && !queue_credit_blocked {
                             continue;
@@ -855,8 +850,7 @@ impl ClientWorker {
                             &mut client,
                             &mut released,
                             &mut leased_replies,
-                            &mut receipt_retry,
-                            partition,
+                            &mut permits,
                             &write_timeline,
                         ) {
                             client.record_live_write_error();
@@ -892,7 +886,7 @@ impl ClientWorker {
                                     command,
                                     &mut released,
                                     &mut leased_replies,
-                                    &mut receipt_retry,
+                                    &mut permits,
                                 )
                             {
                                 break;
@@ -994,33 +988,6 @@ impl ClientWorker {
                     drop(client);
                     if !progressed {
                         thread::yield_now();
-                    }
-                }
-                // Final flush of receipts the inbox refused: shutdown's drain
-                // needs them published before it can store a covering
-                // checkpoint. Bounded by the configured timeout; a full inbox on
-                // a stopped actor is a fail-stop that names the oldest frame.
-                let flush_deadline = std::time::Instant::now() + timeout;
-                while let Some((owner, receipts)) = receipt_retry.pop_front() {
-                    match completion.durable(owner, receipts) {
-                        Offered::Retained(receipts) => {
-                            if std::time::Instant::now() >= flush_deadline {
-                                record_first_failure(
-                                    &first_failure,
-                                    Some(partition),
-                                    first_unresolved_leased(&leased_replies, None),
-                                    "leased_flush",
-                                    &LocalDbError::new(
-                                        "publication inbox did not accept retained receipts",
-                                    ),
-                                );
-                                failure.store(true, std::sync::atomic::Ordering::Release);
-                                break;
-                            }
-                            receipt_retry.push_front((owner, receipts));
-                            thread::park_timeout(Duration::from_micros(500));
-                        }
-                        Offered::Accepted | Offered::Discarded => {}
                     }
                 }
                 {

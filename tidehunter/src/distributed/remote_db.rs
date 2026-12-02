@@ -2804,19 +2804,23 @@ impl ControlHandle {
     }
 }
 type LeasedMembers = Vec<(BatchVersion, usize, GroupCompletion)>;
-/// Receipts a full publication inbox returned to their owner worker, with the
-/// owner partition they belong to.
-type RetainedReceipts = (u32, Vec<(u64, DurableBatch)>);
+/// A submitted frame's reserved slots in its owner's publication inbox, keyed
+/// by frame id and kept in submission order beside `LeasedMembers`.
+type LeasedPermits = VecDeque<(u64, write_core::completion::PublicationPermit)>;
 
 /// Releases leased receipts to their callers in frame order. Each released
 /// frame is one harvested completion: its receipts enter W3
 /// (`HarvestToDurable`) here and leave it in `WriteCore::on_durable`, which
 /// runs on this worker inside `reply.send`, so the handoff never needs a hint.
+///
+/// The frame's publication permit is consumed one message at a time, and both
+/// deques are popped in the same prefix order, so a permit authorises exactly
+/// the frame at the release frontier. The hand-off is therefore never refused:
+/// the inbox bound was applied before the seal.
 fn release_leased_replies(
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
     replies: &mut VecDeque<(u64, LeasedMembers)>,
-    retry: &mut VecDeque<RetainedReceipts>,
-    partition: u32,
+    permits: &mut LeasedPermits,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     for (id, receipts) in released.drain(..) {
@@ -2826,46 +2830,60 @@ fn release_leased_replies(
         let Some((_, mut members)) = replies.pop_front() else {
             unreachable!();
         };
+        let Some((permit_id, mut permit)) = permits.pop_front() else {
+            return Err(
+                std::io::Error::other("leased publication permit release order differs").into(),
+            );
+        };
+        if permit_id != id {
+            return Err(std::io::Error::other(
+                "leased publication permit belongs to another frame",
+            )
+            .into());
+        }
         write_timeline.wait_enter(WriteWait::HarvestToDurable, receipts.len());
         write_timeline.wait_wake(WriteWait::HarvestToDurable, true);
         if members.len() == 1 {
             if let Some((_, _, reply)) = members.pop() {
-                hand_off(reply, receipts, retry, partition)?;
+                hand_off(reply, receipts, &mut permit)?;
             }
         } else {
             let mut receipts = receipts.into_iter();
             for (_, len, reply) in members {
-                hand_off(
-                    reply,
-                    receipts.by_ref().take(len).collect(),
-                    retry,
-                    partition,
-                )?;
+                hand_off(reply, receipts.by_ref().take(len).collect(), &mut permit)?;
             }
         }
     }
     Ok(())
 }
 
-/// Hands one group's receipts to publication. A full per-owner inbox returns
-/// them to `retry`, which the worker drains before it submits another frame:
-/// the receipts are already durable at the owner, so nothing is lost and the
-/// worker's retained set stays bounded by its flight window.
+/// Hands one group's receipts to publication. The frame reserved one inbox
+/// slot per member message before it was sealed, so this hand-off cannot be
+/// refused; a refusal means the permit accounting and the channel disagree,
+/// and the stream fail-stops instead of retaining receipts for a frame that is
+/// already durable.
 fn hand_off(
     reply: GroupCompletion,
     receipts: Vec<DurableBatch>,
-    retry: &mut VecDeque<RetainedReceipts>,
-    partition: u32,
+    permit: &mut write_core::completion::PublicationPermit,
 ) -> Result<(), super::tcp::TcpError> {
+    if !permit.consume() {
+        return Err(
+            std::io::Error::other("publication permit exhausted before the hand-off").into(),
+        );
+    }
     match reply.send(Ok(receipts)) {
-        Ok(write_core::publisher_actor::Offered::Retained(receipts)) => {
-            retry.push_back((partition, receipts));
-            Ok(())
-        }
         Ok(
             write_core::publisher_actor::Offered::Accepted
             | write_core::publisher_actor::Offered::Discarded,
         ) => Ok(()),
+        Ok(write_core::publisher_actor::Offered::Retained(receipts)) => {
+            Err(std::io::Error::other(format!(
+                "publication inbox refused a reserved hand-off of {} receipts",
+                receipts.len()
+            ))
+            .into())
+        }
         Err(error) => Err(std::io::Error::other(error.message()).into()),
     }
 }
@@ -2878,15 +2896,14 @@ fn settle_leased_for_control(
     client: &mut Client,
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
     replies: &mut VecDeque<(u64, LeasedMembers)>,
-    retry: &mut VecDeque<RetainedReceipts>,
-    partition: u32,
+    permits: &mut LeasedPermits,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     if !client.live_nvme_configured() {
         return Ok(());
     }
     client.wait_leased_control(released, Some(write_timeline))?;
-    release_leased_replies(released, replies, retry, partition, write_timeline)
+    release_leased_replies(released, replies, permits, write_timeline)
 }
 
 /// The first unresolved leased version of one owner: the oldest frame in

@@ -52,3 +52,42 @@ fn uncertain_append_fails_every_slot_without_reclaiming_a_generation() {
     assert!(core.first_failure.get().unwrap().contains("sequence: 1"));
     assert!(core.shutdown().is_err());
 }
+
+/// A reservation is all-or-nothing: with one slot left, a frame that needs two
+/// is refused whole, so no frame is ever sealed with a partial reservation.
+#[test]
+fn a_publication_budget_is_all_or_nothing_at_its_bound() {
+    let budget = PublicationBudget::new(2);
+    let first = budget.take(2);
+    assert!(first.is_some(), "the empty budget refused its own capacity");
+    assert!(
+        budget.take(1).is_none(),
+        "the budget admitted a frame beyond its capacity"
+    );
+    drop(first);
+    let again = budget.take(2);
+    assert!(
+        again.is_some(),
+        "dropping an unspent permit did not return both slots"
+    );
+}
+
+/// The actor returns a slot when it receives the message; the frame's drop
+/// returns only the slots it did not spend. A spent slot that came back would
+/// let the inbox overfill behind the permit bound.
+#[test]
+fn a_permit_returns_only_the_slots_its_frame_did_not_spend() {
+    let budget = PublicationBudget::new(3);
+    let mut permit = budget.take(2).expect("the budget had room for two slots");
+    assert!(permit.consume(), "the first reserved message had no slot");
+    drop(permit);
+    let rest = budget.take(2);
+    assert!(
+        rest.is_some(),
+        "one spent and one unspent slot must leave two free slots"
+    );
+    assert!(
+        budget.take(1).is_none(),
+        "a spent slot was returned to the budget"
+    );
+}
