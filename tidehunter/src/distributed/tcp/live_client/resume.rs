@@ -28,7 +28,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use super::super::LiveLeased;
-use super::{LiveWriteQueue, PendingAdoption, PendingTarget, RetainedFrame};
+use super::{LiveWriteQueue, PendingAdoption, PendingTarget, RetainedBytes, RetainedFrame};
 use crate::distributed::nvmeof::live_io::{LiveIoError, LiveIoResult, LiveWriteSync};
 
 use super::super::{Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno};
@@ -286,11 +286,17 @@ impl Client {
         match kind {
             BreakKind::Data => {
                 self.detach_live_queue()?;
+                // The dead queue owns the page-write CQE; the retained bytes
+                // are rewritten below, so the pending marker is cleared.
+                self.live_leased.packed.pending = None;
                 // A cached lease and its namespace are the ones that just
                 // failed. Evict them before any open, so the rewrite reconnects
                 // through the registry instead of reusing the dead controller.
                 self.evict_lost_controllers(deadline)?;
                 let frames = self.rewrite_retained(deadline)?;
+                // Packed frames appended after the last flush have no retained
+                // entry yet; the open page buffer is their only copy.
+                self.rewrite_unflushed_packed(deadline)?;
                 if let Some(counters) = &self.live_counters
                     && frames != 0
                 {
@@ -698,25 +704,51 @@ impl Client {
         } else {
             LiveWriteSync::None
         };
-        let id = self.next_live_io_id()?;
-        let offset = frame.start % extent.extent.segment.bytes;
-        self.write_frame(
-            super::FrameWrite {
-                id,
-                offset,
-                len: frame.frame.len(),
-                sync,
-                deadline: frame_deadline,
-            },
-            &mut super::FrameSeal::Retained(&frame.frame),
-            false,
-            None,
-        )?;
+        let (id, rewrite_len) = match &frame.payload {
+            RetainedBytes::Frame(group) => {
+                let id = self.next_live_io_id()?;
+                let offset = frame.start % extent.extent.segment.bytes;
+                self.write_frame(
+                    super::FrameWrite {
+                        id,
+                        offset,
+                        len: group.len(),
+                        sync,
+                        deadline: frame_deadline,
+                    },
+                    &mut super::FrameSeal::Retained(group),
+                    false,
+                    None,
+                )?;
+                (id, group.len())
+            }
+            RetainedBytes::Packed { start, bytes } => {
+                let id = self.next_live_io_id()?;
+                let offset = start % extent.extent.segment.bytes;
+                self.write_frame(
+                    super::FrameWrite {
+                        id,
+                        offset,
+                        len: bytes.len(),
+                        sync,
+                        deadline: frame_deadline,
+                    },
+                    // The whole page range, including the already-written
+                    // prefix of its first page: a rewrite is byte-identical.
+                    &mut super::FrameSeal::Packed(bytes),
+                    false,
+                    None,
+                )?;
+                (id, bytes.len())
+            }
+        };
+        #[cfg(not(test))]
+        let _ = rewrite_len;
         #[cfg(test)]
         self.live_leased.rewrites.push(super::ResumeRewrite {
             token: frame.token,
             start: frame.start,
-            len: frame.frame.len(),
+            len: rewrite_len,
             id,
         });
         // A test can lapse the lease between two frames of one rewrite, which is
@@ -728,6 +760,34 @@ impl Client {
             validity.lapse_for_test();
         }
         self.harvest_rewrite(id, frame_deadline)
+    }
+
+    /// Rewrite the packed page bytes appended after the last flush. They have
+    /// no retained entry yet, and a data break lost the queue that would have
+    /// carried them; the open page buffer is their only copy.
+    fn rewrite_unflushed_packed(&mut self, deadline: Instant) -> Result<(), TcpError> {
+        let packed = &self.live_leased.packed;
+        if packed.appended_end() <= packed.written_end {
+            return Ok(());
+        }
+        let start = packed.start;
+        let appended = packed.appended_end();
+        let write_end = crate::distributed::group::packed::page_ceil(appended);
+        let write_len = usize::try_from(write_end - start)
+            .map_err(|_| TcpError::new("packed resume page length overflow"))?;
+        let mut bytes = packed.buffer.clone();
+        bytes.resize(write_len, 0);
+        let frame = RetainedFrame {
+            token: packed.token,
+            start,
+            end: appended,
+            durable_at_completion: true,
+            payload: RetainedBytes::Packed { start, bytes },
+        };
+        self.rewrite_frame(&frame, deadline)?;
+        self.live_leased.packed.written_end = appended;
+        self.live_leased.packed.trim_after_flush(appended);
+        Ok(())
     }
 
     /// The grant that still owns `token`. Cloned so the client stays mutable

@@ -1484,6 +1484,9 @@ pub struct Client {
     live_writer_closing: bool,
     live_leased: live_client::LeasedWriter,
     live_write_failed: bool,
+    /// Physical frame layout the database configured. `Off` leaves the block
+    /// writer byte-identical; `Pack` selects exact frames and page rewrites.
+    frame_packing: crate::distributed::remote_db::FramePacking,
     #[cfg(any(test, feature = "test-utils"))]
     live_write_local_fixture: bool,
     live_counters: Option<Arc<super::nvmeof::live_metrics::LiveNvmeCounters>>,

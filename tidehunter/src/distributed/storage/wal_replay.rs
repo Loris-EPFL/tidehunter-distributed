@@ -123,9 +123,12 @@ pub(super) fn read_live_frontier(
         || frontier.epoch != identity.epoch
         || frontier.generation != identity.generation
         || (frontier.end == 0) != frontier.tail.is_none()
-        || !frontier.end.is_multiple_of(4096)
+        // A packed stream installs an exact frame end, which is 8-aligned but
+        // not necessarily page-aligned; the block layout only ever writes a
+        // page-aligned end.
+        || !frontier.end.is_multiple_of(8)
         || frontier.tail.as_ref().is_some_and(|tail| {
-            !tail.offset.is_multiple_of(4096)
+            !tail.offset.is_multiple_of(8)
                 || tail.offset >= frontier.end
                 || tail.id.database != identity.database
                 || tail.version.epoch != identity.epoch
@@ -1333,6 +1336,15 @@ impl PartitionLog {
                 },
                 Err(_) => None,
             };
+            // Packed extent tail: zeros pad the last page; the marker is at
+            // the next page boundary (design §15.4). A block-layout stream
+            // stops only at page boundaries, so it never takes this branch.
+            if let Some(next) = header.as_ref().and_then(|header| {
+                crate::distributed::group::packed::packed_tail_skip(cursor, header)
+            }) {
+                cursor = next;
+                continue;
+            }
             if header == Some([0xff; 8]) {
                 if let Err(error) = log.validate_skip_suffix(
                     current_file.as_ref().expect("header read file"),
@@ -1371,9 +1383,11 @@ impl PartitionLog {
                     }
                 };
             if live
-                && (!cursor.is_multiple_of(4096)
-                    || !decoded.position.frame_len().is_multiple_of(4096)
-                    || decoded.group.encoded()[8..12] != [0, 3, 0, 12])
+                && !crate::distributed::group::packed::frame_geometry_is_valid(
+                    cursor,
+                    decoded.position.frame_len(),
+                    &decoded.group.encoded()[8..12],
+                )
             {
                 if cursor < strict_end {
                     return Err(StorageError::Invalid(

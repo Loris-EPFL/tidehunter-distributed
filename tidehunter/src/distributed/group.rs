@@ -23,6 +23,7 @@ use minibytes::Bytes;
 use std::collections::BTreeSet;
 use std::fmt;
 
+pub(crate) mod packed;
 #[cfg(test)]
 mod tests;
 
@@ -69,6 +70,9 @@ pub struct CompleteGroup {
 pub(crate) struct LiveFrame {
     batches: Vec<CompleteBatch>,
     len: usize,
+    /// Exact-length frame (`FORMAT_VERSION` header, no block tail). The block
+    /// layout keeps `LIVE_FORMAT_VERSION` and its rounded tail.
+    packed: bool,
 }
 
 impl LiveFrame {
@@ -89,7 +93,51 @@ impl LiveFrame {
         }
         check_members(&batches)?;
         let len = Self::frame_len_for_batches(&batches)?;
-        Ok(Self { batches, len })
+        Ok(Self {
+            batches,
+            len,
+            packed: false,
+        })
+    }
+
+    /// Construct a frame whose physical length is exact, not block-rounded:
+    /// the packed layout of design `local://ParLeased.md` §15.1.
+    pub(crate) fn new_exact(
+        shape: &KeyShape,
+        batches: Vec<CompleteBatch>,
+        batch_limits: BatchLimits,
+        limits: GroupLimits,
+    ) -> Result<Self, GroupError> {
+        limits.validate()?;
+        batch_limits.validate()?;
+        check_count(batches.len(), limits)?;
+        if CompleteGroup::encoded_len_for_batches(&batches)? > limits.max_encoded_bytes {
+            return Err(GroupError::TooLarge);
+        }
+        for batch in &batches {
+            batch.validate_for(shape, batch_limits)?;
+        }
+        check_members(&batches)?;
+        let len = Self::exact_frame_len_for_batches(&batches)?;
+        Ok(Self {
+            batches,
+            len,
+            packed: true,
+        })
+    }
+
+    /// Exact physical length without the block rounding: outer header plus the
+    /// 8-aligned group payload.
+    pub(crate) fn exact_frame_len_for_batches(
+        batches: &[CompleteBatch],
+    ) -> Result<usize, GroupError> {
+        let len = CompleteGroup::encoded_len_for_batches(batches)?
+            .checked_add(FRAME_HEADER_LEN)
+            .ok_or(GroupError::TooLarge)?;
+        if len >= NATIVE_FRAME_MAX_EXCLUSIVE {
+            return Err(GroupError::TooLarge);
+        }
+        Ok(len)
     }
 
     /// Exact physical length, including the outer header and v3 zero tail.
@@ -135,8 +183,15 @@ impl LiveFrame {
         }
         let payload = &mut frame[FRAME_HEADER_LEN..];
         payload[..8].copy_from_slice(MAGIC);
-        payload[8..10].copy_from_slice(&LIVE_FORMAT_VERSION.to_be_bytes());
-        payload[10..12].copy_from_slice(&LIVE_BLOCK_SHIFT.to_be_bytes());
+        if self.packed {
+            // Exact-length frames use the version-2 layout: the decoder's
+            // canonical length is the exact group payload, with no block tail.
+            payload[8..10].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+            payload[10..12].copy_from_slice(&0u16.to_be_bytes());
+        } else {
+            payload[8..10].copy_from_slice(&LIVE_FORMAT_VERSION.to_be_bytes());
+            payload[10..12].copy_from_slice(&LIVE_BLOCK_SHIFT.to_be_bytes());
+        }
         payload[12..16].copy_from_slice(&(self.batches.len() as u32).to_be_bytes());
         let mut end = GROUP_HEADER_LEN;
         for (batch, offset) in self.batches.iter().zip(self.batch_offsets()) {
@@ -173,8 +228,15 @@ impl LiveFrame {
         }
         let payload = &mut frame[FRAME_HEADER_LEN..];
         payload[..8].copy_from_slice(MAGIC);
-        payload[8..10].copy_from_slice(&LIVE_FORMAT_VERSION.to_be_bytes());
-        payload[10..12].copy_from_slice(&LIVE_BLOCK_SHIFT.to_be_bytes());
+        if self.packed {
+            // Exact-length frames carry the version-2 layout: the decoder's
+            // canonical length is the exact group payload, not a block tail.
+            payload[8..10].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+            payload[10..12].copy_from_slice(&0u16.to_be_bytes());
+        } else {
+            payload[8..10].copy_from_slice(&LIVE_FORMAT_VERSION.to_be_bytes());
+            payload[10..12].copy_from_slice(&LIVE_BLOCK_SHIFT.to_be_bytes());
+        }
         payload[12..16].copy_from_slice(&(self.batches.len() as u32).to_be_bytes());
         let mut end = GROUP_HEADER_LEN;
         if let Some((batch, offset)) = self.batches.iter().zip(self.batch_offsets()).last() {
@@ -187,6 +249,18 @@ impl LiveFrame {
         frame[..4].copy_from_slice(&((self.len - FRAME_HEADER_LEN) as u32).to_be_bytes());
         frame[4..8].copy_from_slice(&crc.to_be_bytes());
         Ok(())
+    }
+
+    /// Encode this frame at `at` inside a larger page buffer. Bytes outside
+    /// `[at, at + len)` are untouched, so packed neighbours are preserved.
+    /// The production writer seals member bodies through the copy lanes into
+    /// the packed page; this exact-placement form is what the packed layout
+    /// tests use to build their pages.
+    #[cfg(test)]
+    pub(crate) fn encode_into_at(&self, page: &mut [u8], at: usize) -> Result<(), GroupError> {
+        let end = at.checked_add(self.len).ok_or(GroupError::TooLarge)?;
+        let frame = page.get_mut(at..end).ok_or(GroupError::InvalidFormat)?;
+        self.encode_into(frame)
     }
 }
 
