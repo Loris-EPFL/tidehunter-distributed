@@ -1153,7 +1153,7 @@ fn bulk_receipts_are_not_returned_before_the_shared_barrier() {
     let receipts = log.append_group(authority(&config), &group).unwrap();
     let (entered, entered_rx) = mpsc::sync_channel(1);
     let (resume, resume_rx) = mpsc::sync_channel(1);
-    *log.before_persist.lock() = Some((entered, resume_rx));
+    log.before_persist.arm_raw(entered, resume_rx);
     let (done, result) = mpsc::sync_channel(1);
     let thread_log = log.clone();
     let writer = std::thread::spawn(move || {
@@ -1417,7 +1417,7 @@ fn persistence_io_does_not_block_value_reads_or_already_durable_retries() {
         .unwrap();
     let (entered, entered_rx) = mpsc::sync_channel(1);
     let (resume, resume_rx) = mpsc::sync_channel(1);
-    *log.before_persist.lock() = Some((entered, resume_rx));
+    log.before_persist.arm_raw(entered, resume_rx);
     let writer_log = log.clone();
     let writer = std::thread::spawn(move || writer_log.persist_through(current));
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();

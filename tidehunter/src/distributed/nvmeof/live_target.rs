@@ -1244,6 +1244,14 @@ impl LiveTargetManager {
         }
         Ok(directory.join(name))
     }
+    /// The scope-lock descriptor. Test-only: a case models a forked child's
+    /// inherited copy (`dup`) to prove that the copy alone refuses the reopen.
+    #[cfg(test)]
+    pub(crate) fn scope_lock_descriptor_for_test(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self._scope_lock.as_raw_fd()
+    }
+
     /// Bounded path-keyed lookup of an exact retained WAL identity for owner GC.
     pub fn sealed_file(&self, wal_path: &Path) -> io::Result<Option<LiveFileIdentity>> {
         let path = self.marker_path(wal_path)?;

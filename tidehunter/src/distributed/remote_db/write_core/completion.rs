@@ -191,6 +191,14 @@ pub(crate) struct WorkerAccounting {
     /// Pushed by the forming worker only; tests read it after durability.
     #[cfg(test)]
     pub(crate) formed_groups: parking_lot::Mutex<Vec<Vec<u64>>>,
+    /// Test-only room-gate parks that found a publication reservation with no
+    /// frame in flight behind it. After the gate releases its harvested
+    /// receipts, `permits` and `flights` must name the same frames; a released
+    /// frame left in `permits` is a receipt no message can carry, so the gate
+    /// would wait for room that only that release returns. Per worker, so a
+    /// concurrently running case cannot trip this test's assertion.
+    #[cfg(test)]
+    pub(crate) room_gate_stale_permits: AtomicU64,
 }
 
 /// Why one drain of the READY owner queue stopped.

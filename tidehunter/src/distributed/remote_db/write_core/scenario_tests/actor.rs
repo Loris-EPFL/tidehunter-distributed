@@ -192,6 +192,17 @@ fn a_full_actor_inbox_backpressures_the_worker_before_the_hand_off() {
         "the actor counted one published batch per accepted receipt"
     );
     assert_eq!(core.published_floor(), core.published_next());
+    // Every room-gate park handed off each harvested frame first: a permit
+    // left behind with no frame in flight is a receipt that can never reach
+    // the inbox, so the gate would wait for room its own release returns.
+    assert_eq!(
+        core.clients[0]
+            .accounting
+            .room_gate_stale_permits
+            .load(Ordering::Relaxed),
+        0,
+        "a room-gate park held a stale publication permit"
+    );
     settle(&core);
     db.shutdown().unwrap();
 }

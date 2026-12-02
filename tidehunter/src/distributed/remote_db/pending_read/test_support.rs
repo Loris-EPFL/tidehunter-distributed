@@ -13,12 +13,43 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// stop can show that the wake, and not the first loop check, ended the wait.
 pub(super) struct IdleWaitEnters {
     lanes: Box<[AtomicU64]>,
+    /// Lanes currently parked inside the idle wait.
+    parked: Box<[AtomicU64]>,
+    /// Stop wakes accepted into each lane's inbox.
+    stop_wakes: Box<[AtomicU64]>,
 }
 impl IdleWaitEnters {
     pub(super) fn new(lanes: usize) -> Self {
+        let lanes = lanes.max(1);
         Self {
-            lanes: (0..lanes.max(1)).map(|_| AtomicU64::new(0)).collect(),
+            lanes: (0..lanes).map(|_| AtomicU64::new(0)).collect(),
+            parked: (0..lanes).map(|_| AtomicU64::new(0)).collect(),
+            stop_wakes: (0..lanes).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+    /// Record that `lane` is about to enter the blocking part of its idle
+    /// wait. A test that observes one parked wait knows the worker is inside
+    /// the wait, so what ends it (a wake or the timeout) is its own event.
+    pub(super) fn park(&self, lane: usize) {
+        self.parked[lane].fetch_add(1, Ordering::Release);
+    }
+    /// Record the end of the idle wait `park` announced.
+    pub(super) fn unpark(&self, lane: usize) {
+        self.parked[lane].fetch_sub(1, Ordering::Release);
+    }
+    /// Record a stop wake the lane's inbox accepted. A stop that skips a lane
+    /// leaves its parked worker in the grant-release wait, so this is the
+    /// event that replaces a wall-clock bound on `stop()`.
+    pub(super) fn stop_wake(&self, lane: usize) {
+        self.stop_wakes[lane].fetch_add(1, Ordering::Release);
+    }
+    /// Stop wakes accepted into `lane`'s inbox so far.
+    pub(super) fn stop_wake_sent(&self, lane: usize) -> u64 {
+        self.stop_wakes[lane].load(Ordering::Acquire)
+    }
+    /// Lanes parked in the idle wait of `lane` now.
+    pub(super) fn parked(&self, lane: usize) -> u64 {
+        self.parked[lane].load(Ordering::Acquire)
     }
     /// Record one entry into the idle wait of `lane`. Release: publishes the
     /// state check this entry follows. The array is sized to the lane count at

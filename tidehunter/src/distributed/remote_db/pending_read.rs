@@ -2617,7 +2617,10 @@ impl ReadService {
         // `stopped` at its next loop; no wake is needed or lost.
         for lanes in &self.lanes {
             for lane in lanes.read().iter() {
-                let _ = lane.inbox.sender.try_send(LiveLaneCommand::Wake);
+                if lane.inbox.sender.try_send(LiveLaneCommand::Wake).is_ok() {
+                    #[cfg(test)]
+                    self.state.idle_wait_enters.stop_wake(lane.index);
+                }
             }
         }
         for reactor in &self.reactors {
