@@ -6,6 +6,7 @@ use crate::distributed::tcp::host_identity::effective_host_nqn;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
 use tempdir::TempDir;
 
 fn wal(database: [u8; 16], partition: u32) -> (LiveTargetConfig, PathBuf) {
@@ -23,6 +24,47 @@ fn wal(database: [u8; 16], partition: u32) -> (LiveTargetConfig, PathBuf) {
         },
         PathBuf::from("unused"),
     )
+}
+
+/// Liveness bound for a forked child of another case to reach `exec` and drop
+/// its inherited copies of this case's scope-lock descriptor. Never a latency
+/// premise: the wait follows the observable event (the scope becomes free).
+const REOPEN_AFTER_DROP_BOUND: Duration = Duration::from_secs(30);
+
+/// Reopen a fixture whose manager was dropped.
+///
+/// The tests in this binary run in one process, and other cases in the same
+/// process spawn subprocesses. Between `fork` and `exec` the child holds a
+/// copy of every descriptor, including a live target's scope-lock descriptor,
+/// and `flock` is released only when the last descriptor of the open file
+/// description closes. A scope that was just dropped can therefore still be
+/// locked for the child's fork-to-exec window. That is the only way a scope
+/// this process stopped owning can refuse this process's own reopen, so the
+/// transient scope refusal is retried under `REOPEN_AFTER_DROP_BOUND`; every
+/// other error, and the same lock held by a live manager, is returned at once.
+fn reopen_after_drop(
+    f: &Fixture,
+    identity: Option<LiveTargetIdentity>,
+) -> io::Result<LiveTargetManager> {
+    let deadline = Instant::now() + REOPEN_AFTER_DROP_BOUND;
+    loop {
+        let opened = match identity {
+            Some(identity) => f.open_existing(identity),
+            None => f.open(),
+        };
+        match opened {
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && error
+                        .to_string()
+                        .contains("another live target owns configfs scope")
+                    && Instant::now() < deadline =>
+            {
+                std::thread::yield_now();
+            }
+            opened => return opened,
+        }
+    }
 }
 
 struct Fixture {
@@ -186,11 +228,7 @@ fn counting_hook(count: Arc<AtomicUsize>) -> ConfigfsHook {
 /// Reopen after a crash: it must always succeed, remove every owned object,
 /// seal every listed file, and refuse to export such a file writable again.
 fn assert_recovery(f: &Fixture, identity: Option<LiveTargetIdentity>, sealed: &[LiveFileIdentity]) {
-    let mut reopened = match identity {
-        Some(identity) => f.open_existing(identity),
-        None => f.open(),
-    }
-    .unwrap();
+    let mut reopened = reopen_after_drop(f, identity).unwrap();
     assert!(
         owned_subsystems(f).is_empty(),
         "owned subsystems remained after recovery"
@@ -362,6 +400,46 @@ fn missing_configfs_attribute_reports_operation_and_exact_path() {
     assert!(message.contains(path.to_str().unwrap()));
     fs::write(path, "127.0.0.1").unwrap();
     manager.shutdown().unwrap();
+}
+
+/// A forked child inherits a copy of the scope-lock descriptor, and `flock`
+/// lives on the open file description, so the copy alone keeps the scope
+/// owned after the manager is dropped. The refusal is the correct fail-fast
+/// verdict; the scope frees when the last copy closes. This proves the
+/// mechanism `reopen_after_drop` tolerates, and that the lock (not the
+/// fixture's state) is what refused the reopen.
+#[test]
+fn a_copied_scope_lock_descriptor_refuses_the_reopen_until_it_closes() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let identity = manager.identity().unwrap();
+    manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap();
+    let fd = manager.scope_lock_descriptor_for_test();
+    // SAFETY: `fd` is the live descriptor owned by `manager`; `dup` returns a
+    // new owned descriptor or -1.
+    let copied = unsafe { libc::dup(fd) };
+    assert!(copied >= 0, "dup the scope-lock descriptor");
+    drop(manager);
+    let error = match f.open_existing(identity) {
+        Ok(_) => panic!("the copied descriptor still owns the scope"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("another live target owns configfs scope"),
+        "{error}"
+    );
+    // SAFETY: `copied` is an owned descriptor returned by `dup` above.
+    let closed = unsafe { libc::close(copied) };
+    assert_eq!(closed, 0, "close the copied descriptor");
+    let mut reopened = f
+        .open_existing(identity)
+        .expect("the scope frees when its last descriptor closes");
+    reopened.shutdown().unwrap();
 }
 
 #[test]
@@ -1037,7 +1115,7 @@ fn replaced_sealed_directory_blocks_recovery() {
     let sealed = f.config.state_dir.join("sealed");
     fs::rename(&sealed, f.config.state_dir.join("sealed-original")).unwrap();
     fs::create_dir(&sealed).unwrap();
-    let error = match f.open_existing(identity) {
+    let error = match reopen_after_drop(&f, Some(identity)) {
         Ok(_) => panic!("a replaced sealed directory was accepted"),
         Err(error) => error,
     };
@@ -1180,7 +1258,7 @@ fn crash_at_every_configfs_step_of_retirement_recovers() {
             "step {step} did not reach the injected crash"
         );
         drop(manager);
-        let mut reopened = f.open_existing(identity).unwrap();
+        let mut reopened = reopen_after_drop(&f, Some(identity)).unwrap();
         if reopened.sealed_file(&f.file.path).unwrap().is_some() {
             reopened.retire_deleted_file(&f.file).unwrap();
         }
@@ -1209,7 +1287,7 @@ fn crash_before_tombstone_release_is_durable_repeats_retirement() {
     manager.revoke(&binding).unwrap();
     fs::remove_file(&f.file.path).unwrap();
     drop(manager);
-    let mut reopened = f.open_existing(identity).unwrap();
+    let mut reopened = reopen_after_drop(&f, Some(identity)).unwrap();
     assert_eq!(
         reopened.sealed_file(&f.file.path).unwrap().as_ref(),
         Some(&f.file)

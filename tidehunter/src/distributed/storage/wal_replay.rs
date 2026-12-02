@@ -337,12 +337,8 @@ impl PartitionLog {
         };
         timing.stage(None);
         #[cfg(test)]
-        {
-            let pause = self.before_persist.lock().take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.send(());
-                let _ = resume.recv();
-            }
+        if let Some(pause) = self.before_persist.take_covering(through) {
+            pause.park();
         }
         #[cfg(test)]
         self.pause_live_at(LivePausePoint::PositionBeforeData);
@@ -1192,7 +1188,7 @@ impl PartitionLog {
             #[cfg(test)]
             before_seal_sync: Mutex::new(None),
             #[cfg(test)]
-            before_persist: Mutex::new(None),
+            before_persist: file_seal::PersistPauseSlot::default(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
             #[cfg(test)]

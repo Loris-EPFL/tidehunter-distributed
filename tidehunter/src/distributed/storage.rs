@@ -704,7 +704,7 @@ pub struct PartitionLog {
     #[cfg(test)]
     before_seal_sync: file_seal::TestPause,
     #[cfg(test)]
-    before_persist: file_seal::TestPause,
+    before_persist: file_seal::PersistPauseSlot,
     #[cfg(test)]
     fail_persist: AtomicBool,
     #[cfg(test)]
@@ -884,7 +884,7 @@ impl PartitionLog {
             #[cfg(test)]
             before_seal_sync: Mutex::new(None),
             #[cfg(test)]
-            before_persist: Mutex::new(None),
+            before_persist: file_seal::PersistPauseSlot::default(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
             #[cfg(test)]
@@ -1395,9 +1395,8 @@ impl PartitionLog {
                     0,
                 );
                 #[cfg(test)]
-                if let Some((entered, resume)) = self.before_persist.lock().take() {
-                    let _ = entered.send(());
-                    let _ = resume.recv();
+                if let Some(pause) = self.before_persist.take_uncovering() {
+                    pause.park();
                 }
                 // No bytes have been granted yet. Persist preallocation and the
                 // final inode size before making its directory witness durable.
@@ -3474,9 +3473,8 @@ impl PartitionLog {
         };
         timing.stage(None);
         #[cfg(test)]
-        if let Some((entered, resume)) = self.before_persist.lock().take() {
-            let _ = entered.send(());
-            let _ = resume.recv();
+        if let Some(pause) = self.before_persist.take_covering(end) {
+            pause.park();
         }
 
         let first_file = self.config().layout().locate_file(start).as_u64();
@@ -4376,10 +4374,23 @@ impl PartitionLog {
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::SyncSender<()>,
     ) {
-        let (entered, started) = std::sync::mpsc::sync_channel(1);
-        let (resume, released) = std::sync::mpsc::sync_channel(1);
-        *self.before_persist.lock() = Some((entered, released));
-        (started, resume)
+        self.before_persist.arm(0)
+    }
+
+    /// Pauses the next persist that covers at least `appended_end`. A persist
+    /// that captured a shorter prefix (a root catch-up or a lease namespace
+    /// sync) does not take the pause, so a test that needs the persist of
+    /// specific bytes parks on that persist rather than on whichever ran
+    /// first.
+    #[cfg(test)]
+    pub(crate) fn pause_persist_covering(
+        &self,
+        appended_end: u64,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        self.before_persist.arm(appended_end)
     }
 
     #[cfg(test)]

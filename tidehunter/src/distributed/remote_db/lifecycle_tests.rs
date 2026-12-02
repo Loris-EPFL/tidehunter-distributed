@@ -244,6 +244,9 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
         let retried = reopened.submit(operation, vec![put(value)]).unwrap();
         assert!(retried.epoch > version.epoch);
     }
+    // `submit` only enqueues; the last retry's value is visible once the
+    // durable acknowledgement covers it, not at the next read.
+    reopened.drain().expect("the retries publish");
     assert_eq!(
         reopened.get(KeySpace(0), &1u32.to_be_bytes()).unwrap(),
         Some(vec![3; 32].into())
