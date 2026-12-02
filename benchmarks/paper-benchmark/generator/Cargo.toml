@@ -1,0 +1,20 @@
+# Vendored from MystenLabs/tidehunter scripts/generate_target_configs,
+# branch paper-experiments, commit 7e31b7fd. Only the dependency name
+# changed: the paper driver crate is `paper_benchmark` in this workspace.
+[package]
+name = "paper-benchmark-generator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "generate-target-configs"
+path = "src/main.rs"
+
+[dependencies]
+paper-benchmark = { path = ".." }
+tidehunter = { path = "../../../tidehunter" }
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml = "0.9"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
