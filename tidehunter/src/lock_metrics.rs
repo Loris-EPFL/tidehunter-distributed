@@ -96,12 +96,18 @@ macro_rules! lock_classes {
 }
 
 lock_classes!(
-    /// The per-lane `driver: Mutex<ReactorLane>` that an inline read leader
-    /// holds across `io_uring_enter`. Sampled holds: three acquisitions per
-    /// inline read make an always-on clock read measurable at the p50.
+    /// The per-lane `driver: Mutex<ReactorLane>` lending slot. It holds the
+    /// live read cache only while nobody owns it; taking it out is a few
+    /// instructions, never a syscall. Sampled holds.
     ReadDriver => "lane_driver"; 64,
-    /// The per-owner `flights: Mutex<FlightRegistry>`: coalescing, slot credit
-    /// and index entries for every read of one owner. Sampled holds.
+    /// The per-lane ring-owner token: exclusive ownership of the lane's live
+    /// read cache, held across `io_uring_enter`. The driver slot is taken only
+    /// to lend the cache out or return it, never across a syscall. Sampled
+    /// holds: one ownership turn per inline leader iteration.
+    ReadRing => "lane_ring"; 64,
+    /// The per-owner flight registry. There is no lock left: `acquisitions`
+    /// counts slot-claim attempts, `contended` counts failed claim
+    /// compare-and-swaps, `wait_ns` is the claim retry time and nothing parks.
     ReadFlights => "flight_registry"; 64,
     /// The per-lane `client: Mutex<Client>` that a lane turn holds across its
     /// submissions and one poll. One acquisition per turn, so every hold.
@@ -431,6 +437,25 @@ pub(crate) fn mutex_lock<'a, T>(class: LockClass, lock: &'a Mutex<T>) -> MutexPr
     MutexProbe {
         guard,
         _arm: held_hold(class),
+    }
+}
+
+/// One non-blocking acquisition: `None` when the mutex is busy, which is a
+/// contention for `class`. Nothing blocked, so no wait is recorded.
+pub(crate) fn try_mutex_lock<'a, T>(
+    class: LockClass,
+    lock: &'a Mutex<T>,
+) -> Option<MutexProbe<'a, T>> {
+    let acquisitions = acquisition(class);
+    match lock.try_lock() {
+        Some(guard) => Some(MutexProbe {
+            guard,
+            _arm: sampled_hold(class, acquisitions),
+        }),
+        None => {
+            contended(class);
+            None
+        }
     }
 }
 

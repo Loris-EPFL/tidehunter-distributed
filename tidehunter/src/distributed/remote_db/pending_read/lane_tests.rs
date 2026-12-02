@@ -314,7 +314,7 @@ impl Case {
 
     /// Members the long-request hash index coalesced; zero proves the scan ran.
     fn indexed_coalesced(&self) -> usize {
-        self.reads.state.flights[0].lock().indexed_coalesced
+        self.reads.state.flights[0].indexed_coalesced() as usize
     }
 }
 
@@ -687,17 +687,10 @@ fn a_batch_read_i_o_deadline_must_stay_typed_and_retryable() {
     {
         // Wait for the flight to retire before the result is read, so its slot
         // is reusable and the next read cannot coalesce onto it.
-        let mut wait_guard = signal.wait_lock.lock();
-        while !request
-            .parts
-            .iter()
-            .all(|(flight, _)| flight._credit.state.flight_ready[flight.slot].is_ready())
-        {
-            let waited = signal
-                .changed
-                .wait_until(&mut wait_guard, Instant::now() + WAIT);
+        let deadline = Instant::now() + WAIT;
+        for (flight, _) in &request.parts {
             assert!(
-                !waited.timed_out(),
+                flight._credit.state.flight_ready[flight.slot].wait_until(deadline),
                 "the timed-out flight retires within the test bound"
             );
         }
@@ -743,17 +736,10 @@ fn a_published_completion_outlives_the_call_deadline() {
     request.subscribe(&signal);
     completion.release();
     {
-        let mut wait_guard = signal.wait_lock.lock();
-        while !request
-            .parts
-            .iter()
-            .all(|(flight, _)| flight._credit.state.flight_ready[flight.slot].is_ready())
-        {
-            let waited = signal
-                .changed
-                .wait_until(&mut wait_guard, Instant::now() + WAIT);
+        let deadline = Instant::now() + WAIT;
+        for (flight, _) in &request.parts {
             assert!(
-                !waited.timed_out(),
+                flight._credit.state.flight_ready[flight.slot].wait_until(deadline),
                 "the published flight wakes its caller within the test bound"
             );
         }
@@ -2033,5 +2019,44 @@ fn stop_wakes_an_idle_lane_without_the_grant_release_timeout() {
     assert!(
         case.reads.state.stopped.load(Ordering::Acquire),
         "the stop published its state before it returned"
+    );
+}
+
+/// The ring-owner token is tried, never parked on: while one owner holds it a
+/// second inline attempt is refused immediately, and the returned cache is
+/// usable again.
+#[test]
+fn the_ring_token_never_parks_an_inline_caller() {
+    let case = Case::new(1);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    let deadline = Instant::now() + WAIT;
+    let owner = loop {
+        if let Some(owner) = CacheOwner::try_acquire(&lane) {
+            break owner;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the idle lane never lent its read cache"
+        );
+        std::thread::yield_now();
+    };
+    let started = Instant::now();
+    assert!(
+        CacheOwner::try_acquire(&lane).is_none(),
+        "a held ring token refuses a second inline owner"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "the refused attempt parked on the ring token: {:?}",
+        started.elapsed()
+    );
+    drop(owner);
+    let mut returned = CacheOwner::acquire(&lane);
+    assert!(
+        returned.cache().is_some(),
+        "the returned cache is usable by the next owner"
     );
 }

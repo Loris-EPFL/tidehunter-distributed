@@ -10,8 +10,9 @@
 //! immutable position; no index pin, cut or reference descriptor crosses it.
 use super::*;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::tcp::live_read::{ControlTurn, InlineFlight};
+use crate::distributed::tcp::live_read::{ControlTurn, InlineFlight, LiveReadCache};
 use crate::lock_metrics::{self, LockClass};
+use arc_swap::ArcSwapWeak;
 use smallvec::SmallVec;
 use std::hash::BuildHasher;
 use std::sync::Weak;
@@ -31,6 +32,8 @@ use self::admission::ReserveRefusal;
 mod live_inline;
 mod live_lane;
 mod read_trace;
+mod slots;
+use slots::{FingerprintTable, SlotCredit};
 
 /// One member's admission facts, computed once per request or batch: pending
 /// bytes to charge.
@@ -47,38 +50,75 @@ use read_trace::ReadTrace;
 pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
-const NO_INDEX: usize = usize::MAX;
-
-struct FlightIndexEntry {
+/// A claimed flight slot that is released on every refusal path until the
+/// published [`ReadFlight`] takes ownership of it.
+struct FlightSlotClaim<'a> {
+    state: &'a State,
     node: usize,
-    position: VersionPosition,
     slot: usize,
-    member: usize,
-    bucket_next: usize,
-    slot_next: usize,
+    published: bool,
 }
 
-// Fixed-capacity separate chaining avoids hash-table growth and retains no
-// uncharged allocations when the last consumer drops a flight. Stale entries
-// are removed when their slot is reused or when index capacity is needed.
-//
-// One registry exists per owner. Coalescing is per position, and a position
-// names exactly one owner, so callers of different owners never share this
-// lock. Slots keep a global index into the flat `State::flight_ready` array:
-// owner `n` owns `[base, base + slots)`.
+impl<'a> FlightSlotClaim<'a> {
+    fn new(state: &'a State, node: usize, slot: usize) -> Self {
+        Self {
+            state,
+            node,
+            slot,
+            published: false,
+        }
+    }
+
+    /// The flight now owns the slot; its `Drop` releases it.
+    fn publish(&mut self) {
+        self.published = true;
+    }
+}
+
+impl Drop for FlightSlotClaim<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.state.release_flight_slot(self.node, self.slot);
+        }
+    }
+}
+
+/// One owner's flight slots and their position-fingerprint index.
+///
+/// Design order: lock-free at a proven hot spot. The read path never blocks
+/// here:
+///
+/// * **credit** is a free-slot bitmap, claimed by a bounded compare-and-swap
+///   loop with a rotating word hint and released exactly once by
+///   [`ReadFlight::drop`], when the last strong owner goes away. A claim skips
+///   a slot whose [`FlightSignal`] has not retired, so a slot is never reused
+///   under a waiter.
+/// * **coalescing** is a slot-keyed fingerprint table. `keys[slot]` is the
+///   hash of the flight's first position (0 = no key); `flights[slot]` is a
+///   weak reference read only after the key matched. A lookup probes a bounded
+///   window, upgrades the weak and compares the exact position, so a reused
+///   slot whose new key collides is rejected by the position compare.
+///
+/// Stale entries need no sweep: [`ReadFlight::drop`] clears the weak, then the
+/// key, then the credit bit, so a claim that observes the free bit is ordered
+/// after both clears. No mutex remains in the registry.
 struct FlightRegistry {
     base: usize,
-    slots: Box<[Weak<ReadFlight>]>,
-    slot_heads: Box<[usize]>,
-    buckets: Box<[usize]>,
-    entries: Box<[Option<FlightIndexEntry>]>,
-    free: Vec<usize>,
-    next_slot: usize,
+    /// Free-slot credit; see [`SlotCredit`].
+    credit: SlotCredit,
+    /// Slot-keyed position fingerprints; see [`FingerprintTable`].
+    index: FingerprintTable,
+    /// Slot-keyed weak flight, read only after the slot's key matched.
+    flights: Box<[ArcSwapWeak<ReadFlight>]>,
     hasher: PositionHashBuilder,
-    /// Test-only: members coalesced through the hash index instead of the
-    /// scan, so a test can prove which side of the threshold ran.
+    /// Test-only: members deduplicated by the pre-insert scan or hash map, so
+    /// a test can prove which side of the threshold ran.
     #[cfg(test)]
-    indexed_coalesced: usize,
+    indexed_coalesced: AtomicU64,
+    /// Lookups whose probe window held no matching position.
+    probe_misses: AtomicU64,
+    /// Lookups that joined an existing flight.
+    coalesced: AtomicU64,
 }
 
 /// Builder of the deterministic position hash.
@@ -87,7 +127,7 @@ struct FlightRegistry {
 /// random seed buys no collision resistance: `RandomState` costs one OS
 /// entropy source per owner at open and SipHash on every member of the
 /// admission path. The builder is stateless, so every registry hashes the same
-/// position to the same bucket.
+/// position to the same probe window.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PositionHashBuilder;
 
@@ -95,7 +135,7 @@ pub(crate) struct PositionHashBuilder;
 ///
 /// Each written word is rotate-xor-multiplied into the state: the rotation
 /// moves the low bits of a small field (an operation index, a node) into the
-/// high bits that the bucket mask keeps, and the Fibonacci multiply spreads
+/// high bits that the window keeps, and the Fibonacci multiply spreads
 /// the rest. One multiply per field, no table and no seed.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PositionHasher(u64);
@@ -111,7 +151,7 @@ impl PositionHasher {
 
 impl std::hash::Hasher for PositionHasher {
     fn finish(&self) -> u64 {
-        // The bucket index keeps the low bits, and a multiply leaves them
+        // The window start keeps the low bits, and a multiply leaves them
         // weakly mixed: fold the well-mixed high half down before the index
         // takes them. One shift and one exclusive-or.
         self.0 ^ (self.0 >> 32)
@@ -156,184 +196,159 @@ impl std::hash::BuildHasher for PositionHashBuilder {
 }
 
 impl FlightRegistry {
-    const ENTRY_BYTES: usize =
-        std::mem::size_of::<Option<FlightIndexEntry>>() + 3 * std::mem::size_of::<usize>(); // free stack and two buckets
+    /// Per-slot bytes outside [`ReadService::FLIGHT_SLOT_BYTES`]: the key, the
+    /// weak slot and the credit bit.
+    const SLOT_BYTES: usize =
+        std::mem::size_of::<AtomicU64>() + std::mem::size_of::<ArcSwapWeak<ReadFlight>>() + 1;
 
     /// Members at or below which duplicate coalescing scans the distinct
-    /// prefix. The scan is cheaper than a preallocated hash index for a short
-    /// request, and a request holds at most [`MAX_REQUEST_MEMBERS`].
+    /// prefix. The scan is cheaper than a hash map for a short request, and a
+    /// request holds at most [`MAX_REQUEST_MEMBERS`].
     const SMALL_REQUEST_MEMBERS: usize = 32;
 
-    fn new(base: usize, slots: usize, capacity: usize) -> Self {
+    fn new(base: usize, slots: usize) -> Self {
+        let slots = slots.max(1);
         Self {
             base,
-            slots: (0..slots).map(|_| Weak::new()).collect(),
-            slot_heads: vec![NO_INDEX; slots].into_boxed_slice(),
-            buckets: vec![NO_INDEX; capacity * 2].into_boxed_slice(),
-            entries: std::iter::repeat_with(|| None).take(capacity).collect(),
-            free: (0..capacity).rev().collect(),
-            next_slot: 0,
+            credit: SlotCredit::new(slots),
+            index: FingerprintTable::new(slots),
+            flights: (0..slots).map(|_| ArcSwapWeak::new(Weak::new())).collect(),
             hasher: PositionHashBuilder,
             #[cfg(test)]
-            indexed_coalesced: 0,
+            indexed_coalesced: AtomicU64::new(0),
+            probe_misses: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
         }
     }
 
     /// Turn a global slot index into this owner's local index.
     fn local(&self, slot: usize) -> Option<usize> {
         slot.checked_sub(self.base)
-            .filter(|slot| *slot < self.slots.len())
+            .filter(|local| *local < self.credit.slots())
     }
 
-    fn available_slot(&mut self, ready: &[FlightSignal]) -> Option<usize> {
-        for offset in 0..self.slots.len() {
-            let local = (self.next_slot + offset) % self.slots.len();
-            let slot = self.base + local;
-            if self.slots[local].strong_count() == 0 && ready[slot].is_ready() {
-                self.next_slot = (local + 1) % self.slots.len();
-                return Some(slot);
-            }
-        }
-        None
+    /// Nonzero fingerprint of `(node, position)`; zero is the table's "no key".
+    fn fingerprint(&self, node: usize, position: &VersionPosition) -> u64 {
+        let hash = self.hasher.hash_one((node, position));
+        if hash == 0 { 1 } else { hash }
     }
 
-    fn bucket(&self, node: usize, position: &VersionPosition) -> usize {
-        (self.hasher.hash_one((node, position)) as usize) % self.buckets.len()
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "the bucket chain only holds allocated entries, so every index resolves"
-    )]
-    fn find(&self, node: usize, position: &VersionPosition) -> Option<(Arc<ReadFlight>, usize)> {
-        let mut index = self.buckets[self.bucket(node, position)];
-        while index != NO_INDEX {
-            let entry = self.entries[index]
-                .as_ref()
-                .expect("allocated flight entry");
-            if entry.node == node
-                && entry.position == *position
-                && let Some(local) = self.local(entry.slot)
-                && let Some(flight) = self.slots[local].upgrade()
-            {
-                return Some((flight, entry.member));
-            }
-            index = entry.bucket_next;
-        }
-        None
-    }
-
-    /// Like [`Self::find`], but never a flight an inline caller owns.
-    ///
-    /// A lane request that coalesced onto an inline flight would receive that
-    /// flight's intentional controller-loss decline as its own read failure: a
-    /// lane flight is the only kind a transport retry can answer. The upgrade
-    /// happens under the caller's registry lock and drops here before the call
-    /// returns, so the inline producer's one-strong-owner check still sees only
-    /// real consumers. The search continues past a skipped inline flight,
-    /// because a lane flight for the same member can be registered too.
-    #[allow(
-        clippy::expect_used,
-        reason = "the bucket chain only holds allocated entries, so every index resolves"
-    )]
-    fn find_lane(
+    fn claim_slot(
         &self,
         node: usize,
         position: &VersionPosition,
+        ready: &[FlightSignal],
+    ) -> Option<usize> {
+        // Keep the exported lock counters meaningful: one acquisition is one
+        // claim attempt, `contended` is a failed compare-and-swap round, and
+        // `wait_ns` is the claim duration (there is no park).
+        let started = std::time::Instant::now();
+        lock_metrics::acquisition(LockClass::ReadFlights);
+        let fingerprint = self.fingerprint(node, position);
+        let slot_count = self.credit.slots();
+        let start = self.index.window_start(fingerprint);
+        let preferred =
+            (0..slots::PROBES.min(slot_count)).map(move |offset| (start + offset) % slot_count);
+        let outcome = self
+            .credit
+            .claim(preferred, |local| ready[self.base + local].is_ready());
+        if outcome.contended {
+            lock_metrics::contended(LockClass::ReadFlights);
+            lock_metrics::waited(LockClass::ReadFlights, started.elapsed());
+        }
+        outcome.slot.map(|local| self.base + local)
+    }
+
+    /// Release one claimed slot. A published flight reaches this through
+    /// [`ReadFlight::drop`]; an admission refusal calls it directly.
+    fn release(&self, slot: usize) {
+        let Some(local) = self.local(slot) else {
+            return;
+        };
+        // Publish both index clears before the credit bit that a claimant
+        // acquires.
+        self.flights[local].store(Weak::new());
+        self.index.clear(local);
+        self.credit.release(local);
+    }
+
+    /// Find a live flight covering `position`; `lane_only` skips inline
+    /// flights a lane retry cannot answer. Returns the flight and the member
+    /// index of `position` inside it.
+    fn find(
+        &self,
+        node: usize,
+        position: &VersionPosition,
+        lane_only: bool,
     ) -> Option<(Arc<ReadFlight>, usize)> {
-        let mut index = self.buckets[self.bucket(node, position)];
-        while index != NO_INDEX {
-            let entry = self.entries[index]
-                .as_ref()
-                .expect("allocated flight entry");
-            if entry.node == node
-                && entry.position == *position
-                && let Some(local) = self.local(entry.slot)
-                && let Some(flight) = self.slots[local].upgrade()
-                && !flight.inline
-            {
-                return Some((flight, entry.member));
+        let fingerprint = self.fingerprint(node, position);
+        // The core publishes a key with Release only after the slot's weak
+        // flight; this Acquire read therefore upgrades a live pointer or a
+        // dead one, which the position compare rejects.
+        let outcome = self.index.find(fingerprint, |local| {
+            let flight = self.flights[local].load().upgrade()?;
+            if flight.node != node || (lane_only && flight.inline) {
+                return None;
             }
-            index = entry.bucket_next;
+            let member = flight
+                .positions
+                .iter()
+                .position(|known| known == position)?;
+            Some((flight, member))
+        });
+        if outcome.value.is_some() {
+            // Relaxed: cumulative coverage evidence, no data published.
+            self.coalesced.fetch_add(1, Ordering::Relaxed);
         }
-        None
+        // Relaxed: cumulative coverage evidence, no data published.
+        self.probe_misses
+            .fetch_add(outcome.misses, Ordering::Relaxed);
+        outcome.value
     }
 
-    #[allow(
-        clippy::expect_used,
-        reason = "the bucket chain only holds allocated entries, so every index resolves"
-    )]
-    fn clear_slot(&mut self, slot: usize) {
-        let Some(local) = self.local(slot) else {
+    /// Index a new flight by the fingerprint of its first position when its
+    /// slot lies in that fingerprint's probe window.
+    fn insert(&self, flight: &Arc<ReadFlight>) {
+        let Some(local) = self.local(flight.slot) else {
             return;
         };
-        let mut index = std::mem::replace(&mut self.slot_heads[local], NO_INDEX);
-        while index != NO_INDEX {
-            let entry = self.entries[index].take().expect("allocated flight entry");
-            let bucket = self.bucket(entry.node, &entry.position);
-            let mut current = self.buckets[bucket];
-            let mut previous = NO_INDEX;
-            while current != index {
-                previous = current;
-                current = self.entries[current]
-                    .as_ref()
-                    .expect("allocated flight entry")
-                    .bucket_next;
-            }
-            if previous == NO_INDEX {
-                self.buckets[bucket] = entry.bucket_next;
-            } else {
-                self.entries[previous]
-                    .as_mut()
-                    .expect("allocated flight entry")
-                    .bucket_next = entry.bucket_next;
-            }
-            self.free.push(index);
-            index = entry.slot_next;
-        }
-        self.slots[local] = Weak::new();
-    }
-
-    fn reserve_entries(&mut self, count: usize, ready: &[FlightSignal]) -> bool {
-        if self.free.len() < count {
-            for local in 0..self.slots.len() {
-                let slot = self.base + local;
-                if self.slots[local].strong_count() == 0 && ready[slot].is_ready() {
-                    self.clear_slot(slot);
-                    if self.free.len() >= count {
-                        break;
-                    }
-                }
-            }
-        }
-        self.free.len() >= count
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "flight index capacity is reserved per admitted request"
-    )]
-    fn insert(&mut self, flight: &Arc<ReadFlight>) {
-        let slot = flight.slot;
-        let Some(local) = self.local(slot) else {
+        let Some(position) = flight.positions.first() else {
             return;
         };
-        self.clear_slot(slot);
-        self.slots[local] = Arc::downgrade(flight);
-        for (member, position) in flight.positions.iter().enumerate() {
-            let bucket = self.bucket(flight.node, position);
-            let index = self.free.pop().expect("flight index capacity reserved");
-            self.entries[index] = Some(FlightIndexEntry {
-                node: flight.node,
-                position: *position,
-                slot,
-                member,
-                bucket_next: self.buckets[bucket],
-                slot_next: self.slot_heads[local],
-            });
-            self.buckets[bucket] = index;
-            self.slot_heads[local] = index;
+        let fingerprint = self.fingerprint(flight.node, position);
+        if !self.index.in_window(fingerprint, local) {
+            return;
         }
+        // Publish the weak before the key: a reader that observes the key with
+        // Acquire is ordered after this store.
+        self.flights[local].store(Arc::downgrade(flight));
+        self.index.publish(local, fingerprint);
+    }
+
+    /// Test-only: one member deduplicated by the pre-insert scan or hash map.
+    #[cfg(test)]
+    fn note_deduped_member(&self) {
+        // Relaxed: test-visible counter.
+        self.indexed_coalesced.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test-only: the deduplicated-member count the old hash index exposed.
+    #[cfg(test)]
+    fn indexed_coalesced(&self) -> u64 {
+        // Relaxed: test-visible counter.
+        self.indexed_coalesced.load(Ordering::Relaxed)
+    }
+
+    /// Fingerprint lookups that probed their window without a match.
+    pub(super) fn probe_misses(&self) -> u64 {
+        // Relaxed: cumulative coverage evidence, no data published.
+        self.probe_misses.load(Ordering::Relaxed)
+    }
+
+    /// Fingerprint lookups that joined an existing flight.
+    pub(super) fn coalesced(&self) -> u64 {
+        // Relaxed: cumulative coverage evidence, no data published.
+        self.coalesced.load(Ordering::Relaxed)
     }
 }
 
@@ -608,11 +623,13 @@ impl ReadBatch {
             (&request.credit.state, request.timeout)
         };
         let signal = self.signal.as_ref().expect("admitted batch has a signal");
-        // Check only readiness atomics while holding this batch's predicate
-        // mutex; producers take the same mutex before notifying.
+        // No lock: readiness is the `flight_ready` atomics. The Acquire load of
+        // `progress` is the handshake with `BatchSignal::notify`; park/unpark
+        // token semantics make a notify that lands between the check and the
+        // park return from the park immediately (see `BatchSignal`).
         let ready = loop {
-            let mut wait_guard =
-                lock_metrics::mutex_lock_parking(LockClass::ReadBatchSignal, &signal.wait_lock);
+            // Acquire: observe readiness stores published before a notify.
+            let _progress = signal.progress.load(Ordering::Acquire);
             if let Some(index) = self.reads.iter().position(|(_, request)| {
                 request
                     .parts
@@ -638,14 +655,12 @@ impl ReadBatch {
             if let Some((deadline, node)) = io_deadline
                 && now >= deadline
             {
-                drop(wait_guard);
                 state.note_read_timeout(node);
                 // Not a poison: the flight keeps its slot and buffer until its
                 // terminal CQE, and no retry may start on that position.
                 return Err(deadline_error("remote read I/O deadline expired"));
             }
             if now >= self.deadline {
-                drop(wait_guard);
                 if let Some(node) = self
                     .reads
                     .front()
@@ -660,9 +675,11 @@ impl ReadBatch {
             let wake = io_deadline
                 .map_or(now + timeout, |(deadline, _)| deadline.min(now + timeout))
                 .min(self.deadline);
+            // Idempotent: the signal was created on this same thread.
+            let _ = signal.waiter.set(std::thread::current());
             #[cfg(test)]
             signal.waiters.fetch_add(1, Ordering::Release);
-            signal.changed.wait_until(&mut wait_guard, wake);
+            std::thread::park_timeout(wake.saturating_duration_since(Instant::now()));
             #[cfg(test)]
             signal.waiters.fetch_sub(1, Ordering::Release);
         };
@@ -687,9 +704,27 @@ mod diagnostics;
 use self::diagnostics::{ReadDiagnostics, deadline_error};
 pub use diagnostics::ReadProfileMonitor;
 
+/// Readiness wake-up for one `get_many` batch.
+///
+/// A batch is dispatched and waited on by one thread, so its waiter is a
+/// single `Thread` published at creation. Producers publish readiness through
+/// the `flight_ready` atomics and then call [`Self::notify`], which adds one to
+/// `progress` and unparks the waiter. There is no mutex on either side.
+///
+/// No lost wake-up: the waiter's Acquire load of `progress` precedes its
+/// readiness checks. If a producer's Release increment is ordered before that
+/// load, the Acquire pairs with it and the readiness store (program order
+/// before the increment) is visible; if it is ordered after, the producer's
+/// `unpark` either wakes the parked waiter or leaves the token that
+/// `park_timeout` consumes immediately. A spurious or timed-out return only
+/// rechecks the predicates.
 struct BatchSignal {
-    wait_lock: Mutex<()>,
-    changed: parking_lot::Condvar,
+    /// Completed-flight wake-ups observed. Release by the producer, Acquire by
+    /// the waiter; it carries no data beyond the ordering in the comment above.
+    progress: AtomicU64,
+    /// The one thread that waits on this batch. Set at creation and never
+    /// replaced; `OnceLock` keeps the producer's `get` lock-free.
+    waiter: std::sync::OnceLock<std::thread::Thread>,
     #[cfg(test)]
     waiters: AtomicUsize,
     #[cfg(test)]
@@ -697,9 +732,11 @@ struct BatchSignal {
 }
 impl BatchSignal {
     fn new() -> Self {
+        let waiter = std::sync::OnceLock::new();
+        let _ = waiter.set(std::thread::current());
         Self {
-            wait_lock: Mutex::new(()),
-            changed: parking_lot::Condvar::new(),
+            progress: AtomicU64::new(0),
+            waiter,
             #[cfg(test)]
             waiters: AtomicUsize::new(0),
             #[cfg(test)]
@@ -707,10 +744,14 @@ impl BatchSignal {
         }
     }
     fn notify(&self) {
-        let _guard = lock_metrics::mutex_lock(LockClass::ReadBatchSignal, &self.wait_lock);
+        // Release: the readiness publication (and every produced result)
+        // happens before this increment; see the lost-wake argument above.
+        self.progress.fetch_add(1, Ordering::Release);
         #[cfg(test)]
         self.notifications.fetch_add(1, Ordering::Relaxed);
-        self.changed.notify_all();
+        if let Some(waiter) = self.waiter.get() {
+            waiter.unpark();
+        }
     }
 }
 
@@ -860,9 +901,10 @@ struct State {
     diagnostics: ReadDiagnostics,
     trace: Arc<ReadTrace>,
     owner_diagnostics: Box<[(u32, ReadDiagnostics)]>,
-    /// One registry per owner. A position names one owner, so coalescing and
-    /// slot reuse never share this lock across owners.
-    flights: Box<[Mutex<FlightRegistry>]>,
+    /// One registry per owner. A position names one owner, so claim and index
+    /// work never share an owner's slots across owners. The registry is
+    /// lock-free: see [`FlightRegistry`].
+    flights: Box<[FlightRegistry]>,
     coalesced_members: AtomicU64,
     flight_metadata_bytes: usize,
     #[cfg(test)]
@@ -884,6 +926,12 @@ struct State {
     /// Per-lane entries into the idle lane wait; see `test_support`.
     #[cfg(test)]
     idle_wait_enters: test_support::IdleWaitEnters,
+    /// Commands received during the inbox pre-park spin, and waits that had
+    /// to park after it. Test-visible evidence for the spin policy.
+    #[cfg(test)]
+    idle_spin_hits: AtomicU64,
+    #[cfg(test)]
+    idle_parks: AtomicU64,
 }
 
 impl State {
@@ -905,6 +953,14 @@ impl State {
     fn notify_batches(&self) {
         for flight in &self.flight_ready {
             flight.notify_batches();
+        }
+    }
+    /// Return one claimed flight slot to the owner's credit bitmap. Called
+    /// exactly once, from [`ReadFlight::drop`] or an admission refusal that
+    /// never published a flight.
+    fn release_flight_slot(&self, node: usize, slot: usize) {
+        if let Some(registry) = self.flights.get(node) {
+            registry.release(slot);
         }
     }
     /// Retire a completed flight's signal into `signals` without waking yet.
@@ -1058,6 +1114,13 @@ impl LaneScheduling {
     pub(super) fn has_inline(&self) -> bool {
         // Acquire: observe a flight published before the worker decides.
         self.state.load(Ordering::Acquire) & Self::INLINE_MASK != 0
+    }
+
+    /// Inline flights currently admitted on this lane, including the caller's
+    /// own reservation when it calls this.
+    pub(super) fn inline_count(&self) -> usize {
+        // Acquire: observe admissions published before this check.
+        self.state.load(Ordering::Acquire) & Self::INLINE_MASK
     }
 }
 struct InlineLaneReservation(Arc<LaneScheduling>);
@@ -1239,6 +1302,16 @@ impl ReadFlight {
     }
 }
 
+impl Drop for ReadFlight {
+    fn drop(&mut self) {
+        // Exactly one release per claimed slot, when the last strong owner
+        // goes away: the `Credit` still holds `Arc<State>`, so the registry is
+        // alive here. `flight_ready` may have retired before this point (a
+        // consumer can leave early); a claimant checks that signal.
+        self._credit.state.release_flight_slot(self.node, self.slot);
+    }
+}
+
 /// The transport deadline of a flight's outstanding I/O, published by the
 /// transport when it submits and read by waiters without a lock.
 ///
@@ -1317,6 +1390,10 @@ struct Lane {
     outstanding: Arc<AtomicUsize>,
     scheduling: Arc<LaneScheduling>,
     driver: Arc<Mutex<ReactorLane>>,
+    /// Signals that a [`CacheOwner`] returned the live read cache to the
+    /// driver slot. The lane worker parks on it instead of spinning while an
+    /// inline turn owns the cache; inline callers never wait here.
+    driver_changed: Arc<parking_lot::Condvar>,
     /// Long driver holds of this lane (worker close or drain, inline leader
     /// eviction). Read by a caller outside the lane before it waits on the
     /// driver; shared with the lane's cache so an inline leader publishes its
@@ -1430,6 +1507,115 @@ struct ReactorLane {
     node: usize,
     live_cache: Option<super::super::tcp::live_read::LiveReadCache>,
 }
+/// Exclusive ownership of one lane's live read cache: the lane's ring-owner
+/// token.
+///
+/// The lane's `driver` mutex is a short lending slot, not a state lock. While
+/// nobody owns the cache the slot holds it; taking it out makes this caller the
+/// sole owner of the rings and releases the slot. No driver lock is held across
+/// an `io_uring_enter`: only this ownership turn is, and its duration is
+/// charged to [`LockClass::ReadRing`].
+///
+/// Inline callers only [`Self::try_acquire`] and fall back to the lane inbox
+/// when another thread owns the cache. The lane worker [`Self::acquire`]s and
+/// parks on the slot's condition while an inline turn returns it.
+struct CacheOwner<'a> {
+    lane: &'a Lane,
+    cache: Option<LiveReadCache>,
+    /// Armed `ReadRing` hold: the token is held for the whole ownership turn,
+    /// including every kernel entry in it.
+    _hold: lock_metrics::LockHold,
+}
+
+impl<'a> CacheOwner<'a> {
+    /// Take the cache without blocking. `None` means another thread owns it
+    /// or the lane has not built one yet.
+    fn try_acquire(lane: &'a Lane) -> Option<Self> {
+        let acquisitions = lock_metrics::acquisition(LockClass::ReadRing);
+        let mut slot = match lock_metrics::try_mutex_lock(LockClass::ReadDriver, &lane.driver) {
+            Some(slot) => slot,
+            None => {
+                // The lending slot is busy: the token is unavailable, and an
+                // inline caller must fall back rather than park.
+                lock_metrics::contended(LockClass::ReadRing);
+                return None;
+            }
+        };
+        let Some(cache) = slot.live_cache.take() else {
+            lock_metrics::contended(LockClass::ReadRing);
+            return None;
+        };
+        drop(slot);
+        Some(Self {
+            lane,
+            cache: Some(cache),
+            _hold: lock_metrics::sampled_hold(LockClass::ReadRing, acquisitions),
+        })
+    }
+
+    /// Take the cache for the lane worker, parking while an inline turn owns
+    /// it. The driver slot is released while parked; the waiting time is
+    /// charged to the ring token's `wait_ns`.
+    fn acquire(lane: &'a Lane) -> Self {
+        let acquisitions = lock_metrics::acquisition(LockClass::ReadRing);
+        let started = Instant::now();
+        let mut slot = lock_metrics::mutex_lock_parking(LockClass::ReadDriver, &lane.driver);
+        let mut waited = false;
+        let cache = loop {
+            if let Some(cache) = slot.live_cache.take() {
+                break cache;
+            }
+            if !waited {
+                lock_metrics::contended(LockClass::ReadRing);
+                waited = true;
+            }
+            lane.driver_changed.wait(&mut slot);
+        };
+        drop(slot);
+        if waited {
+            lock_metrics::waited(LockClass::ReadRing, started.elapsed());
+        }
+        Self {
+            lane,
+            cache: Some(cache),
+            _hold: lock_metrics::sampled_hold(LockClass::ReadRing, acquisitions),
+        }
+    }
+
+    /// Build the lane's first cache and take it. Startup only.
+    fn acquire_or_create(lane: &'a Lane) -> Self {
+        let acquisitions = lock_metrics::acquisition(LockClass::ReadRing);
+        let mut slot = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
+        let cache = slot.live_cache.take().unwrap_or_default();
+        drop(slot);
+        Self {
+            lane,
+            cache: Some(cache),
+            _hold: lock_metrics::sampled_hold(LockClass::ReadRing, acquisitions),
+        }
+    }
+
+    fn cache(&mut self) -> Option<&mut LiveReadCache> {
+        self.cache.as_mut()
+    }
+}
+
+impl Drop for CacheOwner<'_> {
+    fn drop(&mut self) {
+        let Some(cache) = self.cache.take() else {
+            return;
+        };
+        let mut slot = lock_metrics::mutex_lock(LockClass::ReadDriver, &self.lane.driver);
+        debug_assert!(
+            slot.live_cache.is_none(),
+            "a lane's cache is returned to an empty lending slot"
+        );
+        slot.live_cache = Some(cache);
+        drop(slot);
+        self.lane.driver_changed.notify_one();
+    }
+}
+
 struct ReadLanePlacement {
     device: std::io::Result<PathBuf>,
     counters: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeCounters>>,
@@ -1992,15 +2178,17 @@ impl ReadService {
             .fetch_add(nanos, Ordering::Relaxed);
     }
 
-    const FLIGHT_SLOT_BYTES: usize = std::mem::size_of::<Weak<ReadFlight>>()
-        + std::mem::size_of::<ReadFlight>()
+    /// One flight's fixed metadata: its signal, its slot's weak reference and
+    /// the completion cell. The registry's own key/weak/bit arrays are charged
+    /// separately through [`FlightRegistry::SLOT_BYTES`].
+    const FLIGHT_SLOT_BYTES: usize = std::mem::size_of::<ReadFlight>()
         + std::mem::size_of::<FlightCompletion>()
         + std::mem::size_of::<FlightSignal>()
         + 3 * std::mem::size_of::<usize>();
     // Leave room for a small real encoded member, not merely an empty reference.
     pub(super) const MIN_FLIGHT_BYTES: usize = std::mem::size_of::<FlightRegistry>()
         + Self::FLIGHT_SLOT_BYTES
-        + 2 * FlightRegistry::ENTRY_BYTES
+        + FlightRegistry::SLOT_BYTES
         + 512
         + MIN_MEMBER_BYTES
         + 3 * 256;
@@ -2017,34 +2205,24 @@ impl ReadService {
         first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
     ) -> Result<Self, LocalDbError> {
         let owners = config.endpoints.len().max(1);
-        // The index and slot allowances divide by owner because each owner
-        // owns its own registry. The byte cap below stays one global number:
-        // it charges coordinator memory, not per-owner work. Admission also
-        // keeps one byte counter per owner as a fairness reservation inside
-        // that cap, so one page wave is not split by another owner's charge.
-        let index_capacity = config
-            .max_pending_read_bytes
-            .saturating_sub(std::mem::size_of::<FlightRegistry>() * owners)
-            .saturating_sub(Self::FLIGHT_SLOT_BYTES)
-            .saturating_sub(512)
-            .div_ceil(MIN_MEMBER_BYTES + FlightRegistry::ENTRY_BYTES)
-            .min(config.max_pending_reads.saturating_mul(256))
-            .max(1)
-            / owners;
-        let index_capacity = index_capacity.max(1);
-        let index_bytes = owners * std::mem::size_of::<FlightRegistry>()
-            + index_capacity * owners * FlightRegistry::ENTRY_BYTES;
+        // Slot allowances divide by owner because each owner owns its own
+        // registry. The byte cap below stays one global number: it charges
+        // coordinator memory, not per-owner work. Admission also keeps one
+        // byte counter per owner as a fairness reservation inside that cap, so
+        // one page wave is not split by another owner's charge.
+        let registry_bytes = owners * std::mem::size_of::<FlightRegistry>();
+        let per_slot = Self::FLIGHT_SLOT_BYTES + FlightRegistry::SLOT_BYTES + 512;
         let flight_slots = config.max_pending_reads.min(
             config
                 .max_pending_read_bytes
-                .saturating_sub(index_bytes)
+                .saturating_sub(registry_bytes)
                 .saturating_sub(MIN_MEMBER_BYTES)
                 .saturating_sub(3 * 256)
-                / (Self::FLIGHT_SLOT_BYTES + 512),
+                / per_slot,
         );
         let owner_flight_slots = (flight_slots / owners).max(1);
         let flight_slots = owner_flight_slots * owners;
-        let flight_metadata_bytes = flight_slots * Self::FLIGHT_SLOT_BYTES + index_bytes;
+        let flight_metadata_bytes = flight_slots * per_slot + registry_bytes;
         if flight_metadata_bytes >= config.max_pending_read_bytes {
             // Per-owner registries make this reachable at the configured
             // minimum budget with many owners. Fail the open by name instead
@@ -2088,13 +2266,7 @@ impl ReadService {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             flights: (0..owners)
-                .map(|node| {
-                    Mutex::new(FlightRegistry::new(
-                        node * owner_flight_slots,
-                        owner_flight_slots,
-                        index_capacity,
-                    ))
-                })
+                .map(|node| FlightRegistry::new(node * owner_flight_slots, owner_flight_slots))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             coalesced_members: AtomicU64::new(0),
@@ -2121,6 +2293,10 @@ impl ReadService {
                 .into_boxed_slice(),
             #[cfg(test)]
             idle_wait_enters: test_support::IdleWaitEnters::new(owners * read_lanes),
+            #[cfg(test)]
+            idle_spin_hits: AtomicU64::new(0),
+            #[cfg(test)]
+            idle_parks: AtomicU64::new(0),
         });
         let mut service = Self {
             state,
@@ -2163,6 +2339,7 @@ impl ReadService {
                     node,
                     live_cache: Some(live_cache),
                 }));
+                let driver_changed = Arc::new(parking_lot::Condvar::new());
                 // The lane's bounded inbox exists before its worker, so a
                 // caller offers into the lane directly and the owner reactor
                 // is left out of the admission path.
@@ -2179,6 +2356,7 @@ impl ReadService {
                     outstanding: Arc::new(AtomicUsize::new(0)),
                     scheduling,
                     driver,
+                    driver_changed,
                     control_turn,
                     inbox,
                 };
@@ -2626,7 +2804,6 @@ impl ReadService {
         let Some(registry) = self.state.flights.get(node) else {
             return Err(LocalDbError::new("read reactor stopped"));
         };
-        let mut flights = lock_metrics::mutex_lock(LockClass::ReadFlights, registry);
         let mut missing = Vec::new();
         let mut parts: SmallVec<[(Option<Arc<ReadFlight>>, usize); 1]> =
             SmallVec::with_capacity(positions.len());
@@ -2642,9 +2819,9 @@ impl ReadService {
         // already counts three hash buckets per member.
         let mut dedupe: Option<HashMap<VersionPosition, usize, PositionHashBuilder>> =
             (positions.len() > FlightRegistry::SMALL_REQUEST_MEMBERS)
-                .then(|| HashMap::with_capacity_and_hasher(positions.len(), flights.hasher));
+                .then(|| HashMap::with_capacity_and_hasher(positions.len(), registry.hasher));
         for position in positions {
-            if let Some((flight, slot)) = flights.find_lane(node, position) {
+            if let Some((flight, slot)) = registry.find(node, position, true) {
                 if let Some(trace) = &trace {
                     trace.event_io("coalesced_flight_slot", 0, flight.slot as u64);
                 }
@@ -2659,9 +2836,7 @@ impl ReadService {
                         member
                     });
                     #[cfg(test)]
-                    {
-                        flights.indexed_coalesced += 1;
-                    }
+                    registry.note_deduped_member();
                     member
                 }
                 None => {
@@ -2687,19 +2862,17 @@ impl ReadService {
         let coalesced_members = positions.len() - missing.len();
         let new_request = usize::from(!missing.is_empty());
         let flight_slot = if new_request != 0 {
-            Some(
-                flights
-                    .available_slot(&self.state.flight_ready)
-                    .ok_or_else(|| {
-                        self.backpressure(&self.state.diagnostics.admission_retry_flight)
-                    })?,
-            )
+            // Prefer a claim in the first member's fingerprint window so the
+            // flight is indexable; any free slot is used otherwise. The guard
+            // releases the credit on every refusal below until the flight
+            // exists.
+            let slot = registry
+                .claim_slot(node, &missing[0], &self.state.flight_ready)
+                .ok_or_else(|| self.backpressure(&self.state.diagnostics.admission_retry_flight))?;
+            Some(FlightSlotClaim::new(&self.state, node, slot))
         } else {
             None
         };
-        if !flights.reserve_entries(missing.len(), &self.state.flight_ready) {
-            return Err(self.backpressure(&self.state.diagnostics.admission_retry_flight));
-        }
         let (reservation, lane) = {
             if self.state.admission_paused.load(Ordering::SeqCst) {
                 return Err(self.backpressure(&self.state.diagnostics.admission_retry_paused));
@@ -2785,7 +2958,10 @@ impl ReadService {
             if let Some(lane) = &lane {
                 trace.lane(
                     lane.lane.index,
-                    flight_slot.expect("new request reserved its slot"),
+                    flight_slot
+                        .as_ref()
+                        .expect("new request reserved its slot")
+                        .slot,
                 );
                 trace.event("admitted");
             } else {
@@ -2794,7 +2970,8 @@ impl ReadService {
         }
         let sampled = new_request != 0 && self.state.diagnostics.select();
         let flight = if let Some(lane) = lane {
-            let slot = flight_slot.expect("a new request reserves a flight slot");
+            let mut claimed = flight_slot.expect("a new request reserves a flight slot");
+            let slot = claimed.slot;
             self.state.flight_ready[slot].begin();
             let flight = Arc::new(ReadFlight {
                 node,
@@ -2805,7 +2982,9 @@ impl ReadService {
                 io_deadline: IoDeadline::new(),
                 _credit: credit.clone(),
             });
-            flights.insert(&flight);
+            registry.insert(&flight);
+            // The published flight owns the credit now; its Drop releases it.
+            claimed.publish();
             let request = Request {
                 lane: lane.lane.index,
                 positions: missing,
@@ -2828,9 +3007,9 @@ impl ReadService {
                 Some(request) => {
                     let Some(sender) = self.reactors.get(node).and_then(ReactorHandle::sender)
                     else {
-                        drop(request);
-                        self.state.retire_flight_and_notify(slot);
-                        return Err(LocalDbError::new("read reactor stopped"));
+                        let error = LocalDbError::new("read reactor stopped");
+                        request.complete_nvme(Err(copied_read_error(&error)));
+                        return Err(error);
                     };
                     sender.try_send(ReadCommand::Request(request))
                 }
@@ -2841,23 +3020,28 @@ impl ReadService {
                         .diagnostics
                         .admission_failed(node * self.state.read_lanes + lane.lane.index);
                 }
+                // The flight is visible to coalescing readers here, so the
+                // refusal is published to it: a joined reader must see a typed
+                // error, not wait for a completion that will never come.
                 let (error, disconnected) = match error {
-                    mpsc::TrySendError::Full(request) => {
-                        drop(request);
-                        (
-                            self.backpressure(&self.state.diagnostics.admission_retry_lane),
-                            false,
-                        )
+                    mpsc::TrySendError::Full(command) => {
+                        let error = self.backpressure(&self.state.diagnostics.admission_retry_lane);
+                        if let ReadCommand::Request(request) = command {
+                            request.complete_nvme(Err(copied_read_error(&error)));
+                        }
+                        (error, false)
                     }
-                    mpsc::TrySendError::Disconnected(request) => {
-                        drop(request);
-                        (LocalDbError::new("read reactor stopped unexpectedly"), true)
+                    mpsc::TrySendError::Disconnected(command) => {
+                        let error = LocalDbError::new("read reactor stopped unexpectedly");
+                        if let ReadCommand::Request(request) = command {
+                            request.complete_nvme(Err(copied_read_error(&error)));
+                        }
+                        (error, true)
                     }
                 };
                 if disconnected {
                     self.state.poison();
                 }
-                self.state.retire_flight_and_notify(slot);
                 return Err(error);
             }
             // One remote value request handed to the live lane worker. Relaxed:
@@ -2881,7 +3065,6 @@ impl ReadService {
                 )
             })
             .collect();
-        drop(flights);
         Ok(ReadRequest {
             parts,
             credit,

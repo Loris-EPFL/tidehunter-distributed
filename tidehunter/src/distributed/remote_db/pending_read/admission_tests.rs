@@ -52,13 +52,7 @@ impl State {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             flights: (0..owners)
-                .map(|owner| {
-                    Mutex::new(FlightRegistry::new(
-                        owner * slots_per_owner,
-                        slots_per_owner,
-                        slots_per_owner * 4,
-                    ))
-                })
+                .map(|owner| FlightRegistry::new(owner * slots_per_owner, slots_per_owner))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             coalesced_members: AtomicU64::new(0),
@@ -77,6 +71,8 @@ impl State {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             idle_wait_enters: super::test_support::IdleWaitEnters::new(owners),
+            idle_spin_hits: AtomicU64::new(0),
+            idle_parks: AtomicU64::new(0),
         })
     }
 }
@@ -366,22 +362,30 @@ pub(super) fn flight_for(
 }
 
 /// A position names one owner: the same position coalesces inside its owner's
-/// registry and never across two owners.
+/// registry and never across two owners. Slots are claimed first, so the
+/// fingerprint index can place each flight in its probe window.
 #[test]
 fn coalescing_is_exact_per_owner() {
-    let state = State::for_test(2, 2);
+    let state = State::for_test(2, 8);
     let shared = position(7, 4096);
     let other = position(7, 8192);
-    let first = flight_for(&state, 0, 0, vec![shared]);
-    let second = flight_for(&state, 1, 2, vec![shared]);
-    let third = flight_for(&state, 0, 1, vec![other]);
-    state.flights[0].lock().insert(&first);
-    state.flights[1].lock().insert(&second);
-    state.flights[0].lock().insert(&third);
+    let slot = |node: usize, position: &VersionPosition| {
+        state.flights[node]
+            .claim_slot(node, position, &state.flight_ready)
+            .expect("a free slot is claimable")
+    };
+    let first_slot = slot(0, &shared);
+    let first = flight_for(&state, 0, first_slot, vec![shared]);
+    let second_slot = slot(1, &shared);
+    let second = flight_for(&state, 1, second_slot, vec![shared]);
+    let third_slot = slot(0, &other);
+    let third = flight_for(&state, 0, third_slot, vec![other]);
+    state.flights[0].insert(&first);
+    state.flights[1].insert(&second);
+    state.flights[0].insert(&third);
 
     let (found, member) = state.flights[0]
-        .lock()
-        .find(0, &shared)
+        .find(0, &shared, false)
         .expect("owner 0 serves its own flight");
     assert!(
         Arc::ptr_eq(&found, &first),
@@ -389,31 +393,34 @@ fn coalescing_is_exact_per_owner() {
     );
     assert_eq!(member, 0, "the member index is exact");
     let (found, _) = state.flights[1]
-        .lock()
-        .find(1, &shared)
+        .find(1, &shared, false)
         .expect("owner 1 serves its own flight");
     assert!(
         Arc::ptr_eq(&found, &second),
         "owner 1 returns its own flight, not owner 0's"
     );
     assert!(
-        state.flights[1].lock().find(0, &shared).is_none(),
+        state.flights[1].find(0, &shared, false).is_none(),
         "owner 1 never answers for owner 0"
     );
     assert!(
-        state.flights[0].lock().find(0, &other).is_some(),
+        state.flights[0].find(0, &other, false).is_some(),
         "a second position in one owner stays addressable"
     );
-    // Slots are per owner: owner 1's global slot 2 maps to local slot 0 of
-    // owner 1's registry, never to a slot of owner 0.
-    assert_eq!(second.slot, 2, "owner 1's first slot is the global slot 2");
-    assert_eq!(
-        state.flights[1].lock().local(second.slot),
-        Some(0),
-        "owner 1's registry maps the global slot to its local slot"
+    // Slots are per owner: owner 1's global slot maps into owner 1's
+    // registry, never into owner 0's.
+    assert!(
+        (8..16).contains(&second.slot),
+        "owner 1's slot {} lies in its global range",
+        second.slot
     );
     assert_eq!(
-        state.flights[0].lock().local(second.slot),
+        state.flights[1].local(second.slot),
+        Some(second.slot - 8),
+        "owner 1's registry maps its global slot to its local slot"
+    );
+    assert_eq!(
+        state.flights[0].local(second.slot),
         None,
         "owner 0's registry does not own owner 1's slot"
     );
@@ -824,44 +831,47 @@ fn a_charge_wider_than_the_packed_field_is_refused() {
     );
 }
 
-/// The position index hashes deterministically and spreads, and every
-/// inserted position resolves through its bucket chain.
+/// The fingerprint index hashes deterministically and spreads, and a claimed
+/// slot in a position's window resolves to its flight. A slot outside the
+/// window is a coalescing miss, never an error.
 #[test]
-fn the_position_index_hashes_deterministically_and_spreads() {
-    let first = FlightRegistry::new(0, 256, 256);
-    let second = FlightRegistry::new(0, 256, 256);
+fn the_fingerprint_index_hashes_deterministically_and_spreads() {
+    let first = FlightRegistry::new(0, 256);
+    let second = FlightRegistry::new(0, 256);
     let mut used = std::collections::HashSet::new();
     for offset in 0..256u64 {
         let position = position(3, offset * 8);
-        let bucket = first.bucket(3, &position);
+        let fingerprint = first.fingerprint(3, &position);
         assert_eq!(
-            bucket,
-            second.bucket(3, &position),
-            "two registries hash one position to the same bucket"
+            fingerprint,
+            second.fingerprint(3, &position),
+            "two registries hash one position to the same key"
         );
-        used.insert(bucket);
+        assert_ne!(fingerprint, 0, "zero is the table's no-key value");
+        used.insert(first.index.window_start(fingerprint));
     }
     assert!(
         used.len() > 128,
-        "256 distinct positions spread over the index: {} buckets used",
+        "256 distinct positions spread over the index: {} starts used",
         used.len()
     );
 
-    let state = State::for_test(1, 64);
-    let mut registry = FlightRegistry::new(0, 64, 64);
-    let mut flights = Vec::new();
-    for slot in 0..64 {
-        let flight = flight_for(&state, 0, slot, vec![position(3, slot as u64 * 8)]);
-        registry.insert(&flight);
-        flights.push(flight);
-    }
-    for (slot, flight) in flights.iter().enumerate() {
-        let (found, member) = registry
-            .find(0, &position(3, slot as u64 * 8))
-            .expect("every inserted position resolves");
+    // One fresh registry per position: an empty table always has a free slot
+    // in the position's own window, so the flight is indexable.
+    for offset in 0..8u64 {
+        let state = State::for_test(1, 64);
+        let position = position(3, offset * 8);
+        let slot = state.flights[0]
+            .claim_slot(0, &position, &state.flight_ready)
+            .expect("a free slot is claimable");
+        let flight = flight_for(&state, 0, slot, vec![position]);
+        state.flights[0].insert(&flight);
+        let (found, member) = state.flights[0]
+            .find(0, &position, false)
+            .expect("an inserted position resolves");
         assert!(
-            Arc::ptr_eq(&found, flight),
-            "slot {slot} resolves to its own flight"
+            Arc::ptr_eq(&found, &flight),
+            "the claimed slot resolves to its own flight"
         );
         assert_eq!(member, 0, "the member index is exact");
     }

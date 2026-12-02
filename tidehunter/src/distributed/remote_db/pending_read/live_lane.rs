@@ -28,6 +28,17 @@ use crate::distributed::tcp::live_read::{
 use crate::lock_metrics::{self, LockClass};
 use std::sync::OnceLock;
 
+/// Pre-park spin before a blocking inbox receive.
+///
+/// `std::sync::mpsc::recv_timeout` parks immediately even when the sender
+/// already queued a message: the measured wake p50 is about 4 µs, while a
+/// `try_recv` hit is about 0.45 µs. A short bounded spin turns the common
+/// "offer then sleep" race into a `try_recv`; the chunk counter keeps the
+/// elapsed clock off the hot loop (same shape as `LEASED_WAIT_SPIN_CHUNK` in
+/// `tcp/live_client.rs`).
+const INBOX_SPIN_BUDGET: Duration = Duration::from_micros(1);
+const INBOX_SPIN_CHUNK: u32 = 64;
+
 /// Idle time after which cached file grants are released.
 pub(super) const IDLE_GRANT_RELEASE: Duration = Duration::from_secs(1);
 /// Longest sleep with requests in flight; the cache also stops at retry times.
@@ -106,8 +117,40 @@ impl LaneInbox<'_> {
         }
     }
     /// Wait up to `timeout` for the next command. Returns false on timeout.
+    ///
+    /// A bounded non-blocking spin runs first: an offer that races the wait
+    /// is then received without paying the park/wake round trip. Only after
+    /// the budget expires does this call park for the remaining time.
     fn wait_one(&mut self, timeout: Duration) -> bool {
-        match self.receiver.recv_timeout(timeout) {
+        let started = Instant::now();
+        let mut spins = 0u32;
+        loop {
+            match self.receiver.try_recv() {
+                Ok(command) => {
+                    #[cfg(test)]
+                    self.state.idle_spin_hits.fetch_add(1, Ordering::Relaxed);
+                    self.intake(command);
+                    return true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.disconnected = true;
+                    return true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if spins == INBOX_SPIN_CHUNK {
+                if started.elapsed() >= INBOX_SPIN_BUDGET {
+                    break;
+                }
+                spins = 0;
+            }
+            spins += 1;
+            std::hint::spin_loop();
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        #[cfg(test)]
+        self.state.idle_parks.fetch_add(1, Ordering::Relaxed);
+        match self.receiver.recv_timeout(remaining) {
             Ok(command) => {
                 self.intake(command);
                 true
@@ -236,27 +279,33 @@ pub(super) fn run(
         done: Vec::new(),
         disconnected: false,
     };
-    let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
     #[cfg(test)]
-    let node = driver.node;
-    let cache = driver.live_cache.get_or_insert_with(Default::default);
-    match cache.waker() {
-        Ok(created) => {
-            let _ = waker.set(created);
-        }
-        Err(error) => {
-            super::super::record_first_failure(
-                &state.first_failure,
-                None,
-                None,
-                "live_read_waker",
-                &error,
-            );
-            state.poison();
+    let node = lane.driver.lock().node;
+    // The startup turn owns the cache; it is returned to the lending slot
+    // before the first request so inline callers can use it.
+    let mut owner = CacheOwner::acquire_or_create(&lane);
+    {
+        let Some(cache) = owner.cache() else {
             return;
+        };
+        match cache.waker() {
+            Ok(created) => {
+                let _ = waker.set(created);
+            }
+            Err(error) => {
+                super::super::record_first_failure(
+                    &state.first_failure,
+                    None,
+                    None,
+                    "live_read_waker",
+                    &error,
+                );
+                state.poison();
+                return;
+            }
         }
     }
-    drop(driver);
+    drop(owner);
     // Open this lane's live exports once, before its first request, so its
     // first read does not pay the exchange while a caller waits. Lanes start
     // after the fence and before activation, so this overlaps the rest of
@@ -289,7 +338,10 @@ pub(super) fn run(
             }
         }
     }
-    let mut sleeping_cache = None;
+    // The lane worker's ring-owner token, kept across loop iterations that
+    // still have flights in flight. It is returned to the lane whenever the
+    // worker is idle or waiting on its inbox.
+    let mut sleeping_owner: Option<CacheOwner<'_>> = None;
     let mut pin_pending = state.pin_read_lanes;
     'lane: loop {
         if inbox.waiting.is_empty() && inbox.flying.is_empty() {
@@ -308,31 +360,38 @@ pub(super) fn run(
             #[cfg(test)]
             state.idle_wait_enters.enter(lane.index);
             if !inbox.wait_one(IDLE_GRANT_RELEASE) && !lane.scheduling.has_inline() {
-                // Release: publish the hold before the driver is taken, so a
+                // Release: publish the hold before the cache is taken, so a
                 // caller of this owner declines the inline route on this lane
                 // instead of queueing behind the grant close.
                 let _control = lane.control_turn.enter();
-                let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
-                if let Some(cache) = driver.live_cache.as_mut() {
+                if let Some(mut owner) = CacheOwner::try_acquire(&lane) {
+                    let Some(cache) = owner.cache() else {
+                        continue;
+                    };
                     let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
-                    if cache.close(&mut client, epoch).is_err() {
+                    let closed = cache.close(&mut client, epoch);
+                    drop(client);
+                    drop(owner);
+                    if closed.is_err() {
                         state.poison();
                     }
                 }
+                // If an inline turn owns the cache, skip this close: the next
+                // idle interval retries it after that turn returns the buffer
+                // and their flights retire.
             }
         }
         #[cfg(test)]
         if let Some((entered, resume)) = state.reactor_pause[lane.index].lock().take() {
-            // Reuse the per-lane test hook before taking either lane mutex.
+            // Reuse the per-lane test hook before taking the cache.
             entered.send(()).unwrap();
             resume.recv().unwrap();
         }
-        let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
-        // An inline flight owns the cache through the driver lock. Taking it
-        // out would strand that flight's CQEs, so wait for the flights to
-        // retire; lane admission is already refused meanwhile.
-        if sleeping_cache.is_none() && lane.scheduling.has_inline() {
-            drop(driver);
+        let fresh = sleeping_owner.is_none();
+        // An inline flight keeps the cache for its own turns. Taking it out
+        // would strand that flight's CQEs, so wait for the flights to retire;
+        // lane admission is already refused meanwhile.
+        if fresh && lane.scheduling.has_inline() {
             while lane.scheduling.has_inline()
                 && !state.failed.load(Ordering::Acquire)
                 && !state.stopped.load(Ordering::Acquire)
@@ -341,96 +400,134 @@ pub(super) fn run(
             }
             continue;
         }
-        let Some(mut cache) = sleeping_cache.take().or_else(|| driver.live_cache.take()) else {
-            // The worker owns the cache here, sleeping or installed in the
-            // driver; its absence is an invariant break, not an I/O failure.
-            super::super::record_first_failure(
-                &state.first_failure,
-                None,
-                None,
-                "live_read_cache_missing",
-                &"live lane cache missing while the worker still owns it",
-            );
-            state.poison();
-            break;
+        let mut owner = match sleeping_owner.take() {
+            Some(owner) => owner,
+            None => CacheOwner::acquire(&lane),
         };
-        inbox.drain_channel(max_requests);
-        #[cfg(test)]
+        if fresh && lane.scheduling.has_inline() {
+            // A flight was admitted while this worker waited for the cache:
+            // give it back and let that flight finish its turns.
+            drop(owner);
+            while lane.scheduling.has_inline()
+                && !state.failed.load(Ordering::Acquire)
+                && !state.stopped.load(Ordering::Acquire)
+            {
+                thread::sleep(INLINE_HOLD_POLL);
+            }
+            continue;
+        }
+        let pin_device;
+        let mut poll_error = None;
+        let mut delivered = false;
+        let mut in_flight = 0;
         {
-            if !inbox.drains.is_empty() {
-                let mut client = lane.client.lock();
-                let result = cache
-                    .drain(&mut client, epoch, &mut inbox.done)
-                    .and_then(|()| cache.close(&mut client, epoch))
-                    .map_err(|error| error.to_string());
-                drop(client);
-                if result.is_err() {
-                    state.poison();
-                }
-                inbox.deliver();
-                for reply in inbox.drains.drain(..) {
-                    // Release: CQ retirement and grant close precede drain completion.
-                    state.live_drains.fetch_sub(1, Ordering::Release);
-                    let _ = reply.send(result.clone());
-                }
-            }
-        }
-        if !inbox.evictions.is_empty() {
-            let mut client = lane.client.lock();
-            for request in inbox.evictions.drain(..) {
-                let released = cache
-                    .evict_retirement_files(&mut client, epoch, request.generation, &request.files)
-                    .is_ok();
-                let _ = request.reply.try_send(released);
-            }
-        }
-        let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
-        while let Some(mut request) = inbox.waiting.pop_front() {
-            // Time spent in the inbox is not I/O time and never expires a
-            // request: the cache bounds each member from its device submission.
-            if state.failed.load(Ordering::Acquire) {
-                request.complete_nvme(Err(LocalDbError::new("read authority is poisoned")));
-                continue;
-            }
-            let live = LiveReadRequest {
-                positions: std::mem::take(&mut request.positions),
-                deadline: request.deadline,
-                trace: request.trace.clone(),
+            let Some(cache) = owner.cache() else {
+                // The worker owns the cache here; a missing cache is an
+                // invariant break, not an I/O failure.
+                super::super::record_first_failure(
+                    &state.first_failure,
+                    None,
+                    None,
+                    "live_read_cache_missing",
+                    &"live lane cache missing while the worker still owns it",
+                );
+                state.poison();
+                break 'lane;
             };
-            match cache.submit(&mut client, epoch, live) {
-                Ok(token) => {
-                    if let Some(trace) = &request.trace {
-                        trace.event("live_lane_admitted");
+            inbox.drain_channel(max_requests);
+            #[cfg(test)]
+            {
+                if !inbox.drains.is_empty() {
+                    let mut client = lane.client.lock();
+                    let result = cache
+                        .drain(&mut client, epoch, &mut inbox.done)
+                        .and_then(|()| cache.close(&mut client, epoch))
+                        .map_err(|error| error.to_string());
+                    drop(client);
+                    if result.is_err() {
+                        state.poison();
                     }
-                    inbox.flying.insert(token, request);
-                }
-                Err(LiveReadSubmitError::Full(live)) => {
-                    // The lane is at its request limit: keep order, retry after a poll.
-                    request.positions = live.positions;
-                    inbox.waiting.push_front(request);
-                    break;
-                }
-                Err(LiveReadSubmitError::Failed(error)) => {
-                    request.complete_nvme(Err(super::transport_error(error)));
+                    inbox.deliver();
+                    for reply in inbox.drains.drain(..) {
+                        // Release: CQ retirement and grant close precede drain completion.
+                        state.live_drains.fetch_sub(1, Ordering::Release);
+                        let _ = reply.send(result.clone());
+                    }
                 }
             }
-        }
-        // Harvest CQEs, start parked members, and collect requests that failed
-        // admission (they come back from poll with their error).
-        let polled = cache.poll(&mut client, epoch, &mut inbox.done);
-        let pin_device = if pin_pending {
-            cache.namespace_device().map(|device| {
-                pin_pending = false;
-                ReadLanePlacement {
-                    device,
-                    counters: client.read_lane_pin_counters(),
+            if !inbox.evictions.is_empty() {
+                let mut client = lane.client.lock();
+                for request in inbox.evictions.drain(..) {
+                    let released = cache
+                        .evict_retirement_files(
+                            &mut client,
+                            epoch,
+                            request.generation,
+                            &request.files,
+                        )
+                        .is_ok();
+                    let _ = request.reply.try_send(released);
                 }
-            })
-        } else {
-            None
-        };
-        drop(client);
-        if let Err(error) = polled {
+            }
+            let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
+            while let Some(mut request) = inbox.waiting.pop_front() {
+                // Time spent in the inbox is not I/O time and never expires a
+                // request: the cache bounds each member from its device submission.
+                if state.failed.load(Ordering::Acquire) {
+                    request.complete_nvme(Err(LocalDbError::new("read authority is poisoned")));
+                    continue;
+                }
+                let live = LiveReadRequest {
+                    positions: std::mem::take(&mut request.positions),
+                    deadline: request.deadline,
+                    trace: request.trace.clone(),
+                };
+                match cache.submit(&mut client, epoch, live) {
+                    Ok(token) => {
+                        if let Some(trace) = &request.trace {
+                            trace.event("live_lane_admitted");
+                        }
+                        inbox.flying.insert(token, request);
+                    }
+                    Err(LiveReadSubmitError::Full(live)) => {
+                        // The lane is at its request limit: keep order, retry after a poll.
+                        request.positions = live.positions;
+                        inbox.waiting.push_front(request);
+                        break;
+                    }
+                    Err(LiveReadSubmitError::Failed(error)) => {
+                        request.complete_nvme(Err(super::transport_error(error)));
+                    }
+                }
+            }
+            // Harvest CQEs, start parked members, and collect requests that
+            // failed admission (they come back from poll with their error).
+            let polled = cache.poll(&mut client, epoch, &mut inbox.done);
+            pin_device = if pin_pending {
+                cache.namespace_device().map(|device| {
+                    pin_pending = false;
+                    ReadLanePlacement {
+                        device,
+                        counters: client.read_lane_pin_counters(),
+                    }
+                })
+            } else {
+                None
+            };
+            drop(client);
+            if let Err(error) = polled {
+                poll_error = Some(error);
+            } else {
+                delivered = inbox.deliver();
+                // Callers time out against the device I/O each request has
+                // outstanding, not against time its members wait for grant credit.
+                for (token, request) in &mut inbox.flying {
+                    request.set_io_deadline(cache.io_deadline(*token));
+                }
+                in_flight = cache.in_flight();
+            }
+        }
+        if let Some(error) = poll_error {
             super::super::record_first_failure(
                 &state.first_failure,
                 None,
@@ -439,30 +536,32 @@ pub(super) fn run(
                 &error,
             );
             state.poison();
-            driver.live_cache = Some(cache);
             break 'lane;
         }
-        let delivered = inbox.deliver();
-        // Callers time out against the device I/O each request has
-        // outstanding, not against time its members wait for grant credit.
-        for (token, request) in &mut inbox.flying {
-            request.set_io_deadline(cache.io_deadline(*token));
-        }
-        if cache.in_flight() == 0 {
-            driver.live_cache = Some(cache);
-            drop(driver);
+        if in_flight == 0 {
+            drop(owner);
             pin_live_read_lane(pin_device, lane.index);
             if !inbox.waiting.is_empty() {
                 inbox.wait_one(Duration::from_micros(100));
             }
             continue;
         }
-        // Only active flights move the cache out of the driver. Their global
-        // credits and lane outstanding count prevent inline admission.
-        drop(driver);
+        // Only active flights keep the ring-owner token. Their global credits
+        // and lane outstanding count prevent inline admission.
         pin_live_read_lane(pin_device, lane.index);
         if !delivered {
             // Sleeps until a CQE is ready, the actor wakes us, or a deadline.
+            let Some(cache) = owner.cache() else {
+                super::super::record_first_failure(
+                    &state.first_failure,
+                    None,
+                    None,
+                    "live_read_cache_missing",
+                    &"live lane cache missing while the worker still owns it",
+                );
+                state.poison();
+                break 'lane;
+            };
             if let Err(error) = cache.wait(MAX_POLL_WAIT) {
                 // Shutdown below still drains every DMA buffer after a lost wake.
                 super::super::record_first_failure(
@@ -473,11 +572,11 @@ pub(super) fn run(
                     &error,
                 );
                 state.poison();
-                sleeping_cache = Some(cache);
+                sleeping_owner = Some(owner);
                 break 'lane;
             }
         }
-        sleeping_cache = Some(cache);
+        sleeping_owner = Some(owner);
     }
     // Fail queued and unsubmitted requests now, before the locks and the I/O
     // shutdown below; only submitted requests wait for that shutdown. The
@@ -487,26 +586,15 @@ pub(super) fn run(
     // No new admission may race the final drain. Flights admitted before this
     // point still hold the lane; wait for them below.
     lane.scheduling.close_inline();
-    // Release: the final drain keeps the driver across the inline retire wait
-    // and the ring shutdown, so a caller on another lane must decline instead
-    // of queueing here. Cleared when this worker returns.
+    // The final drain keeps the lane's control turn, so a caller of another
+    // lane declines instead of queueing here. The cache must be reachable to
+    // inline flights until they retire: give back anything this worker owns.
     let _control = lane.control_turn.enter();
-    let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
-    // An inline caller still needs this cache to retire its flight. Taking it
-    // out here would fail `shutdown`'s drain and drop the ring with the
-    // caller's DMA outstanding. Keep it reachable until the caller releases
-    // its flight, then drain the real CQEs below.
     if lane.scheduling.has_inline() {
-        // The caller can only retire through a cache in the driver. The
-        // worker holds the cache out only while no inline flight exists, so
-        // this restores an invariant rather than changing the normal path.
-        if let Some(cache) = sleeping_cache.take() {
-            driver.live_cache = Some(cache);
-        }
+        drop(sleeping_owner.take());
         #[cfg(test)]
         state.worker_shutdown_waiting[node].store(true, Ordering::Release);
         let until = Instant::now() + INLINE_SHUTDOWN_BOUND;
-        drop(driver);
         while lane.scheduling.has_inline() {
             if Instant::now() >= until {
                 eprintln!(
@@ -519,11 +607,12 @@ pub(super) fn run(
         }
         #[cfg(test)]
         state.worker_shutdown_waiting[node].store(false, Ordering::Release);
-        driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
     }
-    let Some(mut cache) = sleeping_cache.take().or_else(|| driver.live_cache.take()) else {
-        // Same invariant as the loop exit above: the worker still owns the
-        // cache, so a missing cache is a broken shutdown contract.
+    let mut owner = match sleeping_owner.take() {
+        Some(owner) => owner,
+        None => CacheOwner::acquire(&lane),
+    };
+    let Some(cache) = owner.cache() else {
         super::super::record_first_failure(
             &state.first_failure,
             None,
@@ -539,8 +628,9 @@ pub(super) fn run(
         state.poison();
     }
     let unreleased = cache.take_unreleased();
-    drop(cache);
-    drop(driver);
+    // The lending slot is a leaf lock: returning the cache here never waits on
+    // the client lock this worker already holds.
+    drop(owner);
     // Poison publication never waits for idle connection pins. This existing
     // bounded lane worker retires them after dropping its I/O and grant leases.
     if state.failed.load(Ordering::Acquire)
@@ -562,7 +652,10 @@ pub(super) fn run(
         state
             .live_unreleased
             .lock()
-            .push((lane.client, epoch, unreleased));
+            .push((Arc::clone(&lane.client), epoch, unreleased));
         state.poison();
     }
 }
+
+#[cfg(test)]
+mod tests;
