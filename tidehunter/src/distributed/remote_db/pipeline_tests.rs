@@ -110,6 +110,7 @@ pub(super) fn coordinator_config(
         resume_transient_writes: true,
         live_nvme: live_config(DurabilityTier::Native),
         durable_cut: Default::default(),
+        recovery: Default::default(),
         index: Default::default(),
     }
 }

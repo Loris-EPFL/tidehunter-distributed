@@ -1661,9 +1661,11 @@ impl PartitionLog {
         if let Some((token, end, observed)) = pending {
             // The owner's own scan is the read-path durability helper, not the
             // coordinator's declaration: it publishes receipts this owner can
-            // name, and nothing it publishes becomes coordinator-visible
-            // (replay is bounded by the witness). The declaration bounds the
-            // adoption requests it answers and the sealed replay.
+            // name, and nothing it publishes becomes coordinator-visible (a
+            // replay is bounded by the opt-in witness, or by its own
+            // contiguous prefix under the default `native` contract). The
+            // declaration bounds the adoption requests it answers and the
+            // sealed replay.
             self.adopt_live_extent_impl(
                 RequestAuthority {
                     epoch: self.config().inventory.epoch,

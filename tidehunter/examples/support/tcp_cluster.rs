@@ -216,6 +216,7 @@ pub fn prepare_external_case(
         coordinator_lease_ms: 5_000,
         resume_transient_writes: true,
         durable_cut: Default::default(),
+        recovery: Default::default(),
         index: Default::default(),
     };
     fs::write(
