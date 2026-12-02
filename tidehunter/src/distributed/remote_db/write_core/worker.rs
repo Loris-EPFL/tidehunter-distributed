@@ -2,6 +2,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::super::*;
 use super::allocation::ExtentQueue;
+use super::publisher_actor::Offered;
 use crate::distributed::hybrid::loader::AllocationView;
 
 /// Move every per-batch extent the leased writer allocated since the last call
@@ -120,11 +121,18 @@ impl ClientWorker {
                     VecDeque::with_capacity(leased_write_window + 1);
                 let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
                 let mut released = Vec::with_capacity(leased_write_window);
+                // Receipts a full publication inbox returned to this worker.
+                // Bound: the leased flight window plus the one frame this turn
+                // harvested. While it is non-empty the worker submits no new
+                // frame, so only frames already in flight can add to it.
+                let mut receipt_retry: VecDeque<RetainedReceipts> =
+                    VecDeque::with_capacity(leased_write_window + 1);
                 let prepare_leased_command =
                     |client: &mut Client,
                      command: &WorkerItem,
                      released: &mut Vec<(u64, Vec<DurableBatch>)>,
-                     replies: &mut VecDeque<(u64, LeasedMembers)>| {
+                     replies: &mut VecDeque<(u64, LeasedMembers)>,
+                     retry: &mut VecDeque<RetainedReceipts>| {
                         if !client.live_nvme_configured() {
                             return true;
                         }
@@ -157,7 +165,13 @@ impl ClientWorker {
                             }
                         };
                         let result = result.and_then(|()| {
-                            release_leased_replies(released, replies, &write_timeline)
+                            release_leased_replies(
+                                released,
+                                replies,
+                                retry,
+                                partition,
+                                &write_timeline,
+                            )
                         });
                         if let Err(error) = result {
                             client.record_live_write_error();
@@ -180,6 +194,38 @@ impl ClientWorker {
                     if failure.load(std::sync::atomic::Ordering::Acquire) {
                         worker_client.lock().record_live_write_error();
                         break;
+                    }
+                    // Hand over receipts the publication inbox refused last
+                    // turn. No `Client` guard is held, so a full inbox cannot
+                    // deadlock shutdown, and no frame is submitted while any
+                    // receipt is still retained: the actor's inbox drains at
+                    // publication pace, which is the backpressure this worker
+                    // applies. The actor wakes this worker (QueueReady +
+                    // eventfd) after it consumes a message, so the wait below
+                    // is a lost-wake bound, not a poll interval.
+                    while let Some((owner, receipts)) = receipt_retry.pop_front() {
+                        match completion.durable(owner, receipts) {
+                            Offered::Retained(receipts) => {
+                                receipt_retry.push_front((owner, receipts));
+                                break;
+                            }
+                            Offered::Accepted | Offered::Discarded => {}
+                        }
+                    }
+                    if !receipt_retry.is_empty() {
+                        if disconnected || queued.len() + controls.len() >= queue_capacity {
+                            // No room for another control while the retained
+                            // receipts drain: bound the pause only.
+                            thread::park_timeout(Duration::from_micros(200));
+                        } else {
+                            match receiver.recv_timeout(Duration::from_micros(200)) {
+                                Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
+                                Ok(ordered) => controls.push_back(ordered),
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                            }
+                        }
+                        continue;
                     }
                     let mut client = worker_client.lock();
                     // Failure may have arrived while a control/test holder kept
@@ -335,6 +381,8 @@ impl ClientWorker {
                                     &mut client,
                                     &mut released,
                                     &mut leased_replies,
+                                    &mut receipt_retry,
+                                    partition,
                                     &write_timeline,
                                 ) {
                                     client.record_live_write_error();
@@ -493,6 +541,10 @@ impl ClientWorker {
                                         );
                                         if let Some(counters) = client.live_counters() {
                                             counters.record_submit_ready_left(left, frame_full);
+                                            counters.record_leased_frame_shape(
+                                                members.len() as u64,
+                                                client.leased_flights_in_flight() as u64,
+                                            );
                                         }
                                         // One sampled request per frame, as one owner
                                         // append request was before R3.
@@ -530,6 +582,8 @@ impl ClientWorker {
                         if let Err(error) = release_leased_replies(
                             &mut released,
                             &mut leased_replies,
+                            &mut receipt_retry,
+                            partition,
                             &write_timeline,
                         ) {
                             record_first_failure(
@@ -542,6 +596,13 @@ impl ClientWorker {
                             client.record_live_write_error();
                             failure.store(true, std::sync::atomic::Ordering::Release);
                             break;
+                        }
+                        if !receipt_retry.is_empty() {
+                            // Backpressure: the publication inbox refused part
+                            // of this turn's release, so no further frame is
+                            // submitted until the next turn hands it over (with
+                            // no Client guard held).
+                            continue;
                         }
                         // Adoption follows publication. `written_end` advances
                         // only on harvested completions, so a request never names
@@ -679,6 +740,10 @@ impl ClientWorker {
                                 );
                                 if let Some(counters) = client.live_counters() {
                                     counters.record_deferred_submit();
+                                    counters.record_leased_frame_shape(
+                                        members.len() as u64,
+                                        client.leased_flights_in_flight() as u64,
+                                    );
                                 }
                                 if profile_enabled {
                                     profile_requests += 1;
@@ -790,6 +855,8 @@ impl ClientWorker {
                             &mut client,
                             &mut released,
                             &mut leased_replies,
+                            &mut receipt_retry,
+                            partition,
                             &write_timeline,
                         ) {
                             client.record_live_write_error();
@@ -825,6 +892,7 @@ impl ClientWorker {
                                     command,
                                     &mut released,
                                     &mut leased_replies,
+                                    &mut receipt_retry,
                                 )
                             {
                                 break;
@@ -926,6 +994,33 @@ impl ClientWorker {
                     drop(client);
                     if !progressed {
                         thread::yield_now();
+                    }
+                }
+                // Final flush of receipts the inbox refused: shutdown's drain
+                // needs them published before it can store a covering
+                // checkpoint. Bounded by the configured timeout; a full inbox on
+                // a stopped actor is a fail-stop that names the oldest frame.
+                let flush_deadline = std::time::Instant::now() + timeout;
+                while let Some((owner, receipts)) = receipt_retry.pop_front() {
+                    match completion.durable(owner, receipts) {
+                        Offered::Retained(receipts) => {
+                            if std::time::Instant::now() >= flush_deadline {
+                                record_first_failure(
+                                    &first_failure,
+                                    Some(partition),
+                                    first_unresolved_leased(&leased_replies, None),
+                                    "leased_flush",
+                                    &LocalDbError::new(
+                                        "publication inbox did not accept retained receipts",
+                                    ),
+                                );
+                                failure.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
+                            receipt_retry.push_front((owner, receipts));
+                            thread::park_timeout(Duration::from_micros(500));
+                        }
+                        Offered::Accepted | Offered::Discarded => {}
                     }
                 }
                 {

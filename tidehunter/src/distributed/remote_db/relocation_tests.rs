@@ -1020,7 +1020,7 @@ fn no_stop_matches_native_and_leaves_every_key() {
     let mut tries = 0u32;
     loop {
         let q = core.table.last_processed();
-        let published = core.publisher.lock().published_next;
+        let published = core.published_next();
         if q.epoch == core.epoch && q.sequence == published {
             break;
         }

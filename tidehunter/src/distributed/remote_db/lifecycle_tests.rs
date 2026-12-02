@@ -50,7 +50,8 @@ fn completed_owner_metadata_is_bounded_across_lifetime_capacity_and_reopens() {
                 assert_eq!(db.core.unresolved_slots(), 0);
             }
             db.flush_index().unwrap();
-            assert!(db.core.publisher.lock().recent.len() <= WAL_REPLAY_WINDOW_BATCHES);
+            let recent = db.core.with_publisher(|state| state.recent.len()).unwrap();
+            assert!(recent <= WAL_REPLAY_WINDOW_BATCHES);
             let charge = db.metadata_history_bytes();
             assert!(
                 charge <= bound,
@@ -119,7 +120,7 @@ fn completed_owner_metadata_plateaus_once_the_retry_window_is_full() {
             written += 1;
         }
         db.flush_index().unwrap();
-        let recent = db.core.publisher.lock().recent.len();
+        let recent = db.core.with_publisher(|state| state.recent.len()).unwrap();
         let charge = db.metadata_history_bytes();
         assert!(
             charge <= bound,

@@ -1,6 +1,7 @@
 //! Test-only correlation for the real owner queue and real transport receipts.
 
 use super::completion::AppendCompletion;
+use super::publisher_actor::Offered;
 use crate::distributed::codec::CompleteBatch;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::BatchVersion;
@@ -81,14 +82,14 @@ impl TestCompletion {
 }
 
 impl AppendCompletion for TestCompletion {
-    fn durable(&self, _owner: u32, batches: Vec<(u64, DurableBatch)>) {
+    fn durable(&self, _owner: u32, batches: Vec<(u64, DurableBatch)>) -> Offered {
         for (sequence, receipt) in batches {
             let registered = {
                 let mut registry = self.registry.lock();
                 if registry.closed {
                     // Fail-stop already delivered unknown to every observer.
                     // A later real durable receipt cannot turn it into success.
-                    return;
+                    return Offered::Discarded;
                 }
                 registry
                     .pending
@@ -109,6 +110,7 @@ impl AppendCompletion for TestCompletion {
                 }
             }
         }
+        Offered::Accepted
     }
 
     fn failed(&self, _owner: u32, _sequences: &[u64], error: LocalDbError) {

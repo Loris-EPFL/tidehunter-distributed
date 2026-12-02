@@ -46,7 +46,7 @@ fn uncertain_append_fails_every_slot_without_reclaiming_a_generation() {
         core.release_sequence(sequence).unwrap();
     }
     assert_eq!(core.sequencer.reuse_next(), 0);
-    assert_eq!(core.publisher.lock().published_next, 0);
+    assert_eq!(core.published_next(), 0);
     assert!(core.ensure_healthy().is_err());
     assert!(core.reads.failed());
     assert!(core.first_failure.get().unwrap().contains("sequence: 1"));

@@ -566,7 +566,8 @@ struct Counters {
 
 struct Shared {
     epoch: u64,
-    /// The publisher's exclusive contiguous floor. Written under the publisher lock.
+    /// The publisher's exclusive contiguous floor. Written by the publication
+    /// actor after it advanced the applied cut.
     published: AtomicU64,
     /// Version B's consistent prefix (exclusive): every batch of `epoch` below
     /// it is synced on its owner or aborted. Written by the actor after it read
@@ -800,19 +801,23 @@ impl DurableCut {
     /// sequence of this receipt group.
     pub(super) fn receipted(&self, owner: usize, next: u64) {
         if let Some(state) = self.shared.owners.get(owner) {
-            // Release, before the worker takes the publisher lock: a cut reader
-            // that observes a floor covering this receipt also observes it.
+            // Release, before the worker hands these receipts to the
+            // publication actor: a cut reader that observes a floor covering
+            // this receipt also observes it.
             state.receipted.fetch_max(next, Ordering::Release);
         }
     }
 
-    /// Publisher, under the publisher lock, after the floor moved.
+    /// Publication actor, after its contiguous prefix advanced and before the
+    /// floor's `Release` store ([`super::floor::PublishedFloor::advance`] runs
+    /// after `publish_pass` returns, in the actor's `pass`).
     pub(super) fn published(&self, next: u64) {
-        // Release pairs with the actor's Acquire load. The receipt stores of
+        // Release pairs with a reader's Acquire load. The receipt stores of
         // every batch below `next` happen before this store: each was made
-        // before its worker took the publisher lock, and this store is made
-        // while the lock is held after them. The actor loads this first, then
-        // the receipted ends, so it never sees a floor without its receipts.
+        // before its worker handed the receipt to the actor, and the actor
+        // makes this store only after it received them. A reader loads this
+        // first, then the receipted ends, so it never sees a floor without its
+        // receipts.
         self.shared.published.fetch_max(next, Ordering::Release);
     }
 
