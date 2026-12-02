@@ -221,6 +221,58 @@ impl VisibilityMode {
     }
 }
 
+/// The seal policy an owner worker applies (design note §5.5-§5.6, §19). It
+/// holds only the three configured knobs; the worker reads the observed
+/// in-flight count from the transport and computes `K_target` each turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LeasedSealPolicy {
+    /// `None` applies only the transport limit (the §5.5 clamp).
+    pub(crate) target_inflight: Option<usize>,
+    pub(crate) max_wait_us: u64,
+    pub(crate) min_batches_per_frame: f64,
+}
+
+impl Default for LeasedSealPolicy {
+    fn default() -> Self {
+        Self {
+            target_inflight: None,
+            max_wait_us: 0,
+            min_batches_per_frame: 2.0,
+        }
+    }
+}
+
+impl LeasedSealPolicy {
+    /// `K_target = clamp(ceil(unresolved / p_min), floor, cap)`, where `cap` is
+    /// the configured target bounded by the transport limit.
+    ///
+    /// The floor is two frames as soon as two callers are unresolved: a lone
+    /// caller can never form a second frame, and two callers must overlap as
+    /// they do without this policy. Without the floor, `p_min = 2` would put
+    /// the second caller a full round trip behind the first — at low load,
+    /// where no coalescing gain exists.
+    ///
+    /// `p_min <= 0` disables the coalescing bound, so only the configured
+    /// target and the transport limit apply. `limit` is never zero.
+    pub(crate) fn k_target(&self, unresolved: usize, limit: usize) -> usize {
+        let limit = limit.max(1);
+        let cap = self
+            .target_inflight
+            .map_or(limit, |target| target.max(1).min(limit));
+        if self.min_batches_per_frame.is_nan() || self.min_batches_per_frame <= 0.0 {
+            // Non-positive and NaN both mean "no coalescing bound".
+            return cap;
+        }
+        let floor = if unresolved >= 2 { 2.min(cap) } else { 1 };
+        let target = (unresolved as f64 / self.min_batches_per_frame).ceil();
+        if target >= cap as f64 {
+            cap
+        } else {
+            (target as usize).clamp(floor, cap)
+        }
+    }
+}
+
 /// Unknown keys fail at parse: a key of a removed mode (for example
 /// `history_persistence` or `checkpoint_mode`) is never silently ignored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,6 +306,29 @@ pub struct RemoteDatabaseConfig {
         skip_serializing_if = "is_true"
     )]
     pub leased_submit_redrain: bool,
+    /// Adaptive leased seal policy: the owner keeps at most this many frames
+    /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
+    /// would allow. Absent means the transport flight window, the §5.5 clamp;
+    /// packed pages set 2. A configured value must satisfy
+    /// `target_inflight * write_frame_bytes <= resume_retain_bytes` (two write
+    /// windows, 64 MiB cap), else open fails: a resume window could not retain
+    /// the frames this cap admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_inflight: Option<usize>,
+    /// Experiment knob: microseconds a ready group may wait at the in-flight
+    /// bound for a free flight before it seals anyway. Absent or zero never
+    /// adds a deadline, so the seal path keeps today's latency (default 0).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_wait_us: u64,
+    /// `p_min` of the seal policy: `K_target = ceil(unresolved / p_min)` keeps
+    /// `batches_per_frame >= p_min` in steady state, so write amplification is
+    /// structural, not statistical. Absent means 2.0; zero disables the
+    /// coalescing bound and leaves only `target_inflight`.
+    #[serde(
+        default = "default_leased_min_batches_per_frame",
+        skip_serializing_if = "is_default_leased_min_batches_per_frame"
+    )]
+    pub leased_min_batches_per_frame: f64,
     /// Derivative verified-record cache. Zero disables it; never authoritative.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
@@ -365,6 +440,15 @@ fn default_pipeline() -> bool {
 }
 fn default_leased_submit_redrain() -> bool {
     true
+}
+fn default_leased_min_batches_per_frame() -> f64 {
+    LeasedSealPolicy::default().min_batches_per_frame
+}
+fn is_default_leased_min_batches_per_frame(value: &f64) -> bool {
+    *value == default_leased_min_batches_per_frame()
+}
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 fn is_true(value: &bool) -> bool {
     *value
@@ -521,6 +605,26 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
+    /// The adaptive seal policy the owner workers apply.
+    pub(crate) const fn leased_seal_policy(&self) -> LeasedSealPolicy {
+        LeasedSealPolicy {
+            target_inflight: self.target_inflight,
+            max_wait_us: self.max_wait_us,
+            min_batches_per_frame: self.leased_min_batches_per_frame,
+        }
+    }
+
+    /// Hard bound of an owner's frames in flight, from the transport alone:
+    /// the configured or admitted append window, capped by the request slots.
+    fn leased_in_flight_bound(&self) -> usize {
+        let occupancy = self.effective_owner_append_occupancy();
+        let admitted = self.live_nvme.max_inflight_requests.min(occupancy);
+        self.live_nvme
+            .leased_write_window
+            .unwrap_or(admitted)
+            .min(admitted)
+    }
+
     fn effective_owner_append_occupancy(&self) -> usize {
         if self.live_nvme.leased_write_window.is_none() {
             Self::MAX_OWNER_APPEND_OCCUPANCY
@@ -585,6 +689,29 @@ impl RemoteDatabaseConfig {
         {
             let live = &self.live_nvme;
             live.validate().map_err(LocalDbError::new)?;
+            if let Some(target) = self.target_inflight {
+                let in_flight_bound = self.leased_in_flight_bound();
+                if !(1..=in_flight_bound).contains(&target) {
+                    return Err(LocalDbError::new(format!(
+                        "target_inflight {target} outside 1..={in_flight_bound}"
+                    )));
+                }
+            }
+            if self.max_wait_us > 1_000_000 {
+                return Err(LocalDbError::new(format!(
+                    "max_wait_us {} exceeds 1000000",
+                    self.max_wait_us
+                )));
+            }
+            if !self.leased_min_batches_per_frame.is_finite()
+                || self.leased_min_batches_per_frame < 0.0
+                || self.leased_min_batches_per_frame > 1024.0
+            {
+                return Err(LocalDbError::new(format!(
+                    "leased_min_batches_per_frame {} outside 0.0..=1024.0",
+                    self.leased_min_batches_per_frame
+                )));
+            }
             if let Some(read_lanes) = self.read_lanes {
                 self.validate_read_lane_pinning(read_lanes)?;
             }
@@ -634,6 +761,22 @@ impl RemoteDatabaseConfig {
                     return Err(LocalDbError::new(
                         "live queue or fragment cannot admit the configured write and recovery limits",
                     ));
+                }
+                // Retention inequality: a resume window must retain every
+                // frame the adaptive cap admits at its largest size. A target
+                // above it would defer every submission once the retained
+                // prefix fills, so open fails instead.
+                if let Some(target) = self.target_inflight {
+                    let retained =
+                        crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
+                            live.max_inflight_bytes,
+                        );
+                    let admitted = write_frame.checked_mul(target);
+                    if admitted.is_none_or(|bytes| bytes > retained) {
+                        return Err(LocalDbError::new(format!(
+                            "target_inflight {target} x {write_frame} write-frame bytes exceed the {retained}-byte resume retention budget"
+                        )));
+                    }
                 }
             }
         }
@@ -1735,6 +1878,7 @@ impl RemoteDatabase {
                         config.max_pending_batches,
                         config.effective_owner_append_occupancy(),
                         config.leased_submit_redrain,
+                        config.leased_seal_policy(),
                     )?,
                     #[cfg(test)]
                     before_submit: None,

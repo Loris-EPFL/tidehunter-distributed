@@ -155,6 +155,18 @@ impl LiveClientConfig {
     pub const fn default_leased_flush_min_frame_bytes() -> usize {
         65536
     }
+
+    /// Bytes retained for a resume: two write windows, hard capped. The
+    /// adaptive seal policy validates that its `target_inflight` frames fit.
+    pub(crate) const fn resume_retain_bytes_for(max_inflight_bytes: usize) -> usize {
+        let windows = max_inflight_bytes.saturating_mul(RESUME_RETAIN_WINDOWS);
+        if windows < RESUME_RETAIN_CAP {
+            windows
+        } else {
+            RESUME_RETAIN_CAP
+        }
+    }
+
     /// Acknowledgement contract of a leased write at `tier`.
     pub const fn acknowledgement(
         tier: crate::distributed::durability::DurabilityTier,
@@ -385,6 +397,22 @@ struct Slot {
     /// The frame carries a sampled put, so its completion is that put's stage.
     sampled: bool,
     frame_len: usize,
+}
+
+/// The §5.5 seal predicate over the facts an owner observes. `k_target` is the
+/// adaptive bound of the same turn; `max_wait_us == 0` disables the deadline so
+/// the decision never reads a timer.
+fn seal_now(
+    in_flight: usize,
+    k_target: usize,
+    max_wait_us: u64,
+    frame_full: bool,
+    waited_us: u64,
+) -> bool {
+    frame_full
+        || in_flight == 0
+        || in_flight < k_target
+        || (max_wait_us != 0 && waited_us >= max_wait_us)
 }
 
 /// The frames in reservation order, bounded by the number of slots.
@@ -2644,10 +2672,7 @@ impl super::Client {
             return bytes;
         }
         self.live_config.as_ref().map_or(0, |config| {
-            config
-                .max_inflight_bytes
-                .saturating_mul(RESUME_RETAIN_WINDOWS)
-                .min(RESUME_RETAIN_CAP)
+            LiveClientConfig::resume_retain_bytes_for(config.max_inflight_bytes)
         })
     }
 
@@ -2657,6 +2682,45 @@ impl super::Client {
                 .leased_write_window
                 .unwrap_or(self.live_leased.flight_bound)
         })
+    }
+
+    /// Hard bound of the adaptive `K_target`: the flight window, one slot less
+    /// than the ring (a tail skip marker can take the last one), at least one.
+    pub(crate) fn leased_seal_limit(&self) -> usize {
+        self.leased_write_window()
+            .min(LEASED_SLOT_COUNT.saturating_sub(1))
+            .max(1)
+    }
+
+    /// Batches carried by frames that are submitted and not yet harvested. The
+    /// owner's seal policy counts them with its staged groups as `unresolved`.
+    pub(crate) fn leased_members_in_flight(&self) -> usize {
+        self.live_leased
+            .slots
+            .iter()
+            .map(|slot| slot.members.len())
+            .sum()
+    }
+
+    /// The §5.5 seal predicate. A composed, fully ready stage seals when the
+    /// next member does not fit, when nothing is in flight (the latency
+    /// floor), or when the device has room below the adaptive `K_target`. A
+    /// non-zero `max_wait_us` also seals at that deadline; zero never adds a
+    /// timer, so the default path keeps today's latency.
+    pub(crate) fn leased_seal_now(
+        &self,
+        k_target: usize,
+        max_wait_us: u64,
+        frame_full: bool,
+        waited_us: u64,
+    ) -> bool {
+        seal_now(
+            self.live_leased.slots.len(),
+            k_target,
+            max_wait_us,
+            frame_full,
+            waited_us,
+        )
     }
 
     /// Largest frame one lease can seal: the group byte limit, plus the frame
@@ -4125,6 +4189,8 @@ pub(crate) mod leased_tests;
 mod recovery_contract_tests;
 #[cfg(test)]
 mod resume_tests;
+#[cfg(test)]
+mod seal_policy_tests;
 #[cfg(test)]
 mod witness_tests;
 
