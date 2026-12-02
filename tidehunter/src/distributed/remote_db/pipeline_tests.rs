@@ -101,6 +101,7 @@ pub(super) fn coordinator_config(
         read_lanes: Some(2),
         max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
         pin_read_lanes: false,
+        cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
         write_profile_limit: 0,

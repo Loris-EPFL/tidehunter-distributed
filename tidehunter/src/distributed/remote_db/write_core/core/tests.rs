@@ -423,3 +423,123 @@ fn publisher_stall_split_charges_publication_and_checkpoint_classes() {
     );
     database.shutdown().unwrap();
 }
+
+/// The readable wait split separates the caller's own publication from the
+/// earlier unresolved prefix. A write that published beyond a held head spends
+/// its whole wait on the prefix; its own interval is the wait entry itself.
+#[test]
+fn readable_wait_split_charges_the_earlier_prefix() {
+    use crate::distributed::codec::Mutation;
+    use crate::key_shape::{KeyShape, KeySpace, KeyType};
+
+    // Only the writes below are eligible for the readable split: the stage
+    // budget is armed at open.
+    let fixture = Fixture::new_with_config(
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| config.write_profile_limit = 4,
+    );
+    let database = fixture.open();
+    let core = Arc::clone(&database.core);
+    let before = database
+        .live_nvmeof_stats()
+        .expect("the fixture opens live metric counters")
+        .counts;
+    // Sequence 0 is allocated, then held before encoding. Its injected
+    // encoding failure aborts it, so nothing below it publishes until the test
+    // releases the hold: the head is the earlier unresolved prefix.
+    let aborted = fixture.operation(0, 1);
+    let (encoding_entered, encoding) = mpsc::sync_channel(1);
+    let (encoding_resume, resume) = mpsc::sync_channel(1);
+    let (wait_entered, waiting) = mpsc::sync_channel(1);
+    {
+        let mut hooks = core.test_hooks.lock();
+        hooks.fail_prepared_operation = Some(aborted);
+        hooks.before_preparation = Some((encoding_entered, resume));
+        hooks.drain_wait_entered = Some(wait_entered);
+    }
+    let head = {
+        let core = Arc::clone(&core);
+        std::thread::spawn(move || {
+            core.write(
+                aborted,
+                vec![
+                    Mutation::Put {
+                        keyspace: KeySpace(0),
+                        key: 1u32.to_be_bytes().to_vec().into(),
+                        value: vec![1; 32].into(),
+                    },
+                    Mutation::Put {
+                        keyspace: KeySpace(0),
+                        key: 2u32.to_be_bytes().to_vec().into(),
+                        value: vec![1; 32].into(),
+                    },
+                ],
+                None,
+            )
+        })
+    };
+    encoding
+        .recv_timeout(WAIT)
+        .expect("the head is held before encoding");
+    // An independent write publishes beyond the held head and parks in the
+    // readable wait: its own batch is published, the prefix is not.
+    let independent = {
+        let core = Arc::clone(&core);
+        let operation = fixture.operation(2, 3);
+        std::thread::spawn(move || {
+            core.write(
+                operation,
+                vec![Mutation::Put {
+                    keyspace: KeySpace(0),
+                    key: 9u32.to_be_bytes().to_vec().into(),
+                    value: vec![9; 32].into(),
+                }],
+                None,
+            )
+        })
+    };
+    waiting
+        .recv_timeout(WAIT)
+        .expect("the independent write reaches the readable wait");
+    // Floor after the progress signal, so the prefix interval is unambiguous.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    encoding_resume
+        .send(())
+        .expect("the head's encoding hold is released");
+    let head = head.join().expect("the head thread joins");
+    assert!(
+        head.is_err(),
+        "the injected encoding failure aborted the head"
+    );
+    independent
+        .join()
+        .expect("the independent thread joins")
+        .expect("the independent write is acknowledged once the floor crosses");
+    let after = database
+        .live_nvmeof_stats()
+        .expect("the fixture keeps its live metric counters")
+        .counts;
+    assert_eq!(
+        after.leased_put_readable_own_samples,
+        before.leased_put_readable_own_samples + 1,
+        "one sampled write records one own-publication sample"
+    );
+    assert_eq!(
+        after.leased_put_readable_prefix_samples,
+        before.leased_put_readable_prefix_samples + 1,
+        "one sampled write records one prefix sample"
+    );
+    let own_ns = after.leased_put_readable_own_ns - before.leased_put_readable_own_ns;
+    let prefix_ns = after.leased_put_readable_prefix_ns - before.leased_put_readable_prefix_ns;
+    assert!(
+        prefix_ns >= 1_000_000,
+        "the held head charges at least the 2 ms hold to the prefix: own {own_ns} ns, prefix {prefix_ns} ns"
+    );
+    assert!(
+        own_ns < prefix_ns,
+        "the wait is the earlier prefix, not the own publication: own {own_ns} ns, prefix {prefix_ns} ns"
+    );
+    database.shutdown().unwrap();
+}

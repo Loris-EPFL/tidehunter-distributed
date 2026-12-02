@@ -65,7 +65,7 @@ struct Stage {
 }
 struct StageTimer<'a> {
     stage: &'a Stage,
-    began: Option<Instant>,
+    began: Instant,
     failed: bool,
 }
 impl Stage {
@@ -74,22 +74,17 @@ impl Stage {
         self.calls.store(0, Ordering::Relaxed);
         self.errors.store(0, Ordering::Relaxed);
     }
-    fn record(&self, ns: Option<u64>, failed: bool) {
-        if let Some(ns) = ns {
-            self.ns.fetch_add(ns, Ordering::Relaxed);
-        }
+    fn record(&self, ns: u64, failed: bool) {
+        self.ns.fetch_add(ns, Ordering::Relaxed);
         if failed {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
     }
     fn start(&self) -> StageTimer<'_> {
-        self.start_if(true)
-    }
-    fn start_if(&self, timed: bool) -> StageTimer<'_> {
         StageTimer {
             stage: self,
-            began: timed.then(Instant::now),
+            began: Instant::now(),
             failed: true,
         }
     }
@@ -97,14 +92,22 @@ impl Stage {
         &self,
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        self.run_if(true, f)
+        self.run_sampled(true, f)
     }
-    fn run_if<T, E>(
+    /// Run `f` under a stage timer only while `sampled` holds.
+    ///
+    /// A disarmed sample costs one caller-side load: no clock, no counter and
+    /// no `Drop`. `run_if` kept the call and error counts, which is what made
+    /// the read profile keep recording after its sample was spent.
+    fn run_sampled<T, E>(
         &self,
-        timed: bool,
+        sampled: bool,
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        let mut timer = self.start_if(timed);
+        if !sampled {
+            return f();
+        }
+        let mut timer = self.start();
         let result = f();
         timer.failed = result.is_err();
         result
@@ -118,9 +121,7 @@ impl Stage {
 }
 impl Drop for StageTimer<'_> {
     fn drop(&mut self) {
-        let ns = self
-            .began
-            .map(|began| began.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        let ns = self.began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.stage.record(ns, self.failed);
     }
 }
@@ -1526,7 +1527,7 @@ impl Db {
                     .map(|metrics| metrics.get_timer(ks));
                 remote
                     .scalar_read
-                    .run_if(remote.db.read_profile_enabled(), || {
+                    .run_sampled(remote.db.read_profile_timing(), || {
                         remote.db.traced_get(ks, key, caller_id).map_err(error)
                     })
             }
@@ -1538,7 +1539,7 @@ impl Db {
     fn remote_get(&self, remote: &Remote, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
         remote
             .scalar_read
-            .run_if(remote.db.read_profile_enabled(), || {
+            .run_sampled(remote.db.read_profile_timing(), || {
                 remote.db.get(ks, key).map_err(error)
             })
     }

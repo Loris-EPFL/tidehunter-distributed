@@ -354,6 +354,17 @@ fn write_child(directory: &Path, case: &Case) {
             config.storage.batch_limits.max_operations = 57;
             config.read_cache_bytes = 0;
             leased::configure(config, case.leased);
+            // The bounded matrix reaches sixteen owners at the fixture's two
+            // lanes each; their grant rings alone need 1 GiB, above the
+            // 512 MiB small-fleet default. Charge exactly this shape so the
+            // lane-memory guard is not what the model check measures.
+            let lanes = config.read_lanes.unwrap_or(1);
+            config.read_memory_allowance_bytes = case
+                .owners
+                .saturating_mul(lanes)
+                .saturating_mul(config.read_lane_bytes())
+                .saturating_add(config.read_cache_bytes)
+                .saturating_add(config.max_pending_read_bytes);
         },
         |_| {},
     );

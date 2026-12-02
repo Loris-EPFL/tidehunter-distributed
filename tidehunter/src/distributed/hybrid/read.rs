@@ -154,6 +154,15 @@ pub(crate) struct ValueReader {
 }
 
 impl ValueReader {
+    /// True while the finite read profile still selects reads.
+    ///
+    /// A caller that times its own read gates its clocks and counters on this,
+    /// so an unarmed or exhausted sample costs one relaxed load per read. The
+    /// gate is the one the read stage timers use.
+    pub(crate) fn profile_timing(&self) -> bool {
+        self.lanes.profile_timing()
+    }
+
     pub(crate) fn new(
         lanes: Arc<ReadService>,
         cache: Arc<ReadCache>,
@@ -614,7 +623,7 @@ impl ValueReader {
         let payload = tasks
             .iter()
             .fold(0usize, |bytes, task| bytes.saturating_add(task.frame.len()));
-        if !worth_pooling(tasks.len(), payload) || self.decode_pool.worker_count() == 0 {
+        if !worth_pooling(payload) || self.decode_pool.worker_count() == 0 {
             self.lanes.note_decode_inline_batch();
             return decode_inline(desc, &tasks);
         }

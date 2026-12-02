@@ -2186,7 +2186,6 @@ impl PartitionLog {
         len: u64,
         validated: ValidatedLiveFrame,
     ) -> Result<LiveFrameStep, StorageError> {
-        use super::nvmeof::live_storage::extend_live_receipt_digest;
         let ValidatedLiveFrame { group, crc } = validated;
         for batch in group.batches() {
             if !matches!(
@@ -2226,18 +2225,14 @@ impl PartitionLog {
         }
         let mut credit = state.references.reserve_group(count, descriptors)?;
         state.poison = Some(WriterPoison::Fatal);
-        let receipts = self.publish_live_group(
+        self.publish_live_group(
             state,
+            &mut open.adoption,
             &group,
             WalPosition::new(start, len as u32),
             crc,
             &mut credit,
         )?;
-        for receipt in receipts {
-            open.adoption.receipt_digest =
-                extend_live_receipt_digest(open.adoption.receipt_digest, receipt);
-            open.adoption.receipt_count += 1;
-        }
         open.adoption.adopted_end = start + len;
         state.poison = None;
         Ok(LiveFrameStep::Adopted)
@@ -2348,10 +2343,7 @@ impl PartitionLog {
             buffer.resize(len, 0);
             file.read_exact_at(buffer, cursor % bytes)?;
             let first = cursor == through;
-            if (first && buffer[..8] != [255; 8])
-                || buffer[if first { 8 } else { 0 }..]
-                    .iter()
-                    .any(|byte| *byte != 0)
+            if (first && buffer[..8] != [255; 8]) || !all_zero(&buffer[if first { 8 } else { 0 }..])
             {
                 return Err(StorageError::IncompleteLiveFrame);
             }
@@ -2496,16 +2488,22 @@ impl PartitionLog {
         Ok(group)
     }
 
+    /// Publish one validated frame's batches and fold its receipts into the
+    /// extent's adoption proof. The digest and count move only after the whole
+    /// frame publishes, so a failed publish leaves the proof unchanged.
     fn publish_live_group(
         &self,
         state: &mut State,
+        adoption: &mut super::nvmeof::live_storage::LiveAdoption,
         group: &CompleteGroup,
         position: WalPosition,
         crc: u32,
         credit: &mut super::reference_directory::MetadataCredit,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
+    ) -> Result<(), StorageError> {
+        use super::nvmeof::live_storage::extend_live_receipt_digest;
         let group_end = position.offset() + position.frame_len() as u64;
-        let mut receipts = Vec::with_capacity(group.batches().len());
+        let mut receipt_digest = adoption.receipt_digest;
+        let mut receipt_count = adoption.receipt_count;
         let mut metadata = Vec::with_capacity(group.batches().len());
         for (batch, offset) in group.batches().iter().zip(group.batch_offsets()) {
             let receipt = receipt_for(
@@ -2513,6 +2511,8 @@ impl PartitionLog {
                 batch,
                 member_position(position, *offset, batch),
             );
+            receipt_digest = extend_live_receipt_digest(receipt_digest, receipt);
+            receipt_count += 1;
             let descriptors: Box<[_]> = batch.record_descriptors().into();
             let batch_credit = credit.take_batch(descriptors.len())?;
             metadata.push(
@@ -2526,7 +2526,6 @@ impl PartitionLog {
                 )
                 .with_credit(batch_credit),
             );
-            receipts.push(receipt);
         }
         state.references.publish_group(metadata)?;
         #[cfg(test)]
@@ -2573,7 +2572,9 @@ impl PartitionLog {
             digest: tail.digest(),
         });
         state.stats.appended_groups += 1;
-        Ok(receipts)
+        adoption.receipt_digest = receipt_digest;
+        adoption.receipt_count = receipt_count;
+        Ok(())
     }
 
     /// Construct a one-batch group. Callers that need throughput group several
@@ -4533,6 +4534,22 @@ impl PartitionLog {
             .store(end.physical_end, Ordering::Release);
         Ok(())
     }
+}
+
+/// True when every byte in `bytes` is zero. Whole words compare as one `u64`,
+/// so an extent tail scan costs one load per eight bytes. A tail whose length
+/// is not a multiple of eight ends with a byte-wise comparison of the rest.
+fn all_zero(bytes: &[u8]) -> bool {
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        let mut value = [0; 8];
+        // `chunks_exact(8)` yields only eight-byte slices.
+        value.copy_from_slice(word);
+        if u64::from_ne_bytes(value) != 0 {
+            return false;
+        }
+    }
+    words.remainder().iter().all(|byte| *byte == 0)
 }
 
 fn validate_batch(config: &PartitionConfig, batch: &CompleteBatch) -> Result<(), StorageError> {

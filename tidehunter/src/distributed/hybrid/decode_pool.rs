@@ -32,10 +32,12 @@
 //! attributes it to the slot that named the task.
 //!
 //! A worker catches a panic in one chunk, records its payload on that chunk's
-//! batch and resumes the loop, so one bad batch cannot kill the pool; the caller
-//! that owns the batch resumes the panic on its own thread, which keeps a
-//! programmer error visible instead of turning it into a data error. The pool is
-//! closed and joined with the reader that owns it.
+//! batch and resumes the loop. The caller that owns the batch resumes the panic
+//! on its own thread. This isolation exists only in unwind builds: release
+//! builds use `panic = "abort"` (`.cargo/config.toml`), so there a worker panic
+//! aborts the process. In both builds, corrupt member bytes are a typed
+//! per-member decode error, never a panic. The pool is closed and joined with
+//! the reader that owns it.
 
 use super::read::decode_entry_at;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -49,10 +51,24 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-/// A page decodes on the pool only at or above one of these sizes: one handoff
-/// costs more than the decode below both.
-const POOL_MIN_MEMBERS: usize = 8;
-const POOL_MIN_PAYLOAD_BYTES: usize = 64 * 1024;
+/// A page decodes on the pool only at or above this payload.
+///
+/// One pooled page costs two cross-thread wakeups, about 8-10 us on the
+/// coordinator. Inline decode costs about 100 ns per member plus about 35 ns
+/// per KiB of payload. Measured on the campaign coordinator (4 pool workers,
+/// best of five, ns per page, inline / pooled):
+///
+/// ```text
+/// value  8 members        16 members       32 members       64 members
+/// 1 KiB  943 / 9290       1979 / 8366      4030 / 9534      8034 / 10764
+/// 8 KiB  2751 / 7066      5268 / 11113     11165 / 10788    20995 / 14222
+/// 64 KiB 17034 / 11126    33043 / 16050    65560 / 24986    131599 / 47152
+/// ```
+///
+/// The pool wins from about 512 KiB of payload and loses below it: one handoff
+/// dominates a page of small members (64 x 1 KiB is 1.3x slower pooled), and
+/// 32 x 8 KiB is a wash, while 64 x 8 KiB and 8 x 64 KiB pay.
+const POOL_MIN_PAYLOAD_BYTES: usize = 512 * 1024;
 
 /// Fixed worker ceiling. Decode is a small CPU stage beside the transport, so a
 /// quarter of the host parallelism, clamped, is enough and keeps the memory and
@@ -83,10 +99,10 @@ pub(super) type DecodeOutcome = Result<DecodedMember, LocalDbError>;
 /// One chunk's outcomes, in task order.
 type ChunkOutcomes = Vec<DecodeOutcome>;
 
-/// Whether a page of `members` tasks and `payload_bytes` payload bytes is worth
-/// one handoff to the pool.
-pub(super) fn worth_pooling(members: usize, payload_bytes: usize) -> bool {
-    members >= POOL_MIN_MEMBERS || payload_bytes >= POOL_MIN_PAYLOAD_BYTES
+/// Whether a page with `payload_bytes` of member payload is worth one handoff
+/// to the pool. See [`POOL_MIN_PAYLOAD_BYTES`] for the measured break-even.
+pub(super) fn worth_pooling(payload_bytes: usize) -> bool {
+    payload_bytes >= POOL_MIN_PAYLOAD_BYTES
 }
 
 /// The fixed pool. Dropping it closes every queue and joins every worker.
@@ -198,7 +214,8 @@ impl Drop for DecodePool {
     fn drop(&mut self) {
         // Closing every sender ends each worker's receive loop. A worker panic
         // was already recorded on the batch that caused it and resumed on that
-        // caller; at shutdown no caller is left to report it to.
+        // caller in an unwind build; at shutdown no caller is left to report
+        // it. A release build aborts at the panic itself.
         self.senders.clear();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -322,20 +339,21 @@ impl BatchCompletion {
         }
     }
 
+    /// Record the first panic of this batch; it is resumed on the caller in an
+    /// unwind build.
+    fn record_panic(&self, payload: Box<dyn Any + Send>) {
+        let mut panic = self.panic.lock();
+        if panic.is_none() {
+            *panic = Some(payload);
+        }
+    }
+
     /// Publish one finished part and release a waiting caller when it is last.
     fn finish(&self, part: usize, outcomes: ChunkOutcomes) {
         if let Some(slot) = self.parts.lock().get_mut(part) {
             *slot = Some(outcomes);
         }
         self.complete();
-    }
-
-    /// Record the first panic of this batch; it is resumed on the caller.
-    fn record_panic(&self, payload: Box<dyn Any + Send>) {
-        let mut panic = self.panic.lock();
-        if panic.is_none() {
-            *panic = Some(payload);
-        }
     }
 
     fn complete(&self) {

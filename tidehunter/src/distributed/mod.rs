@@ -26,6 +26,7 @@ pub use hybrid::position::HYBRID_POSITION_ENCODED_LEN;
 pub mod native_publication;
 pub mod nvmeof;
 pub mod owner_events;
+pub mod pm_qos;
 pub mod r1_events;
 pub mod reference_directory;
 pub mod remote_db;

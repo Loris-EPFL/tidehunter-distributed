@@ -2101,6 +2101,31 @@ mod live_native;
 mod relocation_scan;
 mod wal_replay;
 
+/// The close scan compares whole words and then the trailing bytes. A nonzero
+/// byte at any offset class must be seen, including the last byte of a tail
+/// whose length is not a multiple of eight.
+#[test]
+fn close_scan_words_report_a_nonzero_byte_at_every_offset_class() {
+    for len in [8, 16, 4096, 8192 + 3] {
+        let zero = vec![0; len];
+        assert!(all_zero(&zero), "a zero tail of {len} bytes must pass");
+        let mut offsets = vec![0, 1, len / 2, len - 1];
+        if len > 8 {
+            offsets.push(7);
+            offsets.push(len - 8);
+        }
+        for offset in offsets {
+            let mut bytes = zero.clone();
+            bytes[offset] = 1;
+            assert!(
+                !all_zero(&bytes),
+                "a nonzero byte at {offset} of {len} must fail"
+            );
+        }
+    }
+    assert!(all_zero(&[]), "an empty tail has no nonzero byte");
+}
+
 /// A fragment must hold its group bound, a group must hold the encoded batch
 /// bound, and a member must be a whole number of fragments. The kernel CI's
 /// restart harness picks concrete values, but the admission rule is this
