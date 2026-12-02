@@ -2416,7 +2416,8 @@ fn polled_inline_ring(lane: &mut Lane, file: usize) -> Option<()> {
         Err(error) => panic!("polled inline probe failed: {error}"),
     };
     let mut done = false;
-    for _ in 0..PROGRESS_CAP.as_millis() {
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
         if let Some(completion) = completions.pop() {
             match completion.result {
                 Ok(LiveIoResult::Reads(_)) => done = true,
@@ -2428,12 +2429,16 @@ fn polled_inline_ring(lane: &mut Lane, file: usize) -> Option<()> {
             }
             break;
         }
-        if !io
-            .wait(Duration::from_millis(1))
-            .expect("the probe wait runs")
-        {
+        // The wait follows observed progress up to the module's patience
+        // bound. One empty 1 ms slice is not a failure: a loaded host can post
+        // a polled completion after several slices, and the next pass enters
+        // and harvests again.
+        if Instant::now() >= deadline {
             break;
         }
+        let _ = io
+            .wait(Duration::from_millis(1))
+            .expect("the probe wait runs");
         completions = io.progress().expect("the probe completion is harvested");
     }
     assert!(done, "the polled probe read completed");

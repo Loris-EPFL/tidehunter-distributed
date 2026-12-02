@@ -35,6 +35,7 @@
 //! | `a_submission_time_timeout_is_retried_within_the_call_deadline` | the retry loop in `LiveReadCache::advance` (`tcp/live_read.rs`) | the forced timeout surfaces and `read_retries == 0` |
 //! | `a_held_control_turn_does_not_stall_the_owners_other_lane` | the `lane.control_turn.held()` skip in `read_live_inline`'s lane selection (`live_inline.rs`) | the joining read waits on the held lane's driver, so it does not return before the hold is released and the test fails at its `recv_timeout` |
 //! | `a_read_declines_a_held_control_turn_before_the_registry` | `ControlTurn::enter` in the lane worker's idle close (`live_lane.rs`) and the pre-registry hold check of `read_live_inline` (`live_inline.rs`) | no hold is published, `live_inline_fallback_busy` stays 0, and the test fails at its bound instead of parking |
+//! | `a_lane_start_waits_for_the_lent_cache_instead_of_building_one` | `CacheOwner::acquire` in `live_lane::start` (the old `acquire_or_create` built `unwrap_or_default`) | the start returns while the token is lent and reports "built a second cache instead of waiting for the lent one" |
 
 use super::*;
 use crate::distributed::codec::{CompleteBatch, Mutation};
@@ -1864,14 +1865,48 @@ fn a_sequential_caller_reads_inline_once_both_lanes_are_warm() {
 /// A cold lane has no cached grant: the inline route declines, the lane worker
 /// opens the grant and returns the member's exact bytes, and the next read on
 /// that lane is served inline.
+///
+/// The cold probe runs while the lane worker is parked outside the ring token
+/// (`bench_park_live_lane`), so it observes the lane's cache in its lending
+/// slot. Without the park the probe races the worker's startup and short
+/// ownership turns: a probe that loses the token records `fallback_ring`, not
+/// `fallback_grant`.
 #[test]
 fn an_inline_decline_without_a_grant_serves_the_exact_bytes_and_warms_the_lane() {
     let case = Case::new(2);
-    let first = case
-        .reader
-        .read(KeySpace(0), &case.keys[0], case.positions[0])
-        .unwrap()
-        .expect("the first read returns its member");
+    let parked = case.reads.bench_park_live_lane(0);
+    // The worker increments this counter only after it dropped the ring token
+    // and returned to its idle wait. Record it while the worker is parked so
+    // the warm probe below cannot race the worker's post-completion turn. The
+    // worker then waits up to `IDLE_GRANT_RELEASE` before it closes the grant
+    // the cold read warmed, so the probe stays inside the warm window.
+    let idle_before = case.reads.state.idle_wait_enters.entered(0);
+    let first = std::thread::scope(|scope| {
+        let case = &case;
+        let reader = &case.reader;
+        let (done, outcome) = mpsc::sync_channel(1);
+        scope.spawn(move || {
+            let _ = done.send(reader.read(KeySpace(0), &case.keys[0], case.positions[0]));
+        });
+        wait_for(
+            case,
+            "the cold inline probe to decline its missing grant",
+            |case| case.grant_fallbacks() != 0,
+        );
+        assert_eq!(
+            case.grant_fallbacks(),
+            1,
+            "the missing grant is the recorded decline"
+        );
+        // The parked worker serves the declined member once it has the token.
+        drop(parked);
+        outcome
+            .recv_timeout(WAIT)
+            .expect("the lane worker serves the declined read")
+    });
+    let first = first
+        .expect("the first read returns its member")
+        .expect("the fallback returns the member");
     assert_eq!(
         first, case.values[0],
         "the fallback returns the member's exact bytes"
@@ -1885,6 +1920,14 @@ fn an_inline_decline_without_a_grant_serves_the_exact_bytes_and_warms_the_lane()
         case.grant_fallbacks(),
         1,
         "the missing grant is the recorded decline"
+    );
+    // The worker drops the ring token as soon as its last flight completes.
+    // Wait for its next idle entry, which proves it did, so this probe cannot
+    // race the worker's post-completion turn.
+    wait_for(
+        &case,
+        "the lane worker back in its idle wait after the cold read",
+        |case| case.reads.state.idle_wait_enters.entered(0) > idle_before,
     );
     let second = case
         .reader
@@ -2059,4 +2102,65 @@ fn the_ring_token_never_parks_an_inline_caller() {
         returned.cache().is_some(),
         "the returned cache is usable by the next owner"
     );
+}
+
+/// A lane start that overlaps an inline turn keeps exactly one cache: the
+/// start parks on the lending slot and takes the cache the inline turn
+/// returns, and it never builds a second one.
+///
+/// Interleaving forced by hand: the test owns the ring token, as an inline
+/// submission does, and a second thread runs the lane's startup. A start that
+/// built its own cache would return at once and install it in the empty slot,
+/// so the returning inline turn would overwrite a resident cache and drop a
+/// ring the lane still lends.
+#[test]
+fn a_lane_start_waits_for_the_lent_cache_instead_of_building_one() {
+    let case = Case::new(1);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    let deadline = Instant::now() + WAIT;
+    let owner = loop {
+        if let Some(owner) = CacheOwner::try_acquire(&lane) {
+            break owner;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the idle lane never lent its read cache"
+        );
+        std::thread::yield_now();
+    };
+    let (ready, reached) = mpsc::sync_channel(1);
+    let (finished, done) = mpsc::sync_channel(1);
+    let starter_lane = lane.clone();
+    let starter = std::thread::spawn(move || {
+        // Order the check: the starter calls `start` only after the test has
+        // the notice and still owns the token.
+        let _ = ready.send(());
+        let result = live_lane::start(&starter_lane);
+        let _ = finished.send(());
+        result
+    });
+    reached
+        .recv_timeout(WAIT)
+        .expect("the lane start thread reaches the lane start");
+    let started_early = done.recv_timeout(Duration::from_millis(50)).is_ok();
+    if started_early {
+        // The slot holds a second cache and dropping either turn can free a
+        // ring with DMA, so keep this turn out of the slot to report.
+        std::mem::forget(owner);
+    } else {
+        drop(owner);
+        done.recv_timeout(WAIT)
+            .expect("the lane start takes the cache the inline turn returned");
+    }
+    assert!(
+        !started_early,
+        "the lane start built a second cache instead of waiting for the lent one"
+    );
+    starter
+        .join()
+        .expect("the lane start thread returns")
+        .expect("the repeated lane start succeeds");
 }
