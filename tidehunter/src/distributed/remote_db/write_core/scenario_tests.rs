@@ -5,6 +5,7 @@
 //! by a hook until the caller has returned.
 
 mod crash_cut;
+mod fast_path;
 mod readable;
 
 use super::core::WriteCore;
