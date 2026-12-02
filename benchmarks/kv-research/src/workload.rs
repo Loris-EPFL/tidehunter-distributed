@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tidehunter::minibytes::Bytes;
 
+use crate::backend::BackendResult;
+
 use crate::config::{KeyDistribution, OperationMix, PutKeyPolicy};
 
 pub const KEY_BYTES: usize = 32;
@@ -95,6 +97,68 @@ fn value_vec(namespace: &[u8; 16], seed: u64, id: u64, size: usize, entropy: f64
     let random_bytes = ((size - identity_len) as f64 * entropy).round() as usize;
     rng.fill_bytes(&mut value[identity_len..identity_len + random_bytes.min(size - identity_len)]);
     value
+}
+
+/// Expected-value fingerprints of the deterministic dataset: one packed
+/// `(length, crc32)` word per admitted logical key id.
+///
+/// Every write of a logical key writes the same bytes, so one fingerprint per key
+/// describes every legal value. A read compares one word instead of regenerating
+/// the payload (a Blake2b seed plus an RNG fill) and comparing 8 KiB of bytes.
+/// Memory is one `u64` per key, allocated once for the key count.
+pub(crate) struct ValueDigests {
+    words: Box<[AtomicU64]>,
+}
+
+/// A key without a recorded fingerprint. An admitted value has at least one byte,
+/// so its packed length is nonzero and never equals this sentinel.
+const UNRECORDED: u64 = 0;
+
+impl ValueDigests {
+    /// One zeroed word per key. Ids above the key count belong to interference
+    /// puts that no read compares, so they are not tracked.
+    pub(crate) fn new(keys: u64) -> BackendResult<Self> {
+        let len = usize::try_from(keys)?;
+        Ok(Self {
+            words: (0..len).map(|_| AtomicU64::new(UNRECORDED)).collect(),
+        })
+    }
+
+    fn slot(&self, key: u64) -> Option<&AtomicU64> {
+        usize::try_from(key)
+            .ok()
+            .and_then(|index| self.words.get(index))
+    }
+
+    /// Record the fingerprint of one generated value. A slot is written once with
+    /// the same word by every writer, so the store carries no other memory.
+    pub(crate) fn record(&self, key: u64, value: &[u8]) {
+        let Some(fingerprint) = fingerprint(value) else {
+            return;
+        };
+        if let Some(slot) = self.slot(key) {
+            slot.store(fingerprint, Ordering::Relaxed);
+        }
+    }
+
+    /// `Some(true)` when `value` is the recorded value of `key`, `Some(false)` when
+    /// it differs (length or bytes), `None` when the key has no recorded value.
+    /// The load needs no ordering: the stored word is immutable per key.
+    pub(crate) fn matches(&self, key: u64, value: &[u8]) -> Option<bool> {
+        let slot = self.slot(key)?;
+        let recorded = slot.load(Ordering::Relaxed);
+        if recorded == UNRECORDED {
+            return None;
+        }
+        Some(fingerprint(value).is_some_and(|actual| actual == recorded))
+    }
+}
+
+/// Pack the length and the CRC-32 of one value. Value sizes are admitted at or
+/// below 65,536 bytes and data lengths above a `u32` are rejected.
+fn fingerprint(value: &[u8]) -> Option<u64> {
+    let len = u32::try_from(value.len()).ok()?;
+    Some((u64::from(len) << 32) | u64::from(crc32fast::hash(value)))
 }
 
 pub fn fresh_namespace() -> std::io::Result<[u8; 16]> {
