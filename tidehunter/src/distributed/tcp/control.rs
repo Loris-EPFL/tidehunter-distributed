@@ -2032,8 +2032,12 @@ impl ControlContext {
                     return Err(TcpError::new("live recovery page count exceeds bound"));
                 }
                 let (receipts, plans, next) = if let Some(log) = log {
+                    // The coordinator replays from a stored stream front (a
+                    // member offset or a batch end) that can lie inside a
+                    // group frame: start at the group boundary at or below it
+                    // instead of flooring the whole fragment.
                     let page = log
-                        .replay_page_through(
+                        .replay_page_from_front(
                             from,
                             limit,
                             limits.max_frame_bytes.saturating_sub(32),
