@@ -299,13 +299,22 @@ impl CompleteGroup {
         Self::decode_owned(shape, Bytes::copy_from_slice(encoded), batch_limits, limits)
     }
 
-    /// Decode stable, owned bytes without a second whole-group copy.
-    fn decode_owned(
+    /// Decode stable, owned bytes without a second whole-group copy. Every
+    /// member decodes as a zero-copy slice of `encoded`; the caller keeps that
+    /// owner alive for as long as the group (or anything sliced from it) lives.
+    pub(crate) fn decode_owned(
         shape: &KeyShape,
         encoded: Bytes,
         batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
+        // The borrowed entry point checks these before detaching; a direct
+        // owned call must not skip them just because it already owns the bytes.
+        limits.validate()?;
+        batch_limits.validate()?;
+        if encoded.len() > limits.max_encoded_bytes.saturating_add(LIVE_BLOCK_SIZE - 1) {
+            return Err(GroupError::TooLarge);
+        }
         // `header` is a `&[u8; GROUP_HEADER_LEN]`: the compiler rejects any constant
         // index outside the header, so every field read below is proven in range.
         let Some(header) = encoded.first_chunk::<GROUP_HEADER_LEN>() else {
@@ -344,7 +353,13 @@ impl CompleteGroup {
                 return Err(GroupError::InvalidPadding);
             }
             batch_offsets.push(offset as u32);
-            batches.push(CompleteBatch::decode(shape, batch_bytes, batch_limits)?);
+            // `batch_bytes` already shares `encoded`'s owner, so the decoded
+            // keys and values are slices of the same immutable payload.
+            batches.push(CompleteBatch::decode_shared(
+                shape,
+                batch_bytes,
+                batch_limits,
+            )?);
             offset = next;
         }
         if offset > limits.max_encoded_bytes {

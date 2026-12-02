@@ -22,6 +22,7 @@ use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use crate::wal::{PreparedWalWrite, Wal, WalError, WalWriter};
 use crate::{WalKind, WalLayout, WalPosition};
+use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -381,6 +382,18 @@ const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const ADOPTION_ROUND_FRAMES: usize = 32;
 const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
 const ADOPTION_PARALLEL_BYTES: u64 = 256 * 1024;
+
+/// Return a round's read allocations once every decoded slice of them is gone.
+/// `Bytes::into_vec` is zero-copy only while the handle is the sole owner, so
+/// this must run after the prepared frames and their published groups dropped;
+/// a slot the round did not use keeps the allocation it already holds.
+fn restore_adoption_owners(round: &mut AdoptionRound, owners: [Option<Bytes>; 2]) {
+    for (slot, owner) in round.buffers.iter_mut().zip(owners) {
+        if let Some(owner) = owner {
+            *slot = owner.into_vec();
+        }
+    }
+}
 
 struct PlannedLiveFrame {
     start: u64,
@@ -1708,9 +1721,10 @@ impl PartitionLog {
                     )
                 };
                 // Two reusable read buffers: 2 x 64 MiB maximum capacity.
-                // At most 32 results are held, whose encoded-frame bytes total
-                // <= 8 MiB, or one oversized frame <= 64 MiB. Existing detached
-                // group/batch decode storage is bounded by that same input.
+                // Each round hands one buffer per half to the decoders as the
+                // owner of its frames, so at most 32 validated groups (<= 8 MiB
+                // of frames, or one oversized frame <= 64 MiB) slice those two
+                // allocations instead of holding detached copies of them.
                 #[cfg(test)]
                 let wall_started = Instant::now();
                 #[cfg(test)]
@@ -1762,26 +1776,69 @@ impl PartitionLog {
                 let [first_buffer, second_buffer] = &mut round.buffers;
                 let (first_plans, second_plans) = plans[..count].split_at_mut(split);
                 let (first_results, second_results) = prepared[..count].split_at_mut(split);
+                // One owner per half. Every planned frame of a half is read into
+                // its own window of that allocation, then decoded as a slice of
+                // it: no frame or member payload is copied. The owner must not be
+                // refilled while decoded slices live, so it is returned here and
+                // reclaimed after publication drops those slices.
                 let validate = |plans: &mut [Option<PlannedLiveFrame>],
                                 results: &mut [Option<PreparedLiveFrame>],
-                                buffer: &mut Vec<u8>| {
+                                buffer: &mut Vec<u8>|
+                 -> (Option<Bytes>, u64) {
                     #[cfg(test)]
                     let started = Instant::now();
-                    for (plan, result) in plans.iter_mut().zip(results) {
+                    let mut owned = std::mem::take(buffer);
+                    let mut filled = 0usize;
+                    let mut consumed = 0usize;
+                    let mut read_failed = None;
+                    for (index, plan) in plans.iter().enumerate() {
+                        let Some(plan) = plan.as_ref() else {
+                            break;
+                        };
+                        consumed = index + 1;
+                        if plan.probe.is_err() {
+                            break;
+                        }
+                        let offset = filled;
+                        let end = offset + plan.len as usize;
+                        if owned.len() < end {
+                            owned.resize(end, 0);
+                        }
+                        if file
+                            .read_exact_at(&mut owned[offset..end], plan.start % file_bytes)
+                            .is_err()
+                        {
+                            read_failed = Some(index);
+                            break;
+                        }
+                        filled = end;
+                    }
+                    let frames = Bytes::from(owned);
+                    let mut offset = 0usize;
+                    for (index, (plan, result)) in plans.iter_mut().zip(results).enumerate() {
+                        if index >= consumed {
+                            break;
+                        }
                         let Some(plan) = plan.take() else {
                             break;
                         };
-                        let validated = plan.probe.and_then(|probe_crc| {
-                            let validated = self.validate_planned_frame(
-                                &file, buffer, plan.start, plan.len, file_bytes, 0,
-                            )?;
-                            // Re-read the full frame, but never attach authority
-                            // to a different CRC than the boundary probe saw.
-                            if validated.crc != probe_crc {
-                                return Err(StorageError::IncompleteLiveFrame);
+                        let len = plan.len as usize;
+                        let validated = match plan.probe {
+                            Ok(probe_crc) if Some(index) != read_failed => {
+                                let frame = frames.slice(offset..offset + len);
+                                self.decode_live_frame(&frame).and_then(|validated| {
+                                    // Re-read the full frame, but never attach
+                                    // authority to a different CRC than the
+                                    // boundary probe saw.
+                                    if validated.crc != probe_crc {
+                                        return Err(StorageError::IncompleteLiveFrame);
+                                    }
+                                    Ok(validated)
+                                })
                             }
-                            Ok(validated)
-                        });
+                            _ => Err(StorageError::IncompleteLiveFrame),
+                        };
+                        offset += len;
                         let failed = validated.is_err();
                         *result = Some(PreparedLiveFrame {
                             start: plan.start,
@@ -1794,14 +1851,14 @@ impl PartitionLog {
                     }
                     #[cfg(test)]
                     {
-                        duration_ns(started.elapsed())
+                        (Some(frames), duration_ns(started.elapsed()))
                     }
                     #[cfg(not(test))]
                     {
-                        0u64
+                        (Some(frames), 0u64)
                     }
                 };
-                let (first_ns, second_ns) = if parallel {
+                let ((first_owner, first_ns), (second_owner, second_ns)) = if parallel {
                     std::thread::scope(|scope| {
                         let worker =
                             scope.spawn(|| validate(second_plans, second_results, second_buffer));
@@ -1813,7 +1870,10 @@ impl PartitionLog {
                         (first, second)
                     })
                 } else {
-                    (validate(first_plans, first_results, first_buffer), 0)
+                    (
+                        validate(first_plans, first_results, first_buffer),
+                        (None, 0),
+                    )
                 };
                 #[cfg(test)]
                 {
@@ -1872,6 +1932,8 @@ impl PartitionLog {
                     // replans from the real cursor.
                     drop(state);
                     adoption_round_span.end_at(cursor_now);
+                    drop(prepared);
+                    restore_adoption_owners(&mut round, [first_owner, second_owner]);
                     continue 'rounds;
                 }
                 let mut open = state
@@ -1915,6 +1977,9 @@ impl PartitionLog {
                         Ok(LiveFrameStep::End) => break,
                     }
                 }
+                // Publication consumed every prepared frame, so no decoded slice
+                // pins the round's read allocations any more.
+                restore_adoption_owners(&mut round, [first_owner, second_owner]);
                 let adopted_end = open.adoption.adopted_end;
                 state.open_live_extent = Some(open);
                 if let Some(error) = failure {
@@ -2104,36 +2169,57 @@ impl PartitionLog {
         Ok(len)
     }
 
-    fn validate_planned_frame(
+    /// Read one complete frame into `buffer` and hand the allocation to the
+    /// caller as the owner of those bytes. The returned `Bytes` pins it: nothing
+    /// may resize or refill `buffer` until every decoded slice is dropped, and
+    /// `Bytes::into_vec` then reclaims the same allocation.
+    fn read_frame_owned(
         &self,
         file: &File,
         buffer: &mut Vec<u8>,
         start: u64,
         len: u64,
         file_bytes: u64,
-        prefix_bytes: usize,
-    ) -> Result<ValidatedLiveFrame, StorageError> {
-        // Retain initialized high-water length. Requests re-read the whole frame;
-        // the locked seal fallback retains its already-probed first block.
+    ) -> Result<Bytes, StorageError> {
+        // Keep geometric reuse without allocating past the hard frame cap.
         if buffer.capacity() < len as usize {
-            // Keep geometric reuse without allocating past the hard frame cap.
             let capacity = (len as usize)
                 .max(buffer.capacity() * 2)
                 .min(ADOPTION_MAX_FRAME_BYTES);
             buffer.reserve_exact(capacity - buffer.len());
         }
-        if buffer.len() < len as usize {
-            buffer.resize(len as usize, 0);
-        }
-        if len as usize > prefix_bytes {
-            file.read_exact_at(
-                &mut buffer[prefix_bytes..len as usize],
-                start % file_bytes + prefix_bytes as u64,
-            )
+        // The whole frame is read here, including the block the boundary probe
+        // already inspected: the probe's copy must not be reused as the body of
+        // a buffer this call hands away.
+        buffer.resize(len as usize, 0);
+        file.read_exact_at(&mut buffer[..], start % file_bytes)
             .map_err(Self::adoption_read_error)?;
+        Ok(Bytes::from(std::mem::take(buffer)))
+    }
+
+    /// Verify and decode one complete live frame this call owns. The outer CRC,
+    /// live header, group geometry and every member run exactly the validations
+    /// the copied path ran; each member is a zero-copy slice of `frame`, so the
+    /// caller must keep that owner alive while the group is used.
+    fn decode_live_frame(&self, frame: &Bytes) -> Result<ValidatedLiveFrame, StorageError> {
+        let payload =
+            CrcFrame::read_from_bytes(frame, 0).map_err(|_| StorageError::IncompleteLiveFrame)?;
+        if payload.len() + 8 != frame.len() || payload.len() < 12 || payload[8..12] != [0, 3, 0, 12]
+        {
+            return Err(StorageError::IncompleteLiveFrame);
         }
-        let group = self.decode_live_frame(&buffer[..len as usize])?;
-        let crc = u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]);
+        let group = CompleteGroup::decode_owned(
+            &self.shape,
+            payload,
+            self.config().batch_limits,
+            self.config().group_limits,
+        )
+        .map_err(|_| StorageError::IncompleteLiveFrame)?;
+        for batch in group.batches() {
+            validate_batch(self.config(), batch).map_err(|_| StorageError::IncompleteLiveFrame)?;
+        }
+        // The outer CRC covered this header, so the value is the frame CRC.
+        let crc = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
         Ok(ValidatedLiveFrame { group, crc })
     }
 
@@ -2167,15 +2253,19 @@ impl PartitionLog {
             open.extent.end,
             open.extent.segment.bytes,
         )?;
-        let validated = self.validate_planned_frame(
+        let frame = self.read_frame_owned(
             &open.allocation.file,
             &mut open.buffer,
             start,
             len,
             open.extent.segment.bytes,
-            4096,
         )?;
-        self.publish_adoption_frame(state, open, start, len, validated)
+        let validated = self.decode_live_frame(&frame)?;
+        let step = self.publish_adoption_frame(state, open, start, len, validated)?;
+        // Publication dropped the group and every slice of `frame`, so the read
+        // allocation returns to the extent instead of being reallocated.
+        open.buffer = frame.into_vec();
+        Ok(step)
     }
 
     fn publish_adoption_frame(
@@ -2466,26 +2556,6 @@ impl PartitionLog {
         let (_, entered, resume) = hook;
         let _ = entered.send(());
         let _ = resume.recv();
-    }
-
-    fn decode_live_frame(&self, frame: &[u8]) -> Result<CompleteGroup, StorageError> {
-        let payload =
-            CrcFrame::read_from_slice(frame, 0).map_err(|_| StorageError::IncompleteLiveFrame)?;
-        if payload.len() + 8 != frame.len() || payload.len() < 12 || payload[8..12] != [0, 3, 0, 12]
-        {
-            return Err(StorageError::IncompleteLiveFrame);
-        }
-        let group = CompleteGroup::decode_slice(
-            &self.shape,
-            payload,
-            self.config().batch_limits,
-            self.config().group_limits,
-        )
-        .map_err(|_| StorageError::IncompleteLiveFrame)?;
-        for batch in group.batches() {
-            validate_batch(self.config(), batch).map_err(|_| StorageError::IncompleteLiveFrame)?;
-        }
-        Ok(group)
     }
 
     /// Publish one validated frame's batches and fold its receipts into the

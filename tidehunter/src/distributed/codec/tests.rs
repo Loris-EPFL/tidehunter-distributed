@@ -191,6 +191,49 @@ fn owned_decode_reuses_exact_buffer_and_arbitrary_decode_detaches_mmap() {
 }
 
 #[test]
+fn shared_decode_slices_an_owned_window_without_copying_or_weakening_checks() {
+    let original = batch(vec![
+        put(b"shared value"),
+        Mutation::Delete {
+            keyspace: KeySpace(0),
+            key: b"key2"[..].into(),
+        },
+    ]);
+    let owner = Bytes::from(original.encoded().as_ref().to_vec());
+    let window = owner.slice(..);
+    let pointer = window.as_ptr();
+    let decoded = CompleteBatch::decode_shared(&shape(), window, limits()).unwrap();
+    assert_eq!(
+        decoded.encoded().as_ptr(),
+        pointer,
+        "the shared decoder must keep the caller's window instead of copying it"
+    );
+    assert_eq!(decoded.mutations(), original.mutations());
+    assert_eq!(decoded.digest(), original.digest());
+    assert_ne!(
+        CompleteBatch::decode(
+            &shape(),
+            Bytes::from(original.encoded().as_ref().to_vec()),
+            limits(),
+        )
+        .unwrap()
+        .encoded()
+        .as_ptr(),
+        pointer,
+        "the copying decoder must not share the caller's window"
+    );
+    // Every check the copying decoder runs still runs on a shared window.
+    for index in 0..original.encoded().len() {
+        let mut bytes = original.encoded().as_ref().to_vec();
+        bytes[index] ^= 1;
+        assert!(
+            CompleteBatch::decode_shared(&shape(), Bytes::from(bytes), limits()).is_err(),
+            "byte {index} of a shared window must be rejected"
+        );
+    }
+}
+
+#[test]
 fn complete_batch_digest_is_the_crc32_of_the_canonical_bytes() {
     for len in [0, 1, 127, 128, 129, 1024, 8192] {
         for count in [1, 2, 3, 4, 5, 32] {
