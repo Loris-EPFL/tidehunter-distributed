@@ -66,7 +66,9 @@ class FloorsEvidenceTest(unittest.TestCase):
     def test_ssd_log_binding_and_bounds(self):
         job, ssd = self.ssd, self.ssd['ssd']
         fio = {'jobs': [{'read': {'total_ios': 1, 'io_bytes': ssd['block_bytes'], 'runtime': 1000,
-                                 'clat_ns': {'percentile': {'50.000000': 10, '99.000000': 10, '99.900000': 10}}},
+                                 'clat_ns': {'percentile': {'50.000000': 10, '90.000000': 10,
+                                                '99.000000': 10, '99.900000': 10},
+                                      'mean': 10}},
                          'write': {'total_ios': 0}, 'error': 0, 'iodepth_level': {'1': 100}}]}
         raw = self.bind('fio_raw.json', fio)
         log = self.bind('ssd_floor_lat.log', f"0, 10, 0, {ssd['block_bytes']}, 0\n".encode())
@@ -74,7 +76,8 @@ class FloorsEvidenceTest(unittest.TestCase):
         result = {'schema_version': 1, 'case_id': job['case_id'], 'location': 'local_file', 'device_identity': 'disk',
                   'namespace_uuid': 'none', 'block_bytes': ssd['block_bytes'], 'requested_depth': 1, 'effective_depth': 1,
                   'actual_direct': True, 'read_only': True, 'elapsed_seconds': 1, 'read_ios': 1, 'read_bytes': ssd['block_bytes'],
-                  'errors': 0, 'latency_ns': {'p50': 10, 'p99': 10, 'p999': 10}, 'fio_sha256': raw['sha256'],
+                  'errors': 0, 'latency_ns': {'p50': 10, 'p90': 10, 'p99': 10, 'p999': 10, 'mean': 10},
+                  'latency_buckets': [], 'fio_sha256': raw['sha256'],
                   'raw_fio_path': raw['path'], 'region_bytes': ssd['region_bytes'], 'write_ios': 0, 'opened_read_only': True,
                   'quiescent': True, 'target_buffered_io': None, 'state': ssd['state'], 'age_seconds': ssd['age_seconds'],
                   'lat_log': {**log, 'rows': 1, 'columns': ['time_ms', 'latency_ns', 'direction', 'block_bytes', 'offset']}}

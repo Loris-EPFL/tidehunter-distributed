@@ -429,7 +429,7 @@ class WriteFloorTests(unittest.TestCase):
                     runtime.monitoring_events = []
                     job = {'case_id': 'case', 'case_kind': 'ssd_write_floor',
                            'ssd_write': {**self.spec(mode), 'host': host}}
-                    stack.enter_context(patch.object(controller.cloud_campaign, 'validate_focused_job'))
+                    stack.enter_context(patch.object(controller.cloud_campaign, 'validate_case_job'))
                     stack.enter_context(patch.object(controller, 'require_supported_nvme_route'))
                     stack.enter_context(patch.object(runtime, 'guard'))
                     stack.enter_context(patch.object(runtime, 'stop_tide'))
@@ -453,7 +453,7 @@ class WriteFloorTests(unittest.TestCase):
                            'job': job, 'quiescent': True, 'timeout': 60}
                 stack.enter_context(patch.object(controller, 'verify_local_identity', return_value={}))
                 stack.enter_context(patch.object(controller, 'guarded', side_effect=lambda p, *a, **kw: Path(p)))
-                stack.enter_context(patch.object(controller.cloud_campaign, 'validate_focused_job'))
+                stack.enter_context(patch.object(controller.cloud_campaign, 'validate_floor_job'))
                 stack.enter_context(patch.object(controller, 'media_device_snapshot', return_value={'major': 1, 'minor': 2}))
                 def provision(path, case_id, **kw):
                     path.mkdir(); file = path / (case_id + '.fio-scratch'); file.write_bytes(b'x')

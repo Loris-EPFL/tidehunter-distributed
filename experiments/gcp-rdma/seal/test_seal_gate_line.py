@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Tests for the gate line the seal manifest records."""
-import textwrap
+import sys
 import unittest
 from pathlib import Path
 
+SEAL_ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(SEAL_ROOT), str(SEAL_ROOT.parent),
+                str(SEAL_ROOT.parent.parent / 'kv-comparison')]
+import seal_plan  # noqa: E402
+
 
 def gate_line():
-    """Load the helper embedded in seal.sh so the test checks the shipped code."""
-    source = Path(__file__).with_name('seal.sh').read_text()
-    start = source.index('def gate_line(campaign):')
-    end = source.index('\nspecs = ', start)
-    namespace = {}
-    exec(textwrap.dedent(source[start:end]), namespace)
-    return namespace['gate_line']
+    """The helper seal.sh calls, so the test checks the shipped code."""
+    return seal_plan.gate_line
 
 
 class GateLineTest(unittest.TestCase):

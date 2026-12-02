@@ -10,11 +10,11 @@ Cloud permissions.
 The seal builds one guest-ABI package at one commit and then runs these gates:
 
 - the 7-backend same-build qualification,
-- `manual_campaign._admit_package` for the five-owner, perf and native-twin
-  campaigns,
+- `manual_campaign._admit_package` for each requested campaign (default all
+  three; `SEAL_CAMPAIGNS="five-owner native-twin"` seals only the next pair),
 - `gcp_image_qualify.admit_package(manifest, proof, 'full')` and `ldd` of every
   runtime binary,
-- the five-owner, perf and native-twin offline matrix plans,
+- the offline matrix plan of each sealed campaign,
 - the campaign cap and watch-stop gate (the native twin carries every ceiling of
   its combined plan).
 
@@ -34,7 +34,7 @@ seal/                     the seal directory
   qualification/          the 7-backend evidence
   preparation-assets/     the three PyYAML wheels
   fabric/                 libfabric 2.6.0, for the local gate re-run
-  campaigns/{five-owner,perf,native-twin}/package-root/{package,...,spec.json}
+  campaigns/NAME/package-root/{package,...,spec.json}   (one per sealed campaign)
   admission-*.json dry-run-*.json
   full-profile-gate.json full-profile-ldd.txt
   campaign-manifest.json

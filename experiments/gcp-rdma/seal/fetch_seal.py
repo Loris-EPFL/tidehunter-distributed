@@ -28,19 +28,27 @@ from pathlib import Path
 SEAL_ROOT = Path(__file__).resolve().parent
 KIND = 'campaign-seal-artifact'
 CAMPAIGNS = ('five-owner', 'perf', 'native-twin')
-REWRITE_FILES = (
-    'campaign-manifest.json',
-    'package-receipt.json',
-    'admission-five-owner.json',
-    'admission-perf.json',
-    'admission-native-twin.json',
-    'dry-run-five-owner.json',
-    'dry-run-perf.json',
-    'dry-run-native-twin.json',
-    'campaigns/five-owner/package-root/package-receipt.json',
-    'campaigns/perf/package-root/package-receipt.json',
-    'campaigns/native-twin/package-root/package-receipt.json',
-)
+PACKAGE_FILES = ('campaign-manifest.json', 'package-receipt.json')
+
+
+def sealed_campaigns(manifest):
+    """The campaigns one seal covers. An older seal without the key covered all three."""
+    names = manifest.get('campaign_set', list(CAMPAIGNS))
+    if (not isinstance(names, list) or not names or len(set(names)) != len(names)
+            or set(names) - set(CAMPAIGNS)
+            or set(names) != set(manifest.get('campaigns') or {})):
+        raise ValueError('seal campaign set differs from its campaign records')
+    return [name for name in CAMPAIGNS if name in names]
+
+
+def rewrite_files(names):
+    """Metadata files whose recorded absolute paths are rewritten on download."""
+    files = list(PACKAGE_FILES)
+    for name in names:
+        files.extend(['admission-' + name + '.json',
+                      'dry-run-' + name + '.json',
+                      'campaigns/' + name + '/package-root/package-receipt.json'])
+    return tuple(files)
 REPO = 'Loris-EPFL/tidehunter-distributed'
 
 
@@ -155,7 +163,7 @@ def verify_record(seal, record, revision):
     if compiled != package.get('features'):
         raise ValueError('package features differ')
 
-    for name in CAMPAIGNS:
+    for name in sealed_campaigns(manifest):
         campaign = manifest['campaigns'][name]
         recorded = record['campaigns'][name]
         for key in ('matrix_sha256', 'spec_sha256', 'ids_sha256', 'gate_line'):
@@ -189,7 +197,8 @@ def rewrite_value(value, mapping):
 
 def rewrite_metadata(seal, mapping):
     """Rewrite recorded absolute paths. Package files stay byte-identical."""
-    for relative in REWRITE_FILES:
+    names = sealed_campaigns(json.loads((Path(seal) / 'campaign-manifest.json').read_text()))
+    for relative in rewrite_files(names):
         path = Path(seal) / relative
         if not path.is_file():
             raise ValueError('seal metadata missing: ' + relative)
@@ -205,7 +214,7 @@ def bind_layout(seal, record):
              manifest['directories']['package'], receipt['archive_path']]
     for group in ('package_roots', 'specs', 'dry_runs'):
         paths.extend(manifest['directories'][group].values())
-    for name in CAMPAIGNS:
+    for name in sealed_campaigns(manifest):
         campaign = manifest['campaigns'][name]
         paths.extend([campaign['spec_path'], campaign['package_dir'], campaign['dry_run_file']])
         paths.extend(item['path'] for item in campaign['run_arguments']['wheels'])
@@ -214,14 +223,14 @@ def bind_layout(seal, record):
     for value in paths:
         if not Path(value).exists():
             raise ValueError('rewritten seal path does not exist: ' + value)
-    for name in CAMPAIGNS:
+    for name in sealed_campaigns(manifest):
         campaign = manifest['campaigns'][name]
         if campaign['matrix_sha256'] != record['campaigns'][name]['matrix_sha256']:
             raise ValueError('matrix digest changed while rewriting: ' + name)
         spec = json.loads(Path(campaign['spec_path']).read_text())
         if canonical(spec) != campaign['spec_sha256']:
             raise ValueError('spec digest changed while rewriting: ' + name)
-    for name in CAMPAIGNS:
+    for name in sealed_campaigns(manifest):
         admission = json.loads((seal / ('admission-' + name + '.json')).read_text())
         if not Path(admission['package_dir']).is_dir():
             raise ValueError('admission package root missing: ' + name)
@@ -253,9 +262,10 @@ print(json.dumps({'package_dir': str(root),
 
 
 def admit_campaigns(seal, worktree, revision):
-    """Run the exact package admission the launch path runs, for every root."""
+    """Run the exact package admission the launch path runs, for every sealed root."""
     results = {}
-    for name in CAMPAIGNS:
+    manifest = json.loads((Path(seal) / 'campaign-manifest.json').read_text())
+    for name in sealed_campaigns(manifest):
         root = Path(seal) / 'campaigns' / name / 'package-root'
         process = subprocess.run([sys.executable, '-B', '-c', ADMIT_SCRIPT,
                                   str(worktree), str(root), revision],
@@ -426,7 +436,9 @@ def main(argv=None):
             'workflow_run_id': record.get('workflow', {}).get('run_id'),
             'verified_files': len(record['files']),
             'rewritten': {relative: sha256_file(destination / relative)
-                          for relative in REWRITE_FILES},
+                          for relative in rewrite_files(
+                              sealed_campaigns(json.loads(
+                                  (destination / 'campaign-manifest.json').read_text())))},
             'admissions': admissions,
             'local_gate': local_gate,
         }

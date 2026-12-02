@@ -24,6 +24,16 @@ SCHEMA_VERSION = 1
 CAMPAIGNS = ('five-owner', 'perf', 'native-twin')
 
 
+def sealed_campaigns(manifest):
+    """The campaigns one seal covers. An older seal without the key covered all three."""
+    names = manifest.get('campaign_set', list(CAMPAIGNS))
+    if (not isinstance(names, list) or not names or len(set(names)) != len(names)
+            or set(names) - set(CAMPAIGNS)
+            or set(names) != set(manifest.get('campaigns') or {})):
+        raise ValueError('seal campaign set differs from its campaign records')
+    return [name for name in CAMPAIGNS if name in names]
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -108,7 +118,7 @@ def build_record(seal, revision, engine_root, workflow, created_at=None):
               key=lambda value: tuple(int(part) for part in value.split('.')))
     if abi != package['max_glibc'] or abi != '2.34':
         raise ValueError('unexpected runtime GLIBC ceiling: ' + abi)
-    for name in CAMPAIGNS:
+    for name in sealed_campaigns(manifest):
         campaign = manifest['campaigns'][name]
         plan = json.loads(Path(campaign['dry_run_file']).read_text())
         if plan['matrix_sha256'] != campaign['matrix_sha256']:
@@ -122,7 +132,7 @@ def build_record(seal, revision, engine_root, workflow, created_at=None):
         if hashlib.sha256(canonical).hexdigest() != campaign['spec_sha256']:
             raise ValueError('spec digest differs for ' + name)
     camps = {}
-    for name in CAMPAIGNS:
+    for name in sealed_campaigns(manifest):
         campaign = manifest['campaigns'][name]
         camps[name] = {
             'cell_count': campaign['cell_count'],

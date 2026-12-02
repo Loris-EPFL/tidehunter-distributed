@@ -287,3 +287,113 @@ class SupervisorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TimedMeasurementTests(unittest.TestCase):
+    """A duration-bound case is admitted on its bound, never on its operation ceiling."""
+
+    def config(self, seconds=10):
+        return {"backend": {"kind": "native", "options": {}}, "dataset": {"keys": 1},
+                "workload": {}, "namespace": "timed", "execution": {"mode": "closed_loop"},
+                "phases": {"preload": False, "warmup_operations": 0, "aging_operations": 0,
+                           "measurement_operations": 45_000_000, "measurement_seconds": seconds}}
+
+    def manifest(self, end="duration", ended_by_duration=True):
+        return {"status": "completed", "raw_samples_complete": True,
+                "run": {"phase_semantics": {"measurement_end": end,
+                                            "measurement_ended_by_duration": ended_by_duration}}}
+
+    def result(self, root, spans):
+        result = Path(root) / "result"
+        result.mkdir(parents=True)
+        header = ("phase,operation,outcome,error_kind,scheduled_ns,dispatched_ns,dispatch_observed,"
+                  "completed_ns,api_ns,response_ns,scheduling_ns,logical_keys,bytes\n")
+        rows = []
+        for scheduled, completed in spans:
+            dispatched = scheduled + 1_000_000
+            rows.append("measurement,get,success,,%d,%d,true,%d,%d,%d,%d,1,8192\n"
+                        % (scheduled, dispatched, completed, completed - dispatched,
+                           completed - scheduled, dispatched - scheduled))
+        (result / "samples.csv").write_text(header + "".join(rows))
+        return result
+
+    def test_timed_rows_are_admitted_with_bound_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.result(temporary, [(0, 300_000_000),
+                                             (10_100_000_000, 10_200_000_000)])
+            counts, bound = campaign.admit_timing_rows(result, self.config(), self.manifest())
+        self.assertEqual(counts, {"preload": 0, "warmup": 0, "aging": 0, "measurement": 2})
+        self.assertEqual(bound["measurement_seconds"], 10)
+        self.assertEqual(bound["measurement_operation_ceiling"], 45_000_000)
+        self.assertEqual(bound["measurement_end"], "duration")
+        self.assertEqual(bound["elapsed_ns"], 10_200_000_000)
+        self.assertEqual(bound["measurement_rows"], 2)
+
+    def test_timed_rows_ended_on_the_ceiling_are_refused(self):
+        for manifest in (self.manifest(end="count"), self.manifest(ended_by_duration=False)):
+            with tempfile.TemporaryDirectory() as temporary:
+                result = self.result(temporary, [(0, 10_200_000_000)])
+                with self.assertRaisesRegex(ValueError, "wall-clock bound"):
+                    campaign.admit_timing_rows(result, self.config(), manifest)
+
+    def test_timed_rows_with_short_exposure_are_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.result(temporary, [(0, 9_800_000_000)])
+            with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+                campaign.admit_timing_rows(result, self.config(), self.manifest())
+
+    def test_timed_rows_at_the_operation_ceiling_are_refused(self):
+        config = self.config()
+        config["phases"]["measurement_operations"] = 2
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.result(temporary, [(0, 300_000_000),
+                                             (10_100_000_000, 10_200_000_000)])
+            with self.assertRaisesRegex(ValueError, "exhausted its operation ceiling"):
+                campaign.admit_timing_rows(result, config, self.manifest())
+
+    def test_count_bound_rows_keep_their_exact_planned_check(self):
+        config = self.config()
+        del config["phases"]["measurement_seconds"]
+        config["phases"]["measurement_operations"] = 2
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.result(temporary, [(0, 300_000_000),
+                                             (10_100_000_000, 10_200_000_000)])
+            counts, bound = campaign.admit_timing_rows(result, config, self.manifest())
+        self.assertEqual(counts["measurement"], 2)
+        self.assertIsNone(bound)
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.result(temporary, [(0, 300_000_000)])
+            with self.assertRaisesRegex(ValueError, "differ from admitted phase bounds"):
+                campaign.admit_timing_rows(result, config, self.manifest())
+
+    def test_timed_analyze_reports_the_bound_not_the_ceiling(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            run = Path(temporary) / "run"
+            result = self.result(run, [(0, 300_000_000), (10_100_000_000, 10_200_000_000)])
+            config = self.config()
+            config["phases"]["measurement_operations"] = 45_000_000
+            (run / "config.json").write_text(json.dumps(config))
+            (result / "manifest.json").write_text(json.dumps(self.manifest()))
+            identity = {"backend": {"name": "native"}}
+            with patch.object(analyze, "boundary", return_value=identity), \
+                    patch.object(analyze, "independent_run_identity", return_value=("timed", 1.0, "b")):
+                report = analyze.analyze([run])
+            row = report["per_run_accounting"][0]
+        self.assertEqual(row["offered_calls"], 2)
+        self.assertEqual(row["offered_window_seconds"], 10)
+        self.assertEqual(row["measurement_end"], "duration")
+        self.assertEqual(row["measurement_operation_ceiling"], 45_000_000)
+        self.assertEqual(report["statistics"]["offered_calls"], 2)
+
+    def test_timed_analyze_refuses_a_run_that_ended_on_its_ceiling(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            run = Path(temporary) / "run"
+            result = self.result(run, [(0, 10_200_000_000)])
+            (run / "config.json").write_text(json.dumps(self.config()))
+            (result / "manifest.json").write_text(json.dumps(self.manifest(end="count")))
+            with patch.object(analyze, "boundary", return_value={"backend": {"name": "native"}}), \
+                    patch.object(analyze, "independent_run_identity", return_value=("timed", 1.0, "b")):
+                with self.assertRaisesRegex(ValueError, "wall-clock bound"):
+                    analyze.analyze([run])

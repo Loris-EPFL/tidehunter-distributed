@@ -75,6 +75,8 @@ NQN_PREFIX = "nqn.2026-01.local.tidehunter:db-"
 CONTAINER_PREFIX = "reh-"
 COORDINATOR = "coordinator"
 OWNER_COUNT = 5
+# Fragment bytes of each owner WAL geometry, as in cloud_controller's geometry map.
+REHEARSAL_FRAGMENT_BYTES = {"research": 4 * 1024**2, "native_default": 128 * 1024**2}
 # RFC 2544 benchmarking space: private, not loopback, so the production live
 # route validator admits it. The driver creates these on a scoped dummy link.
 COORDINATOR_ADDRESS = "198.18.0.10"
@@ -319,7 +321,15 @@ def prepare_cell(job, tag, max_keys):
     cell["owner_count"] = OWNER_COUNT
     cell.setdefault("drop_os_caches", False)
     cell.setdefault("coordinator_cache_bytes", 0)
-    cell.setdefault("owner_wal_file_bytes", 64 * 1024**2)
+    # 64 MiB owner WAL files bound laptop disk use and exercise file rollover;
+    # the engine admits no file below two fragments of the cell's geometry
+    # (benchmarks/kv-research/src/backends/tidehunter.rs), so a geometry with
+    # larger fragments gets that minimum instead.
+    geometry = cell.get("owner_wal_geometry", "research")
+    if geometry not in REHEARSAL_FRAGMENT_BYTES:
+        raise RehearsalError(f"unknown owner WAL geometry {geometry!r}")
+    cell.setdefault("owner_wal_file_bytes",
+                    max(64 * 1024**2, 2 * REHEARSAL_FRAGMENT_BYTES[geometry]))
     original = cell.get("keys")
     if type(original) is int and original > max_keys:
         cell["rehearsal_dataset_keys_from"] = original
@@ -2690,6 +2700,9 @@ def run_rehearsal(args, scope, spec, cells):
         fleet.start()
         clients = {"objects": gcp_api.campaign_client(
             {"project_id": PROJECT}).objects(BUCKET)}
+        # D1: capture this host's real NVMe block sizes once, under the same
+        # fleet key the production readiness phase uploads, so the controller
+        # copies and binds the artifact exactly as it does on a GCP fleet.
         deadline = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                  time.gmtime(time.time() + args.hours * 3600))
         revision = args.source_revision or host(
@@ -2698,6 +2711,14 @@ def run_rehearsal(args, scope, spec, cells):
         config = build_config(scope=scope, spec=spec, cells=cells, binary=binary,
                               libs=libs, engine=engine, revision=revision,
                               deadline=deadline, source_sha256=source)
+        import mailbox_exec
+        local_sizes = mailbox_exec.local_block_sizes()
+        fleet_sizes = {"schema_version": 1, "scope": "fleet_readiness",
+                       "hosts": [{"name": "rehearsal-host", "index": 0, "role": "coordinator",
+                                  "available": True, **local_sizes}]}
+        clients["objects"].put(config["prefix"] + "/block-sizes.json",
+                               json.dumps(fleet_sizes, sort_keys=True).encode(),
+                               content_type="application/json")
         mode = ContainerMode(fleet, config, fixture,
                              record=lambda: record_owned_hosts(NVMET, scope),
                              record_launch=lambda launch: record_launch_identity(
