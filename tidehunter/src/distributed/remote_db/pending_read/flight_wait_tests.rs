@@ -164,3 +164,46 @@ fn bench_io_deadline_versus_mutex() {
         "flight deadline cell: atomic store+load {atomic_ns:.1} ns, mutex store+load {mutex_ns:.1} ns"
     );
 }
+
+/// The subscription lock is one class for every flight: a caller that finds it
+/// busy counts its contention, its blocking wait, and - because a contended
+/// acquisition is always timed - a hold sample. The holder releases it only
+/// after the waiter's contention counter moved (observed progress, no sleep).
+#[test]
+fn a_busy_subscription_lock_records_a_contended_acquisition() {
+    use crate::lock_metrics::{self, LockClass};
+
+    let signal = FlightSignal::new();
+    signal.begin();
+    let class = LockClass::ReadFlightSignal;
+    let before = lock_metrics::snapshot().values(class);
+    let hold = lock_metrics::mutex_lock(class, &signal.wait_lock);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let batch = Arc::new(BatchSignal::new());
+            let _subscribed = signal.subscribe(&batch);
+        });
+        let bound = Instant::now() + PROGRESS_CAP;
+        while lock_metrics::snapshot().values(class)[1] == before[1] {
+            assert!(
+                Instant::now() < bound,
+                "the waiter never counted its contention, before {before:?}"
+            );
+            std::hint::spin_loop();
+        }
+        drop(hold);
+    });
+    let after = lock_metrics::snapshot().values(class);
+    assert!(
+        after[1] > before[1],
+        "a blocked subscriber recorded no contention, before {before:?} after {after:?}"
+    );
+    assert!(
+        after[2] > before[2],
+        "a blocked subscriber recorded no wait, before {before:?} after {after:?}"
+    );
+    assert!(
+        after[4] > before[4],
+        "a contended acquisition armed no hold sample, before {before:?} after {after:?}"
+    );
+}

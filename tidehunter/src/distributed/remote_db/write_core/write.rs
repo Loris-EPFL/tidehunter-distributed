@@ -1128,7 +1128,7 @@ impl WriteCore {
         deadline: Instant,
     ) -> Result<Option<PayloadDigest>, LocalDbError> {
         let slot = self.sequencer.slot(entry.seq);
-        let mut data = slot.data.lock();
+        let mut data = slot.data.lock_parking();
         loop {
             self.ensure_writable()?;
             if self.sequencer.generation(entry.seq) != Some(entry.seq) {
@@ -1194,7 +1194,7 @@ impl WriteCore {
             return Ok(Retried::Published(version));
         }
         let slot = self.sequencer.slot(version.sequence);
-        let mut data = slot.data.lock();
+        let mut data = slot.data.lock_parking();
         loop {
             self.ensure_healthy()?;
             if self

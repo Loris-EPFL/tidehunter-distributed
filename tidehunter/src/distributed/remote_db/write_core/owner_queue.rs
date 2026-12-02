@@ -1,5 +1,6 @@
 use crate::distributed::codec::CompleteBatch;
-use parking_lot::{Mutex, MutexGuard};
+use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const ALLOCATED: u64 = 1;
@@ -30,14 +31,16 @@ struct OwnerEntry {
 /// subset of admitted sequencer slots, so admission also bounds this queue.
 #[repr(align(64))]
 pub(crate) struct OwnerQueue {
-    order: Mutex<u64>,
+    /// The increasing version of this owner's stream, one acquisition per
+    /// owner per allocation window; charged to `LockClass::OwnerOrder`.
+    order: ProbedMutex<u64>,
     entries: Box<[OwnerEntry]>,
     head: AtomicU64,
     parked: AtomicBool,
 }
 
 pub(super) struct LockedOwnerOrders<'a> {
-    owners: Vec<(usize, &'a OwnerQueue, MutexGuard<'a, u64>)>,
+    owners: Vec<(usize, &'a OwnerQueue, MutexProbe<'a, u64>)>,
 }
 
 impl LockedOwnerOrders<'_> {
@@ -59,7 +62,7 @@ impl OwnerQueue {
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity != 0, "validated nonzero pending capacity");
         Self {
-            order: Mutex::new(1),
+            order: ProbedMutex::new(1, LockClass::OwnerOrder),
             entries: (0..capacity)
                 .map(|_| OwnerEntry {
                     state: AtomicU64::new(0),

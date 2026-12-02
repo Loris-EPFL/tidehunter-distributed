@@ -1,6 +1,7 @@
 //! Pull-only aggregate live NVMe metrics. Namespace identities are evidence,
 //! never metric labels. CQ time includes the kernel, fabric, target and storage.
 use super::live_metrics::{LiveNvmeMetrics, LiveNvmeStats};
+use crate::lock_metrics;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Counter, Gauge, Metric, MetricFamily, MetricType};
 use std::collections::HashMap;
@@ -860,6 +861,17 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Fence evidence entries dropped due to bounded capacity",
         ),
     ]);
+    // Always-on lock evidence of the whole process: one row per class and part,
+    // named exactly as the JSON delta fields, so a scrape and an artifact rank
+    // the same locks.
+    lock_metrics::visit(&s.locks, &mut |name, value| {
+        values.push((
+            name,
+            value,
+            false,
+            "Lock acquisitions, contention, blocking wait and sampled hold (process-global)",
+        ));
+    });
     values
 }
 

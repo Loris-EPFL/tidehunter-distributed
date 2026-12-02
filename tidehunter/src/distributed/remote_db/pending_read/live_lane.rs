@@ -25,6 +25,7 @@ use super::*;
 use crate::distributed::tcp::live_read::{
     LiveReadDone, LiveReadRequest, LiveReadSubmitError, LiveReadToken, LiveReadWaker,
 };
+use crate::lock_metrics::{self, LockClass};
 use std::sync::OnceLock;
 
 /// Idle time after which cached file grants are released.
@@ -235,7 +236,7 @@ pub(super) fn run(
         done: Vec::new(),
         disconnected: false,
     };
-    let mut driver = lane.driver.lock();
+    let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
     #[cfg(test)]
     let node = driver.node;
     let cache = driver.live_cache.get_or_insert_with(Default::default);
@@ -311,11 +312,12 @@ pub(super) fn run(
                 // caller of this owner declines the inline route on this lane
                 // instead of queueing behind the grant close.
                 let _control = lane.control_turn.enter();
-                let mut driver = lane.driver.lock();
-                if let Some(cache) = driver.live_cache.as_mut()
-                    && cache.close(&mut lane.client.lock(), epoch).is_err()
-                {
-                    state.poison();
+                let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
+                if let Some(cache) = driver.live_cache.as_mut() {
+                    let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
+                    if cache.close(&mut client, epoch).is_err() {
+                        state.poison();
+                    }
                 }
             }
         }
@@ -325,7 +327,7 @@ pub(super) fn run(
             entered.send(()).unwrap();
             resume.recv().unwrap();
         }
-        let mut driver = lane.driver.lock();
+        let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
         // An inline flight owns the cache through the driver lock. Taking it
         // out would strand that flight's CQEs, so wait for the flights to
         // retire; lane admission is already refused meanwhile.
@@ -382,7 +384,7 @@ pub(super) fn run(
                 let _ = request.reply.try_send(released);
             }
         }
-        let mut client = lane.client.lock();
+        let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
         while let Some(mut request) = inbox.waiting.pop_front() {
             // Time spent in the inbox is not I/O time and never expires a
             // request: the cache bounds each member from its device submission.
@@ -489,7 +491,7 @@ pub(super) fn run(
     // and the ring shutdown, so a caller on another lane must decline instead
     // of queueing here. Cleared when this worker returns.
     let _control = lane.control_turn.enter();
-    let mut driver = lane.driver.lock();
+    let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
     // An inline caller still needs this cache to retire its flight. Taking it
     // out here would fail `shutdown`'s drain and drop the ring with the
     // caller's DMA outstanding. Keep it reachable until the caller releases
@@ -517,7 +519,7 @@ pub(super) fn run(
         }
         #[cfg(test)]
         state.worker_shutdown_waiting[node].store(false, Ordering::Release);
-        driver = lane.driver.lock();
+        driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
     }
     let Some(mut cache) = sleeping_cache.take().or_else(|| driver.live_cache.take()) else {
         // Same invariant as the loop exit above: the worker still owns the

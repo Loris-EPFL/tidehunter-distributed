@@ -11,6 +11,7 @@
 use super::*;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::tcp::live_read::{ControlTurn, InlineFlight};
+use crate::lock_metrics::{self, LockClass};
 use smallvec::SmallVec;
 use std::hash::BuildHasher;
 use std::sync::Weak;
@@ -610,7 +611,8 @@ impl ReadBatch {
         // Check only readiness atomics while holding this batch's predicate
         // mutex; producers take the same mutex before notifying.
         let ready = loop {
-            let mut wait_guard = signal.wait_lock.lock();
+            let mut wait_guard =
+                lock_metrics::mutex_lock_parking(LockClass::ReadBatchSignal, &signal.wait_lock);
             if let Some(index) = self.reads.iter().position(|(_, request)| {
                 request
                     .parts
@@ -705,7 +707,7 @@ impl BatchSignal {
         }
     }
     fn notify(&self) {
-        let _guard = self.wait_lock.lock();
+        let _guard = lock_metrics::mutex_lock(LockClass::ReadBatchSignal, &self.wait_lock);
         #[cfg(test)]
         self.notifications.fetch_add(1, Ordering::Relaxed);
         self.changed.notify_all();
@@ -750,7 +752,8 @@ impl FlightSignal {
     fn retire_into(&self, signals: &mut SmallVec<[Arc<BatchSignal>; 2]>) {
         #[cfg(test)]
         self.retiring.fetch_add(1, Ordering::Release);
-        let mut subscribers = self.wait_lock.lock();
+        let mut subscribers =
+            lock_metrics::mutex_lock(LockClass::ReadFlightSignal, &self.wait_lock);
         #[cfg(test)]
         self.retiring.fetch_sub(1, Ordering::Release);
         self.ready.store(true, Ordering::Release);
@@ -771,7 +774,8 @@ impl FlightSignal {
     /// published before the lock is taken is seen, and one published after
     /// blocks the retirer on the same lock and wakes this wait instead.
     fn wait_until(&self, deadline: Instant) -> bool {
-        let mut wait_lock = self.wait_lock.lock();
+        let mut wait_lock =
+            lock_metrics::mutex_lock_parking(LockClass::ReadFlightSignal, &self.wait_lock);
         while !self.is_ready() {
             if Instant::now() >= deadline {
                 return false;
@@ -785,7 +789,8 @@ impl FlightSignal {
         true
     }
     fn subscribe(&self, signal: &Arc<BatchSignal>) -> bool {
-        let mut subscribers = self.wait_lock.lock();
+        let mut subscribers =
+            lock_metrics::mutex_lock(LockClass::ReadFlightSignal, &self.wait_lock);
         if self.is_ready() {
             return false;
         }
@@ -793,7 +798,8 @@ impl FlightSignal {
         true
     }
     fn unsubscribe(&self, signal: &Arc<BatchSignal>) {
-        let mut subscribers = self.wait_lock.lock();
+        let mut subscribers =
+            lock_metrics::mutex_lock(LockClass::ReadFlightSignal, &self.wait_lock);
         if let Some(index) = subscribers
             .iter()
             .position(|entry| entry.as_ptr() == Arc::as_ptr(signal))
@@ -807,7 +813,7 @@ impl FlightSignal {
         }
     }
     fn notify_batches(&self) {
-        let subscribers = self.wait_lock.lock();
+        let subscribers = lock_metrics::mutex_lock(LockClass::ReadFlightSignal, &self.wait_lock);
         for subscriber in subscribers.iter() {
             if let Some(signal) = subscriber.upgrade() {
                 signal.notify();
@@ -890,7 +896,8 @@ impl State {
     /// Wake every registered inline flight. Bounded by the fixed slot array.
     fn wake_inline_flights(&self) {
         for slot in &self.inline_wakers {
-            if let Some(flight) = slot.lock().upgrade() {
+            let slot = lock_metrics::mutex_lock(LockClass::ReadInlineWaker, slot);
+            if let Some(flight) = slot.upgrade() {
                 flight.wake();
             }
         }
@@ -2619,7 +2626,7 @@ impl ReadService {
         let Some(registry) = self.state.flights.get(node) else {
             return Err(LocalDbError::new("read reactor stopped"));
         };
-        let mut flights = registry.lock();
+        let mut flights = lock_metrics::mutex_lock(LockClass::ReadFlights, registry);
         let mut missing = Vec::new();
         let mut parts: SmallVec<[(Option<Arc<ReadFlight>>, usize); 1]> =
             SmallVec::with_capacity(positions.len());
@@ -2700,7 +2707,7 @@ impl ReadService {
             let Some(lane_set) = self.lanes.get(node) else {
                 return Err(LocalDbError::new("read reactor stopped"));
             };
-            let lane_guard = lane_set.read();
+            let lane_guard = lock_metrics::rwlock_read(LockClass::ReadLanes, lane_set);
             // Prefer an idle lane. Busy grouped reservations accept joined
             // work but ask their caller to hand progress back to the actor.
             // Relaxed: round robin is only a fairness hint, not ownership.
