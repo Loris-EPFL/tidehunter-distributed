@@ -920,17 +920,21 @@ impl PublisherActor {
         merged: BTreeMap<(u32, u64), u64>,
         manifest: AuthorityManifest,
     ) -> Result<(), LocalDbError> {
-        // Monotone: a concurrent raise can only have produced a larger set, and
-        // installing a smaller one would un-adopt a copied prefix.
-        if merged.iter().any(|(key, from)| {
-            self.state
-                .callback_starts
-                .get(key)
-                .is_none_or(|old| from < old)
-        }) {
-            return Err(LocalDbError::new(
-                "callback-start install would lower an adopted start",
-            ));
+        // Monotone: a stream the state does not know yet is a first adoption and
+        // may enter at any aligned offset; a stream it already knows may only
+        // rise, because installing a smaller start would un-adopt a copied
+        // prefix. `merged` is a superset of the starts the prepare observed, so
+        // the only key that can be absent here is a new one.
+        if let Some(((partition, generation), from, adopted)) =
+            merged.iter().find_map(|(key, &from)| {
+                let old = self.state.callback_starts.get(key)?;
+                (from < *old).then_some((*key, from, *old))
+            })
+        {
+            return Err(LocalDbError::new(format!(
+                "callback-start install would lower an adopted start: stream \
+                 ({partition}, {generation}) from {from}, adopted {adopted}"
+            )));
         }
         self.state.manifest.callback_starts = manifest.callback_starts;
         self.state.callback_starts = merged;
