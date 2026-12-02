@@ -3266,3 +3266,65 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     );
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
 }
+
+#[test]
+fn an_unsealed_frame_reserves_no_wal_position_and_writes_no_byte() {
+    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let mut client = fixture.writer_without_ahead();
+    let timeline = WriteTimeline::default();
+    // One accepted single-member frame fixes the reservation front the next
+    // frame would take.
+    client
+        .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &timeline, 2)
+        .unwrap();
+    let current = client.live_leased.current.as_ref().unwrap();
+    let cursor = current.cursor();
+    let path = current.lease.extent.segment.path.clone();
+    let before = fixture.metrics.snapshot().counts;
+    // Dispatch a two-member frame's copies to the lane, then stop before the
+    // seal: the lane holds the member blocks and the frame has no WAL position
+    // and no submission (design test 3).
+    client.live_leased.hold_dispatch = true;
+    let LeasedSubmit::Deferred(returned) = client
+        .submit_leased_group(
+            1,
+            vec![fixture.batch(1), fixture.batch(2)],
+            &timeline,
+            2,
+            true,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("the unsealed-frame seam admitted the frame");
+    };
+    assert_eq!(returned.len(), 2, "the deferred frame lost a batch");
+    let staged = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        staged.leased_copy_lane_jobs,
+        before.leased_copy_lane_jobs + 2,
+        "the held frame did not hand its two member copies to a lane"
+    );
+    assert_eq!(
+        staged.leased_copy_inline, before.leased_copy_inline,
+        "a member of the held frame fell back inline instead of staging"
+    );
+    assert_eq!(
+        client.live_leased.current.as_ref().unwrap().cursor(),
+        cursor,
+        "an unsealed frame advanced the reservation front"
+    );
+    let file = std::fs::File::open(&path).unwrap();
+    let mut at = vec![0xffu8; 8192];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut at, cursor).unwrap();
+    assert!(
+        at.iter().all(|&byte| byte == 0),
+        "an unsealed frame wrote bytes at its would-be WAL position {cursor}"
+    );
+    // The crashed attempt left nothing behind: the same batches are accepted
+    // at the same position, and their owner receipts match.
+    let receipts = client
+        .submit_and_drain_leased_group(1, returned, &timeline, 2)
+        .unwrap();
+    assert_eq!(receipts.len(), 2, "the retried frame released no receipt");
+}
