@@ -672,26 +672,29 @@ class LaunchPlanTests(unittest.TestCase):
 
     def test_plan_declares_the_five_owner_matrix(self):
         args = rehearse_launch.parse_args(['--dry-run'])
+        # 408.76 recorded spend plus the two-and-a-half-hour fleet ceiling
+        # 60.42 fits 495.00, so the plan is exercised against the repository budget.
         document = rehearse_launch.plan(args, 'f' * 40)
-        self.assertEqual(document['spec']['cells'], 70)
+        self.assertEqual(document['spec']['cells'], 99)
         self.assertEqual(document['spec']['matrix_sha256'],
-                         '9b39dc2c2d319667bcf5a9ccec37cee4eb8f3d34519064b19c093d7afd53014b')
-        self.assertEqual(document['spec']['modeled_minutes'], 199.0)
+                         'd789fc250b3b9ace09947a00284c526ca0c576600e827b8abec37242002152fc')
+        self.assertEqual(document['spec']['modeled_minutes'], 114.3)
         self.assertEqual(document['fleet'], 6)
         self.assertTrue(document['root_steps'])
 
     def test_native_twin_plan_is_solo_and_needs_no_rdma(self):
         args = rehearse_launch.parse_args(['--dry-run', '--campaign', 'native-twin'])
-        # The completed twin last fitted the combined gate at 378.83; the launch
-        # budget is 382.76, so its plan is exercised at the historical total.
+        # The paired gate bundles the two-and-a-half-hour five-owner ceiling with
+        # the twin: 408.76 + 60.42 + 16.12 = 485.30 fits 495.00, so the plan is
+        # exercised against the repository budget.
         budget = manual_campaign.gcp_budget.load()['campaign']
         with patch.object(manual_campaign.gcp_budget, 'load',
-                          return_value={'campaign': dict(budget, spent_usd=378.83)}):
+                          return_value={'campaign': dict(budget)}):
             document = rehearse_launch.plan(args, 'f' * 40)
         self.assertEqual(document['campaign'], 'native-twin')
-        self.assertEqual(document['cells'], 68)
+        self.assertEqual(document['cells'], 87)
         self.assertEqual(document['matrix_sha256'],
-                         'd4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663')
+                         '983616143347bcd71f559f11a75f245152cf17632a2aaa2f247f1d4ba0f5e737')
         self.assertEqual(document['ceiling_cents'], 1612)
         self.assertEqual(document['root_steps'], [])
         self.assertIn('no kernel module', document['root_note'])
@@ -748,9 +751,82 @@ class SealToolingTests(unittest.TestCase):
         self.assertTrue((ROOT / 'seal' / 'seal.sh').is_file())
         self.assertTrue((ROOT / 'Dockerfile.launch-rehearsal').is_file())
         seal = (ROOT / 'seal' / 'seal.sh').read_text()
-        self.assertIn("'native-twin', manual_campaign.native_twin_spec()", seal)
+        plan = (ROOT / 'seal' / 'seal_plan.py').read_text()
+        # The shell seal selects its campaigns and plans them through the shared
+        # module, so one implementation names the specs, stage keys and gates.
+        self.assertIn('SEAL_CAMPAIGNS', seal)
+        self.assertIn('import seal_plan', seal)
         self.assertIn('SEAL_NATIVE_SURCHARGE_CENTS', seal)
-        self.assertIn("'native-twin': 'native-twin-' + stage_date", seal)
+        self.assertIn("('five-owner', 'perf', 'native-twin')", plan)
+        self.assertIn('manual_campaign.native_twin_spec()', plan)
+        self.assertIn("name + '-' + stage_date", plan)
+
+    def _seal(self, campaign_set=None):
+        import tempfile
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        seal = Path(directory.name)
+        if campaign_set is not None:
+            (seal / 'campaign-manifest.json').write_text(
+                json.dumps({'campaign_set': campaign_set}))
+        return seal
+
+    def test_seal_must_cover_the_launched_campaign(self):
+        seal = self._seal(['five-owner', 'native-twin'])
+        rehearse_launch.require_sealed_campaign(seal, 'five-owner')
+        with self.assertRaisesRegex(rehearse_launch.RehearsalError, 'do not cover'):
+            rehearse_launch.require_sealed_campaign(seal, 'perf')
+
+    def test_perf_only_seal_is_refused_for_a_five_owner_rehearsal(self):
+        seal = self._seal(['perf'])
+        with self.assertRaisesRegex(rehearse_launch.RehearsalError,
+                                    'do not cover the five-owner launch'):
+            rehearse_launch.require_sealed_campaign(seal, 'five-owner')
+
+    def test_seal_without_a_campaign_manifest_is_refused(self):
+        with self.assertRaisesRegex(rehearse_launch.RehearsalError,
+                                    'no campaign manifest'):
+            rehearse_launch.require_sealed_campaign(self._seal(), 'five-owner')
+
+    def test_stage_s1_gates_the_final_manifest_for_fresh_and_reused_seals(self):
+        # The coverage gate lives in stage_s1, after the final seal manifest is
+        # written, so the reused-seal early return in seal_package cannot skip it.
+        import inspect
+        source = inspect.getsource(rehearse_launch.stage_s1)
+        self.assertIn('require_sealed_campaign(seal_dir, args.campaign)', source)
+        packages = inspect.getsource(rehearse_launch.seal_package)
+        self.assertNotIn('require_sealed_campaign', packages)
+
+
+class KernelSessionBlockSizesTests(unittest.TestCase):
+    def test_kernel_session_uploads_the_fleet_artifact_where_the_controller_reads(self):
+        import mailbox_exec
+        import rehearse_launch
+
+        class Objects:
+            def __init__(self):
+                self.puts = []
+
+            def put(self, key, data, *, content_type=None):
+                self.puts.append((key, data, content_type))
+
+        objects = Objects()
+        session = rehearse_launch.KernelSession.__new__(rehearse_launch.KernelSession)
+        session.clients = {'objects': objects}
+        session.config = {'prefix': 'reh-test-tag'}
+        local = {'schema_version': 1, 'source': 'sysfs_read_only', 'devices': []}
+        with mock.patch.object(mailbox_exec, 'local_block_sizes', return_value=local):
+            artifact = session._upload_block_sizes()
+        self.assertEqual(len(objects.puts), 1)
+        key, data, content_type = objects.puts[0]
+        self.assertEqual(key, 'reh-test-tag/block-sizes.json')
+        self.assertEqual(content_type, 'application/json')
+        stored = json.loads(data)
+        self.assertEqual(stored, artifact)
+        self.assertEqual(stored['scope'], 'fleet_readiness')
+        self.assertEqual(stored['hosts'][0]['role'], 'coordinator')
+        self.assertEqual(stored['hosts'][0]['devices'], [])
+        self.assertEqual(len(stored['limitations']), 2)
 
 
 class NativeStageTests(unittest.TestCase):
@@ -768,17 +844,19 @@ class NativeStageTests(unittest.TestCase):
 
     def test_native_risk_order_puts_64k_write_and_cold_os_first(self):
         ordered = rehearse_launch.native_cell_order(self.jobs)
-        self.assertEqual(len(ordered), 68)
+        self.assertEqual(len(ordered), len(self.jobs))
         self.assertEqual(set(ordered), {job['case_id'] for job in self.jobs})
         by_id = {job['case_id']: job for job in self.jobs}
         first = by_id[ordered[0]]
         self.assertEqual((first['profile'], first['value_size'],
                           first['native_durability']),
                          ('write-concurrent', 65536, 'value_wal_group_barrier'))
-        cold = [case for case in ordered[1:3]]
+        # Two 64 KiB writes lead; the cold cell is a pure read, so only its
+        # native-tier copy remains and it follows them directly.
+        cold = [case for case in ordered[2:3]]
         self.assertEqual({by_id[case]['profile'] for case in cold}, {'cold-os-large'})
         self.assertTrue(all(by_id[case]['cohort'] == 'cold_os_cache'
-                            for case in ordered[1:3]))
+                            for case in ordered[2:3]))
 
     def test_native_prerequisites_do_not_require_the_five_owner_receipt(self):
         import rehearse_stages
@@ -1045,9 +1123,9 @@ class NativeStageTests(unittest.TestCase):
                 'guest_names': ['bench-' + 'c' * 16 + '-0'],
                 'package_manifest': package_manifest})
             receipts.record('N2', 'd2', 'passed', {
-                'complete': True, 'cells': 68, 'run_id': run,
+                'complete': True, 'cells': 87, 'run_id': run,
                 'store': str(store_dir), 'output': str(output),
-                'teardown_path': str(teardown), 'checkpoints': 68})
+                'teardown_path': str(teardown), 'checkpoints': 87})
             seal = work / 'seal'
             seal.mkdir()
             (seal / 'package-receipt.json').write_text(json.dumps(
@@ -1055,15 +1133,15 @@ class NativeStageTests(unittest.TestCase):
             result = rehearse_launch.stage_n3(
                 type('Args', (), {'cells': 'all'})(), work, None, str(seal),
                 'c' * 40)
-            self.assertEqual(result['cells'], 68)
-            self.assertEqual(result['checkpoints'], 68)
+            self.assertEqual(result['cells'], 87)
+            self.assertEqual(result['checkpoints'], 87)
             self.assertTrue(result['teardown']['empty'])
             export = Path(result['export'])
             self.assertTrue((export / 'receipt.json').is_file())
             self.assertTrue((export / 'controller-inventory.json').is_file())
             review = json.loads((export / 'review.json').read_text())
-            self.assertEqual(review['cells'], 68)
-            self.assertEqual(review['checkpoints'], 68)
+            self.assertEqual(review['cells'], 87)
+            self.assertEqual(review['checkpoints'], 87)
             self.assertEqual(review['controller_archive']['sha256'],
                              archive['sha256'])
 
@@ -1078,7 +1156,7 @@ class NativeStageTests(unittest.TestCase):
             (root / 'objects').mkdir(parents=True)
             index = {'objects': {}}
             prefix = run + '/results/'
-            for number in range(1, 69):
+            for number in range(1, manual_campaign.NATIVE_TWIN_LAUNCH_CELLS + 1):
                 data = b'archive-' + str(number).encode()
                 sha = hashlib.sha256(data).hexdigest()
                 (root / 'objects' / sha).write_bytes(data)
@@ -1122,7 +1200,7 @@ class NativeStageTests(unittest.TestCase):
                 'run_id': 'bench-' + 'c' * 16, 'guest_names': [],
                 'package_manifest': 'b' * 64})
             receipts.record('N2', 'd2', 'passed', {
-                'complete': True, 'cells': 68, 'run_id': run,
+                'complete': True, 'cells': 87, 'run_id': run,
                 'store': str(store_dir), 'output': str(output),
                 'teardown_path': str(work / 'missing-teardown.json')})
             seal = work / 'seal'

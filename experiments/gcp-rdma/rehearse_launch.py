@@ -6,7 +6,8 @@ chain the cloud uses:
 
     seal -> package admission -> manual_campaign.run -> Compute create
     -> guest fleet bootstrap -> pair + live NVMe-oF qualification
-    -> image receipt mint/admit -> gcp_runtime -> Controller.run (70 cells)
+    -> image receipt mint/admit -> gcp_runtime -> Controller.run (the reviewed
+       five-owner launch cells)
     -> terminal export -> fleet delete -> scoped kernel teardown
 
 Only the cloud boundary is faked: the GCE metadata identity and JSON API, the
@@ -140,9 +141,32 @@ def ensure_engine(work, revision):
     return engine
 
 
+def seal_campaign_set(args):
+    """The seal campaigns one rehearsal plans and admits."""
+    sys.path[:0] = [str(Path(__file__).resolve().parent / 'seal')]
+    import seal_plan
+    return seal_plan.parse(args.seal_campaigns)
+
+
+def require_sealed_campaign(seal, campaign):
+    """A completed seal must cover the campaign this rehearsal launches.
+
+    Stage S1 gates on the final campaign manifest, so a fresh seal and a reused
+    one are checked once, after the last seal step has written the manifest.
+    """
+    manifest = Path(seal) / 'campaign-manifest.json'
+    if not manifest.is_file():
+        raise RehearsalError('seal has no campaign manifest: ' + str(manifest))
+    sealed = json.loads(manifest.read_text()).get('campaign_set')
+    if not isinstance(sealed, list) or campaign not in sealed:
+        raise RehearsalError('seal campaigns %r do not cover the %s launch'
+                             % (sealed, campaign))
+
+
 def seal_package(args, engine, revision):
     seal = args.package or (args.work / 'seal')
     seal = Path(seal).resolve()
+    names = seal_campaign_set(args)
     if (seal / 'package-receipt.json').exists():
         return seal
     nvmet = args.nvmet_fix or Path(
@@ -162,7 +186,8 @@ def seal_package(args, engine, revision):
                        SEAL_STATE_DIR=str(args.work / 'seal-state'),
                        SEAL_CARGO_TARGET=str(args.cargo_target or (args.work / 'seal-target')),
                        SEAL_CONTAINER_HOME=str(args.container_home or (args.work / 'seal-home')),
-                       SEAL_BUILD_IMAGE=args.build_image)
+                       SEAL_BUILD_IMAGE=args.build_image,
+                       SEAL_CAMPAIGNS=' '.join(names))
     print('seal: ' + ' '.join([str(script), revision, str(seal)]), flush=True)
     result = subprocess.run(['/usr/bin/flock', '/tmp/th-cargo.lock',
                              str(script), revision, str(seal)], env=environment)
@@ -279,6 +304,11 @@ def parse_args(argv):
     parser.add_argument('--engine', type=Path, default=None)
     parser.add_argument('--campaign', choices=('five-owner', 'native-twin'),
                         default='five-owner')
+    parser.add_argument('--seal-campaigns', default='five-owner native-twin',
+                        help='campaigns the seal plans and admits (space separated); '
+                             'the next launch runs the five-owner fleet with its '
+                             'native twin, and a three-campaign seal also needs the '
+                             'perf ceiling inside the cap')
     parser.add_argument('--staged', action='store_true',
                         help='run the risk-ordered resumable stage plan')
     parser.add_argument('--from', dest='from_stage', default=None)
@@ -341,7 +371,8 @@ def plan(args, revision):
             'confirm /sys/kernel/config/nvmet, /dev/nvme-fabrics and /dev/infiniband/rdma_cm',
         ],
         'fakes': ['GCE metadata + JSON API', 'IAM/CRM permissions', 'GCS object store'],
-        'expected_wall_time': '5-8 h (seal 20-40 min, pair/live 30-50 min, 70 cells)',
+        'expected_wall_time': '5-8 h (seal 20-40 min, pair/live 30-50 min, '
+                              f'{manual_campaign.TWO_TIER_CELLS} cells)',
         'expected_resources': '20 CPUs, 24-31 GiB RAM, 60-100 GiB free disk, one rxe device',
     }
 
@@ -478,8 +509,10 @@ def native_inner(args, work, engine, seal, revision, output, guest_root, store_d
         raise RehearsalError('the seal has no native-twin package root: ' + str(package_root))
     if json.loads((package_root / 'spec.json').read_text()) != spec:
         raise RehearsalError('sealed spec differs from the reviewed native-twin matrix')
-    if args.cells not in ('all', '68'):
-        raise RehearsalError('the native twin runs the full reviewed 68-cell matrix')
+    if args.cells not in ('all', str(manual_campaign.NATIVE_TWIN_LAUNCH_CELLS)):
+        raise RehearsalError(
+            f'the native twin runs the full reviewed '
+            f'{manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}-cell matrix')
     base_image = f'projects/{PROJECT}/global/images/bench-img-rehearsal'
     if args.dry_run:
         print(json.dumps({'plan': native_plan(revision)}, indent=2, sort_keys=True))
@@ -1357,6 +1390,9 @@ def stage_s1(args, work, engine, seal, revision):
     receipt = json.loads((seal_dir / 'package-receipt.json').read_text())
     if receipt.get('source_revision') != revision:
         raise RehearsalError('seal revision differs from the staged revision')
+    # One gate over the final seal manifest: a fresh and a reused seal must both
+    # cover the campaign this rehearsal launches.
+    require_sealed_campaign(seal_dir, args.campaign)
     package = seal_dir / 'package'
     manifest = json.loads((package / 'manifest.json').read_text())
     gcp_image_qualify.admit_package(manifest, {}, 'full')
@@ -1954,8 +1990,10 @@ def stage_n1(args, work, engine, seal, revision):
     spec = manual_campaign.native_twin_spec()
     if json.loads((package_root / 'spec.json').read_text()) != spec:
         raise RehearsalError('the native package root names another matrix')
-    if args.cells not in ('all', '68'):
-        raise RehearsalError('the native twin runs the full reviewed 68-cell matrix')
+    if args.cells not in ('all', str(manual_campaign.NATIVE_TWIN_LAUNCH_CELLS)):
+        raise RehearsalError(
+            f'the native twin runs the full reviewed '
+            f'{manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}-cell matrix')
     jobs = manual_campaign._reviewed_jobs(spec)
     guard = rehearse_pairs.assert_native_no_nvmet(spec, jobs)
     ensure_image(HERE.parents[1], args.image)
@@ -2218,7 +2256,8 @@ def stage_n2(args, work, engine, seal, revision):
 
     `manual_campaign.run` creates the one-host fleet, boots the real guest
     bootstrap and `gcp_worker.serve`, writes the admitted runtime, and the
-    guest's `gcp_runtime.execute_campaign` runs `Controller.run`: all 68 cells
+    guest's `gcp_runtime.execute_campaign` runs `Controller.run`: every reviewed
+    native-twin cell
     through `run_case` with solo physical proofs and solo CPU intervals, per-case
     checkpoint uploads, the terminal export, `Compute.cleanup` and an empty
     teardown. Only the cloud boundary is substituted.
@@ -2242,8 +2281,10 @@ def stage_n2(args, work, engine, seal, revision):
     spec = manual_campaign.native_twin_spec()
     if json.loads((package_root / 'spec.json').read_text()) != spec:
         raise RehearsalError('the native package root names another matrix')
-    if args.cells not in ('all', '68'):
-        raise RehearsalError('the native twin runs the full reviewed 68-cell matrix')
+    if args.cells not in ('all', str(manual_campaign.NATIVE_TWIN_LAUNCH_CELLS)):
+        raise RehearsalError(
+            f'the native twin runs the full reviewed '
+            f'{manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}-cell matrix')
     jobs = manual_campaign._reviewed_jobs(spec)
     guard = rehearse_pairs.assert_native_no_nvmet(spec, jobs)
     ensure_image(HERE.parents[1], args.image)
@@ -2319,17 +2360,21 @@ def stage_n2(args, work, engine, seal, revision):
         terminal = json.loads((output / 'campaign-receipt.json').read_text())
         payload = json.loads(terminal['stdout'].strip().splitlines()[-1])
         kv = payload.get('kv') or {}
+        reviewed_cells = manual_campaign.NATIVE_TWIN_LAUNCH_CELLS
         if (terminal.get('exit_code') != 0 or kv.get('complete') is not True
-                or kv.get('planned_cases') != 68 or kv.get('completed_cases') != 68):
-            raise RehearsalError('the real coordinator did not complete 68 cells: '
-                                 + json.dumps({'exit': terminal.get('exit_code'),
-                                               'kv': kv}, sort_keys=True))
+                or kv.get('planned_cases') != reviewed_cells
+                or kv.get('completed_cases') != reviewed_cells):
+            raise RehearsalError(
+                f'the real coordinator did not complete {reviewed_cells} cells: '
+                + json.dumps({'exit': terminal.get('exit_code'),
+                              'kv': kv}, sort_keys=True))
         prefix = fleet_run + '/results/'
         checkpoints = sorted(meta['name'] for meta in store.list(prefix + 'case-checkpoints/')
                              if meta['name'].endswith('.tar.gz'))
-        if len(checkpoints) != 68:
-            raise RehearsalError('the controller uploaded ' + str(len(checkpoints))
-                                 + ' case checkpoints, not 68')
+        if len(checkpoints) != manual_campaign.NATIVE_TWIN_LAUNCH_CELLS:
+            raise RehearsalError(
+                'the controller uploaded ' + str(len(checkpoints))
+                + f' case checkpoints, not {manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}')
         controller_receipt = json.loads(store.get(prefix + 'receipt.json'))
         if controller_receipt.get('status') != 'completed':
             raise RehearsalError('the terminal controller receipt is not completed')
@@ -2345,7 +2390,8 @@ def stage_n2(args, work, engine, seal, revision):
         if not report.get('empty'):
             raise RehearsalError('native teardown is not empty: '
                                  + json.dumps(report, sort_keys=True))
-        return {'complete': True, 'cells': 68, 'checkpoints': len(checkpoints),
+        return {'complete': True, 'cells': manual_campaign.NATIVE_TWIN_LAUNCH_CELLS,
+                'checkpoints': len(checkpoints),
                 'parent_run_id': result['parent_run_id'], 'run_id': fleet_run,
                 'output': str(output), 'store': str(store_dir), 'tag': tag,
                 'guest_names': guests.names, 'teardown': report,
@@ -2401,8 +2447,10 @@ def stage_n3(args, work, engine, seal, revision):
     n2 = _stage_outputs(work, 'N2')
     if not n1 or not n2:
         raise RehearsalError('N3 needs passed N1 and N2 receipts')
-    if n2.get('complete') is not True or n2.get('cells') != 68:
-        raise RehearsalError('N2 did not complete the reviewed 68-cell campaign')
+    if n2.get('complete') is not True or n2.get('cells') != manual_campaign.NATIVE_TWIN_LAUNCH_CELLS:
+        raise RehearsalError(
+            f'N2 did not complete the reviewed '
+            f'{manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}-cell campaign')
     run = n2['run_id']
     store_dir = Path(n2['store'])
     out = Path(n2['output'])
@@ -2457,9 +2505,10 @@ def stage_n3(args, work, engine, seal, revision):
     checkpoints = sorted(key for key in objects
                          if key.startswith(prefix + 'case-checkpoints/')
                          and key.endswith('.tar.gz'))
-    if len(checkpoints) != 68:
-        raise RehearsalError('the store holds ' + str(len(checkpoints))
-                             + ' case checkpoints, not 68')
+    if len(checkpoints) != manual_campaign.NATIVE_TWIN_LAUNCH_CELLS:
+        raise RehearsalError(
+            'the store holds ' + str(len(checkpoints))
+            + f' case checkpoints, not {manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}')
     cases = set()
     for key in checkpoints:
         row = objects[key]
@@ -2477,7 +2526,7 @@ def stage_n3(args, work, engine, seal, revision):
         cases.add(document['case_id'])
         if len(data) != row['size']:
             raise RehearsalError('case checkpoint bytes differ from the store: ' + key)
-    if len(cases) != 68:
+    if len(cases) != manual_campaign.NATIVE_TWIN_LAUNCH_CELLS:
         raise RehearsalError('the checkpoints name ' + str(len(cases)) + ' distinct cases')
     expected = {job['case_id'] for job in jobs}
     if cases != expected:
@@ -2493,7 +2542,7 @@ def stage_n3(args, work, engine, seal, revision):
               'status': 'completed', 'run_id': run,
               'package_manifest': n1.get('package_manifest'),
               'package_source_sha256': sealed_source,
-              'cells': 68, 'checkpoints': len(checkpoints),
+              'cells': manual_campaign.NATIVE_TWIN_LAUNCH_CELLS, 'checkpoints': len(checkpoints),
               'controller_archive': {'generation': archive_row['generation'],
                                      'size': archive_row['size'],
                                      'sha256': archive_row['sha256']},
@@ -2507,7 +2556,8 @@ def stage_n3(args, work, engine, seal, revision):
         raise RehearsalError('native teardown is not empty')
     (export / 'teardown.json').write_text(
         json.dumps(report, indent=2, sort_keys=True) + '\n')
-    return {'run_id': run, 'cells': 68, 'checkpoints': len(checkpoints),
+    return {'run_id': run, 'cells': manual_campaign.NATIVE_TWIN_LAUNCH_CELLS,
+            'checkpoints': len(checkpoints),
             'export': str(export), 'teardown': report, 'lock': 'none', **guard}
 
 
@@ -2630,6 +2680,31 @@ class KernelSession:
         self.spec = spec
         return cells, order
 
+    def _upload_block_sizes(self):
+        """Upload this host's real block sizes where the controller reads them.
+
+        The production readiness phase uploads `<run_id>/block-sizes.json`; the
+        controller reads `config['prefix'] + '/block-sizes.json'` and
+        `gcp_runtime` sets that prefix to the run id, so the same key is used
+        here. Without it the controller silently skips the per-case artifact.
+        """
+        import mailbox_exec
+        local_sizes = mailbox_exec.local_block_sizes()
+        artifact = {'schema_version': 1, 'scope': 'fleet_readiness',
+                    'hosts': [{'name': 'rehearsal-host', 'index': 0,
+                               'role': 'coordinator', 'available': True, **local_sizes}],
+                    'limitations': [
+                        'campaign NVMe-oF namespaces are created per case after '
+                        'readiness and are not in this artifact',
+                        'kernel NVMe-oF RDMA read latency is measured from Tidehunter '
+                        'read_io / read_io_inline stage counters (submit to CQE) in '
+                        'every read cell, and from the per-flight trace in the two '
+                        'diagnostic cells']}
+        self.clients['objects'].put(self.config['prefix'] + '/block-sizes.json',
+                                    json.dumps(artifact, sort_keys=True).encode(),
+                                    content_type='application/json')
+        return artifact
+
     # ---- lifecycle ---------------------------------------------------
     def open(self):
         import gcp_api
@@ -2684,6 +2759,7 @@ class KernelSession:
             cells=cells, binary=binary, libs=libs,
             engine=HERE.parents[1], revision=self.revision,
             deadline=deadline, source_sha256=receipt['source_sha256'])
+        self._upload_block_sizes()
         self.mode = rehearse_kv.ContainerMode(
             self.fleet, self.config, self.fixture,
             record=lambda: rehearse_kv.record_owned_hosts(rehearse_kv.NVMET,

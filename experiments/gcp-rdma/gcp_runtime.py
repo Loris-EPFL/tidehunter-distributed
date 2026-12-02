@@ -764,6 +764,80 @@ def prepare_transport(config, preparation):
     return result
 
 
+# The PCI sysfs ABI names each entry `<irq>` under msi_irqs and keeps the MSI
+# type (`msi`/`msix`) as the content, so the file name is the IRQ number.
+# irdma action names differ by kernel generation: bare `CEQ`/`AEQCEQ` (5.15),
+# indexed `irdma0-CEQ0`, and current `irdma-<PCI BDF>-CEQ-<n>` /
+# `irdma-<PCI BDF>-AEQCEQ-0`. The LAN driver next to it uses lowercase names, so
+# an uppercase CEQ token with an optional AEQ prefix and an optional `-<n>`
+# suffix is the RDMA completion vector; its admin `AEQ` vector does not match.
+CEQ_ACTION = re.compile(r'(?:^|[-_])(?:AEQ)?CEQ(?:-?\d+)?$')
+
+
+def irq_action_names(text):
+    """Map each IRQ number in /proc/interrupts to its action names."""
+    actions = {}
+    for line in text.splitlines():
+        label, separator, rest = line.partition(':')
+        label = label.strip()
+        if not separator or not label.isdigit():
+            continue
+        actions[int(label)] = [token for token in rest.replace(',', ' ').split()
+                               if not token.isdigit()]
+    return actions
+
+
+def pin_irdma_irqs(device, cpus, *, sysfs=Path('/sys'), proc=Path('/proc')):
+    """Pin every irdma completion vector of `device` to one CPU; return {irq: cpu}.
+
+    Round-robin over `cpus`, so vectors spread over independent CPUs. Only the
+    CEQ/AEQCEQ vectors of the device's PCI function are pinned, never its admin
+    vector or a colocated LAN queue. A missing directory, a device with no
+    completion vector, and a failed affinity write all raise RuntimeSafetyError
+    with the device or IRQ number; there is no fallback.
+    """
+    if not cpus:
+        raise RuntimeSafetyError('IRQ affinity needs at least one CPU')
+    vectors = sysfs / 'class' / 'infiniband' / device / 'device' / 'msi_irqs'
+    try:
+        irqs = sorted(int(entry.name) for entry in vectors.iterdir()
+                      if entry.name.isdigit())
+    except OSError as exc:
+        raise RuntimeSafetyError(f'IRQ discovery failed for RDMA device {device}: {exc}') from exc
+    if not irqs:
+        raise RuntimeSafetyError(f'RDMA device {device} has no MSI-X vector')
+    try:
+        actions = irq_action_names((proc / 'interrupts').read_text())
+    except OSError as exc:
+        raise RuntimeSafetyError(
+            f'IRQ action discovery failed for RDMA device {device}: {exc}') from exc
+    completions = [irq for irq in irqs
+                   if any(CEQ_ACTION.search(name) for name in actions.get(irq, ()))]
+    if not completions:
+        raise RuntimeSafetyError(f'RDMA device {device} has no CEQ completion IRQ')
+    mapping = {}
+    for position, irq in enumerate(completions):
+        cpu = cpus[position % len(cpus)]
+        try:
+            (proc / 'irq' / str(irq) / 'smp_affinity_list').write_text(f'{cpu}\n')
+        except OSError as exc:
+            raise RuntimeSafetyError(f'IRQ {irq} affinity write failed: {exc}') from exc
+        mapping[irq] = cpu
+    return mapping
+
+
+def pin_admitted_irqs(links, interface):
+    """Pin the admitted RDMA device of `interface`; return the evidence record."""
+    pattern = re.compile(r'\blink\s+([^/\s]+)/\d+\s+state\s+ACTIVE\b[^\n]*\bnetdev\s+'
+                         + re.escape(interface) + r'\b')
+    devices = sorted({match.group(1) for match in pattern.finditer(links)})
+    if len(devices) != 1:
+        raise RuntimeSafetyError('IRQ affinity needs one active RDMA device, got ' + repr(devices))
+    pins = pin_irdma_irqs(devices[0], sorted(os.sched_getaffinity(0)))
+    return {'device': devices[0],
+            'pins': [{'irq': irq, 'cpu': cpu} for irq, cpu in sorted(pins.items())]}
+
+
 def admit_fabrics(config, index, clients, root):
     import shutil
     import subprocess
@@ -775,6 +849,9 @@ def admit_fabrics(config, index, clients, root):
     valkey_requested = 'valkey_rdma' in backends
     requested = nvme_requested or valkey_requested or bool(
         backends & {'tidehunter_verbs', 'tidehunter_verbs_native'})
+    irq_affinity = config['spec'].get('irq_affinity', False)
+    if not isinstance(irq_affinity, bool):
+        raise RuntimeSafetyError('irq_affinity must be a boolean')
     evidence = {'provider': 'gcp', 'nvme_rdma_requested': nvme_requested,
                 'nvme_tcp_requested': nvme_tcp_requested,
                 'valkey_rdma_requested': valkey_requested, 'rdma_requested': requested}
@@ -814,6 +891,8 @@ def admit_fabrics(config, index, clients, root):
                            for line in links.splitlines())):
             raise RuntimeSafetyError('active RDMA device is not bound to the admitted IRDMA address')
         evidence.update(rdma_links=links, network_interface=names[0], address=host['rdma_ip'])
+        if irq_affinity:
+            evidence['irq_affinity'] = pin_admitted_irqs(links, names[0])
     return evidence
 
 

@@ -1,5 +1,6 @@
 """Exact write-engine arms and perpetual replay deployment contracts."""
 import copy
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import analyze
 import campaign as runner
 import cloud_campaign as campaign
 import cloud_controller as controller
@@ -268,6 +270,81 @@ class WriteEngineTests(unittest.TestCase):
             self.assertIn(name, cloud_package.REQUIRED)
             self.assertTrue(cloud_package.allowed(name))
             self.assertTrue((Path(__file__).resolve().parents[2] / name).is_file())
+
+    def test_phase_less_replay_rows_are_admitted_by_every_accounting_entry_point(self):
+        """The perpetual replay has no `phases`; every path still counts its rows."""
+        job = dict(next(j for j in campaign.make_focused_matrix(SELECTION)
+                        if j["case_kind"] == "mainnet_replay"))
+        options = {"path": "/tmp/perpetual-db",
+                   "external_remote_config": {"storage": {"database": [7] * 16}}}
+        planned = 510  # one repetition: 507 store gets and 3 write calls
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / "cases" / job["case_id"]
+            result = directory / "result"
+            result.mkdir(parents=True)
+            config = campaign.make_run_config(job, directory, options, "a" * 40)
+            config["workload"]["repetitions"] = 1
+            self.assertNotIn("phases", config)
+            self.assertEqual(runner.planned_timing_rows(config)["measurement"], planned)
+
+            def samples(count):
+                fields = ["phase", "operation", "outcome", "scheduled_ns", "dispatched_ns",
+                          "dispatch_observed", "completed_ns", "api_ns", "response_ns",
+                          "scheduling_ns", "logical_keys", "bytes", "error_kind"]
+                with (result / "samples.csv").open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fields)
+                    writer.writeheader()
+                    for index in range(count):
+                        writer.writerow({"phase": "measurement", "operation": "get",
+                            "outcome": "success", "scheduled_ns": index * 1000,
+                            "dispatched_ns": index * 1000 + 10, "dispatch_observed": "true",
+                            "completed_ns": index * 1000 + 500, "api_ns": 490,
+                            "response_ns": 500, "scheduling_ns": 10, "logical_keys": 1,
+                            "bytes": 64, "error_kind": ""})
+
+            backend = {"name": "tidehunter_tcp", "acknowledgement": "fixture",
+                       "replication_factor": 1}
+            binary = "b" * 128
+            manifest = {"status": "completed", "backend_info": backend,
+                        "raw_samples_complete": True,
+                        "durability": {"confirmed_by_backend_receipt": job["durability_tier"]},
+                        "run": {"config": config, "binary": {"blake2b512": binary}}}
+            counts = {name: count for name, count in campaign.PERPETUAL_REPLAY_PER_REPETITION.items()}
+            summary = {"status": "completed", "backend": backend, "phase_counts": {
+                "scope": "archive-derivable node KV subset, node databases: perpetual",
+                "counts": counts, "unknown_outcomes": 0, "unresolved_workers": 0,
+                "profile": {"functional_qualification": True}}}
+            (directory / "config.json").write_text(json.dumps(config))
+            (directory / "normalized-config.json").write_text(json.dumps(config))
+            (result / "manifest.json").write_text(json.dumps(manifest))
+            (result / "summary.json").write_text(json.dumps(summary))
+            (result / "metrics.prom").write_text("# unit-test fixture\n")
+            samples(planned)
+            # The terminal case summary uses the native report shape for its job
+            # record; the executed config stays the phase-less replay one.
+            receipt_job = dict(job, backend="native")
+            for extra in ("case_kind", "device_counters", "owner_count", "durability_tier",
+                          "selection", "group", "native_durability"):
+                receipt_job.pop(extra, None)
+            receipt = {"job": receipt_job, "status": "completed", "raw_artifacts_validated": True,
+                       "binary_blake2b512": binary,
+                       "artifacts_sha256": {name: hashlib.sha256(
+                           (result / name).read_bytes()).hexdigest()
+                           for name in ("manifest.json", "summary.json", "samples.csv",
+                                        "metrics.prom")}}
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            (root / "matrix.json").write_text(json.dumps({"jobs": [job]}))
+            row = campaign.summarize_case(directory)
+            self.assertEqual(row["metrics"]["planned_measurement_calls"], planned)
+            self.assertTrue(row["metrics"]["measurement_rows_complete"])
+            self.assertEqual(analyze.measurement_row_accounting(
+                config, manifest, planned, 3600.0), (planned, True, {}))
+            self.assertFalse(analyze.measurement_row_accounting(
+                config, manifest, planned - 1, 3600.0)[1])
+            counts_, bound = runner.admit_timing_rows(result, config, manifest)
+            self.assertEqual(counts_["measurement"], planned)
+            self.assertIsNone(bound)
 
     def test_case_namespace_is_never_added_to_replay_configs(self):
         # The typed replay config denies unknown fields; a namespace would fail admission.

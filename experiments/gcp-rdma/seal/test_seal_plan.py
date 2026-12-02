@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Tests for the seal campaign set and the offline plans it records."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SEAL_ROOT = Path(__file__).resolve().parent
+RADMA = SEAL_ROOT.parent
+sys.path[:0] = [str(SEAL_ROOT), str(RADMA), str(RADMA.parent / 'kv-comparison')]
+import manual_campaign  # noqa: E402
+import seal_plan  # noqa: E402
+
+
+def budget(spent_usd):
+    value = json.loads((RADMA / 'budget.json').read_text())
+    value['campaign'] = dict(value['campaign'], spent_usd=spent_usd)
+    return value
+
+
+class CampaignSetTest(unittest.TestCase):
+    def test_default_is_all_three(self):
+        self.assertEqual(seal_plan.parse(None), ['five-owner', 'perf', 'native-twin'])
+        self.assertEqual(seal_plan.parse('  '), ['five-owner', 'perf', 'native-twin'])
+
+    def test_subset_keeps_the_reviewed_order(self):
+        self.assertEqual(seal_plan.parse('native-twin five-owner'),
+                         ['five-owner', 'native-twin'])
+        self.assertEqual(seal_plan.parse('five-owner,native-twin'),
+                         ['five-owner', 'native-twin'])
+        self.assertEqual(seal_plan.parse('perf'), ['perf'])
+
+    def test_unknown_or_duplicate_campaign_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'unknown seal campaigns'):
+            seal_plan.parse('five-owner bogus')
+        with self.assertRaisesRegex(ValueError, 'duplicate seal campaign'):
+            seal_plan.parse('perf perf')
+
+    def test_stage_keys_and_surcharges_follow_the_set(self):
+        names = seal_plan.parse('five-owner native-twin')
+        self.assertEqual(seal_plan.surcharges(names, 889, 297),
+                         {'five-owner': 889, 'native-twin': 297})
+        self.assertEqual([seal_plan.stage_key(name, '2026-11-30') for name in names],
+                         ['five-owner-2026-11-30', 'native-twin-2026-11-30'])
+
+
+class PlanAdmissionTest(unittest.TestCase):
+    def test_two_campaign_seal_admits_at_the_recorded_spend(self):
+        with mock.patch.object(manual_campaign.gcp_budget, 'load',
+                               return_value=budget(408.76)):
+            five = seal_plan.plan('five-owner')
+            twin = seal_plan.plan('native-twin')
+        self.assertEqual(five['campaign']['total_cents'], 46918)
+        self.assertEqual(seal_plan.gate_line(five['campaign']),
+                         '$408.76 + $60.42 = $469.18 <= $495.00 '
+                         '(cap $500.00, watch stop $495.00)')
+        # The twin is admitted as a planned campaign beside the fleet.
+        self.assertEqual(twin['campaign']['total_cents'], 48530)
+        self.assertEqual(seal_plan.gate_line(twin['campaign']),
+                         '$408.76 + $60.42 + $16.12 = $485.30 <= $495.00 '
+                         '(cap $500.00, watch stop $495.00)')
+        self.assertNotIn('gate_basis', twin['campaign'])
+
+    def test_three_campaign_seal_still_refuses_on_the_perf_ceiling(self):
+        with mock.patch.object(manual_campaign.gcp_budget, 'load',
+                               return_value=budget(408.76)):
+            seal_plan.plan('five-owner')
+            seal_plan.plan('native-twin')
+            with self.assertRaisesRegex(ValueError, 'campaign cap'):
+                seal_plan.plan('perf')
+
+    def test_the_twin_is_never_replayed_at_a_completed_runs_spend(self):
+        with mock.patch.object(manual_campaign.gcp_budget, 'load',
+                               return_value=budget(408.76)):
+            twin = seal_plan.plan('native-twin')
+        self.assertEqual(twin['campaign']['spent_cents'], 40876)
+
+
+class SealScriptCampaignsTest(unittest.TestCase):
+    """The shell seal refuses an unknown campaign before any build step."""
+
+    def test_unknown_campaign_is_refused_before_the_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nvmet = root / 'nvmet-fix'
+            wheels = root / 'wheels'
+            nvmet.mkdir()
+            wheels.mkdir()
+            environment = {
+                'PATH': '/usr/bin:/bin',
+                'SEAL_NVMET_FIX': str(nvmet),
+                'SEAL_WHEELS_DIR': str(wheels),
+                'SEAL_CAMPAIGNS': 'five-owner bogus',
+            }
+            result = subprocess.run([str(SEAL_ROOT / 'seal.sh'), 'a' * 40,
+                                     str(root / 'out')],
+                                    env=environment, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SEAL_CAMPAIGNS', result.stderr)
+        self.assertIn('unknown seal campaigns', result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

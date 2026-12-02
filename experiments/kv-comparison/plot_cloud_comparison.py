@@ -17,7 +17,7 @@ import statistics
 import textwrap
 
 import ack_contract
-from cloud_campaign import BACKENDS, comparison_backend
+from cloud_campaign import BACKENDS, TIMED_EXPOSURE_TOLERANCE, comparison_backend
 
 
 # One style per backend, including when only a subset is present in a cohort.
@@ -83,18 +83,48 @@ def close(left, right):
     return math.isclose(left, right, rel_tol=1e-6, abs_tol=1e-7)
 
 
+def validate_measurement_denominator(metrics, job):
+    """Admit the case's offered-call denominator against its own measurement bound.
+
+    A count-bound cell must hold exactly its planned calls, which equals the job's
+    measurement operations. A duration-bound cell has no planned call count: its
+    measurement operations are only the safety ceiling above the wall-clock
+    window, so the campaign admission already certified `measurement_rows_complete`
+    from drained raw rows and a window that ended at its bound. Those certified
+    fields are re-checked here, and the count still cannot exceed its ceiling.
+    """
+    offered = integer(metrics.get("offered_calls"), "offered_calls", 1)
+    success = integer(metrics.get("success_calls"), "success_calls")
+    failed = integer(metrics.get("unsuccessful_calls"), "unsuccessful_calls")
+    timed = metrics.get("measurement_seconds")
+    if timed is None:
+        if offered != success + failed or offered != metrics.get("planned_measurement_calls"):
+            raise ValueError("inconsistent offered/success/unsuccessful/planned accounting")
+        if offered != job["measurement_operations"]:
+            raise ValueError("measurement count differs from job")
+        return
+    if (type(timed) not in (int, float) or isinstance(timed, bool) or timed <= 0
+            or metrics.get("planned_measurement_calls") is not None
+            or metrics.get("measurement_end") != "duration"):
+        raise ValueError("duration-bound case lacks its wall-clock measurement evidence")
+    ceiling = integer(metrics.get("measurement_operation_ceiling"), "measurement_operation_ceiling", 1)
+    if ceiling != job["measurement_operations"] or offered > ceiling:
+        raise ValueError("duration-bound offered calls differ from the job ceiling")
+    if offered != success + failed:
+        raise ValueError("inconsistent offered/success/unsuccessful accounting")
+    elapsed = nonnegative(metrics.get("elapsed_seconds"), "elapsed_seconds")
+    if elapsed < timed * TIMED_EXPOSURE_TOLERANCE:
+        raise ValueError("duration-bound exposure is shorter than its wall-clock bound")
+
+
 def validate_metrics(case):
     """Reject inconsistent denominators and duplicate operation/outcome groups."""
     metrics = case.get("metrics")
     if not isinstance(metrics, dict) or metrics.get("measurement_rows_complete") is not True:
         raise ValueError(f"{case['case_id']}: completed case lacks complete measurement metrics")
-    offered = integer(metrics.get("offered_calls"), "offered_calls", 1)
     success = integer(metrics.get("success_calls"), "success_calls")
-    failed = integer(metrics.get("unsuccessful_calls"), "unsuccessful_calls")
-    if offered != success + failed or offered != metrics.get("planned_measurement_calls"):
-        raise ValueError("inconsistent offered/success/unsuccessful/planned accounting")
-    if offered != case["job"]["measurement_operations"]:
-        raise ValueError("measurement count differs from job")
+    offered = integer(metrics.get("offered_calls"), "offered_calls", 1)
+    validate_measurement_denominator(metrics, case["job"])
     if not close(nonnegative(metrics.get("success_fraction"), "success_fraction"), success / offered):
         raise ValueError("success fraction differs from offered denominator")
     elapsed = nonnegative(metrics.get("elapsed_seconds"), "elapsed_seconds")
@@ -215,8 +245,10 @@ class Dataset:
             if implementation_cell in implementation_contracts and implementation_contracts[implementation_cell] != implementation:
                 raise ValueError("backend implementation contract changed between repetitions")
             implementation_contracts[implementation_cell] = implementation
-            # One backend, one acknowledgement tier: a series never joins points of two tiers.
-            if tiers.setdefault(backend, job.get("durability_tier")) != job.get("durability_tier"):
+            # One backend, one acknowledgement tier: a series never joins points of two
+            # tiers. A pure-read cell is tier-independent and joins no tier.
+            if (job.get("read_tier_independent") is not True
+                    and tiers.setdefault(backend, job.get("durability_tier")) != job.get("durability_tier")):
                 raise ValueError(f"{backend}: durability tier changes within one dataset; "
                                  "plot each tier from its own comparison document")
             contract = {name: value for name, value in job.items()
@@ -344,7 +376,9 @@ def case_identity(case):
     if not isinstance(source, dict):
         source = {}
     return {"case_id": case["case_id"], "backend": comparison_backend(job),
-            "runtime_backend": job["backend"], "durability_tier": job.get("durability_tier"),
+            "runtime_backend": job["backend"],
+            "durability_tier": ("read-path-tier-independent" if job.get("read_tier_independent") is True
+                                else job.get("durability_tier")),
             "ack_contract": ack_contract.selected(job["backend"], job.get("ack_contract", "synced")),
             "requested_nvmeof_route": job.get("nvmeof_route"),
             "requested_nvmeof_target": job.get("nvmeof_target"),

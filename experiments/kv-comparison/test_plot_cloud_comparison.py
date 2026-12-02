@@ -638,6 +638,60 @@ class DuplicateIdentityIntegrity(unittest.TestCase):
             dataset([valid])
 
 
+class TimedMeasurementIntegrity(unittest.TestCase):
+    """A duration-bound cell has no planned call count; its ceiling is not a target."""
+
+    @staticmethod
+    def timed(seconds=10.0, end="duration", ceiling=1_000_000, elapsed=None):
+        item = case()
+        metrics = item["metrics"]
+        successful = metrics["success_calls"]
+        observed = seconds if elapsed is None else elapsed
+        item["job"]["measurement_operations"] = ceiling
+        metrics.update(planned_measurement_calls=None, measurement_seconds=seconds,
+                       measurement_end=end, measurement_operation_ceiling=ceiling,
+                       elapsed_seconds=observed,
+                       success_calls_per_second=successful / observed,
+                       success_logical_keys_per_second=successful / observed,
+                       success_value_mib_per_second=successful * 64 / 1024**2 / observed)
+        return item
+
+    def test_completed_duration_bound_cell_is_accepted(self):
+        data = dataset([self.timed()])
+        self.assertEqual(len(data.cases), 1)
+
+    def test_timed_cell_that_ended_on_its_ceiling_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "wall-clock measurement evidence"):
+            dataset([self.timed(end="count")])
+        with self.assertRaisesRegex(ValueError, "wall-clock measurement evidence"):
+            dataset([self.timed(end=None)])
+
+    def test_timed_cell_shorter_than_its_bound_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+            dataset([self.timed(seconds=20.0, elapsed=10.0)])
+
+    def test_timed_offered_calls_cannot_exceed_the_job_ceiling(self):
+        item = self.timed()
+        item["metrics"]["measurement_operation_ceiling"] = 5
+        with self.assertRaisesRegex(ValueError, "job ceiling"):
+            dataset([item])
+
+
+class TierIndependentReads(unittest.TestCase):
+    def test_read_cell_joins_no_tier_and_is_labelled_independent(self):
+        read = case("tidehunter_nvme_rdma")
+        read["job"].update(durability_tier="native", read_tier_independent=True,
+                           mix={"read": 100, "put": 0, "delete": 0, "missing_read": 0,
+                                "get_many": 0, "put_batch": 0})
+        write = case("tidehunter_nvme_rdma")
+        write["case_id"] = write["job"]["case_id"] = "tidehunter_nvme_rdma-write-concurrent-r0"
+        write["job"].update(durability_tier="synchronous", cohort="primary_rf1",
+                            profile="write-concurrent", value_size=8192,
+                            mix={"read": 0, "put": 100, "delete": 0, "missing_read": 0,
+                                 "get_many": 0, "put_batch": 0})
+        data = dataset([read, write])
+        self.assertEqual(len(data.cases), 2)
+
 class NvmeTcpEvidenceReporting(unittest.TestCase):
     def test_live_route_is_distinct_from_sealed_and_evidence_preserved(self):
         live = case("tidehunter_nvme_tcp")

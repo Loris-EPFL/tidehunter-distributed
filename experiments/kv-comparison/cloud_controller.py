@@ -66,6 +66,9 @@ TAGS = {"Project": "TideHunter", "ManagedBy": "sharded-wal-benchmark",
         "Repository": "Loris-EPFL/tidehunter-distributed", "Campaign": "kv-comparison",
         "BenchmarkBranch": "bench/aws-efa", "SourceBranch": "feat/cloud-kv-comparison"}
 RAW_FILES = ("manifest.json", "summary.json", "samples.csv", "metrics.prom")
+# Result-internal evidence that the runner writes only for some jobs. Each is
+# bound when present, so an edited diagnostic or CPU trace fails admission.
+RAW_OPTIONAL_FILES = ("read-diagnostics.json", "thread-cpu.json", "block-sizes.json")
 MAX_AMBIGUOUS_REPLAYS = 2
 # The real helper (floors_ssd_write.c) opens the scratch fd right after exec and
 # before it creates its log; it writes the log only at exit. Exec plus open take
@@ -477,7 +480,7 @@ def fio_read_command(binary, target, fio, region_bytes, *, runtime_seconds=10):
     qualification proves it, while the guest fio package ships no libaio engine.
     """
     if (fio.get("location") not in ("local_file", "nvmeof_namespace")
-            or fio.get("block_bytes") not in (4096, 65536) or fio.get("queue_depth") not in (1, 16)
+            or fio.get("block_bytes") not in (4096, 8192, 65536) or fio.get("queue_depth") not in (1, 16)
             or fio.get("runtime_seconds") != runtime_seconds or fio.get("direct") is not True
             or fio.get("pattern") != "randread" or type(region_bytes) is not int or region_bytes < fio["block_bytes"]):
         raise ValueError("invalid reviewed fio dimensions")
@@ -485,7 +488,8 @@ def fio_read_command(binary, target, fio, region_bytes, *, runtime_seconds=10):
             "--readonly", "--direct=1", "--rw=randread", "--ioengine=io_uring",
             "--filename=" + str(target), "--bs=" + str(fio["block_bytes"]),
             "--iodepth=" + str(fio["queue_depth"]), "--time_based=1",
-            "--runtime=" + str(runtime_seconds), "--size=" + str(region_bytes), "--thread=1"]
+            "--runtime=" + str(runtime_seconds), "--size=" + str(region_bytes), "--thread=1",
+            "--percentile_list=50:90:99:99.9"]
 
 
 def run_readonly_fio(argv, device, inode, timeout):
@@ -616,6 +620,34 @@ def run_write_fio(argv, identity, scratch_root, case_root, timeout):
             raise InfrastructureError("write helper process cleanup unconfirmed: " + repr(exc)) from exc
 
 
+FIO_BUCKET_LIMIT = 32
+
+
+def fio_buckets(bins):
+    """Bounded latency histogram rows from fio: [low_ns, high_ns, calls]."""
+    if bins is None:
+        return []
+    if not isinstance(bins, list) or len(bins) > 4096:
+        raise ValueError("invalid fio latency histogram")
+    rows = []
+    for row in bins:
+        if (not isinstance(row, list) or len(row) not in (2, 3)
+                or any(type(value) is not int or value < 0 for value in row)):
+            raise ValueError("invalid fio latency bucket")
+        if len(row) == 2:
+            low, high = row
+        else:
+            low, high, calls = row
+            if not 0 < calls <= 2**63 - 1:
+                raise ValueError("invalid fio latency bucket count")
+        if high < low:
+            raise ValueError("invalid fio latency bucket interval")
+        rows.append([low, high] if len(row) == 2 else [low, high, calls])
+        if len(rows) == FIO_BUCKET_LIMIT:
+            break
+    return rows
+
+
 def fio_result_from_raw(job, raw_path, *, device_identity, namespace_uuid, region_bytes,
                         opened_read_only, actual_direct, quiescent, target_buffered_io):
     """Bind a single fio job to its raw JSON and the observed open policy."""
@@ -625,7 +657,17 @@ def fio_result_from_raw(job, raw_path, *, device_identity, namespace_uuid, regio
         raise ValueError("fio must report exactly one job")
     result = document["jobs"][0]
     read = result["read"]
-    percentiles = read["clat_ns"]["percentile"]
+    clat = read["clat_ns"]
+    percentiles = clat.get("percentile", {}) if isinstance(clat.get("percentile"), dict) else {}
+    # New floor evidence requires all five latencies; archived raw output may
+    # lack any of them, and a missing optional percentile is not recorded.
+    latency = {}
+    for destination, key in (("p50", "50.000000"), ("p90", "90.000000"),
+                             ("p99", "99.000000"), ("p999", "99.900000")):
+        if key in percentiles:
+            latency[destination] = percentiles[key]
+    if "mean" in clat:
+        latency["mean"] = clat["mean"]
     depth = job["fio"]["queue_depth"]
     level = result.get("iodepth_level", {}).get(str(depth))
     effective = depth if type(level) in (int, float) and math.isfinite(level) and 90 <= level <= 100 else None
@@ -640,13 +682,11 @@ def fio_result_from_raw(job, raw_path, *, device_identity, namespace_uuid, regio
         "quiescent": quiescent, "target_buffered_io": target_buffered_io, "region_bytes": region_bytes,
         "elapsed_seconds": elapsed, "read_ios": read["total_ios"], "read_bytes": read["io_bytes"],
         "write_ios": result["write"]["total_ios"], "errors": result["error"],
-        "latency_ns": {"p50": percentiles["50.000000"], "p99": percentiles["99.000000"],
-                       "p999": percentiles["99.900000"]},
+        "latency_ns": latency,
+        "latency_buckets": fio_buckets(clat.get("bins")),
         "fio_sha256": hashlib.sha256(raw).hexdigest(), "raw_fio_path": Path(raw_path).name,
     }
     analyze._validate_focused_artifact("fio_result", evidence, job, {})
-    if analyze._verify_fio_raw(raw, evidence)[0] is not True:
-        raise ValueError("fio raw output lacks required observations")
     return evidence
 
 
@@ -1766,6 +1806,281 @@ def snapshot(config, name=None, *, drop=False, completed=False):
     return result
 
 
+# The native twin carries its local-SSD floors (`FLOOR_TWIN_CELLS_V1`).
+FLOOR_CAMPAIGN_MODES = ("focused", "standard-with-live-nvmeof", cloud_campaign.NATIVE_TWIN_MODE)
+MAX_CGROUP_PIDS = 64
+MAX_NIC_INTERFACES = 4
+MAX_STATUS_BYTES = 64 * 1024
+
+
+def context_switch_snapshot(processes, *, cgroup_root=Path("/sys/fs/cgroup"), proc_root=Path("/proc")):
+    """Cumulative scheduler switches of each owned cgroup's current processes.
+
+    Every thread's counters are summed from `/proc/<pid>/status` for the pids
+    present in the owned cgroup at the boundary. The sum is an interval delta only
+    when both boundaries hold the same pid set; it is never a per-call cost alone.
+    """
+    if not isinstance(processes, list) or len(processes) > resource_accounting.MAX_PROCESSES:
+        raise ValueError("owned process selection exceeds bound")
+    root = Path(cgroup_root).resolve()
+    rows = []
+    for process in processes:
+        role, group = process.get("role"), process.get("cgroup")
+        row = {"process_role": role, "cgroup": group, "available": False}
+        rows.append(row)
+        try:
+            if (not isinstance(role, str) or not resource_accounting.TOKEN.fullmatch(role)
+                    or not isinstance(group, str) or not group.startswith("/") or group == "/"
+                    or ".." in group.split("/") or str(Path(group)) != group):
+                raise ValueError("invalid owned process selection")
+            directory = root / group.lstrip("/")
+            if not directory.resolve().is_relative_to(root):
+                raise ValueError("owned cgroup escapes the accounting root")
+            pids = []
+            for token in (directory / "cgroup.procs").read_text().split():
+                if not token.isdecimal():
+                    raise ValueError("invalid cgroup process id")
+                pids.append(int(token))
+                if len(pids) > MAX_CGROUP_PIDS:
+                    raise ValueError("owned cgroup exceeds its process bound")
+            if not pids:
+                raise ValueError("owned cgroup has no process")
+            voluntary = nonvoluntary = 0
+            details = []
+            for pid in sorted(pids):
+                text = (proc_root / str(pid) / "status").read_text()
+                if len(text) > MAX_STATUS_BYTES:
+                    raise ValueError("process status exceeds its bound")
+                values = {}
+                for line in text.splitlines():
+                    key, _, value = line.partition(":")
+                    if key in ("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"):
+                        if key in values or not value.strip().isdecimal():
+                            raise ValueError("invalid context switch counter")
+                        values[key] = int(value.strip())
+                if len(values) != 2:
+                    raise ValueError("context switch counters are missing")
+                voluntary += values["voluntary_ctxt_switches"]
+                nonvoluntary += values["nonvoluntary_ctxt_switches"]
+                details.append({"pid": pid,
+                                "voluntary_ctxt_switches": values["voluntary_ctxt_switches"],
+                                "nonvoluntary_ctxt_switches": values["nonvoluntary_ctxt_switches"]})
+            row.update(available=True, pids=sorted(pids), voluntary=voluntary,
+                       nonvoluntary=nonvoluntary, processes=details)
+        except (OSError, ValueError) as error:
+            row["reason"] = (type(error).__name__ + ": " + str(error))[:300]
+    return {"schema_version": 1,
+            "scope": "sum over the threads present in each owned cgroup at the boundary; not per call",
+            "processes": rows}
+
+
+def context_switch_delta(before, after):
+    """Per-role interval switches; admitted only when the cgroup and pid set match."""
+    if (not isinstance(before, dict) or not isinstance(after, dict)
+            or before.get("schema_version") != 1 or after.get("schema_version") != 1):
+        raise ValueError("invalid context switch frames")
+    def by_role(frame):
+        result = {}
+        for row in frame.get("processes", []):
+            role = row.get("process_role")
+            if role in result:
+                raise ValueError("duplicate owned process role")
+            result[role] = row
+        return result
+    first, last = by_role(before), by_role(after)
+    if set(first) != set(last):
+        raise ValueError("owned process roles changed during measurement")
+    rows = []
+    for role in sorted(first):
+        start, end = first[role], last[role]
+        row = {"process_role": role, "cgroup": start.get("cgroup"), "available": False}
+        rows.append(row)
+        if not start.get("available") or not end.get("available"):
+            row["reason"] = "context switch counters unavailable at a boundary"
+            continue
+        if start.get("cgroup") != end.get("cgroup") or start.get("pids") != end.get("pids"):
+            row["reason"] = "owned process pids changed during measurement"
+            continue
+        if end["voluntary"] < start["voluntary"] or end["nonvoluntary"] < start["nonvoluntary"]:
+            row["reason"] = "context switch counter reset"
+            continue
+        row.update(available=True, voluntary=end["voluntary"] - start["voluntary"],
+                   nonvoluntary=end["nonvoluntary"] - start["nonvoluntary"],
+                   pids=start["pids"])
+    return {"schema_version": 1, "processes": rows}
+
+
+def live_data_address_field(config, *, transport, live=True):
+    """The fleet address field a live data plane binds.
+
+    The GCP RDMA fabric binds each host's `rdma_address`; NVMe/TCP and any
+    non-GCP platform bind `address`. Live preparation, owner target setup and the
+    NIC snapshot share this one rule, so a captured interface is always the one
+    the workload uses.
+    """
+    if platform_module(config) and transport == "rdma" and live:
+        return "rdma_address"
+    return "address"
+
+
+def nic_counter_snapshot(index, config, job=None):
+    """netdev byte and packet counters of the interfaces that carry the data plane.
+
+    A live NVMe-oF RDMA cell's traffic uses each host's `rdma_address`, not its
+    management `address` (the same field the live preparation binds), so that
+    interface is the one captured. Each peer route is resolved once; counters are
+    device-wide, so the interval delta is not per-call attribution.
+    """
+    fleet = config.get("fleet")
+    if not isinstance(fleet, dict) or not isinstance(fleet.get("nodes"), list):
+        raise ValueError("fleet identity required for NIC counters")
+    field = live_data_address_field(
+        config,
+        transport="rdma" if (job or {}).get("backend") == "tidehunter_nvme_rdma" else None,
+        live=bool(job and job.get("nvmeof_route") == "live"))
+    def address(host):
+        value = host.get(field)
+        if not isinstance(value, str) or not value:
+            raise ValueError("admitted host lacks its data address " + field)
+        return value
+    addresses = {address(fleet["coordinator"]), *(address(node) for node in fleet["nodes"])}
+    own = address(fleet["coordinator"]) if index == -1 else next(
+        (address(node) for node in fleet["nodes"] if node.get("index") == index), None)
+    if own is None or own not in addresses:
+        raise ValueError("host index is outside the admitted fleet")
+    peers = sorted(addresses - {own})
+    names = {}
+    for peer in peers:
+        rows = json.loads(command(["ip", "-j", "route", "get", peer], timeout=10))
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise ValueError("one route per admitted data peer is required")
+        name = rows[0].get("dev")
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+                or name == "lo" or rows[0].get("type", "unicast") != "unicast"):
+            raise ValueError("invalid admitted data interface")
+        names.setdefault(name, []).append(peer)
+        if len(names) > MAX_NIC_INTERFACES:
+            raise ValueError("admitted data interfaces exceed their bound")
+    result = {"schema_version": 1, "address_field": field, "interfaces": [],
+              "scope": "device-wide netdev counters of the admitted data interfaces; not per call"}
+    for name in sorted(names):
+        base = Path("/sys/class/net") / name / "statistics"
+        identity = [base.resolve().stat().st_dev, base.resolve().stat().st_ino]
+        fields = {}
+        for field in ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets"):
+            text = (base / field).read_text().strip()
+            if not text.isdecimal():
+                raise ValueError("invalid netdev counter")
+            fields[field] = int(text)
+        result["interfaces"].append({"name": name, "sysfs_path": str(base),
+                                     "identity": identity, "peers": sorted(names[name]),
+                                     **fields})
+    result["available"] = True
+    return result
+
+
+def nic_counter_delta(before, after):
+    """Per-interface interval counters; only identity-matched interfaces are admitted."""
+    if (not isinstance(before, dict) or not isinstance(after, dict)
+            or before.get("available") is not True or after.get("available") is not True):
+        raise ValueError("netdev counters unavailable at a boundary")
+    def by_name(frame):
+        result = {}
+        for row in frame.get("interfaces", []):
+            name = row.get("name")
+            if name in result:
+                raise ValueError("duplicate data interface")
+            result[name] = row
+        return result
+    first, last = by_name(before), by_name(after)
+    if set(first) != set(last):
+        raise ValueError("data interfaces changed during measurement")
+    rows = []
+    for name in sorted(first):
+        start, end = first[name], last[name]
+        row = {"interface": name, "peers": start.get("peers"), "available": False}
+        rows.append(row)
+        if start.get("identity") != end.get("identity") or start.get("sysfs_path") != end.get("sysfs_path"):
+            row["reason"] = "data interface identity changed"
+            continue
+        if any(end[field] < start[field] for field in ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets")):
+            row["reason"] = "netdev counter reset"
+            continue
+        row.update(available=True,
+                   tx_bytes=end["tx_bytes"] - start["tx_bytes"],
+                   rx_bytes=end["rx_bytes"] - start["rx_bytes"],
+                   tx_packets=end["tx_packets"] - start["tx_packets"],
+                   rx_packets=end["rx_packets"] - start["rx_packets"])
+    return {"schema_version": 1, "interfaces": rows}
+
+
+def project_rdma_delta(compared):
+    """Keep admitted PMA deltas; provider-specific raw values stay counted only."""
+    if not isinstance(compared, dict) or not isinstance(compared.get("ports"), list):
+        raise ValueError("invalid RDMA comparison")
+    ports = []
+    for port in compared["ports"]:
+        fields, unavailable = {}, 0
+        for group, entries in (port.get("fields") or {}).items():
+            if not isinstance(entries, dict):
+                raise ValueError("invalid RDMA counter group")
+            for name, entry in entries.items():
+                if entry.get("available") is True and type(entry.get("delta")) is int:
+                    fields[name] = {"family": group, "unit": entry.get("unit"), "delta": entry["delta"]}
+                else:
+                    unavailable += 1
+        row = {"device": port.get("device"), "port": port.get("port"),
+               "available": port.get("available") is True, "fields": fields,
+               "unavailable_fields": unavailable}
+        if port.get("reason"):
+            row["reason"] = port["reason"]
+        if port.get("identity"):
+            row["identity"] = port["identity"]
+        ports.append(row)
+    return {"schema_version": 1, "ports": ports,
+            "truncated": compared.get("truncated", False),
+            "scope": "host device/port-wide PMA deltas; provider-specific fields stay raw and uninterpreted"}
+
+
+def measurement_counter_deltas(directory, before, after):
+    """Device and scheduler counter deltas over the measured interval.
+
+    Computed after both gate snapshots, bound by digest and kept separate from the
+    API timer. Every counter is device- or cgroup-wide, never a per-call cost.
+    """
+    if not isinstance(before, list) or not isinstance(after, list) or len(before) != len(after):
+        raise ValueError("matching measurement snapshots required")
+    rows = []
+    for position, (first, last) in enumerate(zip(before, after)):
+        identity = lambda frame: (frame or {}).get("nvme", {}).get("host_identity", {}).get("boot_id")
+        boot = identity(first)
+        if boot != identity(last):
+            raise ValueError("host boot identity changed during measurement")
+        row = {"host_index": position - 1, "boot_id": boot, "available": True}
+        rows.append(row)
+        if not isinstance(boot, str) or not boot:
+            # A frame without a boot identity cannot bind an interval delta; it
+            # is recorded as unavailable instead of manufacturing one.
+            row.update(available=False, reason="host boot identity unavailable")
+            continue
+        for name, compare in (("rdma", lambda a, b: project_rdma_delta(rdma_diagnostics.compare(a, b))),
+                              ("nic", lambda a, b: nic_counter_delta(a, b)),
+                              ("context_switches", lambda a, b: context_switch_delta(a, b))):
+            try:
+                row[name] = compare(first[name + "_diagnostics"] if name == "rdma" else first[name],
+                                    last[name + "_diagnostics"] if name == "rdma" else last[name])
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                row[name] = {"available": False,
+                             "reason": (type(error).__name__ + ": " + str(error))[:300]}
+        row["available"] = True
+    value = {"schema_version": 1,
+             "scope": "measurement.ready to measurement.complete; device-wide RDMA and netdev counters plus per-cgroup context-switch sums; never per-call attribution on their own",
+             "hosts": rows}
+    path = directory / "measurement-counter-deltas.json"
+    dump(path, value)
+    return {"path": path.name, "sha256": digest(path), "observed": value}
+
+
 def host_cpu_interval(before, after, *, solo=False):
     """Host-wide CPU, including kernel workers, not a cgroup or target attribution."""
     if ((not admitted_host_count(len(before)) and not (solo and len(before) == 1))
@@ -1885,7 +2200,7 @@ def live_nvme_preparation(config, case, transport):
                        cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS)
     if type(requests) is not int or not 1 <= requests <= 1024:
         raise SafetyError("live_max_inflight_requests must be an integer in 1..1024")
-    field = "rdma_address" if platform_module(config) and transport == "rdma" else "address"
+    field = live_data_address_field(config, transport=transport)
     # Owner-host pool bases: one database per owner, so owner `p` serves
     # service/port_id + 2p and commissions on the next value (kv-research
     # `owner_target_pool`). Archive binaries also take explicit commissioning
@@ -1982,7 +2297,10 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             "max_admitted_batches": 1_000_000,
             "coordinator_cache_bytes": job["coordinator_cache_bytes"],
             "owner_wal_member_read": "async",
-            "polling": polling, "owner_wal_geometry": job.get("owner_wal_geometry", "research")}
+            "polling": polling, "owner_wal_geometry": job.get("owner_wal_geometry", "research"),
+            # PM QoS zero-latency request (L2): coordinator remote.yaml and every
+            # owner launch file carry the same planned flag.
+            "cpu_dma_latency": job.get("cpu_dma_latency", False)}
     if "owner_wal_file_bytes" in job:
         prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
     limits = job.get("batch_limits")
@@ -2787,13 +3105,15 @@ def guest_operation(config, request, clients, *, local_mode=None):
         return observer.start_host(spec, index) if action == "monitor_start" else observer.stop_host(spec, index)
     if action in ("net_floor_serve", "net_floor_run", "net_floor_collect"):
         job = request.get("job")
-        expected_index = 0 if action != "net_floor_run" else -1
-        if (local_mode is not None or index != expected_index or config["spec"].get("mode") != "focused"
+        peer = job["net"].get("peer_index", 0) if isinstance(job, dict) and isinstance(job.get("net"), dict) else 0
+        expected_index = peer if action != "net_floor_run" else -1
+        if (local_mode is not None or index != expected_index
+                or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
                 or not isinstance(job, dict) or job.get("case_kind") != "net_floor"
                 or request.get("quiescent") is not True or job.get("case_id") != request.get("case_id")
                 or set(request) != {"index", "action", "case_id", "job", "quiescent", "timeout"}):
-            raise SafetyError("network floor requires owned quiescent focused hosts")
-        cloud_campaign.validate_focused_job(job)
+            raise SafetyError("network floor requires owned quiescent hosts")
+        cloud_campaign.validate_floor_job(job)
         duration = request["timeout"]
         if type(duration) is not int or not 1 <= duration <= 600:
             raise SafetyError("invalid network floor deadline")
@@ -2802,7 +3122,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         net = job["net"]
         field = "rdma_address" if net["interface"] == "rdma0" else "address"
         client_address = config["fleet"]["coordinator"][field]
-        server_address = config["fleet"]["nodes"][0][field]
+        server_address = config["fleet"]["nodes"][peer][field]
         base = guarded(root / "floors", root)
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory = guarded(base / (job["case_id"] + ("-client" if action == "net_floor_run" else "-server")), base)
@@ -2925,12 +3245,13 @@ def guest_operation(config, request, clients, *, local_mode=None):
         host = spec.get("host", "owner0")
         expected_index = {"client": -1, "owner0": 0}.get(host) if isinstance(host, str) else None
         if (local_mode is not None or expected_index is None
-                or index != expected_index or config["spec"].get("mode") != "focused"
+                or index != expected_index
+                or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
                 or not isinstance(job, dict) or job.get("case_kind") != action
                 or request.get("quiescent") is not True or job.get("case_id") != request.get("case_id")
                 or set(request) != {"index", "action", "case_id", "job", "quiescent", "timeout"}):
-            raise SafetyError("SSD write floor requires an owned quiescent focused host")
-        cloud_campaign.validate_focused_job(job)
+            raise SafetyError("SSD write floor requires an owned quiescent host")
+        cloud_campaign.validate_floor_job(job)
         duration = request["timeout"]
         if type(duration) is not int or not 15 <= duration <= 600:
             raise SafetyError("invalid SSD write floor deadline")
@@ -2991,12 +3312,12 @@ def guest_operation(config, request, clients, *, local_mode=None):
         ssd = job.get("ssd", {}) if isinstance(job, dict) else {}
         expected_index = {"client": -1, "owner0": 0}.get(ssd.get("host", "owner0"))
         if (local_mode is not None or expected_index is None or index != expected_index
-                or config["spec"].get("mode") != "focused"
+                or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
                 or not isinstance(job, dict) or job.get("case_kind") != "ssd_floor"
                 or request.get("quiescent") is not True or job.get("case_id") != request.get("case_id")
                 or set(request) != {"index", "action", "case_id", "job", "quiescent", "timeout"}):
-            raise SafetyError("SSD floor requires an owned quiescent focused host")
-        cloud_campaign.validate_focused_job(job)
+            raise SafetyError("SSD floor requires an owned quiescent host")
+        cloud_campaign.validate_floor_job(job)
         duration = request["timeout"]
         if type(duration) is not int or not 15 <= duration <= 600:
             raise SafetyError("invalid SSD floor deadline")
@@ -3046,12 +3367,13 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 raise InfrastructureError("SSD floor cleanup unconfirmed: " + repr(exc)) from exc
     if action == "fio_scratch":
         job = request.get("job")
-        if (local_mode is not None or index != 0 or config["spec"].get("mode") != "focused"
+        if (local_mode is not None or index != 0
+                or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
                 or not isinstance(job, dict) or job.get("case_kind") != "fio_floor"
                 or job.get("fio", {}).get("location") != "local_file"
                 or request.get("quiescent") is not True):
-            raise SafetyError("fio scratch requires an owned quiescent focused owner")
-        cloud_campaign.validate_focused_job(job)
+            raise SafetyError("fio scratch requires an owned quiescent owner")
+        cloud_campaign.validate_floor_job(job)
         if job["case_id"] != request.get("case_id"):
             raise SafetyError("fio scratch case identity differs")
         duration = request.get("timeout")
@@ -3134,6 +3456,13 @@ def guest_operation(config, request, clients, *, local_mode=None):
             for missing in accounting["missing"]:
                 observed["resource_accounting"]["processes"].append({
                     "process_role": missing["role"], "available": False, "reason": missing["reason"][:300]})
+            observed["context_switches"] = context_switch_snapshot(accounting["processes"])
+            try:
+                observed["nic"] = nic_counter_snapshot(index, config, resource_job)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+                    subprocess.SubprocessError) as exc:
+                observed["nic"] = {"schema_version": 1, "available": False,
+                                   "reason": (type(exc).__name__ + ": " + str(exc))[:300]}
             observed["rdma_diagnostics"] = rdma_diagnostics.capture()
         if resource_job is not None and resource_job.get("backend") == "tikv":
             since = request.get("tikv_diagnostic_since")
@@ -3536,6 +3865,76 @@ def guest_operation(config, request, clients, *, local_mode=None):
             result["case_device"] = owner_case_device_snapshot(capsule_root, index)
         return result
     raise SafetyError("unsupported guest action")
+
+
+def admit_measurement_bound(admitted, manifest, observed_counts, phase_windows):
+    """Admit the wall-clock bound of one duration-bound completed measurement.
+
+    A duration-bound cell has no planned call count: its measurement_operations
+    is only the safety ceiling above the window, so its planned measurement rows
+    are the rows it observed. `measurement_row_accounting` admits the evidence in
+    their place: drained raw rows, an exit at the wall-clock bound instead of the
+    ceiling, and at least the planned exposure. An ended-on-ceiling or short run
+    raises ValueError, so the terminal admission refuses it.
+    """
+    window = phase_windows.get("measurement")
+    if window is None:
+        raise ValueError("duration-bound measurement has no raw rows")
+    planned, rows_complete, bound = cloud_campaign.measurement_row_accounting(
+        admitted, manifest, observed_counts["measurement"], window["elapsed_ns"] / 1e9)
+    if planned is not None or rows_complete is not True:
+        raise ValueError("duration-bound measurement accounting reported a count bound")
+    return {**bound, "elapsed_ns": window["elapsed_ns"],
+            "measurement_rows": observed_counts["measurement"],
+            "scope": "raw measurement rows, min scheduled_ns to max completed_ns"}
+
+
+def terminal_block_sizes(receipt, directory):
+    """The admitted fleet block-size artifact, re-hashed against its receipt."""
+    binding = receipt.get("artifacts_sha256", {}).get("block-sizes.json")
+    if binding is None:
+        return None
+    path = Path(directory) / "result" / "block-sizes.json"
+    if digest(path) != binding:
+        raise SafetyError("block-size artifact changed after admission")
+    return json.loads(path.read_text())
+
+
+def fleet_block_sizes(config, clients):
+    """Fetch the once-per-fleet block-size artifact; None when the fleet has none."""
+    if "objects" not in clients:
+        return None
+    key = config["prefix"] + "/block-sizes.json"
+    try:
+        artifact = read_json(clients, config, key, limit=256 * 1024)
+    except Exception as exc:
+        # Optional evidence: a fleet without the readiness capture, or a local
+        # run without a bucket, proceeds without it.
+        if getattr(exc, "status", None) != 404 and not isinstance(exc, (KeyError, ValueError, OSError)):
+            raise
+        return None
+    if (not isinstance(artifact, dict) or artifact.get("schema_version") != 1
+            or artifact.get("scope") != "fleet_readiness" or not isinstance(artifact.get("hosts"), list)
+            or len(artifact["hosts"]) > 16):
+        raise ValueError("invalid fleet block-size artifact")
+    return artifact
+
+
+def write_block_sizes(config, directory, *, clients):
+    """Copy the fleet's once-per-fleet block-size artifact into one case result.
+
+    The capture itself happens once in the fleet readiness phase; the controller
+    only copies the bounded artifact so the case receipt binds a local file hash
+    with the same pattern as every other raw artifact.
+    """
+    result = Path(directory) / "result"
+    if (result / "block-sizes.json").is_file():
+        return
+    artifact = fleet_block_sizes(config, clients)
+    if artifact is None:
+        return
+    result.mkdir(parents=True, exist_ok=True)
+    (result / "block-sizes.json").write_text(json.dumps(artifact, sort_keys=True) + "\n")
 
 
 class Controller:
@@ -3979,7 +4378,11 @@ class Controller:
                 status=receipt["status"], timeout_seconds=min(2, self.remaining(export=True)),
                 read_tier_effective=receipt.get("read_tier_effective"),
                 cold_device_evidence=terminal_device_evidence(job, receipt),
-                spdk_target_io=receipt.get("spdk_target_io"), **observed)
+                spdk_target_io=receipt.get("spdk_target_io"),
+                capacity_step=receipt.get("capacity_step"),
+                block_sizes=terminal_block_sizes(receipt, directory),
+                measurement_counter_deltas=(receipt.get("measurement_counter_deltas")
+                                            or {}).get("observed"), **observed)
         self.observe("case_finish:" + job["case_id"], finish)
 
     def export_monitoring(self):
@@ -4416,7 +4819,7 @@ class Controller:
             request = {"action": action, "case_id": case, "timeout": timeout, **fields}
             if action == "nvme_owner_target_setup":
                 host = self.config["fleet"]["nodes"][index]
-                field = "rdma_address" if platform_module(self.config) and fields.get("transport") == "rdma" else "address"
+                field = live_data_address_field(self.config, transport=fields.get("transport"))
                 request["address"] = host[field]
                 if self.local_mode is not None:
                     request["base_port_id"] += index * 1000
@@ -4894,7 +5297,7 @@ class Controller:
         spans, failure = [], None
         self.select_monitoring(job, directory)
         try:
-            cloud_campaign.validate_focused_job(job)
+            cloud_campaign.validate_case_job(job)
             require_supported_nvme_route(job)
             self.guard()
             if self.active_nvme is not None:
@@ -4999,7 +5402,7 @@ class Controller:
         spans, failure = [], None
         self.select_monitoring(job, directory)
         try:
-            cloud_campaign.validate_focused_job(job)
+            cloud_campaign.validate_case_job(job)
             require_supported_nvme_route(job)
             self.guard()
             if self.active_nvme is not None:
@@ -5095,7 +5498,8 @@ class Controller:
                 servers = None
                 try:
                     server_started = True
-                    serve = self.request(0, {**request, "action": "net_floor_serve"}, case=job["case_id"], timeout=timeout)
+                    peer = job["net"].get("peer_index", 0)
+                    serve = self.request(peer, {**request, "action": "net_floor_serve"}, case=job["case_id"], timeout=timeout)
                     if "net_failed" in serve:
                         server_started = False
                         raise FioFailure(serve["net_failed"])
@@ -5106,7 +5510,7 @@ class Controller:
                     if server_started:
                         try:
                             deadline = self.cleanup_deadline()
-                            servers = self.request(0, {**request, "action": "net_floor_collect",
+                            servers = self.request(peer, {**request, "action": "net_floor_collect",
                                 "timeout": self.cleanup_timeout(deadline, 30)},
                                 case=job["case_id"], timeout=self.cleanup_timeout(deadline, 30), export=True)["servers"]
                         except Exception as exc:
@@ -5158,6 +5562,14 @@ class Controller:
             return fleet_tools.run_case(self, job, sys.modules[__name__])
         host_count = len(self.config["fleet"]["nodes"])
         owner_count = job.get("owner_count", host_count)
+        if (native_twin_fleet(self.config)
+                and job.get("case_kind") in cloud_campaign.FLOOR_CASE_KINDS):
+            # The twin has no owner hosts: a floor runs on the single native host
+            # and must not claim an owner partition.
+            if (host_count != 0 or job.get("backend") != "native"
+                    or "owner_count" in job or "owner_topology" in job):
+                raise ValueError("native twin floor must be a zero-owner native case")
+            return self.run_floor_case(job)
         if native_twin_fleet(self.config):
             # The twin has no owner hosts: its single native client runs on the
             # coordinator. No logical owner partition exists to address.
@@ -5183,10 +5595,10 @@ class Controller:
                 cloud_campaign.active_owner_count(job)
         if job.get("backend") in cloud_campaign.NVME_BACKENDS and job.get("nvmeof_route") != "live":
             raise ValueError("Tidehunter NVMe-oF cases require the leased live route")
-        if job.get("case_kind") in ("net_floor", "ssd_floor", "ssd_write_floor"):
-            return self.run_floor_case(job)
         if job.get("case_kind") == "fio_floor":
             return self.run_fio_case(job)
+        if job.get("case_kind") in cloud_campaign.FLOOR_CASE_KINDS:
+            return self.run_floor_case(job)
         directory = guarded(self.root / "cases" / job["case_id"], self.root)
         case_binary, binary_seal = resolve_case_binary(self.config, job)
         revision = binary_seal["revision"] if binary_seal is not None else self.config["source_revision"]
@@ -5288,7 +5700,7 @@ class Controller:
             require_supported_nvme_route(job)
             self.guard()
             if "case_kind" in job:
-                cloud_campaign.validate_focused_job(job)
+                cloud_campaign.validate_case_job(job)
             if job.get("nvmeof_route") == "live":
                 if self.local_mode is not None:
                     self.local_mode.admit_live_qualification(job)
@@ -5619,6 +6031,8 @@ class Controller:
                         dump(directory / "host-cpu-interval.json", host_cpu)
                         receipt["host_cpu_evidence"] = {"path": "host-cpu-interval.json",
                             "sha256": digest(directory / "host-cpu-interval.json"), "observed": host_cpu}
+                        receipt["measurement_counter_deltas"] = measurement_counter_deltas(
+                            directory, before, ended)
                         coverage = self.observe_resource_interval(job["case_id"], resources)
                         receipt["resource_evidence"] = {"path": "resource-interval.json",
                             "sha256": digest(directory / "resource-interval.json"), "observed": resources,
@@ -5702,14 +6116,26 @@ class Controller:
                 if manifest["status"] == "completed":
                     cloud_campaign.admit_redrain_arm(job, summary["backend"])
                 cloud_campaign.admit_replay_summary(admitted, summary)
+                capacity = cloud_campaign.admit_capacity_step(
+                    job, manifest, completed=manifest["status"] == "completed")
+                if capacity is not None:
+                    receipt["capacity_step"] = capacity
                 q0_ab = job.get("selection") == q0_campaign.SELECTION and job.get("arm") in q0_campaign.AB_ROLES
-                phase_windows = ({} if q0_ab or job.get("measurement_sizing", {}).get("minimum_phase_seconds") else None)
+                timed = bool((admitted.get("phases") or {}).get("measurement_seconds"))
+                phase_windows = ({} if q0_ab or job.get("measurement_sizing", {}).get("minimum_phase_seconds")
+                                 or (timed and manifest["status"] == "completed") else None)
                 observed_counts = campaign.verify_timing_result(
                     directory / "result", admitted, allow_partial=True, phase_windows=phase_windows)
                 if phase_windows is not None:
                     receipt["timing_windows_by_phase"] = phase_windows
                 receipt["validated_timing_rows_by_phase"] = observed_counts
                 receipt["planned_timing_rows_by_phase"] = campaign.planned_timing_rows(admitted)
+                if timed and manifest["status"] == "completed":
+                    # A duration-bound cell has no planned call count, so it
+                    # records its bound evidence and plans the rows it observed.
+                    receipt["measurement_bound"] = admit_measurement_bound(
+                        admitted, manifest, observed_counts, phase_windows)
+                    receipt["planned_timing_rows_by_phase"]["measurement"] = observed_counts["measurement"]
                 if job.get("case_kind") == "interference":
                     artifact = directory / "result" / "interference_result.json"
                     data = json.loads(artifact.read_text())
@@ -5722,7 +6148,13 @@ class Controller:
                     data = json.loads(artifact.read_text())
                     analyze._validate_focused_artifact("write_wait_metrics", data, job, receipt)
                     receipt["write_wait_metrics"] = {"path": "result/write_wait_metrics.json", "sha256": digest(artifact)}
-                receipt["artifacts_sha256"] = {name: digest(directory / "result" / name) for name in RAW_FILES}
+                write_block_sizes(self.config, directory, clients=self.clients)
+                receipt["artifacts_sha256"] = {name: digest(directory / "result" / name)
+                    for name in RAW_FILES if (directory / "result" / name).is_file()}
+                for name in RAW_OPTIONAL_FILES:
+                    path = directory / "result" / name
+                    if path.is_file():
+                        receipt["artifacts_sha256"][name] = digest(path)
                 receipt["core_manifest_status"] = manifest["status"]
                 receipt["core_summary_status"] = summary["status"]
                 eviction = cloud_campaign.admit_wal_eviction_evidence(
@@ -6082,6 +6514,10 @@ class Controller:
                         "trace standalone finalization failed: " + repr(exc)))
             receipt["artifacts_sha256"] = {name: digest(directory / "result" / name)
                 for name in RAW_FILES if (directory / "result" / name).is_file()}
+            for name in RAW_OPTIONAL_FILES:
+                path = directory / "result" / name
+                if path.is_file():
+                    receipt["artifacts_sha256"][name] = digest(path)
             if failure:
                 receipt["status"] = "not_started" if isinstance(failure, CampaignTimeLimit) and not started else "failed"
                 receipt.setdefault("error", type(failure).__name__ + ": " + str(failure))

@@ -653,6 +653,143 @@ class MailboxExec(host_exec.HostExecution):
                    timeout_seconds=timeout_seconds)
 
 
+BLOCK_SIZE_QUEUE_FIELDS = ("logical_block_size", "physical_block_size", "minimum_io_size",
+                           "optimal_io_size", "max_hw_sectors_kb")
+# Read-only capture of the real block sizes of one host's NVMe devices. Local
+# SSDs report transport "pcie"; an attached NVMe-oF namespace reports "rdma" or
+# "tcp". Partitions are skipped, so one line describes one namespace. The nvme
+# CLI is used only when the image already carries it; its LBA format lines are
+# optional evidence, never a requirement.
+BLOCK_SIZES_SCRIPT = r"""set -eu
+block_root=${TH_BLOCK_ROOT:-/sys/class/block}
+nvme_root=${TH_SYS_NVME:-/sys/class/nvme}
+for dev in "$block_root"/nvme*n*; do
+  [ -d "$dev/queue" ] || continue
+  name=${dev##*/}
+  case "$name" in *p[0-9]*) continue ;; esac
+  controller=${name%n*}
+  transport=unknown
+  if [ -r "$nvme_root/$controller/transport" ]; then
+    transport=$(cat "$nvme_root/$controller/transport")
+  fi
+  model=
+  if [ -r "$dev/device/model" ]; then model=$(cat "$dev/device/model"); fi
+  firmware=
+  if [ -r "$dev/device/firmware_rev" ]; then firmware=$(cat "$dev/device/firmware_rev"); fi
+  logical=$(cat "$dev/queue/logical_block_size")
+  physical=$(cat "$dev/queue/physical_block_size")
+  min_io=$(cat "$dev/queue/minimum_io_size")
+  opt_io=$(cat "$dev/queue/optimal_io_size")
+  max_hw=$(cat "$dev/queue/max_hw_sectors_kb")
+  printf 'device\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$name" "$transport" "$logical" "$physical" "$min_io" "$opt_io" "$max_hw" "$model" "$firmware"
+  if command -v nvme >/dev/null 2>&1; then
+    nvme id-ns -H "/dev/$name" 2>/dev/null | sed -n 's/^[[:space:]]*LBA Format.*/lba\t'"$name"'\t&/p' || true
+  fi
+done
+"""
+
+
+def _bounded_text(value, limit=160):
+    value = ' '.join(str(value).split())
+    return value[:limit]
+
+
+def parse_block_sizes(text, *, maximum_devices=64):
+    """Parse the capture script output into a bounded artifact.
+
+    The parser rejects a truncated or malformed line instead of inventing a
+    value; a device without readable queue attributes is omitted.
+    """
+    if not isinstance(text, str) or len(text.encode()) > 1024 * 1024:
+        raise ValueError('block-size capture output exceeds its bound')
+    devices, lba = [], {}
+    for line in text.splitlines():
+        fields = line.split('\t')
+        if fields[0] == 'device' and len(fields) == 10:
+            name, transport = fields[1], fields[2]
+            if not re.fullmatch(r'nvme[0-9]+n[0-9]+', name):
+                raise ValueError('invalid NVMe device name')
+            if transport not in ('pcie', 'rdma', 'tcp', 'unknown'):
+                raise ValueError('invalid NVMe transport')
+            values = {}
+            for key, raw in zip(BLOCK_SIZE_QUEUE_FIELDS, fields[3:8]):
+                if not re.fullmatch(r'[0-9]{1,20}', raw):
+                    raise ValueError('invalid block size attribute ' + key)
+                value = int(raw)
+                if value > 2**32:
+                    raise ValueError('block size attribute exceeds its bound')
+                values[key] = value
+            lba.pop(name, None)
+            devices.append({'name': name,
+                            'kind': 'local' if transport == 'pcie' else 'fabric',
+                            'transport': transport, **values,
+                            'model': _bounded_text(fields[8]) or None,
+                            'firmware_rev': _bounded_text(fields[9]) or None})
+        elif fields[0] == 'lba' and len(fields) == 3:
+            lba.setdefault(fields[1], []).append(_bounded_text(fields[2], 200))
+        elif line.strip():
+            raise ValueError('unrecognized block-size capture line')
+    if len(devices) > maximum_devices:
+        raise ValueError('block-size capture lists too many devices')
+    for device in devices:
+        formats = lba.get(device['name'])
+        device['lba_formats'] = formats[:16] if formats else None
+    return {'schema_version': 1, 'source': 'sysfs_read_only', 'devices': devices}
+
+
+def local_block_sizes():
+    """Capture this host's devices once; used by the local rehearsal."""
+    import subprocess
+    completed = subprocess.run(['/bin/sh', '-eu', '-c', BLOCK_SIZES_SCRIPT],
+                               capture_output=True, text=True, timeout=60, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError('local block-size capture failed: ' + _bounded_text(completed.stderr, 300))
+    return parse_block_sizes(completed.stdout)
+
+
+def capture_block_sizes(mailbox, fleet, output):
+    """Capture every host's block sizes once per fleet, before any cell runs."""
+    if not isinstance(fleet, (list, tuple)) or not fleet:
+        raise ValueError('block-size capture requires the admitted fleet')
+    hosts = []
+    for host in sorted(fleet, key=lambda item: item['index']):
+        operation = 'block-sizes-' + str(host['index'])
+        if hasattr(mailbox, 'finish'):
+            reference = mailbox.submit(host['name'], BLOCK_SIZES_SCRIPT,
+                                       operation_id=operation, timeout_seconds=120)
+            exit_code, stdout, stderr = mailbox.finish(host['name'], reference)
+        else:
+            reference = mailbox.submit(host['index'], ['/bin/sh', '-c', BLOCK_SIZES_SCRIPT],
+                                       operation_id=operation, timeout_seconds=120)
+            receipt = mailbox.wait(reference, timeout_seconds=120)
+            exit_code = receipt['exit_code']
+            stdout, stderr = receipt['stdout'], receipt['stderr']
+        role = 'coordinator' if host['index'] == 0 else 'owner-' + str(host['index'] - 1)
+        row = {'name': host['name'], 'index': host['index'], 'role': role}
+        if exit_code != 0:
+            row.update({'available': False,
+                        'reason': _bounded_text(stderr, 300) or 'capture exit ' + str(exit_code)})
+        else:
+            row.update({'available': True, **parse_block_sizes(stdout)})
+        hosts.append(row)
+    artifact = {
+        'schema_version': 1, 'scope': 'fleet_readiness', 'hosts': hosts,
+        'limitations': [
+            'campaign NVMe-oF namespaces are created per case after readiness and '
+            'are not in this artifact',
+            'kernel NVMe-oF RDMA read latency is measured from Tidehunter read_io / '
+            'read_io_inline stage counters (submit to CQE) in every read cell, and '
+            'from the per-flight trace in the two diagnostic cells']}
+    raw = json.dumps(artifact, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    if len(raw) > 256 * 1024:
+        raise ValueError('block-size artifact exceeds its bound')
+    path = Path(output) / 'block-sizes.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    return artifact
+
+
 def publish(store, config, state, package_dir, revision, spec, fleet, *, guest_roots=None):
     """Stage the sealed package and the runtime the guests' bootstrap waits for.
 

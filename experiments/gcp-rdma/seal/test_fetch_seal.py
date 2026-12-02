@@ -25,7 +25,10 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def make_seal(root, engine):
+ALL_CAMPAIGNS = ('five-owner', 'perf', 'native-twin')
+
+
+def make_seal(root, engine, campaigns=ALL_CAMPAIGNS):
     """Minimal seal tree that satisfies every digest binding."""
     package = root / 'package'
     (package / 'runtime').mkdir(parents=True)
@@ -66,14 +69,14 @@ def make_seal(root, engine):
     (root / 'fabric/lib').mkdir(parents=True)
     (root / 'fabric/lib/libfabric.so.1.32.0').write_bytes(b'fabric')
     (root / 'fabric/lib/libfabric.so.1').symlink_to('libfabric.so.1.32.0')
-    campaigns = {}
-    for name in ('five-owner', 'perf', 'native-twin'):
+    sealed = {}
+    for name in campaigns:
         spec = {'suite': 'kv', 'name': name}
         write(root / 'campaigns' / name / 'package-root/spec.json', spec)
         ids = [name + '-one', name + '-two']
         plan = {'matrix_sha256': sha((name + '-matrix').encode()), 'ids': ids}
         write(root / ('dry-run-' + name + '.json'), plan)
-        campaigns[name] = {
+        sealed[name] = {
             'cell_count': len(ids),
             'matrix_sha256': plan['matrix_sha256'],
             'spec_sha256': fetch_seal.canonical(spec),
@@ -101,9 +104,9 @@ def make_seal(root, engine):
             'prepare_root': str(root),
             'package': str(package),
             'package_roots': {name: str(root / 'campaigns' / name / 'package-root')
-                              for name in campaigns},
-            'specs': {name: campaigns[name]['spec_path'] for name in campaigns},
-            'dry_runs': {name: campaigns[name]['dry_run_file'] for name in campaigns},
+                              for name in sealed},
+            'specs': {name: sealed[name]['spec_path'] for name in sealed},
+            'dry_runs': {name: sealed[name]['dry_run_file'] for name in sealed},
         },
         'package': {
             'bundle_sha256': receipt['sha256'],
@@ -126,11 +129,12 @@ def make_seal(root, engine):
                 'static_dependency_sites': [],
             },
         },
-        'campaigns': campaigns,
+        'campaign_set': list(sealed),
+        'campaigns': sealed,
     }
     write(root / 'campaign-manifest.json', manifest_document)
-    for name in campaigns:
-        admission = {'package_dir': campaigns[name]['package_dir'],
+    for name in sealed:
+        admission = {'package_dir': sealed[name]['package_dir'],
                      'receipt': {'archive_path': str(package / 'bundle.tar.gz')},
                      'source': {}}
         write(root / ('admission-' + name + '.json'), admission)
@@ -186,6 +190,33 @@ class FetchSealTest(unittest.TestCase):
     def test_verification_rejects_another_revision(self):
         with self.assertRaises(ValueError):
             fetch_seal.verify_record(self.seal, self.record, 'd' * 40)
+
+    def test_two_campaign_seal_verifies_without_perf(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        base = Path(directory.name)
+        engine = base / 'engine'
+        engine.mkdir()
+        seal = base / 'seal'
+        seal.mkdir()
+        record = make_seal(seal, engine, campaigns=('five-owner', 'native-twin'))
+        receipt, manifest, gate = fetch_seal.verify_record(seal, record, REVISION)
+        self.assertEqual(manifest['campaign_set'], ['five-owner', 'native-twin'])
+        self.assertEqual(set(manifest['campaigns']), {'five-owner', 'native-twin'})
+        self.assertEqual(receipt['source_revision'], REVISION)
+        self.assertNotIn('admission-perf.json',
+                         fetch_seal.rewrite_files(['five-owner', 'native-twin']))
+        self.assertIn('admission-perf.json', fetch_seal.rewrite_files(ALL_CAMPAIGNS))
+
+    def test_campaign_set_must_match_the_campaign_records(self):
+        manifest = json.loads((self.seal / 'campaign-manifest.json').read_text())
+        manifest['campaign_set'] = ['five-owner', 'perf']
+        write(self.seal / 'campaign-manifest.json', manifest)
+        with self.assertRaisesRegex(ValueError, 'campaign set differs'):
+            fetch_seal.sealed_campaigns(manifest)
+        manifest['campaign_set'] = ['perf', 'unknown']
+        with self.assertRaisesRegex(ValueError, 'campaign set differs'):
+            fetch_seal.sealed_campaigns(manifest)
 
     def test_record_names_every_campaign_with_its_digests(self):
         campaigns = self.record['campaigns']
