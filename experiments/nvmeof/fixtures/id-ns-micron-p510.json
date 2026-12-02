@@ -1,0 +1,42 @@
+{
+  "nsze": 1953525168,
+  "ncap": 1953525168,
+  "nuse": 1953525168,
+  "nsfeat": 8,
+  "nlbaf": 0,
+  "flbas": 0,
+  "mc": 0,
+  "dpc": 0,
+  "dps": 0,
+  "nmic": 0,
+  "rescap": 0,
+  "fpi": 128,
+  "dlfeat": 1,
+  "nawun": 0,
+  "nawupf": 0,
+  "nacwu": 0,
+  "nabsn": 0,
+  "nabo": 0,
+  "nabspf": 0,
+  "noiob": 0,
+  "nvmcap": 1000204886016,
+  "nsattr": 0,
+  "nvmsetid": 0,
+  "mssrl": 0,
+  "mcl": 0,
+  "msrc": 0,
+  "nulbaf": 0,
+  "anagrpid": 0,
+  "endgid": 0,
+  "eui64": "00a07501e9b857f4",
+  "nguid": "000000000000000100a07525e9b857f4",
+  "lbafs": [
+    {
+      "ms": 0,
+      "ds": 9,
+      "rp": 0
+    }
+  ],
+  "vs": [],
+  "sn": ""
+}
