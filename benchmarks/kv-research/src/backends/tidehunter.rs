@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
 use tidehunter::distributed::nvmeof::NvmeofTransport;
-use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
+use tidehunter::distributed::remote_db::{RecoveryContract, RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::storage::{
     LocalInventoryConfig, NATIVE_FRAGMENT_BYTES, NATIVE_WAL_FILE_BYTES,
 };
@@ -175,6 +175,14 @@ struct ExternalPreparationInput {
     /// Tier written into every owner launch file; absent means the native tier.
     #[serde(default)]
     durability_tier: DurabilityTier,
+    /// Coordinator live-visibility mode written into `remote.yaml`; absent means
+    /// `native`, the single-host contract.
+    #[serde(default)]
+    visibility: VisibilityMode,
+    /// Coordinator recovery contract written into `remote.yaml`; absent means
+    /// `native`.
+    #[serde(default)]
+    recovery: RecoveryContract,
     polling: PollingPolicy,
     /// Arm the PM QoS zero-latency request on the coordinator and every owner.
     #[serde(default)]
@@ -502,6 +510,8 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     remote.read_cache_bytes = input.coordinator_cache_bytes;
     remote.read_memory_allowance_bytes = coordinator_allowance;
     remote.cpu_dma_latency = input.cpu_dma_latency;
+    remote.visibility = input.visibility;
+    remote.recovery = input.recovery;
     if remote
         .read_cache_bytes
         .checked_add(remote.max_pending_read_bytes)
@@ -537,6 +547,8 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             "transport": input.transport.label(),
             "remote_config_yaml": output.join("remote.yaml"),
             "remote_config_json": output.join("remote.json"),
+            "visibility": remote.visibility.as_str(),
+            "recovery": remote.recovery.as_str(),
             "coordinator_read_memory_allowance_bytes": remote.read_memory_allowance_bytes,
             "owner_launch_files": (0..addresses.len()).map(|partition| output.join(format!("node-{partition}/launch.yaml"))).collect::<Vec<_>>()
         }))?
@@ -915,6 +927,14 @@ async fn open_with_shape_and_index(
     if let Some(native) = index_override {
         remote_config = remote_config.with_native_index(&native);
     }
+    // An explicit run option is the A/B arm; otherwise the prepared document's
+    // own key decides, and an absent key stays the engine's `native` default.
+    if let Some(visibility) = options.visibility {
+        remote_config.visibility = visibility;
+    }
+    if let Some(recovery) = options.recovery {
+        remote_config.recovery = recovery;
+    }
     if !remote_config.tls.transport.same_protocol(&transport) {
         return Err(format!(
             "{} requires transport {}",
@@ -1096,6 +1116,9 @@ async fn open_with_shape_and_index(
     };
     let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
     let metrics_enabled = remote_config.index.metrics_enabled;
+    // The open consumes the document; keep the modes it opened with for the receipt.
+    let opened_visibility = remote_config.visibility;
+    let opened_recovery = remote_config.recovery;
     let (db, isolated_registry) = if local {
         #[cfg(all(feature = "test-utils", target_os = "linux"))]
         {
@@ -1175,6 +1198,23 @@ async fn open_with_shape_and_index(
     });
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
+    // The contract the coordinator actually opened with: an explicit run key,
+    // else the prepared document, else the engine's native default. Both modes
+    // are recorded even when they are the default, so a report never guesses.
+    effective_configuration["visibility"] = serde_json::json!(opened_visibility.as_str());
+    effective_configuration["recovery"] = serde_json::json!(opened_recovery.as_str());
+    effective_configuration["contract_modes"] = serde_json::json!({
+        "visibility": {
+            "mode": opened_visibility.as_str(),
+            "native_default": opened_visibility.is_native(),
+            "rule": "native: a write is visible when its own batch is inserted, no cross-owner prefix; global_prefix is opt-in",
+        },
+        "recovery": {
+            "contract": opened_recovery.as_str(),
+            "native_default": opened_recovery.is_default(),
+            "rule": "native: recovery replays every CRC-valid owner WAL frame; committed_witness is opt-in",
+        },
+    });
     effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();

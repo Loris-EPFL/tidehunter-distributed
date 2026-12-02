@@ -832,7 +832,8 @@ class Run:
             machine=machine_profile(),
             target_base=(self.args.target_base
                          if not self.args.targets_explicit else None),
-            genesis_from=self.args.genesis_from, label=self.args.label)
+            genesis_from=self.args.genesis_from, label=self.args.label,
+            visibility=self.args.visibility, recovery=self.args.recovery)
         self.plan['validators'] = [
             dict(row, config=f'{self.run_dir}/data/genesis/validator-config-{row["index"]}.yaml',
                  db_path=f'{self.run_dir}/data/validator-{row["index"]}',
@@ -1045,7 +1046,8 @@ class Run:
                 * deployment.MIB, shard_cache=0,
                 owners=planning.DEFAULT_OWNERS,
                 owner_tier=('synchronous' if self.args.sync_writes else 'native'),
-                live_transport='tcp', guest_root=guest_root)
+                live_transport='tcp', guest_root=guest_root,
+                visibility=self.args.visibility, recovery=self.args.recovery)
             # prepare() writes TLS under the deployment directory but the
             # launch/config name the runtime root; with a separate guest root
             # the material must be copied there as root.
@@ -1067,6 +1069,8 @@ class Run:
             # owners x fragment_bytes with lag_ms 1000.
             config_path = directory / 'config.json'
             document = json.loads(config_path.read_text())
+            if deployment.contract_modes(document) != (self.args.visibility, self.args.recovery):
+                raise ValueError(f'validator {index} prepared contract modes differ from the plan')
             for database in document['databases'].values():
                 database['storage']['fragment_bytes'] = planning.REMOTE_FRAGMENT_BYTES
                 database['storage']['wal_file_bytes'] = planning.OWNER_WAL_FILE_BYTES
@@ -1678,6 +1682,14 @@ def parse_args(argv=None):
     parser.add_argument('--coordinator-cache-mib', type=int, default=8)
     parser.add_argument('--use-fullnode', action='store_true',
                         help='submit through the fullnode instead of the validators')
+    parser.add_argument('--visibility', choices=('native', 'global_prefix'),
+                        default='native',
+                        help='coordinator live-visibility mode of the remote stores; '
+                             'native is the single-host default')
+    parser.add_argument('--recovery', choices=('native', 'committed_witness'),
+                        default='native',
+                        help='coordinator recovery contract of the remote stores; '
+                             'native is the default')
     parser.add_argument('--sync-writes', action='store_true',
                         help='TH_SYNC_WRITES=1 (default 0, matching owner leased_durability native)')
     parser.add_argument('--root', action='store_true',
@@ -1730,7 +1742,8 @@ def dry_plan(args):
         storage_node=binaries['storage_node'] if args.mode == 'mixed' else None,
         targets=args.targets, seconds=args.phase_seconds, mix=args.mix,
         epoch_ms=args.epoch_duration_ms, use_fullnode=args.use_fullnode,
-        in_flight_ratio=args.in_flight_ratio, sync_writes=args.sync_writes)
+        in_flight_ratio=args.in_flight_ratio, sync_writes=args.sync_writes,
+        visibility=args.visibility, recovery=args.recovery)
     planning.validate(plan)
     return plan
 

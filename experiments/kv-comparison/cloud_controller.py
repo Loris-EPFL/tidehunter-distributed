@@ -2314,6 +2314,20 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if limits is not None:
         prep["batch_limits"] = copy.deepcopy(limits)
     prep["durability_tier"] = cloud_campaign.durability_tier(job)
+    # Coordinator contract modes travel in the prepared document, so the engine
+    # opens exactly the arm the plan names. Only an opt-in arm writes a key:
+    # absent is the native default, and an archive prepare binary predating the
+    # keys must still parse a native prepare input.
+    visibility = cloud_campaign.visibility_mode(job) or cloud_campaign.DEFAULT_VISIBILITY
+    recovery = cloud_campaign.recovery_contract(job) or cloud_campaign.DEFAULT_RECOVERY
+    if binary_seal is not None and (
+            visibility != cloud_campaign.DEFAULT_VISIBILITY
+            or recovery != cloud_campaign.DEFAULT_RECOVERY):
+        raise SafetyError("a sealed archive binary cannot carry a non-default visibility or recovery arm")
+    if visibility != cloud_campaign.DEFAULT_VISIBILITY:
+        prep["visibility"] = visibility
+    if recovery != cloud_campaign.DEFAULT_RECOVERY:
+        prep["recovery"] = recovery
     if job.get("case_kind") == "mainnet_replay":
         prep.update(replay_node_db_id=0,
                     batch_limits={"max_operations": 519, "max_encoded_bytes": 500000})
@@ -4562,6 +4576,10 @@ class Controller:
         remote = json.loads((prepared / "remote.json").read_text())
         if (remote.get("storage", {}).get("fragment_bytes"), remote.get("storage", {}).get("wal_file_bytes")) != geometry:
             raise SafetyError("prepared coordinator WAL geometry differs from the planned case")
+        if remote.get("visibility", "native") != cloud_campaign.visibility_mode(job):
+            raise SafetyError("prepared coordinator visibility differs from the planned case")
+        if remote.get("recovery", "native") != cloud_campaign.recovery_contract(job):
+            raise SafetyError("prepared coordinator recovery differs from the planned case")
         if job.get("nvmeof_route") == "live":
             host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"], tier)
             owner_identities = remote["live_nvme"].get("owner_identities", {})
@@ -4899,11 +4917,15 @@ class Controller:
                          "tcp" if candidate["backend"] == "tidehunter_tcp"
                          or candidate["backend"] in cloud_campaign.NVME_BACKENDS
                          else candidate["backend"])
+            visibility = (cloud_campaign.visibility_mode(candidate)
+                          or cloud_campaign.DEFAULT_VISIBILITY)
+            recovery = (cloud_campaign.recovery_contract(candidate)
+                        or cloud_campaign.DEFAULT_RECOVERY)
             return (source, transport, cloud_campaign.durability_tier(candidate),
-                    candidate.get("owner_polling", "adaptive"))
+                    (visibility, recovery), candidate.get("owner_polling", "adaptive"))
 
         identity = shared_identity(job)
-        transport, polling = identity[1], identity[3]
+        transport, polling = identity[1], identity[4]
         if polling not in ("adaptive", "busy"):
             raise ValueError("owner_polling must be adaptive or busy")
         if self.shared_tide is not None and self.shared_tide["identity"] != identity:
@@ -4913,6 +4935,13 @@ class Controller:
             self.shared_tide = None
         if self.shared_tide is None:
             name = "-".join(identity[:3])
+            # Only an opt-in arm changes the directory name; a default dataset
+            # keeps the name an earlier campaign produced.
+            visibility, recovery = identity[3]
+            if visibility != cloud_campaign.DEFAULT_VISIBILITY:
+                name += "-vis-" + visibility
+            if recovery != cloud_campaign.DEFAULT_RECOVERY:
+                name += "-rec-" + recovery
             if job.get("selection") == "fabric_ab_compact":
                 name += "-" + polling + "-" + job["case_id"]
             block = guarded(self.root / "datasets" / name, self.root)

@@ -95,3 +95,48 @@ fn get_lt_is_strictly_below_and_reversed() {
         "a bound at or below every key returns nothing"
     );
 }
+
+#[test]
+fn contract_modes_default_native_and_honour_explicit_arms() {
+    assert_eq!(
+        contract_modes(&serde_json::json!({})).unwrap(),
+        ("native", "native"),
+        "an absent key must keep the single-host contract"
+    );
+    assert_eq!(
+        contract_modes(&serde_json::json!({
+            "visibility": "global_prefix", "recovery": "committed_witness"
+        }))
+        .unwrap(),
+        ("global_prefix", "committed_witness"),
+        "explicit opt-in arms must be recorded, not refused"
+    );
+    assert_eq!(
+        contract_modes(&serde_json::json!({
+            "external_remote_config": {"visibility": "global_prefix"}
+        }))
+        .unwrap(),
+        ("global_prefix", "native"),
+        "the prepared document decides when the run does not override it"
+    );
+    assert_eq!(
+        contract_modes(&serde_json::json!({
+            "visibility": "native", "recovery": "native",
+            "external_remote_config": {"visibility": "global_prefix", "recovery": "committed_witness"}
+        }))
+        .unwrap(),
+        ("native", "native"),
+        "an explicit run key must win over the prepared document"
+    );
+    for bad in [
+        serde_json::json!({"visibility": "owner_prefix"}),
+        serde_json::json!({"visibility": 1}),
+        serde_json::json!({"recovery": "witness"}),
+        serde_json::json!({"recovery": true}),
+    ] {
+        assert!(
+            contract_modes(&bad).is_err(),
+            "an unknown or mistyped mode must be refused: {bad}"
+        );
+    }
+}

@@ -51,6 +51,31 @@ class SelectionTests(unittest.TestCase):
     def test_one_cell_for_every_family_and_tier(self):
         cells = rehearse_kv.select_cells(matrix())
         self.assertEqual(len(cells), 16)
+        self.assertTrue(all("visibility" not in cell and "recovery" not in cell
+                            for cell in cells), "the native arm must stay key-free")
+
+    def test_a_contract_arm_suffixes_the_chosen_cells(self):
+        live = {"schema_version": 1, "seed": 1775, "repeats": 1,
+                "value_sizes": [64, 256, 1024, 8192, 65536],
+                "backends": ["tidehunter_nvme_rdma"], "keys": 4096,
+                "max_cases": 2000, "offered_rates": [1000, 10000, 50000],
+                "offered_seconds": 10, "case_deadline_seconds": 300,
+                "hard_deadline_seconds": 14400, "export_reserve_seconds": 300,
+                "mode": "standard-with-live-nvmeof", "native_durability_cohort": False}
+        with tempfile.TemporaryDirectory() as root:
+            args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
+                             binary=Path(sys.executable), libs=Path(sys.executable).parent,
+                             work=Path(root), tag="t1",
+                             visibility="global_prefix", recovery="committed_witness")
+            with mock.patch.object(rehearse_kv, "catalogue_spec", return_value=live), \
+                    mock.patch.object(rehearse_kv, "catalogue_jobs", return_value=matrix()):
+                _, cells = rehearse_kv.load_cells(args, "t1")
+        suffix = "-vis-global_prefix-rec-committed_witness"
+        for cell in cells:
+            self.assertEqual(cell["visibility"], "global_prefix")
+            self.assertEqual(cell["recovery"], "committed_witness")
+            self.assertTrue(cell["case_id"].endswith(suffix), cell["case_id"])
+            self.assertLessEqual(len(cell["case_id"]), 160)
         seen = {(rehearse_kv.family_of(cell), cell["durability_tier"]) for cell in cells}
         self.assertEqual(seen, {(family, tier) for family in rehearse_kv.FAMILIES
                                for tier in rehearse_kv.TIERS})
@@ -1360,7 +1385,8 @@ class SpecOrderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
                              binary=Path(sys.executable), libs=Path(sys.executable).parent,
-                             work=Path(root), tag="t1")
+                             work=Path(root), tag="t1",
+                             visibility="native", recovery="native")
             with mock.patch.object(rehearse_kv, "catalogue_spec", return_value=live), \
                     mock.patch.object(rehearse_kv, "catalogue_jobs",
                                       return_value=matrix()) as build:
@@ -1470,7 +1496,8 @@ class NativeTwinRehearsalTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             args = mock.Mock(spec=None, jobs=None, max_keys=4096, cells=None,
                              binary=Path(sys.executable), libs=Path(sys.executable).parent,
-                             work=Path(root), tag="t1")
+                             work=Path(root), tag="t1",
+                             visibility="native", recovery="native")
             with mock.patch.object(rehearse_kv, "catalogue_spec",
                                    return_value=manual_campaign.native_twin_spec()):
                 with self.assertRaisesRegex(rehearse_kv.RehearsalError, "local_dry_run.py"):

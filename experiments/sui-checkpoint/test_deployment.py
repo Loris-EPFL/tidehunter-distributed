@@ -247,5 +247,51 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                     port=24000, transport='tcp', coordinator_cache=0)
 
 
+
+
+class ContractModesAreRecorded(unittest.TestCase):
+    """The coordinator contract keys are opt-in and always reported."""
+
+    def prepare(self, root, **kwargs):
+        return deployment.prepare(
+            root / 'deployment', {'db': {}}, root / 'remote',
+            shape_yamls={'db': 'key_spaces: []\n'}, hosts=['127.0.0.1'], owners=1,
+            port=24000, transport='tcp-trusted',
+            coordinator_cache=8 * deployment.MIB, **kwargs)
+
+    def test_native_default_writes_no_keys_and_reports_native(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, _ = self.prepare(Path(tmp), visibility='native', recovery='native')
+            database = config['databases']['db']
+            self.assertNotIn('visibility', database)
+            self.assertNotIn('recovery', database)
+            self.assertEqual(deployment.contract_modes(config), ('native', 'native'))
+            # A document written before the keys existed is also native.
+            self.assertEqual(deployment.contract_modes({'databases': {'db': {}}}),
+                             ('native', 'native'))
+
+    def test_opt_in_arms_reach_every_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, _ = self.prepare(Path(tmp), visibility='global_prefix',
+                                     recovery='committed_witness')
+            database = config['databases']['db']
+            self.assertEqual(database['visibility'], 'global_prefix')
+            self.assertEqual(database['recovery'], 'committed_witness')
+            self.assertEqual(deployment.contract_modes(config),
+                             ('global_prefix', 'committed_witness'))
+
+    def test_unknown_or_mixed_modes_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, 'visibility must be'):
+                self.prepare(root / 'a', visibility='owner_prefix')
+            with self.assertRaisesRegex(ValueError, 'recovery must be'):
+                self.prepare(root / 'b', recovery='witness')
+            with self.assertRaisesRegex(ValueError, 'different contract modes'):
+                deployment.contract_modes({'databases': {
+                    'a': {'visibility': 'native'},
+                    'b': {'visibility': 'global_prefix'}}})
+
+
 if __name__ == '__main__':
     unittest.main()

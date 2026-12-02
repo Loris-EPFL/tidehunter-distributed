@@ -52,6 +52,8 @@ def device_metrics(samples, case, operation):
 def device_contract(job):
     return {'route': route(job), 'size_bytes': job.get('value_size'),
             'concurrency': job.get('concurrency'), 'durability': job.get('durability_tier'),
+            'visibility': job.get('visibility', 'native'),
+            'recovery': job.get('recovery', 'native'),
             'coordinator_cache_bytes': job.get('coordinator_cache_bytes'),
             'cache_state': job.get('sealed_dataset', {}).get('page_cache_policy', 'normal'),
             'tier': job.get('sealed_dataset', {}).get('tier'),
@@ -314,7 +316,7 @@ def latency(pop, kind, stat):
 
 def base(case):
     j = case['job']
-    return {'case_ids': [case['case_id']], 'case_id': case['case_id'], 'status': case.get('status'), 'route': route(j), 'repeat': j.get('repeat'), 'size_bytes': j.get('value_size'), 'concurrency': j.get('concurrency'), 'tier': j.get('sealed_dataset', {}).get('tier'), 'cache_state': j.get('sealed_dataset', {}).get('target_cache'), 'page_cache_policy': j.get('sealed_dataset', {}).get('page_cache_policy'), 'coordinator_cache_bytes': j.get('coordinator_cache_bytes'), 'durability': j.get('durability_tier')}
+    return {'case_ids': [case['case_id']], 'case_id': case['case_id'], 'status': case.get('status'), 'route': route(j), 'repeat': j.get('repeat'), 'size_bytes': j.get('value_size'), 'concurrency': j.get('concurrency'), 'tier': j.get('sealed_dataset', {}).get('tier'), 'cache_state': j.get('sealed_dataset', {}).get('target_cache'), 'page_cache_policy': j.get('sealed_dataset', {}).get('page_cache_policy'), 'coordinator_cache_bytes': j.get('coordinator_cache_bytes'), 'durability': j.get('durability_tier'), 'visibility': j.get('visibility', 'native'), 'recovery': j.get('recovery', 'native')}
 
 
 def floor_base(case):
@@ -432,6 +434,8 @@ def stages_contract(job):
     return {'route': stages_route(job), 'case_kind': job.get('case_kind'),
             'group': job.get('group'), 'shape': operation, 'size_bytes': job.get('value_size'),
             'concurrency': job.get('concurrency'), 'durability': job.get('durability_tier'),
+            'visibility': job.get('visibility', 'native'),
+            'recovery': job.get('recovery', 'native'),
             'native_durability': job.get('native_durability') if job.get('backend') == 'native' else None,
             'key_policy': job.get('put_key_policy', 'overwrite'),
             'cache_state': job.get('media', {}).get('expected', 'memory' if operation == 'read' else None),

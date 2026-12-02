@@ -50,6 +50,15 @@ DURABILITY_TIERS = ("native", "synchronous")
 # specs that were generated with the earlier synchronous default name `durability_tier:
 # "synchronous"` explicitly, so their matrices are unchanged.
 DEFAULT_DURABILITY_TIER = "native"
+# Coordinator live-visibility mode and recovery contract of every Tidehunter case. `native`
+# (the default) is single-host Tidehunter's contract: a write is visible when its own batch is
+# inserted, with no cross-owner prefix wait, and recovery replays every CRC-valid owner WAL
+# frame. `global_prefix` and `committed_witness` are opt-in arms; modes are never mixed in a
+# comparison, and both are recorded in the case config and the run manifest.
+VISIBILITY_MODES = ("native", "global_prefix")
+RECOVERY_CONTRACTS = ("native", "committed_witness")
+DEFAULT_VISIBILITY = "native"
+DEFAULT_RECOVERY = "native"
 NVMEOF_PATH_SELECTIONS = ("nvmeof_path_compact", "nvmeof_path_core", "nvmeof_path_fix", "nvmeof_first_put", "nvmeof_contracts", "nvmeof_contracts_crossing", "nvmeof_contracts_crossing2", "nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2")
 REDRAIN_AB_SELECTION = "nvmeof_p16_redrain_ab"
 WRITE_ENGINE_ARCHIVE_LIMIT_BYTES = {
@@ -94,6 +103,26 @@ def durability_tier(job):
     if tier not in DURABILITY_TIERS:
         raise ValueError("invalid durability_tier")
     return tier
+
+
+def visibility_mode(job):
+    """Planned live-visibility mode of a Tidehunter case; absent means native."""
+    if job.get("backend") not in TRANSPORTS:
+        return None
+    mode = job.get("visibility", DEFAULT_VISIBILITY)
+    if mode not in VISIBILITY_MODES:
+        raise ValueError("invalid visibility")
+    return mode
+
+
+def recovery_contract(job):
+    """Planned recovery contract of a Tidehunter case; absent means native."""
+    if job.get("backend") not in TRANSPORTS:
+        return None
+    contract = job.get("recovery", DEFAULT_RECOVERY)
+    if contract not in RECOVERY_CONTRACTS:
+        raise ValueError("invalid recovery")
+    return contract
 
 
 def reported_durability_tier(job):
@@ -337,13 +366,44 @@ def admit_durability_tier(job, options, manifest_path):
     """
     if job["backend"] not in TRANSPORTS:
         return
+    manifest_loaded = []
+    def manifest():
+        if not manifest_loaded:
+            path = Path(manifest_path)
+            manifest_loaded.append(json.loads(path.read_text()) if path.is_file() else {})
+        return manifest_loaded[0]
     planned = durability_tier(job)
     if options.get("durability_tier", "native") != planned:
         raise ValueError("Tidehunter durability_tier differs from the planned case")
     if "durability_tier" in job:
-        executed = json.loads(Path(manifest_path).read_text()).get("durability") or {}
+        executed = manifest().get("durability") or {}
         if executed.get("confirmed_by_backend_receipt") != planned:
             raise ValueError("owner receipts did not confirm the planned durability_tier")
+    planned_visibility = visibility_mode(job)
+    planned_recovery = recovery_contract(job)
+    if options.get("visibility", DEFAULT_VISIBILITY) != planned_visibility:
+        raise ValueError("Tidehunter visibility differs from the planned case")
+    if options.get("recovery", DEFAULT_RECOVERY) != planned_recovery:
+        raise ValueError("Tidehunter recovery differs from the planned case")
+    # `remote_config_overrides` can rewrite the prepared document after planning;
+    # the executed document must still name the planned arm.
+    remote = options.get("external_remote_config")
+    if isinstance(remote, dict):
+        if remote.get("visibility", DEFAULT_VISIBILITY) != planned_visibility:
+            raise ValueError("executed remote visibility differs from the planned case")
+        if remote.get("recovery", DEFAULT_RECOVERY) != planned_recovery:
+            raise ValueError("executed remote recovery differs from the planned case")
+    # A planned non-default arm must have its backend receipt; a historical job
+    # (or a native job) carries no mode key and needs none.
+    run = manifest().get("run") or {}
+    for key, planned in (("visibility", planned_visibility), ("recovery", planned_recovery)):
+        if key not in job and planned == (DEFAULT_VISIBILITY if key == "visibility" else DEFAULT_RECOVERY):
+            continue
+        receipt = run.get(key)
+        if not isinstance(receipt, dict) or (
+                receipt.get("mode", receipt.get("contract")) != planned
+                or receipt.get("confirmed_by_backend_receipt") != planned):
+            raise ValueError(f"backend receipt did not confirm the planned {key}")
 
 
 def mix(**values):
@@ -897,8 +957,46 @@ def floor_cells(entries, *, prefix, backend, owner_count=None):
 
 
 def make_matrix(spec, *, _allow_live_nvme=False):
-    """Build the reviewed matrix and refuse live cells the engine cannot admit."""
-    return admit_live_inflight(_make_matrix_dispatch(spec, _allow_live_nvme=_allow_live_nvme))
+    """Build the reviewed matrix and refuse live cells the engine cannot admit.
+
+    A non-default contract mode is a spec-level arm: every Tidehunter job of
+    the matrix carries it. The native defaults are never written into a job,
+    because the focused, M3, perf, q0 and native-twin matrices are exact
+    reviewed case sets (`_focused_exact` compares their full key set) and the
+    accessors already resolve an absent key to native.
+    """
+    if spec.get("visibility", DEFAULT_VISIBILITY) not in VISIBILITY_MODES:
+        raise ValueError("invalid spec visibility")
+    if spec.get("recovery", DEFAULT_RECOVERY) not in RECOVERY_CONTRACTS:
+        raise ValueError("invalid spec recovery")
+    visibility = spec.get("visibility", DEFAULT_VISIBILITY)
+    recovery = spec.get("recovery", DEFAULT_RECOVERY)
+    reviewed = (spec.get("mode") == NATIVE_TWIN_MODE or spec.get("mode") == "focused"
+                or bool(spec.get("perf_variant")))
+    if reviewed and (visibility != DEFAULT_VISIBILITY or recovery != DEFAULT_RECOVERY):
+        raise ValueError("reviewed focused, M3, perf, q0 and native-twin matrices have no contract-mode arm")
+    jobs = _make_matrix_dispatch(spec, _allow_live_nvme=_allow_live_nvme)
+    suffix = ""
+    if visibility != DEFAULT_VISIBILITY:
+        suffix += "-vis-" + visibility
+    if recovery != DEFAULT_RECOVERY:
+        suffix += "-rec-" + recovery
+    for job in jobs:
+        if job.get("backend") in TRANSPORTS:
+            if visibility != DEFAULT_VISIBILITY:
+                job.setdefault("visibility", visibility)
+            if recovery != DEFAULT_RECOVERY:
+                job.setdefault("recovery", recovery)
+            visibility_mode(job)
+            recovery_contract(job)
+            # One explicit arm must not share a case id (bucket, ledger or
+            # archive key) with its native twin. The combined suffix is also
+            # idempotent across the nested standard-with-live-nvmeof builder.
+            if suffix and not job["case_id"].endswith(suffix):
+                job["case_id"] += suffix
+            if len(job["case_id"]) > 160:
+                raise ValueError("contract-mode case id exceeds 160 characters")
+    return admit_live_inflight(jobs)
 
 
 def _make_matrix_dispatch(spec, *, _allow_live_nvme=False):
@@ -936,10 +1034,10 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
                 "keys", "max_cases", "offered_rates", "offered_seconds",
                 "case_deadline_seconds", "hard_deadline_seconds", "export_reserve_seconds"}
     optional = {"diagnostics", "mode", "valkey_reproduction_profiles", "native_durability_cohort",
-                "shapes", "arms", "durability_tier", "tiers", "cohorts", "cache",
-                "cache_on_tiers", "client_shards", "oracle_presence", "legacy_case_ids",
-                "headline_repeats", "queue_cells", "cell_series", "owner_wal_geometry",
-                "drop_synchronous_reads", "capture_block_sizes"}
+                "shapes", "arms", "durability_tier", "visibility", "recovery", "tiers",
+                "cohorts", "cache", "cache_on_tiers", "client_shards", "oracle_presence",
+                "legacy_case_ids", "headline_repeats", "queue_cells", "cell_series",
+                "owner_wal_geometry", "drop_synchronous_reads", "capture_block_sizes"}
     if not required <= set(spec) or set(spec) - required - optional:
         raise ValueError("cloud matrix requires its explicit schema")
     if spec["schema_version"] != 1 or isinstance(spec["seed"], bool) or not isinstance(spec["seed"], int):
@@ -962,6 +1060,10 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
         raise ValueError("native_durability_cohort must be a boolean")
     if spec.get("durability_tier", DEFAULT_DURABILITY_TIER) not in DURABILITY_TIERS:
         raise ValueError("invalid spec durability_tier")
+    if spec.get("visibility", DEFAULT_VISIBILITY) not in VISIBILITY_MODES:
+        raise ValueError("invalid spec visibility")
+    if spec.get("recovery", DEFAULT_RECOVERY) not in RECOVERY_CONTRACTS:
+        raise ValueError("invalid spec recovery")
     if spec.get("native_durability_cohort") and spec.get("mode") != "standard-with-live-nvmeof":
         raise ValueError("native durability cohort requires the live NVMe-oF campaign")
     profiles = spec.get("valkey_reproduction_profiles", [])
@@ -2983,6 +3085,14 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         if node_options.get("durability_tier", tier) != tier:
             raise ValueError("replay durability_tier differs from the planned case")
         node_options["durability_tier"] = tier
+        # Only an opt-in arm writes the keys: a native document must stay
+        # parseable by an archive binary that predates them.
+        visibility = visibility_mode(job) or DEFAULT_VISIBILITY
+        if visibility != DEFAULT_VISIBILITY:
+            node_options["visibility"] = visibility
+        recovery = recovery_contract(job) or DEFAULT_RECOVERY
+        if recovery != DEFAULT_RECOVERY:
+            node_options["recovery"] = recovery
         node_options["transport"] = CONTROL_TRANSPORTS[owner_control_backend(job)]
         return {
             "schema_version": 1, "case_id": job["case_id"], "source_revision": source_revision,
@@ -3042,6 +3152,21 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         if options.get("durability_tier", tier) != tier:
             raise ValueError("durability_tier differs from the planned case")
         options["durability_tier"] = tier
+        # Only an opt-in arm writes the keys. A native case keeps the config
+        # that an archive binary (`deny_unknown_fields`) already parses, and its
+        # modes still reach manifest.json through the run receipts.
+        visibility = visibility_mode(job)
+        stated = options.get("visibility")
+        if stated is not None and stated != visibility:
+            raise ValueError("visibility differs from the planned case")
+        if visibility != DEFAULT_VISIBILITY:
+            options["visibility"] = visibility
+        recovery = recovery_contract(job)
+        stated = options.get("recovery")
+        if stated is not None and stated != recovery:
+            raise ValueError("recovery differs from the planned case")
+        if recovery != DEFAULT_RECOVERY:
+            options["recovery"] = recovery
         expected = CONTROL_TRANSPORTS[owner_control_backend(job)]
         selected = validate_transport(options.get("transport", expected))
         if protocol_key(selected) != protocol_key(expected):
