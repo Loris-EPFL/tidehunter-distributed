@@ -11,9 +11,9 @@ Owner of the driver: `benchmarks/paper-benchmark` (vendored from MystenLabs bran
 | Part (a) native | 1 host, `z4m-highmem-16`, paper config unchanged. 14 cells (1 KiB, 2 skews, 7 workloads) plus 2 replicates and 1 CPU-sensitivity cell. |
 | Part (b) distributed | 1 coordinator plus 5 owners, `z4m-highmem-16` each, RDMA transport, same driver config, `--backend dist`. 5 core cells. |
 | Transport control | 2 cells on the same fleet over TCP. Same machines, same config. Only the transport changes. |
-| Total fleet time | Native 22 h on 1 host. Distributed 15-25 h on 6 hosts. |
+| Total fleet time | Native 22 h on 1 host. Distributed fleet 22 h for the core list, 31 h with the extended list. |
 | Total host-hours | 157 (P50), 100 to 220 (range). |
-| Total cost | USD 535 (P50), USD 365 to 735 (range). Recommend a USD 800 cap. |
+| Total cost | USD 533 (P50), USD 344 to 735 (range). Recommend a USD 800 cap. |
 | Data kept | Results only: logs, Prometheus scrapes, receipts, effective configuration. No database export. |
 | Main blocker | Local test E3 (paper driver over 5 loopback owners) is not done. It must run before any cloud spend. |
 
@@ -27,24 +27,24 @@ The vendored generator (`generate-target-configs main-benchmark`) emits the pape
 
 | row | value | source |
 |---|---|---|
-| dataset | `1024^4` bytes = 1 TiB of key plus value | `generator/src/main.rs:1593` |
+| dataset | `1024^4` bytes = 1 TiB of key plus value | `generator/src/main.rs:1594` |
 | entries at 1 KiB | 1,041,204,168 (1 TiB / 1056 B) | computed from the same row |
-| writes per thread | `1 TiB / (36 * (32 + value_size))` = 28,922,338 | `generator/src/main.rs:1642` |
-| write threads, mixed threads | 36, 36 | `generator/src/main.rs:1610` |
-| key length | 32 | `generator/src/main.rs:33` |
+| writes per thread | `1 TiB / (36 * (32 + value_size))` = 28,922,338 | `generator/src/main.rs:1643` |
+| write threads, mixed threads | 36, 36 | `generator/src/main.rs:1612-1613` |
+| key length | 32 | `generator/src/main.rs:141` |
 | keyspace | 131,072 cells, 1 cell per mutex, uniform keys | `main.rs:735` and defaults |
-| value WAL | `frag_size` 1 GiB, `wal_file_size` 10 GiB, `max_maps` 64 | `generator/src/main.rs:35-37`, README |
+| value WAL | `frag_size` 1 GiB, `wal_file_size` 10 GiB, `max_maps` 64 | `generator/src/main.rs:142-143`, engine default |
 | index | `max_dirty_keys` 1024, `num_flusher_threads` 12, snapshot at 128 GiB written | generator and engine defaults |
 | pause before the measured phase | 600 s | `configs.rs:361` default |
-| measured phase | 1800 s | `generator/src/main.rs:1611` |
-| relocation | off | `generator/src/main.rs:1616` |
-| read modes | get, exists, lt (reverse iterator, 1 entry) | `generator/src/main.rs:1601` |
+| measured phase | 1800 s | `generator/src/main.rs:1614` |
+| relocation | off | `generator/src/main.rs:1623` |
+| read modes | get, exists, lt (reverse iterator, 1 entry) | `generator/src/main.rs:1600` |
 | read ratios | 0 %, 50 %, 100 % | same |
-| skew | Zipf theta 0 and 2 | `generator/src/main.rs:1596` |
+| skew | Zipf theta 0 and 2 | `generator/src/main.rs:1597` |
 
 Two differences between the code and the paper text need a note:
 
-1. Paper section 6.1 says a 10-minute measured phase. The vendored generator emits 1800 s. This plan uses 1800 s, because the code is the artifact that runs. The 10-minute variant saves 20 min per cell (USD 78 in total).
+1. Paper section 6.1 says a 10-minute measured phase. The vendored generator emits 1800 s. This plan uses 1800 s, because the code is the artifact that runs. The 10-minute variant saves 20 min per cell (about USD 65 in total).
 2. Paper section 6.1 says 1 TB. The code uses `1024^4` bytes, which is 1 TiB. This plan follows the code.
 
 ## 2. Cell list
@@ -115,6 +115,33 @@ If the owner wants the small-value curves, run them later at 64 GiB of data with
 | report, export, teardown | 2 min | 3 min |
 | **one cell** | **74-95 min** | **117-181 min** |
 
+### 2.5 Cell invocation
+
+Run each cell as one bounded shell command through the existing mailbox. Set the working directory to the run root. The driver writes `report.txt` and `tldr.txt` into the working directory, not into the database directory.
+
+Native:
+
+```sh
+paper-benchmark --parameters-path /mnt/run/configs/N2.yml \
+  --db-path /mnt/run/cells/N2/database
+```
+
+Distributed:
+
+```sh
+paper-benchmark --backend dist \
+  --distributed-config /mnt/run/cells/D2/config.json \
+  --parameters-path /mnt/run/configs/D2.yml \
+  --db-path /mnt/run/cells/D2/database
+```
+
+Rules:
+
+1. The parameter file is the generator's cell. Change no row. Set `path` to the run root on the mounted SSD, because the driver creates a temporary directory there.
+2. `--db-path` creates a new database directory. Do not use `--reuse` in the core plan.
+3. Delete the database directory after the export. Keep the log, `report.txt`, `tldr.txt` and the receipts.
+4. Run one cell at a time on the coordinator. Two cells on one host would share the SSD and the page cache.
+
 ## 3. Machines
 
 | role | count | machine | vCPU | RAM | local SSD | network | price per host-hour |
@@ -144,9 +171,9 @@ The 14 TB Titanium SSD gives about 6x headroom on the largest cell. The SSD also
 |---|---|---|---|---|
 | native host | 42-50 GB [INFERENCE] | rest of the 1 TiB WAL stream | 122 GB | fits |
 | coordinator | 42-50 GB [INFERENCE] | small | 122 GB | fits |
-| each owner | 0 | 0.2-0.4 TiB stream, 5 GiB lag window | 122 GB | fits |
+| each owner | 0 | 0.2-0.3 TiB stream, 5 GiB lag window | 122 GB | fits |
 
-The engine keeps the whole index in memory at 1 TiB and 1 KiB values. The paper host had 256 GB. 122 GB is sufficient, but not roomy. The plan therefore sets `--no-snapshot` to false (the paper value) and does not enable Bloom filters. Bloom filters would add memory per cell.
+At 1 TiB and 1 KiB values, the index fits in memory. The paper host had 256 GB. 122 GB is sufficient, but not roomy. The plan therefore sets `--no-snapshot` to false (the paper value) and does not enable Bloom filters. Bloom filters would add memory per cell.
 
 ### 3.3 Transport choice and the fairness argument
 
@@ -187,8 +214,8 @@ Fairness rules for the report:
 | smoke fill, 1 KiB, 36 threads, debug, 1.003 GiB | 185,000 writes/s | `benchmarks/paper-benchmark/smoke/local-laptop-2026-12-01/run-get.log`, 5.49 s |
 | same smoke, with 8-thread test suites on the host | 81,000 writes/s | `run-final-get.log` |
 | paper host, 1 KiB, release, 24 cores | 830,000 writes/s | paper section 6.2.1 |
-| local 5-owner NVMe-oF, TCP loopback, 1 KiB, 36 lanes | 109,319 writes/s | `scratch/Wave3/gate/lockprof/REPORT.md`, median of 3 |
-| local 5-owner NVMe-oF, TCP loopback, 1 KiB reads, 36 lanes | 224,990 reads/s | same report |
+| local 5-owner NVMe-oF, TCP loopback, 1 KiB, 36 lanes | 109,319 writes/s | `scratch/Wave3/gate/lockprof/REPORT.md`, median of 3. kv-research write cell, not the paper driver. |
+| local 5-owner NVMe-oF, TCP loopback, 1 KiB reads, 36 lanes | 224,990 reads/s | same report. kv-research read cell. |
 
 A 1 TiB fill needs 1.041 x 10^9 entries.
 
@@ -219,51 +246,88 @@ The distributed rate is lower than the native rate because each write pays one n
 
 These values set expectations only. The campaign reports what it measures.
 
-## 5. Cost estimate
+## 5. Fleet windows and cost estimate
 
-### 5.1 Core campaign
+### 5.1 The hard window limit
 
-| phase | wall time | hosts | host-hours | USD at the P50 rate |
-|---|---|---|---|---|
-| staging, boot, qualification, smoke | 2 h | 6 | 12 | 39 |
-| (a) native, 14 cells + 2 replicates | 20.8 h | 1 | 21 | 68 |
-| (a) CPU control cell | 1.2 h | 1 | 1.2 | 8 |
-| (b) distributed core, 5 cells | 14.6 h | 6 | 88 | 288 |
-| transport control, 2 cells | 5.8 h | 6 | 35 | 115 |
-| boot disks, GCS, egress | — | — | — | 15 |
-| **total** | | | **157** | **533** |
+| path | hosts | maximum window | source |
+|---|---|---|---|
+| operator CLI `gcp_manual_compute.py` | 2 or 3 | 6 whole hours | `MAX_FLEET_HOURS` line 50; `fleet_deadline` lines 381-382 |
+| reviewed campaign `manual_campaign.py` | 1 to 6 | 6 hours (`FLEET_SECONDS` 21600); `reservation_hours` must be 2 to 6 | lines 51 and 680-692 |
 
-Range: USD 365 (fast fills, 1 transport cell, no CPU cell) to USD 735 (slow fills, 8 distributed cells, 2 transport cells).
+The distributed fleet needs six hosts. Therefore it must run through `manual_campaign.py`. The operator CLI accepts two or three hosts only.
 
-### 5.2 Options
+One window holds one fleet. The tooling deletes the local SSD when the window closes. A cell cannot span two windows. Each cell must fill and measure inside its own window, and each window pays its own boot, qualification and export time.
 
-| option | change | USD |
+### 5.2 Wave model
+
+| fleet | window overhead: boot, mount, qualify, stage, export, delete | cell wall-clock |
 |---|---|---|
-| extended distributed cells D6-D8 | +3 cells | +170 to +220 |
-| 10-minute measured phase (paper text) | -20 min per cell | -65 |
-| lean campaign: 3 distributed cells, 1 transport cell | -2 cells, -1 cell | -170 |
-| full 42-cell paper matrix | 14 cells at 64 B, 14 at 128 B, 14 at 1 KiB, both arms | about 11,100 |
+| native, 1 host | 40 min | fill + 45 min |
+| distributed, 6 hosts | 60 min | fill + 48 min |
 
-Derivation of the full matrix:
+The overhead is charged to every wave. It is not a one-time cost.
 
-| block | entries | fill per cell | cells | host-hours (native) or (6 hosts) | USD |
+### 5.3 Native waves
+
+| fill | cell | cells per 5 h window (260 usable) | cells per 6 h window (320 usable) | waves for 16 cells | fleet time | USD |
+|---|---|---|---|---|---|---|
+| 29 min | 74 min | 3 | 4 | 4 x 6 h | 24 h | 79 |
+| 35 min | 80 min | 3 | 3 | 5 x 5 h + 1 x 2 h | 27 h | 89 |
+| 50 min | 95 min | 2 | 3 | 6 x 6 h | 36 h | 118 |
+
+### 5.4 Distributed waves
+
+| fill | cell | two cells plus overhead (2 x cell + 60) | packing | fleet time for 7 cells | USD |
 |---|---|---|---|---|---|
-| 64 B, native | 11.45 x 10^9 | 16 h | 14 | 240 | 790 |
-| 128 B, native | 6.87 x 10^9 | 8 h | 14 | 125 | 410 |
-| 1 KiB, native | 1.04 x 10^9 | 0.6 h | 14 | 21 | 68 |
-| 64 B, distributed | same | 21 h | 14 | 1,830 | 6,020 |
-| 128 B, distributed | same | 11 h | 14 | 990 | 3,250 |
-| 1 KiB, distributed | same | 2.2 h | 14 | 200 | 660 |
+| 70 min | 118 min | 296 min, fits a 5 h window | 2, 2, 2, 1 | 5 + 5 + 5 + 4 = 19 h | 375 |
+| 130 min | 178 min | 416 min, fits no window | 1 cell per 5 h | 7 x 5 = 35 h | 690 |
+| 140 min | 188 min | 436 min, fits no 5 h window | 1 cell per 6 h | 7 x 6 = 42 h | 828 |
 
-The distributed 64 B and 128 B rows are the reason the full matrix is out of scope: 1.8 x 10^3 host-hours for one block.
+The seven cells are D1-D5 plus T1-T2. The extended cells D6-D8 add one wave each.
 
-### 5.3 Budget controls
+### 5.5 Total
 
-1. Hard fleet deadline at 32 h for the distributed fleet. The tooling already enforces `hard_deadline_seconds`.
-2. Watch-stop at USD 650.
-3. Stop the distributed phase if the D1 fill takes more than 240 min. Do not start D2.
-4. Delete the fleet at the end of each phase. Do not keep a powered-off fleet.
-5. Run the native phase first. It is 4x cheaper per cell and it detects a config error before the fleet runs.
+| phase | host-hours low | USD low | host-hours P50 | USD P50 | host-hours high | USD high |
+|---|---|---|---|---|---|---|
+| (a) native, 16 cells | 24 | 79 | 27 | 89 | 36 | 118 |
+| (a) CPU control, 3 h on `z4m-highmem-32` | 3 | 20 | 3 | 20 | 3 | 20 |
+| (b) distributed, 7 cells | 114 | 375 | 210 | 690 | 252 | 828 |
+| **total** | **141** | **474** | **240** | **799** | **315** | **966** |
+
+The low case needs a distributed fill of 70 min or less. The high case needs a distributed fill of 140 min or more. The step between them is one wave-packing decision, not a gradual change.
+
+### 5.6 Packing rule
+
+1. Run D1 alone in a 5 h window.
+2. Read its fill time F.
+3. If `2 * (F + 48) + 60 <= 300`, put two cells in each 6 h window for the remaining cells.
+4. If F is more than 132 min, use 6 h windows with one cell.
+
+The whole distributed estimate is then a function of one measured number. Do not fix the packing before D1.
+
+### 5.7 Gated single-window option
+
+One reviewed change removes the wave overhead: raise the maximum window to 30 h for this campaign.
+
+| file | line | current rule | needed rule |
+|---|---|---|---|
+| `experiments/gcp-rdma/gcp_manual_compute.py` | 50 | `MAX_FLEET_HOURS = 6` | a per-campaign bound |
+| `experiments/gcp-rdma/gcp_manual_compute.py` | 381-382 | `1 <= hours <= 6` | the reviewed bound |
+| `experiments/gcp-rdma/manual_campaign.py` | 692 | `reservation_hours` 2 to 6 | the reviewed bound |
+
+Result: one six-host window of 23 h holds 7 cells (7 x 178 min + 90 min staging). Cost: 138 host-hours, USD 454. The campaign total falls to USD 563 and saves about 10 h of wall time.
+
+Do not use this number as the base case. It needs a code change, tests and a budget approval for a 30 h reservation. It is also the only option that removes the packing cliff in 5.6.
+
+### 5.8 Budget controls
+
+1. Reserve 6 h windows, never more. The tooling rejects a longer reservation.
+2. Watch-stop at USD 850.
+3. Stop the distributed phase if the D1 fill takes more than 180 min. Do not start D2.
+4. Delete the fleet at the end of every window. Do not keep a powered-off fleet.
+5. Run the native phase first. It costs about one seventh of the distributed phase and it detects a config error before the fleet runs.
+6. Count the windows, not only the cells: 7 distributed cells need 7 launches at 1 cell per window. Confirm Z4M quota and Falcon placement for repeated launches.
 
 ## 6. Run order
 
@@ -279,7 +343,7 @@ The distributed 64 B and 128 B rows are the reason the full matrix is out of sco
 
 ## 7. Data preservation
 
-Keep results only. Do not export a database. One cell holds 1.7-2.1 TiB. A cell is reproducible from its config file and its seeds.
+Keep results only. Do not export a database. One cell holds 1.7-2.4 TiB. A cell is reproducible from its config file and its seeds.
 
 | artifact | size per cell | why |
 |---|---|---|
@@ -323,8 +387,8 @@ Total: under 2 MB per cell, under 40 MB for the campaign. Store it in the campai
 
 ## 10. Open decisions for the owner
 
-1. Core list (5 distributed cells, USD 533 P50) or extended list (8 cells, USD 620-710).
-2. Keep the 30-minute measured phase, or use the 10-minute value from the paper text (saves USD 78).
+1. Core list (5 distributed cells, USD 533 P50) or extended list (8 cells, USD 708 P50).
+2. Keep the 30-minute measured phase, or use the 10-minute value from the paper text (saves USD 65).
 3. Approve the USD 800 cap, or cap at USD 600 and drop the TCP control pair.
 
 ## 11. Pricing sources

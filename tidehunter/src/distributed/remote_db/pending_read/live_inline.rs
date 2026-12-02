@@ -5,6 +5,9 @@ use crate::distributed::tcp::live_read::{
 };
 use crate::lock_metrics::{self, LockClass};
 
+/// Checks between two clock reads of an inline submission's token retry.
+const INLINE_TOKEN_RETRY_STEP: u32 = 64;
+
 #[cfg(test)]
 mod test_support;
 
@@ -74,25 +77,21 @@ impl ReadService {
         let Some(registry) = self.state.flights.get(node) else {
             return Err(LocalDbError::new("read reactor stopped"));
         };
-        let mut flights = lock_metrics::mutex_lock(LockClass::ReadFlights, registry);
-        if flights.find(node, position).is_some() {
+        if registry.find(node, position, false).is_some() {
             return fallback(
                 |d| &d.live_inline_fallback_coalesced,
                 "live_inline_fallback_coalesced",
             );
         }
-        let Some(slot) = flights.available_slot(&self.state.flight_ready) else {
+        // The slot credit is claimed with a CAS; every refusal below releases
+        // it through the guard until the published flight takes ownership.
+        let Some(slot) = registry.claim_slot(node, position, &self.state.flight_ready) else {
             return fallback(
                 |d| &d.live_inline_fallback_credit,
                 "live_inline_fallback_credit",
             );
         };
-        if !flights.reserve_entries(1, &self.state.flight_ready) {
-            return fallback(
-                |d| &d.live_inline_fallback_credit,
-                "live_inline_fallback_credit",
-            );
-        }
+        let mut claimed = FlightSlotClaim::new(&self.state, node, slot);
         let (lane, reservation, lane_credit, admission, inline_count) = {
             // Acquire: pair with close/poison and admission-pause publication.
             if self.failed() || self.state.stopped.load(Ordering::Acquire) {
@@ -209,15 +208,46 @@ impl ReadService {
                     .fetch_max(inline_count, Ordering::Relaxed);
             }
         }
-        // Lane work and inline flights are exclusive, so only another inline
-        // caller can hold the driver lock, and only across a short
-        // submission or a drain. The client lock is not taken at all: the
-        // counters and the transport timeout were captured at lane build.
-        let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
-        let Some(cache) = driver.live_cache.as_mut() else {
+        // Lane work and inline flights are exclusive, and the client lock is
+        // not taken at all: the counters and the transport timeout were
+        // captured at lane build. The ring-owner token is tried, never parked
+        // on: a peer's short turn is retried with yields, and a cache the lane
+        // worker or a control turn owns takes the counted fallback below. The
+        // cache-state lending slot is never held across a syscall.
+        let mut retries = 0u32;
+        let mut owner = loop {
+            if let Some(owner) = CacheOwner::try_acquire(&lane) {
+                break Some(owner);
+            }
+            // Peers admitted means the token holder is another inline turn
+            // (a short submission or one reap pass): keep retrying without
+            // parking. Falling back here would strand a caller whose
+            // admission only those peers can advance. When no peer is
+            // admitted, the lane worker or a control turn owns the cache, so
+            // take the counted fallback instead of spinning on a potentially
+            // long hold. The read's absolute deadline bounds the retry.
+            if lane.scheduling.inline_count() <= 1 {
+                break None;
+            }
+            if retries == INLINE_TOKEN_RETRY_STEP {
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                retries = 0;
+            }
+            retries += 1;
+            std::thread::yield_now();
+        };
+        let Some(mut owner) = owner.take() else {
             return declined(
-                |d| &d.live_inline_fallback_busy,
-                "live_inline_fallback_busy",
+                |d| &d.live_inline_fallback_ring,
+                "live_inline_fallback_ring",
+            );
+        };
+        let Some(cache) = owner.cache() else {
+            return declined(
+                |d| &d.live_inline_fallback_ring,
+                "live_inline_fallback_ring",
             );
         };
         let counters = cache.lane_counters().cloned();
@@ -241,18 +271,16 @@ impl ReadService {
             // reservation silently, so it could not signal progress.
             _credit: admission.into_credit(),
         });
-        flights.insert(&flight);
-        // No I/O under the registry lock: the flight is visible to a second
-        // reader of the same position, which then declines at `find`.
-        drop(flights);
+        registry.insert(&flight);
+        // The flight is visible to a second reader of the same position, which
+        // then declines at `find`; the published flight owns the credit.
+        claimed.publish();
         let begun = cache.begin_inline(position, io_deadline, trace);
-        drop(driver);
+        // The token covers only submission: return the cache before waiting.
+        drop(owner);
         let handle = match begun {
             Ok(handle) => handle,
             Err(error) => {
-                let mut flights = lock_metrics::mutex_lock(LockClass::ReadFlights, registry);
-                flights.clear_slot(slot);
-                drop(flights);
                 drop(flight);
                 drop(lane_credit);
                 drop(reservation);
@@ -322,16 +350,14 @@ impl ReadService {
             entered.send(()).unwrap();
             resume.recv().unwrap();
         }
-        // Lane work never joins this flight (`FlightRegistry::find_lane`), and
-        // every upgrade of the registry's weak flight happens under this lock,
-        // so the producer is the flight's only consumer here. Hold the lock
-        // through the lane release: a caller that misses the unregistered
-        // flight must observe a released lane, not transient backpressure from
-        // this producer's retired I/O.
+        // Lane work never joins this flight (`FlightRegistry::find` with
+        // `lane_only`), and the producer is the flight's only consumer here.
+        // Retire the signal before the lane credit is released: a caller that
+        // misses the unregistered flight must observe a released lane, not
+        // transient backpressure from this producer's retired I/O. The slot
+        // credit returns when the last flight `Arc` drops.
         *lock_metrics::mutex_lock(LockClass::ReadInlineWaker, &self.state.inline_wakers[slot]) =
             Weak::new();
-        let mut flights = lock_metrics::mutex_lock(LockClass::ReadFlights, registry);
-        flights.clear_slot(slot);
         if let Some(trace) = trace {
             trace.event(if result.is_err() {
                 "flight_error"
@@ -341,7 +367,6 @@ impl ReadService {
         }
         drop(lane_credit);
         drop(reservation);
-        drop(flights);
         drop(flight);
         self.state.retire_flight_and_notify(slot);
         match result {
@@ -450,7 +475,7 @@ impl ReadService {
             // leader registers as a poll sleeper between the two.
             let observed = handle.flight.wake_epoch();
             // Both are atomics: a leader woken by its own CQE leaves here
-            // without taking the driver lock that `finish_inline` takes next.
+            // without taking the cache that `finish_inline` takes next.
             if handle.flight.is_done() {
                 break;
             }
@@ -465,13 +490,17 @@ impl ReadService {
             if now >= handle.deadline {
                 break;
             }
-            let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
-            let Some(cache) = driver.live_cache.as_mut() else {
-                // The lane worker owns the cache for one control turn and
-                // restores it when no flight is active. Wait for it instead
-                // of failing a live flight; the caller's deadline still
-                // bounds this wait.
-                drop(driver);
+            // Never wait on the ring-owner token: an inline peer or the
+            // worker owns it for one turn. Yield and recheck; the flight's own
+            // deadline bounds this.
+            let Some(mut owner) = CacheOwner::try_acquire(lane) else {
+                if Instant::now() >= handle.deadline {
+                    break;
+                }
+                std::thread::yield_now();
+                continue;
+            };
+            let Some(cache) = owner.cache() else {
                 if Instant::now() >= handle.deadline {
                     break;
                 }
@@ -490,14 +519,14 @@ impl ReadService {
                             .live_inline_reap_contentions
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    // Sample the epoch under the driver lock. A leader hands
+                    // Sample the epoch while owning the cache. A leader hands
                     // its turn to this flight and wakes it under the same
-                    // lock, so a waiter that carries this value never sleeps
-                    // through a handoff that has already happened.
+                    // ownership, so a waiter that carries this value never
+                    // sleeps through a handoff that has already happened.
                     let observed = handle.flight.wake_epoch();
                     let bound = cache.inline_wait_bound(handle, now);
                     let until = (now + bound).min(handle.deadline);
-                    drop(driver);
+                    drop(owner);
                     // Test-only pause in the claim-to-wait window, where a
                     // handoff wake can land.
                     #[cfg(test)]
@@ -510,11 +539,11 @@ impl ReadService {
                 }
                 InlineReapRole::Leader => {
                     // Test-only pause after leadership is claimed. Drop the
-                    // driver so another reader can still submit while the
+                    // cache so another reader can still submit while the
                     // leader is parked; leadership stays with this flight.
                     #[cfg(test)]
                     if let Some((entered, resume)) = self.state.inline_leader_pause.lock().take() {
-                        drop(driver);
+                        drop(owner);
                         entered.send(()).unwrap();
                         resume.recv().unwrap();
                         continue;
@@ -551,7 +580,7 @@ impl ReadService {
                     // Computed for both branches: the polled pass ignores it,
                     // and the bound is one minimum over the grant's flights.
                     let bound = cache.inline_wait_bound(handle, now);
-                    drop(driver);
+                    drop(owner);
                     if polled {
                         // A polled ring has no completion eventfd. Its reaping
                         // pass already entered the kernel with
@@ -591,13 +620,24 @@ impl ReadService {
                 }
             }
         }
-        let (result, handed) = {
-            let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
-            match driver.live_cache.as_mut() {
-                Some(cache) => cache.finish_inline(handle),
-                None => (None, false),
+        // Finishing needs the cache briefly (result, leadership handoff).
+        // Try without parking first; after the deadline a blocking acquire is
+        // the fail-safe that cannot leave the flight registered forever.
+        let finished = loop {
+            if let Some(mut owner) = CacheOwner::try_acquire(lane) {
+                let finished = owner.cache().map(|cache| cache.finish_inline(handle));
+                drop(owner);
+                break finished;
             }
+            if Instant::now() >= handle.deadline {
+                let mut owner = CacheOwner::acquire(lane);
+                let finished = owner.cache().map(|cache| cache.finish_inline(handle));
+                drop(owner);
+                break finished;
+            }
+            std::thread::yield_now();
         };
+        let (result, handed) = finished.unwrap_or((None, false));
         if handed {
             // Relaxed: operator counter; the handoff is published by the
             // flight signal itself.

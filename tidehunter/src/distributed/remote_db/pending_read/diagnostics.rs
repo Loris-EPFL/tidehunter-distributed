@@ -93,6 +93,7 @@ read_diagnostics!(
     live_inline,
     live_inline_fallback_drain,
     live_inline_fallback_busy,
+    live_inline_fallback_ring,
     live_inline_fallback_grant,
     live_inline_fallback_credit,
     live_inline_fallback_paused,
@@ -337,6 +338,11 @@ impl ReadProfileMonitor {
             "read_singleflight_metadata_bytes",
             self.state.flight_metadata_bytes as u64,
         );
+        // Coverage of the best-effort fingerprint index: a probe miss is a
+        // coalescing miss, not an error. Exported so the loss is visible.
+        let (probe_misses, coalesced) = self.state.index_coverage();
+        set("read_singleflight_index_probe_misses", probe_misses);
+        set("read_singleflight_index_coalesced", coalesced);
     }
     /// Sequential, lock-free snapshots of configured partitions; not a global cut.
     pub fn visit_partitions(&self, set: &mut impl FnMut(u32, &'static str, u64)) {
@@ -369,6 +375,18 @@ pub(super) fn deadline_error(message: &'static str) -> LocalDbError {
 }
 
 impl State {
+    /// Fingerprint-index lookups that probed without a match, and lookups that
+    /// joined a flight, summed over owners.
+    pub(super) fn index_coverage(&self) -> (u64, u64) {
+        let mut misses = 0u64;
+        let mut coalesced = 0u64;
+        for registry in &self.flights {
+            misses += registry.probe_misses();
+            coalesced += registry.coalesced();
+        }
+        (misses, coalesced)
+    }
+
     /// One caller-visible read timeout, per service and per owner partition.
     pub(super) fn note_read_timeout(&self, node: usize) {
         self.diagnostics
