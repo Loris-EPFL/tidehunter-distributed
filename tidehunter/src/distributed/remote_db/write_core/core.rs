@@ -224,6 +224,13 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
     pub publisher: Mutex<PublisherState>,
+    /// Mirror of `publisher.published_next`, stored with `Release` by the
+    /// publication pass after it advanced the index cut, and read with
+    /// `Acquire` by a caller that only asks whether its own batch is already
+    /// readable. The Acquire load pairs with that Release store, so a value
+    /// that covers the caller's version also makes the cut it named visible.
+    /// It never regresses: publication is the only writer and it is monotone.
+    pub published_floor: AtomicU64,
     pub floor_changed: Condvar,
     /// Serialises owner-file retirement with the callback-start adoption of a
     /// relocation pass. It carries no state: the watermark is computed from the
@@ -287,6 +294,9 @@ impl WriteCore {
         let hash = RandomState::new();
         let in_flight = InFlight::new(parallelism, hash.clone());
         let receipts = open.publisher.recent.probe();
+        // The publication pass re-stores this on every advance; a reopen starts
+        // from the recovered frontier (an empty epoch 0 before any publication).
+        let published_floor = open.publisher.published_next;
         let capacity = open.config.max_pending_batches;
         let owner_controls = open
             .clients
@@ -312,6 +322,7 @@ impl WriteCore {
             read_cache: open.read_cache,
             write_profile: open.write_profile,
             write_timeline: open.write_timeline,
+            published_floor: AtomicU64::new(published_floor),
             floor_changed: Condvar::new(),
             retirement: Mutex::new(()),
             r1_events: Default::default(),
@@ -561,8 +572,10 @@ impl WriteCore {
     /// Waits until the published contiguous prefix covers every sequence below
     /// `next`. The publisher sets the table's publication cut under the same
     /// lock that advances `published_next`, so a read at `table.current()` sees
-    /// every batch below `next` once this returns. Holds no lock but the
-    /// publisher mutex, which the condvar releases while parked.
+    /// every batch below `next` once this returns. A caller the published floor
+    /// already covers reads the released mirror and takes no lock; otherwise
+    /// this holds no lock but the publisher mutex, which the condvar releases
+    /// while parked.
     fn wait_floor_covers(
         &self,
         next: u64,
@@ -581,6 +594,20 @@ impl WriteCore {
         deadline: std::time::Instant,
         mut own: Option<&mut ReadableSplit>,
     ) -> Result<(), LocalDbError> {
+        // Fast path for a caller whose batch already published (the common case
+        // for an acknowledged write: the owner worker publishes, then this
+        // caller asks). The publication pass stored this mirror with `Release`
+        // after it advanced the index cut, so an `Acquire` load that covers
+        // `next` is exactly the readable contract and costs no mutex. A caller
+        // that is not covered falls through to the parked path below, whose
+        // first iteration re-checks the predicate under the lock: no wake-up is
+        // ever lost to this load.
+        if self.published_floor.load(Ordering::Acquire) >= next {
+            if let Some(own) = own.as_deref_mut() {
+                own.observe(&self.sequencer);
+            }
+            return Ok(());
+        }
         let (mut publisher, mut charge) = self.publisher_lock_parking(PublisherLockClass::Other);
         loop {
             if let Some(own) = own.as_deref_mut() {
@@ -628,12 +655,10 @@ impl WriteCore {
             return Ok(version);
         }
         #[cfg(test)]
-        if self
-            .publisher_lock(PublisherLockClass::Other)
-            .published_next
-            <= version.sequence
-        {
+        if self.published_floor.load(Ordering::Acquire) <= version.sequence {
             // The same signal a drain sends before it waits for the prefix.
+            // Read from the lock-free mirror so the observation costs the
+            // caller no publisher acquisition.
             let entered = self.test_hooks.lock().drain_wait_entered.take();
             if let Some(entered) = entered {
                 let _ = entered.try_send(());
@@ -798,6 +823,13 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn published_next(&self) -> u64 {
         self.publisher_lock(PublisherLockClass::Other)
             .published_next
+    }
+
+    /// The lock-free mirror a covered caller reads instead of the publisher
+    /// mutex. Tests compare it with [`Self::published_next`], which is
+    /// authoritative, to prove the two never diverge.
+    pub(in crate::distributed::remote_db) fn published_floor(&self) -> u64 {
+        self.published_floor.load(Ordering::Acquire)
     }
 
     /// Allocated generations whose slot has not yet returned to the ring.
