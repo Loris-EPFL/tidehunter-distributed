@@ -679,6 +679,7 @@ def plan(coordinator, owners):
 class SuiLauncher:
     def __init__(self, *, remote, build_root, fixture, output, guest_root, stage_dir,
                  config_dir, resources, tier='native', owners=2,
+                 visibility='native', recovery='native',
                  fragment_mib=None, deadline=900, extra_run=(), transport='efa',
                  live_transport='rdma', coordinator_cache_mib=None, shard_cache_mib=0,
                  schema=None, disk_sample_seconds=10, port=OWNER_CONTROL_PORT,
@@ -695,6 +696,12 @@ class SuiLauncher:
         self.config_dir = Path(config_dir).resolve()
         self.resources = Path(resources).resolve()
         self.tier = tier
+        if visibility not in deployment.VISIBILITY_MODES:
+            raise ValueError('visibility must be native or global_prefix')
+        if recovery not in deployment.RECOVERY_CONTRACTS:
+            raise ValueError('recovery must be native or committed_witness')
+        self.visibility = visibility
+        self.recovery = recovery
         self.owners = owners
         self.fragment_mib = (ledger_module.DEFAULT_FRAGMENT_MIB
                              if fragment_mib is None else fragment_mib)
@@ -794,6 +801,10 @@ class SuiLauncher:
                    '--coordinator-cache-mib', str(self.coordinator_cache_mib),
                    '--shard-cache-mib', str(self.shard_cache_mib),
                    '--write-profile-limit', str(self.write_profile_limit)]
+        if self.visibility != 'native':
+            command += ['--visibility', self.visibility]
+        if self.recovery != 'native':
+            command += ['--recovery', self.recovery]
         if self.resident_reads is not None:
             command += ['--resident-reads', str(self.resident_reads)]
         subprocess.run(command, check=True, timeout=600)
@@ -801,6 +812,9 @@ class SuiLauncher:
         self.external = json.loads(manifest_path.read_text())
         if self.external.get('owners') != self.owners:
             raise ValueError('prepared owner count differs')
+        if ((self.external.get('visibility', 'native'), self.external.get('recovery', 'native'))
+                != (self.visibility, self.recovery)):
+            raise ValueError('prepared contract modes differ from the launcher request')
 
     def endpoints(self):
         """The owner control and live-target addresses this replay dials."""
@@ -1315,6 +1329,12 @@ class SuiLauncher:
             command += ['--hold-seconds', str(self.hold_seconds)]
         if self.resident_reads is not None:
             command += ['--resident-reads', str(self.resident_reads)]
+        # A frozen run.py predates the mode flags, and its documents already
+        # default to native; only an opt-in arm passes them explicitly.
+        if self.visibility != 'native':
+            command += ['--visibility', self.visibility]
+        if self.recovery != 'native':
+            command += ['--recovery', self.recovery]
         return command + list(self.extra_run)
 
 
@@ -1370,6 +1390,7 @@ class SuiLauncher:
         if not resources_written:
             raise LaunchError('run.py exited without requesting resource evidence')
         receipt = dict(complete=True, exit_code=code, tier=self.tier,
+                       visibility=self.visibility, recovery=self.recovery,
                        owners=self.owners,
                        build_manifest_sha256=build.digest(
                            self.build_root / 'build-manifest.json'))
@@ -1507,6 +1528,12 @@ def main():
                         default='rdma')
     parser.add_argument('--durability-tier', choices=('native', 'synchronous'),
                         default='native')
+    parser.add_argument('--visibility', choices=deployment.VISIBILITY_MODES,
+                        default='native',
+                        help='coordinator live-visibility mode; native is the single-host default')
+    parser.add_argument('--recovery', choices=deployment.RECOVERY_CONTRACTS,
+                        default='native',
+                        help='coordinator recovery contract; native is the default')
     parser.add_argument('--fragment-mib', type=int,
                         default=ledger_module.DEFAULT_FRAGMENT_MIB)
     parser.add_argument('--deadline', type=int, default=900)
@@ -1691,6 +1718,7 @@ def main():
         config_dir=args.external_config_dir or output.with_name(output.name + '-external-config'),
         resources=args.resources or output.with_name(output.name + '-resources.json'),
         tier=args.durability_tier, owners=2, fragment_mib=args.fragment_mib,
+        visibility=args.visibility, recovery=args.recovery,
         deadline=args.deadline, extra_run=args.run_args,
         transport=args.transport, live_transport=args.live_transport,
         coordinator_cache_mib=args.coordinator_cache_mib,

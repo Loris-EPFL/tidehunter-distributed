@@ -21,8 +21,10 @@ use crate::storage::Storage;
 use kv_research::backends::tidehunter::TidehunterBackend;
 use minibytes::Bytes;
 use prometheus::Registry;
+use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
+use tidehunter::distributed::remote_db::{RecoveryContract, VisibilityMode};
 use tidehunter::distributed::sui::Db as SuiDb;
 use tidehunter::key_shape::{KeyShape, KeySpace};
 
@@ -56,6 +58,33 @@ fn require_native_tier(options: &serde_json::Value) -> Result<(), String> {
     }
 }
 
+/// Contract modes the prepared case asks for. The explicit run key wins over
+/// the prepared `external_remote_config` document; an absent key is the
+/// engine's `native` default. Unknown values are refused here, before the
+/// open, so a misspelt arm cannot silently run as native.
+fn contract_modes(options: &serde_json::Value) -> Result<(&'static str, &'static str), String> {
+    let requested = |key: &str| {
+        options.get(key).or_else(|| {
+            options
+                .get("external_remote_config")
+                .and_then(|remote| remote.get(key))
+        })
+    };
+    // Deserialize with the engine enums, so the mode names, snake_case spelling
+    // and typo rejection cannot drift from the engine.
+    let visibility = match requested("visibility") {
+        Some(value) => VisibilityMode::deserialize(value)
+            .map_err(|error| format!("prepared case visibility: {error}"))?,
+        None => VisibilityMode::Native,
+    };
+    let recovery = match requested("recovery") {
+        Some(value) => RecoveryContract::deserialize(value)
+            .map_err(|error| format!("prepared case recovery: {error}"))?,
+        None => RecoveryContract::Native,
+    };
+    Ok((visibility.as_str(), recovery.as_str()))
+}
+
 /// The coordinator database directory the prepared case names.
 fn prepared_coordinator_path(options: &serde_json::Value) -> Result<&str, String> {
     options
@@ -67,6 +96,9 @@ fn prepared_coordinator_path(options: &serde_json::Value) -> Result<&str, String
 pub struct DistributedTidehunter {
     db: Arc<SuiDb>,
     ks: KeySpace,
+    /// Live-visibility mode and recovery contract the prepared case opened
+    /// with; the native defaults when the document omitted the keys.
+    modes: (&'static str, &'static str),
     /// The research backend owns the open; its `Drop` drains and closes the
     /// database. `None` appears only in tests that open a native `sui::Db`.
     _owner: Option<TidehunterBackend>,
@@ -88,6 +120,7 @@ impl DistributedTidehunter {
         .map_err(|error| format!("parse {}: {error}", config_path.display()))?;
         let options = case_options(&document)?;
         require_native_tier(options)?;
+        let modes = contract_modes(options)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -113,6 +146,7 @@ impl DistributedTidehunter {
         Ok(Arc::new(Self {
             db,
             ks,
+            modes,
             _owner: Some(owner),
         }))
     }
@@ -134,6 +168,11 @@ impl DistributedTidehunter {
             .map(|owner| owner.effective_configuration())
     }
 
+    /// Live-visibility mode and recovery contract of the prepared case.
+    pub fn contract_modes(&self) -> (&'static str, &'static str) {
+        self.modes
+    }
+
     #[cfg(test)]
     fn from_native_parts(db: Arc<SuiDb>) -> Self {
         let ks = db
@@ -145,6 +184,7 @@ impl DistributedTidehunter {
         Self {
             db,
             ks,
+            modes: ("native", "native"),
             _owner: None,
         }
     }

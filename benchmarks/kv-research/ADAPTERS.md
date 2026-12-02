@@ -485,6 +485,24 @@ therefore a file-level field, not a `samples.csv` column. Native and Valkey runs
 fixed contract (`page_cache`, `value_wal_barrier`, `value_wal_group_barrier`, `appendfsync_always`) through the same
 `durability` object.
 
+**Contract modes (visibility and recovery).** Two coordinator settings select the contract of a
+distributed Tidehunter run; both default to the native single-host contract and are recorded even
+at the default:
+
+| Key | Values | Default | Contract |
+|---|---|---|---|
+| `visibility` | `native`, `global_prefix` | `native` | `native`: a write is readable once its own batch is inserted (batch atomic for readers, no cross-owner prefix wait). `global_prefix`: a live read sees the contiguous published prefix and an acknowledgement waits for it. |
+| `recovery` | `native`, `committed_witness` | `native` | `native`: recovery replays every CRC-valid owner WAL frame, including an uncertain write whose reply was lost. `committed_witness`: recovery stops at the on-device commit record; a write whose reply was lost is dropped on reopen. |
+
+The resolution order is the explicit `backend.options.visibility`/`recovery` key, then the
+prepared `external_remote_config` document, then `native`. An unknown value fails config
+validation. The adapter records the opened mode in `configuration.visibility`,
+`configuration.recovery` and `configuration.contract_modes` (which also states the rule), so
+`backend_info.configuration` and `manifest.json` carry both. The runner records
+`run.visibility` and `run.recovery` (requested mode, default flag, backend receipt) and fails at
+startup unless the backend receipt confirms the requested mode. Only Tidehunter has these keys;
+the modes do not change the acknowledgement tier, the comparison cohort or the crash-loss set.
+
 Native `value_wal_group_barrier` removes the unshared per-put barrier from the concurrent
 durable comparison. A shared run must start after the caller enters the post-mutation
 barrier. It syncs the same registered Value-WAL files and directory. A failed sync fails

@@ -2161,8 +2161,9 @@ def load_cells(args, tag):
         if unknown:
             raise RehearsalError("selected perf cells are unknown: "
                                  + ", ".join(sorted(str(name) for name in unknown)))
-        return spec, [prepare_cell(by_id[name], tag, args.max_keys)
-                      for name in sorted(wanted)]
+        return spec, apply_contract_arm(
+            [prepare_cell(by_id[name], tag, args.max_keys) for name in sorted(wanted)],
+            args)
     selected = select_cells(jobs)
     cells = [prepare_cell(job, tag, args.max_keys) for job in selected]
     if args.cells is not None:
@@ -2172,7 +2173,36 @@ def load_cells(args, tag):
             raise RehearsalError("selected cells are unknown: "
                                  + ", ".join(sorted(wanted - known)))
         cells = [cell for cell in cells if cell["case_id"] in wanted]
-    return spec, cells
+    return spec, apply_contract_arm(cells, args)
+
+
+def apply_contract_arm(cells, args):
+    """Apply an explicit visibility/recovery arm to the chosen cells only.
+
+    The default native arm writes nothing, so the 16-cell structure, ids and
+    digests are unchanged. A non-default arm gets a suffix so its case id can
+    never collide with the native cell's evidence.
+    """
+    visibility = args.visibility
+    recovery = args.recovery
+    if visibility not in ('native', 'global_prefix'):
+        raise RehearsalError("invalid visibility: " + str(visibility))
+    if recovery not in ('native', 'committed_witness'):
+        raise RehearsalError("invalid recovery: " + str(recovery))
+    if visibility == 'native' and recovery == 'native':
+        return cells
+    suffix = ("-vis-" + visibility if visibility != 'native' else "") + (
+        "-rec-" + recovery if recovery != 'native' else "")
+    for cell in cells:
+        if visibility != 'native':
+            cell["visibility"] = visibility
+        if recovery != 'native':
+            cell["recovery"] = recovery
+        if not cell["case_id"].endswith(suffix):
+            cell["case_id"] = (cell["case_id"] + suffix)[:160].strip("-")
+        if not CASE_ID.fullmatch(cell["case_id"]):
+            raise RehearsalError("cannot derive a bounded contract-arm case id")
+    return cells
 
 
 def run_qualification(controller, mode, job, transport="tcp"):
@@ -2538,6 +2568,12 @@ def main(argv=None):
     parser.add_argument("--image", default="tidehunter-rehearsal:latest")
     parser.add_argument("--cells", default=None,
                         help="comma-separated derived case ids; default is all selected cells")
+    parser.add_argument("--visibility", choices=("native", "global_prefix"),
+                        default="native",
+                        help="coordinator live-visibility arm of the chosen cells")
+    parser.add_argument("--recovery", choices=("native", "committed_witness"),
+                        default="native",
+                        help="coordinator recovery contract arm of the chosen cells")
     parser.add_argument("--native-cells", default=None,
                         help="comma-separated native twin case ids; runs on this host "
                              "with no containers, root, RDMA or SPDK")
@@ -2550,6 +2586,8 @@ def main(argv=None):
                         help="keep containers and fixture for inspection")
     args = parser.parse_args(argv)
     if args.native_cells is not None:
+        if args.visibility != "native" or args.recovery != "native":
+            raise SystemExit("the native twin has no remote database; a contract arm needs the mixed fleet")
         return run_native_rehearsal(args)
     if not 1024 <= args.max_keys <= 8192:
         raise SystemExit("--max-keys must be 1024..8192")

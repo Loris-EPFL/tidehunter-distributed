@@ -130,6 +130,7 @@ Same driver, same config object; only the storage adapter differs.
 | owner value/WAL geometry | `db_parameters.frag_size`, `wal_file_size` | owner `storage.fragment_bytes`/`wal_file_bytes` in the prepared `remote.json` | owner geometry is provisioned by the prepare tool before any open, so it cannot be set by the client config; it is recorded in the effective-configuration evidence |
 | snapshot control | `start_periodic_snapshot` unless `--no-snapshot` | coordinator policy from the index rows; `--no-snapshot` is refused | no equivalent switch, so no silent no-op |
 | acknowledgement contract | reply at page cache | prepared case must declare `durability_tier: native` (owner page cache); another tier is refused | never mix tiers; the tier is also evidence from the prepared case, and the log prints the contract |
+| live visibility and recovery contract | single-host visibility and recovery | prepared case defaults to `visibility: native` and `recovery: native`; an explicit `global_prefix` or `committed_witness` arm is accepted and printed | the default is the single-host contract; an opt-in arm is a labelled contract change, never a silent one |
 | measured fields | `Write test done`, `Mixed test done`, `Latency(mcs)` | identical lines; only `Periodic snapshot`/`Distributed ...` context lines differ | same parser |
 | Prometheus | `db="tidehunter"` | `db="tidehunter-distributed"` | distinguishes scrapes; the log lines carry no db name |
 | `Storage used` | whole DB dir | coordinator dir only (owner bytes are not visible to the driver) | reported as-is, labelled here |
@@ -165,7 +166,13 @@ paper-benchmark --backend dist \
 3. `--db-path` must name the coordinator directory inside the prepared
    document; the driver compares the two absolute paths and refuses a
    mismatch, because `Storage used` measures that directory.
-4. The distributed case must be a fresh coordinator directory for a fill. A
+4. The distributed case's `visibility` and `recovery` keys (run options first,
+   then the prepared `external_remote_config`, else `native`) are validated
+   before the open and printed in the `Distributed contract modes:` report line
+   and the effective-configuration JSON. Native means a write is visible when
+   its own batch is inserted (no cross-owner prefix) and recovery replays every
+   CRC-valid owner WAL frame; `global_prefix`/`committed_witness` are opt-in.
+5. The distributed case must be a fresh coordinator directory for a fill. A
    reopen needs the same shape and the same index rows, which this driver
    derives from the same config. The coordinator records the keyspace shape
    at its provisioning open and refuses a reopen with another shape, so a

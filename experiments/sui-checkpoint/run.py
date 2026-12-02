@@ -802,6 +802,19 @@ def external_durability_error(config, tier):
     return None
 
 
+def external_contract_error(config, visibility, recovery):
+    """Return why an external deployment does not state the requested modes, or None."""
+    if visibility not in deployment.VISIBILITY_MODES:
+        raise ValueError('visibility must be native or global_prefix')
+    if recovery not in deployment.RECOVERY_CONTRACTS:
+        raise ValueError('recovery must be native or committed_witness')
+    stated = deployment.contract_modes(config)
+    if stated != (visibility, recovery):
+        return (f'requested contract modes {(visibility, recovery)!r} differ from '
+                f'the external config {stated!r}')
+    return None
+
+
 def frozen_mutex_count(fixture):
     """The mutex count the frozen producer's checkpoint keyspace declares.
 
@@ -1431,6 +1444,10 @@ def main():
                         help='distinct RF1 owner processes/hosts per database (default 2; no five-owner assumption)')
     parser.add_argument('--durability-tier', choices=('native', 'synchronous'), default='synchronous',
                         help='store acknowledgement tier; native is the Sui production default (db sync disabled)')
+    parser.add_argument('--visibility', choices=deployment.VISIBILITY_MODES, default='native',
+                        help='coordinator live-visibility mode; native is the single-host default, global_prefix is opt-in')
+    parser.add_argument('--recovery', choices=deployment.RECOVERY_CONTRACTS, default='native',
+                        help='coordinator recovery contract; native is the default, committed_witness is opt-in')
     parser.add_argument('--fragment-mib', type=int,
                         default=campaign_ledger.DEFAULT_FRAGMENT_MIB,
                         help='engine fragment size in MiB; the production campaign '
@@ -1641,6 +1658,7 @@ def main():
         durability=('synchronous durable whole-batch publication' if args.durability_tier == 'synchronous'
                     else 'native appended-frontier acknowledgement (RAM ack, Sui production tier)'),
         durability_tier=args.durability_tier,
+        visibility=args.visibility,recovery=args.recovery,
         fixture=str(fixture),fixture_files=fixture_files,checkpoint_limit=tip,
         checkpoint_digest=replay_digest,source_checkpoint_digest=expected_digest,
         build_manifest_sha256=build.digest(build_root/'build-manifest.json'),source_archive_sha256=manifest['source_archive_sha256'],
@@ -1722,6 +1740,9 @@ def main():
             mismatch = external_durability_error(config, args.durability_tier)
             if mismatch is not None:
                 raise ValueError(mismatch)
+            mismatch = external_contract_error(config, args.visibility, args.recovery)
+            if mismatch is not None:
+                raise ValueError(mismatch)
             for name, database in config['databases'].items():
                 if deployment.is_software(database['tls']['transport']):
                     raise ValueError('external software fabric is loopback-only in the native engine')
@@ -1743,8 +1764,10 @@ def main():
                 raise ValueError('external manifest owner count differs from the requested owners')
             if (external_manifest['config_sha256'] != build.digest(config_path)
                     or external_manifest['build_manifest_sha256'] != result['build_manifest_sha256']
-                    or external_manifest['shard_cache_bytes'] != result['cache']['shard_bytes']):
-                raise ValueError('external storage source/config/cache binding differs')
+                    or external_manifest['shard_cache_bytes'] != result['cache']['shard_bytes']
+                    or (external_manifest.get('visibility', 'native'), external_manifest.get('recovery', 'native'))
+                    != (args.visibility, args.recovery)):
+                raise ValueError('external storage source/config/cache/contract binding differs')
             result['external_manifest']=external_manifest
         else:
             config_path=output/'deployment/config.json'
@@ -1754,7 +1777,7 @@ def main():
                 port=args.port,transport=args.local_transport,coordinator_cache=result['cache']['coordinator_bytes'],
                 shard_cache=result['cache']['shard_bytes'],write_profile_limit=args.write_profile_limit,
                 resident_reads=resident, owner_tier=args.durability_tier,
-                live_transport='tcp')
+                live_transport='tcp', visibility=args.visibility, recovery=args.recovery)
             for index,node in enumerate(nodes):
                 child=owned.start(f'storage-{index}',[bins/'storage-node','--experimental-storage-node',node['launch']])
                 shards.append(child)

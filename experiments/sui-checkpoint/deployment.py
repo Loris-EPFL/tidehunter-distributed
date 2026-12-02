@@ -212,12 +212,36 @@ def check_live_target_pools(pools):
                         '64-port window')
 
 
+VISIBILITY_MODES = ('native', 'global_prefix')
+RECOVERY_CONTRACTS = ('native', 'committed_witness')
+
+
+def contract_modes(config):
+    """Contract modes one prepared coordinator document asks for.
+
+    Absent keys are the engine's native default, so a document written before
+    these keys existed reports native. Every database of one document must name
+    the same two modes.
+    """
+    modes = {(database.get('visibility', 'native'),
+              database.get('recovery', 'native'))
+             for database in (config.get('databases') or {}).values()}
+    if len(modes) > 1:
+        raise ValueError('prepared databases name different contract modes')
+    return modes.pop() if modes else ('native', 'native')
+
+
 def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, coordinator_cache,
             shard_cache=0, guest_root=None, write_profile_limit=0, resident_reads=None,
             owners=None, owner_transports=None, owner_tier=None, owner_wal='harness',
-            live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None):
+            live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
+            visibility='native', recovery='native'):
     if owner_tier not in (None, 'native', 'synchronous'):
         raise ValueError('owner tier must be native or synchronous')
+    if visibility not in VISIBILITY_MODES:
+        raise ValueError('visibility must be native or global_prefix')
+    if recovery not in RECOVERY_CONTRACTS:
+        raise ValueError('recovery must be native or committed_witness')
     if owner_wal not in ('harness', 'engine_default'):
         raise ValueError('owner WAL layout must be harness or engine_default')
     if type(write_profile_limit) is not int or not 0 <= write_profile_limit <= 65536:
@@ -347,7 +371,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             requests=COORDINATOR_MAX_INFLIGHT_REQUESTS,
             poll_queues=live['queue_geometry']['poll_queues'],
             cache_bytes=coordinator_cache, ring_bytes=live_bytes)
-        databases[namespace] = dict(storage=storage, endpoints=endpoints, tls=client_tls,
+        database = dict(storage=storage, endpoints=endpoints, tls=client_tls,
             timeout=dict(secs=30, nanos=0), max_admitted_batches=storage['max_batches_per_partition'],
             max_pending_batches=128, max_pending_bytes=128*MIB, pipelined_writes=True,
             write_profile_limit=write_profile_limit,
@@ -360,6 +384,14 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 connect_timeout_ms=30000, io_timeout_ms=30000,
                 leased_durability=tier, inline_reads=True,
                 queue_geometry=live['queue_geometry']))
+        # Only an opt-in arm writes the key: a native run stays byte-identical
+        # to a document prepared before these keys existed, so a frozen binary
+        # from an older source revision still parses it.
+        if visibility != 'native':
+            database['visibility'] = visibility
+        if recovery != 'native':
+            database['recovery'] = recovery
+        databases[namespace] = database
     config = dict(root=str(db_root), databases=databases)
     (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')
     (directory / 'nodes.json').write_text(json.dumps(nodes, indent=2)+'\n')
