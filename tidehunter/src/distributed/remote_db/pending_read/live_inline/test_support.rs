@@ -246,12 +246,25 @@ impl ReadService {
     pub(in crate::distributed::remote_db) fn bench_release_inline_held(&self) {
         let lanes = self.lanes[0].read();
         let lane = &lanes[0];
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache")
-            .release_inline_held();
+        // The cache can be lent to an inline turn between two reap passes:
+        // take the ring-owner token instead of assuming the slot still holds
+        // it. The try is bounded so a wrong assumption fails loudly here; a
+        // parking acquire would hang the suite through `Case`'s stop.
+        let deadline = std::time::Instant::now() + self.timeout;
+        let mut owner = loop {
+            if let Some(owner) = CacheOwner::try_acquire(lane) {
+                break owner;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no owner returned the ring token within {:?}",
+                self.timeout
+            );
+            std::thread::yield_now();
+        };
+        if let Some(cache) = owner.cache() {
+            cache.release_inline_held();
+        }
     }
 
     /// Park the next inline waiter that claims the follower role, after the

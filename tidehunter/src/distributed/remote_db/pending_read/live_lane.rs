@@ -255,12 +255,33 @@ impl Drop for LaneInbox<'_> {
     }
 }
 
+/// Create and publish one lane's read waker before any caller can reach the
+/// lane.
+///
+/// This is the lane's startup cache turn. `ReadService::from_clients` runs it
+/// on the constructing thread while the lane is still private, so it cannot
+/// race an inline probe for the lending slot. It never builds a cache: the
+/// lane's one cache exists from construction, and this turn takes that cache
+/// and returns it to the slot.
+pub(super) fn start(lane: &Lane) -> Result<(), crate::distributed::tcp::TcpError> {
+    let mut owner = CacheOwner::acquire(lane);
+    let Some(cache) = owner.cache() else {
+        return Err(crate::distributed::tcp::TcpError::with_kind(
+            std::io::ErrorKind::Other,
+            "live read lane cache missing at start",
+        ));
+    };
+    let waker = cache.waker()?;
+    // A repeated start (tests call it on an open lane) keeps the first waker.
+    let _ = lane.inbox.waker.set(waker);
+    Ok(())
+}
+
 pub(super) fn run(
     state: Arc<State>,
     lane: Lane,
     receiver: mpsc::Receiver<LiveLaneCommand>,
     depth: Arc<AtomicUsize>,
-    waker: LaneWaker,
     epoch: u64,
     max_requests: usize,
 ) {
@@ -281,31 +302,8 @@ pub(super) fn run(
     };
     #[cfg(test)]
     let node = lane.driver.lock().node;
-    // The startup turn owns the cache; it is returned to the lending slot
-    // before the first request so inline callers can use it.
-    let mut owner = CacheOwner::acquire_or_create(&lane);
-    {
-        let Some(cache) = owner.cache() else {
-            return;
-        };
-        match cache.waker() {
-            Ok(created) => {
-                let _ = waker.set(created);
-            }
-            Err(error) => {
-                super::super::record_first_failure(
-                    &state.first_failure,
-                    None,
-                    None,
-                    "live_read_waker",
-                    &error,
-                );
-                state.poison();
-                return;
-            }
-        }
-    }
-    drop(owner);
+    // The lane's startup turn already ran in `from_clients`; the worker has no
+    // startup turn and never creates a cache.
     // Open this lane's live exports once, before its first request, so its
     // first read does not pay the exchange while a caller waits. Lanes start
     // after the fence and before activation, so this overlaps the rest of
