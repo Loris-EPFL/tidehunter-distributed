@@ -141,5 +141,5 @@ fn a_full_window_is_a_miss() {
     }
     let outcome = table.find(key, |_| Some(1u32));
     assert_eq!(outcome.value, None, "a full window is a coalescing miss");
-    assert_eq!(outcome.misses as usize, PROBES, "every probed slot missed");
+    assert_eq!(outcome.misses, PROBES as u64, "every probed slot missed");
 }

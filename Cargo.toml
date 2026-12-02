@@ -2,6 +2,7 @@
 members = [
     "tidehunter",
     "tidehunter-fabric",
+    "tidehunter-sync-core",
     "benchmarks/random_access_speed_test",
     "benchmarks/benchmark",
     "benchmarks/paper-benchmark",
