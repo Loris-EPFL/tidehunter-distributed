@@ -1157,6 +1157,7 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_flush_ns",
     "leased_flush_samples",
     "leased_flush_covered_frames",
+    "leased_flush_bytes",
     "read_lane_pin_failures",
     "leased_bytes",
     "leased_skip_markers",
@@ -1325,6 +1326,7 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
 const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
     "lane_inflight_request_max",
     "lane_inflight_op_max",
+    "max_leased_flush_covered_frames",
     "max_leased_in_flight",
     "max_publication_queue_depth",
     "max_leased_seal_members",

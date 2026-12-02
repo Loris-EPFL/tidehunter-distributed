@@ -55,6 +55,7 @@ const COUNTERS: &[&str] = &[
     "leased_flush_ns",
     "leased_flush_samples",
     "leased_flush_covered_frames",
+    "leased_flush_bytes",
     "read_lane_pin_failures",
     "leased_bytes",
     "leased_skip_markers",
@@ -114,6 +115,7 @@ const PEAKS: &[&str] = &[
     "lane_inflight_request_max",
     "lane_inflight_op_max",
     "max_leased_in_flight",
+    "max_leased_flush_covered_frames",
 ];
 
 fn counts(stats: Option<LiveNvmeStats>) -> Result<Value, String> {

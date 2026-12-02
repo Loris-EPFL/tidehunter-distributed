@@ -74,6 +74,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Non-FUA frames captured by submitted namespace flushes",
         ),
         (
+            "leased_flush_bytes_total",
+            c.leased_flush_bytes,
+            false,
+            "Leased frame bytes made durable by submitted namespace flushes",
+        ),
+        (
+            "leased_flush_covered_frames_max",
+            c.max_leased_flush_covered_frames,
+            true,
+            "Most non-FUA frames one submitted namespace flush captured",
+        ),
+        (
             "read_lane_pin_failures_total",
             c.read_lane_pin_failures,
             false,

@@ -47,6 +47,7 @@
     "leased_bytes",
     "leased_eventfd_unavailable",
     "leased_failed_writes",
+    "leased_flush_bytes",
     "leased_flush_covered_frames",
     "leased_flush_ns",
     "leased_flush_samples",

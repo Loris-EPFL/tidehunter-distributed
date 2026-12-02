@@ -68,6 +68,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
     "leased_worker_spin_hits",
     "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
+    "leased_flush_bytes",
     "read_lane_pin_failures",
     # Read-path io_uring enter calls (submit, wait or a polled reap); the
     # monotonic syscall count that shows the merged inline submit+wait.
@@ -149,7 +150,7 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline",
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
 LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
                     "max_publication_queue_depth", "max_leased_seal_members",
-                    "max_leased_slots_in_flight")
+                    "max_leased_slots_in_flight", "max_leased_flush_covered_frames")
 
 
 def live_nvmeof_expected_counters():
@@ -1069,6 +1070,7 @@ LIVE_NVME_WRITE_COUNTERS = {
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
     "leased_worker_spin_hits",
     "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
+    "leased_flush_bytes",
     "read_lane_pin_failures",
     "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",

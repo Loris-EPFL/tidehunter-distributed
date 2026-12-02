@@ -1424,3 +1424,78 @@ fn a_planned_read_carries_the_credit_and_submits_its_blocks() {
     assert_eq!(&records[0][..], &first[20..28]);
     assert_eq!(&records[1][..], &second[4..12]);
 }
+
+/// S3: each write CQE keeps its own errno.
+///
+/// A pass can reap several write CQEs, and the queue-level `last_write_errno`
+/// then names the latest write only. Here a failed frame and a successful
+/// frame are held, a later successful write clears the queue-level record,
+/// and both held completions are delivered together: the failed frame must
+/// still carry its own `EIO`.
+#[test]
+fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
+    fn wait_until(io: &mut LiveIo, mut ready: impl FnMut(&LiveIo) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(io) {
+            assert!(
+                Instant::now() < deadline,
+                "the local-file queue did not reach the expected state"
+            );
+            io.wait(Duration::from_millis(10)).unwrap();
+            let _ = io.progress().unwrap();
+        }
+    }
+
+    let (_dir, mut io) = fixture_limits(16384, 4, 4 * (4096 + 4095));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.hold_completions(&[1, 2]);
+    io.override_completion_result(1, -libc::EIO);
+    io.submit_write(1, 0, &[7; 4096], LiveWriteSync::None, deadline)
+        .unwrap();
+    io.submit_write(2, 4096, &[9; 4096], LiveWriteSync::None, deadline)
+        .unwrap();
+    wait_until(&mut io, |io| io.held_completions.len() == 2);
+    // A later successful CQE clears the queue-level errno. The two held
+    // completions still name their own outcomes.
+    io.submit_write(3, 8192, &[5; 4096], LiveWriteSync::None, deadline)
+        .unwrap();
+    wait_until(&mut io, |io| {
+        io.stats().completed_write_ops == 2 && io.held_completions.len() == 2
+    });
+    assert_eq!(
+        io.last_write_errno(),
+        None,
+        "the later success must clear the queue-level errno before the held batch is delivered"
+    );
+    io.release_held();
+    let completions = io.progress().unwrap();
+    assert_eq!(
+        completions.len(),
+        2,
+        "both held write CQEs must be delivered in one pass"
+    );
+    let failed = completions
+        .iter()
+        .find(|completion| completion.id == 1)
+        .expect("the failed frame is delivered");
+    assert!(
+        matches!(failed.result, Err(LiveIoError::UnknownWrite)),
+        "a failed write CQE is an unknown write: {:?}",
+        failed.result
+    );
+    assert_eq!(
+        failed.errno,
+        Some(libc::EIO),
+        "the failed frame lost its own errno to the later success"
+    );
+    let succeeded = completions
+        .iter()
+        .find(|completion| completion.id == 2)
+        .expect("the successful frame is delivered");
+    assert!(
+        matches!(succeeded.result, Ok(LiveIoResult::Written)),
+        "the second frame succeeded: {:?}",
+        succeeded.result
+    );
+    assert_eq!(succeeded.errno, None, "a successful frame names no errno");
+}
