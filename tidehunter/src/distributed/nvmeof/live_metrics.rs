@@ -164,6 +164,8 @@ counter_fields!(
     leased_flush_ns,
     leased_flush_samples,
     leased_flush_covered_frames,
+    /// Leased frame bytes made durable by submitted namespace flushes.
+    leased_flush_bytes,
     read_lane_pin_failures,
     /// Reads that survived a verified controller loss: the lane requeued the
     /// members, evicted the dead lease and re-issued the same bytes on a new
@@ -374,6 +376,8 @@ counter_fields!(
     max:
     // Peak over each producer's lifetime; aggregation keeps the largest peak.
     max_leased_in_flight,
+    // Most leased frames one namespace flush covered: frames per flush, peak.
+    max_leased_flush_covered_frames,
     lane_inflight_request_max,
     lane_inflight_op_max,
 );
@@ -570,11 +574,15 @@ impl LiveNvmeCounters {
         self.leased_worker_wait_polls
             .fetch_add(polls, Ordering::Relaxed);
     }
-    pub(crate) fn record_leased_flush(&self, covered_frames: u64) {
+    pub(crate) fn record_leased_flush(&self, covered_frames: u64, covered_bytes: u64) {
         // Relaxed: evidence counters publish no durability state.
         self.leased_flushes.fetch_add(1, Ordering::Relaxed);
         self.leased_flush_covered_frames
             .fetch_add(covered_frames, Ordering::Relaxed);
+        self.leased_flush_bytes
+            .fetch_add(covered_bytes, Ordering::Relaxed);
+        self.max_leased_flush_covered_frames
+            .fetch_max(covered_frames, Ordering::Relaxed);
     }
     pub(crate) fn record_leased_flush_completion(&self, ns: u64) {
         // Relaxed: local observation times do not publish the durable prefix.

@@ -3787,6 +3787,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_flush_ns",
         "leased_flush_samples",
         "leased_flush_covered_frames",
+        "leased_flush_bytes",
         "read_lane_pin_failures",
         "read_controller_resumes",
         "leased_bytes",
