@@ -173,6 +173,54 @@ impl RecoveryContract {
     }
 }
 
+/// Read visibility of the live point and batch reads.
+///
+/// Every other read consumer (snapshots, iterators at a held cut, checkpoints,
+/// relocation, `DropCells`, the durable cut and recovery) keeps the global
+/// published floor in both modes. Only the live read cut and the write
+/// acknowledgement differ.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisibilityMode {
+    /// Native Tidehunter's visibility unit: a batch becomes readable when its
+    /// own index insert completes. A live read resolves at the unbounded
+    /// all-epoch cut behind the batch fence, so it sees only whole batches; a
+    /// write is acknowledged by its own slot outcome, after its insert, and
+    /// waits for no other owner or batch. Cross-key order between concurrent
+    /// batches is their insert order, as on one host.
+    #[default]
+    Native,
+    /// The global published prefix: a live read sees exactly the contiguous
+    /// published prefix, and an acknowledgement waits for that prefix to cover
+    /// its batch. This is the earlier contract, unchanged; a deployment that
+    /// needs a version prefix for live readers selects it explicitly.
+    GlobalPrefix,
+}
+
+impl VisibilityMode {
+    /// The config label, also used by documentation and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::GlobalPrefix => "global_prefix",
+        }
+    }
+
+    /// Whether this is [`Self::Native`], the value an absent key means.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Native)
+    }
+
+    /// Live reads resolve at the unbounded all-epoch cut and the
+    /// acknowledgement skips the floor wait.
+    #[must_use]
+    pub const fn is_native(self) -> bool {
+        matches!(self, Self::Native)
+    }
+}
+
 /// Unknown keys fail at parse: a key of a removed mode (for example
 /// `history_persistence` or `checkpoint_mode`) is never silently ignored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -275,6 +323,20 @@ pub struct RemoteDatabaseConfig {
     /// adds its ledger cost to the write path.
     #[serde(default, skip_serializing_if = "RecoveryContract::is_default")]
     pub recovery: RecoveryContract,
+    /// Read visibility of live point and batch reads. Absent means `native`,
+    /// the contract of single-host Tidehunter: a write is readable once its own
+    /// batch is in the index, a batch is atomic for readers, and the
+    /// acknowledgement waits for nothing. `global_prefix` restores the earlier
+    /// contract, where a live read sees the contiguous published prefix and an
+    /// acknowledgement waits for it. Snapshots, held checkpoints, iterators at
+    /// a held cut, the durable cut and recovery always use the global floor.
+    ///
+    /// `native` needs one publication thread: the batch fence serializes one
+    /// `insert_published` member loop at a time. This engine has exactly one
+    /// publication actor and no insert fan-out setting, so both modes satisfy
+    /// it.
+    #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
+    pub visibility: VisibilityMode,
     /// The native index configuration of the coordinator's `LargeTable`,
     /// `IndexFlusher`, control region and relocation policy (including native
     /// `relocation_max_reclaim_pct`, the one source of that value): Sui's
@@ -1534,6 +1596,7 @@ impl RemoteDatabase {
             cuts,
             metrics,
             &partitions,
+            config.visibility,
         )?);
         table.validate_partitions(&partitions)?;
         recovery_stats.checkpoint_loaded = table.region_loaded();
@@ -2180,8 +2243,8 @@ impl RemoteDatabase {
         self.get_many_with(ks, keys, cut, trace, refill, false)
     }
 
-    /// The batch read of the Sui adapter at the current publication cut: the
-    /// keys are resolved at that one cut, a resident value answers inline, and
+    /// The batch read of the Sui adapter at the live cut: the keys are resolved
+    /// at that one cut, a resident value answers inline, and
     /// every miss is fetched in one batched owner read per owner while one
     /// concurrent wave of members fits the pending-read byte credit; a wave
     /// above it is split, so one call can issue several owner reads per owner.
@@ -2194,7 +2257,7 @@ impl RemoteDatabase {
         keys: &[K],
         trace: Option<&pending_read::ReadTraceCallGuard>,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, self.core.table.current(), trace, true, true)
+        self.get_many_with(ks, keys, self.core.table.live_cut(), trace, true, true)
     }
 
     /// Both batch reads. `repair_retired` selects the retired-member contract of
@@ -2349,10 +2412,12 @@ impl RemoteDatabase {
         Ok(results)
     }
 
-    /// The live read: a scalar lookup at the current cut, which may fill the
-    /// native per-cell LRU from the member it fetched.
+    /// The live read: a scalar lookup at the live cut (the publication
+    /// watermark in `global_prefix` visibility, every inserted entry behind the
+    /// batch fence in `native`), which may fill the native per-cell LRU from the
+    /// member it fetched.
     pub fn get(&mut self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>, LocalDbError> {
-        self.get_at_cut(ks, key, self.core.table.current(), true)
+        self.get_at_cut(ks, key, self.core.table.live_cut(), true)
     }
 
     /// The scalar read with its two stage clocks. Benchmark callers must keep
@@ -2364,7 +2429,7 @@ impl RemoteDatabase {
         key: &[u8],
     ) -> Result<(Option<Bytes>, RemoteReadProfile), LocalDbError> {
         self.ensure_healthy()?;
-        let cut = self.core.table.current();
+        let cut = self.core.table.live_cut();
         let started = Instant::now();
         let resolved = self.core.table.get_value(ks, key, cut)?;
         let index_ns = elapsed(started);
@@ -2391,13 +2456,13 @@ impl RemoteDatabase {
         ks: KeySpace,
         keys: &[Vec<u8>],
     ) -> Result<Vec<Option<Bytes>>, LocalDbError> {
-        self.get_many_at_cut(ks, keys, self.core.table.current(), None, true)?
+        self.get_many_at_cut(ks, keys, self.core.table.live_cut(), None, true)?
             .into_iter()
             .collect()
     }
 
     pub fn exists(&mut self, ks: KeySpace, key: &[u8]) -> Result<bool, LocalDbError> {
-        self.exists_at_cut(ks, key, self.core.table.current())
+        self.exists_at_cut(ks, key, self.core.table.live_cut())
     }
 
     /// One native snapshot pass: flushes the cells that are stale by value-byte
@@ -3179,6 +3244,9 @@ mod format_gate_tests;
 
 #[cfg(test)]
 mod recovery_contract_tests;
+
+#[cfg(test)]
+mod visibility_config_tests;
 
 #[cfg(test)]
 mod retained_generation_counter_tests;

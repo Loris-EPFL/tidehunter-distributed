@@ -8,6 +8,7 @@ mod actor;
 mod crash_cut;
 mod fast_path;
 mod readable;
+mod visibility;
 
 use super::core::WriteCore;
 use super::sequencer::Resolution;
@@ -123,7 +124,11 @@ fn assert_capacity_rejected(core: &Arc<WriteCore>, operation: [u8; 16], key: u32
 
 #[test]
 fn aborted_floor_slot_is_crossed_and_its_dependent_publishes() {
-    let fixture = Fixture::new();
+    // The prefix contract: the independent writer is acknowledged only when
+    // the published prefix covers it, and a live read stops at that prefix.
+    // The native counterpart (ack at its own outcome, live read beyond the
+    // floor) is in `scenario_tests/visibility.rs`.
+    let fixture = Fixture::new().global_prefix();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     let aborted = fixture.operation(0, 1);

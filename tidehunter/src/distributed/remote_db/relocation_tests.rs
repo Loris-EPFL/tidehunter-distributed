@@ -217,6 +217,7 @@ impl Fixture {
             },
             durable_cut: Default::default(),
             recovery: Default::default(),
+            visibility: Default::default(),
             index: Default::default(),
         };
         let mut node_roots = Vec::new();

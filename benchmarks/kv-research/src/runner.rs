@@ -1190,6 +1190,11 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "control_adoption_wait_ns",
     "wait_readable_ns",
     "wait_readable_samples",
+    // Native visibility (`RemoteDatabaseConfig::visibility`): live point
+    // resolutions that had to resolve again behind the batch fence, and
+    // acknowledged writes that needed no published-floor wait.
+    "native_fence_reresolves",
+    "native_ack_waits_avoided",
     // Always-on lock evidence (lock_metrics.rs): acquisitions, contended
     // acquisitions, their blocking wait and the sampled hold of every
     // instrumented lock class. Monotonic `fetch_add` counters, so they are

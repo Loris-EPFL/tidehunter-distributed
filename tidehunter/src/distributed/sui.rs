@@ -1840,6 +1840,11 @@ impl Db {
         };
         kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
     }
+    /// A held read view of everything acknowledged so far, as native
+    /// `DbCheckpoint`. The remote backend drains the coordinator before it pins
+    /// the published cut, as `RemoteDatabase::checkpoint` does: under `native`
+    /// visibility an acknowledgement does not wait for the global floor, so
+    /// only the drain puts every acknowledged write below the pinned cut.
     pub fn checkpoint(self: &Arc<Self>) -> Checkpoint {
         let checkpoint = match &self.backend {
             Backend::Native(db) => Checkpoint::Native(db.checkpoint()),

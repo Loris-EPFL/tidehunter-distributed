@@ -117,6 +117,13 @@ fn open_write_reopen_read_on_the_synchronous_tier() {
     open_write_reopen_read(Fixture::new().synchronous());
 }
 
+/// The recovered prefix does not depend on the read-visibility mode: a
+/// `global_prefix` deployment recovers exactly what a `native` one does.
+#[test]
+fn open_write_reopen_read_under_global_prefix_visibility() {
+    open_write_reopen_read(Fixture::new().global_prefix());
+}
+
 /// The previous serving generation is still Active at the crash: no shutdown
 /// snapshot, so the reopen has no stored front for it and replays it from its
 /// start. The owner seals it at the new fence; asking for its pages before
@@ -147,6 +154,14 @@ fn a_crash_with_an_active_generation_replays_it_on_the_native_tier() {
 #[test]
 fn a_crash_with_an_active_generation_replays_it_on_the_synchronous_tier() {
     crash_then_reopen(Fixture::new().synchronous());
+}
+
+/// A crash and reopen keep every acknowledged batch under `global_prefix` too:
+/// the visibility mode changes when a live reader can see a batch, never what
+/// recovery keeps.
+#[test]
+fn a_crash_with_an_active_generation_replays_it_under_global_prefix_visibility() {
+    crash_then_reopen(Fixture::new().global_prefix());
 }
 
 /// An older Sealed generation (a clean close) and an Aborted reservation whose

@@ -364,7 +364,13 @@ counter_fields!(
     control_adoption_wait_ns,
     /// Acknowledged writes that waited for the published prefix to cover them.
     wait_readable_ns,
-    wait_readable_samples;
+    wait_readable_samples,
+    /// Native visibility: live point resolutions that re-resolved or parked on
+    /// the insert gate because a batch insert overlapped them.
+    native_fence_reresolves,
+    /// Native visibility: acknowledged writes that skipped the published-floor
+    /// wait (the slot outcome is the acknowledgement).
+    native_ack_waits_avoided;
     max:
     // Peak over each producer's lifetime; aggregation keeps the largest peak.
     max_leased_in_flight,
@@ -852,6 +858,34 @@ impl LiveNvmeCounters {
         self.control_adoption_waits.fetch_add(1, Ordering::Relaxed);
         self.control_adoption_wait_ns
             .fetch_add(waited_ns, Ordering::Relaxed);
+    }
+
+    /// Test observation: live resolutions that re-resolved or parked on the
+    /// insert gate. Relaxed; nothing orders against it.
+    #[cfg(test)]
+    pub(crate) fn native_fence_reresolve_count(&self) -> u64 {
+        self.native_fence_reresolves.load(Ordering::Relaxed)
+    }
+
+    /// Test observation: acknowledgements that skipped the floor wait.
+    #[cfg(test)]
+    pub(crate) fn native_ack_wait_avoided_count(&self) -> u64 {
+        self.native_ack_waits_avoided.load(Ordering::Relaxed)
+    }
+
+    /// One live resolution that re-resolved or parked on the insert gate
+    /// because a native-visibility batch insert overlapped it.
+    pub(crate) fn record_native_fence_reresolve(&self) {
+        // Relaxed: evidence only, not a visibility barrier.
+        self.native_fence_reresolves.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One acknowledged write whose acknowledgement needed no published-floor
+    /// wait because `native` visibility installs the outcome after its insert.
+    pub(crate) fn record_native_ack_wait_avoided(&self) {
+        // Relaxed: evidence only, not a visibility barrier.
+        self.native_ack_waits_avoided
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// One acknowledged write that waited for the published prefix to cover it.

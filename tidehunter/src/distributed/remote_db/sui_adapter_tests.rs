@@ -7,6 +7,8 @@ use super::tests::recovery_metrics;
 use super::*;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::index::index_format::IndexIterCaches;
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 /// Every index entry of `ks` at `cut` in walk order: `(reduced key, position)`,
 /// the index level of the Sui iterator without any value fetch.
@@ -539,4 +541,96 @@ fn sui_native_cell_pruning_durable_deletion_survives_reopen() {
     let db = Db::open_native(temp.path(), shape, config, recovery_metrics()).unwrap();
     assert!(!db.exists(ks, &[0; 8]).unwrap());
     db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// The Sui checkpoint drains before it pins. In `native` visibility a write is
+/// acknowledged by its own insert, so an earlier unresolved batch can hold the
+/// published floor below it; the pinned view must still contain every
+/// acknowledged write, as native `DbCheckpoint` does.
+#[test]
+fn a_checkpoint_drains_before_it_pins_the_floor() {
+    use crate::distributed::codec::Mutation;
+    use crate::distributed::sui::Db;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    let fixture = Fixture::new();
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the adapter");
+    let ks = db.ks("root");
+    let core = Arc::clone(db.remote_for_test().core_for_test());
+    // Hold one owner's hand-off: the batch is durable at its owner and not yet
+    // published, so the global floor cannot cover a later batch.
+    let (entered, releasing) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    core.test_hooks.lock().before_publish = Some((entered, released));
+    let held_operation = fixture.operation(0, 1);
+    let held = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            db.remote_for_test().write_batch(
+                held_operation,
+                vec![Mutation::Put {
+                    keyspace: ks,
+                    key: 1u32.to_be_bytes().to_vec().into(),
+                    value: vec![1; 32].into(),
+                }],
+            )
+        })
+    };
+    releasing.recv_timeout(WAIT).expect("owner 0 was paused");
+    // A batch on another owner publishes and is acknowledged beyond the hole.
+    db.remote_for_test()
+        .write_batch(
+            fixture.operation(1, 2),
+            vec![Mutation::Put {
+                keyspace: ks,
+                key: 2u32.to_be_bytes().to_vec().into(),
+                value: vec![2; 32].into(),
+            }],
+        )
+        .expect("the independent write publishes");
+    assert_eq!(core.published_next(), 0, "the held owner keeps the floor");
+    // The drain signal proves the checkpoint reached the prefix wait.
+    let (drained, drain_entered) = mpsc::sync_channel(1);
+    core.test_hooks.lock().drain_wait_entered = Some(drained);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let checkpoint_thread = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            let _ = sender.send(db.checkpoint());
+        })
+    };
+    drain_entered
+        .recv_timeout(WAIT)
+        .expect("the checkpoint drained before it pinned");
+    assert!(
+        matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "the checkpoint must not pin a floor below an acknowledged write"
+    );
+    resume.send(()).unwrap();
+    let checkpoint = receiver.recv_timeout(WAIT).expect("the checkpoint returns");
+    let rows: Vec<(u32, Vec<u8>)> = checkpoint
+        .iterator(ks)
+        .map(|row| {
+            let (key, value) = row.expect("a checkpoint row");
+            (
+                u32::from_be_bytes(key.as_ref().try_into().expect("4-byte key")),
+                value.to_vec(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![(1, vec![1; 32]), (2, vec![2; 32])],
+        "the held checkpoint covers both acknowledged writes"
+    );
+    assert_eq!(
+        held.join()
+            .unwrap()
+            .expect("the held write publishes")
+            .sequence,
+        0
+    );
+    checkpoint_thread.join().unwrap();
+    let _ = db.wait_for_background_threads_to_finish();
 }

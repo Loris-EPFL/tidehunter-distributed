@@ -2,6 +2,7 @@
 //! `scenario_tests.rs` stays under the file-length cap; helpers are the parent's.
 
 use super::*;
+use crate::distributed::remote_db::VisibilityMode;
 
 /// An acknowledged write is readable by its writer (paper 3.1/3.2; native
 /// inserts into the index before it returns). The earlier batch is held on its
@@ -9,8 +10,12 @@ use super::*;
 /// but must not return until the earlier one resolves, and then reads at once.
 #[test]
 fn an_acknowledged_write_waits_for_the_earlier_batch_and_then_reads() {
+    // The global-prefix contract: the acknowledgement is the prefix covering
+    // the batch. The native counterpart is in `visibility.rs`.
     let fixture = Fixture::new();
-    let mut db = fixture.open();
+    let mut config = fixture.config.clone();
+    config.visibility = VisibilityMode::GlobalPrefix;
+    let mut db = fixture.try_open_with(config).unwrap();
     let core = Arc::clone(&db.core);
     let (hook, publishing, resume) = gate();
     core.test_hooks.lock().before_publish = Some(hook);

@@ -702,6 +702,15 @@ impl ConcurrentRemoteDatabase {
         self.live_metrics.as_ref().map(|metrics| metrics.snapshot())
     }
 
+    /// Test observation: the shared write engine, for the hooks a crash or
+    /// checkpoint test installs before it drives the adapter.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn core_for_test(
+        &self,
+    ) -> &Arc<super::write_core::core::WriteCore> {
+        &self.database.core
+    }
+
     pub(crate) fn arm_write_timeline(
         &self,
         limit: usize,
@@ -943,6 +952,18 @@ impl ConcurrentRemoteDatabase {
     /// fetches it, verifies the native CRC and decodes the entry.
     pub(crate) fn value_reader(&self) -> &ValueReader {
         &self.reader
+    }
+
+    /// Wait for the published prefix to cover every submitted write, exactly
+    /// as [`RemoteDatabase::drain`]. A held checkpoint calls this before it
+    /// pins: in `native` visibility an acknowledgement does not wait for the
+    /// global floor, so only a drain makes the pinned cut include every
+    /// acknowledged write.
+    ///
+    /// # Errors
+    /// Returns the first failure context or the prefix-wait deadline error.
+    pub(crate) fn drain(&self) -> Result<(), LocalDbError> {
+        self.database.drain()
     }
 
     /// The publication watermark: every batch below it is visible.
