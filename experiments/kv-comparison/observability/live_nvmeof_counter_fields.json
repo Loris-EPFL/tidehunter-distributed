@@ -63,6 +63,7 @@
         "leased_deferred_submits",
         "leased_eventfd_unavailable",
         "leased_failed_writes",
+        "leased_flush_bytes",
         "leased_flush_covered_frames",
         "leased_flush_ns",
         "leased_flush_samples",
@@ -218,6 +219,7 @@
     "peak": [
         "lane_inflight_op_max",
         "lane_inflight_request_max",
+        "max_leased_flush_covered_frames",
         "max_leased_in_flight",
         "max_leased_seal_members",
         "max_leased_slots_in_flight",

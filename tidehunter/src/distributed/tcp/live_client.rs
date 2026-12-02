@@ -780,6 +780,10 @@ pub(super) struct LeasedWriter {
     /// A raw CQE result that overrides the next group flush's completion.
     #[cfg(test)]
     next_flush_result: Option<i32>,
+    /// Force every synchronous frame onto the covering flush, so a K>1 test
+    /// does not depend on the lone-frame FUA rule or on a queue drain race.
+    #[cfg(test)]
+    force_group_flush: bool,
     #[cfg(test)]
     delay_write: bool,
     #[cfg(test)]
@@ -2400,13 +2404,19 @@ impl super::Client {
                 .lease
                 .tier;
             // A window of one frame cannot share a flush; FUA avoids a serial write then flush.
+            #[cfg(test)]
+            let lone_frame_fua = self.live_leased.slots.is_empty()
+                && queue_empty
+                && !self.live_leased.force_group_flush;
+            #[cfg(not(test))]
+            let lone_frame_fua = self.live_leased.slots.is_empty() && queue_empty;
             let durable_at_completion = tier == crate::distributed::durability::DurabilityTier::Native
                 || config.leased_sync == LeasedSync::PerFrameFua
                 // IOPOLL rings cannot submit Fsync, so polled writes keep per-frame FUA.
                 || config.polled_writes
                 || self.leased_write_window() == 1
                 || len < config.leased_flush_min_frame_bytes
-                || (self.live_leased.slots.is_empty() && queue_empty);
+                || lone_frame_fua;
             let sync = if tier == crate::distributed::durability::DurabilityTier::Synchronous
                 && durable_at_completion
             {
@@ -3006,6 +3016,7 @@ impl super::Client {
             // this capture is never covered, even if the physical flush sees it.
             let mut covers_seq = self.live_leased.flushed_through_seq;
             let mut covered_frames = 0;
+            let mut covered_bytes = 0u64;
             for slot in self
                 .live_leased
                 .slots
@@ -3015,6 +3026,7 @@ impl super::Client {
                 covers_seq = covers_seq.max(slot.id);
                 if !slot.durable_at_completion && slot.id > self.live_leased.flushed_through_seq {
                     covered_frames += 1;
+                    covered_bytes = covered_bytes.saturating_add(slot.frame_len as u64);
                 }
             }
             if covered_frames != 0 {
@@ -3051,7 +3063,7 @@ impl super::Client {
                 self.live_leased.flush_in_flight = Some((id, covers_seq, deadline));
                 self.live_leased.flush_submitted_at = Some(submitted_at);
                 if let Some(counters) = &self.live_counters {
-                    counters.record_leased_flush(covered_frames);
+                    counters.record_leased_flush(covered_frames, covered_bytes);
                 }
             }
         }
@@ -4301,6 +4313,18 @@ impl super::Client {
     pub(crate) fn leased_test_group_flush(&mut self) {
         self.live_config.as_mut().unwrap().leased_sync = LeasedSync::GroupFlush;
     }
+    /// Cover every frame with a namespace flush, whatever its physical length,
+    /// so a group-flush test does not depend on the FUA crossover.
+    pub(crate) fn leased_test_flush_threshold(&mut self, bytes: usize) {
+        self.live_config
+            .as_mut()
+            .unwrap()
+            .leased_flush_min_frame_bytes = bytes;
+    }
+    /// Force the covering flush even for a lone frame on an empty queue.
+    pub(crate) fn leased_test_force_group_flush(&mut self) {
+        self.live_leased.force_group_flush = true;
+    }
     pub(crate) fn leased_test_set_window(&mut self, window: usize) {
         self.live_config.as_mut().unwrap().leased_write_window = Some(window);
         self.live_leased.completions.reserve(window);
@@ -4547,5 +4571,7 @@ mod leased_rollover_tests;
 mod leased_wait_bench_tests;
 #[cfg(test)]
 mod leased_wait_tests;
+#[cfg(test)]
+mod sync_tier_tests;
 #[cfg(test)]
 mod test_support;

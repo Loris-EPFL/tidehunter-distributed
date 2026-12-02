@@ -7,6 +7,7 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod failed_merged_frame;
+mod sync_tier;
 
 pub(super) fn worker(fixture: &Fixture, client: Client) -> (ClientWorker, Arc<AtomicBool>) {
     worker_with_capacity(fixture, client, 16)

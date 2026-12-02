@@ -11,7 +11,7 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_leased_worker_wait(true);
     producer.record_leased_worker_spin_hit();
     producer.record_leased_worker_wait_polls(3);
-    producer.record_leased_flush(3);
+    producer.record_leased_flush(3, 12_288);
     producer.record_leased_flush_completion(2_000_000_000);
     producer.record_read_lane_pin_failure();
     producer.record_native_fence_reresolve();
@@ -111,6 +111,7 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("leased_flush_seconds_total", 2.0),
         ("leased_flush_samples_total", 1.0),
         ("leased_flush_covered_frames_total", 3.0),
+        ("leased_flush_bytes_total", 12288.0),
         ("read_lane_pin_failures_total", 1.0),
         ("adoption_async_seconds_total", 4.0),
         ("adoption_async_samples_total", 2.0),

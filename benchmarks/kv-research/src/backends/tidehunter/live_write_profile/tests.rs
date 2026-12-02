@@ -232,6 +232,7 @@ fn missing_reset_and_error_evidence_fails_closed() {
         "leased_flush_ns",
         "leased_flush_samples",
         "leased_flush_covered_frames",
+        "leased_flush_bytes",
         "read_lane_pin_failures",
         "leased_bytes",
         "leased_skip_markers",
