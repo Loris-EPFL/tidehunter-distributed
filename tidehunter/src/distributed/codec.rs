@@ -414,6 +414,19 @@ impl CompleteBatch {
         Self::decode_canonical(shape, encoded.into_boxed_slice().into(), limits)
     }
 
+    /// Decode a zero-copy window of an already owned immutable buffer (a group
+    /// payload). The caller keeps the owner alive; keys and values stay slices
+    /// of it. No copy, allocation or extra pass is added here, and every
+    /// validation `decode` performs still runs.
+    pub(crate) fn decode_shared(
+        shape: &KeyShape,
+        encoded: Bytes,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_encoded_len(encoded.len(), limits)?;
+        Self::decode_canonical(shape, encoded, limits)
+    }
+
     // Only owned immutable payloads enter this parser. It does not call the
     // native trusted-local parser, whose unchecked input can panic.
     fn decode_canonical(
