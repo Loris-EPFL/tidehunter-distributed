@@ -82,17 +82,14 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # W1 write resume: monotonic attempt, rewrite, frame and refusal counts
     # (fetch_add in live_metrics.rs), so they are measurement deltas too.
     "resume_attempts", "resume_rewrites", "resume_frames", "resume_refused",
-    # Publisher-lock stall split (wait, hold and acquisitions per caller class),
+    # Publication actor (hand-off lag, busy time, passes, the caller's floor
+    # wait) and the leased frame shape (members per frame, window occupancy),
     # the adoption request queue wait, the control wait behind an adoption and
     # the readable wait. All are monotonic sums or counts in live_metrics.rs.
-    "publisher_publication_wait_ns", "publisher_publication_hold_ns",
-    "publisher_publication_acquisitions", "publisher_publication_contended",
-    "publisher_checkpoint_wait_ns", "publisher_checkpoint_hold_ns",
-    "publisher_checkpoint_acquisitions", "publisher_checkpoint_contended",
-    "publisher_control_wait_ns", "publisher_control_hold_ns",
-    "publisher_control_acquisitions", "publisher_control_contended",
-    "publisher_other_wait_ns", "publisher_other_hold_ns",
-    "publisher_other_acquisitions", "publisher_other_contended",
+    "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
+    "actor_busy_samples", "actor_passes", "floor_wait_ns", "floor_wait_samples",
+    "floor_wait_parks", "leased_seal_members", "leased_seal_samples",
+    "leased_slots_in_flight", "leased_slots_in_flight_samples",
     "adoption_queue_wait_ns",
     "adoption_queue_wait_samples", "adoption_queue_deferrals",
     # Adoption coalescing: frames carried by a submitted `through` frontier and
@@ -107,6 +104,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # hold of every instrumented lock class. Extra, not required: an artifact
     # recorded before the classes existed stays readable.
     "lock_lane_driver_acquisitions", "lock_lane_driver_contended", "lock_lane_driver_wait_ns", "lock_lane_driver_hold_ns", "lock_lane_driver_hold_samples",
+    "lock_lane_ring_acquisitions", "lock_lane_ring_contended", "lock_lane_ring_wait_ns", "lock_lane_ring_hold_ns", "lock_lane_ring_hold_samples",
     "lock_flight_registry_acquisitions", "lock_flight_registry_contended", "lock_flight_registry_wait_ns", "lock_flight_registry_hold_ns", "lock_flight_registry_hold_samples",
     "lock_lane_client_acquisitions", "lock_lane_client_contended", "lock_lane_client_wait_ns", "lock_lane_client_hold_ns", "lock_lane_client_hold_samples",
     "lock_lanes_acquisitions", "lock_lanes_contended", "lock_lanes_wait_ns", "lock_lanes_hold_ns", "lock_lanes_hold_samples",
@@ -145,7 +143,9 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline",
                             *LEASED_PUT_STAGES, *LEASED_PUT_READABLE_STAGES,
                             "extent_switch", "adoption_async", "adoption_settle")
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
-LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight")
+LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
+                    "max_publication_queue_depth", "max_leased_seal_members",
+                    "max_leased_slots_in_flight")
 
 
 def live_nvmeof_expected_counters():

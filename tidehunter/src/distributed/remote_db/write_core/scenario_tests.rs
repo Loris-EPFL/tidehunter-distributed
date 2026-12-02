@@ -4,6 +4,7 @@
 //! only deadline-driven case is the caller timeout, whose resolution is held
 //! by a hook until the caller has returned.
 
+mod actor;
 mod crash_cut;
 mod fast_path;
 mod readable;
@@ -146,8 +147,9 @@ fn aborted_floor_slot_is_crossed_and_its_dependent_publishes() {
     });
     assert_eq!(core.sequencer.resolution(1), Some(Resolution::Durable));
     assert_eq!(
-        core.publisher.lock().dependents.get(&0).map(Vec::as_slice),
-        Some(&[1u64][..])
+        core.with_publisher(|state| state.dependents.get(&0).cloned())
+            .unwrap(),
+        Some(vec![1u64])
     );
     // Sequence 2 is independent and publishes beyond the unresolved floor. Its
     // writer is acknowledged only once the published prefix covers it (Ok means
@@ -196,7 +198,10 @@ fn aborted_floor_slot_is_crossed_and_its_dependent_publishes() {
     assert_eq!(core.sequencer.resolution(1), Some(Resolution::Published));
     assert_eq!(core.published_next(), 3);
     assert_eq!(core.sequencer.reuse_next(), 3);
-    assert!(core.publisher.lock().dependents.is_empty());
+    assert!(
+        core.with_publisher(|state| state.dependents.is_empty())
+            .unwrap()
+    );
     // The aborted generation left no in-flight owner and no receipt.
     assert!(core.in_flight.lookup(aborted).is_none());
     assert_eq!(core.in_flight.len(), 0);
@@ -387,7 +392,11 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
         fixture.config.endpoints[0].partition,
         vec![(2, stale_receipt)],
     );
-    assert!(core.ensure_healthy().is_err());
+    // The hand-off is asynchronous: the actor validates the receipt and
+    // fail-stops on its own thread.
+    wait_for("the stale receipt fail-stops the authority", || {
+        core.ensure_healthy().is_err()
+    });
     assert!(
         core.first_failure
             .get()
@@ -830,16 +839,16 @@ fn sequence_zero_flush_checkpoint_and_publication_wait() {
     {
         // The live window holds the published batch (the in-epoch dedupe of its
         // id); it is not persisted, so a reopen starts with an empty window.
-        let publisher = core.publisher.lock();
-        assert_eq!(publisher.recent.len(), 1);
-        assert_eq!(
-            publisher
-                .recent
-                .iter()
-                .next()
-                .map(|receipt| receipt.version),
-            Some(original)
-        );
+        let (recent, first) = core
+            .with_publisher(|state| {
+                (
+                    state.recent.len(),
+                    state.recent.iter().next().map(|receipt| receipt.version),
+                )
+            })
+            .unwrap();
+        assert_eq!(recent, 1);
+        assert_eq!(first, Some(original));
     }
     assert_eq!(core.admission.charges(), AdmissionCharges::default());
     core.flush_index().unwrap();
@@ -1124,14 +1133,16 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
                 Some(Resolution::Unknown)
             );
         }
-        // A's receipts were accepted before its publication failed. Leased
-        // receipts release in frame order, so B's receipt never precedes A's
-        // publication, whichever completion arrived first.
+        // A's receipts were accepted before its publication failed. The actor
+        // validates one burst before it inserts any of it, so B's receipts may
+        // already be accepted when A's insert fails; what the fail-stop
+        // guarantees is that B never publishes (unknown resolution above,
+        // `published_next == 1` below) and that its frame is in the owner WAL
+        // either way.
         let receipts: Vec<_> = (1..=4)
             .map(|sequence| core.durable_receipt(sequence))
             .collect();
         assert!(receipts[..2].iter().all(Option::is_some));
-        assert!(receipts[2..].iter().all(Option::is_none));
         // B is in the owner WAL whether or not its receipt was released. A
         // leased owner learns frames at adoption, so adopt the extent first,
         // as the owner's flush and nudge paths do.
@@ -1373,8 +1384,9 @@ fn fan_in_dependent_publishes_once_within_three_slot_window() {
     assert_eq!(core.sequencer.resolution(1), Some(Resolution::Durable));
     assert_eq!(core.sequencer.resolution(2), Some(Resolution::Durable));
     assert_eq!(
-        core.publisher.lock().dependents.get(&0).map(Vec::as_slice),
-        Some(&[1u64, 2][..])
+        core.with_publisher(|state| state.dependents.get(&0).cloned())
+            .unwrap(),
+        Some(vec![1u64, 2])
     );
 
     drop(held);
@@ -1387,7 +1399,10 @@ fn fan_in_dependent_publishes_once_within_three_slot_window() {
         );
     }
     assert_eq!(core.published_next(), 3);
-    assert!(core.publisher.lock().dependents.is_empty());
+    assert!(
+        core.with_publisher(|state| state.dependents.is_empty())
+            .unwrap()
+    );
     assert_eq!(value(&mut db, 1), Some(vec![3; 32]));
     assert_eq!(value(&mut db, 2), Some(vec![3; 32]));
     core.wait_settled().unwrap();
@@ -1470,7 +1485,11 @@ fn random_fan_in_fan_out_windows_publish_every_batch() {
                 "round {round}"
             );
         }
-        assert!(core.publisher.lock().dependents.is_empty(), "round {round}");
+        assert!(
+            core.with_publisher(|state| state.dependents.is_empty())
+                .unwrap(),
+            "round {round}"
+        );
         core.wait_settled().unwrap();
         for key in 0..KEYS {
             assert_eq!(

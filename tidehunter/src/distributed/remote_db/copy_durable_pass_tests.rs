@@ -1012,7 +1012,7 @@ fn a_pass_accepts_a_stable_cut_at_the_published_floor_and_refuses_one_above_it()
     let remote = db.remote_for_test();
     let core = remote.write_core();
     core.flush_durable().expect("certify the write");
-    let published_next = core.publisher.lock().published_next;
+    let published_next = core.published_next();
     let q = core.table.last_processed();
     assert_eq!(
         (q.epoch, q.sequence),

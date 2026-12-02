@@ -23,7 +23,7 @@ pub(super) enum Resolution {
     Unknown = 6,
 }
 
-/// Prepared before READY, with no publisher lock held. The owner worker receives
+/// Prepared before READY, with no publication state held. The owner worker receives
 /// its own batch handle; this payload stays with the logical generation until its
 /// authenticated native-index publication.
 pub(super) struct SlotPublication {

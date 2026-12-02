@@ -3,14 +3,14 @@ use super::super::{
     WriteWait, elapsed,
 };
 use super::Dependency;
-use super::core::{RangeBarrier, WriteCore};
+use super::core::WriteCore;
 use super::inflight::InFlightEntry;
 use super::owner_queue::OwnerQueue;
-use super::publisher::AbortedAllocation;
+use super::publisher_actor::AbortedAllocation;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::native_publication::UnboundNativePublicationRouting;
-use crate::distributed::nvmeof::live_metrics::{LiveTimingStage, PublisherLockClass};
+use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
 use crate::distributed::remote_db::concurrent::{WriteCredit, WriteGrant};
@@ -20,6 +20,7 @@ use smallvec::SmallVec;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 type Input = ([u8; 16], Vec<Mutation>);
@@ -119,7 +120,7 @@ impl WriteCore {
         // holds its own decision for the whole call; a spent budget costs one
         // relaxed load and records nothing.
         let staged = self
-            .stall_counters
+            .publication_counters
             .as_deref()
             .filter(|counters| counters.select_write_stage());
         let mut admission_started = staged.map(|_| Instant::now());
@@ -180,7 +181,9 @@ impl WriteCore {
         // No queued routing/value handle retains caller backing after bind.
         // Release even arbitrarily large source allocations before returning.
         drop(inputs);
-        self.stats.lock().database.storage_wait_ns += elapsed(started);
+        self.stats
+            .storage_wait_ns
+            .fetch_add(elapsed(started), Ordering::Relaxed);
         result.and_then(|version| {
             self.ensure_healthy()
                 .map(|()| version)
@@ -454,10 +457,14 @@ impl WriteCore {
         }
         let preparation_ns = elapsed(started);
         {
-            let mut stats = self.stats.lock();
-            stats.write.authority_windows += 1;
-            stats.write.authority_batches += inputs.len() as u64;
-            stats.write.authority_prepare_ns += preparation_ns;
+            // Relaxed: diagnostic counters, no decision reads them.
+            self.stats.authority_windows.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .authority_batches
+                .fetch_add(inputs.len() as u64, Ordering::Relaxed);
+            self.stats
+                .authority_prepare_ns
+                .fetch_add(preparation_ns, Ordering::Relaxed);
         }
         let segments = self.partition_segments(&plans, &aliases)?;
         if segments.len() > 1 {
@@ -705,13 +712,13 @@ impl WriteCore {
             }
             let allocate_started = Instant::now();
             let block_started = self.write_timeline.block_started();
-            // A DropCells allocation takes the publisher mutex outside its short
-            // allocate transaction and records the barrier before release, so
-            // no higher sequence can publish ahead of it. Order: publisher →
-            // key shards → owner order → slot; it never takes Admission while
-            // holding publisher.
-            let mut range_publisher =
-                drop_cells.then(|| self.publisher_lock(PublisherLockClass::Other));
+            // A fresh DropCells allocation holds the range gate outside its
+            // short allocate transaction and installs the barrier before it
+            // releases, so no higher sequence can publish ahead of it. Order:
+            // range gate → key shards → owner order → slot; it never takes
+            // Admission while holding the gate, and the publication actor takes
+            // the gate alone, never while it holds an index, owner or slot lock.
+            let mut range_allocation = drop_cells.then(|| self.range.allocate());
             let owned_operations: SmallVec<[[u8; 16]; 1]> = plans
                 .iter()
                 .filter(|plan| plan.retry.is_none())
@@ -725,9 +732,9 @@ impl WriteCore {
                             if let Err(error) = self.ensure_writable() {
                                 return Ok(AllocationResult::Closed(error));
                             }
-                            if range_publisher
+                            if range_allocation
                                 .as_ref()
-                                .is_some_and(|publisher| publisher.range_barrier.is_some())
+                                .is_some_and(|allocation| allocation.busy())
                             {
                                 return Ok(AllocationResult::RangeBusy);
                             }
@@ -805,24 +812,34 @@ impl WriteCore {
                                     sequence,
                                     owner_sequence,
                                 });
-                                if let Some(publisher) = range_publisher.as_mut() {
-                                    publisher.range_barrier = Some(RangeBarrier {
-                                        sequence,
-                                        deferred_ready: Vec::new(),
-                                    });
+                                if let Some(allocation) = range_allocation.as_mut() {
+                                    // The busy check above ran under the same
+                                    // gate, so this always installs. The call is
+                                    // unconditional: `debug_assert!` around a
+                                    // side effect would skip it entirely in a
+                                    // release build, leaving the range
+                                    // unbarriered and letting a higher sequence
+                                    // publish ahead of the drop.
+                                    let installed = allocation.install(sequence);
+                                    debug_assert!(
+                                        installed,
+                                        "a fresh range lost the barrier it reserved"
+                                    );
                                 }
                             }
                             Ok(AllocationResult::Allocated)
                         })
                     })
                 });
-            drop(range_publisher);
+            drop(range_allocation);
             self.write_timeline.block_finished(
                 WriteBlockStage::Allocate,
                 block_started,
                 plans.len(),
             );
-            self.stats.lock().write.authority_admit_ns += elapsed(allocate_started);
+            self.stats
+                .authority_admit_ns
+                .fetch_add(elapsed(allocate_started), Ordering::Relaxed);
             match allocated {
                 Ok(AllocationResult::Replan) => {
                     drop(queued);
@@ -849,9 +866,12 @@ impl WriteCore {
                 }
             }
             {
-                let mut stats = self.stats.lock();
-                stats.database.admitted_batches += queued.owned.len() as u64;
-                stats.pipeline.concurrent_admitted += requests as u64;
+                self.stats
+                    .admitted_batches
+                    .fetch_add(queued.owned.len() as u64, Ordering::Relaxed);
+                self.stats
+                    .concurrent_admitted
+                    .fetch_add(requests as u64, Ordering::Relaxed);
             }
             self.write_timeline
                 .wait_enter(WriteWait::AdmittedToAppendEnqueue, queued.owned.len());
@@ -872,9 +892,9 @@ impl WriteCore {
                         .recv_timeout(self.config.timeout)
                         .map_err(|_| LocalDbError::new("write encoding test pause disconnected"))?;
                 }
-                if panic_after
-                    .is_some_and(|limit| self.stats.lock().pipeline.concurrent_admitted >= limit)
-                {
+                if panic_after.is_some_and(|limit| {
+                    self.stats.concurrent_admitted.load(Ordering::Relaxed) >= limit
+                }) {
                     panic!("injected caller allocation panic");
                 }
             }
@@ -959,12 +979,20 @@ impl WriteCore {
             );
             {
                 let encoded_ns = elapsed(encoding_started);
-                let mut stats = self.stats.lock();
-                stats.database.validation_ns += preparation_ns + encoded_ns;
-                stats.write.authority_prepare_ns += encoded_ns;
-                stats.pipeline.prepare_calls += 1;
-                stats.pipeline.prepare_wall_ns += encoded_ns;
-                stats.pipeline.prepare_task_ns += encoded_ns;
+                // Relaxed: diagnostic counters, no decision reads them.
+                self.stats
+                    .validation_ns
+                    .fetch_add(preparation_ns + encoded_ns, Ordering::Relaxed);
+                self.stats
+                    .authority_prepare_ns
+                    .fetch_add(encoded_ns, Ordering::Relaxed);
+                self.stats.prepare_calls.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .prepare_wall_ns
+                    .fetch_add(encoded_ns, Ordering::Relaxed);
+                self.stats
+                    .prepare_task_ns
+                    .fetch_add(encoded_ns, Ordering::Relaxed);
             }
             if let Err(error) = encoding {
                 self.write_timeline

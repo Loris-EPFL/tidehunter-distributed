@@ -1,6 +1,6 @@
 //! The two write-path overlaps: a frame submitted before the previous frame's
 //! receipts publish (F1a), and a caller whose batch already published reading
-//! the lock-free floor mirror instead of the publisher mutex (F1b).
+//! the lock-free floor instead of any publication lock (F1b).
 //!
 //! Ordering comes from one-shot test hooks, the held-completion seam and the
 //! write timeline's recorded instants, never from elapsed-time bounds.
@@ -91,8 +91,8 @@ fn the_next_frame_is_submitted_before_the_harvested_receipts_publish() {
     wait_for("the second batch reached the worker's local queue", || {
         core.clients[0].accounting.formed_groups.lock().len() == formed + 1
     });
-    // Publication of sequence `base` pauses before it takes the publisher lock,
-    // which is after the worker submitted the next frame.
+    // Publication of sequence `base` pauses at the worker's hand-off, which is
+    // after the worker submitted the next frame.
     let (hook, publishing, resume) = gate();
     core.test_hooks.lock().before_publish = Some(hook);
     core.clients[0].client.lock().leased_test_release_held();
@@ -267,8 +267,8 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     reopened.shutdown().unwrap();
 }
 
-/// The floor mirror only ever rises and always agrees with the publisher's
-/// frontier once a publication pass returns, so a covered caller can trust it.
+/// The floor only ever rises and always agrees with the actor's frontier once a
+/// publication pass returns, so a covered caller can trust it.
 #[test]
 fn the_published_floor_mirror_never_regresses() {
     let fixture = Fixture::new();
@@ -310,7 +310,7 @@ fn the_published_floor_mirror_never_regresses() {
         assert_eq!(
             core.published_floor(),
             core.published_next(),
-            "the mirror agrees with the locked frontier after publication"
+            "the floor agrees with the actor frontier after publication"
         );
     }
     stop.store(true, Ordering::Release);
@@ -321,40 +321,6 @@ fn the_published_floor_mirror_never_regresses() {
     );
     assert_eq!(core.published_floor(), 8);
     assert_eq!(core.published_next(), 8);
-    drop(core);
-    db.shutdown().unwrap();
-}
-
-/// A caller whose batch is already published returns from its readable wait
-/// without taking the publisher mutex; the acquisition counters prove it.
-#[test]
-fn a_covered_waiter_returns_without_the_publisher_mutex() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let written = core
-        .write(fixture.operation(0, 400), vec![put(1, 1)], None)
-        .unwrap();
-    core.wait_settled().unwrap();
-    assert!(core.published_floor() > written.sequence);
-    let counts = |db: &RemoteDatabase| {
-        db.live_nvmeof_stats()
-            .expect("the fixture opens live metric counters")
-            .counts
-    };
-    let before = counts(&db).publisher_other_acquisitions;
-    for _ in 0..4 {
-        assert_eq!(
-            core.wait_readable(written, Instant::now() + WAIT, None)
-                .unwrap(),
-            written
-        );
-    }
-    let after = counts(&db).publisher_other_acquisitions;
-    assert_eq!(
-        after, before,
-        "a covered readable wait took the publisher mutex {after} - {before} times"
-    );
     drop(core);
     db.shutdown().unwrap();
 }

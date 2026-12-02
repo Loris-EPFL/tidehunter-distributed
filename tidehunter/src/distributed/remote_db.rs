@@ -1846,7 +1846,7 @@ impl RemoteDatabase {
                 published_next: 0,
                 upper: None,
                 dependents: HashMap::new(),
-                range_barrier: None,
+                pending_extents: std::collections::BTreeMap::new(),
                 latest: None,
                 live_latest: None,
                 manifest,
@@ -1862,11 +1862,8 @@ impl RemoteDatabase {
             },
             concurrent_failure,
             first_failure,
-            stats: write_core::core::CoreStats {
-                recovery: recovery_stats,
-                ..write_core::core::CoreStats::default()
-            },
-        });
+            recovery: recovery_stats,
+        })?;
         completion.bind(&core);
         // The first grant of every owner must succeed before this database
         // accepts a write. Each write worker's client checks its owner's
@@ -2414,7 +2411,7 @@ impl RemoteDatabase {
         self.core.pipeline_stats()
     }
     pub fn recovery_stats(&self) -> RecoveryStats {
-        self.core.stats.lock().recovery
+        self.core.stats.recovery()
     }
     /// Durable-cut progress of this epoch; `enabled` is false when untracked.
     pub fn durable_cut_stats(&self) -> DurableCutStats {
@@ -2434,7 +2431,7 @@ impl RemoteDatabase {
         self.core.finish_write_profile()
     }
     pub fn shutdown_stats(&self) -> ShutdownStats {
-        self.core.stats.lock().shutdown
+        self.core.stats.shutdown()
     }
     pub fn read_cache_stats(&self) -> ReadCacheStats {
         self.core.read_cache.stats()
@@ -2807,6 +2804,9 @@ impl ControlHandle {
     }
 }
 type LeasedMembers = Vec<(BatchVersion, usize, GroupCompletion)>;
+/// Receipts a full publication inbox returned to their owner worker, with the
+/// owner partition they belong to.
+type RetainedReceipts = (u32, Vec<(u64, DurableBatch)>);
 
 /// Releases leased receipts to their callers in frame order. Each released
 /// frame is one harvested completion: its receipts enter W3
@@ -2815,6 +2815,8 @@ type LeasedMembers = Vec<(BatchVersion, usize, GroupCompletion)>;
 fn release_leased_replies(
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
     replies: &mut VecDeque<(u64, LeasedMembers)>,
+    retry: &mut VecDeque<RetainedReceipts>,
+    partition: u32,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     for (id, receipts) in released.drain(..) {
@@ -2828,16 +2830,44 @@ fn release_leased_replies(
         write_timeline.wait_wake(WriteWait::HarvestToDurable, true);
         if members.len() == 1 {
             if let Some((_, _, reply)) = members.pop() {
-                let _ = reply.send(Ok(receipts));
+                hand_off(reply, receipts, retry, partition)?;
             }
         } else {
             let mut receipts = receipts.into_iter();
             for (_, len, reply) in members {
-                let _ = reply.send(Ok(receipts.by_ref().take(len).collect()));
+                hand_off(
+                    reply,
+                    receipts.by_ref().take(len).collect(),
+                    retry,
+                    partition,
+                )?;
             }
         }
     }
     Ok(())
+}
+
+/// Hands one group's receipts to publication. A full per-owner inbox returns
+/// them to `retry`, which the worker drains before it submits another frame:
+/// the receipts are already durable at the owner, so nothing is lost and the
+/// worker's retained set stays bounded by its flight window.
+fn hand_off(
+    reply: GroupCompletion,
+    receipts: Vec<DurableBatch>,
+    retry: &mut VecDeque<RetainedReceipts>,
+    partition: u32,
+) -> Result<(), super::tcp::TcpError> {
+    match reply.send(Ok(receipts)) {
+        Ok(write_core::publisher_actor::Offered::Retained(receipts)) => {
+            retry.push_back((partition, receipts));
+            Ok(())
+        }
+        Ok(
+            write_core::publisher_actor::Offered::Accepted
+            | write_core::publisher_actor::Offered::Discarded,
+        ) => Ok(()),
+        Err(error) => Err(std::io::Error::other(error.message()).into()),
+    }
 }
 
 /// Settles the leased route before a worker-initiated control exchange (the
@@ -2848,13 +2878,15 @@ fn settle_leased_for_control(
     client: &mut Client,
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
     replies: &mut VecDeque<(u64, LeasedMembers)>,
+    retry: &mut VecDeque<RetainedReceipts>,
+    partition: u32,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     if !client.live_nvme_configured() {
         return Ok(());
     }
     client.wait_leased_control(released, Some(write_timeline))?;
-    release_leased_replies(released, replies, write_timeline)
+    release_leased_replies(released, replies, retry, partition, write_timeline)
 }
 
 /// The first unresolved leased version of one owner: the oldest frame in

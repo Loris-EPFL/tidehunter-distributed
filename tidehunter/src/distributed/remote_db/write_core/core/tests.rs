@@ -72,16 +72,15 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
         std::thread::yield_now();
     }
     {
-        // No index-writer lock exists in the hybrid: the coordinator's
-        // index lives in `table`, whose flusher threads the read gates never
-        // touch. The publication lock is the one this test holds.
-        let _publisher = core.publisher.lock();
+        // No index-writer lock exists in the hybrid: the coordinator's index
+        // lives in `table`, whose flusher threads the read gates never touch.
+        // `begin_failure` is atomic-only: it publishes the failure without the
+        // actor, so it is safe while a pass may still be in flight.
         core.begin_failure(&LocalDbError::new("injected publication failure"));
-        // begin_failure is atomic-only: even while the publication lock
-        // stays held, a transport value that completed before the failure
-        // must fail its final serving gate (the `try_result`/`finish`
-        // Acquire on `failed`), and every later read fails at its entry
-        // gate. None of these gates takes the index writer or publisher.
+        // A transport value that completed before the failure must fail its
+        // final serving gate (the `try_result`/`finish` Acquire on `failed`),
+        // and every later read fails at its entry gate. None of these gates
+        // takes the index writer or the publication actor.
         assert!(completed.try_result().is_err());
         assert!(completed.finish_member().is_err());
         assert!(core.ensure_healthy().is_err());
@@ -270,10 +269,20 @@ fn sparse_view_excludes_exactly_unpublished_and_floor_passes_resolved() {
     assert_eq!(core.sequencer.resolution(3), Some(Resolution::Aborted));
     assert_eq!(core.sequencer.resolution(4), Some(Resolution::Published));
     {
-        let publisher = core.publisher.lock();
-        assert_eq!(publisher.published_next, 0);
-        assert_eq!(publisher.dependents.get(&0), Some(&vec![1]));
-        assert_eq!(publisher.dependents.get(&1), Some(&vec![2]));
+        let (next, dependents) = core
+            .with_publisher(|state| {
+                (
+                    state.published_next,
+                    (
+                        state.dependents.get(&0).cloned(),
+                        state.dependents.get(&1).cloned(),
+                    ),
+                )
+            })
+            .unwrap();
+        assert_eq!(next, 0);
+        assert_eq!(dependents.0, Some(vec![1]));
+        assert_eq!(dependents.1, Some(vec![2]));
     }
     assert_eq!(
         core.sequencer.reuse_next(),
@@ -325,101 +334,98 @@ fn sparse_view_excludes_exactly_unpublished_and_floor_passes_resolved() {
     database.shutdown().unwrap();
 }
 
-/// The publisher stall split charges each acquisition to its caller class. A
-/// checkpoint acquisition held across a paused publication forces that
-/// publication to wait, and both classes then record one acquisition with a
-/// nonzero hold. The write's readable wait lands on the same counters.
+/// The publication actor's evidence is recorded on the pass that publishes,
+/// and the caller's park is charged to the floor counters. The write path waits
+/// for its own slot outcome before it asks the floor, so holding *this* write's
+/// handoff would block it in `sequencer.wait`, never at the floor: the park is
+/// exercised by a later, independent write behind a held lower sequence.
 #[test]
-fn publisher_stall_split_charges_publication_and_checkpoint_classes() {
+fn publication_actor_evidence_is_recorded_on_the_publishing_pass() {
     use crate::distributed::codec::Mutation;
-    use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
     use crate::key_shape::KeySpace;
 
     let fixture = Fixture::new();
     let database = fixture.open();
     let core = Arc::clone(&database.core);
-    let (entered, entering) = mpsc::sync_channel(1);
-    let (resuming, resume) = mpsc::sync_channel(1);
-    core.test_hooks.lock().before_publish = Some((entered, resume));
-    let operation = fixture.operation(0, 31);
-    let writing = {
-        let core = Arc::clone(&core);
-        std::thread::spawn(move || {
-            core.write(
-                operation,
-                vec![Mutation::Put {
-                    keyspace: KeySpace(0),
-                    key: 31u32.to_be_bytes().to_vec().into(),
-                    value: vec![7; 32].into(),
-                }],
-                None,
-            )
-        })
-    };
-    entering
-        .recv_timeout(WAIT)
-        .expect("the owner worker reaches the publication pause");
     let before = database
         .live_nvmeof_stats()
         .expect("the fixture opens live metric counters")
         .counts;
-    {
-        // The paused publication takes the publisher lock only after this
-        // checkpoint-class guard drops, so the two acquisitions overlap.
-        let _held = core.publisher_lock(PublisherLockClass::Checkpoint);
-        resuming.send(()).expect("the publication pause is armed");
-        wait_for("the publication finds the publisher lock busy", || {
-            database.live_nvmeof_stats().is_some_and(|stats| {
-                stats.counts.publisher_publication_contended
-                    > before.publisher_publication_contended
-            })
-        });
+    // Owner 0's head is held before its hand-off: nothing below sequence 1 can
+    // publish, so the later batch's slot resolves but its caller waits at the
+    // floor.
+    let (paused, publishing) = mpsc::sync_channel(1);
+    let (resume, resuming) = mpsc::sync_channel(1);
+    core.test_hooks.lock().before_publish = Some((paused, resuming));
+    // A plain item, not a closure: both threads move it.
+    fn put_one(key: u32) -> Mutation {
+        Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key.to_be_bytes().to_vec().into(),
+            value: vec![7; 32].into(),
+        }
     }
-    writing.join().unwrap().unwrap();
+    let head = {
+        let core = Arc::clone(&core);
+        let operation = fixture.operation(0, 31);
+        std::thread::spawn(move || core.write(operation, vec![put_one(31)], None))
+    };
+    publishing
+        .recv_timeout(WAIT)
+        .expect("the worker reached its hand-off pause");
+    let later = {
+        let core = Arc::clone(&core);
+        let operation = fixture.operation(1, 32);
+        std::thread::spawn(move || core.write(operation, vec![put_one(32)], None))
+    };
+    // The later batch is published (its own outcome is installed) but the hole
+    // holds the watermark, so its caller parks on a floor shard.
+    wait_for("the later caller parked on the held floor", || {
+        core.floor.parked_waiters() >= 1
+    });
+    assert_eq!(core.published_next(), 0, "the hole holds the frontier");
+    resume.send(()).expect("the worker pause is armed");
+    head.join().unwrap().expect("the held write completes");
+    later.join().unwrap().expect("the later write completes");
     let after = database.live_nvmeof_stats().unwrap().counts;
-    assert_eq!(
-        after.publisher_publication_acquisitions,
-        before.publisher_publication_acquisitions + 1,
-        "one publication pass takes the publisher lock once"
-    );
-    assert_eq!(
-        after.publisher_checkpoint_acquisitions,
-        before.publisher_checkpoint_acquisitions + 1,
-        "the held guard is the one checkpoint acquisition"
-    );
-    assert_eq!(
-        after.publisher_publication_contended,
-        before.publisher_publication_contended + 1,
-        "the publication found the publisher lock held by the checkpoint class"
+    assert!(
+        after.actor_passes > before.actor_passes,
+        "the publishing passes are counted: {} -> {}",
+        before.actor_passes,
+        after.actor_passes
     );
     assert!(
-        after.publisher_publication_hold_ns > before.publisher_publication_hold_ns,
-        "the publication hold is charged: {} -> {}",
-        before.publisher_publication_hold_ns,
-        after.publisher_publication_hold_ns
-    );
-    assert!(
-        after.publisher_checkpoint_hold_ns > before.publisher_checkpoint_hold_ns,
-        "the checkpoint hold is charged: {} -> {}",
-        before.publisher_checkpoint_hold_ns,
-        after.publisher_checkpoint_hold_ns
-    );
-    assert!(
-        after.publisher_publication_wait_ns > before.publisher_publication_wait_ns,
-        "the publication wait is charged: {} -> {}",
-        before.publisher_publication_wait_ns,
-        after.publisher_publication_wait_ns
+        after.actor_busy_ns > before.actor_busy_ns,
+        "the pass time is charged: {} -> {}",
+        before.actor_busy_ns,
+        after.actor_busy_ns
     );
     assert_eq!(
-        after.wait_readable_samples,
-        before.wait_readable_samples + 1,
-        "one acknowledged write records one readable wait"
+        after.actor_busy_samples, after.actor_passes,
+        "every counted pass is also timed"
     );
     assert!(
-        after.wait_readable_ns > before.wait_readable_ns,
-        "the readable wait is charged: {} -> {}",
-        before.wait_readable_ns,
-        after.wait_readable_ns
+        after.publication_lag_samples > before.publication_lag_samples,
+        "the hand-off is sampled for lag: {} -> {}",
+        before.publication_lag_samples,
+        after.publication_lag_samples
+    );
+    assert!(
+        after.max_publication_queue_depth >= 1,
+        "the inbox depth peaks at the hand-off: {}",
+        after.max_publication_queue_depth
+    );
+    assert!(
+        after.floor_wait_parks > before.floor_wait_parks,
+        "the parked wait is charged as a park: {} -> {}",
+        before.floor_wait_parks,
+        after.floor_wait_parks
+    );
+    assert!(
+        after.floor_wait_samples > before.floor_wait_samples,
+        "the floor wait is sampled: {} -> {}",
+        before.floor_wait_samples,
+        after.floor_wait_samples
     );
     database.shutdown().unwrap();
 }

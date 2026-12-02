@@ -11942,22 +11942,6 @@
       "owner_drains": 5626,
       "publication_ns": 0,
       "publication_samples": 0,
-      "publisher_checkpoint_acquisitions": 0,
-      "publisher_checkpoint_contended": 0,
-      "publisher_checkpoint_hold_ns": 0,
-      "publisher_checkpoint_wait_ns": 0,
-      "publisher_control_acquisitions": 1,
-      "publisher_control_contended": 0,
-      "publisher_control_hold_ns": 42,
-      "publisher_control_wait_ns": 0,
-      "publisher_other_acquisitions": 2049,
-      "publisher_other_contended": 407,
-      "publisher_other_hold_ns": 970759,
-      "publisher_other_wait_ns": 96122855,
-      "publisher_publication_acquisitions": 2048,
-      "publisher_publication_contended": 345,
-      "publisher_publication_hold_ns": 135947227,
-      "publisher_publication_wait_ns": 40307423,
       "queue_ns": 20270711,
       "queue_samples": 5347,
       "read_controller_resumes": 0,
@@ -11980,7 +11964,19 @@
       "validation_samples": 0,
       "wait_readable_ns": 51815733932,
       "wait_readable_samples": 2048,
-      "write_submit_calls": 5347
+      "write_submit_calls": 5347,
+      "publication_lag_ns": 0,
+      "publication_lag_samples": 0,
+      "actor_busy_ns": 0,
+      "actor_busy_samples": 0,
+      "actor_passes": 0,
+      "floor_wait_ns": 0,
+      "floor_wait_samples": 0,
+      "floor_wait_parks": 0,
+      "leased_seal_members": 0,
+      "leased_seal_samples": 0,
+      "leased_slots_in_flight": 0,
+      "leased_slots_in_flight_samples": 0
     }
   },
   "live_nvmeof_peaks": {
@@ -11998,6 +11994,21 @@
       "at_end": 8,
       "at_start": 8,
       "scope": "lifetime maximum, not a measurement-window maximum"
+    },
+    "max_publication_queue_depth": {
+      "at_start": null,
+      "at_end": 0,
+      "scope": "producer_lifetime"
+    },
+    "max_leased_seal_members": {
+      "at_start": null,
+      "at_end": 0,
+      "scope": "producer_lifetime"
+    },
+    "max_leased_slots_in_flight": {
+      "at_start": null,
+      "at_end": 0,
+      "scope": "producer_lifetime"
     }
   },
   "measurement_attempted": true,

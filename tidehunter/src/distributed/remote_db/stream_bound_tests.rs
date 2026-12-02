@@ -137,17 +137,24 @@ fn the_pressure_gauge_fires_at_75_percent_of_the_bound_and_not_below() {
     let soft = MAX_REGION_STREAMS * super::stream_positions::SOFT_PRESSURE_PERCENT / 100;
     let mut generation = 1_000_000u64;
     let mut grow_to = |target: usize| {
-        let mut publisher = db.core.publisher.lock();
-        let positions = &mut publisher.checkpoint_state().positions;
-        let template = positions
-            .values()
-            .next()
-            .cloned()
-            .expect("the serving stream has a position");
-        while positions.len() < target {
-            positions.insert((0, generation), template.clone());
-            generation += 1;
-        }
+        let added = db
+            .core
+            .with_publisher(move |state| {
+                let positions = &mut state.positions;
+                let template = positions
+                    .values()
+                    .next()
+                    .cloned()
+                    .expect("the serving stream has a position");
+                let mut added = 0usize;
+                while positions.len() < target {
+                    positions.insert((0, generation + added as u64), template.clone());
+                    added += 1;
+                }
+                added
+            })
+            .expect("grow the position table");
+        generation += added as u64;
     };
     grow_to(soft - 1);
     let below = db.core.stream_pressure();

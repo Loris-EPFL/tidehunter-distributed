@@ -316,25 +316,37 @@ counter_fields!(
     resume_rewrites,
     resume_frames,
     resume_refused,
-    // Publisher mutex wait, hold and acquisition count per caller class. Wait
-    // and hold are independent sums over the acquisitions; this split names
-    // the class that held the lock during a write stall.
-    publisher_publication_wait_ns,
-    publisher_publication_hold_ns,
-    publisher_publication_acquisitions,
-    publisher_publication_contended,
-    publisher_checkpoint_wait_ns,
-    publisher_checkpoint_hold_ns,
-    publisher_checkpoint_acquisitions,
-    publisher_checkpoint_contended,
-    publisher_control_wait_ns,
-    publisher_control_hold_ns,
-    publisher_control_acquisitions,
-    publisher_control_contended,
-    publisher_other_wait_ns,
-    publisher_other_hold_ns,
-    publisher_other_acquisitions,
-    publisher_other_contended,
+    // The publication actor: hand-off to watermark lag, its busy time, its
+    // inbox depth peak, and the caller's floor wait. These replace the publisher
+    // mutex wait/hold split, which named a lock that no longer exists.
+    /// Receipt hand-off to the watermark store for the pass that published it.
+    publication_lag_ns,
+    publication_lag_samples,
+    /// Wall time of one publication pass on the actor thread.
+    actor_busy_ns,
+    actor_busy_samples,
+    /// Publication passes the actor ran.
+    actor_passes,
+    /// Deepest per-owner receipt inbox backlog observed at a hand-off (gauge
+    /// peak; a delta is the largest depth in the window, not a sum).
+    max_publication_queue_depth,
+    /// Caller wait on the published floor (a covered call is not sampled).
+    floor_wait_ns,
+    floor_wait_samples,
+    /// Floor waits that parked on a shard instead of finding the watermark
+    /// already covering them.
+    floor_wait_parks,
+    /// Complete batches carried by one submitted leased frame (sum and sample
+    /// count; the ratio is batches per frame, the packing evidence) and the
+    /// widest frame of a producer.
+    leased_seal_members,
+    leased_seal_samples,
+    max_leased_seal_members,
+    /// Leased frames in flight right after a submission (sum and samples; the
+    /// ratio is the mean window occupancy `p`).
+    leased_slots_in_flight,
+    leased_slots_in_flight_samples,
+    max_leased_slots_in_flight,
     /// Asynchronous adoption requests that waited before submission: first
     /// refused intent (an in-flight round or a busy control slot) to the
     /// submitted request.
@@ -418,18 +430,6 @@ pub(crate) enum LiveWriteFailure {
     Short,
     TimedOut,
     Full,
-}
-
-/// The caller class of one publisher-mutex acquisition. The classes are the
-/// paths that serialize on that mutex: version-ordered write publication,
-/// checkpoint or relocation capture, control observation, and the remaining
-/// lifecycle work, so every wait on the mutex has a hold to match it.
-#[derive(Clone, Copy)]
-pub(crate) enum PublisherLockClass {
-    Publication,
-    Checkpoint,
-    Control,
-    Other,
 }
 
 /// Why one owner-worker drain of the READY owner queue stopped.
@@ -768,67 +768,52 @@ impl LiveNvmeCounters {
         self.write_stages.take()
     }
 
-    /// One publisher-mutex acquisition of `class`: the wait before the lock
-    /// and the hold after it are summed, and the acquisition count rises once.
-    pub(crate) fn record_publisher_lock(
-        &self,
-        class: PublisherLockClass,
-        waited_ns: u64,
-        held_ns: u64,
-    ) {
-        let (wait, hold, acquisitions) = match class {
-            PublisherLockClass::Publication => (
-                &self.publisher_publication_wait_ns,
-                &self.publisher_publication_hold_ns,
-                &self.publisher_publication_acquisitions,
-            ),
-            PublisherLockClass::Checkpoint => (
-                &self.publisher_checkpoint_wait_ns,
-                &self.publisher_checkpoint_hold_ns,
-                &self.publisher_checkpoint_acquisitions,
-            ),
-            PublisherLockClass::Control => (
-                &self.publisher_control_wait_ns,
-                &self.publisher_control_hold_ns,
-                &self.publisher_control_acquisitions,
-            ),
-            PublisherLockClass::Other => (
-                &self.publisher_other_wait_ns,
-                &self.publisher_other_hold_ns,
-                &self.publisher_other_acquisitions,
-            ),
-        };
-        // Relaxed: independent evidence, not publication of stream state.
-        wait.fetch_add(waited_ns, Ordering::Relaxed);
-        hold.fetch_add(held_ns, Ordering::Relaxed);
-        acquisitions.fetch_add(1, Ordering::Relaxed);
+    /// One publication pass: its wall time and one pass counted.
+    pub(crate) fn record_actor_busy(&self, busy_ns: u64) {
+        // Relaxed: evidence only, nothing orders against it.
+        self.actor_busy_ns.fetch_add(busy_ns, Ordering::Relaxed);
+        self.actor_busy_samples.fetch_add(1, Ordering::Relaxed);
+        self.actor_passes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A hold segment of an acquisition that already counted itself, used by a
-    /// critical section that parks on a condition: the parked interval is a
-    /// condition wait, not a hold.
-    pub(crate) fn record_publisher_hold(&self, class: PublisherLockClass, held_ns: u64) {
-        let hold = match class {
-            PublisherLockClass::Publication => &self.publisher_publication_hold_ns,
-            PublisherLockClass::Checkpoint => &self.publisher_checkpoint_hold_ns,
-            PublisherLockClass::Control => &self.publisher_control_hold_ns,
-            PublisherLockClass::Other => &self.publisher_other_hold_ns,
-        };
-        // Relaxed: independent evidence, not publication of stream state.
-        hold.fetch_add(held_ns, Ordering::Relaxed);
+    /// One receipt message's hand-off to watermark interval.
+    pub(crate) fn record_publication_lag(&self, lag_ns: u64) {
+        // Relaxed: evidence only.
+        self.publication_lag_ns.fetch_add(lag_ns, Ordering::Relaxed);
+        self.publication_lag_samples.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One acquisition of `class` that found the publisher mutex busy. It is
-    /// counted before the caller blocks, so a waiter is visible while it waits.
-    pub(crate) fn record_publisher_contention(&self, class: PublisherLockClass) {
-        let contended = match class {
-            PublisherLockClass::Publication => &self.publisher_publication_contended,
-            PublisherLockClass::Checkpoint => &self.publisher_checkpoint_contended,
-            PublisherLockClass::Control => &self.publisher_control_contended,
-            PublisherLockClass::Other => &self.publisher_other_contended,
-        };
-        // Relaxed: independent evidence, not publication of the mutex state.
-        contended.fetch_add(1, Ordering::Relaxed);
+    /// The per-owner receipt backlog at a hand-off: a gauge peak.
+    pub(crate) fn record_publication_queue_depth(&self, depth: u64) {
+        // Relaxed: a gauge peak, not an event sum.
+        self.max_publication_queue_depth
+            .fetch_max(depth, Ordering::Relaxed);
+    }
+
+    /// One caller wait on the published floor: its duration, and whether it
+    /// parked instead of finding the watermark already covering it.
+    pub(crate) fn record_floor_wait(&self, waited_ns: u64, parked: u64) {
+        // Relaxed: evidence only, not a publication barrier.
+        self.floor_wait_ns.fetch_add(waited_ns, Ordering::Relaxed);
+        self.floor_wait_samples.fetch_add(1, Ordering::Relaxed);
+        self.floor_wait_parks.fetch_add(parked, Ordering::Relaxed);
+    }
+
+    /// One submitted leased frame: its member count (the packing evidence) and
+    /// the flights in flight after the submission (the window occupancy `p`).
+    pub(crate) fn record_leased_frame_shape(&self, members: u64, flights: u64) {
+        // Relaxed: worker-local evidence, no payload ordering.
+        self.leased_seal_members
+            .fetch_add(members, Ordering::Relaxed);
+        self.leased_seal_samples.fetch_add(1, Ordering::Relaxed);
+        self.max_leased_seal_members
+            .fetch_max(members, Ordering::Relaxed);
+        self.leased_slots_in_flight
+            .fetch_add(flights, Ordering::Relaxed);
+        self.leased_slots_in_flight_samples
+            .fetch_add(1, Ordering::Relaxed);
+        self.max_leased_slots_in_flight
+            .fetch_max(flights, Ordering::Relaxed);
     }
 
     /// One asynchronous adoption request that waited for the exclusive control

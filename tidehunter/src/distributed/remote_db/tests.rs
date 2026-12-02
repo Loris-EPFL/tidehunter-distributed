@@ -27,7 +27,9 @@ pub(super) fn reopen_result(fixture: &Fixture) -> Result<RemoteDatabase, LocalDb
 }
 
 fn manifest(db: &RemoteDatabase) -> AuthorityManifest {
-    db.core.publisher.lock().manifest.clone()
+    db.core
+        .with_publisher(|state| state.manifest.clone())
+        .unwrap()
 }
 
 /// Waits until the persisted durable cut covers `version` and the index
@@ -777,7 +779,10 @@ fn submit_many_answers_retries_and_deduplicates_the_window() {
     assert_eq!(db.core.next_sequence(), 4);
     drop(active_held);
     db.drain().unwrap();
-    assert_eq!(db.core.publisher.lock().recent.len(), 4);
+    assert_eq!(
+        db.core.with_publisher(|state| state.recent.len()).unwrap(),
+        4
+    );
     assert_eq!(
         db.submit_many(&[
             (known_id, vec![known]),

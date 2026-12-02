@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::core::WriteCore;
+use super::publisher_actor::Offered;
 use std::sync::{OnceLock, Weak};
 
 /// The weak binding prevents a worker from keeping its shutdown owner alive.
@@ -35,9 +36,11 @@ impl CoreCompletion {
 }
 
 impl AppendCompletion for CoreCompletion {
-    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) {
-        if let Some(core) = self.core.get().and_then(Weak::upgrade) {
-            core.on_durable(owner, batches);
+    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) -> Offered {
+        match self.core.get().and_then(Weak::upgrade) {
+            Some(core) => core.on_durable(owner, batches),
+            // The engine is gone: every caller's outcome is already installed.
+            None => Offered::Discarded,
         }
     }
 
@@ -125,7 +128,10 @@ impl WorkerAccounting {
 /// The sole owner-worker completion route. Production uses a Weak<WriteCore>;
 /// an owner never publishes after that core has gone away.
 pub(crate) trait AppendCompletion: Send + Sync {
-    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>);
+    /// Hands one frame's receipts to publication. `Offered::Retained` returns
+    /// them to the worker, which keeps them and stops submitting until it can
+    /// hand them over: a full inbox never loses a durable frame.
+    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) -> Offered;
     fn failed(&self, owner: u32, sequences: &[u64], error: LocalDbError);
 }
 
@@ -178,7 +184,7 @@ impl GroupCompletion {
     pub(crate) fn send(
         mut self,
         result: Result<Vec<DurableBatch>, LocalDbError>,
-    ) -> Result<(), LocalDbError> {
+    ) -> Result<Offered, LocalDbError> {
         match result {
             Ok(receipts)
                 if receipts.len() == self.sequences.len()
@@ -189,9 +195,9 @@ impl GroupCompletion {
                             receipt.appended().version().sequence == *sequence
                         }) =>
             {
-                self.completion
-                    .durable(self.owner, self.sequences.drain(..).zip(receipts).collect());
-                Ok(())
+                Ok(self
+                    .completion
+                    .durable(self.owner, self.sequences.drain(..).zip(receipts).collect()))
             }
             Ok(_) => {
                 self.completion.failed(
@@ -205,7 +211,7 @@ impl GroupCompletion {
             }
             Err(error) => {
                 self.completion.failed(self.owner, &self.sequences, error);
-                Ok(())
+                Ok(Offered::Discarded)
             }
         }
     }

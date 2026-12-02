@@ -4,9 +4,9 @@ use super::super::{
 };
 use super::completion::DrainStop;
 use super::core::WriteCore;
+use super::publisher_actor::{CaptureView, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
-use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::tcp::DURABLE_PROGRESS_MAX_WAIT;
 use crate::distributed::types::BatchVersion;
 use std::sync::{Arc, atomic::Ordering};
@@ -25,11 +25,7 @@ impl WriteCore {
             .map_err(|error| self.with_first_failure_version(error))?;
         let next = self.sequencer.next();
         #[cfg(test)]
-        if self
-            .publisher_lock(PublisherLockClass::Control)
-            .published_next
-            < next
-        {
+        if !self.floor.covers(next) {
             let entered = self.test_hooks.lock().drain_wait_entered.take();
             if let Some(entered) = entered {
                 let _ = entered.try_send(());
@@ -59,7 +55,7 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn snapshot_table(
         &self,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.table.snapshot_with(&self.older_streams())
+        self.table.snapshot_with(&self.older_streams()?)
     }
 
     /// A snapshot that covers a relocation scan cut; see
@@ -69,23 +65,24 @@ impl WriteCore {
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.table
-            .snapshot_for_relocation_with(q, &self.older_streams())
+            .snapshot_for_relocation_with(q, &self.older_streams()?)
     }
 
     /// Every retained older `(owner partition, fencing generation)` stream: the
     /// manifest's retained set below the serving generation, each with the
     /// publisher position's `durable_end`.
     ///
-    /// Read cold under the publisher lock, the way `take_snapshot` reads it, and
+    /// Read cold from one actor capture, the way `take_snapshot` reads it, and
     /// released before the pass starts (no lock is held across the store). The
-    /// retained set changes only at open (`fencing_generations::maintain`), and
-    /// an older stream is sealed, so the set and its ends cannot change between
-    /// this read and the store that uses it.
-    fn older_streams(&self) -> Vec<OlderStream> {
-        let mut publisher = self.publisher_lock(PublisherLockClass::Checkpoint);
-        let state = publisher.checkpoint_state();
+    /// retained set changes only at open (`fencing_generations::maintain`) or by
+    /// an offline trim, and an older stream is sealed, so the set and its ends
+    /// cannot change between this read and the store that uses it.
+    pub(super) fn older_streams(&self) -> Result<Vec<OlderStream>, LocalDbError> {
+        // A failed capture must fail the store, never shorten it: a region that
+        // does not name a retained generation loses that stream's replay floor.
+        let state = self.capture_publisher()?;
         let retained =
-            super::super::fencing_generations::retained_below(state.manifest, self.epoch);
+            super::super::fencing_generations::retained_below(&state.manifest, self.epoch);
         let mut streams = Vec::with_capacity(self.config.endpoints.len() * retained.len());
         for endpoint in &self.config.endpoints {
             for &(generation, _aborted) in &retained {
@@ -99,7 +96,17 @@ impl WriteCore {
                 });
             }
         }
-        streams
+        Ok(streams)
+    }
+
+    /// One consistent view of the checkpoint-visible state, taken from the
+    /// publication actor. Cold: one control round trip, no lock held across the
+    /// caller's store.
+    pub(in crate::distributed::remote_db) fn capture_publisher(
+        &self,
+    ) -> Result<CaptureView, LocalDbError> {
+        self.publisher
+            .request(|reply| ControlMsg::Capture { reply })
     }
 
     /// The owner-stream table's fill against the control-region bound.
@@ -107,10 +114,9 @@ impl WriteCore {
         &self,
     ) -> super::super::stream_positions::StreamPressure {
         super::super::stream_positions::StreamPressure::new(
-            self.publisher_lock(PublisherLockClass::Control)
-                .checkpoint_state()
-                .positions
-                .len(),
+            self.capture_publisher()
+                .map(|state| state.positions.len())
+                .unwrap_or_default(),
         )
     }
 
@@ -209,7 +215,7 @@ impl WriteCore {
     }
 
     pub(in crate::distributed::remote_db) fn database_stats(&self) -> LocalDbStats {
-        let mut stats = self.stats.lock().database;
+        let mut stats = self.stats.database();
         // Relaxed counters carry diagnostic time only, not publication authority.
         stats.read_resolve_ns += self.read_resolve_ns.load(Ordering::Relaxed);
         stats.value_read_ns += self.value_read_ns.load(Ordering::Relaxed);
@@ -218,17 +224,11 @@ impl WriteCore {
     }
 
     pub(in crate::distributed::remote_db) fn authority_write_stats(&self) -> AuthorityWriteStats {
-        let stats = *self.stats.lock();
-        AuthorityWriteStats {
-            storage_wait_ns: stats.database.storage_wait_ns,
-            publication_ns: stats.database.publication_ns,
-            dispatch_ns: stats.database.dispatch_ns,
-            ..stats.write
-        }
+        self.stats.write()
     }
 
     pub(in crate::distributed::remote_db) fn pipeline_stats(&self) -> PipelineStats {
-        let mut stats = self.stats.lock().pipeline;
+        let mut stats = self.stats.pipeline();
         let (requests, bytes) = self.admission.pipeline_peaks();
         stats.concurrent_pending_peak = requests;
         stats.concurrent_queue_bytes_peak = bytes;
@@ -383,7 +383,9 @@ impl WriteCore {
             || self.sequencer.reuse_next() == next,
             || self.ensure_healthy(),
         );
-        self.stats.lock().shutdown.drain_ns = elapsed(started);
+        self.stats
+            .shutdown_drain_ns
+            .store(elapsed(started), Ordering::Relaxed);
         let started = Instant::now();
         #[cfg(test)]
         let skip_checkpoint = std::mem::take(&mut self.test_hooks.lock().skip_shutdown_checkpoint);
@@ -416,7 +418,14 @@ impl WriteCore {
                 self.snapshot_table().map(|_| ())
             };
         }
-        self.stats.lock().shutdown.checkpoint_ns = elapsed(started);
+        self.stats
+            .shutdown_checkpoint_ns
+            .store(elapsed(started), Ordering::Relaxed);
+        // Stop the publication actor after the checkpoint captured its
+        // frontier: its drain publishes anything the shutdown drain left
+        // durable, fails every leftover floor waiter and joins the thread. The
+        // capture above already names a prefix the stored region covers.
+        self.publisher.stop_and_join();
         // After the checkpoint: its owner syncs end every parked poll, and the
         // checkpoint then covers everything the cut covered.
         if let Some(cut) = self.durable_cut.get() {
@@ -424,7 +433,9 @@ impl WriteCore {
         }
         let started = Instant::now();
         self.reads.stop();
-        self.stats.lock().shutdown.join_ns = elapsed(started);
+        self.stats
+            .shutdown_join_ns
+            .store(elapsed(started), Ordering::Relaxed);
         if self.reads.failed() && result.is_ok() {
             result = Err(LocalDbError::new(
                 "asynchronous read failed before shutdown",
@@ -500,7 +511,9 @@ impl WriteCore {
                 }
             }
         }
-        self.stats.lock().shutdown.seal_ns = elapsed(started);
+        self.stats
+            .shutdown_seal_ns
+            .store(elapsed(started), Ordering::Relaxed);
         if result.is_ok() {
             result = after_seal(self);
         }
@@ -513,7 +526,9 @@ impl WriteCore {
                 combine_error(&mut result, error);
             }
         }
-        self.stats.lock().shutdown.join_ns += elapsed(started);
+        self.stats
+            .shutdown_join_ns
+            .fetch_add(elapsed(started), Ordering::Relaxed);
         // Release publishes completed joins before another shutdown returns.
         self.stopped.store(true, Ordering::Release);
         self.admission.notify_lifecycle();
