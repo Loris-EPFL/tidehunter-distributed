@@ -36,6 +36,8 @@
 //! | `a_held_control_turn_does_not_stall_the_owners_other_lane` | the `lane.control_turn.held()` skip in `read_live_inline`'s lane selection (`live_inline.rs`) | the joining read waits on the held lane's driver, so it does not return before the hold is released and the test fails at its `recv_timeout` |
 //! | `a_read_declines_a_held_control_turn_before_the_registry` | `ControlTurn::enter` in the lane worker's idle close (`live_lane.rs`) and the pre-registry hold check of `read_live_inline` (`live_inline.rs`) | no hold is published, `live_inline_fallback_busy` stays 0, and the test fails at its bound instead of parking |
 //! | `a_lane_start_waits_for_the_lent_cache_instead_of_building_one` | `CacheOwner::acquire` in `live_lane::start` (the old `acquire_or_create` built `unwrap_or_default`) | the start returns while the token is lent and reports "built a second cache instead of waiting for the lent one" |
+//! | `an_inline_caller_bounded_waits_for_a_peer_ring_token` | `INLINE_TOKEN_BUDGET` and `CacheOwner::wait_returned` in `read_live_inline` (`live_inline.rs`) | the caller retries until its read deadline, so the call returns at `SHORT_READ_TIMEOUT` and the bounded-wait assertion fails |
+//! | `a_lane_inline_retirement_wakes_the_admission_waiter` | `release_inline`'s retirement notify and `LaneScheduling::wait_inline_retired` (`pending_read.rs`) | the waiter returns only at its patience bound instead of when the inline flight retires |
 
 use super::*;
 use crate::distributed::codec::{CompleteBatch, Mutation};
@@ -290,6 +292,14 @@ impl Case {
             .state
             .diagnostics
             .live_inline_fallback_busy
+            .load(Ordering::Relaxed)
+    }
+
+    fn ring_fallbacks(&self) -> u64 {
+        self.reads
+            .state
+            .diagnostics
+            .live_inline_fallback_ring
             .load(Ordering::Relaxed)
     }
 
@@ -2099,6 +2109,130 @@ fn the_ring_token_never_parks_an_inline_caller() {
     assert!(
         returned.cache().is_some(),
         "the returned cache is usable by the next owner"
+    );
+}
+
+/// A caller that cannot admit lane work while an inline flight runs is woken
+/// when that flight retires, not at its park timeout.
+///
+/// Interleaving forced by the test: one inline admission is held, a second
+/// thread parks on the lane's retirement signal with the full patience bound,
+/// and the reservation is dropped only after that thread has had a floor to
+/// reach the park. A lost wake would return at the patience bound.
+#[test]
+fn a_lane_inline_retirement_wakes_the_admission_waiter() {
+    let scheduling = Arc::new(LaneScheduling::new());
+    assert!(
+        scheduling.try_admit_inline(8).is_some(),
+        "the inline flight is admitted"
+    );
+    let held = InlineLaneReservation(Arc::clone(&scheduling));
+    let waiter = Arc::clone(&scheduling);
+    let (ready, reached) = mpsc::sync_channel(1);
+    let (finished, waited) = mpsc::sync_channel(1);
+    let thread = std::thread::spawn(move || {
+        let _ = ready.send(());
+        let began = Instant::now();
+        waiter.wait_inline_retired(WAIT);
+        let _ = finished.send(began.elapsed());
+    });
+    reached
+        .recv_timeout(WAIT)
+        .expect("the waiting thread starts");
+    // Floor after the start signal: the waiter must reach the park before the
+    // reservation drops, or it would observe the retired lane without waiting.
+    std::thread::sleep(Duration::from_millis(20));
+    drop(held);
+    let waited = waited
+        .recv_timeout(WAIT)
+        .expect("the waiter returns after the inline flight retires");
+    thread.join().expect("the waiting thread joins");
+    assert!(
+        waited < WAIT,
+        "the retirement wake was lost: the waiter returned after {waited:?}"
+    );
+}
+
+/// A caller whose peer holds the ring token declines to the lane route within
+/// a fixed token budget instead of retrying until its read deadline.
+///
+/// Interleaving forced by hand: the test holds the ring token, so
+/// `try_acquire` must fail, and admits one peer inline turn, so the caller
+/// under test takes the peer-retry arm rather than the "no peer" fallback.
+/// The token is released only after the call returns, so a caller that retried
+/// to its deadline would return after `SHORT_READ_TIMEOUT`; the budget bounds
+/// the wait to a small slice of it.
+#[test]
+fn an_inline_caller_bounded_waits_for_a_peer_ring_token() {
+    let case = Case::with_inline_limit(1, SHORT_READ_TIMEOUT, 8);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    let patience = Instant::now() + WAIT;
+    let token = loop {
+        if let Some(owner) = CacheOwner::try_acquire(&lane) {
+            break owner;
+        }
+        assert!(
+            Instant::now() < patience,
+            "the idle lane never lent its read cache"
+        );
+        std::thread::yield_now();
+    };
+    assert!(
+        lane.scheduling.try_admit_inline(8).is_some(),
+        "a peer inline admission is available"
+    );
+    // The real guard, so the peer admission is released on drop the way the
+    // production inline path releases it.
+    let peer = InlineLaneReservation(Arc::clone(&lane.scheduling));
+    assert_eq!(
+        lane.scheduling.inline_count(),
+        1,
+        "only the peer holds an inline admission before the call"
+    );
+    let ring_before = case.ring_fallbacks();
+    let started = Instant::now();
+    let waited;
+    let result = loop {
+        let call = Instant::now();
+        let result = case.reads.read_inline_before(
+            0,
+            &case.positions[0],
+            0,
+            Instant::now() + SHORT_READ_TIMEOUT,
+        );
+        if case.ring_fallbacks() > ring_before {
+            waited = call.elapsed();
+            break result;
+        }
+        // A lane control turn was held: the read declined before the token
+        // wait, which is not the path under test. Retry within the patience
+        // bound instead of asserting on that interleaving.
+        assert!(
+            started.elapsed() < WAIT,
+            "the lane never reached its ring-token wait; busy fallbacks {}",
+            case.busy_fallbacks()
+        );
+    };
+    drop(peer);
+    drop(token);
+    assert!(
+        result
+            .expect("a held ring token is a decline, not an error")
+            .is_none(),
+        "the inline route hands the member back to the lane"
+    );
+    assert_eq!(
+        case.ring_fallbacks(),
+        ring_before + 1,
+        "the caller left the inline route on the ring token"
+    );
+    assert!(
+        waited < SHORT_READ_TIMEOUT / 2,
+        "the caller waited {waited:?} for a peer ring token; the bounded wait must stay below {:?}",
+        SHORT_READ_TIMEOUT / 2
     );
 }
 

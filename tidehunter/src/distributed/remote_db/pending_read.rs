@@ -1024,6 +1024,12 @@ impl Drop for AdmissionPause {
 /// lane-worker requests. Every CAS loop is bounded.
 struct LaneScheduling {
     state: AtomicUsize,
+    /// Serializes the inline-retirement check with its wakeup, so a caller
+    /// that cannot admit lane work parks until the lane's last inline flight
+    /// retires instead of retrying the admission progress counter.
+    inline_gate: parking_lot::Mutex<()>,
+    /// Signals that the last inline flight of this lane retired.
+    inline_retired: parking_lot::Condvar,
 }
 impl LaneScheduling {
     const WORK_STEP: usize = 1 << (usize::BITS / 2);
@@ -1039,6 +1045,8 @@ impl LaneScheduling {
     fn new() -> Self {
         Self {
             state: AtomicUsize::new(0),
+            inline_gate: parking_lot::Mutex::new(()),
+            inline_retired: parking_lot::Condvar::new(),
         }
     }
 
@@ -1070,6 +1078,23 @@ impl LaneScheduling {
     fn release_inline(&self) {
         // Release: pair with the Acquire load of the next admission.
         self.state.fetch_sub(1, Ordering::Release);
+        if self.state.load(Ordering::Acquire) & Self::INLINE_MASK == 0 {
+            let _gate = self.inline_gate.lock();
+            self.inline_retired.notify_all();
+        }
+    }
+
+    /// Park, bounded, while an inline flight holds this lane.
+    ///
+    /// Lane work is refused while one runs. The admission progress counter
+    /// changes on every credit release, so a caller that only waits on it
+    /// returns at once and spins; this waits on the condition that actually
+    /// gates the lane.
+    fn wait_inline_retired(&self, timeout: Duration) {
+        let mut gate = self.inline_gate.lock();
+        if self.has_inline() {
+            let _ = self.inline_retired.wait_for(&mut gate, timeout);
+        }
     }
 
     /// Admit one lane-worker request when no inline flight is running.
@@ -1390,8 +1415,9 @@ struct Lane {
     scheduling: Arc<LaneScheduling>,
     driver: Arc<Mutex<ReactorLane>>,
     /// Signals that a [`CacheOwner`] returned the live read cache to the
-    /// driver slot. The lane worker parks on it instead of spinning while an
-    /// inline turn owns the cache; inline callers never wait here.
+    /// driver slot. The lane worker parks on it while an inline turn owns the
+    /// cache, and an inline caller parks on it (bounded) while a peer's inline
+    /// turn owns the cache.
     driver_changed: Arc<parking_lot::Condvar>,
     /// Long driver holds of this lane (worker close or drain, inline leader
     /// eviction). Read by a caller outside the lane before it waits on the
@@ -1554,6 +1580,22 @@ impl<'a> CacheOwner<'a> {
             cache: Some(cache),
             _hold: lock_metrics::sampled_hold(LockClass::ReadRing, acquisitions),
         })
+    }
+
+    /// Wait, bounded, for another owner to return the cache to the lending
+    /// slot.
+    ///
+    /// An inline caller waits here only while a peer's inline turn owns the
+    /// cache. The peer returns it from `Drop`, which notifies this condition,
+    /// so the caller arrives at the peer's next turn. The timeout covers a
+    /// lost notification. Waiting (rather than yielding in a retry loop)
+    /// leaves the CPU to the token holder, which a spinner can starve when the
+    /// client runs with a small CPU budget.
+    fn wait_returned(lane: &'a Lane, timeout: Duration) {
+        let mut slot = lock_metrics::mutex_lock_parking(LockClass::ReadDriver, &lane.driver);
+        if slot.live_cache.is_none() {
+            let _ = lane.driver_changed.wait_for(&mut slot, timeout);
+        }
     }
 
     /// Take the cache for the lane worker, parking while an inline turn owns
@@ -2683,6 +2725,25 @@ impl ReadService {
         deadline: Option<Instant>,
     ) -> Result<(), LocalDbError> {
         self.state.wait_admission(observed, deadline)
+    }
+    /// Park, bounded, while a lane of `node` has an inline flight admitted.
+    ///
+    /// Lane work is refused while one runs. This waits on the lane's own
+    /// retirement signal: the admission progress counter changes on every
+    /// credit release, so a caller that only waits on it returns at once and
+    /// spins, and on a small CPU budget that spin starves the inline leader
+    /// whose completion releases the lane.
+    pub(crate) fn wait_inline_retired(&self, node: usize, timeout: Duration) {
+        let Some(lanes) = self.lanes.get(node) else {
+            return;
+        };
+        let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lanes);
+        for lane in lanes.iter() {
+            if lane.scheduling.has_inline() {
+                lane.scheduling.wait_inline_retired(timeout);
+                return;
+            }
+        }
     }
     /// A blocking scalar caller can own an idle lane directly. Deferred reads
     /// retain the reactor path; no active lane or outstanding credit is stolen.

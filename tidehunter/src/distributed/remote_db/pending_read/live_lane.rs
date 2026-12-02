@@ -368,6 +368,16 @@ pub(super) fn run(
                 // instead of queueing behind the grant close.
                 let _control = lane.control_turn.enter();
                 if let Some(mut owner) = CacheOwner::try_acquire(&lane) {
+                    // An inline flight admitted between the idle check above
+                    // and this turn reaps its own completion through the
+                    // cache. Closing here would strand that completion until
+                    // the worker returned the cache, which is the whole read
+                    // deadline. Return it and retry the close on the next idle
+                    // interval, after the flight retires.
+                    if lane.scheduling.has_inline() {
+                        drop(owner);
+                        continue;
+                    }
                     let Some(cache) = owner.cache() else {
                         continue;
                     };
