@@ -2603,6 +2603,15 @@ async fn measurement_seconds_bounds_a_closed_loop_phase_by_wall_time() {
         manifest["run"]["phase_semantics"]["measurement_ended_by_duration"],
         true
     );
+    // The recorded exposure is the offered wall window, not the row span: rows
+    // start after the epoch and end after the bound.
+    let exposure = manifest["run"]["phase_semantics"]["measurement_exposure_ns"]
+        .as_u64()
+        .expect("a duration phase records its offered exposure");
+    assert!(
+        exposure >= 1_000_000_000,
+        "the offered window must cover the one-second bound, got {exposure} ns"
+    );
 }
 
 #[tokio::test]

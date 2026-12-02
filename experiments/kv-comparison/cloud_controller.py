@@ -6564,7 +6564,10 @@ class Controller:
         dump(self.root / "controller-outcome.json", {"error": error, "observed_utc": utc().isoformat()})
         if (self.root / "matrix.json").exists():
             try:
-                report = cloud_campaign.report(self.root)
+                # A failed campaign ends and exports in bounded time: the full
+                # report re-summarizes every completed cell, which is not bounded.
+                report = (cloud_campaign.aborted_report(self.root) if error is not None
+                          else cloud_campaign.report(self.root))
             except Exception as exc:
                 dump(self.root / "report-error.json", {"error": repr(exc)})
                 report = {"complete": False, "report_error": repr(exc)}
@@ -6599,7 +6602,11 @@ class Controller:
                 report["comparison_monitoring_update_error"] = repr(exc)
         self.remaining(export=True)
         archive = self.root.parent / "controller-export.tar.gz"
-        records = archive_results(self.root, archive, deadline_check=lambda: self.remaining(export=True))
+        omitted = []
+        records = archive_results(
+            self.root, archive, deadline_check=lambda: self.remaining(export=True),
+            maximum_bytes=(None if error is None else FAILURE_EXPORT_BOUND_BYTES),
+            omitted=omitted)
         checksum = digest(archive)
         size = archive.stat().st_size
         key = self.config["prefix"] + "/results/controller.tar.gz"
@@ -6612,7 +6619,9 @@ class Controller:
             "status": "completed" if report["complete"] and not error else "incomplete",
             "error": error, "key": key, "bytes": size, "sha256": checksum, "inventory": inventory,
             "source_sha256": self.config["source_sha256"], "binary_blake2b512": self.config["binary_blake2b512"],
-            "monitoring_complete": monitoring["complete"]})
+            "monitoring_complete": monitoring["complete"],
+            **({"export_omitted": omitted, "export_bound_bytes": FAILURE_EXPORT_BOUND_BYTES}
+               if omitted else {})})
         return report
 
     def terminate(self):
@@ -7001,8 +7010,21 @@ def verify_counter_evidence(job, evidence, owner_count=None):
     return evidence
 
 
-def archive_results(root, destination, *, deadline_check=None):
+FAILURE_EXPORT_BOUND_BYTES = 2 * 1024**3
+
+
+def archive_results(root, destination, *, deadline_check=None, maximum_bytes=None,
+                    omitted=None):
+    """Archive retained raw evidence; `maximum_bytes` bounds an aborted export.
+
+    `maximum_bytes` skips payload files past the bound (they are omitted from
+    the inventory, which the receipt records as an explicit omission list) so a
+    failed campaign ends and exports in bounded time instead of hashing and
+    gzipping every multi-gigabyte cell.
+    """
     records = {}
+    skipped = omitted if omitted is not None else []
+    archived_bytes = 0
     root = Path(root)
     guarded(destination, Path(destination).parent)
     denied = {"database", "owners", "data", "wal", "tls", "coordinator-db"}
@@ -7025,10 +7047,16 @@ def archive_results(root, destination, *, deadline_check=None):
                 monitoring_archive = relative == Path("observability/monitoring.tar.gz")
                 if not monitoring_archive and (path.suffix not in retained or path.name.endswith(".tar.gz") or "private" in path.name.lower()):
                     continue
-                if path.stat().st_size > 4 * 1024**3:
+                size = path.stat().st_size
+                if size > 4 * 1024**3:
                     raise SafetyError("individual raw evidence file exceeds export bound")
-                records[str(relative)] = {"bytes": path.stat().st_size, "sha256": digest(path)}
+                if (maximum_bytes is not None and not monitoring_archive
+                        and archived_bytes + size > maximum_bytes):
+                    skipped.append({"path": str(relative), "bytes": size})
+                    continue
+                records[str(relative)] = {"bytes": size, "sha256": digest(path)}
                 bundle.add(path, arcname=str(relative), recursive=False)
+                archived_bytes += size
     return records
 
 

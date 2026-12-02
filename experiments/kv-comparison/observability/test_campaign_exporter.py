@@ -222,6 +222,18 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertNotIn('kv_case_api_quantile_seconds{run_id="th-proof",operation="read",outcome="rejected"', text)
         self.assertNotIn('kv_case_scheduling_quantile_seconds{run_id="th-proof",operation="read",outcome="rejected"', text)
 
+    def test_generator_bound_gauges_are_exported_and_strictly_typed(self):
+        value = metrics() | {"generator_bound": True, "mean_inflight_calls": 0.4,
+                             "mean_dispatch_gap_us": 12.5}
+        text = campaign.terminal_metrics({"status": "completed", "metrics": value},
+                                         {"run_id": "th-proof"})
+        self.assertIn('kv_case_generator_bound{run_id="th-proof"} 1', text)
+        self.assertIn('kv_case_mean_inflight_calls{run_id="th-proof"} 0.4', text)
+        self.assertIn('kv_case_mean_dispatch_gap_us{run_id="th-proof"} 12.5', text)
+        broken = metrics() | {"generator_bound": 1}
+        with self.assertRaisesRegex(ValueError, "generator-bound flag"):
+            campaign.terminal_metrics({"status": "completed", "metrics": broken}, {})
+
     def test_inconsistent_accounting_is_rejected_before_success_gauges_are_returned(self):
         value = metrics()
         value['offered_calls'] = 13

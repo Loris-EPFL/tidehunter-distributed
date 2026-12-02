@@ -108,7 +108,7 @@ REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_si
 # bytes. The coordinator read cache and the value LRU stay disabled in every
 # cell by owner decision. `legacy_case_ids` keeps the old matrix numbers
 # traceable; the digests below bind the exact cell order, ids and fields.
-TWO_TIER_SOURCE_CELLS = 102
+TWO_TIER_SOURCE_CELLS = 111
 TWO_TIER_HEADLINE_REPEATS = {
     'profiles': ['read-concurrent', 'write-concurrent'], 'value_size': 8192,
     'concurrency': 16, 'repeats': [1, 2]}
@@ -269,6 +269,29 @@ TWO_TIER_CELL_SERIES = [
                      'measurement_seconds': TWO_TIER_BOUND_SECONDS,
                      'measurement_operations': TWO_TIER_WRITE_CEILING}}
       for c in (1, 2, 4)],
+    # Scalar write probes with the per-put stage profile armed. The native write
+    # profiler covers scalar puts, so the twin mirrors these.
+    *[{'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': size,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'write-diag-' + str(size) + '-c16',
+       'overrides': {'concurrency': 16, 'client_shards': 16, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_WRITE_CEILING,
+                     # A plain job field, so these cells do not ask the image
+                     # for the cold-trace ring (any `diagnostics` object does).
+                     'write_profile_limit': 2048}}
+      for size in (64, 1024, 65536)],
+    # Closed-loop dispatch copies: one caller per shard keeps ~concurrency calls
+    # in flight instead of the worker hop. Duration-bound with the Sui ceilings.
+    *[{'profiles': [profile], 'cohort': 'primary_rf1', 'value_size': size,
+       'repeat': 0, 'tiers': ['synchronous', 'native'],
+       'suffix': 'dispatch-' + profile.split('-')[0] + '-' + str(size) + '-c16',
+       'overrides': {'concurrency': 16, 'client_shards': 16, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': (TWO_TIER_READ_CEILING
+                                                if profile == 'read-concurrent'
+                                                else TWO_TIER_WRITE_CEILING)}}
+      for profile in ('read-concurrent', 'write-concurrent')
+      for size in (1024, 65536)],
     *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
        'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-cap-read-' + str(rate),
        'overrides': {'concurrency': TWO_TIER_CAPACITY_CALLERS,
@@ -286,7 +309,7 @@ TWO_TIER_CELL_SERIES = [
       for c in (1, 16)],
 ]
 # Cells each source-series entry adds per durability tier of its source cell.
-TWO_TIER_SERIES_CELLS = 35
+TWO_TIER_SERIES_CELLS = 46
 
 TWO_TIER_SOURCE_SPEC = {
     'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
@@ -353,17 +376,17 @@ TWO_TIER_SOURCE_SPEC = {
 TWO_TIER_FLOOR_CELLS = workflow_input.cloud_campaign.FLOOR_CELLS_V1
 TWO_TIER_FLOOR_TWIN_CELLS = workflow_input.cloud_campaign.FLOOR_TWIN_CELLS_V1
 
-TWO_TIER_SOURCE_MATRIX_SHA256 = 'ba75260d7525b406c2a56aa7896812798357bbde62130946542f0ca6d15369a2'
+TWO_TIER_SOURCE_MATRIX_SHA256 = '91ecf73625b38ab266c16c6e2a80900455fb836580a1a4a64d5719e3be7dee0d'
 # The launch matrix: the reviewed source without its two cold-OS-cache cells.
 # The legacy number 348 named only those cells, so it is not part of the 70-cell
 # mapping; every other cell keeps its exact id, fields and legacy number.
-TWO_TIER_CELLS = 99
+TWO_TIER_CELLS = 110
 TWO_TIER_SPEC = copy.deepcopy(TWO_TIER_SOURCE_SPEC)
 TWO_TIER_SPEC['cohorts'] = ['primary_rf1']
 TWO_TIER_SPEC['max_cases'] = TWO_TIER_CELLS
 TWO_TIER_SPEC['legacy_case_ids']['numbers'].pop(
     'tidehunter_nvme_rdma-65536-cold-os-large-cold_os_cache-r0')
-TWO_TIER_MATRIX_SHA256 = 'd789fc250b3b9ace09947a00284c526ca0c576600e827b8abec37242002152fc'
+TWO_TIER_MATRIX_SHA256 = '901970a0e921694d10adcf8e2cf72be37d4206d2e47bf6cec27b4114ecb42e15'
 
 # Native single-host twin. The 68 mirrorable distributed cells map one to one
 # onto 68 native cells on one z4m-highmem-16 host: the same profile, operation
@@ -376,7 +399,7 @@ TWO_TIER_MATRIX_SHA256 = 'd789fc250b3b9ace09947a00284c526ca0c576600e827b8abec372
 # distributed `synchronous` tier persists once per covering group, so its twin
 # runs `value_wal_group_barrier`. Native runs in one process on one host, which
 # is the topology difference this campaign labels.
-NATIVE_TWIN_CELLS = 85
+NATIVE_TWIN_CELLS = 96
 # The launched native-twin matrix is the mirrored cells plus the two local-SSD
 # floor cells (cloud_campaign.FLOOR_TWIN_CELLS_V1). Campaign accounting uses the
 # launched count; the mirrored count names the derivation digest only.
@@ -392,9 +415,9 @@ NATIVE_TWIN_CELL_MINUTES = 0.7
 NATIVE_TWIN_FLEET_MINUTES = 45
 # The whole-hour window must clear the model by this reviewed margin.
 NATIVE_TWIN_MARGIN_MINUTES = 15
-NATIVE_TWIN_MATRIX_SHA256 = 'dc2cf79cfc000ee79910f564968208736ca8948a9c4268adeb6e3ca988cad15a'
+NATIVE_TWIN_MATRIX_SHA256 = 'b0380aca290d2cda0c887e5c5a53ae071020d7542fd1205dd3f58a0f9536f103'
 # The launch matrix adds the two local-SSD floor cells to the derived twin.
-NATIVE_TWIN_LAUNCH_SHA256 = '983616143347bcd71f559f11a75f245152cf17632a2aaa2f247f1d4ba0f5e737'
+NATIVE_TWIN_LAUNCH_SHA256 = '3fe25d630c93f741c5aa4915c8ee3e0d440a0e06f9854314f4abf43f2f9c3810'
 NATIVE_TWIN_SPEC = {
     'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
     'seed': 1775, 'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],

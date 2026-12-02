@@ -675,10 +675,10 @@ class LaunchPlanTests(unittest.TestCase):
         # 408.76 recorded spend plus the two-and-a-half-hour fleet ceiling
         # 60.42 fits 495.00, so the plan is exercised against the repository budget.
         document = rehearse_launch.plan(args, 'f' * 40)
-        self.assertEqual(document['spec']['cells'], 99)
+        self.assertEqual(document['spec']['cells'], 110)
         self.assertEqual(document['spec']['matrix_sha256'],
-                         'd789fc250b3b9ace09947a00284c526ca0c576600e827b8abec37242002152fc')
-        self.assertEqual(document['spec']['modeled_minutes'], 114.3)
+                         '901970a0e921694d10adcf8e2cf72be37d4206d2e47bf6cec27b4114ecb42e15')
+        self.assertEqual(document['spec']['modeled_minutes'], 122.0)
         self.assertEqual(document['fleet'], 6)
         self.assertTrue(document['root_steps'])
 
@@ -692,9 +692,9 @@ class LaunchPlanTests(unittest.TestCase):
                           return_value={'campaign': dict(budget)}):
             document = rehearse_launch.plan(args, 'f' * 40)
         self.assertEqual(document['campaign'], 'native-twin')
-        self.assertEqual(document['cells'], 87)
+        self.assertEqual(document['cells'], 98)
         self.assertEqual(document['matrix_sha256'],
-                         '983616143347bcd71f559f11a75f245152cf17632a2aaa2f247f1d4ba0f5e737')
+                         '3fe25d630c93f741c5aa4915c8ee3e0d440a0e06f9854314f4abf43f2f9c3810')
         self.assertEqual(document['ceiling_cents'], 1612)
         self.assertEqual(document['root_steps'], [])
         self.assertIn('no kernel module', document['root_note'])
@@ -851,12 +851,13 @@ class NativeStageTests(unittest.TestCase):
         self.assertEqual((first['profile'], first['value_size'],
                           first['native_durability']),
                          ('write-concurrent', 65536, 'value_wal_group_barrier'))
-        # Two 64 KiB writes lead; the cold cell is a pure read, so only its
-        # native-tier copy remains and it follows them directly.
-        cold = [case for case in ordered[2:3]]
+        # Three 64 KiB writes lead (the legacy write and the dispatch series'
+        # two tiers); the cold cell is a pure read, so only its native-tier
+        # copy remains and it follows them directly.
+        cold = [case for case in ordered[3:4]]
         self.assertEqual({by_id[case]['profile'] for case in cold}, {'cold-os-large'})
         self.assertTrue(all(by_id[case]['cohort'] == 'cold_os_cache'
-                            for case in ordered[2:3]))
+                            for case in ordered[3:4]))
 
     def test_native_prerequisites_do_not_require_the_five_owner_receipt(self):
         import rehearse_stages
@@ -1123,9 +1124,9 @@ class NativeStageTests(unittest.TestCase):
                 'guest_names': ['bench-' + 'c' * 16 + '-0'],
                 'package_manifest': package_manifest})
             receipts.record('N2', 'd2', 'passed', {
-                'complete': True, 'cells': 87, 'run_id': run,
+                'complete': True, 'cells': 98, 'run_id': run,
                 'store': str(store_dir), 'output': str(output),
-                'teardown_path': str(teardown), 'checkpoints': 87})
+                'teardown_path': str(teardown), 'checkpoints': 98})
             seal = work / 'seal'
             seal.mkdir()
             (seal / 'package-receipt.json').write_text(json.dumps(
@@ -1133,15 +1134,15 @@ class NativeStageTests(unittest.TestCase):
             result = rehearse_launch.stage_n3(
                 type('Args', (), {'cells': 'all'})(), work, None, str(seal),
                 'c' * 40)
-            self.assertEqual(result['cells'], 87)
-            self.assertEqual(result['checkpoints'], 87)
+            self.assertEqual(result['cells'], 98)
+            self.assertEqual(result['checkpoints'], 98)
             self.assertTrue(result['teardown']['empty'])
             export = Path(result['export'])
             self.assertTrue((export / 'receipt.json').is_file())
             self.assertTrue((export / 'controller-inventory.json').is_file())
             review = json.loads((export / 'review.json').read_text())
-            self.assertEqual(review['cells'], 87)
-            self.assertEqual(review['checkpoints'], 87)
+            self.assertEqual(review['cells'], 98)
+            self.assertEqual(review['checkpoints'], 98)
             self.assertEqual(review['controller_archive']['sha256'],
                              archive['sha256'])
 
@@ -1200,7 +1201,7 @@ class NativeStageTests(unittest.TestCase):
                 'run_id': 'bench-' + 'c' * 16, 'guest_names': [],
                 'package_manifest': 'b' * 64})
             receipts.record('N2', 'd2', 'passed', {
-                'complete': True, 'cells': 87, 'run_id': run,
+                'complete': True, 'cells': 98, 'run_id': run,
                 'store': str(store_dir), 'output': str(output),
                 'teardown_path': str(work / 'missing-teardown.json')})
             seal = work / 'seal'

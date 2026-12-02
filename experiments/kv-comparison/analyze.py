@@ -1269,6 +1269,8 @@ class SampleStream:
         self.successful = bytearray()
         self.dispatched = 0
         self.api_sum = 0
+        self.dispatch_gap_sum = 0
+        self.dispatch_gap_count = 0
         self.above = dict.fromkeys(self.LIMITS, 0)
         self.slowest = []
         self.groups = {}
@@ -1303,6 +1305,11 @@ class SampleStream:
                         "scheduling_ns": array("Q")}
                 columns[field].append(value)
         scheduled = row["scheduled_ns"]
+        if row.get("dispatched_ns"):
+            # Time the arrival waited for its dispatch slot; a store that falls
+            # behind shows here, so the caller can tell a load-generator bound.
+            self.dispatch_gap_sum += row["dispatched_ns"] - scheduled
+            self.dispatch_gap_count += 1
         completed = row["completed_ns"]
         self.start = scheduled if self.start is None else min(self.start, scheduled)
         self.end = completed if self.end is None else max(self.end, completed)
@@ -2329,6 +2336,22 @@ def independent_run_identity(run):
 TIMED_EXPOSURE_TOLERANCE = 0.99
 
 
+def measurement_window_ns(manifest, fallback_ns):
+    """Offered wall window of one measurement phase.
+
+    The runner records the offered window in ``phase_semantics``. A manifest
+    from before that field falls back to the sampled row span. The cloud
+    summary and this analyzer must use this one window: the row span and the
+    offered window differ when rows drain past the bound, so two denominators
+    can give two generator-bound verdicts for the same cell.
+    """
+    semantics = (manifest.get("run") or {}).get("phase_semantics") or {}
+    exposure = semantics.get("measurement_exposure_ns")
+    if type(exposure) is int and exposure > 0:
+        return exposure
+    return fallback_ns
+
+
 def measurement_row_accounting(config, manifest, sample_count, elapsed_seconds, *, planned=None):
     """Admit one completed case's raw rows and return its row-completeness evidence.
 
@@ -2365,7 +2388,18 @@ def measurement_row_accounting(config, manifest, sample_count, elapsed_seconds, 
     end = phases.get("measurement_end")
     if end != "duration" or phases.get("measurement_ended_by_duration") is not True:
         raise ValueError("timed measurement ended on its operation ceiling, not its wall-clock bound")
-    if elapsed_seconds < timed * TIMED_EXPOSURE_TOLERANCE:
+    # The runner records the wall time it kept offering calls. Raw rows span less
+    # on a slow cell: the first call starts after the epoch and the last completes
+    # after the bound, so a correctly duration-ended window must be admitted on
+    # its recorded exposure, not on first-scheduled to last-completed.
+    recorded = phases.get("measurement_exposure_ns")
+    if recorded is not None:
+        if type(recorded) is not int or recorded <= 0:
+            raise ValueError("invalid timed measurement exposure evidence")
+        exposure = recorded / 1e9
+    else:
+        exposure = elapsed_seconds
+    if exposure < timed * TIMED_EXPOSURE_TOLERANCE:
         raise ValueError("timed measurement exposure is shorter than its wall-clock bound")
     return None, True, {"measurement_seconds": timed,
                         "measurement_operation_ceiling": ceiling,
@@ -2413,7 +2447,22 @@ def analyze(runs):
         offered_window = timed if timed else (requested / offered_rate if offered_rate else None)
         exposure = max(elapsed, offered_window or 0)
         success = sum(row["outcome"] in ("ok", "success") for row in rows)
+        # Derived load-shape evidence: mean in-flight API calls over the offered
+        # window. Below half the planned concurrency the generator, not the
+        # store, bounds the rate.
+        window_ns = measurement_window_ns(manifest, end - start)
+        api_sum = sum(row["api_ns"] for row in rows if row["api_ns"] is not None)
+        gaps = [row["dispatched_ns"] - row["scheduled_ns"] for row in rows
+                if row.get("dispatched_ns")]
+        concurrency = (config.get("execution") or {}).get("concurrency")
+        mean_inflight = api_sum / window_ns if window_ns and window_ns > 0 else None
+        generator_bound = (mean_inflight is not None and type(concurrency) is int
+                           and concurrency > 0 and mean_inflight < 0.5 * concurrency)
         per_run.append({"run": str(run), "offered_calls": requested, "success_calls": success,
+                        "mean_inflight_calls": mean_inflight,
+                        "generator_bound": generator_bound,
+                        "mean_dispatch_gap_us": (sum(gaps) / len(gaps) / 1000
+                                                 if gaps else None),
                         "offered_calls_per_second": offered_rate, "offered_window_seconds": offered_window,
                         "response_window_seconds": elapsed, "achieved_success_calls_per_second": success / exposure if exposure else None,
                         **bound})

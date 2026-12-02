@@ -142,7 +142,7 @@ class PerfSpecTest(unittest.TestCase):
         two_tier = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
         self.assertEqual(manual.TWO_TIER_MATRIX_SHA256,
-                         'd789fc250b3b9ace09947a00284c526ca0c576600e827b8abec37242002152fc')
+                         '901970a0e921694d10adcf8e2cf72be37d4206d2e47bf6cec27b4114ecb42e15')
 
     def test_case_admission_requires_the_planned_client_lane_count(self):
         jobs = manual._reviewed_jobs(manual.perf_spec())
