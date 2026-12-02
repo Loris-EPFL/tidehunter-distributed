@@ -6,6 +6,105 @@ use super::core::WriteCore;
 use super::publisher_actor::Offered;
 use std::sync::{OnceLock, Weak};
 
+/// One owner's publication inbox capacity, counted in receipt messages.
+///
+/// The owner worker takes one token per message it will hand over *before* it
+/// seals a frame, and the publication actor returns a token as it consumes a
+/// message. A frame that was submitted can therefore never find its owner's
+/// inbox full: the inbox bound is applied before the seal instead of after the
+/// harvest, so submission does not wait for publication.
+///
+/// The count only gates a bounded channel; the channel's own synchronization
+/// carries the receipts, so the atomics are relaxed accounting.
+pub(crate) struct PublicationBudget {
+    available: AtomicUsize,
+}
+
+impl PublicationBudget {
+    pub(crate) fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            available: AtomicUsize::new(capacity),
+        })
+    }
+
+    /// Takes `messages` slots or nothing: no caller ever holds a partial
+    /// reservation, so a frame is sealed only when every one of its messages
+    /// has room. One worker takes from a budget and only the actor releases
+    /// slots, so the update races the producer of tokens, never another taker.
+    pub(crate) fn take(self: &Arc<Self>, messages: usize) -> Option<PublicationPermit> {
+        // Relaxed: the count gates a bounded channel; the channel's own
+        // synchronization carries the receipts.
+        let taken = self
+            .available
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |available| {
+                available.checked_sub(messages)
+            })
+            .is_ok();
+        taken.then(|| PublicationPermit {
+            budget: Some(Arc::clone(self)),
+            held: messages,
+        })
+    }
+
+    /// Returns the slot of one consumed message.
+    pub(crate) fn release(&self) {
+        // Relaxed: accounting only, as in `take`.
+        self.available.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Slots a frame may reserve now. The owner worker caps one frame's
+    /// message count with it: a frame that needed more messages than the whole
+    /// inbox could never reserve them, so the seal composes a smaller frame
+    /// instead of waiting for room that the frame itself would prevent.
+    pub(crate) fn available(&self) -> usize {
+        // Relaxed: accounting only, as in `take`.
+        self.available.load(Ordering::Relaxed)
+    }
+}
+
+/// One frame's reserved receipt-message slots in its owner's publication inbox.
+/// Dropping it returns every slot the frame did not spend.
+pub(crate) struct PublicationPermit {
+    budget: Option<Arc<PublicationBudget>>,
+    held: usize,
+}
+
+impl PublicationPermit {
+    /// Admission without a channel: a test completion, or an actor that has
+    /// already stopped (its later offers are discarded, so no slot is needed).
+    pub(crate) fn unmetered() -> Self {
+        Self {
+            budget: None,
+            held: 0,
+        }
+    }
+
+    /// Spends one message's slot. `false` means the frame hand-over used more
+    /// messages than it reserved, which is an invariant break.
+    pub(crate) fn consume(&mut self) -> bool {
+        if self.budget.is_none() {
+            // Unmetered admission (test route or a stopped actor) has no slot
+            // to spend and no inbox that could refuse the message.
+            return true;
+        }
+        let Some(held) = self.held.checked_sub(1) else {
+            return false;
+        };
+        self.held = held;
+        true
+    }
+}
+
+impl Drop for PublicationPermit {
+    fn drop(&mut self) {
+        if self.held != 0
+            && let Some(budget) = &self.budget
+        {
+            budget.available.fetch_add(self.held, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The weak binding prevents a worker from keeping its shutdown owner alive.
 /// Durability is still decided only by the existing ordered transport release.
 pub(in crate::distributed::remote_db) struct CoreCompletion {
@@ -36,6 +135,23 @@ impl CoreCompletion {
 }
 
 impl AppendCompletion for CoreCompletion {
+    fn reserve(&self, owner: u32, messages: usize) -> Option<PublicationPermit> {
+        match self.core.get().and_then(Weak::upgrade) {
+            Some(core) => core.publisher.try_reserve(owner, messages),
+            // The engine is gone and `durable` discards, so no inbox slot is
+            // needed to complete the frame's callers.
+            None => Some(PublicationPermit::unmetered()),
+        }
+    }
+
+    fn publication_room(&self, owner: u32) -> usize {
+        match self.core.get().and_then(Weak::upgrade) {
+            Some(core) => core.publisher.receipt_room(owner),
+            // Every later offer is discarded, so no message is bounded.
+            None => usize::MAX,
+        }
+    }
+
     fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) -> Offered {
         match self.core.get().and_then(Weak::upgrade) {
             Some(core) => core.on_durable(owner, batches),
@@ -128,9 +244,20 @@ impl WorkerAccounting {
 /// The sole owner-worker completion route. Production uses a Weak<WriteCore>;
 /// an owner never publishes after that core has gone away.
 pub(crate) trait AppendCompletion: Send + Sync {
-    /// Hands one frame's receipts to publication. `Offered::Retained` returns
-    /// them to the worker, which keeps them and stops submitting until it can
-    /// hand them over: a full inbox never loses a durable frame.
+    /// Reserves one receipt-message slot per message the frame will hand over,
+    /// or `None` when the owner's publication inbox is at its bound. The worker
+    /// asks before it seals a frame, so a submitted frame's hand-off is never
+    /// refused and never waits for publication.
+    fn reserve(&self, owner: u32, messages: usize) -> Option<PublicationPermit>;
+
+    /// Receipt messages the owner's inbox can admit now. The worker seals no
+    /// frame with more group messages than this, so the reservation can never
+    /// exceed the inbox capacity.
+    fn publication_room(&self, owner: u32) -> usize;
+
+    /// Hands one frame's receipts to publication. `Offered::Retained` is an
+    /// invariant break for a reserved hand-off (`hand_off` fails the stream);
+    /// it is kept in the enum for the actor's own accounting.
     fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) -> Offered;
     fn failed(&self, owner: u32, sequences: &[u64], error: LocalDbError);
 }

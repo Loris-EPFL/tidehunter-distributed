@@ -1155,6 +1155,63 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
     }
 }
 
+/// S2 decouples submit from harvest: with K = 4 and only the front frame's
+/// completion held, the worker seals frames 2..4 while frame 1 is outstanding,
+/// and no frame is released until the front completes, because release is the
+/// contiguous prefix and never the completed set.
+#[test]
+fn leased_window_submits_ahead_of_a_held_front_and_releases_in_prefix_order() {
+    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        let fixture = Fixture::new(tier, 64 * 1024);
+        let mut client = fixture.writer();
+        client.leased_test_set_window(4);
+        client.leased_test_single_batch_groups();
+        // Only frame 1 is held: frames 2..4 complete out of order, which is
+        // exactly the state the prefix release must not acknowledge past.
+        client.leased_test_hold_completions(&[1]);
+        let (worker, failure) = worker(&fixture, client);
+        let guard = worker.client.lock();
+        let replies: Vec<_> = (0..4)
+            .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
+            .collect();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fixture.metrics.snapshot().counts.max_leased_in_flight < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "the window never filled behind the held front: {:?}",
+                fixture.metrics.snapshot().counts
+            );
+            thread::yield_now();
+        }
+        let held = fixture.metrics.snapshot().counts;
+        assert_eq!(held.leased_frames, 0, "a frame released past a held front");
+        assert_eq!(
+            held.leased_slots_in_flight_samples, 4,
+            "every frame was submitted once"
+        );
+        assert_eq!(
+            held.leased_slots_in_flight, 10,
+            "inflight occupancy after each submit is 1, 2, 3, 4"
+        );
+        for reply in &replies {
+            assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+        worker.client.lock().leased_test_release_held();
+        for (sequence, reply) in replies.into_iter().enumerate() {
+            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(
+                receipts[0].appended().version(),
+                fixture.batch(sequence as u64).version(),
+                "release order differs at frame {sequence}"
+            );
+        }
+        assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
+        drop(worker);
+        assert!(!failure.load(Ordering::Acquire));
+    }
+}
+
 #[test]
 fn leased_worker_without_window_reaches_credit_bound_and_preserves_admission_order() {
     for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
