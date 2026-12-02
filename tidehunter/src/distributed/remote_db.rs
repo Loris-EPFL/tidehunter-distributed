@@ -173,6 +173,49 @@ impl RecoveryContract {
     }
 }
 
+/// Physical frame layout of a leased owner stream.
+///
+/// `off` is the block layout: every frame is rounded up to `LIVE_BLOCK_SIZE`
+/// and written at its own block-aligned offset, byte-identical to the layout
+/// before packed writes existed. `pack` lays frames out back to back with their
+/// exact 8-byte-aligned length and rewrites the open block page as frames
+/// arrive (design `local://ParLeased.md` §15-§17). Packing removes the 4 KiB
+/// per-frame padding at small values; the page rewrite relies on the native
+/// tier's page-cache acknowledgement rule, so `pack` is refused at the
+/// synchronous tier (§16.4 fallback (a)).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FramePacking {
+    /// Block-rounded frames at block-aligned offsets (the default).
+    #[default]
+    Off,
+    /// Exact-length frames packed back to back; whole pages are the write unit.
+    Pack,
+}
+
+impl FramePacking {
+    /// The config label, also used by documentation and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Pack => "pack",
+        }
+    }
+
+    /// Whether this is [`Self::Off`], the value an absent key means.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    /// Whether exact-length packed frames are selected.
+    #[must_use]
+    pub const fn is_pack(self) -> bool {
+        matches!(self, Self::Pack)
+    }
+}
+
 /// Read visibility of the live point and batch reads.
 ///
 /// Every other read consumer (snapshots, iterators at a held cut, checkpoints,
@@ -412,6 +455,13 @@ pub struct RemoteDatabaseConfig {
     /// it.
     #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
     pub visibility: VisibilityMode,
+    /// Physical frame layout of the leased owner-WAL stream. Absent means
+    /// `off`, the block layout that is byte-identical to the earlier writer.
+    /// `pack` uses exact-length frames and whole-page writes and is refused at
+    /// the synchronous tier, whose rewrite unit is the device's 512-byte
+    /// power-fail unit rather than the exported 4 KiB block.
+    #[serde(default, skip_serializing_if = "FramePacking::is_default")]
+    pub frame_packing: FramePacking,
     /// The native index configuration of the coordinator's `LargeTable`,
     /// `IndexFlusher`, control region and relocation policy (including native
     /// `relocation_max_reclaim_pct`, the one source of that value): Sui's
@@ -680,6 +730,13 @@ impl RemoteDatabaseConfig {
     pub fn validate(&self) -> Result<(), LocalDbError> {
         self.index.validate()?;
         self.durable_cut.validate().map_err(LocalDbError::new)?;
+        if self.frame_packing.is_pack()
+            && self.live_nvme.leased_durability != DurabilityTier::Native
+        {
+            return Err(LocalDbError::new(
+                "frame_packing=pack requires the native durability tier: its page rewrite is safe under the native page-cache acknowledgement rule, while the synchronous tier's power-fail unit is 512 bytes and cannot rewrite an exported 4 KiB page (design §16.4 fallback (a))",
+            ));
+        }
         if !(1_000..=30_000).contains(&self.coordinator_lease_ms) {
             return Err(LocalDbError::new(format!(
                 "coordinator_lease_ms {} outside 1000..=30000",
@@ -753,7 +810,15 @@ impl RemoteDatabaseConfig {
                 let write_bytes = write_frame
                     .checked_add(4095)
                     .ok_or_else(|| LocalDbError::new("live write size overflow"))?;
-                if live.max_inflight_bytes < write_bytes.max(recovery_bytes)
+                // A packed page write reproduces its first page's prefix and
+                // pads its last page, so its buffer can exceed the largest
+                // frame by two pages.
+                let packed_bytes = if self.frame_packing.is_pack() {
+                    write_bytes.saturating_add(2 * 4096)
+                } else {
+                    write_bytes
+                };
+                if live.max_inflight_bytes < write_bytes.max(recovery_bytes).max(packed_bytes)
                     || !self.storage.fragment_bytes.is_multiple_of(4096)
                     || !self.storage.wal_file_bytes.is_multiple_of(4096)
                     || write_frame as u64 > self.storage.fragment_bytes
@@ -3400,6 +3465,8 @@ mod durable_cut_tests;
 #[cfg(test)]
 mod format_gate_tests;
 
+#[cfg(test)]
+mod frame_packing_tests;
 #[cfg(test)]
 mod recovery_contract_tests;
 

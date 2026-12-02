@@ -250,7 +250,7 @@ fn data_break_rewrites_only_the_unadopted_suffix() {
         .retained
         .iter()
         .filter(|frame| frame.start >= frontier)
-        .map(|frame| (frame.start, frame.frame.len()))
+        .map(|frame| (frame.start, frame.payload.byte_len()))
         .collect();
     assert_eq!(
         retained_layout.len(),

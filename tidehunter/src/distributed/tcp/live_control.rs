@@ -258,7 +258,7 @@ impl Client {
             Response::LiveAdopted(reply)
                 if reply.adoption.token == token
                     && reply.adoption.adopted_end >= through
-                    && reply.adoption.adopted_end.is_multiple_of(4096)
+                    && reply.adoption.adopted_end.is_multiple_of(8)
                     && (!close || reply.adoption.adopted_end == through)
                     && (reply.adoption.closed == close || (allow_closed && reply.adoption.closed))
                     && reply.next.is_some() == lease_next

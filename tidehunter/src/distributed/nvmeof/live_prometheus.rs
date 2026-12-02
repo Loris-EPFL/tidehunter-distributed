@@ -98,6 +98,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Completed leased frame bytes",
         ),
         (
+            "leased_page_bytes_total",
+            c.leased_page_bytes,
+            false,
+            "Device bytes written by packed page writes (write amplification numerator)",
+        ),
+        (
+            "leased_pages_total",
+            c.leased_pages,
+            false,
+            "Whole-page writes issued by packed mode",
+        ),
+        (
             "leased_skip_markers_total",
             c.leased_skip_markers,
             false,

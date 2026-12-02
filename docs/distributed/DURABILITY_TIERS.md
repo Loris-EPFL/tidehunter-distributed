@@ -44,6 +44,34 @@ visibility makes a batch visible earlier in wall time, so the window in which a
 reader can observe a batch that a later crash removes is longer; the set of
 batches that can be lost is the same.
 
+## Packed frames (`frame_packing`)
+
+`RemoteDatabaseConfig::frame_packing` (serde `snake_case`, absent means `off`)
+selects the leased owner-WAL frame layout. `off` rounds every frame up to one
+4 KiB block and starts it on a block boundary, byte-identical to the earlier
+writer. `pack` writes exact 8-byte-aligned frame lengths back to back and uses
+the 4 KiB block page as the write unit: the coordinator appends frames to an
+open page buffer and rewrites that page as frames arrive. At 64 B a packed frame
+costs about 240 B instead of one 4096 B block.
+
+Packing is refused with `synchronous`: a page rewrite would have to be atomic
+at the 4096-byte write, while the measured power-fail unit of the laptop NVMe
+devices is one 512-byte logical block. The synchronous tier therefore keeps the
+block layout, which writes each block once (design
+`local://ParLeased.md` §16.4 fallback (a)). A packed stream is accepted only at
+`native`, where an acknowledged byte is a page-cache acknowledgement and no
+cross-block atomicity is claimed.
+
+Crash rule. A page write starts at the page boundary and reproduces every byte
+below its fill point identically. A later rewrite can therefore change only
+bytes no acknowledged frame owns. Recovery parses exact frame lengths from the
+durable root and stops at the first shape-invalid or CRC-invalid frame; zero
+bytes are not a frame, so the unwritten tail of the last page terminates the
+scan. The `committed_witness` recovery contract bounds that scan at an exact
+frame end, not at a block boundary. Counters `leased_page_bytes` and
+`leased_pages` report device bytes and page writes next to `leased_bytes`
+(exact file bytes).
+
 ## Frontiers
 
 Positions are byte offsets in the owner WAL. A completed range is `[start, end)`. A frontier is an exclusive end.

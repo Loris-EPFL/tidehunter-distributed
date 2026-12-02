@@ -94,6 +94,7 @@ pub(super) fn connect(
             if let Some(buffered) = local_fixture {
                 client.bench_local_live_fixture(buffered);
             }
+            client.set_frame_packing(config.frame_packing);
             client
                 .configure_live_nvme(&config.live_nvme, config.effective_owner_append_occupancy())
                 .map_err(LocalDbError::component)?;

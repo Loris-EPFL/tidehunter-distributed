@@ -221,6 +221,7 @@ pub fn prepare_external_case(
         durable_cut: Default::default(),
         recovery: Default::default(),
         visibility: Default::default(),
+        frame_packing: Default::default(),
         index: Default::default(),
     };
     fs::write(
