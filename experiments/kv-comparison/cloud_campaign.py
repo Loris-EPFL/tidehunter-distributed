@@ -1148,7 +1148,7 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
     # prepared fragment and file bytes against this name.
     if spec.get("owner_wal_geometry") is not None:
         geometry = spec["owner_wal_geometry"]
-        if geometry not in ("native_default", "research", "sui_harness"):
+        if geometry not in ("native_default", "research", "sui_harness", "paper"):
             raise ValueError("owner_wal_geometry must name a prepared geometry")
         for job in jobs:
             if job["backend"] in TRANSPORTS:
