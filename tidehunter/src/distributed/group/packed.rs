@@ -61,11 +61,16 @@ pub(crate) fn frame_len_is_valid(
             .is_some_and(|frame_end| frame_end <= through && frame_end <= end)
 }
 
-/// If `cursor` sits in the zero padding of a packed extent's last page, the
-/// block at the next page boundary carries the skip marker (design §15.4).
+/// If `cursor` sits in the zero padding of a live packed extent's last page,
+/// the block at the next page boundary carries the skip marker (design §15.4).
 /// Returns that boundary; `None` at a page boundary or when the header is not
-/// zero. A block-layout stream only ever stops at a page boundary, so it never
-/// takes this branch.
+/// zero.
+///
+/// Only a live stream places its extent-tail marker at the page boundary: a
+/// block-layout live frame ends page-aligned (so this never triggers), and an
+/// ordinary stream's fragment marker sits exactly at its append end, where a
+/// zero header means a lost marker rather than page padding. Callers must
+/// therefore gate this on a live stream.
 pub(crate) fn packed_tail_skip(cursor: u64, header: &[u8]) -> Option<u64> {
     (!cursor.is_multiple_of(PACKED_PAGE_BYTES) && header == [0u8; 8]).then(|| page_ceil(cursor))
 }
