@@ -44,6 +44,11 @@ const MEMBER_HEADER_LEN: usize = 8;
 /// exact scan builder used.
 const MAX_PAGE_RECORDS: usize = 256;
 
+/// Longest one admission retry parks on a lane that an inline flight holds.
+/// The park ends early when the lane's last inline flight retires, and the
+/// next retry re-checks lane admission.
+const INLINE_RETIRE_WAIT: Duration = Duration::from_micros(500);
+
 /// A failure the value path may retry once.
 ///
 /// The gate is `NotFound` and nothing else: an owner that no longer names the
@@ -414,6 +419,15 @@ impl ValueReader {
             match self.lanes.submit_member_before(node, position, deadline) {
                 Ok(request) => return request.finish_member(),
                 Err(error) if admission_error(&error) => {
+                    // Lane work is refused while an inline flight runs. Park
+                    // on that lane's retirement instead of the admission
+                    // progress counter: the counter changes on every credit
+                    // release, so waiting on it returns at once and retries in
+                    // a spin that starves the inline leader on a small CPU
+                    // budget.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    self.lanes
+                        .wait_inline_retired(node, INLINE_RETIRE_WAIT.min(remaining));
                     self.lanes.wait_admission(generation, Some(deadline))?;
                 }
                 Err(error) => return Err(error),
