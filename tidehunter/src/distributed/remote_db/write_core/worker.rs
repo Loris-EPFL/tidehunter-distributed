@@ -120,6 +120,9 @@ impl ClientWorker {
                 let mut permits: VecDeque<(u64, PublicationPermit)> =
                     VecDeque::with_capacity(leased_write_window + 1);
                 let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
+                // First turn a ready stage found no free flight below
+                // `K_target`. Read only when `max_wait_us` is non-zero.
+                let mut seal_wait_since: Option<Instant> = None;
                 let mut released = Vec::with_capacity(leased_write_window);
                 let prepare_leased_command =
                     |client: &mut Client,
@@ -449,7 +452,51 @@ impl ClientWorker {
                                     }
                                 }
                             }
-                            if take != 0 {
+                            // A frame at its member cap cannot grow even when
+                            // no further group is queued to prove it.
+                            frame_full |= count >= budget.max_batches();
+                            // S6 adaptive seal (design note §5.5-§5.6).
+                            // `unresolved` counts this owner's READY groups
+                            // plus the members of every frame still in
+                            // flight: the caller occupancy the coalescing
+                            // bound divides by `p_min`. The bound is
+                            // structural, not a timer.
+                            let unresolved = queued
+                                .iter()
+                                .map(|item| match item {
+                                    WorkerItem::Append(batches, _) => batches.len(),
+                                    WorkerItem::Control(_) => 0,
+                                })
+                                .sum::<usize>()
+                                .saturating_add(client.leased_members_in_flight());
+                            let k_target =
+                                policy.seal.k_target(unresolved, client.leased_seal_limit());
+                            // `max_wait_us == 0` keeps the default path free
+                            // of any clock read.
+                            let waited_us = if policy.seal.max_wait_us == 0 {
+                                0
+                            } else {
+                                seal_wait_since.map_or(0, |since| {
+                                    since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+                                })
+                            };
+                            let seal_now = take != 0
+                                && client.leased_seal_now(
+                                    k_target,
+                                    policy.seal.max_wait_us,
+                                    frame_full,
+                                    waited_us,
+                                );
+                            if seal_now {
+                                seal_wait_since = None;
+                            } else if take != 0 && policy.seal.max_wait_us != 0 {
+                                // The ready stage waits for a free flight;
+                                // only this knob bounds that wait.
+                                seal_wait_since.get_or_insert_with(Instant::now);
+                            } else if take == 0 {
+                                seal_wait_since = None;
+                            }
+                            if seal_now {
                                 // Publication admission: one inbox slot per
                                 // message this frame will hand over, taken
                                 // before the seal. A frame that is submitted
@@ -1139,3 +1186,6 @@ impl ClientWorker {
         })
     }
 }
+
+#[cfg(test)]
+mod seal_policy_tests;

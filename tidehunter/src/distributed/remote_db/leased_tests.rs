@@ -42,10 +42,15 @@ fn worker_with_failure_context(
         (completion.clone(), completion),
         true,
         None,
+        LeasedSealPolicy::default(),
     )
 }
 
 /// `completion` is the test reply sink and the route the worker calls.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper: each argument is one independent worker knob a test sets directly"
+)]
 fn worker_with_completion(
     fixture: &Fixture,
     client: Client,
@@ -57,6 +62,7 @@ fn worker_with_completion(
     ),
     leased_submit_redrain: bool,
     before_submit: Option<SubmitSeam>,
+    seal: LeasedSealPolicy,
 ) -> (ClientWorker, Arc<AtomicBool>) {
     let (sink, route) = completion;
     let failure = Arc::new(AtomicBool::new(false));
@@ -77,6 +83,7 @@ fn worker_with_completion(
                 max_pending,
                 crate::distributed::tcp::APPEND_COMMAND_WINDOW,
                 leased_submit_redrain,
+                seal,
             )
             .unwrap(),
             before_submit,
@@ -117,6 +124,7 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
             (sink.clone(), sink.clone()),
             redrain,
             Some(seam.clone()),
+            LeasedSealPolicy::default(),
         );
         let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
         let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
@@ -1154,6 +1162,94 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
         drop(worker);
         assert!(!failure.load(Ordering::Acquire));
     }
+}
+
+/// S6 gate: at a higher caller occupancy the policy keeps `K_target` frames
+/// in flight, so one more READY cohort waits for a completion instead of
+/// opening another frame. The transport window alone would admit four.
+#[test]
+fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.leased_test_set_window(4);
+    client.leased_test_hold_completions(&[1, 2]);
+    let capacity = 16;
+    let sink = write_core::test_completion::TestCompletion::new(
+        capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
+    );
+    let policy = LeasedSealPolicy {
+        target_inflight: Some(2),
+        max_wait_us: 0,
+        min_batches_per_frame: 2.0,
+    };
+    let (worker, failure) = worker_with_completion(
+        &fixture,
+        client,
+        capacity,
+        Arc::new(std::sync::OnceLock::new()),
+        (sink.clone(), sink.clone()),
+        true,
+        None,
+        policy,
+    );
+    let mut replies = Vec::new();
+    // Four READY groups form one frame: the device is busy and `K_target` is
+    // at least two, so this frame seals at once. The client lock keeps the
+    // worker from forming a frame before all four are READY.
+    let guard = worker.client.lock();
+    for sequence in 0..4 {
+        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+    }
+    drop(guard);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixture
+        .metrics
+        .snapshot()
+        .counts
+        .leased_slots_in_flight_samples
+        < 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the first frame was never submitted: {:?}",
+            fixture.metrics.snapshot().counts
+        );
+        thread::yield_now();
+    }
+    // Four more arrive with the first frame still in flight. `K_target` rises
+    // to two, so one further frame seals and the device is full.
+    for sequence in 4..8 {
+        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+    }
+    while fixture.metrics.snapshot().counts.max_leased_in_flight < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the adaptive target never admitted the second frame: {:?}",
+            fixture.metrics.snapshot().counts
+        );
+        thread::yield_now();
+    }
+    // A third cohort must wait for a completion: at `K_target` an unfull
+    // frame does not seal, so no third frame is in flight.
+    for sequence in 8..12 {
+        replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
+    }
+    worker.client.lock().leased_test_release_held();
+    for (sequence, reply) in replies.into_iter().enumerate() {
+        let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(
+            receipts[0].appended().version(),
+            fixture.batch(sequence as u64).version(),
+            "release order differs at batch {sequence}"
+        );
+    }
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.max_leased_in_flight, 2,
+        "the adaptive target admitted more frames than its bound"
+    );
+    drop(worker);
+    assert!(!failure.load(Ordering::Acquire));
 }
 
 /// S3 gate: the slot ring keeps K = 2 frames in flight with one submitter and
