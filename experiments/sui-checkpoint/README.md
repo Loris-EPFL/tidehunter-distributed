@@ -1008,7 +1008,7 @@ exported before the exact-owned fleet termination attempt.
   `/proc/PID/io` plus host swap/diskstats/meminfo. Host counters include desktop
   noise; OS read/write charges differ from logical WAL bytes and mapped reads.
 * Transport protocol is **9**, incompatible with prior endpoints. The current
-  experimental member format is batch v3 with CRC32/IEEE; whole-batch BLAKE2b,
+  experimental member format is batch v3 with CRC32/IEEE; whole-batch CRC32/IEEE,
   sealed-file retirement and separate inventory-witness counters remain.
   Response recheck wait/work/deferrals and output queue/submit/retire spans are monotonic
   local residence, may overlap existing timing and are not one-way network,
