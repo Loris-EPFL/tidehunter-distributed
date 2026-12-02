@@ -331,6 +331,9 @@ def check(profile, env, shard=None):
         cargo_test(env, ("-p", "kv-research", "--features", "test-utils"), shard)
         # Shuttle models run in seconds and do not need the service build.
         cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "shuttle"), None)
+        # The ordinary unit coverage (`slots`, `floor`, `committer`) is gated
+        # `not(shuttle)`, so the model pass above never runs it.
+        cargo_test(env, ("-p", "tidehunter-sync-core"), None)
     elif profile == "fabric":
         fabric = fabric_environment(env)
         cargo(fabric, "clippy", "-p", "tidehunter", "--all-targets", "--features",

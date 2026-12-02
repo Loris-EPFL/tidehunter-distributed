@@ -38,6 +38,10 @@ lz4_flex = { version = "0.12", default-features = false, features = ["std"] }
 io-uring = { version = "=0.7.14", optional = true }
 
 [dev-dependencies]
+# Test-only observation words of the extracted coordination cores (floor gate
+# and watermark counters). A dev-dependency feature is unified only into test
+# builds; the release build of the normal dependency has the feature off.
+tidehunter-sync-core = { path = "../tidehunter-sync-core", features = ["observation"] }
 tempdir = "0.3.7"
 hex-literal = "1.0.0"
 parking_lot = {workspace = true, features = ["arc_lock"]}
