@@ -237,6 +237,52 @@ fn an_empty_witness_excludes_a_crc_valid_frame_from_before_the_first_commit() {
     assert_eq!(cut.next, None, "the replay ends at the empty witness");
 }
 
+#[test]
+fn a_replay_from_a_batch_end_starts_at_the_group_that_contains_it() {
+    // One group frame holds two batches, and the coordinator's stored front is
+    // a batch end, which lies inside the frame. Replay must start at the
+    // group's own boundary: the strict page reader refuses the cursor, and the
+    // front reader returns the whole group so no batch below the front is lost.
+    let (temp, config, log) = fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (group, frame) = encoded(&config, vec![batch(&config, 0), batch(&config, 1)]);
+    write(&extent, extent.start, &frame);
+    let end = extent.start + frame.len() as u64;
+    log.adopt_live_extent(authority(&config), extent.token, end, false)
+        .unwrap();
+    log.persist_live_progress().unwrap();
+    let image = crash_image(&temp, "group-front-image");
+    let recovered =
+        PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
+    let receipts = expected(&config, &group, extent.start, frame.len());
+    let inside = receipts[1].address().offset;
+    assert!(
+        inside > extent.start && inside < end && inside.is_multiple_of(8),
+        "premise: the second batch starts inside the group frame at {inside}, frame {extent_start}..{end}",
+        extent_start = extent.start
+    );
+    let error = recovered
+        .replay_page_through(inside, 4, usize::MAX, 0, None)
+        .expect_err("a cursor inside a group frame is not a replay boundary");
+    assert!(
+        matches!(error, StorageError::Invalid(_)),
+        "the strict reader refuses the mid-group cursor: {error}"
+    );
+    let page = recovered
+        .replay_page_from_front(inside, 4, usize::MAX, 0, None)
+        .expect("a stored front replays from its group");
+    assert_eq!(
+        page.groups.len(),
+        1,
+        "the group that contains the front is returned whole"
+    );
+    assert_eq!(
+        replayed_sequences(&page),
+        vec![0, 1],
+        "both batches of the containing group reach replay"
+    );
+}
+
 use crate::distributed::storage::ReplayPage;
 
 /// Copy an owner-crashed stream image out of a live fixture, so a recovery

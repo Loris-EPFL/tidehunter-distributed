@@ -11,7 +11,8 @@
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use super::replay::{
-    HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, replay_pages,
+    HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, replay_pages, replay_start,
+    stream_starts,
 };
 use super::table::HybridTable;
 use crate::cell::CellId;
@@ -446,6 +447,66 @@ fn unaligned_starts_are_floored_to_the_fragment() {
     assert_eq!(aligned_replay_start(128, 64), 128);
     assert_eq!(aligned_replay_start(130, 64), 128);
     assert_eq!(aligned_replay_start(130, 0), 130);
+}
+
+#[test]
+fn replay_starts_at_the_stored_frame_boundary() {
+    // 40_000 is an 8-byte frame boundary inside a 64 KiB fragment, so replay
+    // starts there, exactly as native replay starts at its snapshot's
+    // replay-from. The old fragment floor would start at 0 and re-read every
+    // stored batch of the fragment.
+    assert_eq!(
+        replay_start(40_000, 64 * 1024),
+        40_000,
+        "an aligned stored front is the replay start itself"
+    );
+    assert_eq!(
+        replay_start(64 * 1024, 64 * 1024),
+        64 * 1024,
+        "a fragment-aligned front is unchanged"
+    );
+    // A front off the frame grid cannot be a frame boundary: keep the
+    // conservative fragment floor so the owner can still prove the start by
+    // walking frames from the fragment start.
+    assert_eq!(
+        replay_start(40_003, 64 * 1024),
+        0,
+        "an unaligned front keeps the fragment floor"
+    );
+}
+
+#[test]
+fn the_replay_plan_serves_a_partitions_generations_in_version_order() {
+    // One owner retains two generations, and one stored front belongs to a
+    // generation the manifest no longer retains. A producer serves its owner's
+    // streams in plan order, so the plan must sort a partition's generations
+    // ascending: every batch of an older generation sorts below the next one's.
+    let fronts = [
+        front(1, 7, 8192),
+        front(0, 9, 4096),
+        front(1, 6, 4096),
+        front(2, 5, 4096),
+    ];
+    let live = [(1, 6), (1, 7), (0, 9)];
+    let (starts, dead) = stream_starts(&fronts, &live, 4096).expect("plan");
+    assert_eq!(
+        dead, 1,
+        "the unretained (2, 5) front is skipped: {starts:?}"
+    );
+    let order: Vec<(u32, u64)> = starts
+        .iter()
+        .map(|stream| (stream.partition, stream.generation))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(0, 9), (1, 6), (1, 7)],
+        "plan groups by owner and ascends within one"
+    );
+    assert_eq!(
+        starts.iter().map(|stream| stream.from).collect::<Vec<_>>(),
+        vec![4096, 4096, 8192],
+        "each stream keeps its own stored start"
+    );
 }
 
 #[test]

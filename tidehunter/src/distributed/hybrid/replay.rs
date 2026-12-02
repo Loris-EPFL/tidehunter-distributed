@@ -15,14 +15,17 @@
 //!   yields a batch's frames only once the whole batch is in hand.
 //! * **Start at the region cut.** Replay begins at the replay-from position the
 //!   control region recorded (paper 3.3 and 3.4). Each stream has a stored byte
-//!   front (I3/I4), floored to a fragment, so a stream may re-read batches below
-//!   the cut. Such a batch is already in the stored blobs, and applying it again
-//!   is not harmless: a replayed entry sits in the cell overlay, and a read finds
-//!   the overlay before the blob, so an old entry from one stream would hide a
-//!   newer entry of the same key that the blob holds from another stream whose
-//!   floor lies above it. The merge therefore never yields a batch below the
-//!   cut (`ReplayOutcome::below_cut_skipped`), as native replay yields no frame
-//!   below `replay_from`.
+//!   front (I3/I4); replay starts at the group boundary at or below it, which is
+//!   what native replay reads from its frame-aligned snapshot replay-from (a
+//!   group frame holds one or more batches, so a stored front, a member offset
+//!   or a batch end, can lie inside one). A front off the frame grid falls back to the fragment floor. Batches
+//!   below the region's version cut are read but never yielded. Such a batch is already in the stored
+//!   blobs, and applying it again is not harmless: a replayed entry sits in the
+//!   cell overlay, and a read finds the overlay before the blob, so an old entry
+//!   from one stream would hide a newer entry of the same key that the blob
+//!   holds from another stream. The merge therefore never yields a batch below
+//!   the cut (`ReplayOutcome::below_cut_skipped`), as native replay yields no
+//!   frame below `replay_from`.
 //! * **The acknowledgement filter is per batch, not one global cut.** Version B
 //!   records a truncation per fencing generation: an older generation's
 //!   unacknowledged tail stays in the retained owner WALs after the next open
@@ -43,6 +46,8 @@ use crate::key_shape::KeySpace;
 use crate::wal_replay::{ReplayFrame, ReplaySource};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// `[len u32][checksum u32]` in front of every member frame of a batch payload.
 /// `RecordDescriptor::offset` points at it, so the member's own bytes start
@@ -53,8 +58,9 @@ const MEMBER_HEADER_LEN: usize = 8;
 /// Everything replay needs from the coordinator's owner connections.
 ///
 /// `partitions[i]` is the partition served by `clients[i]`; `page_limit` bounds
-/// the batches one owner page may carry; `authority_epoch` is the fencing
-/// generation this open replays under.
+/// the batches one owner page may carry (the page's bytes are bounded by the
+/// owner); `authority_epoch` is the fencing generation this open replays
+/// under.
 pub(crate) struct ReplayTransport<'a> {
     pub(crate) clients: &'a mut [Client],
     pub(crate) partitions: &'a [u32],
@@ -77,48 +83,248 @@ pub(crate) trait OwnerPages {
     ) -> Result<RecoveryPage, ReplaySourceError>;
 }
 
-/// [`OwnerPages`] over the coordinator's live owner connections.
-pub(crate) struct TransportPages<'a> {
-    clients: &'a mut [Client],
-    partitions: &'a [u32],
-    authority_epoch: u64,
-    page_limit: usize,
+/// One retained owner stream of a replay plan. The plan is sorted by
+/// `(partition, generation)` so every stream of one connection is served in
+/// version order: each generation's batches sort below the next generation's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StreamStart {
+    pub(crate) partition: u32,
+    pub(crate) generation: u64,
+    pub(crate) from: u64,
 }
 
-impl<'a> TransportPages<'a> {
-    fn new(transport: &'a mut ReplayTransport<'_>) -> Self {
-        Self {
-            clients: &mut *transport.clients,
-            partitions: transport.partitions,
-            authority_epoch: transport.authority_epoch,
-            page_limit: transport.page_limit,
-        }
+/// Replay starts at the stored front.
+///
+/// The owner starts the first page at the largest group boundary at or below
+/// the front: a group frame holds one or more batches, so a stored front (a
+/// member offset or a batch end) can lie inside one. A front that is not on the
+/// 8-byte frame grid cannot be a member start, so it falls back to the
+/// conservative fragment floor.
+/// Flooring every front to a fragment, as replay did before, re-read up to one
+/// fragment per stream of history the stored blobs already hold.
+pub(crate) fn replay_start(front: u64, fragment_bytes: u64) -> u64 {
+    if front.is_multiple_of(8) {
+        front
+    } else {
+        aligned_replay_start(front, fragment_bytes)
     }
 }
 
-impl OwnerPages for TransportPages<'_> {
+/// The streams the loaded region replays, in merge order.
+///
+/// A stored front outside `live_streams` belongs to a trim-pending or
+/// already-absent generation: dead by construction, so it is skipped and
+/// counted. A live generation with no stored front is refused, because
+/// replaying without it would silently drop that stream's suffix.
+pub(crate) fn stream_starts(
+    fronts: &[StreamFront],
+    live_streams: &[(u32, u64)],
+    fragment_bytes: u64,
+) -> Result<(Vec<StreamStart>, u64), ReplaySourceError> {
+    for &(partition, generation) in live_streams {
+        if !fronts
+            .iter()
+            .any(|front| front.partition == partition && front.generation == generation)
+        {
+            return Err(ReplaySourceError::MissingFront {
+                partition,
+                generation,
+            });
+        }
+    }
+    let mut skipped_dead = 0;
+    let mut starts = Vec::with_capacity(fronts.len());
+    for front in fronts {
+        if !live_streams.contains(&(front.partition, front.generation)) {
+            skipped_dead += 1;
+            continue;
+        }
+        starts.push(StreamStart {
+            partition: front.partition,
+            generation: front.generation,
+            from: replay_start(front.replay_from, fragment_bytes),
+        });
+    }
+    starts.sort_unstable_by_key(|stream| (stream.partition, stream.generation));
+    Ok((starts, skipped_dead))
+}
+
+/// One page handed from a producer thread to the merge: the cursor it was
+/// requested from, and the owner's verdict.
+type ProducedPage = (u64, Result<RecoveryPage, ReplaySourceError>);
+
+/// Pages one producer may queue ahead of the merge.
+///
+/// A rendezvous channel is the smallest window: the producer starts the next
+/// page read as soon as the merge takes the delivered page, so that read
+/// overlaps the merge's decode and index work without buffering a second page.
+/// A page's frame bytes are bounded by the owner, so the pipeline holds at most
+/// one page per stream in the producer and one in the merge.
+const REPLAY_PAGE_WINDOW: usize = 0;
+
+/// [`OwnerPages`] served by one reader thread per retained stream.
+///
+/// The replay is a k-way merge of independent owner streams: a page read from
+/// one owner does not depend on any other stream, so reading them one at a time
+/// makes replay wait for the sum of the owner round trips instead of for the
+/// slowest one. Each thread reads one stream and hands whole validated pages
+/// over a bounded channel. A producer blocks only on its own stream's full
+/// window, and the merge drains every stream in version order, so no producer
+/// can wait for a stream the merge is not about to consume.
+///
+/// A partition may retain more than one fencing generation, and its one client
+/// serves all of them. The client is therefore behind a mutex, held only for
+/// one page read and never while a producer waits on its channel: a later
+/// generation's first page must be readable while an earlier generation's
+/// window is full, because the merge fills every stream before it drains any.
+struct PrefetchedPages {
+    /// `(partition, generation)` of each plan index, in plan order.
+    streams: Vec<(u32, u64)>,
+    /// That plan index's pages; `None` when no connection serves its partition.
+    pages: Vec<Option<Receiver<ProducedPage>>>,
+    page_limit: usize,
+}
+
+impl PrefetchedPages {
+    /// Start one page producer per retained stream.
+    ///
+    /// `locks[i]` is the client of `partitions[i]`; a plan stream with no
+    /// client is left without a producer, and [`OwnerPages::read_page`] refuses
+    /// it with [`ReplaySourceError::UnknownPartition`] as the serial reader did.
+    fn spawn<'a, 'env>(
+        scope: &'a std::thread::Scope<'a, 'env>,
+        locks: &'a [Mutex<&'env mut Client>],
+        partitions: &[u32],
+        starts: &[StreamStart],
+        page_limit: usize,
+        authority_epoch: u64,
+    ) -> Result<Self, LocalDbError> {
+        let mut pages: Vec<Option<Receiver<ProducedPage>>> =
+            (0..starts.len()).map(|_| None).collect();
+        for (index, start) in starts.iter().enumerate() {
+            let Some(client) = partitions
+                .iter()
+                .position(|served| *served == start.partition)
+                .and_then(|client| locks.get(client))
+            else {
+                continue;
+            };
+            let (sender, receiver) = sync_channel(REPLAY_PAGE_WINDOW);
+            pages[index] = Some(receiver);
+            let stream = *start;
+            std::thread::Builder::new()
+                .name(format!(
+                    "th-replay-{}-{}",
+                    stream.partition, stream.generation
+                ))
+                .spawn_scoped(scope, move || {
+                    produce_stream(client, stream, sender, page_limit, authority_epoch);
+                })
+                .map_err(LocalDbError::component)?;
+        }
+        Ok(Self {
+            streams: starts
+                .iter()
+                .map(|start| (start.partition, start.generation))
+                .collect(),
+            pages,
+            page_limit,
+        })
+    }
+}
+
+impl OwnerPages for PrefetchedPages {
     fn read_page(
         &mut self,
         partition: u32,
         generation: u64,
         from: u64,
         limit: usize,
-        require_end: u64,
+        _require_end: u64,
     ) -> Result<RecoveryPage, ReplaySourceError> {
         let index = self
-            .partitions
+            .streams
             .iter()
-            .position(|served| *served == partition)
+            .position(|stream| *stream == (partition, generation))
             .ok_or(ReplaySourceError::UnknownPartition(partition))?;
-        self.clients[index]
+        if limit != self.page_limit {
+            return Err(ReplaySourceError::InvalidPage(
+                "replay page limit changed between requests",
+            ));
+        }
+        let pages = self.pages[index]
+            .as_ref()
+            .ok_or(ReplaySourceError::UnknownPartition(partition))?;
+        // A producer that ended without a verdict for the merge's cursor broke
+        // the pipeline invariant: the merge only asks for a cursor its own page
+        // stream produced, and every page is followed by the next or an error.
+        let (read_from, page) = pages.recv().map_err(|_| {
+            ReplaySourceError::InvalidPage("owner replay producer ended before its stream")
+        })?;
+        if read_from != from {
+            return Err(ReplaySourceError::InvalidPage(
+                "owner page does not follow its requested cursor",
+            ));
+        }
+        page
+    }
+}
+
+/// Read one stream into its channel.
+///
+/// The request cursor is exactly the previous page's `next`, so the owner's
+/// boundary walk runs once per stream and every later page starts at a proven
+/// frame boundary. A cursor that does not advance is a malformed page: report
+/// it instead of reading the same page forever.
+fn produce_stream(
+    client: &Mutex<&mut Client>,
+    stream: StreamStart,
+    sender: SyncSender<ProducedPage>,
+    page_limit: usize,
+    authority_epoch: u64,
+) {
+    let mut cursor = Some(stream.from);
+    while let Some(from) = cursor {
+        // The lock covers one page read only. A poisoned lock means another
+        // producer panicked; this open fails through that panic, so recovering
+        // the guard here only keeps the unrelated page from panicking too.
+        let result = client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replay_live_wal_page(
-                self.authority_epoch,
-                generation,
+                authority_epoch,
+                stream.generation,
                 from,
-                limit.min(self.page_limit),
-                require_end,
-            )
-            .map_err(ReplaySourceError::Transport)
+                page_limit,
+                stream.from,
+            );
+        match result {
+            Ok(page) => {
+                let next = match page.next {
+                    Some(next) => match u64::try_from(next) {
+                        Ok(next) if next > from => Some(next),
+                        _ => {
+                            let _ = sender.send((
+                                from,
+                                Err(ReplaySourceError::InvalidPage(
+                                    "page cursor does not advance",
+                                )),
+                            ));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                cursor = next;
+                if sender.send((from, Ok(page))).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                let _ = sender.send((from, Err(ReplaySourceError::Transport(error))));
+                return;
+            }
+        }
     }
 }
 
@@ -186,10 +392,11 @@ pub(crate) struct ReplayOutcome {
     /// owner WALs, unindexed.
     pub(crate) discarded: u64,
     /// Acknowledged batches below the region cut that the merge read again: a
-    /// fragment-aligned stream front, a retained generation with no stored row
-    /// (replayed from offset 0), the dropped floor at the extent-queue cap, or
-    /// an older-generation row carried forward. The stored blobs already hold
-    /// them, so the index never receives them (see the module comment).
+    /// stream front only a lower-bound estimate (the dropped floor at the
+    /// extent-queue cap, an older-generation row carried forward, or a front
+    /// off the frame grid floored to a fragment), a retained generation with no
+    /// stored row (replayed from offset 0). The stored blobs already hold them,
+    /// so the index never receives them (see the module comment).
     pub(crate) below_cut_skipped: u64,
     /// Stored fronts whose generation the manifest no longer retains: a
     /// trim-pending or already-trimmed generation, dead by construction.
@@ -424,12 +631,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
     /// coordinator manifest's retained authority as `(partition, generation)`;
     /// `region_cut` is the cut of the loaded control region, below which no
     /// batch reaches the index; `page_limit` bounds retained batches;
-    /// `fragment_bytes` floors an unaligned start.
-    ///
-    /// A stored front outside `live_streams` belongs to a trim-pending or
-    /// already-absent generation: dead by construction, so it is skipped. A live
-    /// generation with no stored front is refused, because replaying without it
-    /// would silently drop that stream's suffix.
+    /// `fragment_bytes` is the fallback floor of a start off the frame grid.
     pub(crate) fn new(
         pages: P,
         keep: K,
@@ -442,34 +644,18 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
         if page_limit == 0 {
             return Err(ReplaySourceError::InvalidPage("empty page limit"));
         }
-        for &(partition, generation) in live_streams {
-            if !fronts
-                .iter()
-                .any(|front| front.partition == partition && front.generation == generation)
-            {
-                return Err(ReplaySourceError::MissingFront {
-                    partition,
-                    generation,
-                });
-            }
-        }
-        let mut skipped_dead = 0;
-        let mut streams = Vec::with_capacity(fronts.len());
-        for front in fronts {
-            if !live_streams.contains(&(front.partition, front.generation)) {
-                skipped_dead += 1;
-                continue;
-            }
-            let start = aligned_replay_start(front.replay_from, fragment_bytes);
+        let (starts, skipped_dead) = stream_starts(fronts, live_streams, fragment_bytes)?;
+        let mut streams = Vec::with_capacity(starts.len());
+        for start in starts {
             streams.push(Stream {
-                partition: front.partition,
-                generation: front.generation,
-                cursor: usize::try_from(start).map(Some).map_err(|_| {
+                partition: start.partition,
+                generation: start.generation,
+                cursor: usize::try_from(start.from).map(Some).map_err(|_| {
                     ReplaySourceError::InvalidPage("start exceeds the address space")
                 })?,
                 batches: VecDeque::new(),
                 last: None,
-                replay_from: start,
+                replay_from: start.from,
             });
         }
         let mut source = Self {
@@ -601,11 +787,11 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 continue;
             }
             if version < self.region_cut {
-                // Read again for one of four reasons: the stream's front is
-                // floored to a fragment; a retained generation with no stored
-                // row replays from offset 0; the dropped floor at the queue cap
-                // lies below it; or an older generation's row was carried
-                // forward. The stored blobs hold this batch (the region cut is
+                // Read again for one of these reasons: the stream's front is
+                // only a lower bound (floored to a fragment, the dropped floor
+                // at the queue cap, or an older generation's row carried
+                // forward); a retained generation with no stored row replays
+                // from offset 0. The stored blobs hold this batch (the region cut is
                 // the minimum frontier over its non-empty cells, and a blob holds
                 // every entry below its cell's frontier). It is after `keep` and
                 // the relocated check, so Version B accounting is unchanged, and
@@ -679,15 +865,34 @@ pub(crate) fn replay_into(
 ) -> Result<ReplayReport, LocalDbError> {
     let page_limit = transport.page_limit;
     let fragment_bytes = transport.fragment_bytes;
-    replay_pages(
-        table,
-        TransportPages::new(transport),
-        keep,
-        fronts,
-        live_streams,
-        page_limit,
-        fragment_bytes,
-    )
+    let authority_epoch = transport.authority_epoch;
+    let partitions = transport.partitions;
+    let clients = &mut *transport.clients;
+    // The merge and the producers must agree on the plan: the producer sends
+    // the cursor it read, and the merge compares it with the cursor it asks
+    // for, so a divergent start would fail closed instead of skipping bytes.
+    let (starts, _) =
+        stream_starts(fronts, live_streams, fragment_bytes).map_err(LocalDbError::component)?;
+    let locks: Vec<Mutex<&mut Client>> = clients.iter_mut().map(Mutex::new).collect();
+    std::thread::scope(|scope| {
+        let pages = PrefetchedPages::spawn(
+            scope,
+            &locks,
+            partitions,
+            &starts,
+            page_limit,
+            authority_epoch,
+        )?;
+        replay_pages(
+            table,
+            pages,
+            keep,
+            fronts,
+            live_streams,
+            page_limit,
+            fragment_bytes,
+        )
+    })
 }
 
 /// [`replay_into`] over any owner page reader, so a test can script the owners.
