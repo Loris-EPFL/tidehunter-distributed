@@ -734,6 +734,44 @@ impl PartitionLog {
         require_end: u64,
         through: Option<u64>,
     ) -> Result<ReplayPage, StorageError> {
+        self.replay_page_bounded(from, limit, max_bytes, require_end, through, false)
+    }
+
+    /// Replay bounded by the committed-prefix witness, starting at the largest
+    /// group boundary at or below `from`.
+    ///
+    /// A stored stream front is a per-stream lower bound: a member offset, a
+    /// published tail, or a dropped floor. A group frame holds one or more
+    /// batches, so the front can lie inside a group.
+    ///
+    /// The safety claim, stated once here and referred to elsewhere: the
+    /// stored front is at or below the start offset of every batch that the
+    /// stored region's cut does not cover (I3/I4). A start at the largest group
+    /// boundary at or below the front therefore cannot skip an uncovered
+    /// batch. The batches of the straddling group that precede the front are
+    /// covered by the stored blobs, and replay drops them as below the cut.
+    /// Starting a whole fragment below the front, the coarse rule this
+    /// replaces, re-reads up to one fragment of such batches per stream.
+    pub fn replay_page_from_front(
+        &self,
+        from: u64,
+        limit: usize,
+        max_bytes: usize,
+        require_end: u64,
+        through: Option<u64>,
+    ) -> Result<ReplayPage, StorageError> {
+        self.replay_page_bounded(from, limit, max_bytes, require_end, through, true)
+    }
+
+    fn replay_page_bounded(
+        &self,
+        from: u64,
+        limit: usize,
+        max_bytes: usize,
+        require_end: u64,
+        through: Option<u64>,
+        align_start: bool,
+    ) -> Result<ReplayPage, StorageError> {
         let (end, retired, live, strict_end) = {
             let state = self.state.lock();
             if !state.sealed || state.writer.is_some() {
@@ -768,6 +806,11 @@ impl PartitionLog {
             }
             None => end,
         };
+        let from = if align_start {
+            self.replay_start_at_or_below(from, end, retired.as_deref())?
+        } else {
+            from
+        };
         self.replay_groups(
             from..end,
             end,
@@ -776,6 +819,75 @@ impl PartitionLog {
             limit,
             max_bytes,
         )
+    }
+
+    /// The largest group boundary at or below `from`, within `end`.
+    ///
+    /// `from` is a stored stream front (the invariant is stated on
+    /// [`Self::replay_page_from_front`]), which a group frame may contain. The
+    /// returned start is at or below the front, never above: a batch below the
+    /// front is covered by the stored cut, so replay drops it, while skipping
+    /// it could lose the stream's uncovered suffix. The found boundary is a
+    /// proof about immutable bytes and is cached for the page scan, so the
+    /// fragment is walked once.
+    fn replay_start_at_or_below(
+        &self,
+        from: u64,
+        end: u64,
+        retired: Option<&WalRoot>,
+    ) -> Result<u64, StorageError> {
+        if !from.is_multiple_of(8) || from > end {
+            return Err(StorageError::Invalid(FRAME_BOUNDARY));
+        }
+        if from == end {
+            // Nothing to replay; the page scan below returns immediately and
+            // never treats this offset as a group start.
+            return Ok(from);
+        }
+        // Relaxed is sufficient: this caches a scalar proof about immutable bytes.
+        if self.replay_next.load(Ordering::Relaxed) == from {
+            return Ok(from);
+        }
+        // The walk reads live WAL bytes; retirement must not trim them under
+        // it. The page scan re-acquires admission for itself.
+        let _admission = self.read_admission()?;
+        let fragment = self.config().fragment_bytes;
+        let wal_file = self.config().wal_file_bytes;
+        let mut boundary = from / fragment * fragment;
+        let mut file = None;
+        while boundary < from {
+            // A retired interval holds no replayable group, exactly as the page
+            // scan treats it. A front inside one cannot be a replay position.
+            if let Some(skip) =
+                retired.and_then(|root| root.retired.skip_end(boundary / wal_file * wal_file))
+            {
+                if skip > from {
+                    return Err(StorageError::Invalid(FRAME_BOUNDARY));
+                }
+                boundary = skip;
+                continue;
+            }
+            let decoded = self
+                .replay_file(&mut file, boundary)
+                .and_then(|file| self.decode_group_from_file(file, boundary))
+                .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+            if decoded.frame_end > end {
+                return Err(StorageError::Invalid(FRAME_BOUNDARY));
+            }
+            let next = decoded
+                .frame_end
+                .checked_add(7)
+                .ok_or(StorageError::Capacity)?
+                & !7;
+            if next > from {
+                // `from` lies inside this group; its start is the boundary.
+                self.replay_next.store(boundary, Ordering::Relaxed);
+                return Ok(boundary);
+            }
+            boundary = next;
+        }
+        self.replay_next.store(from, Ordering::Relaxed);
+        Ok(from)
     }
 
     /// Whole groups that start in `starts`, skipping retired intervals and
