@@ -1,0 +1,86 @@
+[1796195280191] BENCHMARK_START
+[1796195280192] Loading default configs from /home/hybr1d/Desktop/PDM/TideHunter/scratch/Wave3/wt/benchmarks/paper-benchmark/smoke/local-laptop-dist-2026-12-02/config.yml
+[1796195280193] DB parameters: Config {
+    frag_size: 1073741824,
+    max_maps: 64,
+    max_index_maps: None,
+    max_dirty_keys: 1024,
+    l0_max_entries: None,
+    snapshot_written_bytes: 128000000000,
+    snapshot_unload_threshold: 64000000000,
+    unload_jitter_pct: 30,
+    direct_io: false,
+    num_flusher_threads: 12,
+    sync_flush: false,
+    wal_file_size: 10737418240,
+    relocation_strategy: WalBased,
+    relocation_max_reclaim_pct: 5,
+    relocation_batch_max_bytes: None,
+    relocation_stripe_bytes: 68719476736,
+    index_min_occupancy_pct: 15,
+    metrics_enabled: true,
+    commit_pool_size: 0,
+    num_pending_promotion_threads: 4,
+    open_lock_retry_timeout: 5s,
+    index_auto_shard_threshold: None,
+    batch_codec: None,
+    compressed_batch_cache_bytes: None,
+    index_blob_cache_bytes: None,
+    index_blob_cache_min_bytes: 67108864,
+}
+Stress client parameters: StressClientParameters {
+    mixed_threads: 36,
+    write_threads: 36,
+    write_size: 1024,
+    key_len: 32,
+    writes: 110000,
+    mixed_duration_secs: 30,
+    pause_between_phases_secs: 5,
+    background_writes: 0,
+    no_snapshot: false,
+    path: None,
+    report: false,
+    key_layout: Uniform,
+    tldr: "",
+    preserve: false,
+    reuse: Some(
+        "/home/hybr1d/Desktop/PDM/TideHunter/scratch/Wave3/paper-e3-native/native-db",
+    ),
+    db_path: None,
+    read_mode: Lt(
+        1,
+    ),
+    backend: Tidehunter,
+    distributed_config: None,
+    read_percentage: 50,
+    zipf_exponent: 0.0,
+    relocation: None,
+    overwrite_ratio: 0.0,
+    delete_ratio: 0.0,
+    bloom_filter_rate: None,
+    bloom_filter_count: None,
+    cells_per_mutex: None,
+    num_mutexes: None,
+    measure_open: false,
+    first_read_samples: 0,
+    crash_after_secs: None,
+    clean_after_measure: false,
+    epoch_budget_bytes: None,
+    epoch_filter_mode: Stop,
+}
+[1796195280193] Hostname: pop-os
+[1796195280193] Path to storage: /home/hybr1d/Desktop/PDM/TideHunter/scratch/Wave3/paper-e3-native/native-db
+[1796195280193] Using Uniform key layout
+[1796195280193] Using Lt(1) read mode
+[1796195280193] Num mutexes: **131072**
+[1796195280193] Cells per mutex: **1**
+[1796195327016] Periodic snapshot **enabled**
+[1796195327018] Starting write test
+[1796195327018] Skipping writes because reuse is specified
+[1796195327018] Storage used 33.0 Gb
+[1796195327018] Pausing for 5 seconds between phases
+[1796195332018] Starting mixed read/write test for 30 seconds (50% reads, 50% writes)
+[1796195362078] Latency(mcs): p50: 4..=4, p90: 88..=88, p99: 1262..=1262, p99.9: 9880..=9881, p99.99: 19580..=19583, p99.999: 41496..=41503
+[1796195362087] Mixed test done in 30.065997496s: 410.00K ops/s, 400Mb/sec
+[1796195362087] App bytes written total: 6508616928 (6207Mb)
+[1796195362087] BENCHMARK_END

@@ -1,0 +1,118 @@
+{
+  "dist-fill.log": {
+    "latency": "[1796194639906] Latency(mcs): p50: 559..=559, p90: 1268..=1268, p99: 1974..=1974, p99.9: 3522..=3522, p99.99: 11920..=11921, p99.999: 18712..=18715",
+    "fill_s": "87.846094336s",
+    "fill_wps": 45000.0,
+    "fill_bw": "44Mb",
+    "storage": [
+      3.0
+    ],
+    "mixed_s": "30.001735122s",
+    "mixed_ops": 59000.0,
+    "mixed_bw": "57Mb"
+  },
+  "dist-mixed-exists.log": {
+    "storage": [
+      3.0
+    ],
+    "latency": "[1796195064734] Latency(mcs): p50: 69..=69, p90: 1046..=1046, p99: 1709..=1709, p99.9: 2586..=2586, p99.99: 13828..=13829, p99.999: 256032..=256063",
+    "mixed_s": "30.00182865s",
+    "mixed_ops": 87000.0,
+    "mixed_bw": "85Mb"
+  },
+  "dist-mixed-lt.log": {},
+  "inflight": {
+    "fill": {
+      "groups": {
+        "bench_reads": [
+          {
+            "t0": 1796194611.1070395,
+            "window_s": 30.028841257095337,
+            "calls": 852664.0,
+            "mean_us": 241.58302801572484,
+            "mean_inflight": 6.8597102777426695,
+            "rate": 28394.835241886965
+          }
+        ],
+        "bench_writes": [
+          {
+            "t0": 1796194519.0284421,
+            "window_s": 86.07448649406433,
+            "calls": 3866677.0,
+            "mean_us": 797.0282071659981,
+            "mean_inflight": 35.804461490601206,
+            "rate": 44922.45213994561
+          },
+          {
+            "t0": 1796194609.105723,
+            "window_s": 32.030157804489136,
+            "calls": 890130.0,
+            "mean_us": 968.4115792075315,
+            "mean_inflight": 26.912518016979174,
+            "rate": 27790.371981097305
+          }
+        ]
+      },
+      "host": {
+        "min_mem_available_gib": 20.926624298095703,
+        "swap_free_min_gib": 12.633441925048828,
+        "pswpin": 4940.0,
+        "pswpout": 53749.0,
+        "max_cpu_busy": 62.4,
+        "max_psi_cpu": 34.87,
+        "max_psi_mem": 7.13,
+        "max_psi_io": 27.08
+      }
+    },
+    "mixed-exists": {
+      "groups": {
+        "bench_reads": [
+          {
+            "t0": 1796195035.9979336,
+            "window_s": 30.027810096740723,
+            "calls": 1274748.0,
+            "mean_us": 1.1954598085268617,
+            "mean_inflight": 0.05074995462840656,
+            "rate": 42452.24663047818
+          }
+        ],
+        "bench_writes": [
+          {
+            "t0": 1796195035.9979336,
+            "window_s": 30.027810096740723,
+            "calls": 1275034.0,
+            "mean_us": 806.4168712363748,
+            "mean_inflight": 34.241888625491335,
+            "rate": 42461.77113456551
+          }
+        ]
+      },
+      "host": {
+        "min_mem_available_gib": 19.6424560546875,
+        "swap_free_min_gib": 12.592632293701172,
+        "pswpin": 28668.0,
+        "pswpout": 26151.0,
+        "max_cpu_busy": 59.7,
+        "max_psi_cpu": 20.33,
+        "max_psi_mem": 6.74,
+        "max_psi_io": 34.12
+      }
+    },
+    "mixed-lt": {
+      "groups": {
+        "bench_reads": [],
+        "bench_writes": []
+      },
+      "host": {
+        "min_mem_available_gib": 21.385208129882812,
+        "swap_free_min_gib": 12.623649597167969,
+        "pswpin": 626.0,
+        "pswpout": 833.0,
+        "max_cpu_busy": 53.5,
+        "max_psi_cpu": 10.37,
+        "max_psi_mem": 0.74,
+        "max_psi_io": 27.75
+      }
+    }
+  }
+}
