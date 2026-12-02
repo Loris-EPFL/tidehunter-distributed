@@ -33,7 +33,7 @@ pub const LIVE_BLOCK_SIZE: usize = 4096;
 const LIVE_BLOCK_SHIFT: u16 = 12;
 /// Magic, format version, zero reserved field and member count.
 pub const GROUP_HEADER_LEN: usize = 16;
-const FRAME_HEADER_LEN: usize = CrcFrame::CRC_HEADER_LENGTH;
+pub(crate) const FRAME_HEADER_LEN: usize = CrcFrame::CRC_HEADER_LENGTH;
 const NATIVE_FRAME_MAX_EXCLUSIVE: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -158,6 +158,43 @@ impl LiveFrame {
         frame[4..8].copy_from_slice(&crc.to_be_bytes());
         Ok(())
     }
+
+    /// Finish a frame whose member blocks are already in place: the group and
+    /// frame headers, the zero tail and the whole-frame CRC. A copy lane fills
+    /// one member block ([`live_member_block_len`] bytes, header and padding
+    /// included) away from the ordering thread; this is the only part of
+    /// [`Self::encode_into`] that must still run there.
+    ///
+    /// The result is byte-identical to `encode_into` for the same member bytes,
+    /// which the leased-copy byte-identity test pins.
+    pub(crate) fn seal_prefilled(&self, frame: &mut [u8]) -> Result<(), GroupError> {
+        if frame.len() != self.len {
+            return Err(GroupError::InvalidFormat);
+        }
+        let payload = &mut frame[FRAME_HEADER_LEN..];
+        payload[..8].copy_from_slice(MAGIC);
+        payload[8..10].copy_from_slice(&LIVE_FORMAT_VERSION.to_be_bytes());
+        payload[10..12].copy_from_slice(&LIVE_BLOCK_SHIFT.to_be_bytes());
+        payload[12..16].copy_from_slice(&(self.batches.len() as u32).to_be_bytes());
+        let mut end = GROUP_HEADER_LEN;
+        if let Some((batch, offset)) = self.batches.iter().zip(self.batch_offsets()).last() {
+            // A lane zeroed the padding inside its own block; only the tail
+            // after the last member is the sealer's to clear.
+            end = offset as usize + live_member_block_len(batch);
+        }
+        payload[end..].fill(0);
+        let crc = crc32fast::hash(payload);
+        frame[..4].copy_from_slice(&((self.len - FRAME_HEADER_LEN) as u32).to_be_bytes());
+        frame[4..8].copy_from_slice(&crc.to_be_bytes());
+        Ok(())
+    }
+}
+
+/// Bytes one member occupies in a live frame's payload: its 8-byte header, its
+/// encoding and the zero padding to the next 8-byte boundary. The payload
+/// offsets of [`LiveFrame::batch_offsets`] advance by exactly this.
+pub(crate) fn live_member_block_len(batch: &CompleteBatch) -> usize {
+    (batch.encoded().len() + FRAME_HEADER_LEN + 7) & !7
 }
 
 impl CompleteGroup {

@@ -349,6 +349,11 @@ counter_fields!(
     leased_slots_in_flight,
     leased_slots_in_flight_samples,
     max_leased_slots_in_flight,
+    /// Member copies handed to a copy lane, and members the ordering thread
+    /// copied itself because its lane was full, stopped, absent, or could not
+    /// finish before the frame had to be sealed.
+    leased_copy_lane_jobs,
+    leased_copy_inline,
     /// Asynchronous adoption requests that waited before submission: first
     /// refused intent (an in-flight round or a busy control slot) to the
     /// submitted request.
@@ -828,6 +833,16 @@ impl LiveNvmeCounters {
             .fetch_add(1, Ordering::Relaxed);
         self.max_leased_slots_in_flight
             .fetch_max(flights, Ordering::Relaxed);
+    }
+
+    /// One frame's member copies: how many a lane took and how many the
+    /// ordering thread filled inline. The ratio is the copy-lane hit rate.
+    pub(crate) fn record_leased_copy_jobs(&self, lane_jobs: u64, inline_jobs: u64) {
+        // Relaxed: worker-local evidence, no payload ordering.
+        self.leased_copy_lane_jobs
+            .fetch_add(lane_jobs, Ordering::Relaxed);
+        self.leased_copy_inline
+            .fetch_add(inline_jobs, Ordering::Relaxed);
     }
 
     /// One asynchronous adoption request that waited for the exclusive control

@@ -314,6 +314,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Deepest leased window occupancy after a submission",
         ),
         (
+            "leased_copy_lane_jobs_total",
+            c.leased_copy_lane_jobs,
+            false,
+            "Member copies handed to a leased copy lane",
+        ),
+        (
+            "leased_copy_inline_total",
+            c.leased_copy_inline,
+            false,
+            "Member copies the ordering thread filled: lane full, stopped, absent, or too late",
+        ),
+        (
             "resume_attempts_total",
             c.resume_attempts,
             false,

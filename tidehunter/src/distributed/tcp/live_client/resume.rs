@@ -708,7 +708,8 @@ impl Client {
                 sync,
                 deadline: frame_deadline,
             },
-            &|buffer| frame.frame.encode_into(buffer).map_err(TcpError::component),
+            &mut super::FrameSeal::Retained(&frame.frame),
+            false,
             None,
         )?;
         #[cfg(test)]
