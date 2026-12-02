@@ -81,18 +81,47 @@ impl ReadService {
         lanes[lane].control_turn.held()
     }
 
+    /// Run `hook` with the lane's cache in its lending slot, waiting for the
+    /// current owner to publish it back.
+    ///
+    /// The lane worker owns the cache for its whole turn and publishes it from
+    /// `CacheOwner::drop`. A drain's completion reply is sent before that
+    /// publication, so a harness that runs right after
+    /// `pause_live_for_retirement` can find the slot empty even though the
+    /// drain has completed. Wait for the owner's `driver_changed` publication
+    /// instead of assuming the slot still holds the cache. The wait is bounded
+    /// by the read timeout, so a lost owner fails here instead of hanging the
+    /// suite.
+    fn with_lending_cache<R>(
+        &self,
+        lane: &Lane,
+        hook: impl FnOnce(&mut crate::distributed::tcp::live_read::LiveReadCache) -> R,
+    ) -> R {
+        let deadline = Instant::now() + self.timeout;
+        let mut slot = lane.driver.lock();
+        loop {
+            if let Some(cache) = slot.live_cache.as_mut() {
+                return hook(cache);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "the lane did not return its cache to the lending slot within {:?}",
+                self.timeout
+            );
+            let _ = lane.driver_changed.wait_for(&mut slot, remaining);
+        }
+    }
+
     pub(in crate::distributed::remote_db) fn bench_install_owner_local(
         &self,
         node: &crate::distributed::tcp::StorageNode,
         position: VersionPosition,
     ) {
         let lanes = self.lanes[0].read();
-        let mut driver = lanes[0].driver.lock();
-        crate::distributed::tcp::live_read::tests::install_owner_local(
-            driver.live_cache.as_mut().unwrap(),
-            node,
-            position,
-        );
+        self.with_lending_cache(&lanes[0], |cache| {
+            crate::distributed::tcp::live_read::tests::install_owner_local(cache, node, position);
+        });
     }
 
     /// Point one lane's captured inline counters at the metrics its client
@@ -108,12 +137,7 @@ impl ReadService {
         let lanes = self.lanes[node].read();
         let lane = &lanes[lane];
         let counters = lane.client.lock().read_lane_context().0;
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the lane owns its cache")
-            .set_lane_counters(counters);
+        self.with_lending_cache(lane, |cache| cache.set_lane_counters(counters));
     }
 
     /// Register the fixture namespace of the permanent per-owner export that
