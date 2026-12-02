@@ -20,7 +20,7 @@
 //! The scan reads only bytes the owner already adopted (`end` at or below the
 //! adopted end), so it never races a leased write; a corrupt group below that
 //! end is an error, never an end of history.
-use super::wal_replay::FRAME_BOUNDARY;
+use super::wal_replay::{FRAME_BOUNDARY, ReplayStart, StartProof};
 use super::*;
 use crate::distributed::codec::MEMBER_HEADER_LEN;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -103,7 +103,11 @@ impl PartitionLog {
         // `end` whole, up to the adopted end, and name only its batches that
         // start below `end`.
         let page = self.replay_groups(
-            from..end,
+            ReplayStart {
+                at: from,
+                end,
+                proof: StartProof::Walk,
+            },
             available_end,
             root.as_deref(),
             None,
