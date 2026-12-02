@@ -1,0 +1,210 @@
+//! Paper `Storage` backend over the distributed (coordinator + owners)
+//! database.
+//!
+//! The database is opened by the reviewed kv-research path from the prepared
+//! case document, so this module never parses transport, owner or receipt
+//! configuration. Two completeness rules keep the two sides comparable:
+//!
+//! * The keyspace is the paper's own shape (key length, mutex count, cells per
+//!   mutex), not the research route's synthetic shape.
+//! * `db_parameters` reach the coordinator index through
+//!   `RemoteDatabaseConfig::with_native_index`, so fragment size, dirty-key
+//!   cap, flusher threads and snapshot cadence are the same rows native runs
+//!   use.
+//!
+//! `get_lt` uses the shared native iterator: `set_upper_bound` + `reverse`,
+//! exactly as the native backend. The hybrid iterator is the native
+//! `DbIterator` over the coordinator index, so bounds and reversal have the
+//! same semantics.
+
+use crate::storage::Storage;
+use kv_research::backends::tidehunter::TidehunterBackend;
+use minibytes::Bytes;
+use prometheus::Registry;
+use std::path::Path;
+use std::sync::Arc;
+use tidehunter::distributed::sui::Db as SuiDb;
+use tidehunter::key_shape::{KeyShape, KeySpace};
+
+/// The prepared-case document is either the kv-research case `config.json`
+/// (`{"backend": {"options": {...}}}`) or the options object itself.
+fn case_options(document: &serde_json::Value) -> Result<&serde_json::Value, String> {
+    match document
+        .get("backend")
+        .and_then(|backend| backend.get("options"))
+    {
+        Some(options) => Ok(options),
+        None if document.get("external_remote_config").is_some() => Ok(document),
+        None => Err(
+            "distributed config has neither backend.options nor external_remote_config".to_owned(),
+        ),
+    }
+}
+
+/// A measured cell must use the tier whose acknowledgement contract is native
+/// Tidehunter's (reply at the owner page cache). A prepared case that asks for
+/// another tier is refused, never silently compared.
+fn require_native_tier(options: &serde_json::Value) -> Result<(), String> {
+    match options
+        .get("durability_tier")
+        .and_then(serde_json::Value::as_str)
+    {
+        None | Some("native") => Ok(()),
+        Some(other) => Err(format!(
+            "prepared case durability tier '{other}' is not 'native' (owner page cache)"
+        )),
+    }
+}
+
+/// The coordinator database directory the prepared case names.
+fn prepared_coordinator_path(options: &serde_json::Value) -> Result<&str, String> {
+    options
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "prepared case options have no path".to_owned())
+}
+
+pub struct DistributedTidehunter {
+    db: Arc<SuiDb>,
+    ks: KeySpace,
+    /// The research backend owns the open; its `Drop` drains and closes the
+    /// database. `None` appears only in tests that open a native `sui::Db`.
+    _owner: Option<TidehunterBackend>,
+}
+
+impl DistributedTidehunter {
+    /// Reads the prepared case document, opens the coordinator, and takes the
+    /// `root` keyspace handle of `shape`.
+    pub fn open(
+        config_path: &Path,
+        native_index: &tidehunter::config::Config,
+        shape: KeyShape,
+        registry: &Registry,
+    ) -> Result<Arc<Self>, String> {
+        let document: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(config_path)
+                .map_err(|error| format!("read {}: {error}", config_path.display()))?,
+        )
+        .map_err(|error| format!("parse {}: {error}", config_path.display()))?;
+        let options = case_options(&document)?;
+        require_native_tier(options)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("distributed runtime: {error}"))?;
+        let owner = runtime
+            .block_on(kv_research::backends::tidehunter::open_with_native_index(
+                options,
+                registry,
+                shape,
+                native_index,
+            ))
+            .map_err(|error| format!("distributed open: {error}"))?;
+        let db = owner
+            .distributed_database()
+            .cloned()
+            .ok_or_else(|| "distributed open produced no database".to_owned())?;
+        let ks = db
+            .shape()
+            .iter_ks()
+            .next()
+            .map(|descriptor| descriptor.id())
+            .ok_or_else(|| "distributed database has no keyspace".to_owned())?;
+        Ok(Arc::new(Self {
+            db,
+            ks,
+            _owner: Some(owner),
+        }))
+    }
+
+    /// The coordinator directory the prepared document names.
+    pub fn coordinator_path(config_path: &Path) -> Result<String, String> {
+        let document: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(config_path)
+                .map_err(|error| format!("read {}: {error}", config_path.display()))?,
+        )
+        .map_err(|error| format!("parse {}: {error}", config_path.display()))?;
+        Ok(prepared_coordinator_path(case_options(&document)?)?.to_owned())
+    }
+
+    /// The effective configuration rows the open reported as evidence.
+    pub fn effective_configuration(&self) -> Option<&serde_json::Value> {
+        self._owner
+            .as_ref()
+            .map(|owner| owner.effective_configuration())
+    }
+
+    #[cfg(test)]
+    fn from_native_parts(db: Arc<SuiDb>) -> Self {
+        let ks = db
+            .shape()
+            .iter_ks()
+            .next()
+            .map(|descriptor| descriptor.id())
+            .expect("test shape has one keyspace");
+        Self {
+            db,
+            ks,
+            _owner: None,
+        }
+    }
+
+    fn fail(operation: &str, error: impl std::fmt::Debug) -> ! {
+        eprintln!("distributed storage {operation} failed: {error:?}");
+        std::process::exit(1);
+    }
+}
+
+impl Storage for Arc<DistributedTidehunter> {
+    fn insert(&self, k: Bytes, v: Bytes) {
+        if let Err(error) = self.db.insert(self.ks, k, v) {
+            DistributedTidehunter::fail("insert", error);
+        }
+    }
+
+    fn get(&self, k: &[u8]) -> Option<Bytes> {
+        match self.db.get(self.ks, k) {
+            Ok(value) => value,
+            Err(error) => DistributedTidehunter::fail("get", error),
+        }
+    }
+
+    fn get_lt(&self, k: &[u8], iterations: usize) -> Vec<Bytes> {
+        let mut iterator = self.db.iterator(self.ks);
+        iterator.set_upper_bound(k.to_vec());
+        iterator.reverse();
+        let mut result = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            match iterator.next() {
+                Some(Ok((_, value))) => result.push(value),
+                Some(Err(error)) => DistributedTidehunter::fail("get_lt", error),
+                None => break,
+            }
+        }
+        result
+    }
+
+    fn exists(&self, k: &[u8]) -> bool {
+        match self.db.exists(self.ks, k) {
+            Ok(exists) => exists,
+            Err(error) => DistributedTidehunter::fail("exists", error),
+        }
+    }
+
+    fn delete(&self, k: Bytes) {
+        if let Err(error) = self.db.remove(self.ks, k) {
+            DistributedTidehunter::fail("delete", error);
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        // A distinct Prometheus label keeps a native scrape and a distributed
+        // scrape distinguishable. The benchmark log lines carry no db name, so
+        // the paper's parser reads both formats unchanged.
+        "tidehunter-distributed"
+    }
+}
+
+#[cfg(test)]
+#[path = "distributed_tests.rs"]
+mod tests;
