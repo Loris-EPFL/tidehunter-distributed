@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 mod commit;
 mod committer;
+mod leased_lanes;
 mod resume;
 mod resume_reaper;
 mod write_accounting;
@@ -633,6 +634,23 @@ struct FrameWrite {
     deadline: Instant,
 }
 
+/// What a submission copies into its DMA buffer before the write.
+enum FrameSeal<'a> {
+    /// One leased group: its member copies were dispatched to the copy lanes
+    /// (or filled inline) before this submission, and the seal places them.
+    Group {
+        group: &'a crate::distributed::group::LiveFrame,
+        assembly: &'a mut leased_lanes::FrameAssembly,
+    },
+    /// A frame a resume resends from the retained set. A resume is off the hot
+    /// path, and its bytes must be identical to the original submission, so it
+    /// re-encodes deterministically instead of asking the copy lanes.
+    Retained(&'a crate::distributed::group::LiveFrame),
+    /// The fixed 4 KiB extent tail marker: zeros with the skip header. It has
+    /// no member copies, so it is written directly on the ordering thread.
+    Skip,
+}
+
 /// One submitted frame that the owner has not adopted yet, kept so a resume can
 /// rewrite it as identical bytes at its identical offset (W1). The group is
 /// retained instead of its encoded bytes: re-encoding is deterministic and
@@ -697,6 +715,10 @@ pub(super) struct LeasedWriter {
     /// Frames sealed and not yet released, in reservation order. A slot owns
     /// its extent token, its receipt prefix and its caller handles.
     slots: SlotRing,
+    /// Bounded member-copy lanes (S4). The ordering thread dispatches a frame's
+    /// member copies here, does its own per-frame work while they run, and then
+    /// seals. Only this state and the frame path touch it.
+    lanes: leased_lanes::LeasedLanes,
     /// Caller handles exported by one release walk, keyed by the frame they
     /// belong to. Only frames that carried caller groups appear: a direct
     /// client's own submissions have none. The worker takes them once per turn.
@@ -816,6 +838,11 @@ pub(super) struct LeasedWriter {
     delay_write: bool,
     #[cfg(test)]
     corrupt_next_digest: bool,
+    /// Dispatch the next frame's member copies, then return it as deferred
+    /// without sealing or submitting: the crash point where a filled stage has
+    /// no WAL position (design test 3).
+    #[cfg(test)]
+    hold_dispatch: bool,
     #[cfg(test)]
     invalidate_adoption_token: bool,
     /// A test may pin the periodic coalescing trigger to one frame, so tests of
@@ -2379,20 +2406,60 @@ impl super::Client {
         }
     }
 
-    /// Submit one encoded frame, resuming the write path once if the
+    /// Hand this frame's member copies to the bounded copy lanes. The lanes
+    /// start on first use; a client that cannot start one copies inline, so
+    /// this never fails and never waits for capacity.
+    fn dispatch_leased_copy(
+        &mut self,
+        group: &crate::distributed::group::LiveFrame,
+    ) -> leased_lanes::FrameAssembly {
+        self.live_leased
+            .lanes
+            .ensure_started(self.expected.partition);
+        let assembly = self.live_leased.lanes.dispatch(group);
+        if let Some(counters) = &self.live_counters {
+            counters.record_leased_copy_jobs(assembly.lane_jobs(), assembly.inline_jobs());
+        }
+        assembly
+    }
+
+    /// Start this owner's copy lanes once. The owner worker calls this before
+    /// its first frame, so the lanes carry the owner's thread names and the
+    /// worker's shutdown joins them; a direct client starts them on its first
+    /// frame instead.
+    pub(crate) fn spawn_leased_copy_lanes(&mut self) {
+        self.live_leased
+            .lanes
+            .ensure_started(self.expected.partition);
+    }
+
+    /// Close the copy lanes and join them. Bounded: a lane owns at most one
+    /// member block when its job channel closes, and a lane parked on the ready
+    /// channel is released by closing the receiver.
+    pub(crate) fn shutdown_leased_copy_lanes(&mut self) {
+        self.live_leased.lanes.shutdown();
+    }
+
+    /// Submit one assembled frame, resuming the write path once if the
     /// submission hits a transient transport break (W1). The retry reuses the
-    /// same offset and cursor: the failed frame never advanced either.
+    /// same offset and cursor: the failed frame never advanced either. The
+    /// member blocks of `assembly` are kept for the retry, so a resumed attempt
+    /// seals the identical bytes into its fresh queue buffer.
+    ///
+    /// Returns the flight id, the two deadlines, whether completion implies
+    /// durability, and the copy-to-frame time of the accepted attempt.
     fn submit_leased_frame(
         &mut self,
         offset: u64,
         len: usize,
         queue_empty: bool,
-        encode: impl Fn(&mut [u8]) -> Result<(), super::TcpError>,
+        seal: &mut FrameSeal<'_>,
+        timed: bool,
         trace: Option<(
             &crate::distributed::write_timeline::WriteTimeline,
             crate::distributed::write_timeline::LiveGroupSample,
         )>,
-    ) -> Result<(u64, Instant, Instant, bool), super::TcpError> {
+    ) -> Result<(u64, Instant, Instant, bool, u64), super::TcpError> {
         use crate::distributed::nvmeof::live_io::LiveWriteSync;
         self.ensure_leased_healthy()?;
         let mut attempt = 1u32;
@@ -2459,19 +2526,24 @@ impl super::Client {
                 sync,
                 deadline,
             };
-            match self.write_frame(write, &encode, trace) {
-                Ok(()) => {
+            match self.write_frame(write, seal, timed, trace) {
+                Ok(encode_ns) => {
                     let submitted_at = Instant::now();
                     self.live_leased.next_flight_id = id;
                     // This queue owes the frame's CQE, so a later rebind must
                     // wait for the flight deque again.
                     self.live_leased.queue_detached = false;
+                    // The frame is on the queue: its member blocks can serve
+                    // another frame. A retry above still had them.
+                    if let FrameSeal::Group { assembly, .. } = seal {
+                        self.live_leased.lanes.release(assembly);
+                    }
                     if sync == LiveWriteSync::Data
                         && let Some(counters) = &self.live_counters
                     {
                         counters.record_fua_write();
                     }
-                    return Ok((id, deadline, submitted_at, durable_at_completion));
+                    return Ok((id, deadline, submitted_at, durable_at_completion, encode_ns));
                 }
                 Err(error) => {
                     if attempt < resume::MAX_RESUME_ATTEMPTS && self.break_kind(&error).is_some() {
@@ -2494,12 +2566,13 @@ impl super::Client {
     fn write_frame(
         &mut self,
         write: FrameWrite,
-        encode: &impl Fn(&mut [u8]) -> Result<(), super::TcpError>,
+        seal: &mut FrameSeal<'_>,
+        timed: bool,
         trace: Option<(
             &crate::distributed::write_timeline::WriteTimeline,
             crate::distributed::write_timeline::LiveGroupSample,
         )>,
-    ) -> Result<(), super::TcpError> {
+    ) -> Result<u64, super::TcpError> {
         use crate::distributed::nvmeof::live_io::{LiveIoError, LiveSubmitOutcome};
         use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         let FrameWrite {
@@ -2509,51 +2582,78 @@ impl super::Client {
             sync,
             deadline,
         } = write;
-        let writer = self
-            .live_writer
-            .as_mut()
-            .ok_or_else(|| super::TcpError::new("live queue missing"))?;
-        #[cfg(test)]
-        if let Some(result) = self.live_leased.next_write_result.take() {
-            writer.io.override_completion_result(id, result);
-        }
-        #[cfg(test)]
-        if let Some(errno) = std::mem::take(&mut self.live_leased.next_submit_result) {
-            writer.io.override_submit_result(errno);
-        }
-        let before = writer.io.stats();
+        let before = {
+            let writer = self
+                .live_writer
+                .as_mut()
+                .ok_or_else(|| super::TcpError::new("live queue missing"))?;
+            #[cfg(test)]
+            if let Some(result) = self.live_leased.next_write_result.take() {
+                writer.io.override_completion_result(id, result);
+            }
+            #[cfg(test)]
+            if let Some(errno) = std::mem::take(&mut self.live_leased.next_submit_result) {
+                writer.io.override_submit_result(errno);
+            }
+            writer.io.stats()
+        };
         // The admission failure below classifies with the same probe as a
         // completion. Borrow the lease field instead of the queue: a disjoint
         // field borrow costs nothing on the frame path, and the probe runs only
         // on a failure.
-        let lease = writer.lease.as_ref();
-        #[cfg(test)]
-        let override_lost = writer.controller_lost;
-        let mut buffer = match writer.io.write_buffer(len) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                if let Some(counters) = &self.live_counters {
-                    counters.record_leased_write_failure(match error {
-                        LiveIoError::Full => LiveWriteFailure::Full,
-                        _ => LiveWriteFailure::Failed,
-                    });
+        let mut buffer = {
+            let writer = self
+                .live_writer
+                .as_mut()
+                .ok_or_else(|| super::TcpError::new("live queue missing"))?;
+            let lease = writer.lease.as_ref();
+            #[cfg(test)]
+            let override_lost = writer.controller_lost;
+            match writer.io.write_buffer(len) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    if let Some(counters) = &self.live_counters {
+                        counters.record_leased_write_failure(match error {
+                            LiveIoError::Full => LiveWriteFailure::Full,
+                            _ => LiveWriteFailure::Failed,
+                        });
+                    }
+                    // Buffer admission carries no device errno of its own, but
+                    // the queue can refuse the write because its namespace is
+                    // gone: the test seam and a dead gendisk report `EIO`
+                    // here. The probe still decides the ambiguous class; every
+                    // other error is admission backpressure.
+                    let lost = lost_controller(
+                        &error,
+                        None,
+                        lease,
+                        #[cfg(test)]
+                        override_lost,
+                    );
+                    return Err(resume::classify_io_error(error, None, lost));
                 }
-                // Buffer admission carries no device errno of its own, but the
-                // queue can refuse the write because its namespace is gone: the
-                // test seam and a dead gendisk report `EIO` here. The probe
-                // still decides the ambiguous class; every other error is
-                // admission backpressure.
-                let lost = lost_controller(
-                    &error,
-                    None,
-                    lease,
-                    #[cfg(test)]
-                    override_lost,
-                );
-                return Err(resume::classify_io_error(error, None, lost));
             }
         };
-        encode(&mut buffer).inspect_err(|_| {
+        // The member bytes are already in the copy lanes' blocks (or were
+        // copied inline): this is the frame's only ordering-thread byte work,
+        // the blocks into the owned buffer plus the headers and frame CRC.
+        // One clock read only for a sampled put, as before.
+        let encode_started = timed.then(Instant::now);
+        let sealed = match seal {
+            FrameSeal::Group { group, assembly } => {
+                self.live_leased.lanes.seal(group, assembly, &mut buffer)
+            }
+            FrameSeal::Retained(group) => group
+                .encode_into(&mut buffer)
+                .map_err(super::TcpError::component),
+            FrameSeal::Skip => {
+                buffer.fill(0);
+                buffer[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
+                Ok(())
+            }
+        };
+        let encode_ns = encode_started.map_or(0, super::elapsed_ns);
+        sealed.inspect_err(|_| {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::Failed);
             }
@@ -2566,6 +2666,10 @@ impl super::Client {
         }
         // The buffer owns its allocation, so submitting it hands that
         // allocation to the queue without borrowing the queue here.
+        let writer = self
+            .live_writer
+            .as_mut()
+            .ok_or_else(|| super::TcpError::new("live queue missing"))?;
         let outcome = buffer.submit_write_buffer(&mut writer.io, id, offset, sync, deadline);
         match outcome {
             Ok(LiveSubmitOutcome::Submitted) => {}
@@ -2634,7 +2738,7 @@ impl super::Client {
                 .map_or(0, |config| config.io_timeout_ms);
             std::thread::sleep(std::time::Duration::from_millis(timeout_ms + 1));
         }
-        Ok(())
+        Ok(encode_ns)
     }
 
     /// Whether the next frame would exceed the retained-frame budget. The
@@ -3672,17 +3776,8 @@ impl super::Client {
         let token = current.lease.extent.token;
         let prefix = current.reserved;
         let offset = cursor % current.lease.extent.segment.bytes;
-        let (id, deadline, submitted_at, durable_at_completion) = self.submit_leased_frame(
-            offset,
-            4096,
-            true,
-            |block| {
-                block.fill(0);
-                block[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
-                Ok(())
-            },
-            None,
-        )?;
+        let (id, deadline, submitted_at, durable_at_completion, _) =
+            self.submit_leased_frame(offset, 4096, true, &mut FrameSeal::Skip, false, None)?;
         self.live_leased.slots.push(Slot {
             id,
             token,
@@ -3968,6 +4063,17 @@ impl super::Client {
                 return Ok(LeasedSubmit::Deferred(group.into_batches()));
             }
         }
+        // Member copies leave the ordering thread here (§5.5 step 1): the lanes
+        // fill their blocks while this thread computes the frame's receipts and
+        // prefix below. Nothing is reserved or submitted yet (I5), so a frame
+        // that is refused after this point leaves no WAL byte.
+        let mut assembly = self.dispatch_leased_copy(&group);
+        #[cfg(test)]
+        if std::mem::take(&mut self.live_leased.hold_dispatch) {
+            // The filled stage with no seal and no submission: the crash point
+            // of design test 3.
+            return Ok(LeasedSubmit::Deferred(group.into_batches()));
+        }
         let current = self
             .live_leased
             .current
@@ -4031,25 +4137,18 @@ impl super::Client {
             .prefixes
             .push_back(prefix);
         timeline.live_group_event(sample, Stage::LiveIoStarted);
-        // The encode callback is the copy of the frame into the queue buffer,
-        // which is the put's actual byte work: time it only for a sampled frame.
-        let encode_ns = std::cell::Cell::new(0u64);
-        let (id, deadline, submitted_at, durable_at_completion) = self.submit_leased_frame(
-            offset,
-            frame_len,
-            queue_empty,
-            |buffer| {
-                let started = frame_selected.then(Instant::now);
-                let encoded = group
-                    .encode_into(buffer)
-                    .map_err(super::TcpError::component);
-                if let Some(started) = started {
-                    encode_ns.set(super::elapsed_ns(started));
-                }
-                encoded
-            },
-            sample.map(|sample| (timeline, sample)),
-        )?;
+        let (id, deadline, submitted_at, durable_at_completion, encode_ns) = self
+            .submit_leased_frame(
+                offset,
+                frame_len,
+                queue_empty,
+                &mut FrameSeal::Group {
+                    group: &group,
+                    assembly: &mut assembly,
+                },
+                frame_selected,
+                sample.map(|sample| (timeline, sample)),
+            )?;
         let current = self
             .live_leased
             .current
@@ -4165,9 +4264,10 @@ impl super::Client {
             }
         }
         if let (Some(started), Some(counters)) = (submit_started, self.live_counters.as_ref()) {
-            // Encode work is the group build plus the byte copy into the queue
-            // buffer; submit is everything after the build except that copy.
-            let encoded = encode_ns.get();
+            // Encode work is the group build plus the copy of the member blocks
+            // into the queue buffer; submit is everything after the build except
+            // that copy.
+            let encoded = encode_ns;
             counters.record_timing(
                 LiveTimingStage::LeasedPutEncode,
                 build_ns.unwrap_or(0).saturating_add(encoded),
