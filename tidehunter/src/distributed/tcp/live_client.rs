@@ -462,6 +462,11 @@ pub(super) struct LeasedWriter {
     /// path moves this ledger into `committer` at the first extent, and then
     /// appends nothing here.
     commit: CommitLedger,
+    /// Recovery contract of this stream. `Native` (the default) writes no
+    /// ledger record and declares no witness, so the release gate is exactly
+    /// the tier's own durability rule and recovery uses the owner's contiguous
+    /// CRC-valid prefix. `CommittedWitness` is the opt-in stricter bound.
+    recovery: crate::distributed::remote_db::RecoveryContract,
     /// Group committer of the synchronous witness path. `None` for the native
     /// tier, contiguous epochs and volatile test ledgers.
     committer: Option<CommitCommitter>,
@@ -1047,9 +1052,24 @@ impl super::Client {
         Ok(())
     }
 
+    /// Select the recovery contract of this stream. `remote_db` sets it at
+    /// open, before any worker starts, from `RemoteDatabaseConfig::recovery`.
+    /// A client left alone keeps `native`, the contract of native Tidehunter.
+    pub(crate) fn set_recovery_contract(
+        &mut self,
+        contract: crate::distributed::remote_db::RecoveryContract,
+    ) {
+        self.live_leased.recovery = contract;
+    }
+
     /// The committed-prefix witness byte end of `epoch`, when the ledger holds
-    /// one. Recovery bounds the owner's replay at it.
+    /// one. Recovery bounds the owner's replay at it, but only under the
+    /// `committed_witness` contract: under the default `native` contract the
+    /// owner's contiguous CRC-valid prefix is the bound and no cut applies.
     pub(crate) fn live_committed_end(&self, epoch: u64) -> Option<u64> {
+        if !self.live_leased.recovery.is_committed_witness() {
+            return None;
+        }
         // Only a witness epoch has a byte cut. A contiguous epoch (window 1 at
         // the synchronous tier) and a lost ledger both return `None`, so
         // recovery falls back to the legacy contiguous CRC-valid prefix: a
@@ -1080,6 +1100,22 @@ impl super::Client {
         let token = current.lease.extent.token;
         let synchronous =
             current.lease.tier == crate::distributed::durability::DurabilityTier::Synchronous;
+        // Native contract (the default): no install record and no per-frame
+        // ledger, so this epoch costs the write path nothing and the release
+        // gate is the tier's own durability rule. Recovery keeps the owner's
+        // contiguous CRC-valid prefix, which cannot miss a released frame:
+        // release is prefix-ordered, so no released frame sits above a hole.
+        if !self.live_leased.recovery.is_committed_witness() {
+            if let Some(current) = self.live_leased.current.as_mut() {
+                current.committed = LeasedPrefix {
+                    end: start,
+                    count: 0,
+                    digest: [0; 32],
+                };
+                current.sent = start;
+            }
+            return Ok(());
+        }
         // Window 1 has no gap to witness: the contiguous CRC-valid prefix is
         // already an exact bound (today's contract), and writing + syncing a
         // record per frame would tax every synchronous write for nothing.
@@ -1449,7 +1485,13 @@ impl super::Client {
         // not proven. `written_end` never passes the witness, so this clamp is
         // the invariant made explicit.
         let through = extent.written_end.min(extent.committed.end);
-        let witness = extent.witness();
+        // Only the opt-in contract declares one. Under the native contract the
+        // owner adopts the plain written prefix, as before the witness existed.
+        let witness = self
+            .live_leased
+            .recovery
+            .is_committed_witness()
+            .then(|| extent.witness());
         let (epoch, token) = (extent.lease.extent.segment.epoch, extent.lease.extent.token);
         let frames = if target == PendingTarget::Current {
             extent.adoption_backlog().0
@@ -1459,7 +1501,7 @@ impl super::Client {
         let result = if target == PendingTarget::Prelease {
             self.submit_prelease_live_extent(epoch, token)
         } else {
-            self.submit_adopt_live_extent(epoch, token, through, close, false, Some(witness))
+            self.submit_adopt_live_extent(epoch, token, through, close, false, witness)
         };
         match result {
             Ok(true) => {
@@ -1612,7 +1654,11 @@ impl super::Client {
             current.lease.extent.token,
         );
         let through = current.written_end.min(current.committed.end);
-        let witness = current.witness();
+        let witness = self
+            .live_leased
+            .recovery
+            .is_committed_witness()
+            .then(|| current.witness());
         let pending = PendingAdoption {
             through,
             close,
@@ -1623,14 +1669,8 @@ impl super::Client {
             counters.record_metadata_request();
             counters.record_adoption(true);
         }
-        let reply = self.adopt_live_extent_witnessed(
-            epoch,
-            token,
-            through,
-            close,
-            lease_next,
-            Some(witness),
-        )?;
+        let reply =
+            self.adopt_live_extent_witnessed(epoch, token, through, close, lease_next, witness)?;
         self.check_leased_adoption(pending, &reply)?;
         #[cfg(test)]
         crate::failpoints::write_model::boundary("leased_adoption_completed");
@@ -2763,7 +2803,7 @@ impl super::Client {
         >,
     ) -> Result<(), super::TcpError> {
         #[cfg(test)]
-        if std::mem::take(&mut leased.fail_commit) {
+        if leased.recovery.is_committed_witness() && std::mem::take(&mut leased.fail_commit) {
             *failed = true;
             return Err(super::TcpError::with_kind(
                 std::io::ErrorKind::Other,
@@ -2819,6 +2859,20 @@ impl super::Client {
             return Ok(());
         };
         if front.end <= current.committed.end {
+            return Ok(());
+        }
+        if !leased.recovery.is_committed_witness() {
+            // Native contract (the default): the release gate is exactly the
+            // tier's own durability rule, as before the witness existed. No
+            // ledger record is written and nothing waits for one. The frame
+            // now released lies in the owner's contiguous CRC-valid prefix:
+            // release is prefix-ordered, so every earlier frame is already
+            // released and therefore on disk before it, and a later frame
+            // cannot pass this one. Recovery keeps frames up to the first hole
+            // and can never keep one after a hole instead of a released one.
+            if let Some(current) = leased.current.as_mut() {
+                current.committed = front;
+            }
             return Ok(());
         }
         if current.contiguous {
@@ -3618,6 +3672,8 @@ impl super::Client {
 
 #[cfg(test)]
 pub(crate) mod leased_tests;
+#[cfg(test)]
+mod recovery_contract_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]

@@ -216,6 +216,7 @@ impl Fixture {
                 queue_geometry: Default::default(),
             },
             durable_cut: Default::default(),
+            recovery: Default::default(),
             index: Default::default(),
         };
         let mut node_roots = Vec::new();

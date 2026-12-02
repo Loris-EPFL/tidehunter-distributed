@@ -97,10 +97,13 @@ impl Client {
         if limit == 0 || limit > 1024 {
             return Err(TcpError::new("invalid recovery page limit"));
         }
-        // I9: the replay cut is the committed-prefix witness, not the owner's
-        // CRC-valid scan end. A frame above it was never acknowledged, so no
-        // page may carry it into the index. A front above the witness is an
-        // inconsistency: fail closed instead of replaying an unbounded suffix.
+        // I9, opt-in: under the `committed_witness` contract the replay cut is
+        // the committed-prefix witness, not the owner's CRC-valid scan end. A
+        // frame above it was never acknowledged, so no page may carry it into
+        // the index. A front above the witness is an inconsistency: fail closed
+        // instead of replaying an unbounded suffix. Under the default `native`
+        // contract the cut is absent and replay keeps the owner's contiguous
+        // CRC-valid prefix, exactly as native Tidehunter does.
         let through = self.live_committed_end(source_epoch);
         if let Some(end) = through {
             if require_end > end || from > end {

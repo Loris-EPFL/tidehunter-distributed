@@ -8,6 +8,7 @@
 use super::leased_tests::Fixture;
 use super::*;
 use crate::distributed::durability::DurabilityTier;
+use crate::distributed::remote_db::RecoveryContract;
 use crate::distributed::write_timeline::WriteTimeline;
 
 /// Upper bound on one observed-progress loop of this module. Every loop waits
@@ -57,10 +58,26 @@ fn ledger(
     (directory, path)
 }
 
+/// A writer on the opt-in committed-prefix-witness contract. The database
+/// default is `native`, so every test of this module selects the opt-in
+/// contract explicitly, exactly as a config document does.
+fn witness_writer(fixture: &Fixture) -> crate::distributed::tcp::Client {
+    let mut client = fixture.writer();
+    client.set_recovery_contract(RecoveryContract::CommittedWitness);
+    client
+}
+
+/// A recovery reader on the opt-in contract, for the open path's bound.
+fn witness_client(fixture: &Fixture) -> crate::distributed::tcp::Client {
+    let mut client = fixture.client();
+    client.set_recovery_contract(RecoveryContract::CommittedWitness);
+    client
+}
+
 #[test]
 fn a_released_receipt_has_a_durable_commit_record() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     let (_directory, path) = ledger(&mut client, "leased-witness-record");
     let timeline = WriteTimeline::default();
     let receipts = client
@@ -96,7 +113,7 @@ fn a_released_receipt_has_a_durable_commit_record() {
 #[test]
 fn an_unwritable_witness_blocks_the_acknowledgement() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     let (_directory, path) = ledger(&mut client, "leased-witness-failure");
     let leased = client.lease_live_extent(1).expect("lease");
     client.install_leased_extent(leased).expect("install");
@@ -133,7 +150,7 @@ fn an_unwritable_witness_blocks_the_acknowledgement() {
 #[test]
 fn a_frame_above_the_committed_prefix_is_not_released() {
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     let (_directory, _path) = ledger(&mut client, "leased-witness-out-of-order");
     client.leased_test_set_window(4);
     client.leased_test_single_batch_groups();
@@ -205,7 +222,7 @@ fn a_frame_above_the_committed_prefix_is_not_released() {
 #[test]
 fn a_new_extent_never_starts_below_the_committed_witness() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     let (_directory, _path) = ledger(&mut client, "leased-witness-floor");
     let timeline = WriteTimeline::default();
     client
@@ -229,7 +246,7 @@ fn a_rejected_frame_fails_stop_and_stays_out_of_the_witness() {
     // Test 6b: a definite rejection is not retried, nothing is written over the
     // slot, and the frame never reaches the committed prefix.
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     let (_directory, _path) = ledger(&mut client, "leased-witness-einval");
     client.leased_test_hold_completions(&[1]);
     let start = client.leased_test_frontier().0;
@@ -292,7 +309,7 @@ fn a_crash_before_the_first_commit_leaves_a_witnessed_empty_epoch() {
     // anything must still bound the owner's replay. Installing the extent
     // writes that empty witnessed prefix before any frame can be admitted.
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     let (_directory, path) = ledger(&mut client, "leased-witness-empty-epoch");
     let leased = client.lease_live_extent(1).expect("lease");
     let start = leased.extent.start;
@@ -336,7 +353,7 @@ fn a_crash_before_the_first_commit_leaves_a_witnessed_empty_epoch() {
     );
     // The reopened coordinator installs the ledger exactly as `remote_db::open`
     // does before any replay, and the bound it now serves is the empty epoch.
-    let mut reopened = fixture.client();
+    let mut reopened = witness_client(&fixture);
     reopened
         .set_live_commit_ledger(&path)
         .expect("reopen the ledger on the recovering coordinator");
@@ -353,7 +370,7 @@ fn a_window_one_synchronous_epoch_is_contiguous_without_per_frame_ledger_io() {
     // marked contiguous at install (one synced record per extent) and no
     // receipt pays a coordinator fdatasync.
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     client.leased_test_set_window(1);
     let (_directory, path) = ledger(&mut client, "leased-witness-contiguous");
     let leased = client.lease_live_extent(1).expect("lease");
@@ -394,7 +411,7 @@ fn a_contiguous_epoch_falls_back_to_the_legacy_bound_after_ledger_loss() {
     // fall back to the legacy contiguous CRC-valid prefix (exercised by
     // `leased_tests::leased_window_crash_recovers_only_contiguous_prefix`).
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     client.leased_test_set_window(1);
     let (_directory, path) = ledger(&mut client, "leased-witness-ledger-loss");
     let leased = client.lease_live_extent(1).expect("lease");
@@ -405,7 +422,7 @@ fn a_contiguous_epoch_falls_back_to_the_legacy_bound_after_ledger_loss() {
         .expect("the frame is acknowledged");
     drop(client);
     std::fs::remove_file(&path).expect("drop the ledger like a lost page cache");
-    let mut recovered = fixture.client();
+    let mut recovered = witness_client(&fixture);
     recovered
         .set_live_commit_ledger(&path)
         .expect("reopen an empty ledger");
@@ -419,7 +436,7 @@ fn a_contiguous_epoch_falls_back_to_the_legacy_bound_after_ledger_loss() {
 #[test]
 fn group_commit_coalesces_two_releases_into_one_sync() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     client.leased_test_set_window(4);
     let (_directory, _path) = ledger(&mut client, "leased-witness-group-commit");
     // Frame 2 is withheld so the second record can be handed off while the
@@ -477,7 +494,7 @@ fn group_commit_coalesces_two_releases_into_one_sync() {
 #[test]
 fn a_sync_failure_fail_stops_without_acking() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     client.leased_test_set_window(4);
     let (_directory, _path) = ledger(&mut client, "leased-witness-sync-failure");
     let leased = client.lease_live_extent(1).expect("lease");
@@ -521,7 +538,7 @@ fn a_sync_failure_fail_stops_without_acking() {
 #[test]
 fn shutdown_drains_the_pending_commit() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     client.leased_test_set_window(4);
     let (_directory, path) = ledger(&mut client, "leased-witness-shutdown");
     let leased = client.lease_live_extent(1).expect("lease");
@@ -551,7 +568,7 @@ fn shutdown_drains_the_pending_commit() {
 #[test]
 fn a_hung_committer_tears_down_within_the_bounded_wait_and_reports_failed() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     let (_directory, _path) = ledger(&mut client, "leased-witness-hung-shutdown");
     let leased = client.lease_live_extent(1).expect("lease");
     client.install_leased_extent(leased).expect("install");
@@ -575,7 +592,7 @@ fn a_hung_committer_tears_down_within_the_bounded_wait_and_reports_failed() {
 #[test]
 fn a_file_backed_successor_extent_keeps_using_the_committer() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     client.leased_test_set_window(4);
     let (_directory, path) = ledger(&mut client, "leased-witness-successor");
     let timeline = WriteTimeline::default();
@@ -622,7 +639,7 @@ fn a_file_backed_successor_extent_keeps_using_the_committer() {
 #[test]
 fn a_record_sent_during_the_prepark_spin_avoids_the_park() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer();
+    let mut client = witness_writer(&fixture);
     client.leased_test_set_window(4);
     let (_directory, _path) = ledger(&mut client, "leased-witness-prepark");
     let leased = client.lease_live_extent(1).expect("lease");
