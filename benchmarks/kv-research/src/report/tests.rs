@@ -117,6 +117,63 @@ async fn client_reports_merge_counts_distributions_and_all_raw_rows_once() {
 
 use super::*;
 
+/// The label-set cache must keep the exact metric names, labels and values of a
+/// direct labelled lookup, and add no child that the recording path never used.
+#[tokio::test]
+async fn completion_label_handles_reuse_one_child_per_label_set() {
+    let guard = tempfile::TempDir::with_prefix("kv-research-handles-").expect("test tree");
+    let path = guard.path().to_path_buf();
+    let registry = Registry::new();
+    let mut reporter = Reporter::create(&path, registry.clone(), "test".into()).unwrap();
+    for _ in 0..3 {
+        let WriterMessage::Row(sample) = row("success") else {
+            unreachable!()
+        };
+        reporter.record(sample).await.unwrap();
+    }
+    assert_eq!(
+        reporter.handles.len(),
+        1,
+        "one label set must own one entry"
+    );
+    let families = registry.gather();
+    let counter_of = |name: &str| {
+        families
+            .iter()
+            .find(|family| family.name() == name)
+            .and_then(|family| {
+                family
+                    .get_metric()
+                    .iter()
+                    .find(|metric| {
+                        metric
+                            .get_label()
+                            .iter()
+                            .any(|label| label.name() == "outcome" && label.value() == "success")
+                    })
+                    .map(|metric| metric.get_counter().value())
+            })
+    };
+    assert_eq!(
+        counter_of("kv_comparison_completed_total"),
+        Some(3.0),
+        "every recorded completion must reach the completed counter"
+    );
+    assert_eq!(
+        counter_of("kv_comparison_succeeded_total"),
+        Some(3.0),
+        "every successful completion must reach the succeeded counter"
+    );
+    assert!(
+        counter_of("kv_comparison_timeout_total").is_none(),
+        "a success label set must not create a timeout child"
+    );
+    assert!(
+        counter_of("kv_comparison_error_total").is_none(),
+        "a success label set must not create an error child"
+    );
+}
+
 #[test]
 fn latency_summary_is_bounded_and_uses_bucket_upper_bounds() {
     let mut summary = LatencyAccumulator::default();

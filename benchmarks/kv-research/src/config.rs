@@ -98,6 +98,35 @@ impl OraclePresence {
     }
 }
 
+/// Operation one capacity-ladder step drives.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityOperation {
+    Read,
+    Write,
+}
+
+impl CapacityOperation {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// Explicit capacity-ladder step. A ladder offers an open-loop rate for a fixed
+/// window to find the highest sustained step, so one step's timeout and
+/// rejection outcomes are measurement data. The runner reports whether the step
+/// was sustained instead of failing the run; only error/wrong-value outcomes,
+/// missing evidence and harness faults fail it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityStep {
+    pub operation: CapacityOperation,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadConfig {
@@ -111,6 +140,9 @@ pub struct WorkloadConfig {
     /// Absent reads are strict unless a cell opts into the legacy mixed rule.
     #[serde(default, skip_serializing_if = "OraclePresence::is_strict")]
     pub oracle_presence: OraclePresence,
+    /// Absent for every cell that is not a capacity-ladder step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_step: Option<CapacityStep>,
 }
 fn default_batch_size() -> usize {
     32
@@ -147,6 +179,13 @@ pub struct ExecutionConfig {
     /// Independent arrival rate for open-loop only; operations per second.
     #[serde(default)]
     pub offered_ops_per_second: Option<f64>,
+    /// Opt-in caller dispatch. When true, a closed-loop shard that holds one
+    /// in-flight call issues it on its own dispatch thread instead of handing
+    /// it to a worker, but only for an adapter that completes a call on its
+    /// caller. Default false keeps the worker hop in every earlier cell, so
+    /// old and new comparison results stay on the same dispatch path.
+    #[serde(default)]
+    pub caller_dispatch: bool,
 }
 
 impl ExecutionConfig {
@@ -212,6 +251,11 @@ pub struct PhaseConfig {
     pub aging_operations: u64,
     /// Zero is allowed only when `qualification_only` is true.
     pub measurement_operations: u64,
+    /// Wall-clock bound of the measurement phase. Zero keeps the phase count-bound.
+    /// The bound applies to a closed-loop cell only; `measurement_operations` stays
+    /// the hard ceiling and must exceed the calls the window can offer.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub measurement_seconds: u64,
     /// Request one relocation pass after the measurement boundary and before
     /// the completion gate. The worker publishes no non-test completion
     /// signal, so the gate is the bound and the driver releases it only after
@@ -378,6 +422,11 @@ pub struct DiagnosticsConfig {
 
 fn default_write_timeline_sample_every() -> usize {
     1
+}
+
+/// Keeps a config without a measurement bound byte-identical to an older one.
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Default for DiagnosticsConfig {
@@ -775,6 +824,9 @@ impl RunConfig {
         {
             return invalid("interference mode requires execution.client_shards=1");
         }
+        if self.execution.caller_dispatch && self.execution.mode != ExecutionMode::ClosedLoop {
+            return invalid("execution.caller_dispatch requires closed_loop mode");
+        }
         if self.execution.mode == ExecutionMode::Interference {
             let Some(interference) = &self.interference else {
                 return invalid("interference mode requires explicit interference settings");
@@ -843,6 +895,16 @@ impl RunConfig {
         if !self.qualification_only && self.phases.measurement_operations == 0 {
             return invalid(
                 "measurement_operations must be positive unless qualification_only is true",
+            );
+        }
+        if self.phases.measurement_seconds > 0
+            && (self.execution.mode != ExecutionMode::ClosedLoop
+                || self.qualification_only
+                || self.phases.measurement_seconds >= self.limits.deadline_seconds
+                || self.phases.measurement_seconds > 86_400)
+        {
+            return invalid(
+                "measurement_seconds requires a closed-loop measured phase with a bound below the run deadline",
             );
         }
         let operations = self

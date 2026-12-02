@@ -162,6 +162,9 @@ struct ExternalPreparationInput {
     #[serde(default)]
     durability_tier: DurabilityTier,
     polling: PollingPolicy,
+    /// Arm the PM QoS zero-latency request on the coordinator and every owner.
+    #[serde(default)]
+    cpu_dma_latency: bool,
 }
 
 fn default_resident_first() -> bool {
@@ -484,6 +487,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     remote.read_lanes = input.read_lanes;
     remote.read_cache_bytes = input.coordinator_cache_bytes;
     remote.read_memory_allowance_bytes = coordinator_allowance;
+    remote.cpu_dma_latency = input.cpu_dma_latency;
     if remote
         .read_cache_bytes
         .checked_add(remote.max_pending_read_bytes)
@@ -508,6 +512,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         launch["host"]["max_databases"] = serde_yaml::to_value(live.max_databases)?;
         launch["host"]["live_target_pool"] =
             serde_yaml::to_value(owner_target_pool(live, partition)?)?;
+        launch["cpu_dma_latency"] = serde_yaml::to_value(input.cpu_dma_latency)?;
         fs::write(&launch_path, serde_yaml::to_string(&launch)?)?;
     }
     fs::rename(&prepared, output)?;
@@ -1305,7 +1310,7 @@ impl TidehunterBackend {
             consistency: "single coordinator native index (LargeTable over the index WAL) with complete-batch owner allocation; RF1; no replication, serializable multi-key transaction, or failover".to_owned(),
             replication_factor: 1,
             measurement_boundary: format!(
-                "coordinator API on a dedicated benchmark worker through {} owner processing and the {} durability tier",
+                "coordinator API on the phase dispatch thread with one call in flight, or on a dedicated benchmark worker when the shard admits more than one, through {} owner processing and the {} durability tier",
                 self.backend_name.strip_prefix("tidehunter_").unwrap_or("transport"),
                 self.durability_tier
             ),
@@ -1317,9 +1322,32 @@ impl TidehunterBackend {
     }
 }
 
+/// Coordinator counters captured at a read-measurement boundary.
+///
+/// `crate::runner::MEASUREMENT_COORDINATOR_COUNTERS` is the source of truth: the
+/// boundary delta rejects the whole coordinator group when one exported name is
+/// absent, so the capture must be a superset of that list. `read_observation`
+/// also records a few counters that the delta does not export.
+fn captures_boundary_counter(name: &str) -> bool {
+    name == "read_singleflight_metadata_bytes"
+        || crate::runner::MEASUREMENT_COORDINATOR_COUNTERS.contains(&name)
+}
+
 impl KvBackend for TidehunterBackend {
     fn info(&self) -> BackendInfo {
         self.info()
+    }
+
+    // Every adapter call below completes inside the calling thread: the engine
+    // API is synchronous (`Db::get`, `Db::insert`, `commit`) and blocks for its
+    // io_uring flight, so the runner can issue it on the dispatch thread with
+    // one call in flight instead of waking a worker for the same wait.
+    fn dispatches_on_caller(&self) -> bool {
+        true
+    }
+
+    fn supports_read_profile(&self) -> bool {
+        true
     }
 
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -1360,21 +1388,7 @@ impl KvBackend for TidehunterBackend {
             .and_then(serde_json::Value::as_object_mut)
         {
             db.visit_timing_metrics(|name, value| {
-                if matches!(
-                    name,
-                    "read_singleflight_metadata_bytes"
-                        | "read_profile_live_inline"
-                        | "write_authority_prepare_ns"
-                        | "write_authority_admit_ns"
-                        | "write_authority_windows"
-                        | "write_authority_batches"
-                        | "read_profile_live_inline_fallback_drain"
-                        | "read_profile_live_inline_fallback_busy"
-                        | "read_profile_live_inline_fallback_grant"
-                        | "read_profile_live_inline_fallback_credit"
-                        | "read_profile_live_inline_fallback_paused"
-                        | "read_profile_live_inline_fallback_coalesced"
-                ) {
+                if captures_boundary_counter(name) {
                     coordinator.insert(name.to_owned(), serde_json::json!(value));
                 }
             });

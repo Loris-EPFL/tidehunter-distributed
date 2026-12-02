@@ -939,3 +939,44 @@ fn a_multi_keyspace_shape_reports_no_marker_without_the_option() {
     assert_eq!(marker, declared.iter_ks().nth(2).unwrap().id());
     assert_eq!(super::marker_keyspace(&declared, false), None);
 }
+
+/// The boundary capture and the runner's exported delta population must not
+/// drift: `counter_delta` rejects the whole coordinator group when one exported
+/// name is absent. The engine fixture lists the read-profile names a real armed
+/// cell published, so this also proves the capture covers the engine, not only
+/// the export list.
+#[test]
+fn boundary_capture_covers_every_published_coordinator_counter() {
+    for name in crate::runner::MEASUREMENT_COORDINATOR_COUNTERS {
+        assert!(
+            captures_boundary_counter(name),
+            "exported coordinator counter {name} is not captured at a boundary"
+        );
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/runner/read_profile_counter_fields.json");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let strings = |name: &str| -> Vec<&str> {
+        fixture[name]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} array in the fixture"))
+            .iter()
+            .map(|value| value.as_str().expect("string fixture entry"))
+            .collect()
+    };
+    let non_delta = strings("non_delta");
+    for name in strings("engine_counters") {
+        if non_delta.contains(&name) {
+            assert!(
+                !captures_boundary_counter(name),
+                "{name} is a setting or gauge and must stay out of the delta population"
+            );
+            continue;
+        }
+        assert!(
+            captures_boundary_counter(name),
+            "the engine published {name} but the boundary capture drops it"
+        );
+    }
+}

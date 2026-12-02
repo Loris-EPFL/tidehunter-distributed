@@ -98,6 +98,9 @@ pub struct DistributionSummary {
     pub count: u64,
     pub min_ns: Option<u64>,
     pub max_ns: Option<u64>,
+    /// Arithmetic mean of the population. The scheduling population carries the
+    /// per-call queue-wait term that the no-waiting latency rule qualifies on.
+    pub mean_ns: Option<u64>,
     pub p50_upper_bound_ns: Option<u64>,
     pub p90_upper_bound_ns: Option<u64>,
     pub p99_upper_bound_ns: Option<u64>,
@@ -107,6 +110,7 @@ pub struct DistributionSummary {
 
 struct LatencyAccumulator {
     count: u64,
+    sum_ns: u64,
     min_ns: u64,
     max_ns: u64,
     bins: [u64; 64],
@@ -116,6 +120,7 @@ impl Default for LatencyAccumulator {
     fn default() -> Self {
         Self {
             count: 0,
+            sum_ns: 0,
             min_ns: 0,
             max_ns: 0,
             bins: [0; 64],
@@ -136,6 +141,7 @@ impl LatencyAccumulator {
             self.max_ns = self.max_ns.max(other.max_ns);
         }
         self.count += other.count;
+        self.sum_ns = self.sum_ns.saturating_add(other.sum_ns);
         for (bin, count) in self.bins.iter_mut().zip(other.bins) {
             *bin += count;
         }
@@ -150,6 +156,7 @@ impl LatencyAccumulator {
             self.max_ns = self.max_ns.max(value);
         }
         self.count += 1;
+        self.sum_ns = self.sum_ns.saturating_add(value);
         let index = (u64::BITS - value.max(1).leading_zeros() - 1) as usize;
         self.bins[index.min(63)] += 1;
     }
@@ -180,6 +187,7 @@ impl LatencyAccumulator {
             count: self.count,
             min_ns: (self.count > 0).then_some(self.min_ns),
             max_ns: (self.count > 0).then_some(self.max_ns),
+            mean_ns: (self.count > 0).then(|| self.sum_ns / self.count),
             p50_upper_bound_ns: self.quantile_upper_bound(50, 100),
             p90_upper_bound_ns: self.quantile_upper_bound(90, 100),
             p99_upper_bound_ns: self.quantile_upper_bound(99, 100),
@@ -262,6 +270,100 @@ async fn send_bounded(sender: &mpsc::Sender<WriterMessage>, message: WriterMessa
     }
 }
 
+/// `(operation, outcome, phase)` label values of one metric child set. The backend
+/// label is constant per reporter, so it is not part of the key.
+type LabelKey = (&'static str, &'static str, &'static str);
+
+/// Pre-resolved children of the labelled metric families for one [`LabelKey`].
+///
+/// A `with_label_values` call hashes the four label values and takes the metric
+/// vector's lock. One read cell records about twenty samples per completion, so
+/// each worker resolves the children once and reuses them. A family is resolved
+/// only for the outcomes that record it, so the exported series stay the same.
+#[derive(Default)]
+struct LabelHandles {
+    offered: Option<prometheus::IntCounter>,
+    keys_offered: Option<prometheus::IntCounter>,
+    rejected: Option<prometheus::IntCounter>,
+    keys_rejected: Option<prometheus::IntCounter>,
+    completed: Option<prometheus::IntCounter>,
+    succeeded: Option<prometheus::IntCounter>,
+    keys_completed: Option<prometheus::IntCounter>,
+    timeout: Option<prometheus::IntCounter>,
+    error: Option<prometheus::IntCounter>,
+    response_latency: Option<prometheus::Histogram>,
+    /// Resolved on the first dispatch-observed sample of this key, because a
+    /// pre-dispatch timeout records no API or scheduling observation.
+    api_latency: Option<prometheus::Histogram>,
+    scheduling_delay: Option<prometheus::Histogram>,
+}
+
+impl LabelHandles {
+    fn scheduled(
+        offered: &IntCounterVec,
+        keys_offered: &IntCounterVec,
+        labels: &[&str; 4],
+    ) -> Self {
+        Self {
+            offered: Some(offered.with_label_values(labels)),
+            keys_offered: Some(keys_offered.with_label_values(labels)),
+            ..Self::default()
+        }
+    }
+
+    fn rejected(
+        rejected: &IntCounterVec,
+        keys_rejected: &IntCounterVec,
+        response_latency: &HistogramVec,
+        labels: &[&str; 4],
+    ) -> Self {
+        Self {
+            rejected: Some(rejected.with_label_values(labels)),
+            keys_rejected: Some(keys_rejected.with_label_values(labels)),
+            response_latency: Some(response_latency.with_label_values(labels)),
+            ..Self::default()
+        }
+    }
+
+    // One outcome resolves the counters that the recording path increments for it.
+    #[allow(clippy::too_many_arguments)]
+    fn completed(
+        completed: &IntCounterVec,
+        succeeded: &IntCounterVec,
+        keys_completed: &IntCounterVec,
+        timeout: &IntCounterVec,
+        error: &IntCounterVec,
+        response_latency: &HistogramVec,
+        labels: &[&str; 4],
+        outcome: &str,
+    ) -> Self {
+        Self {
+            completed: Some(completed.with_label_values(labels)),
+            succeeded: (outcome == "success").then(|| succeeded.with_label_values(labels)),
+            keys_completed: Some(keys_completed.with_label_values(labels)),
+            timeout: matches!(outcome, "timeout" | "unknown_mutation")
+                .then(|| timeout.with_label_values(labels)),
+            error: matches!(outcome, "error" | "wrong_value" | "unexpected_present")
+                .then(|| error.with_label_values(labels)),
+            response_latency: Some(response_latency.with_label_values(labels)),
+            ..Self::default()
+        }
+    }
+}
+
+/// Outcome counts of one phase. A capacity-ladder step judges only its measured
+/// window, so the global totals, which also hold preload and warmup arrivals,
+/// cannot answer whether that step was sustained.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhaseTotals {
+    pub offered: u64,
+    pub completed: u64,
+    pub succeeded: u64,
+    pub rejected: u64,
+    pub timeout: u64,
+    pub error: u64,
+}
+
 pub struct Reporter {
     output: PathBuf,
     samples: Option<mpsc::Sender<WriterMessage>>,
@@ -286,6 +388,7 @@ pub struct Reporter {
     scheduling_delay: HistogramVec,
     offered_total: u64,
     offered_operations: std::collections::BTreeMap<(&'static str, &'static str), u64>,
+    phase_totals: std::collections::BTreeMap<&'static str, PhaseTotals>,
     completed_total: u64,
     rejected_total: u64,
     timeout_total: u64,
@@ -300,6 +403,8 @@ pub struct Reporter {
     release_samples: u64,
     release_oracle_ns_sum: u64,
     release_oracle_ns_max: u64,
+    /// Metric children resolved per label set; see [`LabelHandles`].
+    handles: std::collections::HashMap<LabelKey, LabelHandles>,
     distributions: std::collections::BTreeMap<
         (
             &'static str,
@@ -503,7 +608,9 @@ impl Reporter {
             release_samples: 0,
             release_oracle_ns_sum: 0,
             release_oracle_ns_max: 0,
+            handles: std::collections::HashMap::default(),
             distributions: std::collections::BTreeMap::default(),
+            phase_totals: std::collections::BTreeMap::default(),
         })
     }
 
@@ -548,12 +655,23 @@ impl Reporter {
             release_samples: 0,
             release_oracle_ns_sum: 0,
             release_oracle_ns_max: 0,
+            handles: std::collections::HashMap::default(),
             distributions: std::collections::BTreeMap::default(),
+            phase_totals: std::collections::BTreeMap::default(),
         }
     }
 
     pub(crate) fn merge_client(&mut self, client: Self) {
         self.offered_total += client.offered_total;
+        for (phase, totals) in client.phase_totals {
+            let merged = self.phase_totals.entry(phase).or_default();
+            merged.offered += totals.offered;
+            merged.completed += totals.completed;
+            merged.succeeded += totals.succeeded;
+            merged.rejected += totals.rejected;
+            merged.timeout += totals.timeout;
+            merged.error += totals.error;
+        }
         for (population, count) in client.offered_operations {
             *self.offered_operations.entry(population).or_default() += count;
         }
@@ -606,12 +724,27 @@ impl Reporter {
     }
 
     pub fn offered(&mut self, phase: &'static str, operation: &'static str, logical_keys: u64) {
-        let labels = [self.backend_label.as_str(), operation, "scheduled", phase];
-        self.offered.with_label_values(&labels).inc();
-        self.keys_offered
-            .with_label_values(&labels)
-            .inc_by(logical_keys);
+        {
+            let Reporter {
+                backend_label,
+                offered,
+                keys_offered,
+                handles,
+                ..
+            } = self;
+            let labels = [backend_label.as_str(), operation, "scheduled", phase];
+            let handles = handles
+                .entry((operation, "scheduled", phase))
+                .or_insert_with(|| LabelHandles::scheduled(offered, keys_offered, &labels));
+            if let Some(counter) = &handles.offered {
+                counter.inc();
+            }
+            if let Some(counter) = &handles.keys_offered {
+                counter.inc_by(logical_keys);
+            }
+        }
         self.offered_total += 1;
+        self.phase_totals.entry(phase).or_default().offered += 1;
         *self
             .offered_operations
             .entry((phase, operation))
@@ -620,21 +753,39 @@ impl Reporter {
     }
 
     pub async fn rejected(&mut self, sample: Sample) -> BackendResult<()> {
-        let labels = [
-            self.backend_label.as_str(),
-            sample.operation,
-            "rejected",
-            sample.phase,
-        ];
-        self.rejected.with_label_values(&labels).inc();
-        self.keys_rejected
-            .with_label_values(&labels)
-            .inc_by(sample.logical_keys);
+        {
+            let Reporter {
+                backend_label,
+                rejected,
+                keys_rejected,
+                response_latency,
+                handles,
+                ..
+            } = self;
+            let labels = [
+                backend_label.as_str(),
+                sample.operation,
+                "rejected",
+                sample.phase,
+            ];
+            let entry = handles
+                .entry((sample.operation, "rejected", sample.phase))
+                .or_insert_with(|| {
+                    LabelHandles::rejected(rejected, keys_rejected, response_latency, &labels)
+                });
+            if let Some(counter) = &entry.rejected {
+                counter.inc();
+            }
+            if let Some(counter) = &entry.keys_rejected {
+                counter.inc_by(sample.logical_keys);
+            }
+            if let Some(histogram) = &entry.response_latency {
+                histogram.observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
+            }
+        }
         self.rejected_total += 1;
+        self.phase_totals.entry(sample.phase).or_default().rejected += 1;
         self.keys_rejected_total += sample.logical_keys;
-        self.response_latency
-            .with_label_values(&labels)
-            .observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
         self.distributions
             .entry((
                 sample.phase,
@@ -665,37 +816,94 @@ impl Reporter {
         sample: Sample,
         identity: Option<ReplayIdentity>,
     ) -> BackendResult<()> {
+        self.record_metrics(&sample);
+        self.write_sample_with_identity(sample, identity).await
+    }
+
+    /// Record one completion into its labelled metric children and distributions.
+    /// The children are resolved once per label set; every later completion of the
+    /// same `(operation, outcome, phase)` reuses them.
+    fn record_metrics(&mut self, sample: &Sample) {
+        let Reporter {
+            backend_label,
+            completed,
+            succeeded,
+            keys_completed,
+            timeout,
+            error,
+            response_latency,
+            api_latency,
+            scheduling_delay,
+            completed_total,
+            timeout_total,
+            error_total,
+            keys_completed_total,
+            succeeded_total,
+            release_samples,
+            release_oracle_ns_sum,
+            release_oracle_ns_max,
+            handles,
+            distributions,
+            phase_totals,
+            ..
+        } = self;
         let labels = [
-            self.backend_label.as_str(),
+            backend_label.as_str(),
             sample.operation,
             sample.outcome,
             sample.phase,
         ];
-        self.completed.with_label_values(&labels).inc();
-        self.completed_total += 1;
-        if sample.outcome == "success" {
-            self.succeeded.with_label_values(&labels).inc();
-            self.succeeded_total += 1;
+        let key = (sample.operation, sample.outcome, sample.phase);
+        let handles = handles.entry(key).or_insert_with(|| {
+            LabelHandles::completed(
+                completed,
+                succeeded,
+                keys_completed,
+                timeout,
+                error,
+                response_latency,
+                &labels,
+                sample.outcome,
+            )
+        });
+        if let Some(counter) = &handles.completed {
+            counter.inc();
         }
-        self.keys_completed
-            .with_label_values(&labels)
-            .inc_by(sample.logical_keys);
-        self.keys_completed_total += sample.logical_keys;
+        *completed_total += 1;
+        let phase = phase_totals.entry(sample.phase).or_default();
+        phase.completed += 1;
+        if sample.outcome == "success" {
+            if let Some(counter) = &handles.succeeded {
+                counter.inc();
+            }
+            *succeeded_total += 1;
+            phase.succeeded += 1;
+        }
+        if let Some(counter) = &handles.keys_completed {
+            counter.inc_by(sample.logical_keys);
+        }
+        *keys_completed_total += sample.logical_keys;
         if sample.outcome == "timeout" || sample.outcome == "unknown_mutation" {
-            self.timeout.with_label_values(&labels).inc();
-            self.timeout_total += 1;
+            if let Some(counter) = &handles.timeout {
+                counter.inc();
+            }
+            *timeout_total += 1;
+            phase.timeout += 1;
         }
         if sample.outcome == "error"
             || sample.outcome == "wrong_value"
             || sample.outcome == "unexpected_present"
         {
-            self.error.with_label_values(&labels).inc();
-            self.error_total += 1;
+            if let Some(counter) = &handles.error {
+                counter.inc();
+            }
+            *error_total += 1;
+            phase.error += 1;
         }
-        self.response_latency
-            .with_label_values(&labels)
-            .observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
-        self.distributions
+        if let Some(histogram) = &handles.response_latency {
+            histogram.observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
+        }
+        distributions
             .entry((
                 sample.phase,
                 sample.stream.map_or("", Stream::as_str),
@@ -706,13 +914,15 @@ impl Reporter {
             .or_default()
             .observe(sample.response_ns);
         if sample.dispatch_observed {
-            self.api_latency
-                .with_label_values(&labels)
-                .observe(Duration::from_nanos(sample.api_ns).as_secs_f64());
-            self.scheduling_delay
-                .with_label_values(&labels)
-                .observe(Duration::from_nanos(sample.scheduling_ns).as_secs_f64());
-            self.distributions
+            let api = handles
+                .api_latency
+                .get_or_insert_with(|| api_latency.with_label_values(&labels));
+            api.observe(Duration::from_nanos(sample.api_ns).as_secs_f64());
+            let scheduling = handles
+                .scheduling_delay
+                .get_or_insert_with(|| scheduling_delay.with_label_values(&labels));
+            scheduling.observe(Duration::from_nanos(sample.scheduling_ns).as_secs_f64());
+            distributions
                 .entry((
                     sample.phase,
                     sample.stream.map_or("", Stream::as_str),
@@ -722,7 +932,7 @@ impl Reporter {
                 ))
                 .or_default()
                 .observe(sample.api_ns);
-            self.distributions
+            distributions
                 .entry((
                     sample.phase,
                     sample.stream.map_or("", Stream::as_str),
@@ -734,11 +944,11 @@ impl Reporter {
                 .observe(sample.scheduling_ns);
         }
         let oracle_ns = sample.released_ns.saturating_sub(sample.completed_ns);
-        self.release_samples = self.release_samples.saturating_add(1);
-        self.release_oracle_ns_sum = self.release_oracle_ns_sum.saturating_add(oracle_ns);
-        self.release_oracle_ns_max = self.release_oracle_ns_max.max(oracle_ns);
+        *release_samples = release_samples.saturating_add(1);
+        *release_oracle_ns_sum = release_oracle_ns_sum.saturating_add(oracle_ns);
+        *release_oracle_ns_max = (*release_oracle_ns_max).max(oracle_ns);
         if sample.dispatch_observed {
-            self.distributions
+            distributions
                 .entry((
                     sample.phase,
                     sample.stream.map_or("", Stream::as_str),
@@ -749,7 +959,6 @@ impl Reporter {
                 .or_default()
                 .observe(oracle_ns);
         }
-        self.write_sample_with_identity(sample, identity).await
     }
 
     async fn write_sample(&mut self, sample: Sample) -> BackendResult<()> {
@@ -942,7 +1151,12 @@ impl Reporter {
         )
     }
 
+    /// Outcome counts of one phase; a phase without arrivals reports zero.
     #[must_use]
+    pub fn phase_totals(&self, phase: &str) -> PhaseTotals {
+        self.phase_totals.get(phase).copied().unwrap_or_default()
+    }
+
     pub fn totals(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
         (
             self.offered_total,
