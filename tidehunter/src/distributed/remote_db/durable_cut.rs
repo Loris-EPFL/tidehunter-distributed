@@ -445,10 +445,12 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
-    pub(super) fn new(owners: usize, config: &DurableCutConfig) -> Self {
+    /// `fragment_bytes` is the owner WAL fragment size; it sets the default byte
+    /// trigger (`DurableCutConfig::lag_bytes_for`).
+    pub(super) fn new(owners: usize, config: &DurableCutConfig, fragment_bytes: u64) -> Self {
         Self {
             lag: Duration::from_millis(config.lag_ms),
-            lag_bytes: config.lag_bytes,
+            lag_bytes: config.lag_bytes_for(owners, fragment_bytes),
             owners: vec![Progress::default(); owners],
             target: 0,
             samples: VecDeque::with_capacity(MAX_SAMPLES),
@@ -695,6 +697,7 @@ impl DurableCut {
         path: PathBuf,
         epoch: u64,
         config: DurableCutConfig,
+        fragment_bytes: u64,
         record: CutRecord,
         targets: Vec<PollTarget>,
         cuts: CutSources,
@@ -747,7 +750,7 @@ impl DurableCut {
                 run_actor(
                     &inbox,
                     &actor_shared,
-                    Tracker::new(owners, &config),
+                    Tracker::new(owners, &config, fragment_bytes),
                     record,
                     &path,
                     (wait / 4).max(Duration::from_millis(1)),
