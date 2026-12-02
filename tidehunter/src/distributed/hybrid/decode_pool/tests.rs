@@ -183,18 +183,15 @@ fn concurrent_batches_do_not_share_results() {
 /// The gate names both thresholds: a small page and a large page take the
 /// pooled path, a page below both takes the caller path.
 #[test]
-fn worth_pooling_uses_either_threshold() {
+fn worth_pooling_follows_the_measured_payload_break_even() {
     assert!(
-        !worth_pooling(POOL_MIN_MEMBERS - 1, POOL_MIN_PAYLOAD_BYTES - 1),
-        "a page below both thresholds decodes inline"
+        !worth_pooling(POOL_MIN_PAYLOAD_BYTES - 1),
+        "a page below the break-even decodes inline"
     );
+    assert!(!worth_pooling(0), "an empty payload decodes inline");
     assert!(
-        worth_pooling(POOL_MIN_MEMBERS, 0),
-        "the member count alone can pool a page"
-    );
-    assert!(
-        worth_pooling(1, POOL_MIN_PAYLOAD_BYTES),
-        "the payload size alone can pool a page"
+        worth_pooling(POOL_MIN_PAYLOAD_BYTES),
+        "a page at the break-even pools"
     );
 }
 

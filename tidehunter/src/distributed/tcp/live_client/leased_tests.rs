@@ -1891,7 +1891,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
     let timeline = WriteTimeline::default();
     assert!(matches!(
         client
-            .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true)
+            .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true, false)
             .unwrap(),
         LeasedSubmit::Submitted(1)
     ));
@@ -1935,7 +1935,7 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
         timeline.arm(1, 1).unwrap();
         assert!(matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true)
+                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true, false)
                 .unwrap(),
             LeasedSubmit::Submitted(1)
         ));
@@ -1946,7 +1946,7 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
         let mut batches = vec![batch];
         for _ in 0..3 {
             let LeasedSubmit::Deferred(returned) = client
-                .submit_leased_group(1, batches, &timeline, 2, true)
+                .submit_leased_group(1, batches, &timeline, 2, true, false)
                 .unwrap()
             else {
                 panic!("full window admitted another frame");
@@ -1995,7 +1995,7 @@ fn leased_window_releases_receipts_in_frame_order_when_completions_reorder() {
             timeline.batch(batch.id().operation, batch.version());
             calls.push(call);
             assert!(
-                matches!(client.submit_leased_group(1, vec![batch], &timeline, 2, true).unwrap(),
+                matches!(client.submit_leased_group(1, vec![batch], &timeline, 2, true, false).unwrap(),
                 LeasedSubmit::Submitted(id) if id == sequence + 1)
             );
         }
@@ -2012,7 +2012,7 @@ fn leased_window_releases_receipts_in_frame_order_when_completions_reorder() {
         let current = client.live_leased.current.as_ref().unwrap();
         assert_eq!((current.cursor, current.written_end), (16384, 0));
         assert!(
-            matches!(client.submit_leased_group(1, vec![fixture.batch(4)], &timeline, 2, true).unwrap(),
+            matches!(client.submit_leased_group(1, vec![fixture.batch(4)], &timeline, 2, true, false).unwrap(),
             LeasedSubmit::Deferred(batches) if batches.len() == 1)
         );
         if sync == LeasedSync::GroupFlush {
@@ -2118,7 +2118,7 @@ fn group_flush_defaults_use_fua_for_small_frames_and_flush_large_frames() {
         .unwrap();
         assert!(matches!(
             client
-                .submit_leased_group(1, vec![batch], &timeline, 2, false)
+                .submit_leased_group(1, vec![batch], &timeline, 2, false, false)
                 .unwrap(),
             LeasedSubmit::Submitted(_)
         ));
@@ -2151,7 +2151,7 @@ fn group_flush_polled_writes_use_fua_with_queued_work() {
     let timeline = WriteTimeline::default();
     for sequence in 0..2 {
         client
-            .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false)
+            .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false, false)
             .unwrap();
     }
     assert!(
@@ -2212,7 +2212,7 @@ fn synchronous_leased_ack_follows_its_fua_completion_and_never_a_failed_one() {
         }
         assert!(matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, false)
+                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, false, false)
                 .unwrap(),
             LeasedSubmit::Submitted(1)
         ));
@@ -2287,7 +2287,7 @@ fn group_flush_window_of_one_uses_fua_with_queued_work() {
     let timeline = WriteTimeline::default();
     assert!(matches!(
         client
-            .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, false)
+            .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, false, false)
             .unwrap(),
         LeasedSubmit::Submitted(1)
     ));
@@ -2327,7 +2327,7 @@ fn group_flush_threshold_selects_fua_or_covering_flush_with_queued_work() {
                 fixture.batch(sequence)
             };
             assert!(matches!(
-                client.submit_leased_group(1, vec![batch], &timeline, 2, false).unwrap(),
+                client.submit_leased_group(1, vec![batch], &timeline, 2, false, false).unwrap(),
                 LeasedSubmit::Submitted(id) if id == sequence + 1
             ));
         }
@@ -2378,7 +2378,7 @@ fn group_flush_captures_only_the_completed_prefix_and_drain_covers_later_writes(
     client.leased_test_hold_completions(&[2, 3, 4, 5]);
     for sequence in 0..3 {
         assert!(
-            matches!(client.submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false).unwrap(),
+            matches!(client.submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false, false).unwrap(),
             LeasedSubmit::Submitted(id) if id == sequence + 1)
         );
     }
@@ -2446,7 +2446,7 @@ fn group_flush_failure_and_timeout_poison_all_unreleased_flights() {
         }
         for sequence in 0..2 {
             client
-                .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false)
+                .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false, false)
                 .unwrap();
         }
         let mut released = Vec::new();
@@ -2466,7 +2466,7 @@ fn group_flush_failure_and_timeout_poison_all_unreleased_flights() {
         assert_eq!(client.live_leased.current.as_ref().unwrap().written_end, 0);
         assert!(
             client
-                .submit_leased_group(1, vec![fixture.batch(2)], &timeline, 2, true)
+                .submit_leased_group(1, vec![fixture.batch(2)], &timeline, 2, true, false)
                 .is_err()
         );
         assert!(fixture.metrics.snapshot().counts.unknown_writes > 0);
@@ -2481,7 +2481,7 @@ fn group_flush_sequence_stays_monotone_across_queue_rebind() {
     let mut released = Vec::new();
     for sequence in 0..4 {
         let LeasedSubmit::Submitted(id) = client
-            .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false)
+            .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false, false)
             .unwrap()
         else {
             panic!("unexpected deferral");
@@ -2512,7 +2512,14 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
         for sequence in 0..4 {
             assert!(matches!(
                 client
-                    .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, true)
+                    .submit_leased_group(
+                        1,
+                        vec![fixture.batch(sequence)],
+                        &timeline,
+                        2,
+                        true,
+                        false
+                    )
                     .unwrap(),
                 LeasedSubmit::Submitted(_)
             ));
@@ -2570,7 +2577,14 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
         for sequence in 0..4 {
             assert!(matches!(
                 client
-                    .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, true)
+                    .submit_leased_group(
+                        1,
+                        vec![fixture.batch(sequence)],
+                        &timeline,
+                        2,
+                        true,
+                        false
+                    )
                     .unwrap(),
                 LeasedSubmit::Submitted(_)
             ));
@@ -2595,7 +2609,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
             };
             loop {
                 match client
-                    .submit_leased_group(1, vec![batch.clone()], &timeline, 2, true)
+                    .submit_leased_group(1, vec![batch.clone()], &timeline, 2, true, false)
                     .unwrap()
                 {
                     LeasedSubmit::Submitted(_) => break,
@@ -2613,7 +2627,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
             let batch = fixture.big_batch(sequence);
             loop {
                 match client
-                    .submit_leased_group(1, vec![batch.clone()], &timeline, 2, true)
+                    .submit_leased_group(1, vec![batch.clone()], &timeline, 2, true, false)
                     .unwrap()
                 {
                     LeasedSubmit::Submitted(_) => break,
@@ -2763,7 +2777,7 @@ fn leased_retention_pressure_flushes_a_prefix_below_the_coalescing_trigger() {
     let large = fixture.big_batch(1);
     assert!(matches!(
         client
-            .submit_leased_group(1, vec![large.clone()], &timeline, 2, true)
+            .submit_leased_group(1, vec![large.clone()], &timeline, 2, true, false)
             .unwrap(),
         LeasedSubmit::Deferred(_)
     ));
@@ -2788,7 +2802,7 @@ fn leased_retention_pressure_flushes_a_prefix_below_the_coalescing_trigger() {
     );
     // The freed budget admits the legal frame on the retry.
     let LeasedSubmit::Submitted(id) = client
-        .submit_leased_group(1, vec![large], &timeline, 2, true)
+        .submit_leased_group(1, vec![large], &timeline, 2, true, false)
         .unwrap()
     else {
         panic!("the freed retention budget must admit the legal frame");

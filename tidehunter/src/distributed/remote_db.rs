@@ -173,6 +173,14 @@ pub struct RemoteDatabaseConfig {
     /// Best effort: affinity failures are counted and do not fail reads.
     #[serde(default)]
     pub pin_read_lanes: bool,
+    /// Hold a zero CPU DMA latency request for the rest of the process, so the
+    /// host stays out of the idle states that add wake latency. Absent means
+    /// off. The request belongs to the process, not to this database: once an
+    /// enabled open starts it, a close and reopen keeps it. Enabling it fails
+    /// the open if the device cannot be opened or written; there is no
+    /// fallback.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cpu_dma_latency: bool,
     #[serde(default = "default_max_pending_reads")]
     pub max_pending_reads: usize,
     #[serde(default = "default_max_pending_read_bytes")]
@@ -233,6 +241,9 @@ fn default_leased_submit_redrain() -> bool {
 }
 fn is_true(value: &bool) -> bool {
     *value
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 fn default_read_cache_bytes() -> usize {
     8 * 1024 * 1024
@@ -1166,6 +1177,11 @@ impl RemoteDatabase {
         }
         config.validate()?;
         config.validate_read_lane_pinning(config.effective_read_lanes())?;
+        // The request belongs to the process: a close and reopen of this
+        // database keeps it. An enabled request that cannot start fails the open.
+        if config.cpu_dma_latency {
+            super::pm_qos::hold_process_request()?;
+        }
         // Reported once per open and never an error: native batch compression has
         // no meaning on the leased route, which carries whole owner frames.
         if let Some(report) = config.index.unsupported_report(&path.display().to_string()) {
@@ -1968,21 +1984,27 @@ impl RemoteDatabase {
         refill: bool,
     ) -> Result<Option<Bytes>, LocalDbError> {
         self.ensure_healthy()?;
-        let resolve_started = Instant::now();
+        // Relaxed: diagnostic time only, never publication authority. The
+        // finite read-profile gate keeps an unarmed or spent sample at one
+        // relaxed load, with no clock and no shared read-modify-write.
+        let timing = self.reader.profile_timing();
+        let resolve_started = timing.then(Instant::now);
         let resolved = self.core.table.get_value(ks, key, cut)?;
-        // Relaxed: diagnostic time only, never publication authority.
-        self.core.read_resolve_ns.fetch_add(
-            elapsed(resolve_started),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        if let Some(started) = resolve_started {
+            self.core
+                .read_resolve_ns
+                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(resolved) = resolved else {
             return Ok(None);
         };
-        let fetch_started = Instant::now();
+        let fetch_started = timing.then(Instant::now);
         let value = self.read_value(ks, key, cut, resolved, refill);
-        self.core
-            .value_read_ns
-            .fetch_add(elapsed(fetch_started), std::sync::atomic::Ordering::Relaxed);
+        if let Some(started) = fetch_started {
+            self.core
+                .value_read_ns
+                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+        }
         self.ensure_healthy()?;
         value
     }
@@ -1998,11 +2020,14 @@ impl RemoteDatabase {
         cut: BatchVersion,
     ) -> Result<bool, LocalDbError> {
         self.ensure_healthy()?;
-        let started = Instant::now();
+        // Relaxed: diagnostic time only, and only while the read profile is armed.
+        let started = self.reader.profile_timing().then(Instant::now);
         let resolved = self.core.table.get_value(ks, key, cut)?;
-        self.core
-            .read_resolve_ns
-            .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+        if let Some(started) = started {
+            self.core
+                .read_resolve_ns
+                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(resolved) = resolved else {
             return Ok(false);
         };
@@ -2088,8 +2113,11 @@ impl RemoteDatabase {
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
         let mut results = Vec::with_capacity(keys.len());
+        // Relaxed: page diagnostic time only, and only while the read profile is
+        // armed; one relaxed load per page otherwise.
+        let timing = self.reader.profile_timing();
         for page in keys.chunks(PAGE_KEYS) {
-            let resolve_started = Instant::now();
+            let resolve_started = timing.then(Instant::now);
             let mut rows: Vec<(Bytes, VersionPosition)> = Vec::with_capacity(page.len());
             let mut slots = Vec::with_capacity(page.len());
             for key in page {
@@ -2112,17 +2140,18 @@ impl RemoteDatabase {
                     Err(error) => results.push(Err(error)),
                 }
             }
-            self.core.read_resolve_ns.fetch_add(
-                elapsed(resolve_started),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            if let Some(started) = resolve_started {
+                self.core
+                    .read_resolve_ns
+                    .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+            }
             if rows.is_empty() {
                 continue;
             }
             if let Some(trace) = trace {
                 trace.event("value_fetch_started");
             }
-            let fetch_started = Instant::now();
+            let fetch_started = timing.then(Instant::now);
             let fetched = if descriptor.need_check_index_key() {
                 // A reduced index entry is shared by every full key with the same
                 // reduction, so the batch must return the member's own key: only
@@ -2200,9 +2229,11 @@ impl RemoteDatabase {
                 }
                 other => other,
             };
-            self.core
-                .value_read_ns
-                .fetch_add(elapsed(fetch_started), std::sync::atomic::Ordering::Relaxed);
+            if let Some(started) = fetch_started {
+                self.core
+                    .value_read_ns
+                    .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+            }
             fetched?;
         }
         self.ensure_healthy()?;
@@ -2819,7 +2850,7 @@ impl ClientWorker {
         }
         let sequence = batch.version().sequence;
         let (owner_sequence, _) = self.queue.reserve(|| sequence);
-        if self.queue.ready(owner_sequence, sequence, batch) {
+        if self.queue.ready(owner_sequence, sequence, batch, false) {
             let sender = self
                 .sender
                 .as_ref()

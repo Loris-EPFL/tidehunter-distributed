@@ -10,7 +10,7 @@ use super::publisher::AbortedAllocation;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::native_publication::UnboundNativePublicationRouting;
-use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
+use crate::distributed::nvmeof::live_metrics::{LiveTimingStage, PublisherLockClass};
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
 use crate::distributed::remote_db::concurrent::{WriteCredit, WriteGrant};
@@ -113,12 +113,26 @@ impl WriteCore {
         let inputs = [(operation, mutations)];
         let started = Instant::now();
         let deadline = started + self.config.timeout;
+        // Sampled leased put stages: the caller's admission (entry to the
+        // window READY) and its wait for the owner append and publication. The
+        // token is taken here, once, so exactly `limit` puts are timed and each
+        // holds its own decision for the whole call; a spent budget costs one
+        // relaxed load and records nothing.
+        let staged = self
+            .stall_counters
+            .as_deref()
+            .filter(|counters| counters.select_write_stage());
+        let mut admission_started = staged.map(|_| Instant::now());
         // One re-application is allowed: a retry whose observed generation
         // aborted before publishing must behave as a fresh write, which is what
         // the original caller asked for either way.
         let mut reapplied = false;
         let result = loop {
-            let queued = self.enqueue_window(&inputs, true, sample, WindowKind::Point)?;
+            let queued =
+                self.enqueue_window(&inputs, true, sample, WindowKind::Point, staged.is_some())?;
+            if let (Some(started), Some(counters)) = (admission_started.take(), staged) {
+                counters.record_timing(LiveTimingStage::LeasedPutAdmission, elapsed(started), 1);
+            }
             let version = *queued
                 .versions
                 .first()
@@ -153,8 +167,16 @@ impl WriteCore {
         };
         // The slot and credit are released (`queued` dropped with the loop
         // body): an acknowledged write is readable by its writer, so wait for
-        // the published prefix to cover it (`wait_readable`).
-        let result = result.and_then(|version| self.wait_readable(version, deadline));
+        // the published prefix to cover it (`wait_readable`). That caller-side
+        // wait is the sampled put's acknowledgement stage; the encode, submit
+        // and completion stages come from the frame that carries this put's
+        // batch, so all of them describe the same put. The readable wait also
+        // splits the acknowledgement into own-batch and earlier-prefix parts.
+        let ack_started = staged.map(|_| Instant::now());
+        let result = result.and_then(|version| self.wait_readable(version, deadline, staged));
+        if let (Some(started), Some(counters)) = (ack_started, staged) {
+            counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
+        }
         // No queued routing/value handle retains caller backing after bind.
         // Release even arbitrarily large source allocations before returning.
         drop(inputs);
@@ -181,7 +203,7 @@ impl WriteCore {
             ));
         }
         let inputs = [(operation, vec![mutation])];
-        let queued = self.enqueue_window(&inputs, true, None, WindowKind::DropCells)?;
+        let queued = self.enqueue_window(&inputs, true, None, WindowKind::DropCells, false)?;
         let version = *queued
             .versions
             .first()
@@ -220,7 +242,7 @@ impl WriteCore {
         mutations: Vec<Mutation>,
     ) -> Result<(BatchVersion, PhysicalValueAddress), LocalDbError> {
         let inputs = [(operation, mutations)];
-        let queued = self.enqueue_window(&inputs, true, None, WindowKind::Relocated)?;
+        let queued = self.enqueue_window(&inputs, true, None, WindowKind::Relocated, false)?;
         let version = *queued
             .versions
             .first()
@@ -250,7 +272,7 @@ impl WriteCore {
         mutations: Vec<Mutation>,
     ) -> Result<BatchVersion, LocalDbError> {
         let inputs = [(operation, mutations)];
-        let queued = self.enqueue_window(&inputs, false, None, WindowKind::Point)?;
+        let queued = self.enqueue_window(&inputs, false, None, WindowKind::Point, false)?;
         queued
             .versions
             .first()
@@ -274,7 +296,7 @@ impl WriteCore {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut queued = self.enqueue_window(inputs, false, None, WindowKind::Point)?;
+        let mut queued = self.enqueue_window(inputs, false, None, WindowKind::Point, false)?;
         Ok(std::mem::take(&mut queued.versions).into_vec())
     }
 
@@ -284,10 +306,11 @@ impl WriteCore {
         block: bool,
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
+        sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let first_allocated = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.enqueue_window_inner(inputs, block, sample, kind, &first_allocated)
+            self.enqueue_window_inner(inputs, block, sample, kind, &first_allocated, sampled)
         })) {
             Ok(result) => result,
             Err(_) => {
@@ -310,6 +333,7 @@ impl WriteCore {
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         first_allocated: &Cell<Option<BatchVersion>>,
+        sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
@@ -470,6 +494,7 @@ impl WriteCore {
                 first_allocated,
                 preparation_ns.take().unwrap_or(0),
                 drop_cells,
+                sampled,
             );
             queued = Some(match (result, prefix) {
                 (Ok(segment), _) => segment,
@@ -578,6 +603,7 @@ impl WriteCore {
         first_allocated: &Cell<Option<BatchVersion>>,
         preparation_ns: u64,
         drop_cells: bool,
+        sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let deadline = Instant::now() + self.config.timeout;
         // The absolute deadline bounds repeated contention with another fresh
@@ -995,6 +1021,7 @@ impl WriteCore {
                         allocation.owner_sequence,
                         allocation.sequence,
                         batch,
+                        sampled,
                     ) {
                         self.wake_owner(plan.owner)?
                     } else {

@@ -179,6 +179,41 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
     assert_eq!(diagnostics.parallel_rounds, 2);
 }
 
+/// The owner starts the parallel validation split at 256 KiB of planned frames.
+/// The point-read write phase adopts 8 KiB values, so confirm that one round of
+/// 29 such frames reaches the split instead of only timing it.
+#[test]
+fn leased_8k_frames_reach_the_parallel_validation_split() {
+    let (_temp, config, log) = parallel_adoption_fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let count = 29u64;
+    let mut end = 0;
+    for sequence in 0..count {
+        let (_, frame) = encoded(&config, vec![sized_batch(&config, sequence, 8 * 1024)]);
+        write(&extent, end, &frame);
+        end += frame.len() as u64;
+    }
+    let adoption = log
+        .adopt_live_extent(authority(&config), extent.token, end, false)
+        .unwrap()
+        .0;
+    assert_eq!(adoption.receipt_count, count);
+    let diagnostics = log.live_test_diagnostics().adoption;
+    assert_eq!(diagnostics.frames, count);
+    assert_eq!(
+        diagnostics.rounds, 1,
+        "29 frames fit the round frame and byte caps"
+    );
+    assert_eq!(
+        diagnostics.parallel_rounds, 1,
+        "256 KiB of planned frames starts the split"
+    );
+    assert!(
+        diagnostics.validate_worker_ns > 0,
+        "the split timed both validation workers"
+    );
+}
+
 #[test]
 fn prewritten_live_files_are_ready_before_inline_and_background_grants() {
     let temp = tempdir::TempDir::new("live-prewritten-files").unwrap();

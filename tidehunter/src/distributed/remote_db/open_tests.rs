@@ -235,6 +235,30 @@ fn non_default_native_values_reach_the_table() {
 }
 
 #[test]
+fn cpu_dma_latency_is_opt_in_and_serializes_only_when_enabled() {
+    let fixture = Fixture::new();
+    let mut value = serde_json::to_value(&fixture.config).expect("config to json");
+    assert!(
+        value.get("cpu_dma_latency").is_none(),
+        "an inactive request stays out of the document"
+    );
+    let parsed: RemoteDatabaseConfig = serde_json::from_value(value.clone()).expect("parse");
+    assert!(!parsed.cpu_dma_latency, "an absent key means off");
+    value["cpu_dma_latency"] = serde_json::json!(true);
+    let parsed: RemoteDatabaseConfig = serde_json::from_value(value).expect("parse");
+    assert!(
+        parsed.cpu_dma_latency,
+        "an explicit true enables the request"
+    );
+    let serialized = serde_json::to_value(&parsed).expect("config to json");
+    assert_eq!(
+        serialized["cpu_dma_latency"],
+        serde_json::json!(true),
+        "an enabled request round-trips"
+    );
+}
+
+#[test]
 fn the_carrier_parses_from_config_and_rejects_unknown_keys() {
     let fixture = Fixture::new();
     let mut value = serde_json::to_value(&fixture.config).expect("config to json");

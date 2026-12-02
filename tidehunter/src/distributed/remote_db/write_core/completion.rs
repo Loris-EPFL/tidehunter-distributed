@@ -137,6 +137,10 @@ pub(crate) struct GroupCompletion {
     completion: Arc<dyn AppendCompletion>,
     charge: usize,
     accounting: Arc<WorkerAccounting>,
+    /// One of this group's batches belongs to a put whose leased stage sample
+    /// is armed. It rides the group through merge, deferral and reply release,
+    /// so the frame that carries the batch is the cohort of that put.
+    sampled: bool,
 }
 
 impl GroupCompletion {
@@ -146,6 +150,7 @@ impl GroupCompletion {
         completion: Arc<dyn AppendCompletion>,
         charge: usize,
         accounting: Arc<WorkerAccounting>,
+        sampled: bool,
     ) -> Self {
         // These counters bound worker-local queued plus active transport work.
         // Only this worker changes them, including GroupCompletion::drop.
@@ -161,7 +166,13 @@ impl GroupCompletion {
             completion,
             charge,
             accounting,
+            sampled,
         }
+    }
+
+    /// True when one of this group's batches carries an armed put sample.
+    pub(crate) fn sampled(&self) -> bool {
+        self.sampled
     }
 
     pub(crate) fn send(
