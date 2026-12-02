@@ -1518,6 +1518,10 @@ struct ReactorLane {
 /// Inline callers only [`Self::try_acquire`] and fall back to the lane inbox
 /// when another thread owns the cache. The lane worker [`Self::acquire`]s and
 /// parks on the slot's condition while an inline turn returns it.
+///
+/// `ReadService::from_clients` builds the lane's one cache and runs the lane's
+/// startup turn before it publishes the lane, so every owner after that takes
+/// the same cache from the slot and two owners cannot coexist.
 struct CacheOwner<'a> {
     lane: &'a Lane,
     cache: Option<LiveReadCache>,
@@ -1581,19 +1585,6 @@ impl<'a> CacheOwner<'a> {
         }
     }
 
-    /// Build the lane's first cache and take it. Startup only.
-    fn acquire_or_create(lane: &'a Lane) -> Self {
-        let acquisitions = lock_metrics::acquisition(LockClass::ReadRing);
-        let mut slot = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
-        let cache = slot.live_cache.take().unwrap_or_default();
-        drop(slot);
-        Self {
-            lane,
-            cache: Some(cache),
-            _hold: lock_metrics::sampled_hold(LockClass::ReadRing, acquisitions),
-        }
-    }
-
     fn cache(&mut self) -> Option<&mut LiveReadCache> {
         self.cache.as_mut()
     }
@@ -1605,10 +1596,17 @@ impl Drop for CacheOwner<'_> {
             return;
         };
         let mut slot = lock_metrics::mutex_lock(LockClass::ReadDriver, &self.lane.driver);
-        debug_assert!(
-            slot.live_cache.is_none(),
-            "a lane's cache is returned to an empty lending slot"
-        );
+        if slot.live_cache.is_some() {
+            // Unreachable: `ReadService::from_clients` builds the lane's one
+            // cache before it publishes the lane, and every later owner takes
+            // that cache from this slot, so two owners cannot coexist. A
+            // resident cache here means a second one was built. Dropping
+            // either can free a ring whose DMA is still in flight, and this
+            // runs while unwinding after a panic, so fail stop instead of
+            // overwriting the resident cache.
+            eprintln!("live read lane: second cache returned to the lending slot");
+            std::process::abort();
+        }
         slot.live_cache = Some(cache);
         drop(slot);
         self.lane.driver_changed.notify_one();
@@ -1704,7 +1702,6 @@ fn drive_live_reads(
         let worker_inbox = Arc::clone(&lane.inbox);
         let worker_state = state.clone();
         let worker_depth = Arc::clone(&worker_inbox.depth);
-        let worker_waker = Arc::clone(&worker_inbox.waker);
         let worker = thread::Builder::new()
             .name(format!("wal-live-read-{}", lane.index))
             .spawn(move || {
@@ -1713,7 +1710,6 @@ fn drive_live_reads(
                     lane,
                     lane_receiver,
                     worker_depth,
-                    worker_waker,
                     epoch,
                     max_requests,
                 );
@@ -2360,6 +2356,21 @@ impl ReadService {
                     inbox,
                 };
                 lane_inboxes.push((lane.clone(), lane_receiver));
+                // Startup owns the lending slot once, before any caller can
+                // reach the lane: it builds the cache's waker and returns the
+                // same cache. Running it here, instead of inside the lane
+                // worker, keeps the first inline probe from racing a startup
+                // turn for the token.
+                if let Err(error) = live_lane::start(&lane) {
+                    super::record_first_failure(
+                        &service.state.first_failure,
+                        None,
+                        None,
+                        "live_read_waker",
+                        &error,
+                    );
+                    return Err(transport_error(error));
+                }
                 lanes.push(lane);
             }
             // At most owners * (owner_flight_slots + 1) fixed reactor slots.
