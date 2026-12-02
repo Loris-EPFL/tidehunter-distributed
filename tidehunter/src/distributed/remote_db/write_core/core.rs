@@ -12,7 +12,7 @@ use super::inflight::InFlight;
 use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
-use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
+use crate::distributed::nvmeof::live_metrics::{LiveTimingStage, PublisherLockClass};
 use crate::key_shape::KeyShape;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
@@ -103,6 +103,46 @@ pub(in crate::distributed::remote_db) struct CoreStats {
     pub shutdown: ShutdownStats,
     pub database: LocalDbStats,
     pub pipeline: super::super::PipelineStats,
+}
+
+/// Gated observation of one readable wait: the interval until this caller's own
+/// batch published. The rest of the wait is an earlier unresolved prefix, the
+/// head-of-line component a stalled frame turns into a wave of slow callers.
+///
+/// The observation is one acquire load of the sequence's resolution word at
+/// entry and at each wake, so it adds no lock and no syscall to the wait, and it
+/// exists only while the leased put stage gate is armed.
+struct ReadableSplit {
+    sequence: u64,
+    started: std::time::Instant,
+    /// Wait until own publication in nanoseconds; `None` until observed.
+    own_ns: Option<u64>,
+}
+
+impl ReadableSplit {
+    fn new(sequence: u64, started: std::time::Instant) -> Self {
+        Self {
+            sequence,
+            started,
+            own_ns: None,
+        }
+    }
+
+    /// Observe the current resolution. The first observation of `Published`
+    /// fixes the own-publication interval; later wakes leave it alone.
+    fn observe(&mut self, sequencer: &Sequencer) {
+        if self.own_ns.is_none()
+            && sequencer.resolution(self.sequence) == Some(Resolution::Published)
+        {
+            self.own_ns = Some(super::super::elapsed(self.started));
+        }
+    }
+
+    /// The own-publication interval for a wait of `total`. A wait that ended
+    /// before the own batch published spent all of it on the own batch.
+    fn own_ns(&self, total: u64) -> u64 {
+        self.own_ns.unwrap_or(total)
+    }
 }
 
 /// Recovered, validated ownership transferred once at the end of open.
@@ -260,7 +300,7 @@ impl WriteCore {
             .live_metrics
             .as_ref()
             .and_then(|metrics| metrics.register().ok());
-        Arc::new(Self {
+        let core = Arc::new(Self {
             config: open.config,
             shape: open.shape,
             path: open.path,
@@ -299,7 +339,14 @@ impl WriteCore {
             in_flight,
             receipts,
             publisher: Mutex::new(open.publisher),
-        })
+        });
+        // The leased put stage sample budget follows the write profile: an open
+        // that arms the profile gets the stage split, and a zero limit leaves
+        // every stage timer disarmed (one relaxed load per check, no clock).
+        if let Some(metrics) = &core.live_metrics {
+            metrics.arm_write_stages(core.config.write_profile_limit as u64);
+        }
+        core
     }
 
     pub(in crate::distributed::remote_db) fn ensure_writable(&self) -> Result<(), LocalDbError> {
@@ -521,18 +568,42 @@ impl WriteCore {
         next: u64,
         deadline: std::time::Instant,
     ) -> Result<(), LocalDbError> {
+        self.wait_floor_covers_observed(next, deadline, None)
+    }
+
+    /// [`Self::wait_floor_covers`] with an optional sampled observation of when
+    /// the caller's own batch published. The observation is one acquire load of
+    /// the sequencer word at entry and at each wake, so a gate that is not armed
+    /// costs nothing here.
+    fn wait_floor_covers_observed(
+        &self,
+        next: u64,
+        deadline: std::time::Instant,
+        mut own: Option<&mut ReadableSplit>,
+    ) -> Result<(), LocalDbError> {
         let (mut publisher, mut charge) = self.publisher_lock_parking(PublisherLockClass::Other);
-        while publisher.published_next < next {
+        loop {
+            if let Some(own) = own.as_deref_mut() {
+                own.observe(&self.sequencer);
+            }
+            if publisher.published_next >= next {
+                return Ok(());
+            }
             self.ensure_healthy()?;
             if charge
                 .wait_until(&mut publisher, &self.floor_changed, deadline)
                 .timed_out()
                 && publisher.published_next < next
             {
+                // The deadline can pass after the own publication but before a
+                // prefix advance: keep the last observation so the split still
+                // names the interval that consumed the wait.
+                if let Some(own) = own.as_deref_mut() {
+                    own.observe(&self.sequencer);
+                }
                 return Err(LocalDbError::new("published prefix wait deadline expired"));
             }
         }
-        Ok(())
     }
 
     /// Returns `version` once a read can see it. Reads resolve at the published
@@ -551,6 +622,7 @@ impl WriteCore {
         &self,
         version: crate::distributed::types::BatchVersion,
         deadline: std::time::Instant,
+        staged: Option<&crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
     ) -> Result<crate::distributed::types::BatchVersion, LocalDbError> {
         if version.epoch != self.epoch {
             return Ok(version);
@@ -568,9 +640,24 @@ impl WriteCore {
             }
         }
         let started = std::time::Instant::now();
-        let result = self.wait_floor_covers(version.sequence + 1, deadline);
+        // The handle was resolved at write entry, so the split belongs to the
+        // same sampled put as the stage timers: no second gate read and no
+        // clock when the put was not sampled.
+        let mut split = staged.map(|_| ReadableSplit::new(version.sequence, started));
+        let result =
+            self.wait_floor_covers_observed(version.sequence + 1, deadline, split.as_mut());
+        let waited = super::super::elapsed(started);
         if let Some(counters) = &self.stall_counters {
-            counters.record_wait_readable(super::super::elapsed(started));
+            counters.record_wait_readable(waited);
+        }
+        if let (Some(counters), Some(split)) = (staged, split) {
+            let own = split.own_ns(waited);
+            counters.record_timing(LiveTimingStage::LeasedPutReadableOwn, own, 1);
+            counters.record_timing(
+                LiveTimingStage::LeasedPutReadablePrefix,
+                waited.saturating_sub(own),
+                1,
+            );
         }
         result
             .map(|()| version)

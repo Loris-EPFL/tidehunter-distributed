@@ -110,6 +110,41 @@ const ADOPTION_COALESCE_FRAMES: usize = crate::distributed::storage::ADOPTION_RO
 /// fences, closes and checkpoints adopt synchronously (`adopt_leased_sync`), so
 /// a lifecycle event never waits for this threshold.
 const ADOPTION_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
+/// Spin budget before the leased write worker parks on its completion wake.
+///
+/// One park-to-wake pair of the completed-frame eventfd costs 3.79 us at p50
+/// and 41 us at p90 on this class of host, and one poll plus one drain of that
+/// descriptor costs 0.2 us. A completion that lands inside the park cost is
+/// therefore cheaper to harvest by spinning. The budget equals that p50 cost,
+/// so a spin that finds nothing spends no more CPU than the park it avoids,
+/// and every slower completion still parks.
+const LEASED_WAIT_SPIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(4);
+/// Spin iterations between two clock reads of the spin budget. One
+/// `spin_loop` is a few nanoseconds on this class of host and one `Instant::now`
+/// is 12 ns, so this chunk keeps the clock below a tenth of the loop and the
+/// budget overshoot below 0.3 us.
+const LEASED_WAIT_SPIN_CHUNK: u32 = 64;
+/// One completion-wake poll slice on the acknowledgement path. The completion
+/// ring, not the wake descriptor, is ground truth: a CQE that posted without a
+/// readable wake is harvested by the ring re-check between two slices instead
+/// of at the end of the whole window.
+///
+/// One poll(2) costs 0.164 us and a park-to-wake pair costs 3.79 us at p50 and
+/// 41 us at p90 on this class of host, so a 50 us slice costs at most one extra
+/// syscall on a wait that a working wake ends anyway, and it bounds the
+/// no-wake reaction to about the p90 wake cost. `ppoll` carries the interval:
+/// `poll` cannot express a timeout below one millisecond.
+const LEASED_WAIT_POLL_SLICE: std::time::Duration = std::time::Duration::from_micros(50);
+/// Poll slices one wait call may spend. A hard cap, so an interrupted poll
+/// cannot extend the syscall count of one call.
+const LEASED_WAIT_POLLS: u64 = 20;
+/// Longest one wait call stays parked: the window the previous single poll
+/// covered. Returning to the caller at this cadence keeps queue merges,
+/// shutdown checks and newly admitted work on the same 1 ms progress step, so
+/// a stalled frame cannot hold the worker for a whole flight deadline. The
+/// caller repeats the wait until the flight deadline.
+const LEASED_WAIT_CLAMP: std::time::Duration =
+    std::time::Duration::from_micros(LEASED_WAIT_POLL_SLICE.as_micros() as u64 * LEASED_WAIT_POLLS);
 
 impl LiveClientConfig {
     /// Physical frame threshold selected from the F6b large/small-frame crossover.
@@ -337,6 +372,8 @@ struct LeasedFlight {
     completed: bool,
     durable_at_completion: bool,
     sample: Option<crate::distributed::write_timeline::LiveGroupSample>,
+    /// The frame carries a sampled put, so its completion is that put's stage.
+    sampled: bool,
     frame_len: usize,
 }
 
@@ -526,6 +563,18 @@ pub(super) struct LeasedWriter {
     drain_pause: Option<WriteDrainPause>,
     #[cfg(test)]
     flight_adoption_waits: u64,
+    /// Parks the registered wake ended with `POLLIN`. A test proves that a
+    /// real kernel wake ended the park, not the ring-wait fallback and not the
+    /// deadline clamp; those increment `leased_worker_waits` too.
+    #[cfg(test)]
+    wake_pollins: u32,
+    /// Skip the pre-park spin, so a test reaches the poll loop with a
+    /// completion already posted in the ring.
+    #[cfg(test)]
+    skip_wait_spin: bool,
+    /// Poll slice after which the wait signals its own registered wake.
+    #[cfg(test)]
+    signal_wake_after_polls: Option<u64>,
     #[cfg(test)]
     largest_close_profile: super::AdoptProfile,
     /// Discard the next prelease reply, as a session break loses it, and record
@@ -639,6 +688,14 @@ fn lost_controller(
         return lease.controller_lost();
     }
     false
+}
+
+/// Whether `poll` reported the leased worker's wake descriptor readable.
+///
+/// A timeout (`result` 0), an interrupt and an error event leave the eventfd
+/// counter empty, so only `POLLIN` justifies the drain read.
+fn leased_wake_readable(result: libc::c_int, revents: libc::c_short) -> bool {
+    result > 0 && revents & libc::POLLIN != 0
 }
 
 impl super::Client {
@@ -1703,7 +1760,7 @@ impl super::Client {
         owner: u32,
     ) -> Result<Vec<super::DurableBatch>, super::TcpError> {
         let LeasedSubmit::Submitted(id) =
-            self.submit_leased_group(epoch, batches, timeline, owner, true)?
+            self.submit_leased_group(epoch, batches, timeline, owner, true, false)?
         else {
             return Err(super::TcpError::new("test group unexpectedly deferred"));
         };
@@ -2102,12 +2159,16 @@ impl super::Client {
         if self.live_leased.flights.is_empty() {
             return Ok(());
         }
+        // The pre-harvest probe and the trailing probes take separate samples:
+        // a flight that expires during the harvest must fail this pass, before
+        // it advances the prefix or replies for another flight.
+        let now = Instant::now();
         if self
             .live_leased
             .flights
             .iter()
             .find(|flight| !flight.completed)
-            .is_some_and(|flight| Instant::now() >= flight.deadline)
+            .is_some_and(|flight| now >= flight.deadline)
         {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
@@ -2138,7 +2199,7 @@ impl super::Client {
         let before = writer
             .failed_accounting
             .as_ref()
-            .map_or_else(|| writer.io.stats(), |accounting| accounting.before.clone());
+            .map_or_else(|| writer.io.stats(), |accounting| accounting.before);
         self.live_leased.completions.clear();
         let progress = writer.io.progress_into(&mut self.live_leased.completions);
         if let Err(error) = progress {
@@ -2261,26 +2322,32 @@ impl super::Client {
                 ));
             }
             if let Some(counters) = &self.live_counters {
-                counters.record_timing(
-                    LiveTimingStage::LeasedWrite,
-                    completion
-                        .completed_at
-                        .saturating_duration_since(flight.submitted_at)
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64,
-                    1,
-                );
+                let elapsed = completion
+                    .completed_at
+                    .saturating_duration_since(flight.submitted_at)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
+                if flight.sampled {
+                    // The sampled put's own completion wait: the same span as
+                    // `leased_write`, but restricted to the sampled cohort.
+                    counters.record_timing(LiveTimingStage::LeasedPutCompletion, elapsed, 1);
+                }
             }
             flight.completed = true;
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_frame_completed");
         }
+        // One post-harvest sample serves the trailing flight and flush probes.
+        // Holding a flush past its deadline never releases a frame, because
+        // only a successful flush advances `flushed_through_seq`.
+        let harvested_at = Instant::now();
         if self
             .live_leased
             .flights
             .iter()
             .find(|flight| !flight.completed)
-            .is_some_and(|flight| Instant::now() >= flight.deadline)
+            .is_some_and(|flight| harvested_at >= flight.deadline)
         {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
@@ -2302,7 +2369,7 @@ impl super::Client {
         if self
             .live_leased
             .flush_in_flight
-            .is_some_and(|(_, _, deadline)| Instant::now() >= deadline)
+            .is_some_and(|(_, _, deadline)| harvested_at >= deadline)
         {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
@@ -2454,45 +2521,108 @@ impl super::Client {
         let Some(deadline) = deadline else {
             return Ok(());
         };
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .min(std::time::Duration::from_millis(1));
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        // One call covers at most the clamp window and never runs past the
+        // flight deadline; the caller repeats it until that deadline.
+        let window_end = deadline.min(now + LEASED_WAIT_CLAMP);
         let polled = self
             .live_config
             .as_ref()
             .is_some_and(|config| config.polled_writes);
-        if worker_wake
-            && self.live_leased.worker_wake_registered
-            && !polled
-            && let Some(fd) = self.live_leased.worker_wake
+        // An IOPOLL ring is already driven by short non-blocking enters, so the
+        // spin below would only repeat its work.
+        if !polled
+            && !remaining.is_zero()
+            && self.wait_spin_enabled()
+            && self.spin_leased_completion(remaining.min(LEASED_WAIT_SPIN_BUDGET))
         {
-            let mut descriptor = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: descriptor points to one valid pollfd; poll does not retain it.
-            let result = unsafe { libc::poll(&mut descriptor, 1, i32::from(!remaining.is_zero())) };
-            if result < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
+            if let Some(counters) = &self.live_counters {
+                counters.record_leased_worker_spin_hit();
+            }
+            return Ok(());
+        }
+        let park_fd = if !polled && worker_wake && self.live_leased.worker_wake_registered {
+            self.live_leased.worker_wake
+        } else {
+            None
+        };
+        if park_fd.is_some() {
+            // Only a parked wait needs the enter: it submits the queued frame
+            // and re-arms the wake that the poll below waits on.
+            self.submit_leased_requests();
+        }
+        if let Some(fd) = park_fd {
+            // The kernel re-arms the registered wake on the next enter, and a
+            // signal that does not arrive would cost the whole clamp. The ring
+            // is therefore checked between short slices: a CQE that posted
+            // without a readable wake ends the wait within one slice instead of
+            // at the end of the window. One call stays inside the clamp window
+            // (`LEASED_WAIT_CLAMP`) and spends at most `LEASED_WAIT_POLLS` poll
+            // syscalls; the caller repeats it until the flight deadline, so a
+            // completion without any wake is still harvested at that deadline.
+            let mut woke = false;
+            let mut polls = 0u64;
+            loop {
+                if self.leased_completion_ready() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= window_end || polls == LEASED_WAIT_POLLS {
+                    break;
+                }
+                let slice = window_end
+                    .saturating_duration_since(now)
+                    .min(LEASED_WAIT_POLL_SLICE);
+                let mut descriptor = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let timeout = libc::timespec {
+                    tv_sec: slice.as_secs() as libc::time_t,
+                    tv_nsec: slice.subsec_nanos() as libc::c_long,
+                };
+                // SAFETY: descriptor points to one valid pollfd and timeout to
+                // one valid timespec; ppoll retains neither.
+                let result = unsafe { libc::ppoll(&mut descriptor, 1, &timeout, std::ptr::null()) };
+                polls += 1;
+                if result < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     return Err(super::TcpError::component(error));
                 }
+                // A timeout or an interrupt leaves the counter empty: a read
+                // would pay a syscall for nothing, and the ring re-check above
+                // harvests whatever posted.
+                if leased_wake_readable(result, descriptor.revents) {
+                    #[cfg(test)]
+                    {
+                        self.live_leased.wake_pollins += 1;
+                    }
+                    let mut value = 0u64;
+                    // SAFETY: value is writable for eight bytes and fd stays owned by the worker.
+                    let result = unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) };
+                    if result < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) {
+                            return Err(super::TcpError::component(error));
+                        }
+                    }
+                    woke = true;
+                    break;
+                }
+                #[cfg(test)]
+                self.signal_wake_after_polls(polls);
             }
             if let Some(counters) = &self.live_counters {
-                counters.record_leased_worker_wait(result == 0);
-            }
-            let mut value = 0u64;
-            // SAFETY: value is writable for eight bytes and fd stays owned by the worker.
-            let result = unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) };
-            if result < 0 {
-                let error = std::io::Error::last_os_error();
-                if !matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
-                    return Err(super::TcpError::component(error));
-                }
+                counters.record_leased_worker_wait(!woke);
+                counters.record_leased_worker_wait_polls(polls);
             }
             return Ok(());
         }
@@ -2503,7 +2633,7 @@ impl super::Client {
         let waited = writer.io.wait(if polled {
             std::time::Duration::ZERO
         } else {
-            remaining
+            window_end.saturating_duration_since(Instant::now())
         });
         let completed = match waited {
             Ok(completed) => completed,
@@ -2519,6 +2649,76 @@ impl super::Client {
             counters.record_leased_worker_wait(!polled && !completed);
         }
         Ok(())
+    }
+
+    /// Enter the SQEs the submission path queued, without waiting for one.
+    ///
+    /// Submission queues an entry and leaves the enter to the next progress
+    /// pass. A park on the completion wake needs that entry in the kernel now:
+    /// a CQE cannot signal the wake before the entry exists.
+    ///
+    /// The enter also carries `GETEVENTS`, which clears the kernel's wake
+    /// latch. The kernel stops signalling a registered eventfd after one
+    /// signal until a `GETEVENTS` enter re-arms it, and a plain submit does
+    /// not, so a park without this step can wait for a signal that the kernel
+    /// will not send.
+    ///
+    /// A failed enter keeps the entry queued and records the queue's fatal
+    /// submission error, which the next progress pass reports as the write's
+    /// unknown outcome. This wait does not classify it, because its caller
+    /// fails the writer on an error.
+    fn submit_leased_requests(&mut self) {
+        let Some(writer) = self.live_writer.as_mut() else {
+            return;
+        };
+        let _ = writer.io.wait(std::time::Duration::ZERO);
+    }
+
+    /// Spin until a completion is posted or `budget` expires, without a syscall.
+    ///
+    /// The kernel writes a CQE into the shared completion ring without a call
+    /// from this thread, so the check is one acquire load of the ring tail.
+    /// This call never submits: it only decides whether a park is needed.
+    fn spin_leased_completion(&mut self, budget: std::time::Duration) -> bool {
+        let Some(writer) = self.live_writer.as_mut() else {
+            return false;
+        };
+        let started = Instant::now();
+        let mut spins = 0u32;
+        loop {
+            if writer.io.completion_ready() {
+                return true;
+            }
+            if spins == LEASED_WAIT_SPIN_CHUNK {
+                if started.elapsed() >= budget {
+                    return false;
+                }
+                spins = 0;
+            }
+            spins += 1;
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Whether the completion queue holds an entry to harvest. One acquire load
+    /// of the ring tail; the poll loop's ground truth between two slices.
+    fn leased_completion_ready(&mut self) -> bool {
+        self.live_writer
+            .as_mut()
+            .is_some_and(|writer| writer.io.completion_ready())
+    }
+
+    /// Whether the pre-park spin runs. A test skips it to reach the poll loop
+    /// with a completion already posted; production always spins.
+    fn wait_spin_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.live_leased.skip_wait_spin
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     pub(crate) fn write_leased_skip(&mut self) -> Result<(), super::TcpError> {
@@ -2559,6 +2759,7 @@ impl super::Client {
             completed: false,
             durable_at_completion,
             sample: None,
+            sampled: false,
             frame_len: 0,
         });
         self.drain_leased_flights(&mut Vec::new(), None)?;
@@ -2568,6 +2769,9 @@ impl super::Client {
         Ok(())
     }
 
+    /// `sampled` is the stage token of the put whose batch this group carries
+    /// (see `GroupCompletion::sampled`): the frame is that put's cohort, so its
+    /// encode, submit and completion are recorded only when it is set.
     pub(crate) fn submit_leased_group(
         &mut self,
         epoch: u64,
@@ -2575,8 +2779,10 @@ impl super::Client {
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
+        sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
-        let result = self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty);
+        let result =
+            self.submit_leased_group_inner(epoch, batches, timeline, owner, queue_empty, sampled);
         if result.is_err() {
             self.live_write_failed = true;
         }
@@ -2590,6 +2796,7 @@ impl super::Client {
         timeline: &crate::distributed::write_timeline::WriteTimeline,
         owner: u32,
         queue_empty: bool,
+        sampled: bool,
     ) -> Result<LeasedSubmit, super::TcpError> {
         use crate::distributed::group::LiveFrame;
         use crate::distributed::nvmeof::live_storage::extend_live_receipt_digest;
@@ -2605,7 +2812,10 @@ impl super::Client {
                 "leased batch epoch differs from stream",
             ));
         }
-        let build_started = timeline.enabled().then(Instant::now);
+        // The build, encode, submit and completion of this frame are the
+        // sampled put's stages when the token rode in with its batch: statistics
+        // only, never a data-path decision.
+        let build_started = (timeline.enabled() || sampled).then(Instant::now);
         // Keep ownership of immutable members, but encode only in the queue buffer.
         let group = LiveFrame::new(
             &self.shape,
@@ -2615,6 +2825,7 @@ impl super::Client {
         )
         .map_err(super::TcpError::component)?;
         let frame_len = group.len();
+        let build_ns = build_started.map(super::elapsed_ns);
         let build_completed = build_started.map(|_| Instant::now());
         let config = self
             .live_config
@@ -2652,6 +2863,12 @@ impl super::Client {
             }
             return Ok(LeasedSubmit::Deferred(group.into_batches()));
         }
+        // An accepted frame that carries a sampled put records that put's
+        // encode and submit once, at this frame's successful submission.
+        let frame_selected = sampled;
+        // The submit stage starts where the build ended; the encode of the
+        // bytes below is subtracted from it, so the two stages do not overlap.
+        let submit_started = frame_selected.then(|| build_completed.unwrap_or_else(Instant::now));
         // Deferred attempts do not consume timeline membership or group capacity.
         let sample =
             timeline.live_group(owner, group.batches().iter().map(|batch| batch.version()));
@@ -2806,14 +3023,22 @@ impl super::Client {
             .prefixes
             .push_back(prefix);
         timeline.live_group_event(sample, Stage::LiveIoStarted);
+        // The encode callback is the copy of the frame into the queue buffer,
+        // which is the put's actual byte work: time it only for a sampled frame.
+        let encode_ns = std::cell::Cell::new(0u64);
         let (id, deadline, submitted_at, durable_at_completion) = self.submit_leased_frame(
             offset,
             frame_len,
             queue_empty,
             |buffer| {
-                group
+                let started = frame_selected.then(Instant::now);
+                let encoded = group
                     .encode_into(buffer)
-                    .map_err(super::TcpError::component)
+                    .map_err(super::TcpError::component);
+                if let Some(started) = started {
+                    encode_ns.set(super::elapsed_ns(started));
+                }
+                encoded
             },
             sample.map(|sample| (timeline, sample)),
         )?;
@@ -2880,6 +3105,7 @@ impl super::Client {
             completed: false,
             durable_at_completion,
             sample,
+            sampled,
             frame_len,
         });
         if let Some(counters) = &self.live_counters {
@@ -2909,6 +3135,21 @@ impl super::Client {
             && let Some(current) = &mut self.live_leased.current
         {
             current.lease.extent.token[0] ^= 1;
+        }
+        if let (Some(started), Some(counters)) = (submit_started, self.live_counters.as_ref()) {
+            // Encode work is the group build plus the byte copy into the queue
+            // buffer; submit is everything after the build except that copy.
+            let encoded = encode_ns.get();
+            counters.record_timing(
+                LiveTimingStage::LeasedPutEncode,
+                build_ns.unwrap_or(0).saturating_add(encoded),
+                1,
+            );
+            counters.record_timing(
+                LiveTimingStage::LeasedPutSubmit,
+                super::elapsed_ns(started).saturating_sub(encoded),
+                1,
+            );
         }
         Ok(LeasedSubmit::Submitted(id))
     }
@@ -3240,3 +3481,9 @@ impl super::Client {
 
 #[cfg(test)]
 mod leased_rollover_tests;
+#[cfg(test)]
+mod leased_wait_bench_tests;
+#[cfg(test)]
+mod leased_wait_tests;
+#[cfg(test)]
+mod test_support;

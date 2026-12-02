@@ -17,6 +17,8 @@ pub(super) mod inflight;
 pub(super) mod owner_queue;
 pub(super) mod owner_sender;
 mod publisher;
+#[cfg(test)]
+mod put_stage_tests;
 pub(super) mod receipts;
 #[cfg(test)]
 mod resume_tests;

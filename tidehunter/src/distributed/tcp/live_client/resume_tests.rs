@@ -42,6 +42,7 @@ fn submit(client: &mut Client, fixture: &Fixture, sequence: u64) -> u64 {
             &WriteTimeline::default(),
             2,
             true,
+            false,
         )
         .expect("leased submission")
     {
@@ -544,6 +545,7 @@ fn new_incarnation_is_refused() {
         &WriteTimeline::default(),
         2,
         true,
+        false,
     );
     let error = match refused {
         Err(error) => error,
@@ -618,6 +620,7 @@ fn retention_backpressure_defers_instead_of_growing() {
             &WriteTimeline::default(),
             2,
             true,
+            false,
         )
         .expect("the deferred submission is not an error");
     let LeasedSubmit::Deferred(batches) = deferred else {
@@ -640,7 +643,7 @@ fn retention_backpressure_defers_instead_of_growing() {
         "adoption released the whole retained budget"
     );
     match client
-        .submit_leased_group(1, batches, &WriteTimeline::default(), 2, true)
+        .submit_leased_group(1, batches, &WriteTimeline::default(), 2, true, false)
         .expect("the deferred frame is admitted again")
     {
         LeasedSubmit::Submitted(_) => {}
@@ -663,6 +666,7 @@ fn lapsed_lease_refuses_before_a_resume_episode() {
         &WriteTimeline::default(),
         2,
         true,
+        false,
     );
     let error: TcpError = match result {
         Err(error) => error,
@@ -1093,6 +1097,7 @@ fn eio_resume_fails_stop_when_the_lease_lapses_mid_episode() {
         &WriteTimeline::default(),
         2,
         true,
+        false,
     ) {
         Err(error) => error,
         Ok(_) => panic!("a lapsed lease refuses the rewrite"),
@@ -1367,6 +1372,7 @@ fn poisoned_owner_is_refused_without_retry() {
         &WriteTimeline::default(),
         2,
         true,
+        false,
     );
     let error = match refused {
         Err(error) => error,
@@ -1455,6 +1461,7 @@ fn reaper_full_is_refused_without_a_retry() {
         &WriteTimeline::default(),
         2,
         true,
+        false,
     );
     let error = match refused {
         Err(error) => error,
@@ -1965,6 +1972,7 @@ fn closed_reply_with_a_different_adopted_end_fail_stops() {
         &WriteTimeline::default(),
         2,
         true,
+        false,
     ) {
         Err(error) => error,
         Ok(_) => panic!("a closed frontier the coordinator did not write is refused"),
@@ -2421,6 +2429,7 @@ fn lapsed_lease_stops_the_rewrite_between_frames() {
         &WriteTimeline::default(),
         2,
         true,
+        false,
     ) {
         Err(error) => error,
         Ok(_) => panic!("a lapsed lease refuses the resume"),

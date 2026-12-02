@@ -153,7 +153,7 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
         let (owner_sequence, _) = worker.queue.reserve(|| late.version().sequence);
         let queue = Arc::clone(&worker.queue);
         *route.action.lock() = Some(Box::new(move || {
-            queue.ready(owner_sequence, late.version().sequence, late);
+            queue.ready(owner_sequence, late.version().sequence, late, false);
         }));
         guard.leased_test_release_held();
         drop(guard);
@@ -269,9 +269,12 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
         })))
         .unwrap();
     let (second_owner, _) = worker.queue.reserve(|| second.version().sequence);
-    worker
-        .queue
-        .ready(second_owner, second.version().sequence, second.clone());
+    worker.queue.ready(
+        second_owner,
+        second.version().sequence,
+        second.clone(),
+        false,
+    );
     let (entered, parked) = mpsc::sync_channel(1);
     let sender = worker.sender.as_ref().unwrap();
     sender.observe_full_park(entered);
@@ -292,7 +295,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     // fills the bounded channel. READY must wake without a channel permit.
     worker
         .queue
-        .ready(first_owner, first.version().sequence, first.clone());
+        .ready(first_owner, first.version().sequence, first.clone(), false);
     assert!(matches!(
         sender.try_send(Command::QueueReady),
         Err(mpsc::TrySendError::Full(_))

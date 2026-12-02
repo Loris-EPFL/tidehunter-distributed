@@ -280,6 +280,11 @@ impl WriteCore {
             expected_connections: self.clients.len(),
             ..WriteProfileSnapshot::default()
         };
+        // The leased put stage timers share this sample budget: at most `limit`
+        // puts are timed, then they disarm. Every producer reads the same gate.
+        if let Some(metrics) = &self.live_metrics {
+            metrics.arm_write_stages(limit as u64);
+        }
         for worker in &self.clients {
             worker.arm_profile(limit)?;
         }
@@ -290,6 +295,11 @@ impl WriteCore {
         &self,
     ) -> Result<(), LocalDbError> {
         self.drain()?;
+        // The capture is complete: stop timing puts even if the budget is not
+        // spent, so no case pays for a stage timer it does not report.
+        if let Some(metrics) = &self.live_metrics {
+            metrics.arm_write_stages(0);
+        }
         if self.write_profile.lock().limit_per_connection == 0 {
             return Ok(());
         }

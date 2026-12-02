@@ -160,6 +160,9 @@ pub fn prepare_external_case(
             ready_file: node_root.join("ready"),
             stop_file: node_root.join("stop"),
             durability,
+            // The generated case leaves the process-wide request off; a caller
+            // that wants it sets the key in the launch document.
+            cpu_dma_latency: false,
             launch_nonce: String::new(),
         };
         fs::write(
@@ -206,6 +209,7 @@ pub fn prepare_external_case(
         read_lanes,
         max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
         pin_read_lanes: false,
+        cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
         write_profile_limit: 0,
@@ -243,6 +247,10 @@ struct NodeLaunch {
     r1_events: Option<tidehunter::distributed::r1_events::R1EventConfig>,
     #[serde(default)]
     durability: DurabilityConfig,
+    /// Hold a zero CPU DMA latency request for this process. Absent means off.
+    /// Enabling it fails startup if the device cannot be opened or written.
+    #[serde(default)]
+    cpu_dma_latency: bool,
     /// Fresh per start (the controller writes it); the owner echoes it in its receipt so a
     /// stale receipt is recognizable.
     #[serde(default)]
@@ -577,6 +585,12 @@ pub fn maybe_run_storage_node() -> Result<bool> {
     }
     let launch_bytes = fs::read(&file)?;
     let config: NodeLaunch = serde_yaml::from_slice(&launch_bytes)?;
+    // The request belongs to the process and is never released. An enabled
+    // request that cannot start fails startup instead of falling back to idle
+    // exit.
+    if config.cpu_dma_latency {
+        tidehunter::distributed::pm_qos::hold_process_request()?;
+    }
     let metrics = Metrics::new_in_enabled(&prometheus::Registry::new(), false);
     let partition = config.partition;
     let owner_events =

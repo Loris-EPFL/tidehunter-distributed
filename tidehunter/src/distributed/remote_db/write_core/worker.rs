@@ -394,12 +394,16 @@ impl ClientWorker {
                         continue;
                     }
                     if let Some((epoch, batches, members)) = deferred.take() {
+                        let sampled = members
+                            .iter()
+                            .any(|(_, _, completion)| completion.sampled());
                         match client.submit_leased_group(
                             epoch,
                             batches,
                             &write_timeline,
                             partition,
                             queued.is_empty(),
+                            sampled,
                         ) {
                             Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
                                 record_lease_reservations(
@@ -598,6 +602,11 @@ impl ClientWorker {
                                 }
                             }
                             let first = members[0].0;
+                            // The cohort token of every put in this frame rides
+                            // its group completion, so a merge cannot lose it.
+                            let sampled = members
+                                .iter()
+                                .any(|(_, _, completion)| completion.sampled());
                             // READY entries before the first ordered control.
                             let left = write_core::worker_group::ready_left(
                                 &worker_queue,
@@ -613,6 +622,7 @@ impl ClientWorker {
                                 &write_timeline,
                                 partition,
                                 queued.is_empty(),
+                                sampled,
                             ) {
                                 Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
                                     record_lease_reservations(
