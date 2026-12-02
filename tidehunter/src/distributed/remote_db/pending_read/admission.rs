@@ -3,8 +3,9 @@
 //!
 //! Design order: lock-free at a proven hot spot. The 2-owner campaign measured
 //! the global `retained` mutex and its per-completion `notify_all` as the
-//! thundering herd of the busy read path, so the pair of counters is reserved
-//! by compare-and-exchange and a caller parks only while the pair is
+//! thundering herd of the busy read path, so the request count and the byte
+//! charge share one packed word: one compare-and-exchange reserves both and
+//! one `fetch_sub` releases both. A caller parks only while the pair is
 //! exhausted.
 //!
 //! The global byte cap stays the hard cap of coordinator read memory. The
@@ -16,13 +17,14 @@
 //! global budget allows it.
 //!
 //! Invariants:
-//! 1. `requests` never exceeds its limit and `bytes` never exceeds its limit.
-//!    Both are reserved against the limit and released by the last owner of
-//!    one `Credit`. A release below zero is accounting drift and fails closed.
-//! 2. The sum of `owner_bytes` never exceeds `bytes`: an owner charge is taken
-//!    only after the global charge that it is part of, and released before it.
-//!    The sum may be smaller, because a reservation without an owner (the
-//!    caller-inline route) charges only the global pair.
+//! 1. The request field never exceeds its limit and the byte field never
+//!    exceeds its limit. Both are reserved together against both limits and
+//!    released together by the last owner of one `Credit`. A release below
+//!    zero is accounting drift and fails closed.
+//! 2. The sum of `owner_bytes` never exceeds the global byte field: an owner
+//!    charge is taken only after the global charge that it is part of, and
+//!    released before it. The sum may be smaller, because a reservation
+//!    without an owner (the caller-inline route) charges only the global pair.
 //! 3. An owner charge is admitted when its own share has room, or when that
 //!    owner holds nothing and the global charge succeeded. The second clause is
 //!    the progress rule: the global cap already bounds it, so it can never
@@ -32,16 +34,54 @@
 //!    store-then-load pattern on both sides (Dekker), so every one of those
 //!    four accesses is `SeqCst`: the two stores and two loads form one total
 //!    order, and at least one side observes the other. Weaker orderings let
-//!    both sides miss each other and strand a parked reader.
+//!    both sides miss each other and strand a parked reader. The generation
+//!    add is therefore unconditional; see `Admission::note_progress`.
 //! 5. A waiter parks only while its observed generation is current.
 //! 6. A poisoned or closed authority wakes every registered waiter.
 use super::*;
+
+#[cfg(test)]
+mod test_support;
 
 /// Bounded compare-and-exchange attempts for one reservation: the global pair
 /// and, when named, the owner's byte counter. A retry loses only a race with
 /// another reservation, so the bound keeps one call inside the caller's
 /// deadline. Exhausting it is backpressure, not failure.
 const MAX_RESERVE_ATTEMPTS: usize = 64;
+
+/// Width of one packed field: the request count in the low half of the word,
+/// the byte charge in the high half.
+///
+/// One compare-and-exchange reserves both fields and one `fetch_sub` releases
+/// both, so a read takes one read-modify-write on the global line instead of
+/// three. The width is safe under the configured limits:
+/// `max_pending_read_bytes` is at most 256 MiB, which is below 2^32, and a
+/// request count is bounded by the flight-slot budget that the same bytes pay
+/// for, also below 2^32. A caller that passes a wider limit is clamped to the
+/// field width, so neither packed field can overflow; a charge above the
+/// clamp is refused as global pressure, and no configured limit reaches it.
+const FIELD_BITS: u32 = 32;
+const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
+const FIELD_LIMIT: usize = FIELD_MASK as usize;
+
+/// One cache line of hot state.
+///
+/// The packed budget, the waiter count and the progress counter are each
+/// written by a different side of the park protocol. On one line, every
+/// completing read would invalidate the line a parked waiter reads, and every
+/// waiter registration would invalidate the line every producer writes. The
+/// engine does not depend on `crossbeam-utils`, so this is its two-line
+/// `CachePadded`: alignment 64 puts every wrapper on its own line.
+#[repr(align(64))]
+struct CacheLine<T>(T);
+
+impl<T> std::ops::Deref for CacheLine<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 
 /// The one global read memory and request budget, plus one byte counter per
 /// owner.
@@ -51,17 +91,20 @@ const MAX_RESERVE_ATTEMPTS: usize = 64;
 /// reservation that keeps one page wave from being split by others' retained
 /// bytes.
 pub(super) struct Admission {
-    requests: AtomicUsize,
-    bytes: AtomicUsize,
+    /// Reserved request count in the low 32 bits and byte charge in the high
+    /// 32 bits. One compare-and-exchange reserves the pair and one
+    /// `fetch_sub` releases it, so the two global limits share one
+    /// read-modify-write.
+    retained: CacheLine<AtomicU64>,
     /// Byte charge held per owner, indexed by the owner's node index. A
     /// reservation without an owner never touches these.
     owner_bytes: Box<[AtomicUsize]>,
     /// Registered waiters. A producer locks `park` and wakes only when this is
     /// nonzero.
-    waiters: AtomicUsize,
+    waiters: CacheLine<AtomicUsize>,
     /// Progress counter. Every reservation release, completion retirement and
     /// poison adds to it before it decides whether to wake.
-    generation: AtomicU64,
+    generation: CacheLine<AtomicU64>,
     /// Held only around a park and around a wake of registered waiters. This
     /// is the predicate lock of the park protocol, not an admission lock: a
     /// successful reservation takes only the counters.
@@ -85,14 +128,28 @@ pub(super) enum ReserveRefusal {
 impl Admission {
     pub(super) fn new(owners: usize) -> Self {
         Self {
-            requests: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
+            retained: CacheLine(AtomicU64::new(0)),
             owner_bytes: (0..owners.max(1)).map(|_| AtomicUsize::new(0)).collect(),
-            waiters: AtomicUsize::new(0),
-            generation: AtomicU64::new(0),
+            waiters: CacheLine(AtomicUsize::new(0)),
+            generation: CacheLine(AtomicU64::new(0)),
             park: Mutex::new(()),
             changed: parking_lot::Condvar::new(),
         }
+    }
+
+    /// One packed word from a request count and a byte charge.
+    fn packed(requests: usize, bytes: usize) -> u64 {
+        ((bytes as u64) << FIELD_BITS) | requests as u64
+    }
+
+    /// Request count of one packed word.
+    fn packed_requests(packed: u64) -> usize {
+        (packed & FIELD_MASK) as usize
+    }
+
+    /// Byte charge of one packed word.
+    fn packed_bytes(packed: u64) -> usize {
+        (packed >> FIELD_BITS) as usize
     }
 
     /// Reserve `requests` request credits and `bytes` bytes together, and
@@ -112,13 +169,17 @@ impl Admission {
         if requests > max_requests || bytes > max_bytes {
             return Err(ReserveRefusal::Global);
         }
-        // Reserve the global byte budget first. It is the larger shared limit,
-        // so a refused byte reservation holds no request credit to roll back.
-        // SeqCst: the test-only admission pause sets `admission_paused` and
-        // then reads both counters; one side of that handshake must observe
-        // the other, and only a total order over the flag and the counters
-        // gives that on every architecture.
-        if !cas_add(&self.bytes, bytes, max_bytes) {
+        // Clamp to the packed field width, so neither field can overflow even
+        // when a caller passes an unclamped limit.
+        let request_limit = max_requests.min(FIELD_LIMIT);
+        let byte_limit = max_bytes.min(FIELD_LIMIT);
+        if requests > request_limit || bytes > byte_limit {
+            return Err(ReserveRefusal::Global);
+        }
+        // One compare-and-exchange reserves both global limits. It is the
+        // larger shared step, so a refused reservation holds no owner charge
+        // to roll back.
+        if !self.reserve_pair(requests, bytes, request_limit, byte_limit) {
             return Err(ReserveRefusal::Global);
         }
         if let Some(owner) = owner {
@@ -127,42 +188,89 @@ impl Admission {
                 // index comes from the endpoint lookup. Refuse rather than
                 // index, because a panic here would take down a caller with
                 // live credits.
-                let _ = subtract(&self.bytes, bytes);
+                let _ = self.release_pair(requests, bytes);
                 return Err(ReserveRefusal::Global);
             };
             if !cas_add_owner(counter, bytes, max_bytes / self.owner_bytes.len()) {
                 // Return the global reservation without a wake. This request
                 // published no availability, so no waiter made progress.
-                let _ = subtract(&self.bytes, bytes);
+                let _ = self.release_pair(requests, bytes);
                 return Err(ReserveRefusal::Owner);
             }
         }
-        if !cas_add(&self.requests, requests, max_requests) {
-            if let Some(owner) = owner
-                && let Some(counter) = self.owner_bytes.get(owner)
-            {
-                let _ = subtract(counter, bytes);
-            }
-            let _ = subtract(&self.bytes, bytes);
-            return Err(ReserveRefusal::Global);
-        }
         Ok(())
+    }
+
+    /// Add a request count and a byte charge to the packed word in one bounded
+    /// compare-and-exchange loop.
+    ///
+    /// `SeqCst`: the test-only admission pause sets `admission_paused` and
+    /// then reads the word; one side of that handshake must observe the other,
+    /// and only a total order over the flag and the word gives that on every
+    /// architecture. The failure load is only a retry hint.
+    fn reserve_pair(
+        &self,
+        requests: usize,
+        bytes: usize,
+        request_limit: usize,
+        byte_limit: usize,
+    ) -> bool {
+        if requests == 0 && bytes == 0 {
+            return true;
+        }
+        let mut current = self.retained.load(Ordering::Relaxed);
+        for _ in 0..MAX_RESERVE_ATTEMPTS {
+            let Some(next_requests) = Self::packed_requests(current).checked_add(requests) else {
+                return false;
+            };
+            let Some(next_bytes) = Self::packed_bytes(current).checked_add(bytes) else {
+                return false;
+            };
+            if next_requests > request_limit || next_bytes > byte_limit {
+                return false;
+            }
+            match self.retained.compare_exchange_weak(
+                current,
+                Self::packed(next_requests, next_bytes),
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+        false
+    }
+
+    /// Release a request count and a byte charge from the packed word in one
+    /// `fetch_sub`. False means accounting drift: one field would have gone
+    /// below zero.
+    ///
+    /// A drift is detected from the word the subtraction replaced. The
+    /// underflowed remainder it leaves is never used again, because the
+    /// caller fails the authority closed.
+    fn release_pair(&self, requests: usize, bytes: usize) -> bool {
+        if requests == 0 && bytes == 0 {
+            return true;
+        }
+        // AcqRel: publish the release to readers that check for idle state.
+        let previous = self
+            .retained
+            .fetch_sub(Self::packed(requests, bytes), Ordering::AcqRel);
+        Self::packed_requests(previous) >= requests && Self::packed_bytes(previous) >= bytes
     }
 
     /// Subtract a released pair and its owner attribution. False means
     /// accounting drift: one counter would have gone below zero.
     fn subtract(&self, requests: usize, bytes: usize, owner: Option<usize>) -> bool {
-        // AcqRel: the release must be visible to `ensure_idle` and to the
-        // pause handshake that read the counters with Acquire.
         let owner_ok = match owner.and_then(|owner| self.owner_bytes.get(owner)) {
             // Release the owner charge before the global charge it is part of,
             // so the sum of owner charges never exceeds the global charge.
             Some(counter) => subtract(counter, bytes),
             None => true,
         };
-        let bytes_ok = subtract(&self.bytes, bytes);
-        let requests_ok = subtract(&self.requests, requests);
-        owner_ok && bytes_ok && requests_ok
+        let pair_ok = self.release_pair(requests, bytes);
+        owner_ok && pair_ok
     }
 
     /// Bytes charged to `owner` now. Acquire pairs with the release.
@@ -172,6 +280,16 @@ impl Admission {
             .map_or(0, |counter| counter.load(Ordering::Acquire))
     }
 
+    /// Request credits reserved now. Acquire pairs with the release.
+    fn retained_requests(&self) -> usize {
+        Self::packed_requests(self.retained.load(Ordering::Acquire))
+    }
+
+    /// Byte charges reserved now. Acquire pairs with the release.
+    fn retained_bytes(&self) -> usize {
+        Self::packed_bytes(self.retained.load(Ordering::Acquire))
+    }
+
     /// Publish admission progress and wake registered waiters.
     ///
     /// `SeqCst` on the store and the load is required: the waiter performs the
@@ -179,6 +297,13 @@ impl Admission {
     /// other. With `SeqCst` the generation add happens before the waiters read
     /// in one total order, so a waiter that registers after this read also
     /// observes the new generation.
+    ///
+    /// The add is not conditional on `waiters != 0`. A waiter registers after
+    /// its own reservation was refused, so a release that lands between that
+    /// refusal and the registration must still be visible through the
+    /// generation. Skipping the add because the waiters read saw zero would
+    /// hide it, and that reader would park until the next release. The add is
+    /// one read-modify-write on a line that only parked waiters read.
     fn note_progress(&self) -> bool {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if self.waiters.load(Ordering::SeqCst) == 0 {
@@ -289,28 +414,6 @@ impl Drop for Credit {
         }
         self.state.note_admission_progress();
     }
-}
-
-/// Add `amount` to `counter` when the result stays within `limit`.
-fn cas_add(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
-    if amount == 0 {
-        return true;
-    }
-    let mut current = counter.load(Ordering::Relaxed);
-    for _ in 0..MAX_RESERVE_ATTEMPTS {
-        let Some(next) = current.checked_add(amount) else {
-            return false;
-        };
-        if next > limit {
-            return false;
-        }
-        // SeqCst: see `try_reserve`; the failure load is only a retry hint.
-        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(actual) => current = actual,
-        }
-    }
-    false
 }
 
 /// Subtract `amount` from `counter`, refusing to go below zero.
@@ -430,12 +533,12 @@ impl State {
 
     /// Request credits reserved now. Acquire pairs with the release.
     pub(super) fn retained_requests(&self) -> usize {
-        self.admission.requests.load(Ordering::Acquire)
+        self.admission.retained_requests()
     }
 
     /// Byte charges reserved now. Acquire pairs with the release.
     pub(super) fn retained_bytes(&self) -> usize {
-        self.admission.bytes.load(Ordering::Acquire)
+        self.admission.retained_bytes()
     }
 
     /// Bytes charged to `owner` now. Acquire pairs with the release.
@@ -450,21 +553,6 @@ impl State {
         max_bytes / self.admission.owner_bytes.len()
     }
 
-    /// Both reserved counts with SeqCst loads, for the admission-pause
-    /// handshake only.
-    ///
-    /// The pauser sets `admission_paused` and then reads these counts, while
-    /// an admission reserves with SeqCst and rechecks the flag with SeqCst.
-    /// A total order over the flag and both counters is required, so Acquire
-    /// loads are not enough here.
-    #[cfg(test)]
-    pub(super) fn retained_counts_seqcst(&self) -> (usize, usize) {
-        (
-            self.admission.requests.load(Ordering::SeqCst),
-            self.admission.bytes.load(Ordering::SeqCst),
-        )
-    }
-
     /// Current admission progress counter.
     ///
     /// `SeqCst`: this load is the waiter's half of the progress handshake
@@ -472,12 +560,6 @@ impl State {
     /// producer's generation add and waiters load.
     pub(super) fn admission_generation(&self) -> u64 {
         self.admission.generation.load(Ordering::SeqCst)
-    }
-
-    /// Registered admission waiters (test observation only).
-    #[cfg(test)]
-    pub(super) fn admission_waiters(&self) -> usize {
-        self.admission.waiters.load(Ordering::Acquire)
     }
 
     /// Accounting drift fails closed: a reservation was released twice or the

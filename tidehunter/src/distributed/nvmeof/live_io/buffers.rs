@@ -68,7 +68,7 @@ impl LiveWriteBuffer<'_> {
             return Err(LiveIoError::Invalid("write must cover aligned whole frame"));
         }
         self.queue.submit(
-            self.queue.namespace.file.as_raw_fd(),
+            0,
             id,
             smallvec::smallvec![PlannedRead {
                 offset: start,

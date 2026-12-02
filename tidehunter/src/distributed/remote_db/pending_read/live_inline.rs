@@ -5,286 +5,13 @@ use crate::distributed::tcp::live_read::{
 };
 
 #[cfg(test)]
-pub(in crate::distributed::remote_db) struct BenchIdleLiveLane(mpsc::SyncSender<()>);
-
-#[cfg(test)]
-impl Drop for BenchIdleLiveLane {
-    fn drop(&mut self) {
-        let _ = self.0.try_send(());
-    }
-}
-
-#[cfg(test)]
-pub(in crate::distributed::remote_db) struct BenchHeldCompletion(Option<mpsc::SyncSender<()>>);
-
-#[cfg(test)]
-impl BenchHeldCompletion {
-    /// Let the held terminal completion publish. Every exit path releases it,
-    /// so a failing assertion cannot strand the lane worker.
-    pub(in crate::distributed::remote_db) fn release(mut self) {
-        if let Some(release) = self.0.take() {
-            let _ = release.try_send(());
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for BenchHeldCompletion {
-    fn drop(&mut self) {
-        if let Some(release) = self.0.take() {
-            let _ = release.try_send(());
-        }
-    }
-}
-
-#[cfg(test)]
-impl ReadService {
-    /// Hold the next terminal completion after its result is stored and before
-    /// its slot retires. Returns the notice it sends and the release handle.
-    pub(in crate::distributed::remote_db) fn bench_hold_completion(
-        &self,
-    ) -> (mpsc::Receiver<()>, BenchHeldCompletion) {
-        let (entered, held) = mpsc::sync_channel(1);
-        let (release, resume) = mpsc::sync_channel(1);
-        *self.state.completion_pause.lock() = Some((entered, resume));
-        (held, BenchHeldCompletion(Some(release)))
-    }
-
-    /// Park one lane's worker outside the driver lock before installing a
-    /// cached fixture grant. `lane` is the lane's global index
-    /// (`owner * read_lanes + lane`), so 0 is the first lane of the first
-    /// owner.
-    pub(in crate::distributed::remote_db) fn bench_park_live_lane(
-        &self,
-        lane: usize,
-    ) -> BenchIdleLiveLane {
-        let (entered, waiting) = mpsc::sync_channel(1);
-        let (release, resume) = mpsc::sync_channel(1);
-        let parked = BenchIdleLiveLane(release);
-        *self.state.reactor_pause[lane].lock() = Some((entered, resume));
-        waiting.recv_timeout(self.timeout).unwrap();
-        parked
-    }
-
-    /// Pause the next control turn of one lane after it publishes its hold.
-    /// Returns the notice it sends and the release handle.
-    pub(in crate::distributed::remote_db) fn bench_pause_control_turn(
-        &self,
-        node: usize,
-        lane: usize,
-    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-        let lanes = self.lanes[node].read();
-        lanes[lane].control_turn.pause()
-    }
-
-    /// Whether one lane has published a control turn (it is inside, or about
-    /// to take its driver for, a close, a drain or an eviction).
-    pub(in crate::distributed::remote_db) fn bench_control_turn_held(
-        &self,
-        node: usize,
-        lane: usize,
-    ) -> bool {
-        let lanes = self.lanes[node].read();
-        lanes[lane].control_turn.held()
-    }
-
-    pub(in crate::distributed::remote_db) fn bench_install_owner_local(
-        &self,
-        node: &crate::distributed::tcp::StorageNode,
-        position: VersionPosition,
-    ) {
-        let lanes = self.lanes[0].read();
-        let mut driver = lanes[0].driver.lock();
-        crate::distributed::tcp::live_read::tests::install_owner_local(
-            driver.live_cache.as_mut().unwrap(),
-            node,
-            position,
-        );
-    }
-
-    /// Register the fixture namespace of the permanent per-owner export that
-    /// serves `position`, so the lane's `open_permanent` connects the owner's
-    /// WAL file instead of a kernel controller. The lane must be parked so its
-    /// cache is in the driver.
-    pub(in crate::distributed::remote_db) fn bench_register_permanent_local(
-        &self,
-        node: usize,
-        position: VersionPosition,
-        path: &std::path::Path,
-    ) {
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[node];
-        let driver = lane.driver.lock();
-        assert!(
-            driver.live_cache.is_some(),
-            "the parked lane owns its cache"
-        );
-        let client = lane.client.lock();
-        crate::distributed::tcp::live_read::tests::register_permanent_local(
-            &client, &position, path,
-        );
-        drop(client);
-    }
-
-    /// Install the owner's local WAL grant for `position` with a pooled
-    /// controller lease and register its fixture namespace. The lane must be
-    /// parked so its cache is in the driver.
-    pub(in crate::distributed::remote_db) fn bench_install_owner_local_leased(
-        &self,
-        node: &crate::distributed::tcp::StorageNode,
-        position: VersionPosition,
-    ) -> bool {
-        self.bench_install_owner_local_leased_on(
-            node,
-            0,
-            position,
-            crate::distributed::tcp::live_read::tests::OWNER_LOCAL_PIN,
-        )
-    }
-
-    /// [`Self::bench_install_owner_local_leased`] on one lane of owner 0, with
-    /// an explicit owner pin token: the inventory keeps one pin per token, so
-    /// two lanes of one owner need two. The lane must be parked.
-    pub(in crate::distributed::remote_db) fn bench_install_owner_local_leased_on(
-        &self,
-        node: &crate::distributed::tcp::StorageNode,
-        lane: usize,
-        position: VersionPosition,
-        token: [u8; 16],
-    ) -> bool {
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[lane];
-        let mut driver = lane.driver.lock();
-        let client = lane.client.lock();
-        let cache = driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache");
-        crate::distributed::tcp::live_read::tests::install_owner_local_leased(
-            cache, &client, node, position, token,
-        )
-    }
-
-    /// Arm the next completion of the cached grant's inline queue as a short
-    /// read of a controller the probe reports gone. The lane must be parked.
-    pub(in crate::distributed::remote_db) fn bench_arm_inline_short_read_loss(
-        &self,
-        node: usize,
-        position: &VersionPosition,
-    ) -> bool {
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[node];
-        let mut driver = lane.driver.lock();
-        let cache = driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache");
-        crate::distributed::tcp::live_read::tests::arm_inline_short_read_loss(cache, position)
-    }
-
-    /// Arm the next grant this lane opens so its read completes short, with
-    /// `lost` as the controller probe's verdict.
-    pub(in crate::distributed::remote_db) fn bench_arm_short_read_after_open(
-        &self,
-        node: usize,
-        lost: bool,
-    ) {
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[node];
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache")
-            .arm_short_read_after_open(lost);
-    }
-
-    /// Hold the completion of the given inline request ids in the cached
-    /// grant's ring, so a test can observe an outstanding flight with no CQE
-    /// harvested. The lane must be parked so its cache is in the driver.
-    pub(in crate::distributed::remote_db) fn bench_hold_inline_completions(&self, ids: &[u64]) {
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[0];
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache")
-            .hold_inline_completions(ids);
-    }
-
-    /// The id the next inline submission of lane 0 takes.
-    pub(in crate::distributed::remote_db) fn bench_next_inline_id(&self) -> u64 {
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[0];
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache")
-            .next_inline_id()
-    }
-
-    /// Release completions held by `bench_hold_inline_completions` and wake
-    /// the lane, so a leader sleeping on the ring event observes the release.
-    /// A held completion was already retired in the kernel, so the release
-    /// itself makes no descriptor readable.
-    pub(in crate::distributed::remote_db) fn bench_release_inline_held(&self) {
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[0];
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache")
-            .release_inline_held();
-    }
-
-    /// Park the next inline waiter that claims the follower role, after the
-    /// driver lock is released. Returns (entered, resume). The epoch of the
-    /// role claim is taken before this point.
-    pub(in crate::distributed::remote_db) fn bench_pause_inline_follower(
-        &self,
-    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-        let (entered, parked) = mpsc::sync_channel(1);
-        let (resume, released) = mpsc::sync_channel(1);
-        *self.state.inline_follower_pause.lock() = Some((entered, released));
-        (parked, resume)
-    }
-
-    /// Override the follower wake slice of lane 0's cache.
-    pub(in crate::distributed::remote_db) fn bench_set_inline_wake_slice(&self, slice: Duration) {
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[0];
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache")
-            .set_inline_wake_slice(Some(slice));
-    }
-
-    /// Arm a submission barrier for the next inline flights of lane 0, so a
-    /// test can hold exactly `count` flights in flight at once. The lane must
-    /// be parked so its cache is in the driver.
-    pub(in crate::distributed::remote_db) fn bench_arm_inline_barrier(
-        &self,
-        count: usize,
-    ) -> std::sync::Arc<std::sync::Barrier> {
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(count));
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[0];
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache")
-            .set_inline_submit_barrier(Some(std::sync::Arc::clone(&barrier)));
-        barrier
-    }
-}
+mod test_support;
 
 impl ReadService {
+    /// Declines an inline read to the lane. Every admission refusal and every
+    /// lost-controller verdict takes this path, never the read's own line.
+    #[cold]
+    #[inline(never)]
     fn live_inline_fallback(
         &self,
         node: usize,
@@ -319,6 +46,13 @@ impl ReadService {
             return Err(LocalDbError::new(BYTE_BUDGET));
         }
         let fallback = |counter, reason| self.live_inline_fallback(node, counter, reason, trace);
+        // A decline after lane selection refunds the round-robin slot that
+        // selection claimed, so the lane route consumes that same slot.
+        let declined = |counter: fn(&ReadDiagnostics) -> &AtomicU64, reason| {
+            // Relaxed: round robin is only a fairness hint, not ownership.
+            self.next[node].fetch_sub(1, Ordering::Relaxed);
+            self.live_inline_fallback(node, counter, reason, trace)
+        };
         // A lane in a control turn can keep its driver for the controller
         // teardown bound. Decline before touching the owner registry when no
         // lane of this owner is free: a caller that waited there would hold a
@@ -382,8 +116,16 @@ impl ReadService {
                 return Err(LocalDbError::new("read reactor stopped"));
             };
             let lanes = lane_set.read();
+            // Claim the round-robin slot when a lane is selected, under the
+            // registry lock, so concurrent callers spread over the lanes. A
+            // read that declines after the claim refunds the slot (`declined`
+            // below) before the lane route consumes it: one slot per read.
+            // Two slots per declined read would make a sequential caller probe
+            // one lane inline while the worker opened its grant on the other,
+            // and the inline route would never find a ready grant
+            // (`fallback_grant` on every read).
             // Relaxed: round robin is only a fairness hint, not ownership.
-            let next = self.next[node].fetch_add(1, Ordering::Relaxed);
+            let next = self.next[node].load(Ordering::Relaxed);
             let limit = self.state.max_inline_reads_per_lane;
             let mut selected = None;
             for offset in 0..lanes.len() {
@@ -403,6 +145,8 @@ impl ReadService {
                 // AcqRel: publish inline ownership before the reservation is
                 // released at the end of the read.
                 lane.outstanding.fetch_add(1, Ordering::AcqRel);
+                // Relaxed, as above: the claim is a fairness hint.
+                self.next[node].fetch_add(1, Ordering::Relaxed);
                 selected = Some((lane.clone(), inline_count));
                 break;
             }
@@ -424,7 +168,7 @@ impl ReadService {
                 .state
                 .reserve(1, bytes, self.max_requests, self.max_bytes())
             else {
-                return fallback(
+                return declined(
                     |d| &d.live_inline_fallback_credit,
                     "live_inline_fallback_credit",
                 );
@@ -432,7 +176,7 @@ impl ReadService {
             // SeqCst: the reverse of the pause handshake; a reservation that
             // lands after the flag is set is refused and released on drop.
             if self.state.admission_paused.load(Ordering::SeqCst) {
-                return fallback(
+                return declined(
                     |d| &d.live_inline_fallback_paused,
                     "live_inline_fallback_paused",
                 );
@@ -446,20 +190,23 @@ impl ReadService {
         // selection above and this lock, and waiting for it here would hold
         // the owner's registry for its whole duration. Acquire, as before.
         if lane.control_turn.held() {
-            return fallback(
+            return declined(
                 |d| &d.live_inline_fallback_busy,
                 "live_inline_fallback_busy",
             );
         }
-        // Relaxed: operator counters; the value is the deepest concurrent
-        // inline occupancy this lane served.
+        let inline_count = inline_count as u64;
         for diagnostics in [
             &self.state.diagnostics,
             &self.state.owner_diagnostics[node].1,
         ] {
-            diagnostics
-                .live_inline_max_per_lane
-                .fetch_max(inline_count as u64, Ordering::Relaxed);
+            // Relaxed: an operator high-water mark. Read first, so the common
+            // case is a load, not a contended RMW on a shared line.
+            if diagnostics.live_inline_max_per_lane.load(Ordering::Relaxed) < inline_count {
+                diagnostics
+                    .live_inline_max_per_lane
+                    .fetch_max(inline_count, Ordering::Relaxed);
+            }
         }
         // Lane work and inline flights are exclusive, so only another inline
         // caller can hold the driver lock, and only across a short
@@ -467,7 +214,7 @@ impl ReadService {
         // counters and the transport timeout were captured at lane build.
         let mut driver = lane.driver.lock();
         let Some(cache) = driver.live_cache.as_mut() else {
-            return fallback(
+            return declined(
                 |d| &d.live_inline_fallback_busy,
                 "live_inline_fallback_busy",
             );
@@ -483,12 +230,12 @@ impl ReadService {
         // flight.
         let flight = Arc::new(ReadFlight {
             node,
-            positions: vec![*position],
+            positions: smallvec::smallvec![*position],
             slot,
             inline: true,
             completion: FlightCompletion::new(),
             // The cache owns the deadline; this mirror reports it to waiters.
-            io_deadline: Mutex::new(Some(io_deadline)),
+            io_deadline: IoDeadline::with(Some(io_deadline)),
             // Published only now: every earlier refusal refunded the
             // reservation silently, so it could not signal progress.
             _credit: admission.into_credit(),
@@ -509,26 +256,24 @@ impl ReadService {
                 drop(lane_credit);
                 drop(reservation);
                 return match error {
-                    InlineBeginError::Busy => fallback(
+                    InlineBeginError::Busy => declined(
                         |d| &d.live_inline_fallback_busy,
                         "live_inline_fallback_busy",
                     ),
-                    InlineBeginError::Grant => fallback(
+                    InlineBeginError::Grant => declined(
                         |d| &d.live_inline_fallback_grant,
                         "live_inline_fallback_grant",
                     ),
-                    InlineBeginError::Credit => fallback(
+                    InlineBeginError::Credit => declined(
                         |d| &d.live_inline_fallback_credit,
                         "live_inline_fallback_credit",
                     ),
                     InlineBeginError::Io(error)
                         if error.kind() == std::io::ErrorKind::ConnectionAborted =>
                     {
-                        self.live_inline_fallback(
-                            node,
+                        declined(
                             |d| &d.live_inline_fallback_grant,
                             "live_inline_fallback_controller_lost",
-                            trace,
                         )
                     }
                     InlineBeginError::Io(error) => {
@@ -560,27 +305,15 @@ impl ReadService {
         let result = self.wait_inline_flight(&lane, node, &handle, counters.as_ref(), trace);
         if let Some(started) = started {
             let ns = elapsed(started);
-            for diagnostics in [
-                &self.state.diagnostics,
-                &self.state.owner_diagnostics[node].1,
-            ] {
-                diagnostics.inline_complete(ns);
-                // Relaxed: live timing annotations are statistics, not handoff.
-                diagnostics.nvme_completed.fetch_add(1, Ordering::Relaxed);
-                diagnostics.nvme_flight_ns.fetch_add(ns, Ordering::Relaxed);
-                diagnostics
-                    .nvme_flight_count
-                    .fetch_add(1, Ordering::Relaxed);
-                diagnostics
-                    .nvme_flight_max_ns
-                    .fetch_max(ns, Ordering::Relaxed);
-                if result.is_err() {
-                    diagnostics.errors.fetch_add(1, Ordering::Relaxed);
-                    diagnostics
-                        .failed_owner_profile_not_applicable
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            let failed = result.is_err();
+            self.state.diagnostics.inline_flight_complete(
+                node * self.state.read_lanes + lane.index,
+                ns,
+                failed,
+            );
+            self.state.owner_diagnostics[node]
+                .1
+                .inline_flight_complete(lane.index, ns, failed);
         }
         #[cfg(test)]
         if let Some((entered, resume)) = self.state.inline_retirement_pause.lock().take() {
@@ -633,6 +366,9 @@ impl ReadService {
 
     /// Count one inline route and record its flight. An I/O attempt counts
     /// even when its submission deadline had already passed.
+    ///
+    /// The read already claimed its owner's round-robin slot at lane
+    /// selection; reaching this point keeps the claim.
     fn record_inline_route(
         &self,
         node: usize,
@@ -705,11 +441,25 @@ impl ReadService {
     ) -> Result<Vec<Bytes>, crate::distributed::tcp::TcpError> {
         let mut local_error = None;
         loop {
+            // Sample the wake epoch before the authority check. A poison or a
+            // stop publishes its state and then bumps this epoch, so either
+            // this check or the pre-wait check below observes the change. The
+            // leader registers as a poll sleeper between the two.
+            let observed = handle.flight.wake_epoch();
+            // Both are atomics: a leader woken by its own CQE leaves here
+            // without taking the driver lock that `finish_inline` takes next.
+            if handle.flight.is_done() {
+                break;
+            }
             if self.failed() || self.state.stopped.load(Ordering::Acquire) {
                 local_error = Some(crate::distributed::tcp::TcpError::with_kind(
                     std::io::ErrorKind::Other,
                     "read authority is poisoned or closed",
                 ));
+                break;
+            }
+            let now = Instant::now();
+            if now >= handle.deadline {
                 break;
             }
             let mut driver = lane.driver.lock();
@@ -725,16 +475,6 @@ impl ReadService {
                 std::thread::yield_now();
                 continue;
             };
-            // A wake that spent itself on the role or authority recheck must
-            // not leave the eventfd readable and spin this loop.
-            cache.drain_inline_waker();
-            if handle.flight.is_done() {
-                break;
-            }
-            let now = Instant::now();
-            if now >= handle.deadline {
-                break;
-            }
             match cache.claim_inline_leader(handle) {
                 InlineReapRole::Follower => {
                     // Relaxed: operator counter; the contention has no state
@@ -798,28 +538,49 @@ impl ReadService {
                     if now >= handle.deadline {
                         break;
                     }
+                    let polled = cache.inline_grant_polled(handle);
+                    let fd = if polled {
+                        None
+                    } else {
+                        cache.inline_grant_fd(handle)
+                    };
+                    let waker = cache.inline_waker_fd();
+                    // Computed for both branches: the polled pass ignores it,
+                    // and the bound is one minimum over the grant's flights.
                     let bound = cache.inline_wait_bound(handle, now);
-                    if cache.inline_grant_polled(handle) {
-                        // A polled ring has no completion eventfd. Spin in
-                        // this loop: each iteration reacquires the driver for
-                        // one non-blocking progress call, so another inline
-                        // caller can submit or reap between attempts instead
-                        // of waiting behind a 10 ms in-lock spin.
-                        drop(driver);
+                    drop(driver);
+                    if polled {
+                        // A polled ring has no completion eventfd. Its reaping
+                        // pass already entered the kernel with
+                        // `GETEVENTS, min_complete=0`, which polls the device
+                        // once and returns. Do not ask that enter to wait:
+                        // the kernel routes an IOPOLL enter to
+                        // `io_iopoll_check(ctx, min_complete)` and ignores the
+                        // `EXT_ARG` timeout, so a stuck operation would hold
+                        // this leader past its deadline. The next pass
+                        // re-checks the deadline and the authority state.
                         std::hint::spin_loop();
                     } else {
-                        let Some(fd) = cache.inline_grant_fd(handle) else {
+                        let Some(fd) = fd else {
                             local_error = Some(crate::distributed::tcp::TcpError::with_kind(
                                 std::io::ErrorKind::Other,
                                 "inline live grant disappeared",
                             ));
                             break;
                         };
-                        let waker = cache.inline_waker_fd();
-                        drop(driver);
-                        if let Err(error) =
-                            crate::distributed::tcp::live_read::inline_wait_ready(fd, waker, bound)
-                        {
+                        // Register before the final epoch and result check, so
+                        // a wake that misses the count is still seen by the
+                        // check. `wake` writes the eventfd only for a
+                        // registered sleeper.
+                        handle.flight.begin_poll_wait();
+                        if handle.flight.is_done() || handle.flight.wake_epoch() != observed {
+                            handle.flight.end_poll_wait();
+                            continue;
+                        }
+                        let waited =
+                            crate::distributed::tcp::live_read::inline_wait_ready(fd, waker, bound);
+                        handle.flight.end_poll_wait();
+                        if let Err(error) = waited {
                             local_error = Some(error);
                             break;
                         }

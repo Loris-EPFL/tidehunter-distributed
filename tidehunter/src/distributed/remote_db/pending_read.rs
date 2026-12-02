@@ -73,11 +73,85 @@ struct FlightRegistry {
     entries: Box<[Option<FlightIndexEntry>]>,
     free: Vec<usize>,
     next_slot: usize,
-    hasher: std::collections::hash_map::RandomState,
+    hasher: PositionHashBuilder,
     /// Test-only: members coalesced through the hash index instead of the
     /// scan, so a test can prove which side of the threshold ran.
     #[cfg(test)]
     indexed_coalesced: usize,
+}
+
+/// Builder of the deterministic position hash.
+///
+/// The index keys are engine-derived positions, never caller text, so a
+/// random seed buys no collision resistance: `RandomState` costs one OS
+/// entropy source per owner at open and SipHash on every member of the
+/// admission path. The builder is stateless, so every registry hashes the same
+/// position to the same bucket.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PositionHashBuilder;
+
+/// Deterministic multiplicative hash of a position and its owner.
+///
+/// Each written word is rotate-xor-multiplied into the state: the rotation
+/// moves the low bits of a small field (an operation index, a node) into the
+/// high bits that the bucket mask keeps, and the Fibonacci multiply spreads
+/// the rest. One multiply per field, no table and no seed.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PositionHasher(u64);
+
+impl PositionHasher {
+    /// 2^64 divided by the golden ratio.
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::MIX);
+    }
+}
+
+impl std::hash::Hasher for PositionHasher {
+    fn finish(&self) -> u64 {
+        // The bucket index keeps the low bits, and a multiply leaves them
+        // weakly mixed: fold the well-mixed high half down before the index
+        // takes them. One shift and one exclusive-or.
+        self.0 ^ (self.0 >> 32)
+    }
+
+    /// Byte fallback for a key this index never uses. It stays deterministic
+    /// and consistent with the word writes.
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            self.mix(u64::from_le_bytes(word));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.mix(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.mix(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.mix(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.mix(value as u64);
+    }
+}
+
+impl std::hash::BuildHasher for PositionHashBuilder {
+    type Hasher = PositionHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        PositionHasher::default()
+    }
 }
 
 impl FlightRegistry {
@@ -98,7 +172,7 @@ impl FlightRegistry {
             entries: std::iter::repeat_with(|| None).take(capacity).collect(),
             free: (0..capacity).rev().collect(),
             next_slot: 0,
-            hasher: std::collections::hash_map::RandomState::new(),
+            hasher: PositionHashBuilder,
             #[cfg(test)]
             indexed_coalesced: 0,
         }
@@ -334,6 +408,11 @@ pub(crate) struct ReadBatch {
     pub(crate) reads: VecDeque<(Vec<usize>, ReadRequest)>,
     groups: VecDeque<(usize, VecDeque<PlannedMember>)>,
     signal: Option<Arc<BatchSignal>>,
+    /// Reused wave scratch: the positions and plans of the wave being
+    /// admitted. A page of several waves then allocates them once, not once
+    /// per wave.
+    wave_positions: Vec<VersionPosition>,
+    wave_plans: SmallVec<[MemberPlan; 32]>,
     /// One absolute deadline for every wave and admission retry of this call.
     deadline: Instant,
 }
@@ -381,6 +460,8 @@ impl ReadBatch {
             reads: VecDeque::new(),
             signal: None,
             groups: planned,
+            wave_positions: Vec::new(),
+            wave_plans: SmallVec::new(),
             deadline,
         })
     }
@@ -419,9 +500,18 @@ impl ReadBatch {
         trace: Option<&ReadTraceCallGuard>,
         offset: usize,
     ) -> Result<(), LocalDbError> {
+        let Self {
+            groups,
+            reads,
+            signal,
+            wave_positions,
+            wave_plans,
+            deadline,
+            ..
+        } = self;
         let mut skipped = 0;
-        while skipped < self.groups.len() {
-            let (node, group) = self.groups.front_mut().expect("nonempty groups");
+        while skipped < groups.len() {
+            let (node, group) = groups.front_mut().expect("nonempty groups");
             // The owner's remaining share, or the whole global remainder when
             // it retains nothing. A snapshot only: `submit_until_planned`
             // reserves the real pair and may still refuse this wave.
@@ -437,40 +527,44 @@ impl ReadBatch {
                 count += 1;
             }
             if count == 0 {
-                self.groups.rotate_left(1);
+                groups.rotate_left(1);
                 skipped += 1;
                 continue;
             }
             // Other callers can reserve credits after the snapshot above.
             // Retain every source slot until this request is actually admitted.
+            // The positions and plans reuse this batch's scratch: only the
+            // slot list outlives the wave.
             let mut slots = Vec::with_capacity(count);
-            let mut positions = Vec::with_capacity(count);
-            let mut plans = SmallVec::<[MemberPlan; 32]>::new();
+            wave_positions.clear();
+            wave_plans.clear();
             for member in group.iter().take(count) {
                 slots.push(member.slot);
-                positions.push(member.position);
-                plans.push(member.plan);
+                wave_positions.push(member.position);
+                wave_plans.push(member.plan);
             }
             let child = trace.and_then(|trace| {
                 trace.child(*node, slots.iter().map(|slot| slot + offset).collect())
             });
             let mut request = match service.submit_until_planned(
                 *node,
-                &positions,
+                wave_positions.as_slice(),
                 0,
                 false,
                 ReadContext {
                     trace: child.clone(),
                 },
-                Some(PlannedMembers { members: &plans }),
-                self.deadline,
+                Some(PlannedMembers {
+                    members: wave_plans.as_slice(),
+                }),
+                *deadline,
             ) {
                 Ok(request) => request,
                 Err(error) if admission_error(&error) => {
                     if let Some(trace) = &child {
                         trace.event("admission_backpressured");
                     }
-                    self.groups.rotate_left(1);
+                    groups.rotate_left(1);
                     skipped += 1;
                     continue;
                 }
@@ -481,9 +575,7 @@ impl ReadBatch {
                     return Err(error);
                 }
             };
-            let signal = self
-                .signal
-                .get_or_insert_with(|| Arc::new(BatchSignal::new()));
+            let signal = signal.get_or_insert_with(|| Arc::new(BatchSignal::new()));
             request.subscribe(signal);
             drop(group.drain(..count));
             skipped = 0;
@@ -493,9 +585,9 @@ impl ReadBatch {
                 .diagnostics
                 .batch_waves
                 .fetch_add(1, Ordering::Relaxed);
-            self.reads.push_back((slots, request));
+            reads.push_back((slots, request));
             if group.is_empty() {
-                self.groups.pop_front();
+                groups.pop_front();
             }
         }
         Ok(())
@@ -672,6 +764,12 @@ impl FlightSignal {
             }
         }
     }
+    /// Wait for retirement until `deadline`; false means the deadline expired.
+    ///
+    /// Retirement publishes `ready` only while holding `wait_lock`, so the
+    /// re-check under that lock is the no-lost-wake point: a completion
+    /// published before the lock is taken is seen, and one published after
+    /// blocks the retirer on the same lock and wakes this wait instead.
     fn wait_until(&self, deadline: Instant) -> bool {
         let mut wait_lock = self.wait_lock.lock();
         while !self.is_ready() {
@@ -734,6 +832,8 @@ struct State {
     live_inline_reads: bool,
     /// Inline flights one lane admits at the same time.
     max_inline_reads_per_lane: usize,
+    /// Read lanes per owner, the stride of the global completion shards.
+    read_lanes: usize,
     pin_read_lanes: bool,
     /// Drain commands accepted by live workers and not yet completed.
     live_drains: AtomicUsize,
@@ -775,6 +875,9 @@ struct State {
     completion_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     #[cfg(test)]
     reactor_pause: Box<[ReactorPause]>,
+    /// Per-lane entries into the idle lane wait; see `test_support`.
+    #[cfg(test)]
+    idle_wait_enters: test_support::IdleWaitEnters,
 }
 
 impl State {
@@ -1004,6 +1107,10 @@ enum ReadCommand {
 
 enum LiveLaneCommand {
     Request(Request),
+    /// Interrupt an idle worker so it observes the authority state again.
+    /// `stop_actor` sends one per lane, so a stop never waits for the worker's
+    /// grant-release timeout. It carries no request.
+    Wake,
     #[cfg(test)]
     Drain(mpsc::SyncSender<Result<(), String>>),
     EvictRetirement(Arc<RetirementEviction>),
@@ -1018,10 +1125,12 @@ struct RetirementEviction {
 
 impl Request {
     /// Publish the deadline of outstanding device I/O, or `None` when parked.
+    /// Only a change reaches the flight: every member of one submission
+    /// publishes the same value once.
     fn set_io_deadline(&mut self, deadline: Option<Instant>) {
         if self.io_deadline != deadline {
             self.io_deadline = deadline;
-            *self.flight.io_deadline.lock() = deadline;
+            self.flight.io_deadline.store(deadline);
         }
     }
 
@@ -1030,13 +1139,16 @@ impl Request {
     fn publish_completion(self, result: ReadCompletion) -> usize {
         if self.sampled {
             let duration = self.submitted.map(elapsed);
-            self._credit
-                .state
-                .diagnostics
-                .nvme_complete(duration, result.is_err());
-            self._credit.state.owner_diagnostics[self.flight.node]
+            let state = &self._credit.state;
+            let failed = result.is_err();
+            state.diagnostics.nvme_complete(
+                self.flight.node * state.read_lanes + self.lane,
+                duration,
+                failed,
+            );
+            state.owner_diagnostics[self.flight.node]
                 .1
-                .nvme_complete(duration, result.is_err());
+                .nvme_complete(self.lane, duration, failed);
         }
         if let Some(trace) = &self.trace {
             trace.event(if result.is_err() {
@@ -1097,7 +1209,9 @@ impl Request {
 /// same position joins one flight and one owner read.
 struct ReadFlight {
     node: usize,
-    positions: Vec<VersionPosition>,
+    /// One position for a point read, several for a coalesced wave. Inline, so
+    /// the common one-member flight allocates nothing for its positions.
+    positions: SmallVec<[VersionPosition; 1]>,
     slot: usize,
     /// Set for a flight the caller runs on its own borrowed lane. Lane work
     /// must never coalesce onto one: the inline route answers a verified
@@ -1108,13 +1222,66 @@ struct ReadFlight {
     /// Deadline of the outstanding transport I/O, set by the transport at
     /// submission; `None` before submission. Waiting callers time out only
     /// against it, never against time spent queued.
-    io_deadline: Mutex<Option<Instant>>,
+    io_deadline: IoDeadline,
     // Keep retained-result credit while any caller can consume the flight.
     _credit: Arc<Credit>,
 }
 impl ReadFlight {
     fn io_deadline(&self) -> Option<Instant> {
-        *self.io_deadline.lock()
+        self.io_deadline.load()
+    }
+}
+
+/// The transport deadline of a flight's outstanding I/O, published by the
+/// transport when it submits and read by waiters without a lock.
+///
+/// `Instant` cannot be stored atomically, so the cell keeps monotonic
+/// nanoseconds since a process anchor; [`NO_IO_DEADLINE`] means "not submitted
+/// yet". The value is a wake bound, never data: a stale read only makes a
+/// waiter recheck on its own next wake (bounded by the request's recheck
+/// interval), and every caller also checks its own absolute deadline, which
+/// this cell cannot extend. `Relaxed` is therefore sufficient for both sides;
+/// ordering the submission path through this hint would buy nothing.
+struct IoDeadline(AtomicU64);
+
+/// Marker for "no transport I/O is outstanding".
+const NO_IO_DEADLINE: u64 = u64::MAX;
+
+/// Monotonic anchor for [`IoDeadline`]. A deadline is stored as its distance
+/// from this instant, so the cell cannot wrap with the wall clock, and a
+/// deadline that predates the anchor saturates to it: still in the past for
+/// every later `Instant::now`.
+static IO_DEADLINE_ANCHOR: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+impl IoDeadline {
+    /// No transport I/O submitted yet.
+    fn new() -> Self {
+        Self(AtomicU64::new(NO_IO_DEADLINE))
+    }
+    fn with(deadline: Option<Instant>) -> Self {
+        let cell = Self::new();
+        cell.store(deadline);
+        cell
+    }
+    fn store(&self, deadline: Option<Instant>) {
+        self.0.store(
+            deadline.map_or(NO_IO_DEADLINE, |at| {
+                let ticks = at.saturating_duration_since(*IO_DEADLINE_ANCHOR).as_nanos();
+                u64::try_from(ticks)
+                    .unwrap_or(NO_IO_DEADLINE - 1)
+                    .min(NO_IO_DEADLINE - 1)
+            }),
+            // Relaxed: a wake bound with no data dependency; see `IoDeadline`.
+            Ordering::Relaxed,
+        );
+    }
+    fn load(&self) -> Option<Instant> {
+        // Relaxed: a stale read only defers a deadline recheck to the next
+        // wake, which the caller's own deadline already bounds.
+        match self.0.load(Ordering::Relaxed) {
+            NO_IO_DEADLINE => None,
+            ticks => Some(*IO_DEADLINE_ANCHOR + Duration::from_nanos(ticks)),
+        }
     }
 }
 
@@ -1148,6 +1315,105 @@ struct Lane {
     /// driver; shared with the lane's cache so an inline leader publishes its
     /// eviction too.
     control_turn: ControlTurn,
+    /// This lane worker's bounded inbox. A caller offers a request here
+    /// directly, so the owner reactor is not in the admission path; the
+    /// reactor receives only what this inbox refused.
+    inbox: Arc<LaneInbox>,
+}
+/// One lane worker's bounded inbox, shared by the caller's direct offer and
+/// the owner reactor.
+///
+/// Owner: the lane worker (`live_lane::run`). Capacity: the owner's flight
+/// slot count; every queued entry holds the flight, request and lane credits
+/// of its read, so the count bounds the queue. Full-queue policy: `offer`
+/// returns the request to its producer, which sends it to the owner reactor;
+/// the reactor parks it and retries until the lane takes it, so no producer
+/// blocks. Shutdown: the worker sets `live_lane::LANE_CLOSED` in `depth`
+/// before its final drain; from then on `offer` fails each request here
+/// instead of sending it.
+///
+/// Order: one caller has at most one request outstanding, so its own order
+/// cannot change, and concurrent callers were never ordered by the reactor.
+/// The one order that does change is across callers while an inbox is full: a
+/// request the reactor parked can be overtaken by a later direct offer that
+/// finds the freed slot first. No result depends on it, because each request
+/// carries its own flight, deadline and result.
+struct LaneInbox {
+    sender: mpsc::SyncSender<LiveLaneCommand>,
+    /// Requests offered and not yet taken in by the worker, plus
+    /// `live_lane::LANE_CLOSED`. See `LiveLane` for the accounting bounds.
+    depth: Arc<AtomicUsize>,
+    waker: live_lane::LaneWaker,
+}
+impl LaneInbox {
+    /// Hand `request` to the lane without blocking. Returns the request when
+    /// the inbox is full; returns nothing when the lane took it or failed it
+    /// here (closed worker). An exiting worker completes every request it
+    /// took, so its producer always observes a terminal result.
+    fn offer(&self, request: Request, state: &State, node: usize) -> Option<Request> {
+        // Count before sending so the worker's decrement cannot underflow.
+        // Relaxed: the count and the worker's close are read-modify-writes of
+        // one atomic, so their modification order alone decides who completes
+        // a racing request (see `live_lane::LANE_CLOSED`); the channel
+        // publishes the request itself.
+        let previous = self.depth.fetch_add(1, Ordering::Relaxed);
+        if previous & live_lane::LANE_CLOSED != 0 {
+            // The worker is exiting and takes nothing more: fail it here.
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+            request.complete_nvme(Err(LocalDbError::new("read authority is poisoned")));
+            return None;
+        }
+        let depth = previous + 1;
+        match self.sender.try_send(LiveLaneCommand::Request(request)) {
+            Ok(()) => {
+                // Interrupt a worker sleeping on its CQ so it admits this at once.
+                if let Some(waker) = self.waker.get()
+                    && let Err(error) = waker.wake()
+                {
+                    // A lost wake could strand this request behind a sleeping
+                    // worker: fail closed instead of waiting for its timeout.
+                    super::record_first_failure(
+                        &state.first_failure,
+                        None,
+                        None,
+                        "live_lane_wake",
+                        &error,
+                    );
+                    state.poison();
+                }
+                state
+                    .diagnostics
+                    .live_lane_depth_max
+                    .fetch_max(depth as u64, Ordering::Relaxed);
+                state.owner_diagnostics[node]
+                    .1
+                    .live_lane_depth_max
+                    .fetch_max(depth as u64, Ordering::Relaxed);
+                None
+            }
+            Err(mpsc::TrySendError::Full(LiveLaneCommand::Request(request))) => {
+                self.depth.fetch_sub(1, Ordering::Relaxed);
+                state
+                    .diagnostics
+                    .live_lane_full
+                    .fetch_add(1, Ordering::Relaxed);
+                state.owner_diagnostics[node]
+                    .1
+                    .live_lane_full
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(request)
+            }
+            Err(mpsc::TrySendError::Disconnected(LiveLaneCommand::Request(request))) => {
+                self.depth.fetch_sub(1, Ordering::Relaxed);
+                request.complete_nvme(Err(LocalDbError::new("live read worker stopped")));
+                None
+            }
+            // `offer` sends only `Request`. The stop `Wake`, the test-only
+            // `Drain` and the reactor's own `EvictRetirement` never pass
+            // through it.
+            Err(_) => None,
+        }
+    }
 }
 // Live processing takes `driver` before `client`. Callers try both locks;
 // the live endpoint actor uses neither, so one inline I/O cannot stall it.
@@ -1183,95 +1449,33 @@ fn pin_live_read_lane(placement: Option<ReadLanePlacement>, lane: usize) {
 fn drive_live_reads(
     state: Arc<State>,
     receiver: mpsc::Receiver<ReadCommand>,
-    lanes: Vec<Lane>,
+    // Each lane with its inbox receiver. The inbox sender lives in `Lane`,
+    // so callers offer into the lane without this reactor.
+    lanes: Vec<(Lane, mpsc::Receiver<LiveLaneCommand>)>,
     node: usize,
     base: usize,
     epoch: u64,
     max_requests: usize,
 ) {
-    /// A lane's inbox as seen by the actor. `pending` holds requests the full
-    /// inbox did not accept; it is bounded by `max_requests` because every
-    /// request holds a global flight credit. The inbox channel itself holds
-    /// at most `max_requests` entries.
+    /// One lane as seen by the reactor: the inbox the caller offers into
+    /// directly, plus the requests that inbox refused, oldest first.
     ///
-    /// `depth` counts requests offered and not yet taken in by the worker.
-    /// It is a diagnostic upper bound on inbox occupancy, not the occupancy.
-    /// The actor counts before `try_send` and the worker uncounts after its
-    /// receive, so a recorded depth may include the request the worker has
-    /// received but not yet uncounted, and the request it receives between
-    /// the actor's count and its send. The recorded maximum can therefore
-    /// exceed `max_requests` by up to two while the worker is receiving.
-    /// An exiting worker sets `live_lane::LANE_CLOSED` in `depth`; from then
-    /// on the actor fails each request itself instead of sending it.
+    /// `pending` holds requests the full inbox did not accept; it is bounded
+    /// by `max_requests` because every request holds a global flight credit.
+    ///
+    /// `depth` (in the inbox) counts requests offered and not yet taken in by
+    /// the worker. It is a diagnostic upper bound on inbox occupancy, not the
+    /// occupancy. A producer counts before `try_send` and the worker uncounts
+    /// after its receive, so a recorded depth may include the request the
+    /// worker has received but not yet uncounted, and the request it receives
+    /// between the producer's count and its send. The recorded maximum can
+    /// therefore exceed `max_requests` by up to two while the worker is
+    /// receiving. An exiting worker sets `live_lane::LANE_CLOSED` in `depth`;
+    /// from then on a producer fails each request itself instead of sending
+    /// it.
     struct LiveLane {
-        sender: mpsc::SyncSender<LiveLaneCommand>,
-        depth: Arc<AtomicUsize>,
-        waker: live_lane::LaneWaker,
+        inbox: Arc<LaneInbox>,
         pending: VecDeque<(Instant, Request)>,
-    }
-    /// Hand `request` to the lane without blocking; false if the inbox is full.
-    fn offer(lane: &mut LiveLane, request: Request, state: &State, node: usize) -> Option<Request> {
-        // Count before sending so the worker's decrement cannot underflow.
-        // Relaxed: the count and the worker's close are read-modify-writes of
-        // one atomic, so their modification order alone decides who completes
-        // a racing request (see `live_lane::LANE_CLOSED`); the channel
-        // publishes the request itself.
-        let previous = lane.depth.fetch_add(1, Ordering::Relaxed);
-        if previous & live_lane::LANE_CLOSED != 0 {
-            // The worker is exiting and takes nothing more: fail it here.
-            lane.depth.fetch_sub(1, Ordering::Relaxed);
-            request.complete_nvme(Err(LocalDbError::new("read authority is poisoned")));
-            return None;
-        }
-        let depth = previous + 1;
-        match lane.sender.try_send(LiveLaneCommand::Request(request)) {
-            Ok(()) => {
-                // Interrupt a worker sleeping on its CQ so it admits this at once.
-                if let Some(waker) = lane.waker.get()
-                    && let Err(error) = waker.wake()
-                {
-                    // A lost wake could strand this request behind a sleeping
-                    // worker: fail closed instead of waiting for its timeout.
-                    super::record_first_failure(
-                        &state.first_failure,
-                        None,
-                        None,
-                        "live_lane_wake",
-                        &error,
-                    );
-                    state.poison();
-                }
-                state
-                    .diagnostics
-                    .live_lane_depth_max
-                    .fetch_max(depth as u64, Ordering::Relaxed);
-                state.owner_diagnostics[node]
-                    .1
-                    .live_lane_depth_max
-                    .fetch_max(depth as u64, Ordering::Relaxed);
-                None
-            }
-            Err(mpsc::TrySendError::Full(LiveLaneCommand::Request(request))) => {
-                lane.depth.fetch_sub(1, Ordering::Relaxed);
-                state
-                    .diagnostics
-                    .live_lane_full
-                    .fetch_add(1, Ordering::Relaxed);
-                state.owner_diagnostics[node]
-                    .1
-                    .live_lane_full
-                    .fetch_add(1, Ordering::Relaxed);
-                Some(request)
-            }
-            Err(mpsc::TrySendError::Disconnected(LiveLaneCommand::Request(request))) => {
-                lane.depth.fetch_sub(1, Ordering::Relaxed);
-                request.complete_nvme(Err(LocalDbError::new("live read worker stopped")));
-                None
-            }
-            // `offer` sends only `Request`. The test-only `Drain` and the
-            // actor's own `EvictRetirement` never pass through it.
-            Err(_) => None,
-        }
     }
     /// Move pending requests into their inboxes, oldest first, until one is full.
     fn flush(lanes: &mut [LiveLane], state: &State, node: usize) {
@@ -1279,7 +1483,7 @@ fn drive_live_reads(
             while let Some((queued, request)) = lane.pending.pop_front() {
                 // Time queued here is not I/O time: the lane worker starts
                 // the I/O deadline when it submits the request's I/O.
-                match offer(lane, request, state, node) {
+                match lane.inbox.offer(request, state, node) {
                     None => {
                         let waited = elapsed(queued);
                         state
@@ -1302,13 +1506,13 @@ fn drive_live_reads(
     let _poison = PoisonOnPanic(&state);
     let mut inboxes = Vec::with_capacity(lanes.len());
     let mut workers = Vec::with_capacity(lanes.len());
-    for lane in lanes {
-        let (sender, lane_receiver) = mpsc::sync_channel::<LiveLaneCommand>(max_requests);
-        let depth = Arc::new(AtomicUsize::new(0));
-        let waker = live_lane::LaneWaker::default();
+    for (lane, lane_receiver) in lanes {
+        // The inbox exists before this thread starts, so a caller can offer
+        // into it without the reactor.
+        let worker_inbox = Arc::clone(&lane.inbox);
         let worker_state = state.clone();
-        let worker_depth = depth.clone();
-        let worker_waker = waker.clone();
+        let worker_depth = Arc::clone(&worker_inbox.depth);
+        let worker_waker = Arc::clone(&worker_inbox.waker);
         let worker = thread::Builder::new()
             .name(format!("wal-live-read-{}", lane.index))
             .spawn(move || {
@@ -1322,21 +1526,16 @@ fn drive_live_reads(
                     max_requests,
                 );
             });
+        // Keep the inbox in its lane position whether or not a worker runs:
+        // the reactor addresses lanes by index, and a lane whose receiver is
+        // gone fails its own offers as disconnected.
+        inboxes.push(LiveLane {
+            inbox: worker_inbox,
+            pending: VecDeque::new(),
+        });
         match worker {
-            Ok(worker) => {
-                inboxes.push(LiveLane {
-                    sender,
-                    depth,
-                    waker,
-                    pending: VecDeque::new(),
-                });
-                workers.push(worker);
-            }
-            Err(_) => {
-                state.poison();
-                drop(sender);
-                break;
-            }
+            Ok(worker) => workers.push(worker),
+            Err(_) => state.poison(),
         }
     }
     let mut disconnected = false;
@@ -1392,7 +1591,7 @@ fn drive_live_reads(
                 };
                 // Keep lane FIFO: never pass requests already waiting.
                 if lane.pending.is_empty() {
-                    if let Some(request) = offer(lane, request, &state, node) {
+                    if let Some(request) = lane.inbox.offer(request, &state, node) {
                         lane.pending.push_back((Instant::now(), request));
                     }
                 } else {
@@ -1405,6 +1604,7 @@ fn drive_live_reads(
                     // Release: publish the drain before the worker can receive it.
                     state.live_drains.fetch_add(1, Ordering::Release);
                     if lane
+                        .inbox
                         .sender
                         .try_send(LiveLaneCommand::Drain(reply.clone()))
                         .is_err()
@@ -1418,6 +1618,7 @@ fn drive_live_reads(
             ReadCommand::EvictRetirement(request) => {
                 for lane in &inboxes {
                     if lane
+                        .inbox
                         .sender
                         .try_send(LiveLaneCommand::EvictRetirement(Arc::clone(&request)))
                         .is_err()
@@ -1425,7 +1626,7 @@ fn drive_live_reads(
                         let _ = request.reply.try_send(false);
                         continue;
                     }
-                    if let Some(waker) = lane.waker.get()
+                    if let Some(waker) = lane.inbox.waker.get()
                         && waker.wake().is_err()
                     {
                         let _ = request.reply.try_send(false);
@@ -1444,15 +1645,18 @@ fn drive_live_reads(
 
 /// One owner's reactor submission handle.
 ///
-/// Callers of other owners never lock it, and a cleared handle is a stale
-/// service: a submission fails with the same error as before a reactor existed.
+/// The read path does not use it: a caller offers straight into its lane's
+/// inbox. Only control work (a lane drain or a retirement eviction) and the
+/// fallback for a full lane inbox clone a sender here, so the lock is never on
+/// the per-read path. A cleared handle is a stale service: a submission fails
+/// with the same error as before a reactor existed.
 struct ReactorHandle(Mutex<Option<mpsc::SyncSender<ReadCommand>>>);
 impl ReactorHandle {
     fn new(sender: mpsc::SyncSender<ReadCommand>) -> Self {
         Self(Mutex::new(Some(sender)))
     }
     /// Clone this owner's sender. The clone keeps the channel open after the
-    /// lock is dropped, so the hot path holds no handle lock across the send.
+    /// lock is dropped, so a sender holds no handle lock across the send.
     fn sender(&self) -> Option<mpsc::SyncSender<ReadCommand>> {
         self.0.lock().clone()
     }
@@ -1709,6 +1913,14 @@ impl ReadService {
         })
     }
 
+    /// True while the finite read profile still selects reads.
+    ///
+    /// One relaxed load and no read-modify-write: a spent sample disarms every
+    /// per-read timer that gates on it.
+    pub(crate) fn profile_timing(&self) -> bool {
+        self.state.diagnostics.timing()
+    }
+
     /// Backpressure error that records why admission was refused.
     fn backpressure(&self, cause: &AtomicU64) -> LocalDbError {
         cause.fetch_add(1, Ordering::Relaxed);
@@ -1841,6 +2053,7 @@ impl ReadService {
             pin_read_lanes: config.pin_read_lanes,
             live_inline_reads: config.live_nvme.inline_reads,
             max_inline_reads_per_lane: config.max_inline_reads_per_lane,
+            read_lanes,
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
@@ -1857,12 +2070,14 @@ impl ReadService {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             live_read_submissions: AtomicU64::new(0),
-            diagnostics: ReadDiagnostics::default(),
+            // One completion shard per owner lane: the global set covers every
+            // lane of every owner, an owner's set covers that owner's lanes.
+            diagnostics: ReadDiagnostics::with_lanes(owners * read_lanes),
             trace: Arc::new(ReadTrace::default()),
             owner_diagnostics: config
                 .endpoints
                 .iter()
-                .map(|endpoint| (endpoint.partition, ReadDiagnostics::default()))
+                .map(|endpoint| (endpoint.partition, ReadDiagnostics::with_lanes(read_lanes)))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             flights: (0..owners)
@@ -1897,6 +2112,8 @@ impl ReadService {
                 .map(|_| Mutex::new(None))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            #[cfg(test)]
+            idle_wait_enters: test_support::IdleWaitEnters::new(owners * read_lanes),
         });
         let mut service = Self {
             state,
@@ -1922,6 +2139,7 @@ impl ReadService {
         for node in 0..owners {
             let base = node * read_lanes;
             let mut lanes = Vec::with_capacity(read_lanes);
+            let mut lane_inboxes = Vec::with_capacity(read_lanes);
             for _ in 0..read_lanes {
                 let client = clients.next().expect("sized client list");
                 recovery_stats.add_connection(client.connect_profile());
@@ -1938,6 +2156,16 @@ impl ReadService {
                     node,
                     live_cache: Some(live_cache),
                 }));
+                // The lane's bounded inbox exists before its worker, so a
+                // caller offers into the lane directly and the owner reactor
+                // is left out of the admission path.
+                let (sender, lane_receiver) =
+                    mpsc::sync_channel::<LiveLaneCommand>(owner_flight_slots);
+                let inbox = Arc::new(LaneInbox {
+                    sender,
+                    depth: Arc::new(AtomicUsize::new(0)),
+                    waker: live_lane::LaneWaker::default(),
+                });
                 let lane = Lane {
                     index,
                     client,
@@ -1945,22 +2173,23 @@ impl ReadService {
                     scheduling,
                     driver,
                     control_turn,
+                    inbox,
                 };
+                lane_inboxes.push((lane.clone(), lane_receiver));
                 lanes.push(lane);
             }
-            // At most owners * (owner_flight_slots + 1) fixed channel slots.
+            // At most owners * (owner_flight_slots + 1) fixed reactor slots.
             // The global request credit bounds aggregate occupancy; one owner
             // can use only its own share of the fixed slots.
             let (sender, receiver) = mpsc::sync_channel(owner_flight_slots + 1);
             let state = service.state.clone();
-            let worker_lanes = lanes.clone();
             let thread = thread::Builder::new()
                 .name(format!("wal-read-reactor-{node}"))
                 .spawn(move || {
                     drive_live_reads(
                         state,
                         receiver,
-                        worker_lanes,
+                        lane_inboxes,
                         node,
                         base,
                         epoch,
@@ -2186,6 +2415,16 @@ impl ReadService {
         self.state.notify_batches();
         self.state.wake_inline_flights();
         self.notify_admission();
+        // A lane keeps its inbox sender alive (the worker holds its lane), so
+        // its channel never disconnects. One wake per lane makes an idle
+        // worker recheck `stopped` at once instead of after its grant-release
+        // timeout. A full inbox means the worker has queued work and will see
+        // `stopped` at its next loop; no wake is needed or lost.
+        for lanes in &self.lanes {
+            for lane in lanes.read().iter() {
+                let _ = lane.inbox.sender.try_send(LiveLaneCommand::Wake);
+            }
+        }
         for reactor in &self.reactors {
             reactor.clear();
         }
@@ -2394,9 +2633,9 @@ impl ReadService {
         // admission; it is not retained past the wave, because the pending byte
         // budget reserves only fixed metadata at open and the per-member charge
         // already counts three hash buckets per member.
-        let mut dedupe: Option<HashMap<VersionPosition, usize>> = (positions.len()
-            > FlightRegistry::SMALL_REQUEST_MEMBERS)
-            .then(|| HashMap::with_capacity_and_hasher(positions.len(), flights.hasher.clone()));
+        let mut dedupe: Option<HashMap<VersionPosition, usize, PositionHashBuilder>> =
+            (positions.len() > FlightRegistry::SMALL_REQUEST_MEMBERS)
+                .then(|| HashMap::with_capacity_and_hasher(positions.len(), flights.hasher));
         for position in positions {
             if let Some((flight, slot)) = flights.find_lane(node, position) {
                 if let Some(trace) = &trace {
@@ -2552,11 +2791,11 @@ impl ReadService {
             self.state.flight_ready[slot].begin();
             let flight = Arc::new(ReadFlight {
                 node,
-                positions: missing.clone(),
+                positions: SmallVec::from_slice(&missing),
                 slot,
                 inline: false,
                 completion: FlightCompletion::new(),
-                io_deadline: Mutex::new(None),
+                io_deadline: IoDeadline::new(),
                 _credit: credit.clone(),
             });
             flights.insert(&flight);
@@ -2572,26 +2811,28 @@ impl ReadService {
                 _credit: credit.clone(),
                 _lane_credit: lane.credit,
             };
-            let Some(sender) = self.reactors.get(node).and_then(ReactorHandle::sender) else {
-                drop(request);
-                self.state.retire_flight_and_notify(slot);
-                return Err(LocalDbError::new("read reactor stopped"));
+            // The caller offers straight into this lane's bounded inbox, so
+            // the owner reactor is not in the admission path: one channel and
+            // one park-to-wake per read. Only an inbox that is full falls back
+            // to the reactor, which parks the request and retries until the
+            // lane takes it. Neither path blocks.
+            let sent = match lane.lane.inbox.offer(request, &self.state, node) {
+                None => Ok(()),
+                Some(request) => {
+                    let Some(sender) = self.reactors.get(node).and_then(ReactorHandle::sender)
+                    else {
+                        drop(request);
+                        self.state.retire_flight_and_notify(slot);
+                        return Err(LocalDbError::new("read reactor stopped"));
+                    };
+                    sender.try_send(ReadCommand::Request(request))
+                }
             };
-            let sent = sender.try_send(ReadCommand::Request(request));
             if let Err(error) = sent {
                 if sampled {
                     self.state
                         .diagnostics
-                        .completed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.state
-                        .diagnostics
-                        .actor_completed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.state
-                        .diagnostics
-                        .errors
-                        .fetch_add(1, Ordering::Relaxed);
+                        .admission_failed(node * self.state.read_lanes + lane.lane.index);
                 }
                 let (error, disconnected) = match error {
                     mpsc::TrySendError::Full(request) => {
@@ -2655,6 +2896,12 @@ mod concurrent;
 #[cfg(test)]
 mod admission_tests;
 #[cfg(test)]
+mod flight_wait_tests;
+#[cfg(test)]
+mod lane_offer_tests;
+#[cfg(test)]
 mod lane_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;

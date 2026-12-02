@@ -19,7 +19,7 @@ impl State {
     /// A state with `owners` registries of `slots_per_owner` flight slots and
     /// no lanes or reactors. Only admission, registry and signal behaviour
     /// uses it.
-    fn for_test(owners: usize, slots_per_owner: usize) -> Arc<Self> {
+    pub(super) fn for_test(owners: usize, slots_per_owner: usize) -> Arc<Self> {
         let owners = owners.max(1);
         let slots_per_owner = slots_per_owner.max(1);
         Arc::new(Self {
@@ -28,6 +28,7 @@ impl State {
             live_inline_reads: false,
             max_inline_reads_per_lane:
                 crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+            read_lanes: 1,
             pin_read_lanes: false,
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
@@ -44,10 +45,10 @@ impl State {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             live_read_submissions: AtomicU64::new(0),
-            diagnostics: ReadDiagnostics::default(),
+            diagnostics: ReadDiagnostics::with_lanes(owners),
             trace: Arc::new(ReadTrace::default()),
             owner_diagnostics: (0..owners)
-                .map(|owner| (owner as u32, ReadDiagnostics::default()))
+                .map(|owner| (owner as u32, ReadDiagnostics::with_lanes(1)))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             flights: (0..owners)
@@ -75,11 +76,12 @@ impl State {
                 .map(|_| Mutex::new(None))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            idle_wait_enters: super::test_support::IdleWaitEnters::new(owners),
         })
     }
 }
 
-fn position(partition: u32, offset: u64) -> VersionPosition {
+pub(super) fn position(partition: u32, offset: u64) -> VersionPosition {
     VersionPosition {
         batch: BatchVersion {
             epoch: 1,
@@ -342,7 +344,7 @@ fn poison_wakes_every_waiter() {
     );
 }
 
-fn flight_for(
+pub(super) fn flight_for(
     state: &Arc<State>,
     node: usize,
     slot: usize,
@@ -354,11 +356,11 @@ fn flight_for(
         .into_credit();
     Arc::new(ReadFlight {
         node,
-        positions,
+        positions: SmallVec::from_vec(positions),
         slot,
         inline: false,
         completion: FlightCompletion::new(),
-        io_deadline: Mutex::new(None),
+        io_deadline: IoDeadline::new(),
         _credit: credit,
     })
 }
@@ -713,4 +715,154 @@ fn two_owners_never_exceed_the_cap_or_their_share() {
         (0, 0),
         "every concurrent credit released its owner charge"
     );
+}
+
+/// A release that lands between a reader's refused reservation and its
+/// registration is not lost.
+///
+/// This is the interleaving that forbids skipping the generation add when no
+/// waiter is registered: the producer's waiters load runs before the
+/// registration, so only the unconditional add can make its release visible.
+/// The reader performs the same three steps in the same order: observe, be
+/// refused, then register and re-read.
+#[test]
+fn a_release_before_registration_is_not_lost() {
+    const MAX_REQUESTS: usize = 1;
+    const MAX_BYTES: usize = 4096;
+    // A short deadline turns a lost wake-up into a fast failure, not a hang.
+    const FAILURE_BOUND: Duration = Duration::from_secs(2);
+    let state = State::for_test(1, 8);
+    let held = state
+        .reserve(MAX_REQUESTS, MAX_BYTES, MAX_REQUESTS, MAX_BYTES)
+        .expect("the first read holds the whole budget")
+        .into_credit();
+    let observed = state.admission_generation();
+    assert!(
+        state
+            .reserve(MAX_REQUESTS, MAX_BYTES, MAX_REQUESTS, MAX_BYTES)
+            .is_none(),
+        "the second read is refused while the first holds the budget"
+    );
+    // The release runs before the reader registers, as it does when the
+    // producer's waiters load runs between the refusal and the registration.
+    drop(held);
+    state
+        .wait_admission(observed, Some(Instant::now() + FAILURE_BOUND))
+        .expect("the release after the observed generation ends the wait");
+    assert_eq!(
+        state.admission_waiters(),
+        0,
+        "the reader leaves the wait unregistered"
+    );
+    assert_eq!(state.retained_bytes(), 0, "the release returned every byte");
+}
+
+/// The packed word keeps both limits: a full request budget refuses a
+/// reservation that would fit the bytes, and the byte budget refuses one that
+/// would fit the count.
+#[test]
+fn each_packed_field_refuses_on_its_own() {
+    let state = State::for_test(1, 8);
+    let requests = state
+        .reserve(2, 0, 2, 1 << 20)
+        .expect("two request credits fit");
+    assert!(
+        state.reserve(1, 0, 2, 1 << 20).is_none(),
+        "the count limit refuses a third credit while bytes are free"
+    );
+    assert_eq!(
+        state.retained_requests(),
+        2,
+        "the refused reservation holds no request credit"
+    );
+    assert_eq!(state.retained_bytes(), 0);
+    drop(requests);
+    assert_eq!(state.retained_requests(), 0, "every credit is released");
+
+    let bytes = state
+        .reserve(0, 4096, 2, 4096)
+        .expect("one charge fits the byte limit");
+    assert!(
+        state.reserve(0, 1, 2, 4096).is_none(),
+        "the byte limit refuses one more byte while the count is free"
+    );
+    drop(bytes);
+    assert_eq!(
+        (state.retained_requests(), state.retained_bytes()),
+        (0, 0),
+        "both fields return to zero"
+    );
+}
+
+/// A charge wider than one packed field is refused, never truncated into the
+/// other field.
+#[test]
+fn a_charge_wider_than_the_packed_field_is_refused() {
+    let state = State::for_test(1, 8);
+    let field = u32::MAX as usize;
+    let wide = state
+        .reserve(1, field, usize::MAX, usize::MAX)
+        .expect("a field-wide byte charge fits exactly");
+    assert_eq!(state.retained_bytes(), field);
+    drop(wide);
+    assert!(
+        state
+            .reserve(1, field + 1, usize::MAX, usize::MAX)
+            .is_none(),
+        "one byte above the field is refused"
+    );
+    assert!(
+        state
+            .reserve(field + 1, 0, usize::MAX, usize::MAX)
+            .is_none(),
+        "one request above the field is refused"
+    );
+    assert_eq!(
+        (state.retained_requests(), state.retained_bytes()),
+        (0, 0),
+        "a refused charge leaves both fields untouched"
+    );
+}
+
+/// The position index hashes deterministically and spreads, and every
+/// inserted position resolves through its bucket chain.
+#[test]
+fn the_position_index_hashes_deterministically_and_spreads() {
+    let first = FlightRegistry::new(0, 256, 256);
+    let second = FlightRegistry::new(0, 256, 256);
+    let mut used = std::collections::HashSet::new();
+    for offset in 0..256u64 {
+        let position = position(3, offset * 8);
+        let bucket = first.bucket(3, &position);
+        assert_eq!(
+            bucket,
+            second.bucket(3, &position),
+            "two registries hash one position to the same bucket"
+        );
+        used.insert(bucket);
+    }
+    assert!(
+        used.len() > 128,
+        "256 distinct positions spread over the index: {} buckets used",
+        used.len()
+    );
+
+    let state = State::for_test(1, 64);
+    let mut registry = FlightRegistry::new(0, 64, 64);
+    let mut flights = Vec::new();
+    for slot in 0..64 {
+        let flight = flight_for(&state, 0, slot, vec![position(3, slot as u64 * 8)]);
+        registry.insert(&flight);
+        flights.push(flight);
+    }
+    for (slot, flight) in flights.iter().enumerate() {
+        let (found, member) = registry
+            .find(0, &position(3, slot as u64 * 8))
+            .expect("every inserted position resolves");
+        assert!(
+            Arc::ptr_eq(&found, flight),
+            "slot {slot} resolves to its own flight"
+        );
+        assert_eq!(member, 0, "the member index is exact");
+    }
 }

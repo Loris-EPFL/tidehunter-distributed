@@ -257,9 +257,21 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
         );
         slots.push(io.attach(namespace).unwrap());
     }
+    // The ring's file table covers the base namespace and every attachment,
+    // in index order. On this host registration succeeds; a kernel that
+    // refuses it leaves the count zero and the reads below still pass on plain
+    // descriptors, so the assertion is on the index mapping, not on the probe.
+    if io.stats().file_ring_registered {
+        assert_eq!(
+            io.registered_files,
+            1 + slots.len(),
+            "every attached descriptor is in the file table"
+        );
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     for (index, value) in [11u8, 22].into_iter().enumerate() {
-        io.submit_reads_at(index as u64, slots[index], &[(17, 13)], deadline, None)
+        let plan = io.plan_read_request_at(slots[index], &[(17, 13)]).unwrap();
+        io.submit_planned_reads_at(index as u64, slots[index], plan, deadline, None)
             .unwrap();
         let LiveIoResult::Reads(records) = completion(&mut io).result.unwrap() else {
             panic!("expected reads")
@@ -304,7 +316,8 @@ fn scalar_plans_and_member_metadata_stay_inline() {
     assert!(!plan.spilled());
     assert_eq!(plan.len(), 1);
     assert!(!plan[0].members.spilled());
-    assert_eq!(io.read_request_charge(&[(20, 8)]).unwrap(), (1, 8191));
+    let plan = io.plan_read_request(&[(20, 8)]).unwrap();
+    assert_eq!((plan.slots(), plan.bytes()), (1, 8191));
     let deadline = Instant::now() + Duration::from_secs(10);
     io.submit_write(1, 0, &[7; 4096], LiveWriteSync::Data, deadline)
         .unwrap();
@@ -614,15 +627,7 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
         .plan_reads(io.namespace.bytes, &[(20, 4), (40, 4)])
         .unwrap();
     assert_eq!(
-        io.submit(
-            io.namespace.file.as_raw_fd(),
-            1,
-            reads,
-            None,
-            deadline,
-            None
-        )
-        .unwrap(),
+        io.submit(0, 1, reads, None, deadline, None).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert_eq!(io.stats().submissions, 0);
@@ -651,7 +656,8 @@ fn merged_reads_preserve_order_duplicates_touching_and_gaps() {
     let fourth = write_pattern(&mut io, 12288, 3);
     // Out of order, duplicate, overlapping, touching and separated by a gap.
     let ranges = [(4098, 6), (20, 8), (4090, 12), (20, 8), (12290, 4)];
-    let (sqes, bytes) = io.read_request_charge(&ranges).unwrap();
+    let plan = io.plan_read_request(&ranges).unwrap();
+    let (sqes, bytes) = (plan.slots(), plan.bytes());
     assert_eq!((sqes, bytes), (2, 8192 + 4095 + 4096 + 4095));
     let upper: usize = ranges
         .iter()
@@ -707,7 +713,10 @@ fn thirty_three_same_block_members_split_at_thirty_two() {
     let data = write_pattern(&mut io, 0, 4);
     let ranges: Vec<_> = (0..33).map(|index| (index * 7, 3)).collect();
     assert_eq!(
-        io.read_request_charge(&ranges).unwrap(),
+        {
+            let plan = io.plan_read_request(&ranges).unwrap();
+            (plan.slots(), plan.bytes())
+        },
         (2, 2 * (4096 + 4095))
     );
     io.submit_reads(1, &ranges, Instant::now() + Duration::from_secs(10))
@@ -908,6 +917,9 @@ fn failed_and_expired_data_sync_writes_remain_unknown() {
     // A read-only file descriptor forces a real failing write CQE.
     Arc::get_mut(&mut failed.namespace).unwrap().file =
         std::fs::File::open(dir.path().join("wal")).unwrap();
+    // A registered table names the descriptor it was built from, so refresh it
+    // after the swap; production never swaps a namespace descriptor.
+    failed.register_files();
     failed
         .submit_write(2, 0, &[9; 4096], LiveWriteSync::Data, deadline)
         .unwrap();
@@ -1035,4 +1047,39 @@ fn a_retained_read_is_never_overwritten_and_its_block_returns_after_the_drop() {
     assert_eq!(&c[..], &first[..64]);
     drop(c);
     assert!(io.shutdown().unwrap().is_empty());
+}
+
+/// A plan carries exactly the credit and the blocks that submission uses.
+///
+/// The lane path plans before it checks ring credit and then submits that same
+/// plan, so the ranges are validated, sorted and merged once per request.
+#[test]
+fn a_planned_read_carries_the_credit_and_submits_its_blocks() {
+    let (_dir, mut io) = fixture_limits(16384, 4, 4 * (4096 + 4095));
+    let first = write_pattern(&mut io, 0, 1);
+    let second = write_pattern(&mut io, 4096, 2);
+    // The two blocks touch, so they merge into one SQE with two members.
+    let ranges = [(20, 8), (4100, 8)];
+    let plan = io.plan_read_request(&ranges).unwrap();
+    assert_eq!(plan.slots(), 1, "touching blocks share one SQE");
+    assert_eq!(
+        plan.bytes(),
+        2 * 4096 + 4095,
+        "the merged block charges its span plus alignment slack"
+    );
+    let (slots, bytes) = (plan.slots(), plan.bytes());
+    io.submit_planned_reads_traced(1, plan, Instant::now() + Duration::from_secs(10), None)
+        .unwrap();
+    assert_eq!(
+        io.outstanding(),
+        slots,
+        "the plan submits exactly its blocks"
+    );
+    assert_eq!(io.used_bytes, bytes, "the plan charges exactly its blocks");
+    let LiveIoResult::Reads(records) = completion(&mut io).result.unwrap() else {
+        panic!("expected reads")
+    };
+    assert_eq!(records.len(), 2, "one member per range, in request order");
+    assert_eq!(&records[0][..], &first[20..28]);
+    assert_eq!(&records[1][..], &second[4..12]);
 }
