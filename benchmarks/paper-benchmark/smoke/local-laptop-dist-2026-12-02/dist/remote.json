@@ -1,0 +1,250 @@
+{
+  "storage": {
+    "partitions": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "batch_limits": {
+      "max_operations": 32,
+      "max_encoded_bytes": 3145728
+    },
+    "group_limits": {
+      "max_batches": 32,
+      "max_encoded_bytes": 4194296
+    },
+    "fragment_bytes": 1073737728,
+    "wal_file_bytes": 2147475456,
+    "max_batches_per_partition": 796096,
+    "max_reference_metadata_bytes": 67108864
+  },
+  "endpoints": [
+    {
+      "partition": 0,
+      "address": "198.18.0.11:9400",
+      "server_name": "tidehunter-node-0"
+    },
+    {
+      "partition": 1,
+      "address": "198.18.0.12:9400",
+      "server_name": "tidehunter-node-1"
+    },
+    {
+      "partition": 2,
+      "address": "198.18.0.13:9400",
+      "server_name": "tidehunter-node-2"
+    },
+    {
+      "partition": 3,
+      "address": "198.18.0.14:9400",
+      "server_name": "tidehunter-node-3"
+    },
+    {
+      "partition": 4,
+      "address": "198.18.0.15:9400",
+      "server_name": "tidehunter-node-4"
+    }
+  ],
+  "tls": {
+    "transport": {
+      "kind": "tcp"
+    },
+    "ca": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/cells/reh-papere3-paper-dist-native/tls/ca.der",
+    "cert": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/cells/reh-papere3-paper-dist-native/tls/tidehunter-authority.der",
+    "key": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/cells/reh-papere3-paper-dist-native/tls/tidehunter-authority.pk8",
+    "server_name": "unused-client-template"
+  },
+  "timeout": {
+    "secs": 10,
+    "nanos": 0
+  },
+  "max_admitted_batches": 1000000,
+  "max_pending_batches": 128,
+  "max_pending_bytes": 67108864,
+  "owner_append_occupancy": 8,
+  "pipelined_writes": true,
+  "read_cache_bytes": 0,
+  "read_memory_allowance_bytes": 3422552064,
+  "max_inline_reads_per_lane": 8,
+  "pin_read_lanes": false,
+  "max_pending_reads": 256,
+  "max_pending_read_bytes": 67108864,
+  "write_profile_limit": 0,
+  "coordinator_lease_ms": 5000,
+  "resume_transient_writes": true,
+  "live_nvme": {
+    "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:bdbf1575-71fb-458f-9571-c53d0634be21",
+    "host_id": [
+      189,
+      191,
+      21,
+      117,
+      113,
+      251,
+      69,
+      143,
+      149,
+      113,
+      197,
+      61,
+      6,
+      52,
+      190,
+      33
+    ],
+    "owner_identities": {
+      "0": {
+        "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:bdbf1575-71fb-458f-9571-c53d0634be21",
+        "host_id": [
+          189,
+          191,
+          21,
+          117,
+          113,
+          251,
+          69,
+          143,
+          149,
+          113,
+          197,
+          61,
+          6,
+          52,
+          190,
+          33
+        ]
+      },
+      "1": {
+        "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:c600d8c5-5b76-4273-8f8c-6819d8992fd0",
+        "host_id": [
+          198,
+          0,
+          216,
+          197,
+          91,
+          118,
+          66,
+          115,
+          143,
+          140,
+          104,
+          25,
+          216,
+          153,
+          47,
+          208
+        ]
+      },
+      "2": {
+        "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:3acad60a-eb26-414d-80d0-91daa4759ad2",
+        "host_id": [
+          58,
+          202,
+          214,
+          10,
+          235,
+          38,
+          65,
+          77,
+          128,
+          208,
+          145,
+          218,
+          164,
+          117,
+          154,
+          210
+        ]
+      },
+      "3": {
+        "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:75fdf43d-8229-4368-8fd4-1770cb2ebc0e",
+        "host_id": [
+          117,
+          253,
+          244,
+          61,
+          130,
+          41,
+          67,
+          104,
+          143,
+          212,
+          23,
+          112,
+          203,
+          46,
+          188,
+          14
+        ]
+      },
+      "4": {
+        "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:3a1c2fe5-c670-4332-9f66-1daa3d509d9d",
+        "host_id": [
+          58,
+          28,
+          47,
+          229,
+          198,
+          112,
+          67,
+          50,
+          159,
+          102,
+          29,
+          170,
+          61,
+          80,
+          157,
+          157
+        ]
+      }
+    },
+    "max_inflight_requests": 32,
+    "leased_write_window": null,
+    "leased_sync": "group_flush",
+    "leased_flush_min_frame_bytes": 65536,
+    "max_inflight_bytes": 16777216,
+    "connect_timeout_ms": 30000,
+    "io_timeout_ms": 30000,
+    "leased_durability": "native",
+    "lease_ahead": true,
+    "polled_writes": false,
+    "inline_reads": true,
+    "queue_geometry": {
+      "io_queues": 4,
+      "queue_size": 128,
+      "poll_queues": 0
+    }
+  },
+  "index": {
+    "frag_size": 1073741824,
+    "max_maps": 8,
+    "max_index_maps": 3,
+    "max_dirty_keys": 1024,
+    "l0_max_entries": null,
+    "snapshot_written_bytes": 8589934592,
+    "snapshot_unload_threshold": 8053063680,
+    "unload_jitter_pct": 30,
+    "num_flusher_threads": 4,
+    "num_pending_promotion_threads": 4,
+    "direct_io": false,
+    "sync_flush": false,
+    "wal_file_size": 10737418240,
+    "relocation_strategy": "WalBased",
+    "relocation_max_reclaim_pct": 100,
+    "relocation_batch_max_bytes": null,
+    "index_min_occupancy_pct": 15,
+    "metrics_enabled": true,
+    "open_lock_retry_timeout": {
+      "secs": 5,
+      "nanos": 0
+    },
+    "index_auto_shard_threshold": null,
+    "batch_codec": null,
+    "compressed_batch_cache_bytes": null,
+    "index_blob_cache_bytes": null,
+    "index_blob_cache_min_bytes": 67108864
+  }
+}

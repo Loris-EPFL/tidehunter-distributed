@@ -1,0 +1,30 @@
+{
+  "durability_receipt": {
+    "address": "198.18.0.13:9400",
+    "boot_id": "c9e913a2-09b2-4373-a7b9-9d7b33009b1a",
+    "durability": {
+      "max_pending_completions": 4096,
+      "max_unsynced_age_ms": null,
+      "tier": "native"
+    },
+    "launch_nonce": "946e9a5add6086ed2cee4bab1a9c278e",
+    "partition": 2,
+    "pid": 464539,
+    "started_unix_ns": 1796193629004983596
+  },
+  "launch_sha256": "bad3ca3cee6f0547ab65438b5578d274ea205d85a107e72fa92a547001301d8e",
+  "live_owner_identity": {
+    "launch_blake2b512": "75e20c1d61b0d9bd8990f9a4662652a9b40993852a9c5e5c178ed83a9a313e682746ef0bdb2fb99752e97c7f44190ff28bbed63aa40243d30f7a057354dd53e9",
+    "process_id": 464539,
+    "process_start_ticks": 12176705
+  },
+  "ready": "198.18.0.13:9400",
+  "unit": {
+    "ActiveState": "active",
+    "ExecMainStatus": "0",
+    "LoadState": "loaded",
+    "MainPID": "464539",
+    "Result": "success",
+    "SubState": "running"
+  }
+}

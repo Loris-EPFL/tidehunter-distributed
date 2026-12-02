@@ -1,0 +1,88 @@
+[1796194647755] BENCHMARK_START
+[1796194647755] Loading default configs from /var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/paper-config.yml
+[1796194647755] DB parameters: Config {
+    frag_size: 1073741824,
+    max_maps: 64,
+    max_index_maps: None,
+    max_dirty_keys: 1024,
+    l0_max_entries: None,
+    snapshot_written_bytes: 128000000000,
+    snapshot_unload_threshold: 64000000000,
+    unload_jitter_pct: 30,
+    direct_io: false,
+    num_flusher_threads: 12,
+    sync_flush: false,
+    wal_file_size: 10737418240,
+    relocation_strategy: WalBased,
+    relocation_max_reclaim_pct: 5,
+    relocation_batch_max_bytes: None,
+    relocation_stripe_bytes: 68719476736,
+    index_min_occupancy_pct: 15,
+    metrics_enabled: true,
+    commit_pool_size: 0,
+    num_pending_promotion_threads: 4,
+    open_lock_retry_timeout: 5s,
+    index_auto_shard_threshold: None,
+    batch_codec: None,
+    compressed_batch_cache_bytes: None,
+    index_blob_cache_bytes: None,
+    index_blob_cache_min_bytes: 67108864,
+}
+Stress client parameters: StressClientParameters {
+    mixed_threads: 36,
+    write_threads: 36,
+    write_size: 1024,
+    key_len: 32,
+    writes: 110000,
+    mixed_duration_secs: 30,
+    pause_between_phases_secs: 5,
+    background_writes: 0,
+    no_snapshot: false,
+    path: None,
+    report: false,
+    key_layout: Uniform,
+    tldr: "",
+    preserve: false,
+    reuse: Some(
+        "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/database",
+    ),
+    db_path: None,
+    read_mode: Exists,
+    backend: Dist,
+    distributed_config: Some(
+        "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/config.json",
+    ),
+    read_percentage: 50,
+    zipf_exponent: 0.0,
+    relocation: None,
+    overwrite_ratio: 0.0,
+    delete_ratio: 0.0,
+    bloom_filter_rate: None,
+    bloom_filter_count: None,
+    cells_per_mutex: None,
+    num_mutexes: None,
+    measure_open: false,
+    first_read_samples: 0,
+    crash_after_secs: None,
+    clean_after_measure: false,
+    epoch_budget_bytes: None,
+    epoch_filter_mode: Stop,
+}
+[1796194647755] Hostname: pop-os
+[1796194647755] Path to storage: /var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/database
+[1796194647755] Using Uniform key layout
+[1796194647755] Using Exists read mode
+[1796194647755] Num mutexes: **131072**
+[1796194647755] Cells per mutex: **1**
+[1796194647755] Periodic snapshot **enabled** (coordinator snapshot_written_bytes=128000000000)
+[1796195029731] Distributed effective configuration: {"backend":"tidehunter_live_nvmeof","batch_atomicity_scope":"crash_recovery_only; no serializable visibility/isolation claim","cache_policy_receipt":{"coordinator_explicit_cache":{"configured_bytes":0,"effective_observation":"configured coordinator limit; usage is in measurement boundary snapshots","requested_bytes":0},"linux_page_cache":{"effective_policy":null,"observation":"not controlled or verified by this adapter; application cache disablement does not disable Linux page cache or prove physical NVMe","requested_policy":null}},"client":{"leased_submit_redrain":true,"lifecycle_timeout_ms":34500,"max_admitted_batches":1000000,"max_pending_batches":128,"max_pending_bytes":67108864,"max_pending_read_bytes":67108864,"max_pending_reads":256,"owner_append_occupancy":8,"pin_read_lanes":false,"pipelined_writes":true,"read_cache_bytes":0,"read_lanes":4,"read_memory_allowance_bytes":3422552064,"timeout_ms":10000,"write_profile_limit":0},"coordinator":{"index_frag_bytes":1073741824,"index_wal_file_bytes":10737418240,"read_cache_bytes":0,"read_memory_allowance_bytes":3422552064},"coordinator_path":"/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/database/coordinator","data_route_evidence":{"live_route_verified":false,"scope":"configured routes only; actual payload transport requires independent live I/O counters"},"database":"2f21916d9e31d457e5a1d6dfca501a0c","durability":{"comparison_cohort":"native_pagecache","live_write":{"acknowledgement_contract":"leased extent: page-cache write","inline_reads":true,"leased_durability":"native","recovery_outcome":"an operation with a lost acknowledgement can be present after recovery: unknown outcome, not exactly-once"},"owners":[{"address":"198.18.0.11:9400","boot_id":"c9e913a2-09b2-4373-a7b9-9d7b33009b1a","durability":{"max_pending_completions":4096,"max_unsynced_age_ms":null,"tier":"native"},"launch_nonce":"7961d046230e9bd1939142d05669a794","partition":0,"pid":474985,"started_unix_ns":1796194502560575711},{"address":"198.18.0.12:9400","boot_id":"c9e913a2-09b2-4373-a7b9-9d7b33009b1a","durability":{"max_pending_completions":4096,"max_unsynced_age_ms":null,"tier":"native"},"launch_nonce":"4be819ba3418fb354afe5f2143691bce","partition":1,"pid":474983,"started_unix_ns":1796194502560575678},{"address":"198.18.0.13:9400","boot_id":"c9e913a2-09b2-4373-a7b9-9d7b33009b1a","durability":{"max_pending_completions":4096,"max_unsynced_age_ms":null,"tier":"native"},"launch_nonce":"d8e400a122e522020ef8bbfd359ced9e","partition":2,"pid":474987,"started_unix_ns":1796194502560643691},{"address":"198.18.0.14:9400","boot_id":"c9e913a2-09b2-4373-a7b9-9d7b33009b1a","durability":{"max_pending_completions":4096,"max_unsynced_age_ms":null,"tier":"native"},"launch_nonce":"2ddc86f05f9968c1c7087afb88ec0173","partition":3,"pid":474957,"started_unix_ns":1796194502543408725},{"address":"198.18.0.15:9400","boot_id":"c9e913a2-09b2-4373-a7b9-9d7b33009b1a","durability":{"max_pending_completions":4096,"max_unsynced_age_ms":null,"tier":"native"},"launch_nonce":"1362b9518572ce29fca2b19aecd8ff07","partition":4,"pid":474988,"started_unix_ns":1796194502560644009}],"receipt_durability":"appended","requested_tier":"native","source":"each owner process published a receipt naming its partition, address, process and launch before its ready file"},"durability_tier":"native","durable_cut":null,"fabric_provider_evidence":[{"hardware_cq_capacity":null,"hardware_geometry_observation":"not exposed by OFI endpoint setup","hardware_qp_receive_wqes":null,"hardware_qp_send_wqes":null,"open_profile":null,"partition":0,"provider":null,"scope":"owner-monitor connection; not all lanes"},{"hardware_cq_capacity":null,"hardware_geometry_observation":"not exposed by OFI endpoint setup","hardware_qp_receive_wqes":null,"hardware_qp_send_wqes":null,"open_profile":null,"partition":1,"provider":null,"scope":"owner-monitor connection; not all lanes"},{"hardware_cq_capacity":null,"hardware_geometry_observation":"not exposed by OFI endpoint setup","hardware_qp_receive_wqes":null,"hardware_qp_send_wqes":null,"open_profile":null,"partition":2,"provider":null,"scope":"owner-monitor connection; not all lanes"},{"hardware_cq_capacity":null,"hardware_geometry_observation":"not exposed by OFI endpoint setup","hardware_qp_receive_wqes":null,"hardware_qp_send_wqes":null,"open_profile":null,"partition":3,"provider":null,"scope":"owner-monitor connection; not all lanes"},{"hardware_cq_capacity":null,"hardware_geometry_observation":"not exposed by OFI endpoint setup","hardware_qp_receive_wqes":null,"hardware_qp_send_wqes":null,"open_profile":null,"partition":4,"provider":null,"scope":"owner-monitor connection; not all lanes"}],"key_bytes":32,"key_count":3960000,"keyshape_cells_per_mutex":64,"keyshape_mutexes":16,"keyshape_total_cells":1024,"live_lease_ahead":true,"live_leased_flush_min_frame_bytes":65536,"live_leased_sync":"group_flush","live_leased_write_window":null,"live_leased_write_window_bound":31,"live_polled_writes":false,"live_queue_geometry":{"io_queues":4,"poll_queues":0,"queue_size":128},"live_write":{"acknowledgement_contract":"leased extent: page-cache write","inline_reads":true,"leased_durability":"native","recovery_outcome":"an operation with a lost acknowledgement can be present after recovery: unknown outcome, not exactly-once"},"owner_count":5,"owner_limits":{"batch_max_encoded_bytes":3145728,"batch_max_operations":32,"fragment_bytes":1073737728,"group_max_batches":32,"group_max_encoded_bytes":4194296,"max_reference_metadata_bytes":67108864,"owner_wal_geometry":null,"wal_file_bytes":2147475456},"owner_storage":"native Tidehunter PartitionLog Value-WAL; not independent Db indexes","physical_wal_gc":false,"placement":"external topology; placement and physical-device independence are not observed here","read_backend":"live_nvmeof","relocation_marker_keyspace":false,"replication_factor":1,"retained_history_capacity_batches_per_partition":796096,"transport":"tcp","transport_config":{"kind":"tcp"},"transport_security":"mutual_tls","value_cache_entries_per_keyspace":0,"write_backend":"live_nvmeof"}
+[1796195029731] Distributed acknowledgement contract: native (owner page cache)
+[1796195029731] Starting write test
+[1796195029731] Skipping writes because reuse is specified
+[1796195029731] Storage used 3.0 Gb
+[1796195029731] Pausing for 5 seconds between phases
+[1796195034731] Starting mixed read/write test for 30 seconds (50% reads, 50% writes)
+[1796195064734] Latency(mcs): p50: 69..=69, p90: 1046..=1046, p99: 1709..=1709, p99.9: 2586..=2586, p99.99: 13828..=13829, p99.999: 256032..=256063
+[1796195064734] Mixed test done in 30.00182865s: 87.00K ops/s, 85Mb/sec
+[1796195064734] App bytes written total: 1386766656 (1322Mb)
+[1796195064734] BENCHMARK_END

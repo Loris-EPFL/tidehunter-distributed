@@ -106,6 +106,16 @@ Reopen latency: the Lt run replayed the Exists run's 2.8 GB of WAL before its
 own mixed phase, about 90 s in a debug build. A clean cell (fill then one
 measured phase) does not pay this.
 
+## Local five-owner distributed run (executed 2026-12-02)
+
+`smoke/local-laptop-dist-2026-12-02/` is the first `--backend dist` run of this
+driver: five loopback kernel NVMe/TCP owners, paper geometry (1 GiB − 4 KiB
+owner fragments, `native` tier), 3.96 M keys, release binaries built in the
+glibc 2.34 image. It records the driver's report lines, mean in-flight,
+host saturation, owner receipts and the two distributed failures found (Lt
+open, and intermittent `remote operation deadline expired`). Read its README
+before a cloud cell: the local numbers are not paper-comparable.
+
 ## Fairness: native vs distributed
 
 Same driver, same config object; only the storage adapter differs.
