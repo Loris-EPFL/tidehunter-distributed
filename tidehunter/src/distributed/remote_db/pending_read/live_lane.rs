@@ -5,11 +5,15 @@
 //! moves an active cache out while sleeping; outstanding flight credits keep
 //! callers out until it restores the cache. Both locks are free during sleep.
 //! Input: a bounded `sync_channel` of `max_requests`; every entry holds a
-//! global flight credit. The actor uses `try_send` and bounded overflow.
+//! global flight credit. The caller offers into it directly and the owner
+//! reactor retries what a full inbox refused, so the reactor is not in the
+//! admission path of an unloaded lane.
 //! Exit: however the worker stops, it closes its inbox and completes every
 //! request it holds or that is still in the channel, so no caller is left
 //! waiting for it (`LaneInbox::close`). Only submitted device I/O has a
 //! deadline; time in the inbox or parked for grant credit never expires.
+//! A stop wakes an idle worker through its inbox (`LiveLaneCommand::Wake`),
+//! so shutdown never waits for the grant-release timeout.
 //!
 //! Requests are admitted in arrival order while the cache has room, finish in
 //! any order, and each caller reads its own result slot, so per-caller result
@@ -24,7 +28,7 @@ use crate::distributed::tcp::live_read::{
 use std::sync::OnceLock;
 
 /// Idle time after which cached file grants are released.
-const IDLE_GRANT_RELEASE: Duration = Duration::from_secs(1);
+pub(super) const IDLE_GRANT_RELEASE: Duration = Duration::from_secs(1);
 /// Longest sleep with requests in flight; the cache also stops at retry times.
 const MAX_POLL_WAIT: Duration = Duration::from_secs(1);
 /// How often the worker rechecks that inline flights released the lane. Lane
@@ -37,15 +41,16 @@ const INLINE_HOLD_POLL: Duration = Duration::from_micros(100);
 /// DMA it still owns.
 const INLINE_SHUTDOWN_BOUND: Duration = Duration::from_secs(35);
 
-/// The waker the actor uses after queueing a request on this lane.
+/// The waker a producer uses after queueing a request on this lane.
 pub(super) type LaneWaker = Arc<OnceLock<LiveReadWaker>>;
 
 /// Set in a lane's `depth` once its worker takes no more requests. The rest
-/// of `depth` counts requests the actor has counted and not yet uncounted or
-/// handed to the worker. Both sides update `depth` with read-modify-writes,
-/// so the atomic's modification order puts each actor count either before
-/// the close (the worker waits for that request) or after it (the actor sees
-/// this bit and fails the request itself).
+/// of `depth` counts requests a producer (a caller offering directly, or the
+/// owner reactor) has counted and not yet uncounted or handed to the worker.
+/// Producers update `depth` with read-modify-writes, so the atomic's
+/// modification order puts each count either before the close (the worker
+/// waits for that request) or after it (the producer sees this bit and fails
+/// the request itself).
 pub(super) const LANE_CLOSED: usize = 1 << (usize::BITS - 1);
 /// How long a closing worker waits for one racing request at a time.
 const CLOSE_POLL: Duration = Duration::from_micros(100);
@@ -81,6 +86,9 @@ impl LaneInbox<'_> {
             #[cfg(test)]
             LiveLaneCommand::Drain(reply) => self.drains.push(reply),
             LiveLaneCommand::EvictRetirement(request) => self.evictions.push(request),
+            // A stop wake carries nothing: the loop rechecks the authority
+            // state before it waits again.
+            LiveLaneCommand::Wake => {}
         }
     }
     /// Take what is already queued without waiting; at most one channel's worth.
@@ -177,10 +185,11 @@ impl LaneInbox<'_> {
     }
     /// Stop taking requests and complete every request already counted.
     ///
-    /// A count that precedes the close belongs to an actor that has not yet
-    /// sent or uncounted that request. Its next, non-blocking step either
-    /// sends the request, which is received here, or finds the inbox full and
-    /// uncounts it, so the wait is bounded by that step. Each received
+    /// A count that precedes the close belongs to a producer (a caller or the
+    /// owner reactor) that has not yet sent or uncounted that request. Its
+    /// next, non-blocking step either sends the request, which is received
+    /// here, or finds the inbox full and uncounts it, so the wait is bounded
+    /// by that step. Each received
     /// request is completed by `intake` (poisoned) or queued in `waiting` for
     /// `fail_waiting`. Drain commands left in the channel are dropped with it, as
     /// before; their callers see the reply channel close.
@@ -283,9 +292,20 @@ pub(super) fn run(
     let mut pin_pending = state.pin_read_lanes;
     'lane: loop {
         if inbox.waiting.is_empty() && inbox.flying.is_empty() {
-            if inbox.disconnected || state.failed.load(Ordering::Acquire) {
+            // `stopped`: the service's lanes and this worker's own lane keep
+            // an inbox sender, so the channel never disconnects. A stopping
+            // authority therefore sets this flag and sends one `Wake` per
+            // lane (`stop_actor`), which interrupts this wait at once. A
+            // stopped read is reported as closed whether or not it completed,
+            // so failing at exit loses nothing.
+            if inbox.disconnected
+                || state.failed.load(Ordering::Acquire)
+                || state.stopped.load(Ordering::Acquire)
+            {
                 break;
             }
+            #[cfg(test)]
+            state.idle_wait_enters.enter(lane.index);
             if !inbox.wait_one(IDLE_GRANT_RELEASE) && !lane.scheduling.has_inline() {
                 // Release: publish the hold before the driver is taken, so a
                 // caller of this owner declines the inline route on this lane

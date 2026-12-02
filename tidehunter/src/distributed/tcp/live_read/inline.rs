@@ -6,6 +6,9 @@
 use super::*;
 use minibytes::Bytes;
 
+#[cfg(test)]
+mod test_support;
+
 /// One inline read failure. A lost controller is retried inside the same call;
 /// every other class keeps its existing verdict and poisons the caller.
 #[cfg(test)]
@@ -128,11 +131,12 @@ impl LiveReadCache {
         }
         let io = grant.inline_io();
         let (slots, bytes) = io.credit();
-        let charge = match grant.scope.slot(position) {
-            Some(slot) => io.read_request_charge_at(slot, &[(offset, len)]),
-            None => io.read_request_charge(&[(offset, len)]),
+        let ranges = [(offset, len)];
+        let plan = match grant.scope.slot(position) {
+            Some(slot) => io.plan_read_request_at(slot, &ranges),
+            None => io.plan_read_request(&ranges),
         };
-        charge.is_ok_and(|(needed_slots, charge)| needed_slots <= slots && charge <= bytes)
+        plan.is_ok_and(|plan| plan.slots() <= slots && plan.bytes() <= bytes)
     }
 
     /// Read one member under the lane's exclusive driver/client ownership.
@@ -438,9 +442,16 @@ pub(crate) struct InlineFlight {
     /// Bumped by a leadership handoff or a poison wake, so a waiter that
     /// rechecks its role never sleeps through the change.
     wake_epoch: std::sync::atomic::AtomicU64,
+    /// Callers of this flight blocked in `poll(2)` on the lane eventfd. A wake
+    /// writes the eventfd only when this count is nonzero: a waiter that is
+    /// not in the poll rechecks the epoch before it sleeps again.
+    poll_sleepers: std::sync::atomic::AtomicUsize,
     /// The lane's eventfd, so a wake also interrupts a leader blocked in
     /// `poll(2)` on the ring.
     waker: Option<LiveReadWaker>,
+    /// Set once, right after the submitting `io_uring_enter` returns. The
+    /// inline I/O stage ends when this flight's CQE is harvested.
+    submitted: std::sync::OnceLock<Instant>,
     result: parking_lot::Mutex<Option<Result<Vec<Bytes>, TcpError>>>,
     signal: parking_lot::Mutex<()>,
     changed: parking_lot::Condvar,
@@ -452,7 +463,9 @@ impl InlineFlight {
             deadline,
             done: AtomicBool::new(false),
             wake_epoch: std::sync::atomic::AtomicU64::new(0),
+            poll_sleepers: std::sync::atomic::AtomicUsize::new(0),
             waker,
+            submitted: std::sync::OnceLock::new(),
             result: parking_lot::Mutex::new(None),
             signal: parking_lot::Mutex::new(()),
             changed: parking_lot::Condvar::new(),
@@ -477,12 +490,22 @@ impl InlineFlight {
         self.done.load(Ordering::Acquire)
     }
     /// Wake the owner so it rechecks its reap role or the authority state.
-    /// The epoch bump is observed under the signal lock, so a waiter cannot
-    /// park between the role change and this wake.
+    ///
+    /// No lost wake-up: the sleeper raises [`Self::poll_sleepers`] (SeqCst)
+    /// before its final epoch and result check, and this call publishes the
+    /// epoch (SeqCst) before it reads that count (SeqCst). If the read misses
+    /// the sleeper, the sleeper's later epoch load is ordered after this
+    /// publish, so it observes the change and does not sleep. A sleeper this
+    /// call does observe gets the eventfd write that ends its `poll(2)`.
     pub(crate) fn wake(&self) {
-        // Release: the role change precedes the epoch a waiter observes.
-        self.wake_epoch.fetch_add(1, Ordering::Release);
-        if let Some(waker) = &self.waker {
+        // SeqCst: the publish that pairs with the sleeper's count and epoch
+        // reads; see the method comment for the ordering argument.
+        self.wake_epoch.fetch_add(1, Ordering::SeqCst);
+        // SeqCst: read the sleeper count after publishing. A stale nonzero
+        // value only costs one eventfd write.
+        if self.poll_sleepers.load(Ordering::SeqCst) != 0
+            && let Some(waker) = &self.waker
+        {
             // A failed wake only costs one wait slice; the ring still drains.
             let _ = waker.wake();
         }
@@ -496,8 +519,27 @@ impl InlineFlight {
     /// claim. A leader handoff wakes its successor under that lock, so a
     /// waiter that carries this value never sleeps through a handoff.
     pub(crate) fn wake_epoch(&self) -> u64 {
-        // Acquire: pair with `wake`'s Release bump.
-        self.wake_epoch.load(Ordering::Acquire)
+        // SeqCst: pairs with `wake`'s publish and its sleeper-count read.
+        self.wake_epoch.load(Ordering::SeqCst)
+    }
+    /// Register this caller as about to block in `poll(2)` on the eventfd.
+    /// It must be followed by the epoch and result checks and then the poll.
+    pub(crate) fn begin_poll_wait(&self) {
+        // SeqCst: see `wake`; this increment is the sleeper side of the
+        // handshake.
+        self.poll_sleepers.fetch_add(1, Ordering::SeqCst);
+    }
+    pub(crate) fn end_poll_wait(&self) {
+        // SeqCst: a stale nonzero count only costs one extra eventfd write.
+        self.poll_sleepers.fetch_sub(1, Ordering::SeqCst);
+    }
+    /// Record the instant the submitting `io_uring_enter` returned.
+    pub(crate) fn mark_submitted(&self, at: Instant) {
+        let _ = self.submitted.set(at);
+    }
+    /// The submission instant, when the request reached the ring.
+    pub(crate) fn submitted_at(&self) -> Option<Instant> {
+        self.submitted.get().copied()
     }
     /// Wait until the flight is done, the epoch moves away from `observed`, or
     /// `until` passes. False means the caller must recheck its role or the
@@ -663,22 +705,30 @@ impl LiveReadCache {
         }
         let io = grant.inline_io();
         let (slots, bytes) = io.credit();
-        let charge = match grant.scope.slot(position) {
-            Some(slot) => io.read_request_charge_at(slot, &[(offset, len)]),
-            None => io.read_request_charge(&[(offset, len)]),
+        let slot = grant.scope.slot(position);
+        // A position the grant does not cover is a decline, exactly as the
+        // former charge check declined it: an inline read never poisons the
+        // authority for a stale or foreign geometry.
+        let ranges = match member_range(grant, position) {
+            Ok(range) => [range],
+            Err(_) => return Err(InlineBeginError::Credit),
         };
-        match charge {
-            Ok((needed_slots, needed_bytes)) if needed_slots <= slots && needed_bytes <= bytes => {}
+        // One plan for the credit check and the submission: the ranges are
+        // validated, merged and charged once.
+        let plan = match slot {
+            Some(slot) => io.plan_read_request_at(slot, &ranges),
+            None => io.plan_read_request(&ranges),
+        };
+        let plan = match plan {
+            Ok(plan) if plan.slots() <= slots && plan.bytes() <= bytes => plan,
             _ => return Err(InlineBeginError::Credit),
-        }
+        };
         let id = INLINE_REQUEST_BASE | self.next_flight;
         let next = self
             .next_flight
             .checked_add(1)
             .ok_or(InlineBeginError::Busy)?;
         let grant_id = grant.id;
-        let slot = grant.scope.slot(position);
-        let ranges = [member_range(grant, position).map_err(InlineBeginError::Io)?];
         let flight = Arc::new(InlineFlight::new(id, deadline, self.waker.clone()));
         // Register before submission: this ring may be reaped by another
         // flight's leader as soon as the SQE is flushed.
@@ -694,14 +744,19 @@ impl LiveReadCache {
             match slot {
                 Some(slot) => grant
                     .inline_io_mut()
-                    .submit_reads_at(id, slot, &ranges, deadline, trace),
+                    .submit_planned_reads_at(id, slot, plan, deadline, trace),
                 None => grant
                     .inline_io_mut()
-                    .submit_reads_traced(id, &ranges, deadline, trace),
+                    .submit_planned_reads_traced(id, plan, deadline, trace),
             }
         };
         match result {
             Ok(LiveSubmitOutcome::Submitted) => {
+                // The submitting enter has returned. The inline I/O stage ends
+                // at this flight's CQE harvest, as `read_io` does on the lane
+                // route. Set it under the driver lock: no other leader can
+                // harvest the CQE before this store.
+                flight.mark_submitted(Instant::now());
                 if let Some(counters) = &self.lane_counters {
                     let inline_flights = self
                         .inline_grants
@@ -817,9 +872,13 @@ impl LiveReadCache {
             };
             match outcome {
                 Ok(frames) => {
-                    if let Some(state) = self.inline_grants.get_mut(&handle.grant_id)
-                        && let Some(flight) = state.find(id).cloned()
-                    {
+                    let flight = self
+                        .inline_grants
+                        .get(&handle.grant_id)
+                        .and_then(|state| state.find(id))
+                        .cloned();
+                    if let Some(flight) = flight {
+                        self.record_inline_io(&flight, counters);
                         flight.complete(Ok(frames));
                     }
                 }
@@ -828,6 +887,14 @@ impl LiveReadCache {
                     // whole grant: a lost controller declines every flight,
                     // and any other class fails every flight as the exclusive
                     // path failed its only one.
+                    if let Some(flight) = self
+                        .inline_grants
+                        .get(&handle.grant_id)
+                        .and_then(|state| state.find(id))
+                        .cloned()
+                    {
+                        self.record_inline_io(&flight, counters);
+                    }
                     let mapped = self.fail_inline_grant_flights(
                         index,
                         handle.grant_id,
@@ -843,6 +910,20 @@ impl LiveReadCache {
             Some(error) => Err(InlineProgressError::Flights(error)),
             None => Ok(()),
         }
+    }
+
+    /// Record one inline flight's I/O stage: from its submitting enter to the
+    /// harvest of its CQE, the interval `read_io` covers on the lane route.
+    /// Flights whose CQE never arrives record no sample.
+    fn record_inline_io(&self, flight: &InlineFlight, counters: Option<&LiveNvmeCounters>) {
+        let Some(counters) = counters else {
+            return;
+        };
+        let Some(submitted) = flight.submitted_at() else {
+            return;
+        };
+        let ns = submitted.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        counters.record_timing(LiveTimingStage::ReadIoInline, ns, 1);
     }
 
     /// Classify and publish one grant failure to every flight of the grant.
@@ -1016,14 +1097,6 @@ impl LiveReadCache {
     /// the ring, so a poison or handoff wake interrupts the wait.
     pub(crate) fn inline_waker_fd(&self) -> Option<std::os::fd::RawFd> {
         self.waker.as_ref().map(|waker| waker.0.as_raw_fd())
-    }
-
-    /// Drain the lane eventfd after a wake. The lane worker is not active
-    /// while an inline flight runs, so this cannot steal its only wake.
-    pub(crate) fn drain_inline_waker(&self) {
-        if let Some(waker) = &self.waker {
-            let _ = waker.drain();
-        }
     }
 
     pub(crate) fn inline_grant_fd(&self, handle: &InlineHandle) -> Option<std::os::fd::RawFd> {

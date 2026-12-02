@@ -106,6 +106,28 @@ impl Case {
         inline_limit: usize,
         lanes: usize,
     ) -> Self {
+        Self::build(batches, read_timeout, inline_limit, lanes, false)
+    }
+
+    /// A case whose members hold a 5000-byte value, so a page can cross the
+    /// decode pool's measured payload break-even.
+    fn with_big_values(batches: usize) -> Self {
+        Self::build(
+            batches,
+            WAIT,
+            crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+            1,
+            true,
+        )
+    }
+
+    fn build(
+        batches: usize,
+        read_timeout: Duration,
+        inline_limit: usize,
+        lanes: usize,
+        big_value: bool,
+    ) -> Self {
         assert!(lanes >= 1, "an owner has at least one read lane");
         let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
         let mut client = fixture.writer();
@@ -124,7 +146,11 @@ impl Case {
         let mut batches_written = Vec::with_capacity(batches);
         let mut positions = Vec::with_capacity(batches);
         for sequence in 0..batches {
-            let batch = fixture.batch(sequence as u64);
+            let batch = if big_value {
+                fixture.big_batch(sequence as u64)
+            } else {
+                fixture.batch(sequence as u64)
+            };
             let receipts = client
                 .submit_and_drain_leased_group(
                     1,
@@ -236,11 +262,18 @@ impl Case {
     }
 
     fn actor_reads(&self) -> u64 {
-        self.reads
-            .state
-            .diagnostics
-            .actor_completed
-            .load(Ordering::Relaxed)
+        self.reads.state.diagnostics.actor_completed()
+    }
+
+    /// Whether one lane's cached grant can serve `position` inline right now:
+    /// the same predicate `begin_inline` uses before it submits.
+    fn lane_ready(&self, lane: usize, position: &VersionPosition) -> bool {
+        let lanes = self.reads.lanes[0].read();
+        let driver = lanes[lane].driver.lock();
+        driver
+            .live_cache
+            .as_ref()
+            .is_some_and(|cache| cache.inline_ready(position))
     }
 
     fn grant_fallbacks(&self) -> u64 {
@@ -1086,11 +1119,12 @@ fn a_coalesced_page_does_not_join_an_inline_controller_decline() {
     );
 }
 
-/// A page at or above the decode threshold decodes on the fixed pool, and its
-/// values land in caller slot order.
+/// A page at or above the decode payload break-even decodes on the fixed pool,
+/// and its values land in caller slot order.
 #[test]
 fn a_large_page_decodes_on_the_pool_in_slot_order() {
-    let case = Case::new(8);
+    // 128 members of 5000 bytes cross the 512 KiB break-even.
+    let case = Case::with_big_values(128);
     let rows: Vec<(Bytes, VersionPosition)> = case
         .positions
         .iter()
@@ -1108,7 +1142,7 @@ fn a_large_page_decodes_on_the_pool_in_slot_order() {
     assert_eq!(
         case.pooled_decodes(),
         1,
-        "an eight-member page takes the decode pool"
+        "a page above the payload break-even takes the decode pool"
     );
     assert_eq!(
         case.inline_decodes(),
@@ -1172,7 +1206,8 @@ fn a_point_read_never_uses_the_decode_pool() {
 /// the error carries the corrupted slot's position.
 #[test]
 fn a_pooled_page_names_the_member_that_fails() {
-    let case = Case::new(8);
+    // 128 members of 5000 bytes cross the 512 KiB break-even.
+    let case = Case::with_big_values(128);
     let mut rows: Vec<(Bytes, VersionPosition)> = case
         .positions
         .iter()
@@ -1786,5 +1821,217 @@ fn a_read_declines_a_held_control_turn_before_the_registry() {
         value.expect("the lane serves the declined read"),
         Some(case.values[0].clone()),
         "the read returns its member after the hold ended"
+    );
+}
+
+/// A single sequential caller over a two-lane owner takes the caller-inline
+/// route for every read after each lane's cache holds its grant.
+///
+/// The inline selector and the lane admission share one round-robin index per
+/// owner. If each read consumes an index in the inline attempt and another one
+/// in the lane admission, a sequential caller probes one lane inline while the
+/// worker opens its grant on the other lane, so the inline route never sees a
+/// ready grant (`fallback_grant` = every read) even though every read resolves
+/// a cached grant on the lane route. Consuming one index per read, by whichever
+/// route serves it, lets the first two reads warm one lane each and the rest go
+/// inline.
+#[test]
+fn a_sequential_caller_reads_inline_once_both_lanes_are_warm() {
+    let case = Case::with_lanes(
+        6,
+        WAIT,
+        crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        2,
+    );
+    let mut values = Vec::new();
+    for slot in 0..6 {
+        let value = case
+            .reader
+            .read(KeySpace(0), &case.keys[slot], case.positions[slot])
+            .unwrap()
+            .expect("a put member returns its value");
+        values.push(value);
+    }
+    for (slot, value) in values.iter().enumerate() {
+        assert_eq!(
+            value, &case.values[slot],
+            "read {slot} returns the member's exact bytes"
+        );
+    }
+    assert_eq!(
+        case.inline_reads(),
+        4,
+        "the first read on each lane resolves its grant, the other four go inline"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        2,
+        "only the two cold lanes decline for a missing grant"
+    );
+    assert_eq!(
+        case.actor_reads(),
+        2,
+        "the actor serves only the two cold-lane reads"
+    );
+}
+
+/// A cold lane has no cached grant: the inline route declines, the lane worker
+/// opens the grant and returns the member's exact bytes, and the next read on
+/// that lane is served inline.
+#[test]
+fn an_inline_decline_without_a_grant_serves_the_exact_bytes_and_warms_the_lane() {
+    let case = Case::new(2);
+    let first = case
+        .reader
+        .read(KeySpace(0), &case.keys[0], case.positions[0])
+        .unwrap()
+        .expect("the first read returns its member");
+    assert_eq!(
+        first, case.values[0],
+        "the fallback returns the member's exact bytes"
+    );
+    assert_eq!(
+        case.inline_reads(),
+        0,
+        "no cached grant yet, so the first read took the lane"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        1,
+        "the missing grant is the recorded decline"
+    );
+    let second = case
+        .reader
+        .read(KeySpace(0), &case.keys[1], case.positions[1])
+        .unwrap()
+        .expect("the second read returns its member");
+    assert_eq!(
+        second, case.values[1],
+        "the inline read returns the member's exact bytes"
+    );
+    assert_eq!(
+        case.inline_reads(),
+        1,
+        "the lane's cached grant serves the next read inline"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        1,
+        "no further grant decline once the lane is warm"
+    );
+}
+
+/// Per-lane readiness for the round-robin split: the inline probe and the lane
+/// fallback must agree on one lane per read. A decline leaves the lane it
+/// probed cold and the fallback warms that same lane; consuming two slots per
+/// declined read would warm the *other* lane, so the inline probe would stay
+/// cold forever (the c1 `fallback_grant`-on-every-read signature).
+#[test]
+fn a_declined_inline_probe_and_its_fallback_share_one_lane() {
+    let case = Case::with_lanes(
+        2,
+        WAIT,
+        crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        2,
+    );
+    let position = case.positions[0];
+    assert!(
+        !case.lane_ready(0, &position),
+        "lane 0 is cold before its first read"
+    );
+    assert!(
+        !case.lane_ready(1, &position),
+        "lane 1 is cold before its first read"
+    );
+    let value = case
+        .reader
+        .read(KeySpace(0), &case.keys[0], position)
+        .unwrap()
+        .expect("a put member returns its value");
+    assert_eq!(
+        value, case.values[0],
+        "the fallback returns the exact bytes"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        1,
+        "the cold probe declined for its grant"
+    );
+    assert!(
+        case.lane_ready(0, &position),
+        "the fallback warmed the lane the inline probe peeked"
+    );
+    assert!(
+        !case.lane_ready(1, &position),
+        "no other lane was warmed, so both routes consumed one slot"
+    );
+}
+
+/// The caller hands a lane request straight into its lane's inbox: with the
+/// owner's reactor handle cleared (a stale submission path) the lane route
+/// still serves the read.
+///
+/// Negative control: restoring the reactor `try_send` in
+/// `submit_until_planned` fails this read with "read reactor stopped".
+#[test]
+fn a_lane_read_does_not_need_the_owner_reactor() {
+    let case = Case::new(1);
+    case.reads.reactors[0].clear();
+    let value = case
+        .reader
+        .read(KeySpace(0), &case.key, case.positions[0])
+        .expect("the lane worker is independent of the owner reactor");
+    assert_eq!(
+        case.inline_reads(),
+        0,
+        "a grantless caller takes the lane route"
+    );
+    assert_eq!(
+        value,
+        Some(case.values[0].clone()),
+        "the lane worker returns the written member"
+    );
+}
+
+/// A stop does not wait for an idle lane worker's grant-release timeout: the
+/// worker is woken through its inbox and rechecks `stopped` at once.
+///
+/// Both workers must first signal an entry into the grant-release wait, i.e.
+/// they passed the authority-state check. Without that, a stop could be seen
+/// by that first check and the test would pass without the wake.
+///
+/// Negative control: removing the per-lane `LiveLaneCommand::Wake` in
+/// `stop_actor` leaves both waiters in `wait_one(IDLE_GRANT_RELEASE)`, so
+/// `stop()` blocks for that timeout and this bound fails.
+#[test]
+fn stop_wakes_an_idle_lane_without_the_grant_release_timeout() {
+    // Two lanes: a wake missing for either one leaves a worker asleep for its
+    // grant-release timeout, and the reactor joins both.
+    let case = Case::with_lanes(
+        1,
+        WAIT,
+        crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        2,
+    );
+    wait_for(
+        &case,
+        "both idle lane workers to enter the grant-release wait",
+        |case| {
+            let enters = &case.reads.state.idle_wait_enters;
+            enters.entered(0) != 0 && enters.entered(1) != 0
+        },
+    );
+    let bound = live_lane::IDLE_GRANT_RELEASE / 2;
+    let started = Instant::now();
+    case.reads.stop();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < bound,
+        "stop() took {elapsed:?}, so an idle lane waited for its {:?} grant-release timeout instead of a wake",
+        live_lane::IDLE_GRANT_RELEASE
+    );
+    assert!(
+        case.reads.state.stopped.load(Ordering::Acquire),
+        "the stop published its state before it returned"
     );
 }

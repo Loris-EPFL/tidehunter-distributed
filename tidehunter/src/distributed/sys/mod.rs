@@ -20,21 +20,28 @@ pub(crate) use imp::*;
     expect(dead_code, reason = "only the Linux ring reads submissions")
 )]
 pub(crate) enum Sqe {
+    /// `fixed_file` sends `fd` as an index into the ring's registered file
+    /// table (`IOSQE_FIXED_FILE`) instead of as a descriptor.
     Read {
         fd: std::os::fd::RawFd,
         buf: *mut u8,
         len: u32,
         offset: u64,
+        fixed_file: bool,
     },
     /// `data_sync` requests `RWF_DSYNC` (FUA on a block namespace).
+    /// `fixed_file` is the same registered-file index as on `Read`.
     Write {
         fd: std::os::fd::RawFd,
         buf: *const u8,
         len: u32,
         offset: u64,
         data_sync: bool,
+        fixed_file: bool,
     },
+    /// `fixed_file` is the same registered-file index as on `Read`.
     DataSync {
         fd: std::os::fd::RawFd,
+        fixed_file: bool,
     },
 }

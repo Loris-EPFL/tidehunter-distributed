@@ -14,7 +14,10 @@ fn bounded_groups_status_and_generations() {
     assert!(trace.begin(8, 1).is_none());
     call.finish(false);
     let snapshot = trace.snapshot();
-    assert_eq!(snapshot.dropped_calls, 1);
+    assert_eq!(
+        snapshot.dropped_calls, 0,
+        "a call shed by the sample limit is the limit, not a drop"
+    );
     assert_eq!(snapshot.calls[0].status, "error");
     assert_eq!(snapshot.calls[0].groups[0].members, [0, 2]);
     assert!(snapshot.calls[0].groups[0].membership_classified);
@@ -96,4 +99,35 @@ fn byte_budget_drops_calls_and_children() {
     assert_eq!(snapshot.budget_drops, 2);
     assert_eq!(snapshot.dropped_calls, 1);
     assert_eq!(snapshot.calls[0].dropped_children, 1);
+}
+
+/// A spent sample sheds calls without touching the trace mutex.
+///
+/// The limit is the contract, so the call is not counted as a drop either: a
+/// trace that has reached its limit costs one relaxed load per read.
+#[test]
+fn a_spent_sample_touches_no_mutex() {
+    let trace = Arc::new(ReadTrace::default());
+    trace.arm(1);
+    let call = trace.begin(1, 1).expect("the first call is sampled");
+    call.finish(true);
+    let held = trace.inner.lock();
+    // A begin that tried to lock would meet the held mutex and count it.
+    assert!(trace.begin(2, 1).is_none(), "the sample is spent");
+    drop(held);
+    assert_eq!(
+        trace.contention.load(Ordering::Relaxed),
+        0,
+        "a spent sample never contends for the trace mutex"
+    );
+    assert_eq!(
+        trace.started.load(Ordering::Relaxed),
+        1,
+        "the spent sample keeps its one call"
+    );
+    trace.arm(2);
+    assert!(
+        trace.begin(3, 1).is_some(),
+        "a re-armed sample accepts new calls"
+    );
 }

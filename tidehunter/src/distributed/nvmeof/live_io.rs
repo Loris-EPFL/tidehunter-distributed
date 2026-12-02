@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 mod buffers;
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use buffers::LiveWriteBuffer;
@@ -77,7 +79,10 @@ pub struct LiveCompletion {
 }
 
 /// Times are cumulative nanoseconds. Namespace flushes use barrier counters.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+///
+/// `Copy` because a read folds the whole block into its lane totals at every
+/// progress call; a copy is one `memcpy` and needs no clone path.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LiveIoStats {
     pub read_requests: u64,
     pub write_requests: u64,
@@ -122,12 +127,108 @@ pub struct LiveIoStats {
     /// io_uring enter calls that consumed at least one SQE.
     #[serde(default)]
     pub submit_calls: u64,
+    /// The queue's ring was created with `IORING_SETUP_IOPOLL` in effect.
+    /// Filled once at creation from the ring itself: a feature probe, not an
+    /// error.
+    #[serde(default)]
+    pub ring_iopoll: bool,
+    /// The queue's ring reports `IORING_FEAT_EXT_ARG`, so a timed enter can
+    /// wait. Filled once at creation from the ring itself.
+    #[serde(default)]
+    pub ring_ext_arg: bool,
+    /// The queue's namespace descriptors are in the ring's registered file
+    /// table, so submissions name an index and skip the kernel's per-operation
+    /// `fget`/`fput`. False when registration was refused; the queue then
+    /// submits plain descriptors.
+    #[serde(default)]
+    pub file_ring_registered: bool,
+}
+
+/// Read-path counters since a recorded baseline.
+///
+/// The lane keeps one baseline per ring and folds the delta into its totals at
+/// every progress call. The delta is a few words, so the fold does not clone
+/// the whole statistics block. It carries every field the lane read path
+/// publishes: the completed read totals, the lent-byte total, and the three
+/// stage timings the lane records from these counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ReadIoDelta {
+    /// Any submission, completion or lent-byte change since the baseline.
+    pub(crate) active: bool,
+    pub(crate) operations: u64,
+    pub(crate) bytes: u64,
+    pub(crate) copy_bytes_avoided: u64,
+    pub(crate) submissions: u64,
+    pub(crate) completions: u64,
+    /// Nanoseconds, clamped to `u64` as the counter records them.
+    pub(crate) queue_ns: u64,
+    pub(crate) submit_ns: u64,
+    pub(crate) submit_to_cq_ns: u64,
+}
+
+impl LiveIoStats {
+    /// Read-path counters since `before`.
+    pub(crate) fn read_delta(&self, before: &Self) -> ReadIoDelta {
+        let ns = |value: u128| value.min(u64::MAX as u128) as u64;
+        ReadIoDelta {
+            active: self.submissions != before.submissions
+                || self.completions != before.completions
+                || self.copy_bytes_avoided != before.copy_bytes_avoided,
+            operations: self
+                .completed_read_ops
+                .saturating_sub(before.completed_read_ops),
+            bytes: self
+                .completed_read_bytes
+                .saturating_sub(before.completed_read_bytes),
+            copy_bytes_avoided: self
+                .copy_bytes_avoided
+                .saturating_sub(before.copy_bytes_avoided),
+            submissions: self.submissions.saturating_sub(before.submissions),
+            completions: self.completions.saturating_sub(before.completions),
+            queue_ns: ns(self.queue_ns.saturating_sub(before.queue_ns)),
+            submit_ns: ns(self.submit_ns.saturating_sub(before.submit_ns)),
+            submit_to_cq_ns: ns(self.submit_to_cq_ns.saturating_sub(before.submit_to_cq_ns)),
+        }
+    }
 }
 
 struct PlannedRead {
     offset: u64,
     len: usize,
     members: SmallVec<[MemberSlice; 1]>,
+}
+
+/// One namespace's submission target: its descriptor, or its index in the
+/// ring's registered file table.
+#[derive(Clone, Copy)]
+struct FileTarget {
+    /// The descriptor, or the registered index when `fixed_file` holds.
+    file: RawFd,
+    /// `IOSQE_FIXED_FILE`: `file` indexes the ring's registered file table.
+    fixed_file: bool,
+}
+
+/// One validated read request: the aligned blocks to submit and their charge.
+///
+/// Planning validates every range, sorts and merges members, and sums the
+/// charge. A caller that plans before it checks ring credit passes the same
+/// plan to submission, so those ranges are planned once per request instead of
+/// twice.
+pub(crate) struct ReadPlan {
+    reads: SmallVec<[PlannedRead; 1]>,
+    charge: usize,
+}
+
+impl ReadPlan {
+    /// SQE slots this plan takes.
+    pub(crate) fn slots(&self) -> usize {
+        self.reads.len()
+    }
+
+    /// Bytes this plan charges.
+    pub(crate) fn bytes(&self) -> usize {
+        self.charge
+    }
 }
 struct Operation {
     request: u64,
@@ -160,6 +261,12 @@ pub struct LiveIo {
     slots: usize,
     max_bytes: usize,
     allocated_bytes: usize,
+    /// Free blocks. These are deliberately not registered with the ring
+    /// (`IORING_REGISTER_BUFFERS`): a read block is lent to the caller's
+    /// retained slices and returns from whichever thread drops the last one,
+    /// while a registered region must be fixed at creation and must outlive
+    /// every reference into it, including past a ring that is being torn down.
+    /// File descriptors are registered instead; see [`Self::register_files`].
     pool: Vec<Buffer>,
     /// Blocks returned by dropped member slices; drained only by this queue.
     returns: mpsc::Receiver<Buffer>,
@@ -169,6 +276,13 @@ pub struct LiveIo {
     queued: VecDeque<u64>,
     next_token: u64,
     trace_queue: Option<u64>,
+    /// Namespace descriptors in the ring's registered file table, in attach
+    /// order (index 0 is this queue's own namespace). Zero when the kernel
+    /// refused the registration: submissions then use plain descriptors.
+    registered_files: usize,
+    /// A namespace was attached while the ring was busy, so the table does not
+    /// name it yet. The next submission on an idle ring re-registers the set.
+    files_dirty: bool,
     closed: bool,
     shutdown_at: Option<Instant>,
     fatal_at: Option<Instant>,
@@ -218,6 +332,9 @@ impl LiveIo {
             return Err(LiveIoError::Invalid("invalid queue limits"));
         }
         let ring = Ring::new(max_inflight_slots.next_power_of_two() as u32, polled)?;
+        // Record what the ring actually negotiated, so a diagnostic export can
+        // tell a polled queue from an interrupt one.
+        let features = ring.features();
         // At most one returned block per slot is queued, and no more than
         // `max_inflight_bytes` of them (see `ReturnLane`).
         let (sender, returns) = mpsc::sync_channel(max_inflight_slots);
@@ -226,7 +343,7 @@ impl LiveIo {
             queued_bytes: AtomicUsize::new(0),
             max_bytes: max_inflight_bytes,
         });
-        Ok(Self {
+        let mut io = Self {
             ring,
             namespace: namespace.into(),
             attached: Vec::new(),
@@ -242,10 +359,16 @@ impl LiveIo {
             queued: VecDeque::with_capacity(max_inflight_slots),
             next_token: 1,
             trace_queue: None,
+            registered_files: 0,
+            files_dirty: false,
             closed: false,
             shutdown_at: None,
             fatal_at: None,
-            stats: LiveIoStats::default(),
+            stats: LiveIoStats {
+                ring_iopoll: features.iopoll,
+                ring_ext_arg: features.ext_arg,
+                ..LiveIoStats::default()
+            },
             used_bytes: 0,
             #[cfg(test)]
             fail_buffer_after: None,
@@ -268,30 +391,83 @@ impl LiveIo {
             held_completions: Vec::new(),
             #[cfg(test)]
             expire_read_after_submit: false,
-        })
+        };
+        io.register_files();
+        Ok(io)
     }
+
+    /// Put every namespace descriptor in the ring's registered file table, so
+    /// a submission names an index and the kernel skips its per-operation
+    /// `fget`/`fput` on the one struct file that every caller shares.
+    ///
+    /// The table is replaced whole, because `IORING_REGISTER_FILES` refuses a
+    /// ring that already has one (`EBUSY`): an idle queue unregisters first,
+    /// then registers the complete set in attach order, so every index keeps
+    /// its namespace. A queue with any SQE outstanding keeps its current table
+    /// and the new namespace submits its plain descriptor; replacing the table
+    /// under a queued SQE would point it at another file.
+    ///
+    /// A refusal is a feature probe, not an error. When no index is registered,
+    /// the recorded count is zero and no submission names an index, so the
+    /// queue runs on plain descriptors.
+    fn register_files(&mut self) {
+        if self.registered_files != 0 {
+            if !self.operations.is_empty() {
+                self.files_dirty = true;
+                return;
+            }
+            // Nothing is in flight or queued, so the clear cannot meet a
+            // request reference. A refusal here is left to the registration
+            // below, which then records zero.
+            let _ = self.ring.unregister_files();
+            self.registered_files = 0;
+        }
+        let mut files = Vec::with_capacity(1 + self.attached.len());
+        files.push(self.namespace.file.as_raw_fd());
+        files.extend(
+            self.attached
+                .iter()
+                .map(|namespace| namespace.file.as_raw_fd()),
+        );
+        self.registered_files = match self.ring.register_files(&files) {
+            Ok(()) => files.len(),
+            Err(_) => 0,
+        };
+        self.files_dirty = false;
+        self.stats.file_ring_registered = self.registered_files != 0;
+    }
+
+    /// Submission target of the namespace at `index`: `0` is this queue's own
+    /// namespace, `i + 1` is `attached[i]`.
+    fn target_for(&self, index: usize) -> Result<FileTarget, LiveIoError> {
+        let file = if index == 0 {
+            &self.namespace.file
+        } else {
+            &self
+                .attached
+                .get(index - 1)
+                .ok_or(LiveIoError::Invalid("invalid namespace slot"))?
+                .file
+        };
+        Ok(self.target(index, file))
+    }
+
+    fn target(&self, index: usize, file: &std::fs::File) -> FileTarget {
+        if index < self.registered_files {
+            FileTarget {
+                file: index as RawFd,
+                fixed_file: true,
+            }
+        } else {
+            FileTarget {
+                file: file.as_raw_fd(),
+                fixed_file: false,
+            }
+        }
+    }
+
     pub(crate) fn register_worker_wake(&self, fd: std::os::fd::RawFd) -> io::Result<()> {
         self.ring.register_eventfd(fd)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn hold_completions(&mut self, ids: &[u64]) {
-        self.held_ids.clear();
-        self.held_ids.extend_from_slice(ids);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn release_held(&mut self) {
-        self.held_ids.clear();
-    }
-
-    /// The next accepted read is submitted normally, then its deadline is set
-    /// to the insertion time. The kernel CQE arrives for a request already
-    /// past its deadline: a terminal success, observed late. No sleep and no
-    /// device delay are involved.
-    #[cfg(test)]
-    pub(crate) fn expire_read_after_submit(&mut self) {
-        self.expire_read_after_submit = true;
     }
 
     pub(crate) fn attach(
@@ -311,81 +487,103 @@ impl LiveIo {
         }
         let slot = NamespaceSlot(self.attached.len() as u32);
         self.attached.push(namespace);
+        // The table is replaced whole, so the indices of earlier namespaces do
+        // not move. A refusal keeps the previous table; see `register_files`.
+        self.register_files();
         Ok(slot)
     }
 
-    pub(crate) fn read_request_charge_at(
+    /// Plan one read against an attached namespace.
+    pub(crate) fn plan_read_request_at(
         &self,
         slot: NamespaceSlot,
         ranges: &[(u64, usize)],
-    ) -> Result<(usize, usize), LiveIoError> {
+    ) -> Result<ReadPlan, LiveIoError> {
         let namespace = self
             .attached
             .get(slot.0 as usize)
             .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
-        let reads = self.plan_reads(namespace.bytes, ranges)?;
-        Ok((reads.len(), self.plan_charge(&reads)?))
+        self.plan_read_request_in(namespace.bytes, ranges)
     }
 
-    pub(crate) fn submit_reads_at(
+    /// Plan one read against this queue's own namespace.
+    pub(crate) fn plan_read_request(
+        &self,
+        ranges: &[(u64, usize)],
+    ) -> Result<ReadPlan, LiveIoError> {
+        self.plan_read_request_in(self.namespace.bytes, ranges)
+    }
+
+    fn plan_read_request_in(
+        &self,
+        bytes: u64,
+        ranges: &[(u64, usize)],
+    ) -> Result<ReadPlan, LiveIoError> {
+        let reads = self.plan_reads(bytes, ranges)?;
+        let charge = self.plan_charge(&reads)?;
+        Ok(ReadPlan { reads, charge })
+    }
+
+    /// Submit a read planned against an attached namespace.
+    pub(crate) fn submit_planned_reads_at(
         &mut self,
         id: u64,
         slot: NamespaceSlot,
-        ranges: &[(u64, usize)],
+        plan: ReadPlan,
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        let namespace = self
-            .attached
-            .get(slot.0 as usize)
-            .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
-        let reads = self.plan_reads(namespace.bytes, ranges)?;
-        let fd = namespace.file.as_raw_fd();
-        let outcome = self.submit(fd, id, reads, None, deadline, trace)?;
+        // Validate the slot here; `submit` resolves the descriptor by index.
+        if self.attached.get(slot.0 as usize).is_none() {
+            return Err(LiveIoError::Invalid("invalid namespace slot"));
+        }
+        self.submit_planned(slot.0 as usize + 1, id, plan, deadline, trace)
+    }
+
+    /// Submit a read planned against this queue's own namespace.
+    pub(crate) fn submit_planned_reads_traced(
+        &mut self,
+        id: u64,
+        plan: ReadPlan,
+        deadline: Instant,
+        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        self.submit_planned(0, id, plan, deadline, trace)
+    }
+
+    fn submit_planned(
+        &mut self,
+        file_index: usize,
+        id: u64,
+        plan: ReadPlan,
+        deadline: Instant,
+        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        let outcome = self.submit(file_index, id, plan.reads, None, deadline, trace)?;
         if outcome == LiveSubmitOutcome::Submitted {
+            // Start the I/O now: a lane keeps several requests in flight and
+            // must not wait for its next progress call to submit.
             let _ = self.flush_submissions();
         }
         Ok(outcome)
     }
-    /// Override one harvested CQE only after the real kernel operation retires.
-    /// Test-only: no submission or buffer lifetime is simulated.
-    #[cfg(test)]
-    pub(crate) fn override_next_completion_result(&mut self, result: i32) {
-        self.next_completion_result = Some(result);
-    }
-    #[cfg(test)]
-    pub(crate) fn override_completion_result(&mut self, id: u64, result: i32) {
-        self.completion_results.push((id, result));
-    }
+
     /// Errno of the last completed namespace write, when it failed. Read by the
     /// write resume to decide whether a lost write is a transport break.
     pub(crate) fn last_write_errno(&self) -> Option<i32> {
         self.last_write_errno
     }
-    /// Test only: fail the next submission with `errno`, before any SQE.
-    #[cfg(test)]
-    pub(crate) fn override_submit_result(&mut self, errno: i32) {
-        self.next_submit_result = Some(errno);
-    }
-    /// Test only: fail the next `submit_pending_write` with `errno`, as the
-    /// kernel submit syscall does for a queue whose controller was deleted.
-    #[cfg(test)]
-    pub(crate) fn override_pending_submit_result(&mut self, errno: i32) {
-        self.next_pending_submit_result = Some(errno);
-    }
-    /// Test only: `(offset, len)` of every accepted write, in order.
-    #[cfg(test)]
-    pub(crate) fn submitted_writes(&self) -> &[(u64, usize)] {
-        &self.submitted_writes
+
+    pub fn stats(&self) -> LiveIoStats {
+        self.stats
     }
 
-    /// Whether each submitted write carried FUA, in submission order.
-    #[cfg(test)]
-    pub(crate) fn submitted_data_sync(&self) -> &[bool] {
-        &self.submitted_data_sync
-    }
-    pub fn stats(&self) -> LiveIoStats {
-        self.stats.clone()
+    /// Fold the read counters since `recorded` into `recorded` and return the
+    /// delta. One copy of the block, not a clone plus a copy.
+    pub(crate) fn fold_read_stats(&self, recorded: &mut LiveIoStats) -> ReadIoDelta {
+        let delta = self.stats.read_delta(recorded);
+        *recorded = self.stats;
+        delta
     }
     pub fn namespace(&self) -> &LiveNamespace {
         &self.namespace
@@ -397,16 +595,6 @@ impl LiveIo {
     /// Accepted SQE operations without a terminal CQE.
     pub(crate) fn outstanding(&self) -> usize {
         self.operations.len()
-    }
-
-    /// Terminal CQEs observed but not yet delivered, for the read path only.
-    ///
-    /// The test hook `hold_completions` retires an operation and postpones
-    /// its delivery. A reader must treat that completion as outstanding: its
-    /// result has not been harvested, exactly like a CQE the ring still holds.
-    #[cfg(test)]
-    pub(crate) fn outstanding_with_held(&self) -> usize {
-        self.operations.len() + self.held_completions.len()
     }
     /// Whether this queue polls completions instead of sleeping on its ring.
     pub(crate) fn polled(&self) -> bool {
@@ -427,26 +615,6 @@ impl LiveIo {
     /// Total request credit, for the check that a read fits an idle queue.
     pub(crate) fn capacity(&self) -> (usize, usize) {
         (self.slots, self.max_bytes)
-    }
-    /// Safe upper bound for one member: its aligned block plus alignment slack.
-    /// Summing member charges remains safe when a request merges reads.
-    pub(crate) fn read_charge(&self, offset: u64, len: usize) -> Result<usize, LiveIoError> {
-        let (_, size, _) = self.range(self.namespace.bytes, offset, len)?;
-        let alignment = (self.namespace.block_size as usize).max(4096);
-        size.checked_add(alignment - 1)
-            .ok_or(LiveIoError::Invalid("request charge overflow"))
-    }
-    /// Exact `(SQE slots, bytes)` taken by this complete request after merging.
-    /// Like submission, validates every range and allows duplicate members.
-    pub(crate) fn read_request_charge(
-        &self,
-        ranges: &[(u64, usize)],
-    ) -> Result<(usize, usize), LiveIoError> {
-        if let &[(offset, len)] = ranges {
-            return Ok((1, self.read_charge(offset, len)?));
-        }
-        let reads = self.plan_reads(self.namespace.bytes, ranges)?;
-        Ok((reads.len(), self.plan_charge(&reads)?))
     }
     fn plan_charge(&self, reads: &[PlannedRead]) -> Result<usize, LiveIoError> {
         let slack = (self.namespace.block_size as usize).max(4096) - 1;
@@ -650,7 +818,7 @@ impl LiveIo {
             return Err(LiveIoError::Invalid("write must cover aligned whole frame"));
         }
         self.submit(
-            self.namespace.file.as_raw_fd(),
+            0,
             id,
             smallvec::smallvec![PlannedRead {
                 offset: start,
@@ -675,7 +843,7 @@ impl LiveIo {
         }
         // Only flush admission passes a zero-length operation to `submit`.
         match self.submit(
-            self.namespace.file.as_raw_fd(),
+            0,
             id,
             smallvec::smallvec![PlannedRead {
                 offset: 0,
@@ -702,6 +870,7 @@ impl LiveIo {
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         self.submit_reads_traced(id, ranges, deadline, None)
     }
+    /// Plan and submit one read against this queue's own namespace.
     pub(crate) fn submit_reads_traced(
         &mut self,
         id: u64,
@@ -709,25 +878,12 @@ impl LiveIo {
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        let reads = self.plan_reads(self.namespace.bytes, ranges)?;
-        let outcome = self.submit(
-            self.namespace.file.as_raw_fd(),
-            id,
-            reads,
-            None,
-            deadline,
-            trace,
-        )?;
-        if outcome == LiveSubmitOutcome::Submitted {
-            // Start the I/O now: a lane keeps several requests in flight and
-            // must not wait for its next progress call to submit.
-            let _ = self.flush_submissions();
-        }
-        Ok(outcome)
+        let plan = self.plan_read_request(ranges)?;
+        self.submit_planned_reads_traced(id, plan, deadline, trace)
     }
     fn submit(
         &mut self,
-        fd: RawFd,
+        file_index: usize,
         id: u64,
         ranges: SmallVec<[PlannedRead; 1]>,
         mut data: Option<(WriteData<'_>, LiveWriteSync)>,
@@ -740,6 +896,13 @@ impl LiveIo {
         if ranges.is_empty() || self.requests.contains_key(&id) {
             return Err(LiveIoError::Invalid("empty or duplicate request"));
         }
+        // A namespace attached under load is not in the file table yet; an
+        // idle ring re-registers the set before this SQE is built, so its
+        // index is valid.
+        if self.files_dirty && self.operations.is_empty() {
+            self.register_files();
+        }
+        let target = self.target_for(file_index)?;
         if Instant::now() >= deadline {
             // Nothing was submitted and no buffer left the pool: the caller
             // may retry this read. A reused buffer could still receive DMA, so
@@ -808,21 +971,26 @@ impl LiveIo {
             }
             let token = self.next_token + index as u64;
             let entry = if flush {
-                Sqe::DataSync { fd }
+                Sqe::DataSync {
+                    fd: target.file,
+                    fixed_file: target.fixed_file,
+                }
             } else if data.is_some() {
                 Sqe::Write {
-                    fd,
+                    fd: target.file,
                     buf: buffer.ptr(),
                     len: len as u32,
                     offset,
                     data_sync: matches!(data, Some((_, LiveWriteSync::Data))),
+                    fixed_file: target.fixed_file,
                 }
             } else {
                 Sqe::Read {
-                    fd,
+                    fd: target.file,
                     buf: buffer.ptr(),
                     len: len as u32,
                     offset,
+                    fixed_file: target.fixed_file,
                 }
             };
             entries.push((entry, token));

@@ -7,6 +7,20 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+/// Whether the kernel reports `IORING_FEAT_EXT_ARG`.
+///
+/// This is a kernel property, not a ring option, so one probe serves every
+/// ring, and it records what the kernel reports instead of a version test. The
+/// read path does not rely on it for polled I/O: an IOPOLL enter ignores the
+/// `EXT_ARG` timeout, so only interrupt-ring waits use a timed enter.
+static TIMED_WAIT_SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    IoUring::new(2).is_ok_and(|ring| ring.params().is_feature_ext_arg())
+});
+
+pub(crate) fn timed_wait_supported() -> bool {
+    *TIMED_WAIT_SUPPORTED
+}
+
 /// `None`: Linux runs the leased live NVMe-oF route.
 pub(crate) fn route_unavailable() -> Option<String> {
     None
@@ -77,31 +91,104 @@ pub(crate) fn allocate(file: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// The io_uring features this ring was created with, as the kernel reports
+/// them. A flag is present only when the kernel accepted it: no version test
+/// decides it, because a vendor kernel can backport one flag and not another.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RingFeatures {
+    /// `IORING_SETUP_IOPOLL` was requested and is in effect.
+    pub(crate) iopoll: bool,
+    /// The kernel reports `IORING_FEAT_EXT_ARG`. It is honored on interrupt
+    /// rings only: an IOPOLL enter ignores the timeout.
+    pub(crate) ext_arg: bool,
+}
+
+/// Mark an entry as naming a registered file index instead of a descriptor.
+fn with_fixed_file(entry: io_uring::squeue::Entry, fixed_file: bool) -> io_uring::squeue::Entry {
+    if fixed_file {
+        entry.flags(io_uring::squeue::Flags::FIXED_FILE)
+    } else {
+        entry
+    }
+}
+
 /// One io_uring owned by a single queue thread, without SQPOLL.
-pub(crate) struct Ring(IoUring);
+pub(crate) struct Ring {
+    ring: IoUring,
+    features: RingFeatures,
+}
 
 impl Ring {
     /// `polled` requests IOPOLL; the ring never falls back to interrupt mode.
+    /// The requested setup flags are read back from the built ring, so the
+    /// feature set records what the kernel accepted.
     pub(crate) fn new(entries: u32, polled: bool) -> io::Result<Self> {
         let mut builder = IoUring::builder();
         builder.dontfork();
         if polled {
             builder.setup_iopoll();
         }
-        builder.build(entries).map(Self)
+        let ring = builder.build(entries)?;
+        let features = RingFeatures {
+            iopoll: ring.params().is_setup_iopoll(),
+            ext_arg: timed_wait_supported(),
+        };
+        if polled && !features.iopoll {
+            // The kernel accepted the ring but not polled completions: refuse
+            // rather than serve this queue with interrupt completions.
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "IORING_SETUP_IOPOLL not in effect",
+            ));
+        }
+        Ok(Self { ring, features })
+    }
+
+    pub(crate) fn features(&self) -> RingFeatures {
+        self.features
+    }
+
+    /// Register `files` for `IOSQE_FIXED_FILE` submissions.
+    pub(crate) fn register_files(&self, files: &[RawFd]) -> io::Result<()> {
+        self.ring.submitter().register_files(files)
+    }
+
+    /// Register `bufs` for fixed-buffer submissions.
+    ///
+    /// # Safety
+    /// Every region must stay mapped and must not be released or handed to
+    /// another owner until it is unregistered; the kernel pins and DMAs into
+    /// it by address.
+    #[expect(
+        dead_code,
+        reason = "fixed-buffer submissions await the Main decision on the fixed-buffer contract"
+    )]
+    pub(crate) unsafe fn register_buffers(&self, bufs: &[libc::iovec]) -> io::Result<()> {
+        // SAFETY: the caller upholds the lifetime and ownership contract of
+        // the registered regions; this wrapper adds no aliasing.
+        unsafe { self.ring.submitter().register_buffers(bufs) }
+    }
+
+    pub(crate) fn unregister_files(&self) -> io::Result<()> {
+        self.ring.submitter().unregister_files()
+    }
+
+    #[expect(dead_code, reason = "pairs with `register_buffers`")]
+    pub(crate) fn unregister_buffers(&self) -> io::Result<()> {
+        self.ring.submitter().unregister_buffers()
     }
 
     pub(crate) fn register_eventfd(&self, fd: RawFd) -> io::Result<()> {
-        self.0.submitter().register_eventfd(fd)
+        self.ring.submitter().register_eventfd(fd)
     }
 
     /// Descriptor that polls readable while the completion queue holds an entry.
     pub(crate) fn as_raw_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
+        self.ring.as_raw_fd()
     }
 
     pub(crate) fn completion_ready(&mut self) -> bool {
-        !self.0.completion().is_empty()
+        !self.ring.completion().is_empty()
     }
 
     /// Queue every entry, or none (`false`: the submission queue is full).
@@ -119,22 +206,33 @@ impl Ring {
                         buf,
                         len,
                         offset,
-                    } => opcode::Read::new(types::Fd(fd), buf, len)
-                        .offset(offset)
-                        .build(),
+                        fixed_file,
+                    } => with_fixed_file(
+                        opcode::Read::new(types::Fd(fd), buf, len)
+                            .offset(offset)
+                            .build(),
+                        fixed_file,
+                    ),
                     Sqe::Write {
                         fd,
                         buf,
                         len,
                         offset,
                         data_sync,
-                    } => opcode::Write::new(types::Fd(fd), buf, len)
-                        .offset(offset)
-                        .rw_flags(if data_sync { libc::RWF_DSYNC } else { 0 })
-                        .build(),
-                    Sqe::DataSync { fd } => opcode::Fsync::new(types::Fd(fd))
-                        .flags(types::FsyncFlags::DATASYNC)
-                        .build(),
+                        fixed_file,
+                    } => with_fixed_file(
+                        opcode::Write::new(types::Fd(fd), buf, len)
+                            .offset(offset)
+                            .rw_flags(if data_sync { libc::RWF_DSYNC } else { 0 })
+                            .build(),
+                        fixed_file,
+                    ),
+                    Sqe::DataSync { fd, fixed_file } => with_fixed_file(
+                        opcode::Fsync::new(types::Fd(fd))
+                            .flags(types::FsyncFlags::DATASYNC)
+                            .build(),
+                        fixed_file,
+                    ),
                 }
                 .user_data(user_data)
             })
@@ -142,18 +240,18 @@ impl Ring {
         // SAFETY: the caller keeps every named buffer and descriptor valid until
         // its completion. No SQPOLL observes SQEs before submit.
         // push_multiple is all-or-nothing.
-        unsafe { self.0.submission().push_multiple(&entries) }.is_ok()
+        unsafe { self.ring.submission().push_multiple(&entries) }.is_ok()
     }
 
     /// Entries queued but not yet consumed by the kernel.
     pub(crate) fn queued(&mut self) -> usize {
-        self.0.submission().len()
+        self.ring.submission().len()
     }
 
     /// Submit queued entries and wait up to `timeout` for one completion.
     pub(crate) fn submit_and_wait_timeout(&mut self, timeout: Duration) -> io::Result<usize> {
         let timespec = types::Timespec::from(timeout);
-        self.0
+        self.ring
             .submitter()
             .submit_with_args(1, &types::SubmitArgs::new().timespec(&timespec))
     }
@@ -162,15 +260,15 @@ impl Ring {
     /// queued, as an IOPOLL ring must to make progress.
     pub(crate) fn submit(&mut self, reap: bool) -> io::Result<usize> {
         if reap {
-            self.0.submit_and_wait(0)
+            self.ring.submit_and_wait(0)
         } else {
-            self.0.submit()
+            self.ring.submit()
         }
     }
 
     /// The next completion as `(user_data, result)`.
     pub(crate) fn next_completion(&mut self) -> Option<(u64, i32)> {
-        self.0
+        self.ring
             .completion()
             .next()
             .map(|cqe| (cqe.user_data(), cqe.result()))

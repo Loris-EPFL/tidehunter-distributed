@@ -32,7 +32,7 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::nvmeof::live_connect::{ControllerAdoption, LiveConnectTarget};
 use crate::distributed::nvmeof::live_io::{
     LiveCompletion, LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome,
-    NamespaceSlot,
+    NamespaceSlot, ReadIoDelta,
 };
 use crate::distributed::nvmeof::live_metrics::{
     LiveNamespaceIdentity, LiveNvmeCounters, LiveRouteEvidence, LiveTimingStage,
@@ -45,11 +45,12 @@ use crate::distributed::nvmeof::live_storage::{
     FILES_PER_SUBSYSTEM, LiveWalSegment, wal_export_name,
 };
 use crate::distributed::remote_db::ReadTraceChild;
+use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use connect::{ConnectError, connect_budget, failed, failed_io, member_range, pool_deadline};
 use minibytes::Bytes;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -156,6 +157,31 @@ pub(super) fn record_read_io_stats(
     );
 }
 
+/// Record one pre-computed delta. Field for field what
+/// [`record_read_io_stats`] records, without a second copy of the block.
+pub(super) fn record_read_io_delta(
+    counters: &LiveNvmeCounters,
+    delta: ReadIoDelta,
+    recovery: bool,
+) {
+    if !delta.active {
+        return;
+    }
+    if recovery {
+        counters.record_recovery_read(delta.operations, delta.bytes);
+    } else {
+        counters.record_read(delta.operations, delta.bytes);
+    }
+    counters.record_copy_bytes_avoided(delta.copy_bytes_avoided);
+    counters.record_timing(LiveTimingStage::Queue, delta.queue_ns, delta.submissions);
+    counters.record_timing(LiveTimingStage::Submit, delta.submit_ns, delta.submissions);
+    counters.record_timing(
+        LiveTimingStage::Completion,
+        delta.submit_to_cq_ns,
+        delta.completions,
+    );
+}
+
 /// Identifies one request in a lane; unique for the lane's lifetime.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct LiveReadToken(u64);
@@ -235,25 +261,30 @@ impl LiveReadWaker {
         Err(std::io::ErrorKind::Interrupted.into())
     }
     fn drain(&self) -> std::io::Result<()> {
-        let mut count = 0u64;
-        for _ in 0..EINTR_RETRIES {
-            // SAFETY: the descriptor is a live non-blocking eventfd owned by
-            // `self`; the buffer is eight writable bytes.
-            let read = unsafe { libc::read(self.0.as_raw_fd(), (&raw mut count).cast(), 8) };
-            if read == 8 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            match error.kind() {
-                std::io::ErrorKind::Interrupted => {}
-                // EAGAIN: no wake pending, for example one already drained.
-                std::io::ErrorKind::WouldBlock if read < 0 => return Ok(()),
-                _ if read >= 0 => return Err(std::io::Error::other("short eventfd read")),
-                _ => return Err(error),
-            }
-        }
-        Err(std::io::ErrorKind::Interrupted.into())
+        drain_eventfd(self.0.as_raw_fd())
     }
+}
+
+/// Read one eventfd counter. `WouldBlock` is success: no wake is pending.
+fn drain_eventfd(fd: RawFd) -> std::io::Result<()> {
+    let mut count = 0u64;
+    for _ in 0..EINTR_RETRIES {
+        // SAFETY: the descriptor is a live non-blocking eventfd owned by the
+        // caller; the buffer is eight writable bytes.
+        let read = unsafe { libc::read(fd, (&raw mut count).cast(), 8) };
+        if read == 8 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => {}
+            // EAGAIN: no wake pending, for example one already drained.
+            std::io::ErrorKind::WouldBlock if read < 0 => return Ok(()),
+            _ if read >= 0 => return Err(std::io::Error::other("short eventfd read")),
+            _ => return Err(error),
+        }
+    }
+    Err(std::io::ErrorKind::Interrupted.into())
 }
 
 /// Blocks until a ring in `ios` has a CQE, the waker fires or `timeout` ends.
@@ -317,18 +348,25 @@ fn wait_ready<'a>(
     if fds[..rings].iter().any(|fd| fd.revents != 0) {
         return Ok(LiveReadWait::Ready);
     }
-    if let Some(waker) = waker {
+    // Only the waker is left, and poll reported it readable: drain exactly that
+    // wake. A waker poll did not report keeps its count for the next wait.
+    if let Some(waker) = waker
+        && fds[rings].revents != 0
+    {
         waker.drain().map_err(TcpError::component)?;
     }
     Ok(LiveReadWait::Woken)
 }
 
-/// Blocks until an inline flight's ring has a CQE or `timeout` passes.
+/// Blocks until an inline flight's ring has a CQE, the lane waker fires or
+/// `timeout` passes. The waker is drained only when `poll(2)` reports it
+/// readable, so a wait that only the ring ends costs no eventfd read.
+///
 /// Returns `Ok(())` on readiness or timeout; `Err` only when `poll(2)` itself
 /// fails, which means the ring cannot be trusted to wake.
 pub(crate) fn inline_wait_ready(
-    fd: std::os::fd::RawFd,
-    waker: Option<std::os::fd::RawFd>,
+    fd: RawFd,
+    waker: Option<RawFd>,
     timeout: Duration,
 ) -> Result<(), TcpError> {
     let until = Instant::now() + timeout;
@@ -353,6 +391,11 @@ pub(crate) fn inline_wait_ready(
         // open for this call; an absent waker uses fd -1, which poll ignores.
         let ready = unsafe { libc::poll(entries.as_mut_ptr(), 2, millis) };
         if ready >= 0 {
+            if entries[1].revents != 0
+                && let Some(waker) = waker
+            {
+                drain_eventfd(waker).map_err(TcpError::component)?;
+            }
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
@@ -596,17 +639,15 @@ fn lru_victim(grants: impl Iterator<Item = (usize, bool, u64)>) -> Option<usize>
 }
 
 fn fold_stats(counters: Option<&LiveNvmeCounters>, grant: &mut Grant) {
-    let after = grant.io.stats();
+    let delta = grant.io.fold_read_stats(&mut grant.recorded);
     if let Some(counters) = counters {
-        record_read_io_stats(counters, &grant.recorded, &after, false);
+        record_read_io_delta(counters, delta, false);
     }
-    grant.recorded = after;
-    if let Some(io) = &grant.inline_io {
-        let after = io.stats();
+    if let Some(io) = &mut grant.inline_io {
+        let delta = io.fold_read_stats(&mut grant.inline_recorded);
         if let Some(counters) = counters {
-            record_read_io_stats(counters, &grant.inline_recorded, &after, false);
+            record_read_io_delta(counters, delta, false);
         }
-        grant.inline_recorded = after;
     }
 }
 
@@ -797,11 +838,11 @@ pub(crate) struct LiveReadCache {
     active_requests: usize,
     /// Inline flights per cached grant (A3), keyed by grant id. Reached only
     /// under the lane's driver lock, so no separate lock guards the map.
-    inline_grants: HashMap<u64, inline::InlineGrant>,
+    inline_grants: HashMap<u64, inline::InlineGrant, PositionHashBuilder>,
     /// Inline request ids that may still produce a CQE after their owner
     /// returned. A later progress call discards those completions instead of
     /// treating them as an unknown lane flight.
-    inline_pending_ids: HashSet<u64>,
+    inline_pending_ids: HashSet<u64, PositionHashBuilder>,
     /// Read counters of this lane's client, captured so an inline submission
     /// never takes the client lock.
     lane_counters: Option<Arc<LiveNvmeCounters>>,
@@ -878,8 +919,8 @@ impl LiveReadCache {
             requests: BTreeMap::new(),
             flights: HashMap::new(),
             active_requests: 0,
-            inline_grants: HashMap::new(),
-            inline_pending_ids: HashSet::new(),
+            inline_grants: HashMap::with_hasher(PositionHashBuilder),
+            inline_pending_ids: HashSet::with_hasher(PositionHashBuilder),
             lane_counters: None,
             lane_io_timeout: None,
             lane_pool: None,
@@ -1888,6 +1929,10 @@ impl LiveReadCache {
         .map_err(failed)?;
         let recorded = io.stats();
         let mut inline_io = if config.queue_geometry.poll_queues > 0 {
+            // The inline ring is the polled one. A kernel or namespace that
+            // refuses polled I/O fails here: name the controller and the
+            // option, and never fall back to the interrupt ring.
+            let poll_queues = config.queue_geometry.poll_queues;
             Some(
                 LiveIo::new(
                     namespace.clone(),
@@ -1895,7 +1940,14 @@ impl LiveReadCache {
                     config.max_inflight_bytes,
                     true,
                 )
-                .map_err(failed)?,
+                .map_err(|error| {
+                    failed(format!(
+                        "polled inline ring refused for controller {} namespace {} \
+                         (nr_poll_queues={poll_queues}): {error}",
+                        lease.binding().nqn,
+                        opened.namespace_path.display()
+                    ))
+                })?,
             )
         } else {
             None
@@ -1979,25 +2031,27 @@ impl LiveReadCache {
         // Usually the full group fits and needs one plan. Under pressure,
         // shorten at most 32 times. Do not binary-search: a later bridging
         // range can reduce the SQE count of an earlier prefix.
+        let mut planned = None;
         for _ in 0..ranges.len() {
             let slot = grant.scope.slot(&state.positions[selected[0]]);
-            let charge = match slot {
-                Some(slot) => grant.io.read_request_charge_at(slot, &ranges),
-                None => grant.io.read_request_charge(&ranges),
-            };
-            let (operations, bytes) = charge.map_err(TcpError::component)?;
-            if operations <= free_slots && bytes <= free_bytes {
+            let plan = match slot {
+                Some(slot) => grant.io.plan_read_request_at(slot, &ranges),
+                None => grant.io.plan_read_request(&ranges),
+            }
+            .map_err(TcpError::component)?;
+            if plan.slots() <= free_slots && plan.bytes() <= free_bytes {
+                planned = Some(plan);
                 break;
             }
             ranges.pop();
             selected.pop();
         }
-        if ranges.is_empty() {
+        let Some(plan) = planned else {
             if free_slots == slot_capacity && free_bytes == byte_capacity {
                 return Err(TcpError::new("live record exceeds queue capacity"));
             }
             return Ok(Group::Blocked);
-        }
+        };
         // The flight deadline never outlives the caller's absolute deadline:
         // a retry or a first submission can only consume what is left.
         let remaining = state.remaining(Instant::now());
@@ -2014,11 +2068,13 @@ impl LiveReadCache {
             Some(slot) => {
                 grant
                     .io
-                    .submit_reads_at(flight, slot, &ranges, deadline, state.trace.as_ref())
+                    .submit_planned_reads_at(flight, slot, plan, deadline, state.trace.as_ref())
             }
-            None => grant
-                .io
-                .submit_reads_traced(flight, &ranges, deadline, state.trace.as_ref()),
+            None => {
+                grant
+                    .io
+                    .submit_planned_reads_traced(flight, plan, deadline, state.trace.as_ref())
+            }
         };
         // `submit_reads_*` reports only a request that never reached the ring
         // (closed queue, spent deadline, no credit) or a full ring. A submit
