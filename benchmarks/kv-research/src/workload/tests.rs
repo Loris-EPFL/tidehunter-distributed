@@ -304,3 +304,44 @@ fn warmup_sweep_covers_tail_keys_without_changing_measurement_rng() {
         random.next_item().unwrap().keys
     );
 }
+
+#[test]
+fn value_fingerprints_detect_bytes_length_and_another_keys_value() {
+    let namespace = [7_u8; 16];
+    let digests = ValueDigests::new(4).expect("fingerprint table");
+    let value = value_bytes(&namespace, 11, 2, 8 * 1024, 1.0);
+    assert_eq!(
+        digests.matches(2, value.as_ref()),
+        None,
+        "a key without a recorded value must not match"
+    );
+    digests.record(2, value.as_ref());
+    assert_eq!(
+        digests.matches(2, value.as_ref()),
+        Some(true),
+        "the recorded value must match"
+    );
+    let mut flipped = value.to_vec();
+    flipped[4096] ^= 0x01;
+    assert_eq!(
+        digests.matches(2, &flipped),
+        Some(false),
+        "one changed byte of the same length must be detected"
+    );
+    assert_eq!(
+        digests.matches(2, &value[..value.len() - 1]),
+        Some(false),
+        "a truncated value must be detected"
+    );
+    let other_key = value_bytes(&namespace, 11, 3, 8 * 1024, 1.0);
+    assert_eq!(
+        digests.matches(2, other_key.as_ref()),
+        Some(false),
+        "another key's value must not match"
+    );
+    assert_eq!(
+        digests.matches(9, value.as_ref()),
+        None,
+        "an id above the key count is not tracked"
+    );
+}

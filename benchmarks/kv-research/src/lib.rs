@@ -24,6 +24,7 @@ pub mod config;
 pub mod relocation_fuel;
 pub mod report;
 pub mod runner;
+pub(crate) mod thread_cpu;
 pub mod workload;
 
 pub(crate) fn duration_ns(duration: std::time::Duration) -> u64 {

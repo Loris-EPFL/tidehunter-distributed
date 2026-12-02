@@ -4,9 +4,12 @@ These adapters are standalone application-level KV comparators; they do not repl
 
 For a normal run with a complete preload and no configured workload deletes, ordinary `get` and every `get_many` element must be present and match its deterministic full value; an absent result is a `wrong_value` outcome. Without preload, or when the workload can delete keys, absence remains valid. Explicit `missing_read` always expects absence. Ordered `get_many` checks preserve both result count and the value for each corresponding input key.
 
-Closed-loop dispatch now sends work only to an idle worker and returns a worker to the available set when its completion is consumed. Earlier runner artifacts used round-robin private queues, which could place a request behind a busy worker while another worker was idle; closed-loop throughput and latency from that runner can therefore be confounded by head-of-line scheduling, especially for asymmetric request times. Open-loop arrival timing and its bounded per-worker queues are unchanged.
+Closed-loop dispatch now sends work only to an idle worker and returns a worker to the available set when its completion is consumed. Earlier runner artifacts used round-robin private queues, which could place a request behind a busy worker while another worker was idle; closed-loop throughput and latency from that runner can therefore be confounded by head-of-line scheduling, especially for asymmetric request times. Open-loop arrival timing and its bounded per-worker queues are unchanged. An adapter that completes every call on its caller (`KvBackend::dispatches_on_caller`, today the Tidehunter adapters) runs a closed-loop shard with one configured in-flight slot on that shard's own dispatch thread, with no worker thread and no hand-off; the measured interval, the arrival schedule and the outcome accounting are identical, and a shard that admits more than one call keeps its workers. This path is opt-in per cell through `execution.caller_dispatch` (default false, so every earlier cell and every other store keeps the worker hop); it also requires `client_shards = concurrency` to make each shard single-flight. `result/thread-cpu.json` and the receipt's `run.execution.dispatch_pools` state how many pools of each kind the measurement window used.
 
-The runner writes `measurement-read-evidence.json` for the measurement boundary.
+The runner writes `measurement-read-evidence.json` for the measurement boundary
+and `thread-cpu.json` for the measurement window (one `utime+stime` row per
+thread, including the client and worker threads that exit inside the phase, so
+the table covers the interval that the host-side sampler loses).
 After warmup/aging and the measurement gate, it takes a quiescent start
 observation; the end observation follows measured-request drain and precedes
 postqualification and the completion gate. Failure to attempt or drain is
@@ -851,9 +854,10 @@ operations; `completed_reads` and `wal_reads` describe logical members. A single
 I/O can now cover multiple members. Neither population establishes physical
 NVMe accesses, and their difference is not a cache-miss count.
 
-The comparison runner already provides one dedicated OS worker per configured
-concurrency slot. Native and Tidehunter adapters call their synchronous DB APIs
-directly there. Do not insert another semaphore, `spawn_blocking` queue or
+The comparison runner provides one dedicated OS worker per configured
+concurrency slot, or the shard's own dispatch thread when the adapter completes
+a call on its caller and the shard is single-flight. Native and Tidehunter
+adapters call their synchronous DB APIs directly in both cases. Do not insert another semaphore, `spawn_blocking` queue or
 `block_in_place` layer merely because the outer trait uses `async`: it adds
 overhead without freeing these already-dedicated workers.
 

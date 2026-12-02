@@ -1,9 +1,10 @@
 use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend};
-use crate::config::{DurabilityTier, ExecutionMode, OraclePresence, RunConfig};
+use crate::config::{DatasetConfig, DurabilityTier, ExecutionMode, OraclePresence, RunConfig};
 use crate::duration_ns;
 use crate::report::{InterferenceResult, Reporter, RunSummary, Sample, Stream, StreamCounts};
 use crate::workload::{
-    OperationKind, WorkItem, WorkloadGenerator, fresh_namespace, key_bytes, value_bytes,
+    OperationKind, ValueDigests, WorkItem, WorkloadGenerator, fresh_namespace, key_bytes,
+    value_bytes,
 };
 use blake2::{Blake2b512, Digest};
 use std::borrow::Cow;
@@ -69,6 +70,9 @@ pub async fn run<B: KvBackend>(
     reporter.snapshot()?;
 
     let backend = Arc::new(backend);
+    // One recorder per run: a process-wide one would mix concurrent runs, and
+    // the integration tests run their cases in parallel.
+    let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
     let mut failed = false;
     let mut fatal_reason = None;
     match qualify_on_worker(
@@ -105,6 +109,14 @@ pub async fn run<B: KvBackend>(
             || config.workload.mix.put_batch > 0,
     )?);
     oracle.ensure_capacity(config.execution.concurrency)?;
+    // A run without preload has no write to record a fingerprint from. Fill the table once
+    // here, so every read compares one word and never regenerates a payload.
+    if !config.qualification_only
+        && !config.phases.preload
+        && (config.workload.mix.read > 0 || config.workload.mix.get_many > 0)
+    {
+        oracle.prepare_values(&namespace, config.seed, &config.dataset);
+    }
     if fatal_reason.is_none()
         && !config.qualification_only
         && (config.phases.preload || config.phases.verify_existing_dataset)
@@ -122,6 +134,7 @@ pub async fn run<B: KvBackend>(
             deadline,
             &oracle,
             &mut reporter,
+            &thread_cpu,
         )
         .await
         {
@@ -168,10 +181,12 @@ pub async fn run<B: KvBackend>(
             &mut generators,
             phase,
             count,
+            0,
             started,
             deadline,
             &oracle,
             &mut reporter,
+            &thread_cpu,
         )
         .await
         {
@@ -181,9 +196,16 @@ pub async fn run<B: KvBackend>(
         reporter.snapshot()?;
     }
     let mut measurement_attempted = false;
+    // Client-shard pools per dispatch path in the measured window, from the
+    // thread CPU evidence; `null` when no measurement was attempted.
+    let mut dispatch_pools = serde_json::Value::Null;
+    // Why the measured phase stopped offering calls; `None` for interference,
+    // whose own drained-result accounting covers it.
+    let mut measurement_end: Option<&'static str> = None;
     let mut profile_arm_error = None;
     let mut read_profile_arm_error = None;
     let mut timeline_arm_error = None;
+    let mut measurement_drain_seconds: Option<f64> = None;
     let mut timeline_armed = false;
     let mut read_profile_armed = false;
     let mut client_profile_armed = false;
@@ -311,6 +333,9 @@ pub async fn run<B: KvBackend>(
             measurement_attempted = true;
             backend.set_measurement_window(true);
             reporter.set_phase("measurement");
+            // Client and worker threads are created and joined inside the
+            // phase, so the window opens before the first of them exists.
+            thread_cpu.open();
             let phase_result = if config.execution.mode == ExecutionMode::Interference {
                 let (result, phase_result) = run_interference_phase(
                     &backend,
@@ -321,6 +346,7 @@ pub async fn run<B: KvBackend>(
                     deadline,
                     &oracle,
                     &mut reporter,
+                    &thread_cpu,
                 )
                 .await;
                 if let Err(error) = std::fs::write(
@@ -332,22 +358,41 @@ pub async fn run<B: KvBackend>(
                     phase_result
                 }
             } else {
-                run_phase(
+                let result = run_phase(
                     &backend,
                     &config,
                     &namespace,
                     &mut generators,
                     "measurement",
                     config.phases.measurement_operations,
+                    config.phases.measurement_seconds,
                     started,
                     deadline,
                     &oracle,
                     &mut reporter,
+                    &thread_cpu,
                 )
-                .await
+                .await;
+                if let Ok(outcome) = &result {
+                    measurement_end = Some(outcome.end.as_str());
+                    measurement_drain_seconds = Some(outcome.drain_seconds);
+                }
+                result.map(|_| ())
             };
             // Close before the end boundary, also when the phase failed.
             backend.set_measurement_window(false);
+            let thread_cpu_sample = thread_cpu.close();
+            dispatch_pools = thread_cpu_sample["dispatch"].clone();
+            if let Err(error) =
+                write_json_artifact(&output.join("thread-cpu.json"), &thread_cpu_sample)
+            {
+                failed = true;
+                let reason = format!("thread CPU evidence write failed: {error}");
+                fatal_reason = Some(fatal_reason.map_or_else(
+                    || reason.clone(),
+                    |previous| format!("{previous}; {reason}"),
+                ));
+            }
             measurement_drained = phase_result.is_ok();
             if let Err(error) = phase_result {
                 failed = true;
@@ -612,6 +657,10 @@ pub async fn run<B: KvBackend>(
             }
         }
     }
+    // The artifact's schema requires a positive requested limit, and the
+    // campaign exporter enforces it, so it is published only for a requested
+    // profile. The cumulative counters reach every other cell through the
+    // coordinator deltas in measurement-read-evidence.json.
     if config.diagnostics.read_profile_limit > 0 {
         let profile_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
         match export_read_diagnostics(
@@ -701,7 +750,11 @@ pub async fn run<B: KvBackend>(
 
     let finished_wall = unix_seconds();
     let totals = reporter.totals();
-    if totals.3 > 0 || totals.4 > 0 {
+    // A capacity-ladder step offers a rate above the store's service rate on
+    // purpose, so its timeout and rejection outcomes are its result, not a
+    // workload failure. Only error/wrong-value outcomes fail a ladder step;
+    // every other cell keeps the strict rule.
+    if totals.4 > 0 || (totals.3 > 0 && config.workload.capacity_step.is_none()) {
         failed = true;
         let detail = format!(
             "workload recorded {} timeout/unknown and {} error/wrong-value outcomes",
@@ -712,6 +765,10 @@ pub async fn run<B: KvBackend>(
             None => detail,
         });
     }
+    let capacity_step = config
+        .workload
+        .capacity_step
+        .map(|step| capacity_step_verdict(step, reporter.phase_totals("measurement")));
     let durability = durability_receipt(&config, &info);
     let read_oracle_limitation = if legacy_presence {
         "Read oracle: workload.oracle_presence=legacy accepts every absent read as success and compares only present values byte for byte. This is not a linearizability check."
@@ -742,7 +799,9 @@ pub async fn run<B: KvBackend>(
         durability,
         backend: info,
         execution: serde_json::json!({
-            "effective_client_shards": config.execution.effective_client_shards()
+            "effective_client_shards": config.execution.effective_client_shards(),
+            "caller_dispatch": config.execution.caller_dispatch,
+            "dispatch_pools": dispatch_pools,
         }),
         phase_counts: serde_json::json!({
             "offered": totals.0, "completed_terminal": totals.1, "succeeded": totals.6, "rejected": totals.2,
@@ -760,7 +819,7 @@ pub async fn run<B: KvBackend>(
             "Measured API latency ends when response bytes are materialized; byte verification is outside the API timer. The released_ns column and manifest worker_release aggregate carry the worker-release time that includes oracle cost.".to_owned(),
             "Batch latency is one complete backend API call; logical key counts are reported separately and no per-key latency is inferred.".to_owned(),
             read_oracle_limitation.to_owned(),
-            "Synchronous adapters run on fixed dedicated workers; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
+            "Synchronous adapters run on fixed dedicated workers, or on a single-flight shard's own dispatch thread when the adapter completes a call on its caller; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
         ],
     };
     let mut manifest_extra = serde_json::json!({
@@ -772,8 +831,17 @@ pub async fn run<B: KvBackend>(
         "source_revision": config.source_revision.as_deref().or(option_env!("GIT_COMMIT")),
         "hardware": hardware_identity(),
         "timing": {"clock": "std::time::Instant monotonic", "timer_start": "backend API dispatch after bounded admission", "timer_end": "response materialized", "worker_release": "released_ns, after oracle verification; closed-loop cycle time is released_ns minus dispatched_ns"},
+        "capacity_qualification": {"rule": "an offered-rate step is sustained when its completed calls are at least 99 percent of its offered calls inside the fixed window, it records no rejected arrivals, and its API p99 is at most four times the c1 API p99 of the same arm, operation and durability tier; capacity is the highest sustained step", "fields": "offered_calls, unsuccessful_calls, populations[outcome=rejected].count, distributions.<phase>.<operation>.api.<outcome>.p99_upper_bound_ns and .mean_ns, distributions.<phase>.<operation>.scheduling.<outcome>.mean_ns and .p999_upper_bound_ns", "reference": "the c1 latency cell of the same arm, operation and durability tier", "late_arrivals": "scheduling_ns is dispatched minus scheduled arrival, so a store that falls behind shows in the scheduling distribution"},
+        "latency_qualification": {"rule": "a latency point qualifies only when its API p50 stays within 1.2x the same-arm c=1 pilot p50, throughput scales about linearly with concurrency, and scheduling time is about zero; a failing point is reported as waiting (saturated) and kept out of latency comparisons", "fields": "distributions.<phase>.<operation>.api.<outcome>.mean_ns and .p50_upper_bound_ns; distributions.<phase>.<operation>.scheduling.<outcome>.mean_ns", "pilot": "the c=1 cell of the same arm and durability tier"},
         "durability": summary.durability,
         "read_oracle": {"mode": read_oracle_mode},
+        // Dispatch topology the measured window used. The requested flag is a
+        // config value; the pool counts come from the thread CPU evidence.
+        "caller_dispatch": {
+            "requested": config.execution.caller_dispatch,
+            "pools": dispatch_pools,
+            "rule": "a closed-loop shard with one in-flight call issues it on its own dispatch thread only when execution.caller_dispatch is true and the adapter completes each call on its caller; every other shard and store uses the worker pool",
+        },
         "client_pool_final": client_pool_final,
         "request_timeout_ms": config.execution.request_timeout_ms,
         "data_policy": {"key_bytes": 32, "key_derivation": "BLAKE2(namespace,seed,logical_key_id), all bits hashed",
@@ -782,6 +850,9 @@ pub async fn run<B: KvBackend>(
         "phase_semantics": {"preload": config.phases.preload, "warmup_operations": config.phases.warmup_operations,
             "warmup_key_sweep": config.phases.warmup_key_sweep,
             "aging_operations": config.phases.aging_operations, "measurement_operations": config.phases.measurement_operations,
+            "measurement_seconds": config.phases.measurement_seconds,
+            "measurement_end": measurement_end,
+            "measurement_ended_by_duration": measurement_end == Some("duration"),
             "measurement_key_sweep": config.phases.measurement_key_sweep,
             "relocation": config.phases.relocation,
             "relocation_marker": relocation_marker,
@@ -789,6 +860,16 @@ pub async fn run<B: KvBackend>(
             "sustainability_claim": false},
         "qualification_failure": fatal_reason,
     });
+    if let Some(step) = capacity_step {
+        manifest_extra["capacity_step"] = step;
+    }
+    if let Some(seconds) = measurement_drain_seconds {
+        manifest_extra["drain"] = serde_json::json!({
+            "phase": "measurement",
+            "seconds": seconds,
+            "bound": "a capacity step drains for at most its request timeout plus the shutdown grace; every other phase drains until its global deadline plus the shutdown grace",
+        });
+    }
     if config.interference.is_some() {
         manifest_extra["interference"] = serde_json::json!({
             "schema_version": 1, "path": "interference_result.json",
@@ -970,6 +1051,12 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "namespace_setup_samples",
     "read_io_ns",
     "read_io_samples",
+    // M2 inline stage: one inline read flight from its submission to its CQE
+    // harvest. It never shares the lane route's `read_io` population.
+    "read_io_inline_ns",
+    "read_io_inline_samples",
+    // Leased-write worker progress: a poll that found work instead of waiting.
+    "leased_worker_spin_hits",
     "read_controller_resumes",
     "route_evidence_dropped",
     "fence_evidence_dropped",
@@ -1005,6 +1092,8 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_eventfd_unavailable",
     "leased_worker_waits",
     "leased_worker_wait_timeouts",
+    // Poll slices one parked acknowledgement wait spent (one syscall each).
+    "leased_worker_wait_polls",
     "leased_flushes",
     "leased_flush_ns",
     "leased_flush_samples",
@@ -1023,6 +1112,26 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "fua_writes",
     "leased_write_ns",
     "leased_write_samples",
+    // The five stages of one sampled leased put (caller admission, frame
+    // encode, WAL append submit, owner completion, caller acknowledgement).
+    // Sampled (armed with the write profile), so a zero sample count means
+    // unavailable, not zero.
+    "leased_put_admission_ns",
+    "leased_put_admission_samples",
+    "leased_put_encode_ns",
+    "leased_put_encode_samples",
+    "leased_put_submit_ns",
+    "leased_put_submit_samples",
+    "leased_put_completion_ns",
+    "leased_put_completion_samples",
+    "leased_put_ack_ns",
+    "leased_put_ack_samples",
+    // The acknowledgement wait split into its own-batch and head-of-line
+    // intervals; own plus prefix is the whole readable wait inside ack.
+    "leased_put_readable_own_ns",
+    "leased_put_readable_own_samples",
+    "leased_put_readable_prefix_ns",
+    "leased_put_readable_prefix_samples",
     "extent_switch_ns",
     "extent_switch_samples",
     "lease_reserve_ns",
@@ -1088,39 +1197,91 @@ const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
 /// so an accidental omission stays a failure instead of becoming missing data.
 const RETIRED_MEASUREMENT_GROUPS: &[&str] = &["owner_executor"];
 
+/// Coordinator counters whose measurement-window delta is exported.
+///
+/// Every cumulative `read_profile_*` counter the engine publishes is listed, so
+/// the boundary delta reports them whether or not the finite read sample was
+/// armed. Only `read_profile_enabled`, `read_profile_limit` and the three
+/// `*_available` flags stay out: they are settings or gauges, so a delta would
+/// be zero by construction and would read as missing activity.
+pub(crate) const MEASUREMENT_COORDINATOR_COUNTERS: &[&str] = &[
+    "read_rpc_count",
+    "hits",
+    "misses",
+    "inserts",
+    "evictions",
+    "rejected_oversize",
+    "bypass_disabled",
+    "bypass_admission",
+    "bypass_eviction_limit",
+    "admitted_bytes",
+    "served_bytes",
+    "read_profile_live_inline",
+    // Wave-2 read bookkeeping: admission parks, batched-page waves, the
+    // per-owner byte share, decode handoffs, and inline multi-flight shape.
+    "read_profile_admission_parks",
+    "read_profile_batch_pages",
+    "read_profile_batch_waves",
+    "read_profile_admission_retry_owner_bytes",
+    "read_profile_decode_pool_batches",
+    "read_profile_decode_inline_batches",
+    "read_profile_decode_pool_queue_wait_ns",
+    "read_profile_live_inline_max_per_lane",
+    "read_profile_live_inline_reap_handoffs",
+    "read_profile_live_inline_reap_contentions",
+    "write_authority_prepare_ns",
+    "write_authority_admit_ns",
+    "write_authority_windows",
+    "write_authority_batches",
+    "read_profile_live_inline_fallback_drain",
+    "read_profile_live_inline_fallback_busy",
+    "read_profile_live_inline_fallback_grant",
+    "read_profile_live_inline_fallback_credit",
+    "read_profile_live_inline_fallback_paused",
+    "read_profile_live_inline_fallback_coalesced",
+    // Read-profile aggregates and operator counters. The engine maintains them
+    // in every run: `select` gates only the finite latency sample.
+    "read_profile_actor_completed",
+    "read_profile_admission_retry_credit",
+    "read_profile_admission_retry_flight",
+    "read_profile_admission_retry_lane",
+    "read_profile_admission_retry_paused",
+    "read_profile_admission_wakes",
+    "read_profile_completed",
+    "read_profile_completion_batches",
+    "read_profile_completion_wakes",
+    "read_profile_errors",
+    "read_profile_failed_owner_profile_not_applicable",
+    "read_profile_inline_completed",
+    "read_profile_inline_ns",
+    "read_profile_live_exports_prefetch_failures",
+    "read_profile_live_exports_prefetched",
+    "read_profile_live_lane_depth_max",
+    "read_profile_live_lane_full",
+    "read_profile_live_lane_pending_max",
+    "read_profile_live_pending_wait_ns",
+    "read_profile_nvme_completed",
+    "read_profile_nvme_flight_count",
+    "read_profile_nvme_flight_max_ns",
+    "read_profile_nvme_flight_ns",
+    "read_profile_read_retries",
+    "read_profile_read_timeouts",
+    "read_profile_selected",
+];
+
 pub(crate) fn measurement_read_evidence(
     start: &serde_json::Value,
     end: &serde_json::Value,
     attempted: bool,
     drained: bool,
 ) -> serde_json::Value {
-    const COORDINATOR: &[&str] = &[
-        "read_rpc_count",
-        "hits",
-        "misses",
-        "inserts",
-        "evictions",
-        "rejected_oversize",
-        "bypass_disabled",
-        "bypass_admission",
-        "bypass_eviction_limit",
-        "admitted_bytes",
-        "served_bytes",
-        "read_profile_live_inline",
-        "write_authority_prepare_ns",
-        "write_authority_admit_ns",
-        "write_authority_windows",
-        "write_authority_batches",
-        "read_profile_live_inline_fallback_drain",
-        "read_profile_live_inline_fallback_busy",
-        "read_profile_live_inline_fallback_grant",
-        "read_profile_live_inline_fallback_credit",
-        "read_profile_live_inline_fallback_paused",
-        "read_profile_live_inline_fallback_coalesced",
-    ];
     let deltas = if attempted && drained && start["available"] == true && end["available"] == true {
         serde_json::json!({
-            "coordinator": counter_delta(&start["coordinator"], &end["coordinator"], COORDINATOR)
+            "coordinator": counter_delta(
+                &start["coordinator"],
+                &end["coordinator"],
+                MEASUREMENT_COORDINATOR_COUNTERS,
+            )
         })
     } else {
         serde_json::json!({"available": false, "error": if !attempted { "measurement not attempted" }
@@ -1181,6 +1342,7 @@ pub(crate) fn measurement_read_evidence(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn preload<B: KvBackend>(
     backend: &Arc<B>,
     config: &RunConfig,
@@ -1189,6 +1351,7 @@ async fn preload<B: KvBackend>(
     deadline: Instant,
     oracle: &Arc<KeyOracle>,
     reporter: &mut Reporter,
+    thread_cpu: &Arc<crate::thread_cpu::ThreadCpuRecorder>,
 ) -> BackendResult<()> {
     let verify_existing = config.phases.verify_existing_dataset;
     let phase = if verify_existing {
@@ -1197,7 +1360,7 @@ async fn preload<B: KvBackend>(
         "preload"
     };
     let mut preparation_failed = false;
-    let mut pool = WorkerPool::new(backend, config, namespace, origin, oracle)?;
+    let mut pool = WorkerPool::new(backend, config, namespace, origin, oracle, thread_cpu)?;
     let drain_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut expired = false;
@@ -1274,8 +1437,8 @@ async fn preload<B: KvBackend>(
     Ok(())
 }
 
-async fn receive_with_snapshots(
-    pool: &mut WorkerPool,
+async fn receive_with_snapshots<B: KvBackend>(
+    pool: &mut WorkerPool<B>,
     reporter: &mut Reporter,
     deadline: Instant,
     next_snapshot: &mut Instant,
@@ -1621,6 +1784,7 @@ pub(crate) fn request_deadline(global: Instant, timeout_ms: u64) -> Instant {
 
 struct WorkerRequest {
     id: u64,
+    slot: usize,
     work: WorkItem,
     phase: &'static str,
     profiled_write: bool,
@@ -1632,29 +1796,137 @@ struct WorkerRequest {
 }
 
 struct WorkerCompletion {
+    /// Names the completed request for the operator tests; the slot is the
+    /// production key.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by tests to name the completed request")
+    )]
     id: u64,
+    slot: usize,
     worker_index: usize,
     sample: Sample,
 }
-
 struct PendingOperation {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by tests to name the pending request")
+    )]
+    id: u64,
     operation: OperationKind,
     logical_keys: u64,
     bytes: u64,
     phase: &'static str,
+    profiled_write: bool,
     scheduled_ns: u64,
     caller_sample_id: Option<u64>,
+    global_deadline: Instant,
     dispatch_timestamp: Arc<AtomicU64>,
+    /// Present only for a direct pool: the work executes on the dispatch thread.
+    work: Option<WorkItem>,
 }
 
-struct WorkerPool {
+/// Pending operations indexed by slot, not by id.
+///
+/// One slot per admitted operation and one `Vec` index per access: the id-keyed
+/// `HashMap` allocated a bucket chain and hashed on every call, on both the
+/// dispatch and the completion path. A released slot returns to the free list;
+/// `ready` orders the slots a direct pool still has to execute.
+#[derive(Default)]
+struct PendingSlots {
+    slots: Vec<Option<PendingOperation>>,
+    free: Vec<usize>,
+    ready: std::collections::VecDeque<usize>,
+    len: usize,
+}
+
+impl PendingSlots {
+    /// Take a free slot without claiming it; `commit` or `cancel` must follow.
+    fn reserve(&mut self) -> usize {
+        match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    fn cancel(&mut self, slot: usize) {
+        self.free.push(slot);
+    }
+
+    fn commit(&mut self, slot: usize, pending: PendingOperation, ready: bool) {
+        self.slots[slot] = Some(pending);
+        self.len += 1;
+        if ready {
+            self.ready.push_back(slot);
+        }
+    }
+
+    fn release(&mut self, slot: usize) {
+        let Some(entry) = self.slots.get_mut(slot) else {
+            return;
+        };
+        *entry = None;
+        self.free.push(slot);
+        self.len = self.len.saturating_sub(1);
+    }
+
+    /// Remove the oldest directly dispatched operation and free its slot.
+    fn take_ready(&mut self) -> Option<(usize, PendingOperation)> {
+        let slot = self.ready.pop_front()?;
+        let pending = self.slots.get_mut(slot)?.take()?;
+        self.free.push(slot);
+        self.len = self.len.saturating_sub(1);
+        Some((slot, pending))
+    }
+
+    #[cfg(test)]
+    fn contains_id(&self, id: u64) -> bool {
+        self.slots.iter().flatten().any(|pending| pending.id == id)
+    }
+
+    fn drain(&mut self) -> Vec<PendingOperation> {
+        let mut drained = Vec::with_capacity(self.len);
+        for entry in &mut self.slots {
+            if let Some(pending) = entry.take() {
+                drained.push(pending);
+            }
+        }
+        self.free = (0..self.slots.len()).collect();
+        self.ready.clear();
+        self.len = 0;
+        drained
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// The bindings a direct pool needs to run one store call on its dispatch
+/// thread: the work item, the engine handles, and the oracle.
+struct DirectDispatch<B: KvBackend> {
+    backend: Arc<B>,
+    config: Arc<RunConfig>,
+    namespace: [u8; 16],
+    oracle: Arc<KeyOracle>,
+}
+
+struct WorkerPool<B: KvBackend> {
+    direct: Option<DirectDispatch<B>>,
     senders: Vec<std_mpsc::SyncSender<WorkerRequest>>,
     next_worker: usize,
     idle_workers: Vec<usize>,
     closed_loop: bool,
     completions: mpsc::Receiver<WorkerCompletion>,
     workers: Vec<JoinHandle<()>>,
-    pending: std::collections::HashMap<u64, PendingOperation>,
+    pending: PendingSlots,
     next_id: u64,
     id_stride: u64,
     origin: Instant,
@@ -1662,16 +1934,51 @@ struct WorkerPool {
     stream: Option<Stream>,
 }
 
-impl WorkerPool {
-    fn new<B: KvBackend>(
+impl<B: KvBackend> WorkerPool<B> {
+    fn new(
         backend: &Arc<B>,
         config: &RunConfig,
         namespace: &[u8; 16],
         origin: Instant,
         oracle: &Arc<KeyOracle>,
+        thread_cpu: &Arc<crate::thread_cpu::ThreadCpuRecorder>,
     ) -> BackendResult<Self> {
-        let (completion_tx, completions) = mpsc::channel(config.execution.queue_capacity.max(1));
         let closed_loop = config.execution.mode == ExecutionMode::ClosedLoop;
+        // The worker replaces exactly one in-flight call, so issuing the call on
+        // the dispatch thread keeps the cell's admission, arrivals and outcome
+        // accounting identical. It is opt-in: older cells keep the worker hop so
+        // their results stay comparable with every store. A shard that admits
+        // more than one call keeps its workers: one thread cannot hold two
+        // blocking engine calls at once.
+        let direct = config.execution.caller_dispatch
+            && backend.dispatches_on_caller()
+            && closed_loop
+            && config.execution.concurrency == 1;
+        thread_cpu.note_pool(direct);
+        let (completion_tx, completions) = mpsc::channel(config.execution.queue_capacity.max(1));
+        if direct {
+            drop(completion_tx);
+            return Ok(Self {
+                direct: Some(DirectDispatch {
+                    backend: Arc::clone(backend),
+                    config: Arc::new(config.clone()),
+                    namespace: *namespace,
+                    oracle: Arc::clone(oracle),
+                }),
+                senders: Vec::new(),
+                next_worker: 0,
+                idle_workers: Vec::new(),
+                closed_loop,
+                completions,
+                workers: Vec::new(),
+                pending: PendingSlots::default(),
+                next_id: 0,
+                id_stride: 1,
+                origin,
+                value_size: config.dataset.value_size,
+                stream: None,
+            });
+        }
         let mut idle_workers = Vec::new();
         if closed_loop {
             idle_workers.reserve(config.execution.concurrency);
@@ -1687,7 +1994,9 @@ impl WorkerPool {
         let config = Arc::new(config.clone());
         let namespace = *namespace;
         let handle = tokio::runtime::Handle::current();
+        let recorder = Arc::clone(thread_cpu);
         for worker_index in 0..config.execution.concurrency {
+            let recorder = Arc::clone(&recorder);
             let (sender, receiver) = std_mpsc::sync_channel::<WorkerRequest>(per_worker_capacity);
             let backend = Arc::clone(backend);
             let oracle = Arc::clone(oracle);
@@ -1701,6 +2010,7 @@ impl WorkerPool {
                         while let Ok(request) = receiver.recv() {
                             let WorkerRequest {
                                 id,
+                                slot,
                                 work,
                                 phase,
                                 profiled_write,
@@ -1728,6 +2038,7 @@ impl WorkerPool {
                             if tx
                                 .blocking_send(WorkerCompletion {
                                     id,
+                                    slot,
                                     worker_index,
                                     sample,
                                 })
@@ -1736,19 +2047,23 @@ impl WorkerPool {
                                 break;
                             }
                         }
+                        // The measurement sweep would otherwise lose this
+                        // thread: it exits inside the measured phase.
+                        recorder.record_current_thread_exit();
                     })?,
             );
             senders.push(sender);
         }
         drop(completion_tx);
         Ok(Self {
+            direct: None,
             senders,
             next_worker: 0,
             idle_workers,
             closed_loop,
             completions,
             workers,
-            pending: std::collections::HashMap::default(),
+            pending: PendingSlots::default(),
             next_id: 0,
             id_stride: 1,
             origin,
@@ -1776,8 +2091,30 @@ impl WorkerPool {
         } else {
             0
         };
+        let slot = self.pending.reserve();
+        if self.direct.is_some() {
+            self.pending.commit(
+                slot,
+                PendingOperation {
+                    id,
+                    operation,
+                    logical_keys,
+                    bytes,
+                    phase,
+                    profiled_write,
+                    scheduled_ns,
+                    caller_sample_id,
+                    global_deadline: deadline,
+                    dispatch_timestamp,
+                    work: Some(work),
+                },
+                true,
+            );
+            return Ok(());
+        }
         let mut request = WorkerRequest {
             id,
+            slot,
             work,
             phase,
             profiled_write,
@@ -1790,15 +2127,18 @@ impl WorkerPool {
         'dispatch: {
             if self.closed_loop {
                 let Some(index) = self.idle_workers.pop() else {
+                    self.pending.cancel(slot);
                     return Err(request.work);
                 };
                 match self.senders[index].try_send(request) {
                     Ok(()) => break 'dispatch,
                     Err(std_mpsc::TrySendError::Full(returned)) => {
                         self.idle_workers.push(index);
+                        self.pending.cancel(slot);
                         return Err(returned.work);
                     }
                     Err(std_mpsc::TrySendError::Disconnected(returned)) => {
+                        self.pending.cancel(slot);
                         return Err(returned.work);
                     }
                 }
@@ -1812,23 +2152,30 @@ impl WorkerPool {
                     }
                     Err(std_mpsc::TrySendError::Full(returned)) => request = returned,
                     Err(std_mpsc::TrySendError::Disconnected(returned)) => {
+                        self.pending.cancel(slot);
                         return Err(returned.work);
                     }
                 }
             }
+            self.pending.cancel(slot);
             return Err(request.work);
         }
-        self.pending.insert(
-            id,
+        self.pending.commit(
+            slot,
             PendingOperation {
+                id,
                 operation,
                 logical_keys,
                 bytes,
                 phase,
+                profiled_write,
                 scheduled_ns,
                 caller_sample_id,
+                global_deadline: deadline,
                 dispatch_timestamp,
+                work: None,
             },
+            false,
         );
         Ok(())
     }
@@ -1838,26 +2185,69 @@ impl WorkerPool {
         mut completion: WorkerCompletion,
         reporter: &mut Reporter,
     ) -> BackendResult<()> {
-        self.pending.remove(&completion.id);
+        // A direct pool frees the slot when the call returns; only a worker
+        // completion still owns a committed slot here.
+        if self.direct.is_none() {
+            self.pending.release(completion.slot);
+        }
         completion.sample.stream = self.stream;
         if let Err(error) = reporter.record(completion.sample).await {
             if self.stream.is_none() {
                 let _ = self.record_unknown_pending(reporter).await;
                 self.shutdown(false);
-            } else if self.closed_loop {
+            } else if self.closed_loop && self.direct.is_none() {
                 // Telemetry failure must not detach interference workers. The caller
                 // stops admission, drains every accepted call, then joins both pools.
                 self.idle_workers.push(completion.worker_index);
             }
             return Err(error);
         }
-        if self.closed_loop {
+        if self.closed_loop && self.direct.is_none() {
             self.idle_workers.push(completion.worker_index);
         }
         Ok(())
     }
 
+    fn is_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+
     async fn receive(&mut self) -> BackendResult<WorkerCompletion> {
+        if let Some(direct) = &self.direct {
+            // The call runs here, on the thread that admitted it, with the same
+            // API boundary `execute_item` uses on a worker thread.
+            let (slot, pending) = self
+                .pending
+                .take_ready()
+                .ok_or_else(|| invalid("direct dispatch has no prepared operation"))?;
+            let work = pending
+                .work
+                .ok_or_else(|| invalid("direct dispatch lost its work item"))?;
+            let mut sample = execute_item(
+                direct.backend.as_ref(),
+                &direct.config,
+                &direct.namespace,
+                work,
+                pending.profiled_write,
+                pending.caller_sample_id,
+                pending.phase,
+                pending.scheduled_ns,
+                self.origin,
+                pending.global_deadline,
+                &direct.oracle,
+                pending.dispatch_timestamp,
+            )
+            .await;
+            // As on a worker thread: the sample row carries the caller id the
+            // read trace and write timeline join on.
+            sample.caller_sample_id = pending.caller_sample_id;
+            return Ok(WorkerCompletion {
+                id: pending.id,
+                slot,
+                worker_index: 0,
+                sample,
+            });
+        }
         self.completions
             .recv()
             .await
@@ -1867,7 +2257,7 @@ impl WorkerPool {
     async fn record_unknown_pending(&mut self, reporter: &mut Reporter) -> BackendResult<()> {
         let now = duration_ns(self.origin.elapsed());
         let mut first_error = None;
-        for (_, pending) in self.pending.drain() {
+        for pending in self.pending.drain() {
             let operation = pending.operation;
             let dispatch_marker = pending.dispatch_timestamp.load(Ordering::Acquire);
             let dispatch_observed = dispatch_marker > 0;
@@ -1927,7 +2317,7 @@ impl WorkerPool {
     }
 }
 
-impl Drop for WorkerPool {
+impl<B: KvBackend> Drop for WorkerPool<B> {
     fn drop(&mut self) {
         // Startup can fail after worker creation but before any request is sent.
         // Those idle threads must be joined, including a failed client-thread spawn.
@@ -2027,8 +2417,13 @@ async fn export_read_diagnostics<B: KvBackend>(
     finish_deadline: Instant,
     read_evidence: &serde_json::Value,
 ) -> BackendResult<Option<String>> {
+    let supported = backend.supports_read_profile();
     let mut finish_error = arm_error.map(str::to_owned);
-    let mut profile = if armed {
+    let mut harvest_error = None;
+    // The cumulative counters stay valid without the finite sample, so harvest
+    // them in both cases; `armed` gates only the sample validation below. An
+    // unarmed harvest is diagnostic, so its failure cannot fail the case.
+    let mut profile = if supported {
         match timeout_at(
             TokioInstant::from_std(finish_deadline),
             backend.finish_read_profile(),
@@ -2037,11 +2432,20 @@ async fn export_read_diagnostics<B: KvBackend>(
         {
             Ok(Ok(profile)) => Some(profile),
             Ok(Err(error)) => {
-                finish_error = Some(error.to_string());
+                if armed {
+                    finish_error = Some(error.to_string());
+                } else {
+                    harvest_error = Some(format!("unarmed read counter harvest failed: {error}"));
+                }
                 None
             }
             Err(_) => {
-                finish_error = Some("read profile finalization exceeded shutdown grace".to_owned());
+                let error = "read profile finalization exceeded shutdown grace";
+                if armed {
+                    finish_error = Some(error.to_owned());
+                } else {
+                    harvest_error = Some(format!("unarmed read counter harvest failed: {error}"));
+                }
                 None
             }
         }
@@ -2125,6 +2529,8 @@ async fn export_read_diagnostics<B: KvBackend>(
         );
     }
     let field = |name: &str| profile.as_ref().and_then(|value| value.get(name));
+    // An unarmed harvest failure is diagnostic; only an armed one fails the case.
+    let artifact_error = finish_error.as_deref().or(harvest_error.as_deref());
     let evidence = serde_json::json!({
         "schema_version": 1,
         "backend": backend.info().name,
@@ -2143,7 +2549,7 @@ async fn export_read_diagnostics<B: KvBackend>(
         "overlap_semantics": field("overlap_semantics").cloned().unwrap_or_else(|| serde_json::json!("stage clocks overlap and are not additive")),
         "unsupported_stages": field("unsupported_stages").cloned().unwrap_or_else(|| serde_json::json!(["measurement_read_stage_profile"])),
         "profile": profile,
-        "error": finish_error
+        "error": artifact_error
     });
     std::fs::write(
         output.join("read-diagnostics.json"),
@@ -2340,6 +2746,7 @@ async fn run_interference_phase<B: KvBackend>(
     deadline: Instant,
     oracle: &Arc<KeyOracle>,
     reporter: &mut Reporter,
+    thread_cpu: &Arc<crate::thread_cpu::ThreadCpuRecorder>,
 ) -> (InterferenceResult, BackendResult<()>) {
     let mut result = InterferenceResult {
         schema_version: 1,
@@ -2359,22 +2766,24 @@ async fn run_interference_phase<B: KvBackend>(
     let mut read_config = config.clone();
     read_config.execution.mode = ExecutionMode::OpenLoop;
     read_config.execution.queue_capacity = settings.read_queue_capacity;
-    let mut reads = match WorkerPool::new(backend, &read_config, namespace, origin, oracle) {
-        Ok(pool) => pool,
-        Err(error) => return (result, Err(error)),
-    };
+    let mut reads =
+        match WorkerPool::new(backend, &read_config, namespace, origin, oracle, thread_cpu) {
+            Ok(pool) => pool,
+            Err(error) => return (result, Err(error)),
+        };
     reads.stream = Some(Stream::Read);
     let mut put_config = config.clone();
     put_config.execution.mode = ExecutionMode::ClosedLoop;
     put_config.execution.concurrency = settings.put_concurrency;
     put_config.execution.queue_capacity = settings.put_concurrency;
-    let mut puts = match WorkerPool::new(backend, &put_config, namespace, origin, oracle) {
-        Ok(pool) => pool,
-        Err(error) => {
-            reads.shutdown(true);
-            return (result, Err(error));
-        }
-    };
+    let mut puts =
+        match WorkerPool::new(backend, &put_config, namespace, origin, oracle, thread_cpu) {
+            Ok(pool) => pool,
+            Err(error) => {
+                reads.shutdown(true);
+                return (result, Err(error));
+            }
+        };
     puts.stream = Some(Stream::Put);
     let start = Instant::now();
     let admission_end = start + Duration::from_secs(settings.duration_seconds);
@@ -2594,6 +3003,30 @@ fn client_budget(total: usize, clients: usize, shard: usize) -> usize {
     total / clients + usize::from(shard < total % clients)
 }
 
+/// Why a phase stopped offering new calls. The count-bound phases report `Count`
+/// for every successful end; a duration-bound phase reports `Count` only when its
+/// operation ceiling was reached before its wall-clock bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseEnd {
+    Count,
+    Duration,
+}
+
+impl PhaseEnd {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Duration => "duration",
+        }
+    }
+}
+
+/// How one phase ended and how long it waited for outstanding calls afterwards.
+struct PhaseOutcome {
+    end: PhaseEnd,
+    drain_seconds: f64,
+}
+
 struct ClientSchedule {
     epoch: Instant,
     shard: u64,
@@ -2612,14 +3045,16 @@ async fn run_phase<B: KvBackend>(
     generators: &mut Vec<WorkloadGenerator>,
     phase: &'static str,
     count: u64,
+    seconds: u64,
     origin: Instant,
     deadline: Instant,
     oracle: &Arc<KeyOracle>,
     reporter: &mut Reporter,
-) -> BackendResult<()> {
+    thread_cpu: &Arc<crate::thread_cpu::ThreadCpuRecorder>,
+) -> BackendResult<PhaseOutcome> {
     let clients = config.execution.effective_client_shards();
     if clients == 1 {
-        let mut pool = WorkerPool::new(backend, config, namespace, origin, oracle)?;
+        let mut pool = WorkerPool::new(backend, config, namespace, origin, oracle, thread_cpu)?;
         let schedule = ClientSchedule {
             epoch: Instant::now(),
             shard: 0,
@@ -2631,6 +3066,7 @@ async fn run_phase<B: KvBackend>(
             &mut generators[0],
             phase,
             count,
+            seconds,
             origin,
             deadline,
             reporter,
@@ -2640,12 +3076,17 @@ async fn run_phase<B: KvBackend>(
         .await;
     }
     let handle = tokio::runtime::Handle::current();
+    let client_thread_cpu = Arc::clone(thread_cpu);
     // Owner: parent phase task. Capacity K: one readiness message per client, no
     // per-operation messages. Senders wait; all are dropped after phase startup.
     let (ready_tx, mut ready_rx) = mpsc::channel(clients);
     let sweep_cursor = Arc::new(AtomicU64::new(0));
     let mut threads = Vec::with_capacity(clients);
     let mut first_error = None;
+    // A client that reaches its ceiling instead of the wall-clock bound shortens
+    // the common window, so one such end reports the phase as count-bound.
+    let mut ends = PhaseEnd::Duration;
+    let mut drain_seconds = 0.0_f64;
     for (shard, mut generator) in std::mem::take(generators).into_iter().enumerate() {
         let mut client_config = config.clone();
         client_config.execution.concurrency =
@@ -2657,7 +3098,14 @@ async fn run_phase<B: KvBackend>(
         client_config.diagnostics.write_timeline_limit =
             client_budget(config.diagnostics.write_timeline_limit, clients, shard);
         let mut client_reporter = reporter.fork_client();
-        let mut pool = match WorkerPool::new(backend, &client_config, namespace, origin, oracle) {
+        let mut pool = match WorkerPool::new(
+            backend,
+            &client_config,
+            namespace,
+            origin,
+            oracle,
+            thread_cpu,
+        ) {
             Ok(pool) => pool,
             Err(error) => {
                 first_error = Some(error);
@@ -2673,6 +3121,7 @@ async fn run_phase<B: KvBackend>(
         let ready = ready_tx.clone();
         let handle = handle.clone();
         let sweep_cursor = Arc::clone(&sweep_cursor);
+        let client_thread_cpu = Arc::clone(&client_thread_cpu);
         let spawned = thread::Builder::new()
             .name(format!("kv-research-client-{shard}"))
             .spawn(move || {
@@ -2691,6 +3140,7 @@ async fn run_phase<B: KvBackend>(
                         &mut generator,
                         phase,
                         count,
+                        seconds,
                         origin,
                         deadline,
                         &mut client_reporter,
@@ -2702,6 +3152,9 @@ async fn run_phase<B: KvBackend>(
                     Err(invalid("client phase startup cancelled"))
                 };
                 let _ = done_tx.send((generator, client_reporter, result));
+                // The phase joins this thread before the measurement closes, so
+                // the boundary sweep cannot see it: record it now.
+                client_thread_cpu.record_current_thread_exit();
             });
         match spawned {
             Ok(thread) => threads.push((thread, start_tx, done_rx)),
@@ -2746,8 +3199,16 @@ async fn run_phase<B: KvBackend>(
             Ok((generator, client_reporter, result)) => {
                 generators.push(generator);
                 reporter.merge_client(client_reporter);
-                if let Err(error) = result {
-                    first_error.get_or_insert(error);
+                match result {
+                    Ok(outcome) => {
+                        if outcome.end == PhaseEnd::Count {
+                            ends = PhaseEnd::Count;
+                        }
+                        drain_seconds = drain_seconds.max(outcome.drain_seconds);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
             Err(_) => {
@@ -2755,7 +3216,13 @@ async fn run_phase<B: KvBackend>(
             }
         }
     }
-    first_error.map_or(Ok(()), Err)
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(PhaseOutcome {
+            end: ends,
+            drain_seconds,
+        }),
+    }
 }
 
 // Keep phase state and reporter borrowing explicit at this private boundary.
@@ -2766,18 +3233,22 @@ async fn run_phase<B: KvBackend>(
 #[allow(clippy::cast_precision_loss)]
 // Match makes the received-event and disconnected-channel paths explicit in select branches.
 #[allow(clippy::single_match_else)]
-async fn run_client_phase(
+async fn run_client_phase<B: KvBackend>(
     config: &RunConfig,
     generator: &mut WorkloadGenerator,
     phase: &'static str,
     count: u64,
+    seconds: u64,
     origin: Instant,
     deadline: Instant,
     reporter: &mut Reporter,
-    pool: &mut WorkerPool,
+    pool: &mut WorkerPool<B>,
     schedule: &ClientSchedule,
-) -> BackendResult<()> {
+) -> BackendResult<PhaseOutcome> {
     let mut scheduled_index = schedule.shard;
+    // A duration-bound cell stops offering new calls at its wall-clock bound and
+    // then drains; the count stays a hard ceiling in the count-bound cells.
+    let phase_end = (seconds > 0).then(|| schedule.epoch + Duration::from_secs(seconds));
     let mut phase_expired = false;
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut profiled_selected = 0usize;
@@ -2788,11 +3259,35 @@ async fn run_client_phase(
     match config.execution.mode {
         ExecutionMode::ClosedLoop | ExecutionMode::Interference => {
             while scheduled_index < count {
+                if phase_end.is_some_and(|end| Instant::now() >= end) {
+                    break;
+                }
                 if Instant::now() >= deadline {
                     phase_expired = true;
                     break;
                 }
                 if pool.pending.len() >= config.execution.concurrency {
+                    if pool.is_direct() {
+                        // One admitted call is ready. A direct pool runs it on
+                        // this thread, so there is no worker signal to wait for.
+                        match pool.receive().await {
+                            Ok(completion) => {
+                                if let Err(error) =
+                                    pool.record_completion(completion, reporter).await
+                                {
+                                    let _ = pool.record_unknown_pending(reporter).await;
+                                    pool.shutdown(false);
+                                    return Err(error);
+                                }
+                            }
+                            Err(error) => {
+                                let _ = pool.record_unknown_pending(reporter).await;
+                                pool.shutdown(false);
+                                return Err(error);
+                            }
+                        }
+                        continue;
+                    }
                     tokio::select! {
                         () = sleep_until(TokioInstant::from_std(next_snapshot)) => {
                             reporter.snapshot()?;
@@ -2969,7 +3464,19 @@ async fn run_client_phase(
             }
         }
     }
-    let drain_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
+    let drain_started = Instant::now();
+    // A capacity step must not run unbounded past its window: every dispatched
+    // call is already bounded by the request timeout, so its drain waits at most
+    // that timeout plus the shutdown grace instead of the case deadline.
+    let drain_deadline = if config.workload.capacity_step.is_some() {
+        (deadline + Duration::from_secs(config.limits.shutdown_grace_seconds)).min(
+            drain_started
+                + Duration::from_millis(config.execution.request_timeout_ms)
+                + Duration::from_secs(config.limits.shutdown_grace_seconds),
+        )
+    } else {
+        deadline + Duration::from_secs(config.limits.shutdown_grace_seconds)
+    };
     reporter.set_phase("drain");
     while !pool.pending.is_empty() {
         tokio::select! {
@@ -2995,12 +3502,66 @@ async fn run_client_phase(
         }
     }
     pool.shutdown(true);
+    let drain_seconds = drain_started.elapsed().as_secs_f64();
     if phase_expired {
         return Err(invalid(
             "global deadline expired before all phase arrivals were scheduled",
         ));
     }
-    Ok(())
+    let end = if phase_end.is_some_and(|end| Instant::now() >= end) {
+        PhaseEnd::Duration
+    } else {
+        PhaseEnd::Count
+    };
+    Ok(PhaseOutcome { end, drain_seconds })
+}
+
+/// Sustained fraction below which a capacity step is not sustained.
+const CAPACITY_SUSTAINED_FRACTION: f64 = 0.99;
+
+/// The recorded verdict of one capacity-ladder step.
+///
+/// The step's own outcome accounting decides the completed fraction, the
+/// rejection and the timeout reasons; the p99-at-most-four-times-c1 criterion
+/// needs the series reference cell, so it is applied when the series is analysed.
+// A count of at most 100 million rows is exactly representable in f64.
+#[allow(clippy::cast_precision_loss)]
+fn capacity_step_verdict(
+    step: crate::config::CapacityStep,
+    measured: crate::report::PhaseTotals,
+) -> serde_json::Value {
+    let fraction = if measured.offered == 0 {
+        0.0
+    } else {
+        measured.completed as f64 / measured.offered as f64
+    };
+    let mut reasons = Vec::new();
+    if measured.offered == 0 || fraction < CAPACITY_SUSTAINED_FRACTION {
+        reasons.push("completed_fraction_below_99_percent");
+    }
+    if measured.rejected > 0 {
+        reasons.push("rejected_arrivals");
+    }
+    if measured.timeout > 0 {
+        reasons.push("timeouts_or_unknown_outcomes");
+    }
+    if measured.error > 0 {
+        reasons.push("error_or_wrong_value_outcomes");
+    }
+    serde_json::json!({
+        "operation": step.operation.as_str(),
+        "offered_operations": measured.offered,
+        "completed_terminal_operations": measured.completed,
+        "succeeded_operations": measured.succeeded,
+        "rejected_arrivals": measured.rejected,
+        "timeouts_or_unknown_mutations": measured.timeout,
+        "errors_or_wrong_values": measured.error,
+        "completed_fraction": fraction,
+        "sustained": reasons.is_empty(),
+        "reasons": reasons,
+        "rule": "a step is sustained when its measured completed calls are at least 99 percent of its offered calls and it records no rejected arrival and no timeout or unknown outcome; the p99-at-most-4x-c1 criterion is applied when the series is analysed",
+        "series_criterion": "api_p99_at_most_4x_c1",
+    })
 }
 
 fn client_sweep_item(
@@ -3079,10 +3640,9 @@ async fn execute_item<B: KvBackend>(
             config.dataset.entropy,
         )
     };
-    let entries = if matches!(
-        operation,
-        OperationKind::Read | OperationKind::Put | OperationKind::GetMany | OperationKind::PutBatch
-    ) {
+    // Only a write needs the payload bytes. A read checks one recorded fingerprint
+    // per key, so it never regenerates an 8 KiB value.
+    let entries = if matches!(operation, OperationKind::Put | OperationKind::PutBatch) {
         work.keys
             .iter()
             .zip(&key_bytes_vec)
@@ -3091,6 +3651,9 @@ async fn execute_item<B: KvBackend>(
     } else {
         Vec::new()
     };
+    for (id, (_, value)) in work.keys.iter().zip(&entries) {
+        oracle.record_value(*id, value.as_ref());
+    }
     let key_count = work.keys.len() as u64;
     let bytes = match operation {
         OperationKind::Put | OperationKind::PutBatch => {
@@ -3226,9 +3789,13 @@ async fn execute_item<B: KvBackend>(
             let (returned_bytes, outcome, error_kind) = match response {
                 BackendResponse::Read(value) => {
                     let absent = value.is_none();
+                    let fingerprint = value
+                        .as_ref()
+                        .map(|actual| oracle.value_matches(work.keys[0], actual.as_ref()));
                     let valid = operation == OperationKind::MissingRead
-                        || match value.as_ref() {
-                            Some(actual) => actual.as_ref() == entries[0].1.as_ref(),
+                        || match fingerprint {
+                            Some(Some(true)) => true,
+                            Some(Some(false)) | Some(None) => false,
                             None => oracle.absence_allowed(
                                 work.keys[0],
                                 read_marks.first().copied().unwrap_or_default(),
@@ -3253,22 +3820,30 @@ async fn execute_item<B: KvBackend>(
                     } else if value.is_none() {
                         "read returned no value and no completed or overlapping delete explains it"
                             .to_owned()
+                    } else if fingerprint == Some(None) {
+                        "read returned a value for a key with no recorded value fingerprint"
+                            .to_owned()
                     } else {
-                        "read bytes differ from deterministic payload".to_owned()
+                        "read value differs from the recorded value fingerprint".to_owned()
                     };
                     (returned_bytes, outcome, error)
                 }
                 BackendResponse::Many(values) => {
                     let valid_count = values.len() == work.keys.len();
-                    let valid_values = values.iter().zip(&entries).enumerate().all(
-                        |(index, (actual, expected))| match actual.as_ref() {
-                            Some(value) => value.as_ref() == expected.1.as_ref(),
-                            None => oracle.absence_allowed(
-                                work.keys[index],
-                                read_marks.get(index).copied().unwrap_or_default(),
-                            ),
-                        },
-                    );
+                    let valid_values =
+                        values
+                            .iter()
+                            .zip(&work.keys)
+                            .enumerate()
+                            .all(|(index, (actual, key))| match actual.as_ref() {
+                                Some(value) => {
+                                    oracle.value_matches(*key, value.as_ref()) == Some(true)
+                                }
+                                None => oracle.absence_allowed(
+                                    *key,
+                                    read_marks.get(index).copied().unwrap_or_default(),
+                                ),
+                            });
                     let valid = valid_count && valid_values;
                     (
                         values
@@ -3280,7 +3855,7 @@ async fn execute_item<B: KvBackend>(
                         if valid {
                             String::new()
                         } else {
-                            "get_many result count, presence, or ordered value bytes differ"
+                            "get_many result count, presence, or ordered value fingerprints differ"
                                 .to_owned()
                         },
                     )
@@ -3517,8 +4092,8 @@ struct KeyState {
 ///
 /// A delete with an unknown outcome (error, timeout) may still land later, so it sets the sticky
 /// `UNCERTAIN` bit and the flag is never cleared for that key again. A put with an unknown outcome
-/// never clears the flag. Present values are always compared exactly by the caller. This is not a
-/// linearizability check.
+/// never clears the flag. Present values are always checked by the caller: against the fingerprint
+/// the write or preparation pass recorded for that key. This is not a linearizability check.
 ///
 /// All operations use `SeqCst`: the argument is about real-time order across threads and an
 /// external store, per-key operations are rare against I/O cost, and a single total order keeps
@@ -3528,6 +4103,8 @@ struct KeyOracle {
     checked: bool,
     /// Empty unless the mix contains a mutation; then one state per logical key.
     states: Box<[KeyState]>,
+    /// Expected value of every prepared key; see [`crate::workload::ValueDigests`].
+    digests: ValueDigests,
 }
 
 impl KeyOracle {
@@ -3545,7 +4122,28 @@ impl KeyOracle {
                     puts: AtomicU64::new(0),
                 })
                 .collect(),
+            digests: ValueDigests::new(keys)?,
         })
+    }
+
+    /// Record the value a write sends, so later reads of this key compare one word.
+    fn record_value(&self, key: u64, value: &[u8]) {
+        self.digests.record(key, value);
+    }
+
+    /// `Some(true)`/`Some(false)` when the key has a recorded value, `None` otherwise.
+    fn value_matches(&self, key: u64, value: &[u8]) -> Option<bool> {
+        self.digests.matches(key, value)
+    }
+
+    /// Fill every prepared key for a run that does not write its dataset: each read then
+    /// compares a fingerprint, and no read regenerates a payload. The dataset is deterministic,
+    /// so the cost is one generation pass over the keys.
+    fn prepare_values(&self, namespace: &[u8; 16], seed: u64, dataset: &DatasetConfig) {
+        for id in 0..dataset.keys {
+            let value = value_bytes(namespace, seed, id, dataset.value_size, dataset.entropy);
+            self.digests.record(id, value.as_ref());
+        }
     }
 
     fn tracks_mutations(&self) -> bool {
@@ -3742,5 +4340,17 @@ fn hardware_identity() -> serde_json::Value {
 fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_owned()).into()
 }
+
+/// Write one evidence artifact; serialization of a value the runner built
+/// cannot fail for a reason the caller could fix, so it maps to the same I/O
+/// failure the write reports.
+fn write_json_artifact(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    std::fs::write(path, bytes)
+}
+
+#[cfg(test)]
+#[path = "runner/direct_dispatch_bench_tests.rs"]
+mod direct_dispatch_bench;
 #[cfg(test)]
 mod tests;

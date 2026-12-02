@@ -46,6 +46,7 @@ fn config(root: &Path) -> ReplayConfig {
             queue_capacity: 8,
             request_timeout_ms: 30000,
             offered_ops_per_second: None,
+            caller_dispatch: false,
         },
         limits: LimitsConfig {
             max_keys: 10000,

@@ -130,6 +130,7 @@ async fn client_shards_bound_overload_and_cancel_timed_out_calls() {
         .unwrap();
         let origin = Instant::now();
         let mut generators = client_generators(&config);
+        let recorder = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
         run_phase(
             &backend,
             &config,
@@ -137,10 +138,12 @@ async fn client_shards_bound_overload_and_cancel_timed_out_calls() {
             &mut generators,
             "measurement",
             101,
+            0,
             origin,
             origin + Duration::from_secs(5),
             &oracle,
             &mut reporter,
+            &recorder,
         )
         .await
         .unwrap();
@@ -481,6 +484,7 @@ async fn client_shards_expired_deadline_joins_without_offering_work() {
     .unwrap();
     let origin = Instant::now();
     let mut generators = client_generators(&config);
+    let recorder = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
     let result = run_phase(
         &backend,
         &config,
@@ -488,10 +492,12 @@ async fn client_shards_expired_deadline_joins_without_offering_work() {
         &mut generators,
         "measurement",
         101,
+        0,
         origin,
         origin,
         &oracle,
         &mut reporter,
+        &recorder,
     )
     .await;
     assert!(result.is_err());
@@ -942,6 +948,10 @@ async fn failed_read_boundaries_fail_case_and_preserve_terminal_evidence() {
 struct MemoryBackend {
     data: Arc<Mutex<HashMap<Vec<u8>, Bytes>>>,
     corrupt_reads: bool,
+    cross_reads: bool,
+    /// Read-call index at which an injected read fault starts. Qualification
+    /// issues five reads, so a test can corrupt the measured reads only.
+    fault_from_read: usize,
     reverse_groups: bool,
     omit_put_number: Option<usize>,
     put_count: AtomicUsize,
@@ -962,6 +972,8 @@ struct MemoryBackend {
     read_failure_at: Option<usize>,
     /// Order of `write_relocation_marker` and `start_relocation`, when observed.
     relocation_order: Option<Arc<Mutex<Vec<&'static str>>>>,
+    /// Report the caller-dispatch capability that the Tidehunter adapter declares.
+    on_caller: bool,
 }
 
 impl MemoryBackend {
@@ -969,6 +981,8 @@ impl MemoryBackend {
         Self {
             data: Arc::new(Mutex::new(HashMap::new())),
             corrupt_reads,
+            cross_reads: false,
+            fault_from_read: 0,
             reverse_groups,
             omit_put_number: None,
             put_count: AtomicUsize::new(0),
@@ -988,6 +1002,23 @@ impl MemoryBackend {
             health_calls: AtomicUsize::new(0),
             read_failure_at: None,
             relocation_order: None,
+            on_caller: false,
+        }
+    }
+
+    fn crossing_reads_after(reads: usize) -> Self {
+        Self {
+            cross_reads: true,
+            fault_from_read: reads,
+            ..Self::new(false, false)
+        }
+    }
+
+    fn corrupting_reads_after(reads: usize) -> Self {
+        Self {
+            corrupt_reads: true,
+            fault_from_read: reads,
+            ..Self::new(false, false)
         }
     }
 
@@ -1002,16 +1033,28 @@ impl MemoryBackend {
         self.put_count.fetch_add(1, Ordering::Relaxed) == self.omit_put_number.unwrap_or(usize::MAX)
     }
 
-    fn actual_value(&self, value: Bytes) -> Bytes {
-        if self.corrupt_reads {
-            Bytes::from(vec![0xff; value.len()])
-        } else {
-            value
+    /// Apply the selected read fault. `cross_reads` answers with another stored
+    /// key's value, so the length matches and only the bytes differ.
+    fn actual_value(&self, call: usize, key: &[u8], value: Bytes) -> Bytes {
+        if call < self.fault_from_read {
+            return value;
         }
+        if self.corrupt_reads {
+            return Bytes::from(vec![0xff; value.len()]);
+        }
+        if self.cross_reads
+            && let Ok(data) = self.data.lock()
+            && let Some((_, other)) = data.iter().find(|(stored, candidate)| {
+                stored.as_slice() != key && candidate.len() == value.len()
+            })
+        {
+            return other.clone();
+        }
+        value
     }
 
     /// Counts GET and MGET calls together; the selected call fails with a typed cause.
-    fn count_read(&self) -> BackendResult<()> {
+    fn count_read(&self) -> BackendResult<usize> {
         let call = self.read_count.fetch_add(1, Ordering::Relaxed);
         if self.read_failure_at == Some(call) {
             return Err(std::io::Error::new(
@@ -1020,7 +1063,7 @@ impl MemoryBackend {
             )
             .into());
         }
-        Ok(())
+        Ok(call)
     }
 }
 
@@ -1076,23 +1119,18 @@ impl KvBackend for MemoryBackend {
             return Err(invalid("leased adoption boundary did not quiesce"));
         }
         let reads = self.read_count.load(Ordering::Relaxed);
-        Ok(serde_json::json!({"available": true, "coordinator": {
-            "read_rpc_count": 0, "hits": reads, "misses": 0, "inserts": 0,
-            "evictions": 0, "rejected_oversize": 0,
-            "bypass_disabled": 0, "bypass_admission": 0, "bypass_eviction_limit": 0,
-            "admitted_bytes": 0, "served_bytes": 0,
-            "read_profile_live_inline": 0,
-            "write_authority_prepare_ns": 0,
-            "write_authority_admit_ns": 0,
-            "write_authority_windows": 0,
-            "write_authority_batches": 0,
-            "read_profile_live_inline_fallback_drain": 0,
-            "read_profile_live_inline_fallback_busy": 0,
-            "read_profile_live_inline_fallback_grant": 0,
-            "read_profile_live_inline_fallback_credit": 0,
-            "read_profile_live_inline_fallback_paused": 0,
-            "read_profile_live_inline_fallback_coalesced": 0},
-            "client_resident": {"available": false, "error": "test unavailable"}}))
+        // Every exported coordinator counter must be present: the delta rejects
+        // the whole group when one name is missing. Build the zero base from the
+        // same list the exporter uses, then set the one moving counter.
+        let mut coordinator = serde_json::Map::new();
+        for name in MEASUREMENT_COORDINATOR_COUNTERS {
+            coordinator.insert((*name).to_owned(), serde_json::json!(0));
+        }
+        coordinator.insert("hits".to_owned(), serde_json::json!(reads));
+        Ok(
+            serde_json::json!({"available": true, "coordinator": coordinator,
+            "client_resident": {"available": false, "error": "test unavailable"}}),
+        )
     }
     fn arm_write_profile(&self, _limit: usize) -> BackendResult<()> {
         if self.write_gate_counter.is_none() {
@@ -1153,15 +1191,27 @@ impl KvBackend for MemoryBackend {
         Ok(())
     }
 
+    /// The harness publishes a read-diagnostics artifact exactly when the
+    /// backend maintains the counters; this one does once it is configured to
+    /// answer the profile calls.
+    fn supports_read_profile(&self) -> bool {
+        self.profile_events.is_some()
+    }
+
+    fn dispatches_on_caller(&self) -> bool {
+        self.on_caller
+    }
+
     async fn finish_read_profile(&self) -> BackendResult<serde_json::Value> {
         let events = self
             .profile_events
             .as_ref()
             .ok_or_else(|| invalid("read profile unsupported"))?;
         events.lock().unwrap().push("finish");
+        let limit = self.profile_limit.swap(0, Ordering::Relaxed);
         Ok(serde_json::json!({
-            "runtime_enabled": true,
-            "runtime_limit": self.profile_limit.swap(0, Ordering::Relaxed),
+            "runtime_enabled": limit > 0,
+            "runtime_limit": limit,
             "runtime_observation_mode": "test",
             "selected_operations": 0,
             "completed_operations": 0,
@@ -1178,14 +1228,14 @@ impl KvBackend for MemoryBackend {
         if let Some(events) = &self.profile_events {
             events.lock().unwrap().push("read");
         }
-        self.count_read()?;
-        Ok(self
+        let call = self.count_read()?;
+        let stored = self
             .data
             .lock()
             .map_err(|_| invalid("poisoned test store"))?
             .get(key)
-            .cloned()
-            .map(|value| self.actual_value(value)))
+            .cloned();
+        Ok(stored.map(|value| self.actual_value(call, key, value)))
     }
 
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
@@ -1207,18 +1257,20 @@ impl KvBackend for MemoryBackend {
     }
 
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
-        self.count_read()?;
+        let call = self.count_read()?;
         let data = self
             .data
             .lock()
             .map_err(|_| invalid("poisoned test store"))?;
+        let stored = keys
+            .iter()
+            .map(|key| data.get(key.as_ref()).cloned())
+            .collect::<Vec<_>>();
+        drop(data);
         let mut values = keys
             .iter()
-            .map(|key| {
-                data.get(key.as_ref())
-                    .cloned()
-                    .map(|value| self.actual_value(value))
-            })
+            .zip(stored)
+            .map(|(key, value)| value.map(|value| self.actual_value(call, key.as_ref(), value)))
             .collect::<Vec<_>>();
         if self.reverse_groups {
             values.reverse();
@@ -1268,6 +1320,10 @@ impl TimelineTestBackend {
 impl KvBackend for TimelineTestBackend {
     fn info(&self) -> BackendInfo {
         self.inner.info()
+    }
+
+    fn dispatches_on_caller(&self) -> bool {
+        self.inner.on_caller
     }
 
     fn arm_write_timeline(&self, limit: usize, sample_every: usize) -> BackendResult<()> {
@@ -1592,6 +1648,7 @@ async fn interference_catches_up_late_reads_but_bounds_scheduler_lateness_and_pu
         );
         let origin = Instant::now();
         let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
+        let recorder = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
         let mut phase = Box::pin(run_interference_phase(
             &backend,
             &config,
@@ -1601,6 +1658,7 @@ async fn interference_catches_up_late_reads_but_bounds_scheduler_lateness_and_pu
             origin + Duration::from_secs(5),
             &oracle,
             &mut reporter,
+            &recorder,
         ));
         // The phase uses std::Instant, so pause polling, not the Tokio clock.
         // Workers may finish, but the scheduler cannot offer another arrival.
@@ -1817,6 +1875,7 @@ async fn stalled_sample_writer_fails_interference_without_delaying_admission_or_
     );
     let origin = Instant::now();
     let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
+    let recorder = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
     let (result, status) = tokio::time::timeout(
         Duration::from_secs(2),
         run_interference_phase(
@@ -1828,6 +1887,7 @@ async fn stalled_sample_writer_fails_interference_without_delaying_admission_or_
             origin + Duration::from_secs(5),
             &oracle,
             &mut reporter,
+            &recorder,
         ),
     )
     .await
@@ -1910,6 +1970,7 @@ async fn interference_timeouts_cancel_async_calls_and_leave_no_pending_work() {
         );
         let origin = Instant::now();
         let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
+        let recorder = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
         let (result, status) = run_interference_phase(
             &backend,
             &config,
@@ -1919,6 +1980,7 @@ async fn interference_timeouts_cancel_async_calls_and_leave_no_pending_work() {
             origin + Duration::from_millis(deadline_ms),
             &oracle,
             &mut reporter,
+            &recorder,
         )
         .await;
         assert_eq!(status.is_ok(), deadline_ms == 5000);
@@ -2100,7 +2162,9 @@ async fn idle_worker_starts_replacement_while_first_request_is_gated() {
     let origin = Instant::now();
     let deadline = origin + Duration::from_secs(30);
     let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
-    let mut pool = WorkerPool::new(&backend, &config, &[0; 16], origin, &oracle).unwrap();
+    let recorder = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
+    let mut pool =
+        WorkerPool::new(&backend, &config, &[0; 16], origin, &oracle, &recorder).unwrap();
     let read = |id| WorkItem {
         operation: OperationKind::Read,
         keys: vec![id],
@@ -2129,7 +2193,7 @@ async fn idle_worker_starts_replacement_while_first_request_is_gated() {
             let completion_id = completion.id;
             (
                 Some(completion),
-                completion_id == 2 && pool.pending.contains_key(&0),
+                completion_id == 2 && pool.pending.contains_id(0),
             )
         }
         Ok(Err(_)) | Err(_) => (None, false),
@@ -2234,6 +2298,311 @@ async fn partial_preload_missing_scalar_read_remains_success() {
     let outcomes = measurement_outcomes(&output);
     assert!(result.is_ok());
     assert_eq!(outcomes, ["success"]);
+}
+
+#[tokio::test]
+async fn full_preload_read_of_corrupt_same_length_bytes_is_wrong_value() {
+    let guard = result_directory("full-preload-corrupt-same-length");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    let result = run(
+        MemoryBackend::corrupting_reads_after(5),
+        config,
+        &output,
+        prometheus::Registry::new(),
+    )
+    .await;
+    let outcomes = measurement_outcomes(&output);
+    assert!(result.is_err(), "a corrupt value must fail the run");
+    assert_eq!(outcomes, ["wrong_value"]);
+}
+
+#[tokio::test]
+async fn full_preload_read_of_another_keys_value_is_wrong_value() {
+    let guard = result_directory("full-preload-other-key");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.dataset.keys = 2;
+    let result = run(
+        MemoryBackend::crossing_reads_after(5),
+        config,
+        &output,
+        prometheus::Registry::new(),
+    )
+    .await;
+    let outcomes = measurement_outcomes(&output);
+    assert!(result.is_err(), "another key's value must fail the run");
+    assert_eq!(outcomes, ["wrong_value"]);
+}
+
+/// Reads that stay fast through qualification and then exceed the request
+/// timeout turn measured arrivals into timeout outcomes, as a ladder step above
+/// the store's service rate does.
+struct SlowReadBackend {
+    inner: MemoryBackend,
+    slow_from_read: usize,
+    slow_until_read: usize,
+    delay: Duration,
+    reads: AtomicUsize,
+}
+
+impl SlowReadBackend {
+    fn new(slow_from_read: usize, slow_until_read: usize, delay: Duration) -> Self {
+        Self {
+            inner: MemoryBackend::new(false, false),
+            slow_from_read,
+            slow_until_read,
+            delay,
+            reads: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl KvBackend for SlowReadBackend {
+    fn info(&self) -> BackendInfo {
+        self.inner.info()
+    }
+    async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
+        let call = self.reads.fetch_add(1, Ordering::Relaxed);
+        if call >= self.slow_from_read && call < self.slow_until_read {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
+        self.inner.put(key, value).await
+    }
+    async fn delete(&self, key: Bytes) -> BackendResult<()> {
+        self.inner.delete(key).await
+    }
+    async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
+        self.inner.get_many(keys).await
+    }
+    async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        self.inner.put_batch(entries).await
+    }
+}
+
+fn capacity_step_config() -> RunConfig {
+    let mut config = read_test_config();
+    config.dataset.keys = 2;
+    config.phases.preload = true;
+    config.phases.measurement_operations = 2;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 1;
+    config.execution.request_timeout_ms = 5;
+    config.workload.capacity_step = Some(crate::config::CapacityStep {
+        operation: crate::config::CapacityOperation::Read,
+    });
+    config
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capacity_step_timeouts_are_admitted_as_an_unsustained_result() {
+    let guard = result_directory("capacity-step-unsustained");
+    let output = guard.path().join("result");
+    let result = run(
+        SlowReadBackend::new(2, 4, Duration::from_millis(30)),
+        capacity_step_config(),
+        &output,
+        prometheus::Registry::new(),
+    )
+    .await;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
+    assert!(result.is_ok(), "a ladder step records timeouts as data");
+    assert_eq!(manifest["status"], "completed");
+    assert!(manifest["run"]["qualification_failure"].is_null());
+    let step = &manifest["run"]["capacity_step"];
+    assert_eq!(step["operation"], "read");
+    assert_eq!(step["sustained"], false);
+    assert_eq!(step["offered_operations"], 2);
+    assert_eq!(step["timeouts_or_unknown_mutations"], 2);
+    assert_eq!(step["errors_or_wrong_values"], 0);
+    let reasons: Vec<&str> = step["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reason| reason.as_str().unwrap())
+        .collect();
+    // Timeouts are terminal completions, so the fraction stays complete and the
+    // timeout reason is what makes the step unsustained.
+    assert_eq!(reasons, ["timeouts_or_unknown_outcomes"]);
+    assert!(
+        manifest["run"]["drain"]["seconds"].as_f64().is_some(),
+        "the step records its bounded drain time"
+    );
+    assert_eq!(manifest["run"]["drain"]["phase"], "measurement");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capacity_step_error_outcomes_still_fail_the_cell() {
+    let guard = result_directory("capacity-step-error");
+    let output = guard.path().join("result");
+    let result = run(
+        MemoryBackend::corrupting_reads_after(5),
+        capacity_step_config(),
+        &output,
+        prometheus::Registry::new(),
+    )
+    .await;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
+    assert!(result.is_err(), "an error/wrong-value outcome still fails");
+    assert_eq!(manifest["status"], "failed");
+    let step = &manifest["run"]["capacity_step"];
+    assert_eq!(step["sustained"], false);
+    assert_eq!(step["errors_or_wrong_values"], 2);
+    let reasons: Vec<&str> = step["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reason| reason.as_str().unwrap())
+        .collect();
+    assert!(reasons.contains(&"error_or_wrong_value_outcomes"));
+    assert!(
+        manifest["run"]["qualification_failure"]
+            .as_str()
+            .unwrap()
+            .contains("error/wrong-value")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_ladder_cell_keeps_the_strict_timeout_rule() {
+    let guard = result_directory("non-ladder-timeouts");
+    let output = guard.path().join("result");
+    let mut config = capacity_step_config();
+    config.workload.capacity_step = None;
+    let result = run(
+        SlowReadBackend::new(2, 4, Duration::from_millis(30)),
+        config,
+        &output,
+        prometheus::Registry::new(),
+    )
+    .await;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
+    assert!(result.is_err(), "a non-ladder cell still fails on timeouts");
+    assert_eq!(manifest["status"], "failed");
+    assert!(manifest["run"]["capacity_step"].is_null());
+    assert!(
+        manifest["run"]["qualification_failure"]
+            .as_str()
+            .unwrap()
+            .contains("timeout/unknown")
+    );
+}
+
+#[test]
+fn capacity_step_verdict_reports_each_reason_code() {
+    let step = crate::config::CapacityStep {
+        operation: crate::config::CapacityOperation::Write,
+    };
+    let sustained = capacity_step_verdict(
+        step,
+        crate::report::PhaseTotals {
+            offered: 1000,
+            completed: 1000,
+            succeeded: 1000,
+            ..crate::report::PhaseTotals::default()
+        },
+    );
+    assert_eq!(sustained["sustained"], true);
+    assert_eq!(sustained["reasons"], serde_json::json!([]));
+    assert_eq!(sustained["operation"], "write");
+    let fraction = capacity_step_verdict(
+        step,
+        crate::report::PhaseTotals {
+            offered: 1000,
+            completed: 900,
+            succeeded: 900,
+            ..crate::report::PhaseTotals::default()
+        },
+    );
+    assert_eq!(fraction["sustained"], false);
+    assert_eq!(fraction["completed_fraction"], 0.9);
+    assert_eq!(
+        fraction["reasons"],
+        serde_json::json!(["completed_fraction_below_99_percent"])
+    );
+    let rejected = capacity_step_verdict(
+        step,
+        crate::report::PhaseTotals {
+            offered: 1000,
+            completed: 1000,
+            succeeded: 1000,
+            rejected: 3,
+            ..crate::report::PhaseTotals::default()
+        },
+    );
+    assert_eq!(
+        rejected["reasons"],
+        serde_json::json!(["rejected_arrivals"])
+    );
+    let empty = capacity_step_verdict(step, crate::report::PhaseTotals::default());
+    assert_eq!(
+        empty["reasons"],
+        serde_json::json!(["completed_fraction_below_99_percent"])
+    );
+}
+
+#[tokio::test]
+async fn measurement_seconds_bounds_a_closed_loop_phase_by_wall_time() {
+    let guard = result_directory("measurement-seconds-bound");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.dataset.keys = 2;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 2;
+    config.phases.measurement_operations = 1_000_000;
+    config.phases.measurement_seconds = 1;
+    config.limits.max_operations = 2_000_000;
+    config.limits.deadline_seconds = 30;
+    // The injected service time makes the window observable without a timer premise:
+    // one second holds about 200 calls of the million-call ceiling.
+    let backend = InterferenceBackend {
+        inner: Arc::new(MemoryBackend::new(false, false)),
+        read_delay: Duration::from_millis(5),
+        put_delay: Duration::ZERO,
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    let started = Instant::now();
+    run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    let measured = std::fs::read_to_string(output.join("samples.csv"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("measurement,"))
+        .count();
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "the phase must run to its duration bound, ran {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "a one-second window must not overrun its bound, ran {elapsed:?}"
+    );
+    assert!(
+        (10..1_000_000).contains(&measured),
+        "the window must bound the offered calls below the ceiling, offered {measured}"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["run"]["phase_semantics"]["measurement_seconds"], 1);
+    assert_eq!(
+        manifest["run"]["phase_semantics"]["measurement_end"],
+        "duration"
+    );
+    assert_eq!(
+        manifest["run"]["phase_semantics"]["measurement_ended_by_duration"],
+        true
+    );
 }
 
 #[tokio::test]
@@ -2897,17 +3266,25 @@ async fn disabled_write_profile_never_snapshots_or_finishes() {
 
 #[tokio::test]
 async fn timeline_dispatch_and_csv_join_are_bounded_and_disabled_cleanly() {
-    for operation in ["put", "delete", "put_batch"] {
+    // `direct`: the caller runs the call itself (caller_dispatch on an
+    // on-caller adapter); its samples must join the sidecar the same way.
+    for (operation, direct) in ["put", "delete", "put_batch"]
+        .into_iter()
+        .flat_map(|operation| [(operation, false), (operation, true)])
+    {
         for limit in [0, 3] {
             let guard = result_directory("timeline-end-to-end");
             let directory = guard.path().to_path_buf();
             let output = directory.join("result");
             let state = Arc::new(Mutex::new(TimelineTestState::default()));
+            let mut inner = MemoryBackend::new(false, false);
+            inner.on_caller = direct;
             let backend = TimelineTestBackend {
-                inner: MemoryBackend::new(false, false),
+                inner,
                 state: Arc::clone(&state),
             };
             let mut config = read_test_config();
+            config.execution.caller_dispatch = direct;
             config.backend.kind = "tidehunter".to_owned();
             config.dataset.keys = 8;
             config.execution.concurrency = 1;
@@ -3347,6 +3724,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "validation_ns": 0, "validation_samples": 0, "publication_ns": 0,
         "publication_samples": 0, "namespace_setup_ns": 0, "namespace_setup_samples": 0,
         "read_io_ns": 0, "read_io_samples": 0,
+        "read_io_inline_ns": 0, "read_io_inline_samples": 0,
         "route_evidence_dropped": 0, "fence_evidence_dropped": 0
     });
     // Counters added with the multi-flight lanes; every one must be present to difference.
@@ -3383,6 +3761,8 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_eventfd_unavailable",
         "leased_worker_waits",
         "leased_worker_wait_timeouts",
+        "leased_worker_wait_polls",
+        "leased_worker_spin_hits",
         "leased_flushes",
         "leased_flush_ns",
         "leased_flush_samples",
@@ -3449,6 +3829,13 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_async",
         "adoption_settle",
         "leased_write",
+        "leased_put_admission",
+        "leased_put_encode",
+        "leased_put_submit",
+        "leased_put_completion",
+        "leased_put_ack",
+        "leased_put_readable_own",
+        "leased_put_readable_prefix",
         "extent_switch",
     ] {
         stats[format!("{stage}_ns")] = serde_json::json!(10);
@@ -3519,6 +3906,13 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_async",
         "adoption_settle",
         "leased_write",
+        "leased_put_admission",
+        "leased_put_encode",
+        "leased_put_submit",
+        "leased_put_completion",
+        "leased_put_ack",
+        "leased_put_readable_own",
+        "leased_put_readable_prefix",
         "extent_switch",
     ] {
         let mut measured = end.clone();
@@ -3561,33 +3955,10 @@ fn live_interval_requires_complete_monotone_route_counters() {
 }
 
 fn read_boundary() -> serde_json::Value {
-    let coordinator: serde_json::Map<String, serde_json::Value> = [
-        "read_rpc_count",
-        "hits",
-        "misses",
-        "inserts",
-        "evictions",
-        "rejected_oversize",
-        "bypass_disabled",
-        "bypass_admission",
-        "bypass_eviction_limit",
-        "admitted_bytes",
-        "served_bytes",
-        "read_profile_live_inline",
-        "write_authority_prepare_ns",
-        "write_authority_admit_ns",
-        "write_authority_windows",
-        "write_authority_batches",
-        "read_profile_live_inline_fallback_drain",
-        "read_profile_live_inline_fallback_busy",
-        "read_profile_live_inline_fallback_grant",
-        "read_profile_live_inline_fallback_credit",
-        "read_profile_live_inline_fallback_paused",
-        "read_profile_live_inline_fallback_coalesced",
-    ]
-    .into_iter()
-    .map(|name| (name.to_owned(), serde_json::json!(0)))
-    .collect();
+    let coordinator: serde_json::Map<String, serde_json::Value> = MEASUREMENT_COORDINATOR_COUNTERS
+        .iter()
+        .map(|name| ((*name).to_owned(), serde_json::json!(0)))
+        .collect();
     serde_json::json!({"available": true, "coordinator": coordinator})
 }
 
@@ -3696,13 +4067,14 @@ fn live_nvmeof_counter_fields_cover_every_serialized_live_counter() {
         tidehunter::distributed::nvmeof::live_metrics::LiveNvmeStats::default(),
     )
     .unwrap();
-    // Routes and fences are evidence lists, not counters.
+    // Routes and fences are evidence lists and the ring probes are booleans, not
+    // counters; only a serialized `u64` can be a measurement delta or a peak.
     let mut serialized: Vec<&str> = stats
         .as_object()
         .unwrap()
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !matches!(*key, "routes" | "fences"))
+        .iter()
+        .filter(|(_, value)| value.is_u64())
+        .map(|(key, _)| key.as_str())
         .collect();
     serialized.sort_unstable();
     let mut fields = [LIVE_NVMEOF_DELTA_FIELDS, LIVE_NVMEOF_PEAK_FIELDS].concat();
@@ -3754,5 +4126,246 @@ async fn the_relocation_marker_is_written_before_the_request() {
     assert_eq!(
         manifest["run"]["phase_semantics"]["relocation_marker"], true,
         "the marker write is not recorded"
+    );
+}
+
+/// A single-flight shard runs the same call on its own thread only when the
+/// cell opts in and the adapter completes calls on its caller; the artifact and
+/// the receipt say which path the window used.
+#[tokio::test]
+async fn caller_dispatch_keeps_measurement_semantics_and_drops_worker_threads() {
+    // (adapter capability, execution.caller_dispatch)
+    for (on_caller, caller_dispatch) in [(false, true), (true, false), (true, true)] {
+        let guard = result_directory(&format!("dispatch-{on_caller}-{caller_dispatch}"));
+        let directory = guard.path().to_path_buf();
+        let output = directory.join("result");
+        let mut backend = MemoryBackend::new(false, false);
+        backend.on_caller = on_caller;
+        let mut config = read_test_config();
+        config.execution.concurrency = 1;
+        config.execution.caller_dispatch = caller_dispatch;
+        config.phases.measurement_operations = 2;
+        run(backend, config, &output, prometheus::Registry::new())
+            .await
+            .unwrap();
+        let thread_cpu: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("thread-cpu.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            thread_cpu["scope"], "measurement_window",
+            "the table states its window: {thread_cpu}"
+        );
+        let direct_expected = on_caller && caller_dispatch;
+        let expected_direct = u64::from(u8::from(direct_expected));
+        let expected_workers = u64::from(u8::from(!direct_expected));
+        assert_eq!(
+            thread_cpu["dispatch"]["direct_pools"].as_u64(),
+            Some(expected_direct),
+            "caller={on_caller} dispatch={caller_dispatch}: {thread_cpu}"
+        );
+        assert_eq!(
+            thread_cpu["dispatch"]["worker_pools"].as_u64(),
+            Some(expected_workers),
+            "caller={on_caller} dispatch={caller_dispatch}: {thread_cpu}"
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["run"]["caller_dispatch"]["requested"], caller_dispatch,
+            "the receipt records the requested dispatch mode: {manifest}"
+        );
+        assert_eq!(
+            manifest["run"]["caller_dispatch"]["pools"]["direct_pools"].as_u64(),
+            Some(expected_direct),
+            "the receipt records the dispatch path that ran: {manifest}"
+        );
+        assert_eq!(
+            manifest["run"]["config"]["execution"]["caller_dispatch"], caller_dispatch,
+            "the embedded config carries the same request: {manifest}"
+        );
+        let rows = thread_cpu["threads"]
+            .as_array()
+            .unwrap_or_else(|| panic!("threads array present: {thread_cpu}"));
+        // Only an exit sample is provably this run's thread: the boundary sweep
+        // sees every process thread, and the test harness runs cases in
+        // parallel. `/proc` exposes the kernel `comm` field, which holds 15
+        // bytes, so "kv-research-worker-0" appears as "kv-research-wor".
+        let workers: Vec<&str> = rows
+            .iter()
+            .filter(|row| row["sampled"] == "thread_exit")
+            .filter_map(|row| row["name"].as_str())
+            .filter(|name| name.starts_with("kv-research-wor"))
+            .collect();
+        assert_eq!(
+            workers.len(),
+            if direct_expected { 0 } else { 1 },
+            "caller={on_caller} dispatch={caller_dispatch} worker exit samples {workers:?} in {thread_cpu}"
+        );
+        let outcomes = measurement_outcomes(&output);
+        assert_eq!(
+            outcomes.len(),
+            2,
+            "caller={on_caller} dispatch={caller_dispatch} every measured call reaches a terminal row: {outcomes:?}"
+        );
+        assert!(
+            outcomes.iter().all(|outcome| outcome == "success"),
+            "caller={on_caller} dispatch={caller_dispatch} measured calls succeed: {outcomes:?}"
+        );
+        // The interval keeps its meaning on both paths: the response ends at or
+        // after the dispatch, which ends at or after the scheduled time.
+        let samples = std::fs::read_to_string(output.join("samples.csv")).unwrap();
+        let header: Vec<&str> = samples.lines().next().unwrap().split(',').collect();
+        let column = |name: &str| {
+            header
+                .iter()
+                .position(|field| *field == name)
+                .unwrap_or_else(|| panic!("{name} column in {header:?}"))
+        };
+        for line in samples
+            .lines()
+            .filter(|line| line.starts_with("measurement,"))
+        {
+            let fields: Vec<&str> = line.split(',').collect();
+            let scheduled: u64 = fields[column("scheduled_ns")].parse().unwrap();
+            let dispatched: u64 = fields[column("dispatched_ns")].parse().unwrap();
+            let completed: u64 = fields[column("completed_ns")].parse().unwrap();
+            assert!(
+                scheduled <= dispatched && dispatched <= completed,
+                "caller={on_caller} dispatch={caller_dispatch} schedule {scheduled} <= dispatch {dispatched} <= completion {completed}"
+            );
+        }
+    }
+}
+
+/// The counters are cumulative engine state, so an unarmed cell must still
+/// harvest them; `armed` gates only the finite sample and its validation.
+#[tokio::test]
+async fn an_unarmed_read_profile_still_harvests_the_cumulative_counters() {
+    let guard = result_directory("read-profile-unarmed");
+    let directory = guard.path().to_path_buf();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut backend = MemoryBackend::new(false, false);
+    backend.profile_events = Some(Arc::clone(&events));
+    let mut config = read_test_config();
+    config.diagnostics.read_profile_limit = 4;
+    let evidence = read_boundary();
+    let error = export_read_diagnostics(
+        &backend,
+        &config,
+        &directory,
+        true,
+        true,
+        false,
+        None,
+        Instant::now() + Duration::from_secs(10),
+        &evidence,
+    )
+    .await
+    .unwrap();
+    assert!(
+        error.is_none(),
+        "an unarmed harvest is diagnostic, not fatal: {error:?}"
+    );
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["finish"],
+        "the counters are harvested once without arming the sample"
+    );
+    let artifact: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.join("read-diagnostics.json")).unwrap())
+            .unwrap();
+    assert!(
+        artifact["profile"].is_object(),
+        "the cumulative counters are present without the sample: {artifact}"
+    );
+    assert_eq!(
+        artifact["runtime_enabled"], false,
+        "the artifact reports the unarmed state: {artifact}"
+    );
+    assert!(artifact["error"].is_null(), "{artifact}");
+    assert_eq!(
+        artifact["selection"]["requested_limit"], 4,
+        "the requested bound is unchanged: {artifact}"
+    );
+}
+
+/// Every exported coordinator counter is a measurement delta, including the
+/// read-profile aggregates that stay valid without an armed sample.
+#[test]
+fn every_coordinator_counter_is_a_measurement_delta() {
+    let backend = MemoryBackend::new(false, false);
+    let start = backend.read_observation().unwrap();
+    let mut end = start.clone();
+    let grown = [
+        "read_profile_completion_batches",
+        "read_profile_nvme_flight_count",
+        "read_profile_selected",
+    ];
+    for name in grown {
+        end["coordinator"][name] = serde_json::json!(7);
+    }
+    let evidence = measurement_read_evidence(&start, &end, true, true);
+    assert_eq!(
+        evidence["deltas"]["coordinator"]["available"], true,
+        "every exported name is present at both boundaries: {evidence}"
+    );
+    let counters = evidence["deltas"]["coordinator"]["counters"]
+        .as_object()
+        .unwrap_or_else(|| panic!("coordinator delta present: {evidence}"));
+    assert_eq!(
+        counters.len(),
+        MEASUREMENT_COORDINATOR_COUNTERS.len(),
+        "the delta reports exactly the exported population"
+    );
+    for name in grown {
+        assert_eq!(counters[name], 7, "{name} delta");
+    }
+}
+
+/// The exported coordinator names must cover every `read_profile_*` counter the
+/// engine published in a real cell, except the documented settings and gauges.
+/// The fixture is the operator-side pin; a new engine counter that is not added
+/// here stays invisible to the campaign exporter.
+#[test]
+fn read_profile_counter_fields_match_the_engine_fixture() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runner/read_profile_counter_fields.json");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let strings = |name: &str| -> Vec<&str> {
+        fixture[name]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} array in the fixture"))
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("string entry in {name}: {value}"))
+            })
+            .collect()
+    };
+    let non_delta = strings("non_delta");
+    for name in &non_delta {
+        assert!(
+            !MEASUREMENT_COORDINATOR_COUNTERS.contains(name),
+            "{name} is a setting or gauge, so its boundary delta is always zero"
+        );
+    }
+    let mut expected: Vec<&str> = strings("engine_counters")
+        .into_iter()
+        .filter(|name| !non_delta.contains(name))
+        .collect();
+    let mut actual: Vec<&str> = MEASUREMENT_COORDINATOR_COUNTERS
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("read_profile_"))
+        .collect();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        expected,
+        "update {} and MEASUREMENT_COORDINATOR_COUNTERS together",
+        path.display()
     );
 }
