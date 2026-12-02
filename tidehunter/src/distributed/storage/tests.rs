@@ -162,6 +162,101 @@ fn append_live_fixture(log: &PartitionLog, config: &PartitionConfig, n: u64) -> 
     log.receipt_page(count - 1, 1).unwrap()[0]
 }
 
+/// A frame whose outer CRC the writer recomputed over corrupted member bytes
+/// must still fail adoption: the member checks are the authority, and nothing
+/// is published for a corrupted frame.
+#[test]
+fn live_adoption_rejects_member_corruption_behind_a_valid_outer_crc() {
+    use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    let temp = tempdir::TempDir::new("live-adoption-corrupt-member").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let group = CompleteGroup::new_live(
+        &shape(),
+        vec![batch(&config, 0)],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+    let mut corrupted = frame.clone();
+    // Payload layout from the member offset: 8-byte inner CRC header, the
+    // 96-byte batch header, the 8-byte member header and the native put
+    // header (tag, keyspace, key length, 4-byte key). The next byte is the
+    // first value byte of the only member.
+    let member = group.batch_offsets()[0] as usize;
+    let value_byte = 8 + member + 8 + 96 + 8 + 8;
+    corrupted[value_byte] ^= 0x80;
+    // Repair the outer group CRC so only the inner member checks can reject it.
+    let crc = crc32fast::hash(&corrupted[8..]);
+    corrupted[4..8].copy_from_slice(&crc.to_be_bytes());
+    let span = (corrupted.len() as u64).div_ceil(4096) * 4096;
+    let (extent, offset) = live_fixture_extent(&log, &config, span);
+    write_live_fixture(&extent, offset, &corrupted);
+    let through = offset + span;
+    let error = match log.adopt_live_extent(
+        authority(&config),
+        extent.token,
+        through,
+        through == extent.end,
+    ) {
+        Ok(_) => panic!("a corrupted member must not adopt"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, StorageError::IncompleteLiveFrame),
+        "a corrupted member must not adopt through the owned decode path: {error}"
+    );
+    assert_eq!(
+        log.receipt_count(),
+        0,
+        "no receipt may publish for a corrupted frame"
+    );
+}
+
+/// The adoption decoder slices every member out of the frame it was handed, so
+/// the read allocation is the only owner of the adopted bytes.
+#[test]
+fn live_adoption_decode_keeps_members_inside_the_read_owner() {
+    use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    let temp = tempdir::TempDir::new("live-adoption-zero-copy").unwrap();
+    let config = live_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let group = CompleteGroup::new_live(
+        &shape(),
+        vec![batch(&config, 0)],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let (_, frame_bytes) = LiveGroupDescriptor::from_group(&group).unwrap();
+    let frame = Bytes::from(frame_bytes);
+    let decoded = log.decode_live_frame(&frame).unwrap();
+    assert!(
+        frame
+            .range_of_slice(decoded.group.encoded().as_ref())
+            .is_some(),
+        "the group payload must share the frame read owner"
+    );
+    for batch in decoded.group.batches() {
+        assert!(
+            decoded
+                .group
+                .encoded()
+                .range_of_slice(batch.encoded().as_ref())
+                .is_some(),
+            "each member must slice the group payload instead of copying it"
+        );
+    }
+}
+
 /// Live geometry whose fragment holds several 4 KiB frames, so the syncer can
 /// defer the root within a fragment.
 fn live_multi_frame_config() -> PartitionConfig {
