@@ -236,3 +236,100 @@ fn an_empty_witness_excludes_a_crc_valid_frame_from_before_the_first_commit() {
     );
     assert_eq!(cut.next, None, "the replay ends at the empty witness");
 }
+
+use crate::distributed::storage::ReplayPage;
+
+/// Copy an owner-crashed stream image out of a live fixture, so a recovery
+/// opens it without the writer that owns the original directory lock.
+fn crash_image(temp: &tempdir::TempDir, name: &str) -> std::path::PathBuf {
+    let image = temp.path().join(name);
+    fs::create_dir(&image).unwrap();
+    for entry in fs::read_dir(temp.path().join("stream")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
+        }
+    }
+    image
+}
+
+/// The batch sequence numbers a replay page returns, in stream order. A
+/// dropped frame is visible even when two images hold the same group count.
+fn replayed_sequences(page: &ReplayPage) -> Vec<u64> {
+    page.groups
+        .iter()
+        .flat_map(|decoded| {
+            decoded
+                .group
+                .batches()
+                .iter()
+                .map(|batch| batch.version().sequence)
+        })
+        .collect()
+}
+
+#[test]
+fn the_default_contract_recovers_the_contiguous_prefix_and_stops_at_a_hole() {
+    // The default contract declares no witness, so a coordinator crash leaves
+    // two shapes on the owner: (1) valid frames that no receipt ever covered,
+    // and (2) a defect with valid frames above it. Case 1 must be recovered
+    // and case 2 must stop at the defect: the native rule is the contiguous
+    // CRC-valid prefix, not the last acknowledged position.
+    let (temp, config, log) = fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    // K>1: three frames were in flight at the crash and none was adopted, so
+    // every one of them is uncertain.
+    let mut frame_at = Vec::new();
+    let mut at = extent.start;
+    for sequence in 0..3 {
+        let (_group, frame) = encoded(&config, vec![batch(&config, sequence)]);
+        assert_eq!(
+            frame.len(),
+            4096,
+            "the fixture assumes one block per frame, got {} for sequence {sequence}",
+            frame.len()
+        );
+        write(&extent, at, &frame);
+        frame_at.push(at);
+        at += frame.len() as u64;
+    }
+    let image = crash_image(&temp, "native-contiguous-image");
+    let recovered =
+        PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
+    let all = recovered.replay_page(0, 4, usize::MAX, 0).unwrap();
+    assert_eq!(
+        replayed_sequences(&all),
+        vec![0, 1, 2],
+        "the default contract recovers every contiguous uncertain frame"
+    );
+    assert_eq!(all.groups.len(), 3, "one group per frame");
+    assert_eq!(all.next, None, "the contiguous prefix is the whole stream");
+    // The opt-in cut is the stricter contract, on the same recovered image: a
+    // record ending after frame 0 excludes the frames that were never covered.
+    let cut = recovered
+        .replay_page_through(0, 4, usize::MAX, 0, Some(frame_at[1]))
+        .expect("a witness at a frame boundary is admissible");
+    assert_eq!(
+        replayed_sequences(&cut),
+        vec![0],
+        "the opt-in witness cut excludes the uncommitted frames"
+    );
+    drop(recovered);
+
+    // Case 2: corrupt the middle frame in the original stream and leave the
+    // third CRC-valid. A second crash image then holds a hole below a valid
+    // frame.
+    let middle = frame_at[1];
+    write(&extent, middle + 100, &[0x5a; 16]);
+    let damaged = crash_image(&temp, "native-hole-image");
+    let recovered =
+        PartitionLog::recover_live_sealed(&damaged, &config, metrics(), || Ok(())).unwrap();
+    let prefix = recovered.replay_page(0, 4, usize::MAX, 0).unwrap();
+    assert_eq!(
+        replayed_sequences(&prefix),
+        vec![0],
+        "a hole ends the scan, so the valid frames above it are dropped"
+    );
+    assert_eq!(prefix.groups.len(), 1, "only the prefix is replayed");
+    assert_eq!(prefix.next, None, "the scan ends at the hole");
+}
