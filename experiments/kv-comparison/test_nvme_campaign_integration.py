@@ -830,7 +830,9 @@ class ControllerBoundaryTests(unittest.TestCase):
 
     def test_shared_tcp_source_reuses_prepared_owner_dataset(self):
         options = {'external_remote_config': {'read_lanes': 1}, 'evidence': 'old'}
-        self.c.shared_tide = {'identity': ('source', 'tcp', 'synchronous', 'adaptive'), 'options': copy.deepcopy(options)}
+        self.c.shared_tide = {'identity': ('source', 'tcp', 'synchronous',
+                                          ('native', 'native'), 'adaptive'),
+                              'options': copy.deepcopy(options)}
         job = {'backend': 'tidehunter_nvme_tcp', 'sealed_dataset': {'source_id': 'source'}, 'read_lanes': 4,
                'durability_tier': 'synchronous'}
         self.c.prepare_tide = Mock(side_effect=AssertionError('must reuse prepared dataset'))

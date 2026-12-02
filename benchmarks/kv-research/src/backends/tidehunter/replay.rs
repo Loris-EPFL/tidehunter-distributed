@@ -7,6 +7,7 @@ use crate::mainnet_trace::{Row, Table, Trace};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use tidehunter::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
+use tidehunter::distributed::remote_db::{RecoveryContract, RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::types::{BatchId, BatchVersion};
 use tidehunter::key_shape::{
     KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType,
@@ -67,18 +68,34 @@ fn options(value: &serde_json::Value) -> BackendResult<Vec<(u16, serde_json::Val
         result.push((node.db_id, node.options, opts));
     }
     let first = &result[0].2;
+    let first_remote = external_config(first)?;
+    let first_contract = contract(first, first_remote);
     for (_, _, other) in &result[1..] {
         // Every node DB uses the leased live route (external_remote_config is required).
+        let other_remote = external_config(other)?;
         if !first.transport.same_protocol(&other.transport)
             || first.durability_tier != other.durability_tier
+            || first_contract != contract(other, other_remote)
         {
             return Err(
-                "distributed replay node DBs must use the same transport and durability tier"
+                "distributed replay node DBs must use the same transport, durability tier, visibility and recovery contract"
                     .into(),
             );
         }
     }
     Ok(result)
+}
+
+/// Modes one node DB actually opens with: an explicit run key, else the
+/// prepared document's own key, else the engine's native default.
+fn contract(
+    options: &Options,
+    remote: &RemoteDatabaseConfig,
+) -> (VisibilityMode, RecoveryContract) {
+    (
+        options.visibility.unwrap_or(remote.visibility),
+        options.recovery.unwrap_or(remote.recovery),
+    )
 }
 fn resolve_path(path: &std::path::Path) -> BackendResult<std::path::PathBuf> {
     let mut ancestor = path;
@@ -297,14 +314,17 @@ impl TidehunterReplayBackend {
         if self.databases.len() != 1 {
             info.configuration = serde_json::json!({"databases":self.databases.iter().map(|(id,b)| serde_json::json!({"db_id":id,"configuration":b.effective_configuration})).collect::<Vec<_>>(), "atomicity":"one complete batch per node DB; no cross-DB atomicity"});
             // Each node DB confirmed its tier from its own owner receipts; a common tier is
-            // published only when every node DB confirmed the same one.
-            let tier = &first.effective_configuration["durability_tier"];
-            if self
-                .databases
-                .values()
-                .all(|b| b.effective_configuration["durability_tier"] == *tier)
-            {
-                info.configuration["durability_tier"] = tier.clone();
+            // published only when every node DB confirmed the same one. The contract modes
+            // are per-coordinator keys, so they are published by the same rule.
+            for key in ["durability_tier", "visibility", "recovery"] {
+                let value = &first.effective_configuration[key];
+                if self
+                    .databases
+                    .values()
+                    .all(|b| b.effective_configuration[key] == *value)
+                {
+                    info.configuration[key] = value.clone();
+                }
             }
         }
         Ok(info)

@@ -141,6 +141,8 @@ class Build(unittest.TestCase):
         self.assertEqual(self.results['mode'], 'mixed')
         self.assertEqual(self.results['placement']['remote_namespaces'],
                          ['store/perpetual', 'checkpoints'])
+        self.assertEqual(self.results['contract']['visibility'], 'native')
+        self.assertEqual(self.results['contract']['recovery'], 'native')
         self.assertEqual(len(self.results['phases']), 2)
         self.assertTrue(any('LOCAL' in note for note in self.results['notes']))
         self.assertEqual(self.results['provenance']['sui_commit'],

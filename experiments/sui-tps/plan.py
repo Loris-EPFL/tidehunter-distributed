@@ -386,10 +386,17 @@ def build_plan(mode, *, workdir, bin_dir, sui_node, sui, stress,
                client_threads=CLIENT_THREADS, server_threads=SERVER_THREADS,
                transfer_accounts=TRANSFER_ACCOUNTS,
                sync_writes=False, sui_commit=None, engine_snapshot=None,
-               machine=None, target_base=None, genesis_from=None, label=LABEL):
+               machine=None, target_base=None, genesis_from=None, label=LABEL,
+               visibility='native', recovery='native'):
     """The whole run as one dictionary; `run.py --dry-run` prints it."""
     if mode not in MODES:
         raise ValueError(f'unknown mode {mode!r}')
+    if visibility not in ('native', 'global_prefix'):
+        raise ValueError(f'unknown visibility {visibility!r}')
+    if recovery not in ('native', 'committed_witness'):
+        raise ValueError(f'unknown recovery contract {recovery!r}')
+    if mode == 'native' and (visibility != 'native' or recovery != 'native'):
+        raise ValueError('the native mode has no remote database; a contract arm needs mode=mixed')
     if type(committee) is not int or not MIN_COMMITTEE <= committee <= MAX_COMMITTEE:
         raise ValueError(f'the committee must be {MIN_COMMITTEE}..{MAX_COMMITTEE}')
     workdir = str(workdir)
@@ -438,6 +445,14 @@ def build_plan(mode, *, workdir, bin_dir, sui_node, sui, stress,
                      epoch_ms=epoch_ms, dir=genesis,
                      source=(str(genesis_from) if genesis_from else None),
                      **files),
+        # The native arm opens no remote database, so it has no coordinator
+        # contract to report; only the mixed arm names one.
+        contract=dict(visibility=visibility if mode != 'native' else None,
+                      recovery=recovery if mode != 'native' else None,
+                      visibility_default='native: a write is visible when its own batch '
+                                         'is inserted; global_prefix is opt-in',
+                      recovery_default='native: recovery replays every CRC-valid owner '
+                                       'WAL frame; committed_witness is opt-in'),
         placement=dict(remote_namespaces=remote_namespaces(mode),
                        native_stores=list(NATIVE_STORES),
                        owners_per_validator=(0 if mode == 'native'

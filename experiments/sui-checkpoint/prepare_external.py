@@ -24,6 +24,10 @@ def main():
     parser.add_argument('--transport',choices=('tcp', 'tcp-trusted', *deployment.HARDWARE_TRANSPORTS),default='tcp')
     parser.add_argument('--durability-tier',choices=('native','synchronous'),default='synchronous',
                         help='acknowledgement tier every provisioned database must match')
+    parser.add_argument('--visibility',choices=deployment.VISIBILITY_MODES,default='native',
+                        help='live-visibility mode written into every coordinator document; native is the single-host default')
+    parser.add_argument('--recovery',choices=deployment.RECOVERY_CONTRACTS,default='native',
+                        help='recovery contract written into every coordinator document; native is the default')
     parser.add_argument('--live-transport',choices=deployment.LIVE_TRANSPORTS,
                         help='NVMe-oF transport of the owner targets; EFA defaults to rdma, TCP to tcp')
     parser.add_argument('--live-io-queues',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['io_queues'])
@@ -68,7 +72,8 @@ def main():
         shard_cache=args.shard_cache_mib*deployment.MIB,guest_root=args.guest_root,
         write_profile_limit=args.write_profile_limit,resident_reads=resident,owners=owners,
         owner_tier=args.durability_tier, live_transport=args.live_transport,
-        live_geometry=geometry, owner_wal=args.owner_wal, live_addresses=live_hosts)
+        live_geometry=geometry, owner_wal=args.owner_wal, live_addresses=live_hosts,
+        visibility=args.visibility, recovery=args.recovery)
     host_records=[]
     for partition,host in enumerate(hosts):
         selected=[node for node in nodes if node['partition']==partition]
@@ -87,7 +92,8 @@ def main():
                        str(args.guest_root/Path(n['launch']).relative_to(output))] for n in selected],
             ready_files=[n['ready'] for n in selected],stop_files=[n['stop'] for n in selected]))
     build.save(output/'external-manifest.json',dict(schema=1,protocol=9,transport=transport,owners=owners,
-        durability_tier=args.durability_tier,live_transport=args.live_transport or
+        durability_tier=args.durability_tier,visibility=args.visibility,recovery=args.recovery,
+        live_transport=args.live_transport or
             deployment.live_transport_for(transport, None),owner_wal=args.owner_wal,
         config_sha256=build.digest(output/'config.json'),build_manifest_sha256=build.digest(args.build/'build-manifest.json'),
         source_archive_sha256=manifest['source_archive_sha256'],storage_binary_sha256=manifest['binaries']['storage-node'],

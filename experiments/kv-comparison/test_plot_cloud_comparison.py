@@ -896,5 +896,34 @@ class NvmeTcpEvidenceReporting(unittest.TestCase):
         self.assertEqual(plots.evidence_appendix(data)[0]["job"]["sealed_dataset"]["instrumentation"], "none")
 
 
+class ContractModesInPlotData(unittest.TestCase):
+    def test_the_csv_header_and_default_rows_record_the_modes(self):
+        data = dataset([case()])
+        figure = {"name": "contract", "planned_repeats": 1,
+                  "aggregation": "median", "variation": "none",
+                  "panels": [{"id": "p", "series": [{"label": "native", "points": [{
+                      "metric": "api_ns", "visibility": "native", "recovery": "native",
+                      "observations": [{"value": 1}]}]}]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            plots.export_data([figure], plots.coverage(data), output)
+            with (output / "plot-data.csv").open(newline="") as stream:
+                reader = csv.DictReader(stream)
+                self.assertIn("visibility", reader.fieldnames)
+                self.assertIn("recovery", reader.fieldnames)
+                rows = [row for row in reader if row["figure"] == "contract"]
+        self.assertTrue(rows, "the fixture must export the contract row")
+        self.assertEqual({row["visibility"] for row in rows}, {"native"},
+                         "an absent mode must read as the native default")
+        self.assertEqual({row["recovery"] for row in rows}, {"native"})
+
+    def test_a_mode_change_within_one_dataset_is_refused(self):
+        backend = "tidehunter_nvme_tcp"
+        first, second = case(backend, 0), case(backend, 1)
+        second["job"]["visibility"] = "global_prefix"
+        with self.assertRaisesRegex(ValueError, "visibility or recovery contract changes"):
+            dataset([first, second])
+
+
 if __name__ == "__main__":
     unittest.main()

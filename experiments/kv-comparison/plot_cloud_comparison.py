@@ -179,6 +179,7 @@ class Dataset:
         ids, contracts, implementation_contracts = set(), {}, {}
         logical_data_contracts = {}
         tiers = self.durability_tiers = {}
+        modes = self.contract_modes = {}
         self.ack_contracts = {}
         for case in self.cases:
             job = case["job"]
@@ -221,8 +222,15 @@ class Dataset:
                 expected_backend = "tidehunter_live_nvmeof"
             if case.get("backend", {}).get("name") != expected_backend:
                 raise ValueError("job and observed backend differ")
+            # The visibility and recovery modes are part of the contract too;
+            # never join two modes of one backend in one series.
+            contracted = (job.get("visibility", "native"), job.get("recovery", "native"))
+            if modes.setdefault(backend, contracted) != contracted:
+                raise ValueError(f"{backend}: visibility or recovery contract changes within one dataset; "
+                                 "plot each contract arm from its own comparison document")
             implementation = {name: job[name] for name in
-                              ("native_wal_geometry", "owner_read_resident_first", "durability_tier") if name in job}
+                              ("native_wal_geometry", "owner_read_resident_first", "durability_tier",
+                               "visibility", "recovery") if name in job}
             implementation["ack_contract"] = contract_ack
             if "nvmeof_route" in job:
                 implementation["nvmeof_route"] = job["nvmeof_route"]
@@ -379,6 +387,8 @@ def case_identity(case):
             "runtime_backend": job["backend"],
             "durability_tier": ("read-path-tier-independent" if job.get("read_tier_independent") is True
                                 else job.get("durability_tier")),
+            "visibility": job.get("visibility", "native"),
+            "recovery": job.get("recovery", "native"),
             "ack_contract": ack_contract.selected(job["backend"], job.get("ack_contract", "synced")),
             "requested_nvmeof_route": job.get("nvmeof_route"),
             "requested_nvmeof_target": job.get("nvmeof_target"),
@@ -848,7 +858,8 @@ def render(figures, coverage_data, output):
 
 
 def export_data(figures, coverage_data, output):
-    fields = ["figure", "panel", "series", "backend", "runtime_backend", "ack_contract", "durability_tier", "requested_nvmeof_route", "requested_nvmeof_target",
+    fields = ["figure", "panel", "series", "backend", "runtime_backend", "ack_contract", "durability_tier",
+              "visibility", "recovery", "requested_nvmeof_route", "requested_nvmeof_target",
               "source_id", "data_id", "cohort", "profile", "value_bytes", "x", "operation", "outcome",
               "metric", "percentile", "unit", "median", "observed_min", "observed_max", "repeat", "case_id", "value",
               "timed_sample_count_or_denominator", "repetition_mode", "independent_repetitions",
@@ -896,6 +907,10 @@ def main():
     used = set().union(*(set(figure["case_ids"]) for figure in figures))
     manifest = {"schema_version": 1, "input": str(args.input), "input_sha256": hashlib.sha256(raw).hexdigest(),
                 **dataset.repetition_metadata(), "durability_tier_by_backend": dataset.durability_tiers,
+                "visibility_by_backend": {name: modes[0]
+                                           for name, modes in dataset.contract_modes.items()},
+                "recovery_by_backend": {name: modes[1]
+                                         for name, modes in dataset.contract_modes.items()},
                 "ack_contract_by_backend": dataset.ack_contracts,
                 "units": "plot-data.csv retains exact source ns; latency figures convert ns / 1000 to µs; MiB = 2^20 bytes",
                 "figures": figures, "omitted_figures": omitted, "coverage": coverage_data,

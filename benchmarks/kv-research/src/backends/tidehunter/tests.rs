@@ -980,3 +980,71 @@ fn boundary_capture_covers_every_published_coordinator_counter() {
         );
     }
 }
+
+/// The prepared coordinator document carries the requested contract modes and
+/// keeps the native default out of the file, so an old document is unchanged.
+#[test]
+fn external_preparation_records_contract_modes_and_omits_native_defaults() {
+    let guard = tempfile::TempDir::with_prefix("kv-contract-modes-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let input = root.join("input.json");
+    let base = serde_json::json!({
+        "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
+        "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
+        "max_admitted_batches": 16384,
+        "coordinator_cache_bytes": 0,
+        "owner_wal_member_read": "async", "polling": "adaptive",
+        "live_nvmeof": test_live_nvmeof(1)
+    });
+
+    fs::write(&input, serde_json::to_vec(&base).unwrap()).unwrap();
+    let default_output = root.join("default");
+    prepare_external_case_file(&input, &default_output).unwrap();
+    let default_remote: RemoteDatabaseConfig =
+        serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
+    assert_eq!(
+        default_remote.visibility,
+        VisibilityMode::Native,
+        "an omitted visibility key must prepare the native mode"
+    );
+    assert_eq!(
+        default_remote.recovery,
+        RecoveryContract::Native,
+        "an omitted recovery key must prepare the native contract"
+    );
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
+    assert!(
+        raw.get("visibility").is_none() && raw.get("recovery").is_none(),
+        "the native defaults must not grow keys in the prepared document: {raw}"
+    );
+
+    let mut opted_in = base.clone();
+    opted_in["visibility"] = serde_json::json!("global_prefix");
+    opted_in["recovery"] = serde_json::json!("committed_witness");
+    fs::write(&input, serde_json::to_vec(&opted_in).unwrap()).unwrap();
+    let opted_in_output = root.join("opt-in");
+    prepare_external_case_file(&input, &opted_in_output).unwrap();
+    let remote: RemoteDatabaseConfig =
+        serde_json::from_slice(&fs::read(opted_in_output.join("remote.json")).unwrap()).unwrap();
+    assert_eq!(
+        remote.visibility,
+        VisibilityMode::GlobalPrefix,
+        "the requested visibility arm must reach the prepared document"
+    );
+    assert_eq!(
+        remote.recovery,
+        RecoveryContract::CommittedWitness,
+        "the requested recovery arm must reach the prepared document"
+    );
+
+    let mut unknown = base;
+    unknown["visibility"] = serde_json::json!("owner_prefix");
+    fs::write(&input, serde_json::to_vec(&unknown).unwrap()).unwrap();
+    let rejected = root.join("rejected");
+    refusal(&input, &rejected);
+    assert!(
+        !rejected.exists(),
+        "an unknown mode must not produce a prepared case"
+    );
+}

@@ -1865,6 +1865,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let proof = serde_json::json!({
         "schema_version": 2, "kind": "live_nvmeof_qualification",
         "expected_route": input.expected_route, "durability_tier": input.durability_tier,
+        "visibility": remote.visibility.as_str(), "recovery": remote.recovery.as_str(),
         "scope": scope, "start": start, "before_close": before_close,
         "member_transition": member_transition, "recovery": recovery,
         "after_miss": after_miss, "after_hit": after_hit, "after_reopen_reads": after_reopen_reads,
