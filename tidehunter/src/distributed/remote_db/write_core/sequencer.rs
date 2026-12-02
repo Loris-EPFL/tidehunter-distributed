@@ -2,7 +2,8 @@ use super::super::{CompleteBatch, MutationVersion, NativePublicationRouting};
 use super::Dependency;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
-use parking_lot::{Condvar, Mutex};
+use crate::lock_metrics::{LockClass, ProbedMutex};
+use parking_lot::Condvar;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -55,7 +56,10 @@ pub(super) struct SlotData {
 
 pub(super) struct Slot {
     state: AtomicU64,
-    pub(super) data: Mutex<SlotData>,
+    /// The generation payload and its caller-visible outcome. Two to three
+    /// acquisitions per put, so its class times every hold; a section that
+    /// parks on `done` takes it through `lock_parking`.
+    pub(super) data: ProbedMutex<SlotData>,
     pub(super) done: Condvar,
 }
 
@@ -82,19 +86,22 @@ impl Sequencer {
             slots: (0..capacity)
                 .map(|_| Slot {
                     state: AtomicU64::new(0),
-                    data: Mutex::new(SlotData {
-                        id: BatchId {
-                            database: [0; 16],
-                            operation: [0; 16],
+                    data: ProbedMutex::new(
+                        SlotData {
+                            id: BatchId {
+                                database: [0; 16],
+                                operation: [0; 16],
+                            },
+                            digest: None,
+                            predecessors: Vec::new(),
+                            keys: Vec::new(),
+                            receipt: None,
+                            outcome: None,
+                            publication: None,
+                            last_mutation: None,
                         },
-                        digest: None,
-                        predecessors: Vec::new(),
-                        keys: Vec::new(),
-                        receipt: None,
-                        outcome: None,
-                        publication: None,
-                        last_mutation: None,
-                    }),
+                        LockClass::SequencerSlot,
+                    ),
                     done: Condvar::new(),
                 })
                 .collect(),
@@ -268,7 +275,7 @@ impl Sequencer {
         deadline: Instant,
     ) -> Result<BatchVersion, LocalDbError> {
         let slot = self.slot(version.sequence);
-        let mut data = slot.data.lock();
+        let mut data = slot.data.lock_parking();
         loop {
             // The caller's unreleased credit pins this generation during every
             // predicate check and condvar wait; the mutex orders outcome writes.

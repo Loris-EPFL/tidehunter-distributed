@@ -548,7 +548,7 @@ impl WriteCore {
         // new generation, so a matching generation never shows a stale outcome.
         for sequence in (self.sequencer.reuse_next()..next).take(self.sequencer.capacity()) {
             let slot = self.sequencer.slot(sequence);
-            let mut data = slot.data.lock();
+            let mut data = slot.data.lock_parking();
             loop {
                 let current = self
                     .sequencer

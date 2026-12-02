@@ -1565,6 +1565,8 @@ impl RemoteDatabase {
                         config.effective_owner_append_occupancy(),
                         config.leased_submit_redrain,
                     )?,
+                    #[cfg(test)]
+                    before_submit: None,
                 },
                 completion.clone(),
                 table.allocation().clone(),
@@ -2797,6 +2799,31 @@ struct ClientWorker {
     #[cfg(test)]
     allocation: Arc<super::hybrid::loader::AllocationView>,
 }
+#[cfg(test)]
+type SubmitAction = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+type SubmitActionCell = Arc<Mutex<Option<SubmitAction>>>;
+
+/// Test-only one-shot action the worker runs inside its frame-submission block,
+/// after the top-of-turn drain and before the pre-submit re-drain. A test arms
+/// it to make a group READY exactly in the window that re-drain exists for; an
+/// unarmed seam is one uncontended lock per submitting turn.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct SubmitSeam(SubmitActionCell);
+
+#[cfg(test)]
+impl SubmitSeam {
+    pub(crate) fn arm(&self, action: impl FnOnce() + Send + 'static) {
+        *self.0.lock() = Some(Box::new(action));
+    }
+
+    /// Take the armed action, so it runs in exactly one submitting turn.
+    pub(crate) fn take(&self) -> Option<SubmitAction> {
+        self.0.lock().take()
+    }
+}
+
 struct WorkerDiagnostics {
     timeout: Duration,
     write_profile_limit: usize,
@@ -2805,6 +2832,9 @@ struct WorkerDiagnostics {
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
     partition: u32,
     policy: WorkerPolicy,
+    /// Test-only seam inside the frame-submission block: see [`SubmitSeam`].
+    #[cfg(test)]
+    before_submit: Option<SubmitSeam>,
 }
 impl ClientWorker {
     /// Test handle on this worker's allocation view (the stream fronts the next

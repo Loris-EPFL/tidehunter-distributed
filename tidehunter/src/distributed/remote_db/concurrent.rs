@@ -12,6 +12,7 @@ use super::super::native_publication::member_positions;
 // Private implementation shares its parent's internal types.
 use super::*;
 use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
+use crate::lock_metrics::ProbedMutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 mod reads;
@@ -87,7 +88,10 @@ pub(in crate::distributed::remote_db) struct AdmissionCharges {
 }
 
 pub(super) struct Admission {
-    budget: Mutex<WriteBudget>,
+    /// The global request/byte/slot/partition ledger. Every write acquires it
+    /// at least twice, so it is charged to `LockClass::AdmissionBudget`: its
+    /// wait is the admission queue and its hold the ledger update.
+    budget: ProbedMutex<WriteBudget>,
     // Cold shutdown/diagnostic wait paired with budget. Reuse completers notify
     // under this existing mutex, so shutdown needs no new hot-path lock.
     drained: parking_lot::Condvar,
@@ -183,13 +187,16 @@ fn wake_granted(granted: SmallVec<[Arc<AdmissionWaiter>; 4]>) {
 impl Admission {
     pub(super) fn for_open(database: &super::write_core::core::OpenState) -> Arc<Self> {
         Arc::new(Self {
-            budget: Mutex::new(WriteBudget {
-                checkpoint: CheckpointBudget {
-                    partition_batches: vec![0; database.clients.len()],
-                    partition_records: vec![0; database.clients.len()],
+            budget: ProbedMutex::new(
+                WriteBudget {
+                    checkpoint: CheckpointBudget {
+                        partition_batches: vec![0; database.clients.len()],
+                        partition_records: vec![0; database.clients.len()],
+                    },
+                    ..WriteBudget::default()
                 },
-                ..WriteBudget::default()
-            }),
+                crate::lock_metrics::LockClass::AdmissionBudget,
+            ),
             drained: parking_lot::Condvar::new(),
             max_requests: database.config.max_pending_batches,
             max_bytes: database.config.max_pending_bytes,
@@ -239,7 +246,7 @@ impl Admission {
         deadline: Instant,
         done: impl Fn(AdmissionCharges) -> bool,
     ) -> bool {
-        let mut budget = self.budget.lock();
+        let mut budget = self.budget.lock_parking();
         loop {
             if done(Self::charges_of(&budget)) {
                 return true;
@@ -553,7 +560,7 @@ impl Admission {
         done: impl Fn() -> bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
-        let mut budget = self.budget.lock();
+        let mut budget = self.budget.lock_parking();
         loop {
             if done() {
                 return Ok(());
@@ -1297,7 +1304,7 @@ impl ConcurrentRemoteDatabase {
         // The reply can wake its caller just before the owner drops its credit.
         // Wait for that bounded retirement rather than spuriously failing.
         let deadline = Instant::now() + self.config.timeout;
-        let mut budget = self.admission.budget.lock();
+        let mut budget = self.admission.budget.lock_parking();
         while budget.requests != 0 {
             let now = Instant::now();
             if now >= deadline {

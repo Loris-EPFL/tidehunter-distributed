@@ -3,6 +3,7 @@ use super::*;
 use crate::distributed::tcp::live_read::{
     InlineBeginError, InlineHandle, InlineProgressError, InlineReapRole,
 };
+use crate::lock_metrics::{self, LockClass};
 
 #[cfg(test)]
 mod test_support;
@@ -62,7 +63,7 @@ impl ReadService {
         };
         {
             // Acquire: pair with the Release store of the holder's guard.
-            let lanes = lanes.read();
+            let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lanes);
             if !lanes.is_empty() && lanes.iter().all(|lane| lane.control_turn.held()) {
                 return fallback(
                     |d| &d.live_inline_fallback_busy,
@@ -73,7 +74,7 @@ impl ReadService {
         let Some(registry) = self.state.flights.get(node) else {
             return Err(LocalDbError::new("read reactor stopped"));
         };
-        let mut flights = registry.lock();
+        let mut flights = lock_metrics::mutex_lock(LockClass::ReadFlights, registry);
         if flights.find(node, position).is_some() {
             return fallback(
                 |d| &d.live_inline_fallback_coalesced,
@@ -115,7 +116,7 @@ impl ReadService {
             let Some(lane_set) = self.lanes.get(node) else {
                 return Err(LocalDbError::new("read reactor stopped"));
             };
-            let lanes = lane_set.read();
+            let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lane_set);
             // Claim the round-robin slot when a lane is selected, under the
             // registry lock, so concurrent callers spread over the lanes. A
             // read that declines after the claim refunds the slot (`declined`
@@ -212,7 +213,7 @@ impl ReadService {
         // caller can hold the driver lock, and only across a short
         // submission or a drain. The client lock is not taken at all: the
         // counters and the transport timeout were captured at lane build.
-        let mut driver = lane.driver.lock();
+        let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
         let Some(cache) = driver.live_cache.as_mut() else {
             return declined(
                 |d| &d.live_inline_fallback_busy,
@@ -249,7 +250,7 @@ impl ReadService {
         let handle = match begun {
             Ok(handle) => handle,
             Err(error) => {
-                let mut flights = registry.lock();
+                let mut flights = lock_metrics::mutex_lock(LockClass::ReadFlights, registry);
                 flights.clear_slot(slot);
                 drop(flights);
                 drop(flight);
@@ -289,7 +290,8 @@ impl ReadService {
         self.state.flight_ready[slot].begin();
         // Poison wakes this flight through the fixed slot array. The previous
         // owner cleared its entry; install this one before any wait.
-        *self.state.inline_wakers[slot].lock() = Arc::downgrade(&handle.flight);
+        *lock_metrics::mutex_lock(LockClass::ReadInlineWaker, &self.state.inline_wakers[slot]) =
+            Arc::downgrade(&handle.flight);
         #[cfg(test)]
         if let Some((entered, resume)) = self.state.inline_pause.lock().take() {
             entered.send(()).unwrap();
@@ -326,8 +328,9 @@ impl ReadService {
         // through the lane release: a caller that misses the unregistered
         // flight must observe a released lane, not transient backpressure from
         // this producer's retired I/O.
-        *self.state.inline_wakers[slot].lock() = Weak::new();
-        let mut flights = registry.lock();
+        *lock_metrics::mutex_lock(LockClass::ReadInlineWaker, &self.state.inline_wakers[slot]) =
+            Weak::new();
+        let mut flights = lock_metrics::mutex_lock(LockClass::ReadFlights, registry);
         flights.clear_slot(slot);
         if let Some(trace) = trace {
             trace.event(if result.is_err() {
@@ -462,7 +465,7 @@ impl ReadService {
             if now >= handle.deadline {
                 break;
             }
-            let mut driver = lane.driver.lock();
+            let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
             let Some(cache) = driver.live_cache.as_mut() else {
                 // The lane worker owns the cache for one control turn and
                 // restores it when no flight is active. Wait for it instead
@@ -589,7 +592,7 @@ impl ReadService {
             }
         }
         let (result, handed) = {
-            let mut driver = lane.driver.lock();
+            let mut driver = lock_metrics::mutex_lock(LockClass::ReadDriver, &lane.driver);
             match driver.live_cache.as_mut() {
                 Some(cache) => cache.finish_inline(handle),
                 None => (None, false),

@@ -366,6 +366,11 @@ counter_fields!(
 pub struct LiveNvmeStats {
     #[serde(flatten)]
     pub counts: LiveNvmeCounts,
+    /// Always-on lock evidence of the whole process (see `lock_metrics`): the
+    /// same five numbers per lock class as the publisher split, flattened so a
+    /// boundary snapshot, a measurement delta and a scrape read one shape.
+    #[serde(flatten)]
+    pub(crate) locks: crate::lock_metrics::LockSnapshot,
     pub routes: Vec<LiveRouteEvidence>,
     pub fences: Vec<LiveFenceEvidence>,
     pub route_evidence_dropped: u64,
@@ -948,6 +953,7 @@ impl LiveNvmeMetrics {
         }
         LiveNvmeStats {
             counts,
+            locks: crate::lock_metrics::snapshot(),
             routes: registry.routes.clone(),
             fences: registry.fences.clone(),
             route_evidence_dropped: registry.route_evidence_dropped,

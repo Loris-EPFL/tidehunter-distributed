@@ -40,6 +40,7 @@ fn worker_with_failure_context(
         first_failure,
         (completion.clone(), completion),
         true,
+        None,
     )
 }
 
@@ -54,6 +55,7 @@ fn worker_with_completion(
         Arc<dyn write_core::completion::AppendCompletion>,
     ),
     leased_submit_redrain: bool,
+    before_submit: Option<SubmitSeam>,
 ) -> (ClientWorker, Arc<AtomicBool>) {
     let (sink, route) = completion;
     let failure = Arc::new(AtomicBool::new(false));
@@ -76,6 +78,7 @@ fn worker_with_completion(
                 leased_submit_redrain,
             )
             .unwrap(),
+            before_submit,
         },
         route,
         Arc::new(AllocationView::new(1)),
@@ -88,31 +91,11 @@ fn worker_with_completion(
     (worker, failure)
 }
 
-/// Test completion route that runs one action in the worker's first durable
-/// callback. The worker releases replies after the drain at the top of its
-/// turn and before that turn's frame submission, so the action runs exactly
-/// between the two.
-struct ActOnFirstDurable {
-    sink: Arc<write_core::test_completion::TestCompletion>,
-    action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl write_core::completion::AppendCompletion for ActOnFirstDurable {
-    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) {
-        self.sink.durable(owner, batches);
-        if let Some(action) = self.action.lock().take() {
-            action();
-        }
-    }
-
-    fn failed(&self, owner: u32, sequences: &[u64], error: LocalDbError) {
-        self.sink.failed(owner, sequences, error);
-    }
-}
-
-/// A group that becomes READY after the top-of-turn drain: with the
-/// pre-submit re-drain it joins that turn's frame; without it, it waits for
-/// the next frame, as the single drain did before the re-drain existed.
+/// A group that becomes READY after the top-of-turn drain but before the frame
+/// is formed: with the pre-submit re-drain it joins that turn's frame; without
+/// it, it waits for the next frame, as the single drain did before the re-drain
+/// existed. The seam runs in exactly that window, in the turn that is about to
+/// submit, because the frame submission now precedes the reply release (F1a).
 #[test]
 fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
     for redrain in [true, false] {
@@ -124,17 +107,15 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
         let sink = write_core::test_completion::TestCompletion::new(
             capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
         );
-        let route = Arc::new(ActOnFirstDurable {
-            sink: sink.clone(),
-            action: Mutex::new(None),
-        });
+        let seam = SubmitSeam::default();
         let (worker, failure) = worker_with_completion(
             &fixture,
             client,
             capacity,
             Arc::new(std::sync::OnceLock::new()),
-            (sink.clone(), route.clone()),
+            (sink.clone(), sink.clone()),
             redrain,
+            Some(seam.clone()),
         );
         let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
         let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
@@ -145,16 +126,17 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
             thread::yield_now();
         }
         let mut guard = worker.client.lock();
-        // The next turn drains batch 1 and stops at ALLOCATED batch 2. Its
-        // release of flight 1 then makes batch 2 READY.
+        // The next turn drains batch 1 and stops at ALLOCATED batch 2. The seam
+        // then makes batch 2 READY before that turn forms its frame, so only the
+        // re-drain can carry it into the frame.
         let second = worker.enqueue(1, vec![batches[1].clone()]).unwrap();
         let third = sink.register(&batches[2..]).unwrap();
         let late = batches[2].clone();
         let (owner_sequence, _) = worker.queue.reserve(|| late.version().sequence);
         let queue = Arc::clone(&worker.queue);
-        *route.action.lock() = Some(Box::new(move || {
+        seam.arm(move || {
             queue.ready(owner_sequence, late.version().sequence, late, false);
-        }));
+        });
         guard.leased_test_release_held();
         drop(guard);
         for (batch, reply) in batches.iter().zip([first, second, third]) {
@@ -162,7 +144,10 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].appended().version(), batch.version());
         }
-        assert!(route.action.lock().is_none());
+        assert!(
+            seam.take().is_none(),
+            "the seam must run in exactly one submitting turn: redrain={redrain}"
+        );
         assert_eq!(
             *worker.accounting.formed_groups.lock(),
             [[0], [1], [2]],
