@@ -2136,3 +2136,557 @@ fn inline_submission_records_the_grant_hit_and_lane_occupancy() {
         "the inline read succeeds"
     );
 }
+
+/// Whether `poll(2)` reports `fd` readable now.
+fn readable(fd: RawFd) -> bool {
+    let mut entry = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized pollfd for a descriptor that stays open for the
+    // call; a zero timeout does not block.
+    let ready = unsafe { libc::poll(&mut entry, 1, 0) };
+    ready > 0 && entry.revents != 0
+}
+
+/// Harvest and retire one inline flight so the cache owns no DMA at drop.
+fn retire_inline(lane: &mut Lane, handle: &InlineHandle) -> Vec<Bytes> {
+    let bound = Instant::now() + PROGRESS_CAP;
+    loop {
+        let _ = lane.cache.inline_progress(handle, None);
+        if handle.flight.is_done() {
+            break;
+        }
+        assert!(
+            Instant::now() < bound,
+            "the inline completion did not arrive"
+        );
+        let _ = lane.cache.wait(Duration::from_millis(10));
+    }
+    let (result, _) = lane.cache.finish_inline(handle);
+    result
+        .expect("the flight carries a result")
+        .expect("the inline read succeeds")
+}
+
+/// C4: a wake with no registered sleeper must not write the eventfd, and a
+/// registered sleeper must be woken through it.
+#[test]
+fn a_wake_writes_the_eventfd_only_for_a_registered_sleeper() {
+    let mut lane = lane(4);
+    let _ = lane.cache.waker().expect("the lane creates its waker");
+    let fd = lane
+        .cache
+        .inline_waker_fd()
+        .expect("the lane has an eventfd");
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    handle.flight.wake();
+    assert!(
+        !readable(fd),
+        "a wake with no poll sleeper writes no eventfd"
+    );
+    handle.flight.begin_poll_wait();
+    handle.flight.wake();
+    assert!(
+        readable(fd),
+        "a registered sleeper is woken through the eventfd"
+    );
+    handle.flight.end_poll_wait();
+    super::drain_eventfd(fd).expect("the test drains the wake it caused");
+    assert_eq!(
+        retire_inline(&mut lane, &handle),
+        vec![member_frame(&lane.first, &lane.a)],
+        "the flight still completes with its member"
+    );
+}
+
+/// C4: the waker can read the sleeper count before the registration becomes
+/// visible. The sleeper's final epoch check must then see the wake, so no
+/// wake is lost. The order is forced here, not slept for.
+#[test]
+fn a_wake_before_the_sleeper_registers_is_seen_by_its_final_check() {
+    let mut lane = lane(4);
+    let _ = lane.cache.waker().expect("the lane creates its waker");
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let observed = handle.flight.wake_epoch();
+    // The wake runs before the registration: it reads a zero count and writes
+    // no eventfd.
+    handle.flight.wake();
+    handle.flight.begin_poll_wait();
+    assert_ne!(
+        handle.flight.wake_epoch(),
+        observed,
+        "the final check observes a wake the sleeper count missed"
+    );
+    handle.flight.end_poll_wait();
+    assert_eq!(
+        retire_inline(&mut lane, &handle),
+        vec![member_frame(&lane.first, &lane.a)],
+        "the flight still completes with its member"
+    );
+}
+
+/// A CQE the kernel posts ends the lane wait with `Ready`; the wait never
+/// reports a timeout while the request it waits for is outstanding.
+#[test]
+fn wait_ready_returns_ready_for_a_posted_completion() {
+    let mut lane = lane(4);
+    lane.submit(vec![lane.a]);
+    let waited = super::wait_ready(
+        std::iter::once(&mut lane.cache.grants[0].io),
+        None,
+        Duration::from_millis(50),
+    )
+    .expect("the wait returns without an error");
+    assert_eq!(
+        waited,
+        LiveReadWait::Ready,
+        "the posted CQE must end the wait"
+    );
+    // Harvest before the grant drops: `LiveIo::drop` aborts on an unretired
+    // operation, and the wait must never leave one behind.
+    let done = lane.collect(1);
+    assert_eq!(
+        done.len(),
+        1,
+        "the waited-on completion is harvested by the normal poll"
+    );
+}
+
+/// A wake that fired before the wait is drained instead of slept through; the
+/// waker check also runs before the enter, so a queued request is admitted
+/// without waiting for a completion.
+#[test]
+fn wait_ready_returns_woken_for_a_pending_lane_wake() {
+    let mut lane = lane(4);
+    let waker = lane.cache.waker().expect("the lane creates its waker");
+    let waker_fd = waker.0.as_raw_fd();
+    waker.wake().expect("the test fires the waker");
+    let waited = super::wait_ready(
+        std::iter::once(&mut lane.cache.grants[0].io),
+        Some(&waker),
+        Duration::from_millis(20),
+    )
+    .expect("the waker wait returns without an error");
+    assert_eq!(
+        waited,
+        LiveReadWait::Woken,
+        "a pending wake must end the wait"
+    );
+    assert!(
+        !readable(waker_fd),
+        "the wait must drain the wake it observed"
+    );
+}
+
+/// Without a completion or a wake the wait sleeps for its timeout and reports
+/// it, so the lane does not spin.
+#[test]
+fn wait_ready_times_out_when_nothing_completes() {
+    let mut lane = lane(4);
+    let timeout = Duration::from_micros(50);
+    let started = Instant::now();
+    let waited = super::wait_ready(std::iter::once(&mut lane.cache.grants[0].io), None, timeout)
+        .expect("the wait times out without an error");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        waited,
+        LiveReadWait::TimedOut,
+        "an idle ring must report its timeout"
+    );
+    assert!(
+        elapsed >= timeout,
+        "the wait must sleep for its timeout: {elapsed:?} < {timeout:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the wait must stop at its timeout: {elapsed:?}"
+    );
+}
+
+/// C4: `inline_wait_ready` drains the lane eventfd only when `poll(2)` reports
+/// it readable, so a wait the ring ends costs no eventfd read.
+#[test]
+fn inline_wait_ready_drains_only_a_reported_waker() {
+    let waker = LiveReadWaker::new().expect("the test creates an eventfd");
+    let ring = crate::distributed::sys::eventfd().expect("the test creates a ring eventfd");
+    let ring_fd = ring.as_raw_fd();
+    let waker_fd = waker.0.as_raw_fd();
+    // The ring fires and the waker is silent: the wait returns and no eventfd
+    // read happens.
+    waker.wake().expect("the test fires the waker");
+    super::drain_eventfd(waker_fd).expect("the test drains its own wake");
+    super::drain_eventfd(ring_fd).expect("the ring eventfd starts empty");
+    let one = 1u64;
+    // SAFETY: the descriptor is a live eventfd owned by `ring`; the buffer is
+    // eight readable bytes.
+    let written = unsafe { libc::write(ring_fd, (&raw const one).cast(), 8) };
+    assert_eq!(written, 8, "the test writes one ring wake");
+    super::inline_wait_ready(ring_fd, Some(waker_fd), Duration::from_millis(10))
+        .expect("the ring wake returns without an error");
+    assert!(
+        !readable(waker_fd),
+        "a waker poll did not report stays drained"
+    );
+    // The waker fires: the wait returns and drains exactly that wake.
+    waker.wake().expect("the test fires the waker");
+    super::inline_wait_ready(ring_fd, Some(waker_fd), Duration::from_secs(5))
+        .expect("the waker wake returns without an error");
+    assert!(
+        !readable(waker_fd),
+        "a reported waker is drained by the wait"
+    );
+    super::drain_eventfd(ring_fd).expect("the test drains the ring wake");
+}
+
+/// Whether this filesystem or kernel refuses polled I/O.
+fn iopoll_refused(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS))
+}
+
+/// Install a dedicated inline ring on one cached file grant, as a lane with
+/// `poll_queues > 0` does. `None` means this filesystem or kernel refuses
+/// polled I/O: the caller reports the skip instead of falling back silently.
+fn polled_inline_ring(lane: &mut Lane, file: usize) -> Option<()> {
+    let path = lane._dir.path().join(format!("wal-{file}"));
+    let namespace =
+        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
+            .expect("the grant file opens as a read namespace");
+    let mut io = match LiveIo::new(namespace, 4, 16 * (4096 + 4095), true) {
+        Ok(io) => io,
+        Err(LiveIoError::Io(error)) if iopoll_refused(error.raw_os_error()) => {
+            eprintln!("local filesystem or kernel rejects polled I/O: {error}");
+            return None;
+        }
+        Err(error) => panic!("polled inline ring setup failed: {error}"),
+    };
+    // Probe one polled read before the ring serves flights: a filesystem can
+    // accept the ring and refuse the operation.
+    io.submit_reads(1, &[(0, 64)], Instant::now() + Duration::from_secs(10))
+        .expect("the probe read is accepted");
+    let mut completions = match io.progress() {
+        Ok(completions) => completions,
+        Err(LiveIoError::Io(error)) if iopoll_refused(error.raw_os_error()) => {
+            eprintln!("local filesystem or kernel rejects polled I/O: {error}");
+            return None;
+        }
+        Err(error) => panic!("polled inline probe failed: {error}"),
+    };
+    let mut done = false;
+    for _ in 0..PROGRESS_CAP.as_millis() {
+        if let Some(completion) = completions.pop() {
+            match completion.result {
+                Ok(LiveIoResult::Reads(_)) => done = true,
+                Err(LiveIoError::Io(error)) if iopoll_refused(error.raw_os_error()) => {
+                    eprintln!("local filesystem or kernel rejects polled I/O: {error}");
+                    return None;
+                }
+                result => panic!("unexpected polled inline probe result: {result:?}"),
+            }
+            break;
+        }
+        if !io
+            .wait(Duration::from_millis(1))
+            .expect("the probe wait runs")
+        {
+            break;
+        }
+        completions = io.progress().expect("the probe completion is harvested");
+    }
+    assert!(done, "the polled probe read completed");
+    assert_eq!(io.outstanding(), 0, "the probe ring is clean");
+    assert_eq!(
+        lane.cache.grants[file].id,
+        file as u64 + 1,
+        "grants are cached in file order"
+    );
+    lane.cache.grants[file].inline_io = Some(io);
+    Some(())
+}
+
+/// M2: the inline I/O stage reaches a scrape under its own names, beside the
+/// lane route's `read_io` and never merged with it.
+#[test]
+fn the_inline_io_stage_is_exported_beside_read_io() {
+    use crate::distributed::nvmeof::live_metrics::{LiveNvmeMetrics, LiveTimingStage};
+    let metrics = LiveNvmeMetrics::new();
+    let counters = metrics.register().expect("the test registers a producer");
+    counters.record_timing(LiveTimingStage::ReadIo, 7_000, 1);
+    counters.record_timing(LiveTimingStage::ReadIoInline, 11_000, 3);
+    let registry = prometheus::Registry::new();
+    crate::distributed::nvmeof::live_prometheus::register(&registry, Arc::clone(&metrics))
+        .expect("the test registers the collector");
+    let families = registry.gather();
+    let value = |name: &str| {
+        families
+            .iter()
+            .find(|family| family.name() == name)
+            .map(|family| family.metric[0].counter.as_ref().unwrap().value())
+    };
+    let lane = value("tidehunter_nvmeof_live_read_io_seconds_total")
+        .expect("the lane route keeps its own stage");
+    let inline = value("tidehunter_nvmeof_live_read_io_inline_seconds_total")
+        .expect("the inline stage is exported");
+    assert!(
+        (lane - 7e-6).abs() < 1e-12,
+        "the lane stage keeps its own sum: {lane}"
+    );
+    assert!(
+        (inline - 11e-6).abs() < 1e-12,
+        "the inline stage carries its own sum: {inline}"
+    );
+    assert_eq!(
+        value("tidehunter_nvmeof_live_read_io_inline_samples_total"),
+        Some(3.0),
+        "the inline stage counts its own samples"
+    );
+}
+
+/// Start four inline flights on the grant's dedicated ring and reap them the
+/// way `wait_inline_flight` does: one leader, one non-blocking reap pass per
+/// loop, every flight finished before the caller's deadline.
+fn start_and_reap_four_inline_flights(lane: &mut Lane) -> (bool, Vec<Vec<Bytes>>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        match lane.cache.begin_inline(&lane.a, deadline, None) {
+            Ok(handle) => handles.push(handle),
+            Err(InlineBeginError::Credit) => break,
+            Err(InlineBeginError::Busy | InlineBeginError::Grant | InlineBeginError::Io(_)) => {
+                panic!("the dedicated inline ring refused a flight")
+            }
+        }
+    }
+    assert_eq!(
+        handles.len(),
+        4,
+        "four concurrent inline flights fit the ring credit"
+    );
+    let polled = lane.cache.inline_grant_polled(&handles[0]);
+    let bound = Instant::now() + PROGRESS_CAP;
+    let leader = &handles[0];
+    while handles.iter().any(|handle| !handle.flight.is_done()) {
+        assert!(
+            Instant::now() < bound,
+            "the dedicated ring did not complete every flight"
+        );
+        match lane.cache.inline_progress(leader, None) {
+            Ok(()) | Err(InlineProgressError::Flights(_)) => {}
+            Err(InlineProgressError::Ring(_)) => {
+                panic!("the dedicated ring reaps without a ring error")
+            }
+        }
+        if handles.iter().all(|handle| handle.flight.is_done()) {
+            break;
+        }
+        // A polled ring's reap pass already entered the kernel; a stuck
+        // operation must never hold the leader past its deadline, so each
+        // pass returns and the loop re-checks the bound.
+        std::hint::spin_loop();
+    }
+    let mut frames = Vec::with_capacity(handles.len());
+    for handle in &handles {
+        let (result, _) = lane.cache.finish_inline(handle);
+        frames.push(
+            result
+                .expect("the flight carries a result")
+                .expect("the inline read succeeds"),
+        );
+    }
+    (polled, frames)
+}
+
+/// A3 + L1: the leader's reap loop completes every flight of several
+/// concurrent inline callers on a dedicated ring, so no flight waits for its
+/// deadline.
+#[test]
+fn a_dedicated_inline_ring_reaps_every_concurrent_flight() {
+    let mut lane = lane(4);
+    dedicated_inline_ring(&mut lane, 0);
+    let (polled, frames) = start_and_reap_four_inline_flights(&mut lane);
+    assert!(!polled, "this grant owns an interrupt inline ring");
+    let expected = member_frame(&lane.first, &lane.a);
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            *frame,
+            vec![expected.clone()],
+            "flight {index} returns its member"
+        );
+    }
+}
+
+/// L1: the same reap on the polled ring a lane with `poll_queues > 0` uses.
+/// Each pass enters with `GETEVENTS, min_complete=0`, so a stuck operation
+/// cannot hold the leader past its deadline. Polled I/O needs a pollable block
+/// device; a filesystem that refuses it reports the skip instead of falling
+/// back.
+#[test]
+fn a_polled_inline_ring_reaps_every_concurrent_flight() {
+    let mut lane = lane(4);
+    let Some(()) = polled_inline_ring(&mut lane, 0) else {
+        return;
+    };
+    let (polled, frames) = start_and_reap_four_inline_flights(&mut lane);
+    assert!(polled, "the grant owns a polled inline ring");
+    let expected = member_frame(&lane.first, &lane.a);
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            *frame,
+            vec![expected.clone()],
+            "flight {index} returns its member"
+        );
+    }
+}
+
+/// The 4 us spin budget and its clock chunk, copied from the leased write
+/// wait (`live_client.rs`) so these measurements of a candidate read-path spin
+/// stay independent of production code that does not use one.
+const BENCH_SPIN_BUDGET: Duration = Duration::from_micros(4);
+const BENCH_SPIN_CHUNK: u32 = 64;
+
+/// Spin until `ready` or `budget`, as the candidate read-path wait would.
+fn bench_spin_until(budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    let mut spins = 0u32;
+    loop {
+        if ready() {
+            return true;
+        }
+        if spins == BENCH_SPIN_CHUNK {
+            if started.elapsed() >= budget {
+                return false;
+            }
+            spins = 0;
+        }
+        spins += 1;
+        std::hint::spin_loop();
+    }
+}
+
+/// In-process measurement of item 5: the `poll(2)` the lane wait uses and the
+/// timed `io_uring_enter(GETEVENTS)` it could use, on one real ring, plus what
+/// a spin miss costs. The enter measured 7-8x the poll call, which is why the
+/// lane wait keeps `poll`. Ignored: it prints numbers instead of asserting a
+/// threshold, so it never runs in the suite.
+///
+/// Run with `cargo test -p tidehunter --features experimental-distributed,test-utils
+/// --lib -- --exact distributed::tcp::live_read::tests::bench_lane_wait_enter_versus_poll
+/// --ignored --nocapture`.
+///
+/// Limits: a local-file ring, one thread, no coordinator, no fabric, dev
+/// profile. It measures the per-wait syscall cost, not the end-to-end read
+/// latency of a c1/c16 cell.
+#[test]
+#[ignore]
+fn bench_lane_wait_enter_versus_poll() {
+    let mut lane = lane(4);
+    const N: u64 = 20_000;
+    let fd = lane.cache.grants[0].io.ring_fd();
+    let started = Instant::now();
+    for _ in 0..N {
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd for a descriptor the grant owns, with
+        // a zero timeout so poll does not wait.
+        let _ = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    }
+    let poll_ns = started.elapsed().as_nanos() as f64 / N as f64;
+    let started = Instant::now();
+    for _ in 0..N {
+        lane.cache.grants[0]
+            .io
+            .wait(Duration::ZERO)
+            .expect("a zero-timeout enter on an idle ring");
+    }
+    let enter_ns = started.elapsed().as_nanos() as f64 / N as f64;
+    const SPINS: u64 = 2_000;
+    let started = Instant::now();
+    for _ in 0..SPINS {
+        assert!(
+            !bench_spin_until(BENCH_SPIN_BUDGET, || false),
+            "an unready spin must report no completion"
+        );
+    }
+    let spin_miss_ns = started.elapsed().as_nanos() as f64 / SPINS as f64;
+    println!(
+        "lane wait bench: poll(0) {poll_ns:.0} ns, enter(0) {enter_ns:.0} ns, \
+         spin miss {spin_miss_ns:.0} ns (budget {} ns)",
+        BENCH_SPIN_BUDGET.as_nanos()
+    );
+}
+
+/// In-process value of the pre-park spin on a real lane.
+///
+/// A spin only pays where the old wait would have parked: the CQE must become
+/// ready *inside* the budget, not already be posted when the check starts (the
+/// existing `wait_ready` readiness check covers that). This bench separates
+/// the two and reports the spin time of the genuine hits. Ignored: it prints
+/// numbers, and a dev profile makes the spin time pessimistic.
+///
+/// Run with `cargo test -p tidehunter --features experimental-distributed,test-utils
+/// --lib -- --exact distributed::tcp::live_read::tests::bench_wait_spin_hit_rate
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_wait_spin_hit_rate() {
+    let mut lane = lane(4);
+    // What the worker's pre-park spin would test: a lane ring that still owes
+    // an operation and already holds its CQE.
+    let ready = |cache: &mut LiveReadCache| {
+        cache
+            .grants
+            .iter_mut()
+            .any(|grant| ring_outstanding(&grant.io) > 0 && grant.io.completion_ready())
+    };
+    for depth in [1usize, 4] {
+        const ROUNDS: usize = 200;
+        let mut attempts = 0u64;
+        let mut ready_at_entry = 0u64;
+        let mut during = Vec::new();
+        for _ in 0..ROUNDS {
+            for _ in 0..depth {
+                lane.submit(vec![lane.a]);
+            }
+            let mut done = Vec::new();
+            lane.cache
+                .poll(&mut lane.client, 1, &mut done)
+                .expect("poll");
+            if done.is_empty() {
+                attempts += 1;
+                let spun = Instant::now();
+                if ready(&mut lane.cache) {
+                    ready_at_entry += 1;
+                } else if bench_spin_until(BENCH_SPIN_BUDGET, || ready(&mut lane.cache)) {
+                    during.push(spun.elapsed().as_nanos());
+                }
+            }
+            while done.len() < depth {
+                lane.cache
+                    .wait(Duration::from_secs(1))
+                    .expect("the lane wait");
+                lane.cache
+                    .poll(&mut lane.client, 1, &mut done)
+                    .expect("poll");
+            }
+        }
+        during.sort_unstable();
+        let p50 = during.get(during.len() / 2).copied().unwrap_or(0);
+        let max = during.last().copied().unwrap_or(0);
+        println!(
+            "lane spin depth {depth}: waits {attempts}, ready before the spin {ready_at_entry}, \
+             completed during the spin {} (spin p50 {p50} ns, max {max} ns, budget {} ns)",
+            during.len(),
+            BENCH_SPIN_BUDGET.as_nanos()
+        );
+    }
+}
