@@ -4,6 +4,7 @@
 //! the methods stay inherent on `LiveReadCache` with unchanged visibility.
 
 use super::*;
+use crate::lock_metrics::{self, LockClass};
 use minibytes::Bytes;
 
 #[cfg(test)]
@@ -482,7 +483,7 @@ impl InlineFlight {
         *self.result.lock() = Some(result);
         // Release: the result is written before the owner observes `done`.
         self.done.store(true, Ordering::Release);
-        let _guard = self.signal.lock();
+        let _guard = lock_metrics::mutex_lock(LockClass::ReadInlineSignal, &self.signal);
         self.changed.notify_all();
     }
     pub(crate) fn is_done(&self) -> bool {
@@ -509,7 +510,7 @@ impl InlineFlight {
             // A failed wake only costs one wait slice; the ring still drains.
             let _ = waker.wake();
         }
-        let _guard = self.signal.lock();
+        let _guard = lock_metrics::mutex_lock(LockClass::ReadInlineSignal, &self.signal);
         self.changed.notify_all();
     }
     fn take(&self) -> Option<Result<Vec<Bytes>, TcpError>> {
@@ -545,7 +546,7 @@ impl InlineFlight {
     /// `until` passes. False means the caller must recheck its role or the
     /// authority state; the flight may still be outstanding.
     pub(crate) fn wait_until_from(&self, until: Instant, observed: u64) -> bool {
-        let mut guard = self.signal.lock();
+        let mut guard = lock_metrics::mutex_lock_parking(LockClass::ReadInlineSignal, &self.signal);
         while !self.is_done() {
             // A role change or poison woke this flight: recheck, do not sleep.
             if self.wake_epoch() != observed {
@@ -1161,3 +1162,6 @@ impl LiveReadCache {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

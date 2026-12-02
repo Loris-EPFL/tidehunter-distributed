@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::context::DbOpKind;
 use crate::db::{Db as NativeDb, DbError};
 use crate::key_shape::{KeyShape, KeySpace};
+use crate::lock_metrics::{self, LockClass};
 use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics, TimerExt};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
@@ -893,13 +894,18 @@ impl Db {
             scan_records: Arc::new(AtomicU64::new(0)),
         })
     }
-    fn write_gate(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
-        self.write_gate_wait.measure(|| self.writes.write())
+    /// The exclusive gate of a flush or eviction. Charged to one lock class,
+    /// so its wait is comparable with the shared commit acquisitions that it
+    /// excludes.
+    fn write_gate(&self) -> crate::lock_metrics::RwWriteProbe<'_, ()> {
+        self.write_gate_wait
+            .measure(|| lock_metrics::rwlock_write(LockClass::SuiWriteGate, &self.writes))
     }
-    fn shared_write_gate(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+    fn shared_write_gate(&self) -> crate::lock_metrics::RwReadProbe<'_, ()> {
         // Hold through acknowledgement so maintenance cannot scan a cut while
         // an earlier writer is still unpublished. Independent writers overlap.
-        self.write_gate_wait.measure(|| self.writes.read())
+        self.write_gate_wait
+            .measure(|| lock_metrics::rwlock_read(LockClass::SuiWriteGate, &self.writes))
     }
     /// Select the first N native foreground durability barriers; zero adds no clocks.
     /// Configure before serving. Maintenance/audit persistence is not sampled.

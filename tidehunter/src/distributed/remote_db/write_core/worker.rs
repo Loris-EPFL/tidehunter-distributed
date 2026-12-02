@@ -64,6 +64,8 @@ impl ClientWorker {
             first_failure,
             partition,
             policy,
+            #[cfg(test)]
+            before_submit,
         } = diagnostics;
         client.trace_controls(Arc::clone(&write_timeline), partition);
         let worker_wake = Arc::new(crate::distributed::sys::eventfd()?);
@@ -318,6 +320,15 @@ impl ClientWorker {
                             && let Some(WorkerItem::Append(batches, _)) = queued.front()
                         {
                             let epoch = batches[0].version().epoch;
+                            #[cfg(test)]
+                            if let Some(action) = before_submit.as_ref().and_then(SubmitSeam::take)
+                            {
+                                // Test seam: a group the top-of-turn drain left
+                                // ALLOCATED becomes READY here, before the
+                                // re-drain below and before any submission, which
+                                // is the window that re-drain exists for.
+                                action();
+                            }
                             if write_profile_limit > 0 && !profile_attempted {
                                 profile_attempted = true;
                                 if let Err(error) = settle_leased_for_control(

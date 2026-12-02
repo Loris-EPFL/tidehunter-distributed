@@ -15,7 +15,7 @@ use crate::lookup::RandomRead;
 use crate::metrics::Metrics;
 use crate::primitives::arc_cow::ArcCow;
 use crate::primitives::range_from_excluding::next_key_in_tree;
-use crate::primitives::sharded_mutex::ShardedMutex;
+use crate::primitives::sharded_mutex::{ShardLockGuard, ShardedMutex};
 use crate::replay_buffer::{CellReplayBuffer, ReplayBuffer};
 use crate::runtime;
 use crate::wal::WalRandomRead;
@@ -25,7 +25,7 @@ use crate::wal::tracker::{SharedLastProcessed, WalGuard};
 use fastbloom::BloomFilter;
 use lru::LruCache;
 use minibytes::Bytes;
-use parking_lot::{MutexGuard, RwLock};
+use parking_lot::RwLock;
 use rand::rngs::ThreadRng;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
@@ -1116,14 +1116,14 @@ impl<P: IndexPosition> LargeTable<P> {
         mutex
     }
 
-    fn row(&self, context: &KsContext, k: &[u8]) -> (MutexGuard<'_, Row<P>>, CellId) {
+    fn row(&self, context: &KsContext, k: &[u8]) -> (ShardLockGuard<'_, Row<P>>, CellId) {
         let cell = context.ks_config.cell_id(k);
         let mutex = context.ks_config.mutex_for_cell(&cell);
         let row = self.row_by_mutex(context, mutex);
         (row, cell)
     }
 
-    fn row_by_mutex(&self, context: &KsContext, mutex: usize) -> MutexGuard<'_, Row<P>> {
+    fn row_by_mutex(&self, context: &KsContext, mutex: usize) -> ShardLockGuard<'_, Row<P>> {
         let ks_table = self.ks_rows(&context.ks_config);
         ks_table.lock(mutex, &context.large_table_contention)
     }
@@ -1138,7 +1138,7 @@ impl<P: IndexPosition> LargeTable<P> {
         &self,
         context: &KsContext,
         cell: &CellId,
-    ) -> MutexGuard<'_, Row<P>> {
+    ) -> ShardLockGuard<'_, Row<P>> {
         let mutex = context.ks_config.mutex_for_cell(cell);
         let ks_table = self.ks_rows(&context.ks_config);
 

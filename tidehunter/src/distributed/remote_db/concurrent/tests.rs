@@ -1047,7 +1047,10 @@ fn duplicate_identity_admits_once() {
 
 fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
     Arc::new(Admission {
-        budget: Mutex::new(WriteBudget::default()),
+        budget: crate::lock_metrics::ProbedMutex::new(
+            WriteBudget::default(),
+            crate::lock_metrics::LockClass::AdmissionBudget,
+        ),
         drained: parking_lot::Condvar::new(),
         max_requests: requests,
         max_bytes: bytes,
