@@ -3,9 +3,13 @@
 use super::LiveQueueGeometry;
 use serde::{Deserialize, Serialize};
 
+mod commit;
+mod committer;
 mod resume;
 mod resume_reaper;
 mod write_accounting;
+use commit::{CommitLedger, CommitRecord};
+use committer::CommitCommitter;
 pub(crate) use resume::BreakKind;
 pub(crate) use resume_reaper::ResumeReaper;
 pub(crate) use write_accounting::LiveGroupBudget;
@@ -356,6 +360,20 @@ struct ExtentState {
     acknowledged: LeasedPrefix,
     reserved: LeasedPrefix,
     adopted: LeasedPrefix,
+    /// The durable witness: every frame below `committed.end` has a durable
+    /// commit record, so its receipts may be released. `written_end` never
+    /// passes it because release advances both together.
+    committed: LeasedPrefix,
+    /// Window 1 at the synchronous tier: at most one frame is in flight, so no
+    /// gap can exist. The extent's install record is the whole ledger cost of
+    /// the epoch; the release gate follows the tier's own durability and
+    /// recovery uses the legacy contiguous bound. A contiguous extent must
+    /// never be treated as a `committed_end` bound that could exclude an
+    /// acknowledged frame.
+    contiguous: bool,
+    /// Highest end handed to the commit committer and not yet superseded. A
+    /// record already handed off is never handed off again.
+    sent: u64,
     declared_through: u64,
     /// At most 1024 boundaries; full current history settles before submission.
     prefixes: std::collections::VecDeque<LeasedPrefix>,
@@ -439,6 +457,14 @@ pub(super) struct LeasedWriter {
     /// coalescing trigger. Cleared by the submission that serves it, or when no
     /// written prefix is unadopted.
     flush_requested: bool,
+    /// The committed-prefix witness (§6.1). One writer: this worker owns the
+    /// release order, so it owns the append order. The synchronous witness
+    /// path moves this ledger into `committer` at the first extent, and then
+    /// appends nothing here.
+    commit: CommitLedger,
+    /// Group committer of the synchronous witness path. `None` for the native
+    /// tier, contiguous epochs and volatile test ledgers.
+    committer: Option<CommitCommitter>,
     /// Two deques, allocated at configuration and recycled after validated close.
     prefix_buffers: [std::collections::VecDeque<LeasedPrefix>; 2],
     flights: std::collections::VecDeque<LeasedFlight>,
@@ -559,6 +585,10 @@ pub(super) struct LeasedWriter {
     /// the harvest, failure and close machinery keep one request per frame.
     #[cfg(test)]
     adoption_coalesce_frames: Option<usize>,
+    /// Fail the next commit-ledger append, so a test proves no receipt is
+    /// released when the witness cannot be written.
+    #[cfg(test)]
+    fail_commit: bool,
     #[cfg(test)]
     drain_pause: Option<WriteDrainPause>,
     #[cfg(test)]
@@ -879,6 +909,13 @@ impl LeasedWriter {
                 count: 0,
                 digest: [0; 32],
             },
+            committed: LeasedPrefix {
+                end: start,
+                count: 0,
+                digest: [0; 32],
+            },
+            contiguous: false,
+            sent: start,
             declared_through: start,
             prefixes,
         });
@@ -909,6 +946,18 @@ impl LeasedWriter {
 }
 
 impl ExtentState {
+    /// The committed-prefix witness this extent declares to its owner.
+    fn witness(&self) -> crate::distributed::nvmeof::live_storage::LiveCommitWitness {
+        crate::distributed::nvmeof::live_storage::LiveCommitWitness {
+            epoch: self.lease.extent.segment.epoch,
+            token: self.lease.extent.token,
+            start: self.lease.extent.start,
+            committed_end: self.committed.end,
+            receipt_count: self.committed.count,
+            receipt_digest: self.committed.digest,
+        }
+    }
+
     /// Completed writes past the frontier of the last adoption request: the
     /// frames a coalesced request would cover and the bytes from that frontier
     /// to the written end. Frames still owing a receipt are not counted; they
@@ -990,6 +1039,164 @@ impl ExtentState {
 }
 
 impl super::Client {
+    /// Open this owner stream's commit ledger. Recovery opens it before any
+    /// worker starts, so its replay is bounded by the last committed prefix;
+    /// the worker that owns the release order appends to it.
+    pub(crate) fn set_live_commit_ledger(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.live_leased.commit = CommitLedger::open(path)?;
+        Ok(())
+    }
+
+    /// The committed-prefix witness byte end of `epoch`, when the ledger holds
+    /// one. Recovery bounds the owner's replay at it.
+    pub(crate) fn live_committed_end(&self, epoch: u64) -> Option<u64> {
+        // Only a witness epoch has a byte cut. A contiguous epoch (window 1 at
+        // the synchronous tier) and a lost ledger both return `None`, so
+        // recovery falls back to the legacy contiguous CRC-valid prefix: a
+        // record that was not synced must never exclude an acknowledged frame.
+        self.live_leased.commit.witness_end(epoch)
+    }
+
+    /// Drop ledger records of epochs the control region no longer retains.
+    pub(crate) fn retain_live_commit_ledger(&mut self, min_epoch: u64) -> std::io::Result<()> {
+        self.live_leased.commit.retain_from(min_epoch)
+    }
+
+    /// Persist the witnessed-empty prefix of the extent just installed, before
+    /// any frame of it can be written.
+    ///
+    /// Without this record an epoch whose coordinator crashes before its first
+    /// acknowledgement has no ledger entry at all, and recovery would replay
+    /// the owner's CRC-valid, never-committed suffix. The record names the
+    /// extent's start, so the replay cut is "nothing of this extent"; a later
+    /// commit advances it. The synchronous tier syncs it before the first
+    /// submission, so the bound is as durable as the data it will cover.
+    fn begin_leased_extent(&mut self) -> Result<(), super::TcpError> {
+        let Some(current) = self.live_leased.current.as_ref() else {
+            return Ok(());
+        };
+        let start = current.committed.end;
+        let epoch = current.lease.extent.segment.epoch;
+        let token = current.lease.extent.token;
+        let synchronous =
+            current.lease.tier == crate::distributed::durability::DurabilityTier::Synchronous;
+        // Window 1 has no gap to witness: the contiguous CRC-valid prefix is
+        // already an exact bound (today's contract), and writing + syncing a
+        // record per frame would tax every synchronous write for nothing.
+        let contiguous = synchronous && self.leased_write_window() == 1;
+        let record = CommitRecord {
+            mode: if contiguous {
+                commit::MODE_CONTIGUOUS
+            } else {
+                commit::MODE_WITNESS
+            },
+            epoch,
+            token,
+            committed_end: start,
+            frame_count: 0,
+            receipt_digest: [0; 32],
+        };
+        if synchronous
+            && !contiguous
+            && (self.live_leased.committer.is_some() || self.live_leased.commit.is_backed())
+        {
+            // The witness path hands the ledger to the group committer at the
+            // first extent; the install record is synced there before the
+            // first frame can be submitted. A volatile (test) ledger has
+            // nothing to sync and keeps the in-memory path.
+            if self.live_leased.committer.is_none() {
+                let ledger = std::mem::take(&mut self.live_leased.commit);
+                let wake = self.live_leased.worker_wake;
+                let committer = CommitCommitter::start(ledger, wake).map_err(|error| {
+                    self.live_write_failed = true;
+                    super::TcpError::with_kind(
+                        error.kind(),
+                        format!("live commit committer failed to start: {error}"),
+                    )
+                })?;
+                self.live_leased.committer = Some(committer);
+            }
+            self.hand_off_commit(record, true)?;
+        } else {
+            let commit = &mut self.live_leased.commit;
+            let result = commit
+                .append(record)
+                .and_then(|()| if synchronous { commit.sync() } else { Ok(()) });
+            if let Err(error) = result {
+                self.live_write_failed = true;
+                return Err(super::TcpError::with_kind(
+                    error.kind(),
+                    format!("live commit ledger witness failed: {error}"),
+                ));
+            }
+        }
+        if let Some(current) = self.live_leased.current.as_mut() {
+            current.committed = LeasedPrefix {
+                end: start,
+                count: 0,
+                digest: [0; 32],
+            };
+            current.contiguous = contiguous;
+            current.sent = start;
+        }
+        Ok(())
+    }
+
+    /// Hand `record` to the committer and, when `wait`, park until it is
+    /// synced (bounded by the write deadline) or the committer fails. The
+    /// worker never performs the `fdatasync` itself.
+    fn hand_off_commit(&mut self, record: CommitRecord, wait: bool) -> Result<(), super::TcpError> {
+        let timeout = self
+            .live_config
+            .as_ref()
+            .map_or(1000, |config| config.io_timeout_ms);
+        let deadline = Instant::now() + std::time::Duration::from_millis(timeout);
+        let epoch = record.epoch;
+        let end = record.committed_end;
+        let mut handed = false;
+        loop {
+            let committer = self
+                .live_leased
+                .committer
+                .as_ref()
+                .ok_or_else(|| super::TcpError::new("commit committer missing"))?;
+            if let Some(error) = committer.shared().failure() {
+                self.live_write_failed = true;
+                return Err(super::TcpError::new(format!(
+                    "live commit sync failed: {error}"
+                )));
+            }
+            if !handed {
+                match committer.try_commit(record) {
+                    Ok(()) => handed = true,
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        self.live_write_failed = true;
+                        return Err(super::TcpError::new(
+                            "commit committer stopped before accepting a record",
+                        ));
+                    }
+                }
+            }
+            if !wait
+                || committer
+                    .shared()
+                    .synced(epoch)
+                    .is_some_and(|r| r.committed_end >= end)
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                self.live_write_failed = true;
+                return Err(super::TcpError::with_kind(
+                    std::io::ErrorKind::TimedOut,
+                    "live commit sync deadline expired",
+                ));
+            }
+            std::thread::park_timeout(std::time::Duration::from_micros(200));
+        }
+    }
+
     pub(crate) fn install_leased_extent(
         &mut self,
         leased: super::LiveLeased,
@@ -1011,10 +1218,27 @@ impl super::Client {
                 leased.tier,
             )));
         }
+        // I9: a grant may never start below the committed prefix, because those
+        // positions are proven and their bytes must not be overwritten. A
+        // recovered scan that ends above the witness satisfies it; one below it
+        // means committed bytes are missing and the epoch must fail instead of
+        // silently reusing them.
+        if let Some(record) = self.live_leased.commit.durable(leased.extent.segment.epoch)
+            && leased.extent.start < record.committed_end
+        {
+            self.live_write_failed = true;
+            return Err(super::TcpError::new(format!(
+                "leased extent starts at {} below the committed witness {}",
+                leased.extent.start, record.committed_end
+            )));
+        }
         if let Some(counters) = &self.live_counters {
             counters.record_lease_profile(leased.profile);
         }
         self.live_leased.install(leased, &self.expected);
+        self.begin_leased_extent()?;
+        // The next adoption request declares this extent's witness. With
+        // lease-ahead it also asks for the successor here.
         if self.lease_ahead() {
             self.submit_leased_adoption(true)?;
         }
@@ -1221,11 +1445,12 @@ impl super::Client {
         }
         .ok_or_else(|| super::TcpError::new("adoption work without an extent"))?;
         let close = target == PendingTarget::Closing;
-        let (epoch, token, through) = (
-            extent.lease.extent.segment.epoch,
-            extent.lease.extent.token,
-            extent.written_end,
-        );
+        // I4 + I9: the owner is never asked to read a range the coordinator has
+        // not proven. `written_end` never passes the witness, so this clamp is
+        // the invariant made explicit.
+        let through = extent.written_end.min(extent.committed.end);
+        let witness = extent.witness();
+        let (epoch, token) = (extent.lease.extent.segment.epoch, extent.lease.extent.token);
         let frames = if target == PendingTarget::Current {
             extent.adoption_backlog().0
         } else {
@@ -1234,7 +1459,7 @@ impl super::Client {
         let result = if target == PendingTarget::Prelease {
             self.submit_prelease_live_extent(epoch, token)
         } else {
-            self.submit_adopt_live_extent(epoch, token, through, close, false)
+            self.submit_adopt_live_extent(epoch, token, through, close, false, Some(witness))
         };
         match result {
             Ok(true) => {
@@ -1386,8 +1611,10 @@ impl super::Client {
             current.lease.extent.segment.epoch,
             current.lease.extent.token,
         );
+        let through = current.written_end.min(current.committed.end);
+        let witness = current.witness();
         let pending = PendingAdoption {
-            through: current.written_end,
+            through,
             close,
             lease_next,
             target: PendingTarget::Current,
@@ -1396,7 +1623,14 @@ impl super::Client {
             counters.record_metadata_request();
             counters.record_adoption(true);
         }
-        let reply = self.adopt_live_extent(epoch, token, pending.through, close, lease_next)?;
+        let reply = self.adopt_live_extent_witnessed(
+            epoch,
+            token,
+            through,
+            close,
+            lease_next,
+            Some(witness),
+        )?;
         self.check_leased_adoption(pending, &reply)?;
         #[cfg(test)]
         crate::failpoints::write_model::boundary("leased_adoption_completed");
@@ -1512,6 +1746,7 @@ impl super::Client {
             client.adopt_leased_sync(true, false)?;
             if let Some(next) = client.live_leased.next.take() {
                 client.live_leased.install(next, &client.expected);
+                client.begin_leased_extent()?;
                 client.write_leased_skip()?;
                 client.adopt_leased_sync(true, false)?;
             }
@@ -2457,11 +2692,30 @@ impl super::Client {
                 }
             }
         }
-        while self.live_leased.flights.front().is_some_and(|flight| {
-            flight.completed
-                && (flight.durable_at_completion
-                    || flight.id <= self.live_leased.flushed_through_seq)
-        }) {
+        // I8 before I3: the witness covers the contiguous durable prefix
+        // before any receipt of that prefix is released.
+        Self::commit_leased_prefix(
+            &mut self.live_leased,
+            &mut self.live_write_failed,
+            &self.live_counters,
+        )?;
+        loop {
+            let Some(front) = self.live_leased.flights.front() else {
+                break;
+            };
+            let durable = front.completed
+                && (front.durable_at_completion
+                    || front.id <= self.live_leased.flushed_through_seq);
+            // `min(written, committed)`: a frame is released only when both the
+            // tier proved it and a durable commit record covers it.
+            let committed = self
+                .live_leased
+                .current
+                .as_ref()
+                .is_some_and(|current| front.prefix.end <= current.committed.end);
+            if !(durable && committed) {
+                break;
+            }
             let Some(flight) = self.live_leased.flights.pop_front() else {
                 break;
             };
@@ -2488,6 +2742,186 @@ impl super::Client {
         }
         if self.live_leased.flights.is_empty() {
             writer.failed_accounting = None;
+        }
+        Ok(())
+    }
+
+    /// Advance the committed-prefix witness (I8): every frame of the
+    /// contiguous prefix that is durable at the tier today becomes covered by
+    /// one durable commit record, and no frame past the first non-durable one
+    /// is. The release gate then admits exactly that prefix, so a completion
+    /// that arrives early never acknowledges past a hole.
+    ///
+    /// It takes the leased writer, the failure flag and the counters by
+    /// reference because the caller still holds its `live_writer` borrow while
+    /// it harvests and flushes; the fields are disjoint.
+    fn commit_leased_prefix(
+        leased: &mut LeasedWriter,
+        failed: &mut bool,
+        counters: &Option<
+            std::sync::Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
+        >,
+    ) -> Result<(), super::TcpError> {
+        #[cfg(test)]
+        if std::mem::take(&mut leased.fail_commit) {
+            *failed = true;
+            return Err(super::TcpError::with_kind(
+                std::io::ErrorKind::Other,
+                format!(
+                    "live commit ledger append failed: {}",
+                    std::io::Error::from_raw_os_error(libc::EIO)
+                ),
+            ));
+        }
+        // A synchronous witness record is synced by the committer; observe its
+        // progress before deriving the next record, so the release gate only
+        // ever advances on durable records.
+        if let Some(committer) = leased.committer.as_ref() {
+            if let Some(error) = committer.shared().failure() {
+                *failed = true;
+                if let Some(counters) = counters {
+                    counters.record_error();
+                }
+                return Err(super::TcpError::new(format!(
+                    "live commit sync failed: {error}"
+                )));
+            }
+            let epoch = leased
+                .current
+                .as_ref()
+                .map(|current| current.lease.extent.segment.epoch);
+            if let Some(record) = epoch.and_then(|epoch| committer.shared().synced(epoch))
+                && let Some(current) = leased.current.as_mut()
+                && record.token == current.lease.extent.token
+                && record.committed_end > current.committed.end
+            {
+                current.committed = LeasedPrefix {
+                    end: record.committed_end,
+                    count: record.frame_count,
+                    digest: record.receipt_digest,
+                };
+            }
+        }
+        let Some(current) = leased.current.as_ref() else {
+            return Ok(());
+        };
+        let mut front = None;
+        for flight in &leased.flights {
+            if !flight.completed {
+                break;
+            }
+            if !(flight.durable_at_completion || flight.id <= leased.flushed_through_seq) {
+                break;
+            }
+            front = Some(flight.prefix);
+        }
+        let Some(front) = front else {
+            return Ok(());
+        };
+        if front.end <= current.committed.end {
+            return Ok(());
+        }
+        if current.contiguous {
+            // No ledger record: the install record already bounds the epoch,
+            // and the tier's own durability is the acknowledgement contract.
+            if let Some(current) = leased.current.as_mut() {
+                current.committed = front;
+            }
+            return Ok(());
+        }
+        let epoch = current.lease.extent.segment.epoch;
+        let token = current.lease.extent.token;
+        let synchronous =
+            current.lease.tier == crate::distributed::durability::DurabilityTier::Synchronous;
+        let record = CommitRecord {
+            mode: commit::MODE_WITNESS,
+            epoch,
+            token,
+            committed_end: front.end,
+            frame_count: front.count,
+            receipt_digest: front.digest,
+        };
+        if synchronous && leased.committer.is_some() {
+            // One hand-off per front: a record already in flight is not
+            // resent, and a full queue keeps the frame unreleased until the
+            // next pass (bounded by the write window).
+            if front.end > current.sent {
+                let committer = leased
+                    .committer
+                    .as_ref()
+                    .ok_or_else(|| super::TcpError::new("commit committer missing"))?;
+                match committer.try_commit(record) {
+                    Ok(()) => {
+                        if let Some(current) = leased.current.as_mut() {
+                            current.sent = front.end;
+                        }
+                    }
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        *failed = true;
+                        return Err(super::TcpError::new(
+                            "commit committer stopped before accepting a record",
+                        ));
+                    }
+                }
+            }
+            // The ack is released on a later pass once the committer publishes
+            // this record; the worker never performs the fdatasync itself.
+            return Ok(());
+        }
+        let commit = &mut leased.commit;
+        let appended = commit.append(record);
+        #[cfg(test)]
+        if appended.is_ok() {
+            crate::failpoints::write_model::boundary("leased_commit_written");
+        }
+        // The synchronous tier's contract needs the record on the device before
+        // the ack; the native tier keeps today's page-cache contract and pays
+        // only the append.
+        let result = appended
+            .and_then(|()| if synchronous { commit.sync() } else { Ok(()) })
+            // Bound the ledger file: past the record budget it is rewritten
+            // with the highest record of every epoch. The check is a counter
+            // comparison on the hot path; the rewrite is cold.
+            .and_then(|()| commit.compact_if_due(synchronous));
+        if let Err(error) = result {
+            // No witness, no acknowledgement: the write is unknown, not acked
+            // (design §7.3). Poisons the stream so no later frame is released.
+            if let Some(counters) = counters {
+                counters.record_error();
+            }
+            *failed = true;
+            return Err(super::TcpError::with_kind(
+                error.kind(),
+                format!("live commit ledger append failed: {error}"),
+            ));
+        }
+        #[cfg(test)]
+        crate::failpoints::write_model::boundary("leased_commit_durable");
+        // Publish exactly what the ledger now holds, not what was intended: a
+        // refused or lost record can never become an acknowledged prefix.
+        let Some(durable) = leased.commit.durable(epoch) else {
+            *failed = true;
+            return Err(super::TcpError::new(
+                "live commit ledger did not retain the appended record",
+            ));
+        };
+        if durable.token != token
+            || durable.committed_end != front.end
+            || durable.frame_count != front.count
+            || durable.receipt_digest != front.digest
+        {
+            *failed = true;
+            return Err(super::TcpError::new(
+                "live commit ledger record differs from the released prefix",
+            ));
+        }
+        if let Some(current) = leased.current.as_mut() {
+            current.committed = LeasedPrefix {
+                end: durable.committed_end,
+                count: durable.frame_count,
+                digest: durable.receipt_digest,
+            };
         }
         Ok(())
     }
@@ -2534,6 +2968,15 @@ impl super::Client {
                 self.live_leased
                     .flush_in_flight
                     .map(|(_, _, deadline)| deadline)
+            })
+            // A synchronous witness release waits for the committer, not for a
+            // device CQE. Park on the existing wake so the committer's
+            // notification ends the wait; the clamp bounds a lost wake.
+            .or_else(|| {
+                self.live_leased
+                    .committer
+                    .is_some()
+                    .then(|| Instant::now() + LEASED_WAIT_CLAMP)
             });
         let Some(deadline) = deadline else {
             return Ok(());
@@ -2962,6 +3405,7 @@ impl super::Client {
                     }
                 }
                 self.live_leased.install(next, &self.expected);
+                self.begin_leased_extent()?;
                 if let Some(counters) = &self.live_counters {
                     counters.record_extent_lease();
                 }
@@ -3176,6 +3620,8 @@ impl super::Client {
 pub(crate) mod leased_tests;
 #[cfg(test)]
 mod resume_tests;
+#[cfg(test)]
+mod witness_tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 impl super::Client {
@@ -3252,6 +3698,104 @@ impl super::Client {
     pub(crate) fn leased_test_largest_close_profile(&self) -> super::AdoptProfile {
         self.live_leased.largest_close_profile
     }
+    /// Fail the next durable commit record, so its frames must not be released.
+    pub(crate) fn leased_test_fail_commit(&mut self) {
+        self.live_leased.fail_commit = true;
+    }
+
+    /// Batched syncs the committer performed.
+    pub(crate) fn leased_test_commit_syncs(&self) -> u64 {
+        self.live_leased
+            .committer
+            .as_ref()
+            .map_or(0, |committer| committer.shared().syncs())
+    }
+
+    /// Hold each commit batch before it is drained, so several records coalesce.
+    pub(crate) fn leased_test_delay_commit_sync(&self, micros: u64) {
+        if let Some(committer) = &self.live_leased.committer {
+            committer.shared().delay_sync(micros);
+        }
+    }
+
+    /// Fail the next batched sync.
+    pub(crate) fn leased_test_fail_commit_sync(&self) {
+        if let Some(committer) = &self.live_leased.committer {
+            committer.shared().fail_sync();
+        }
+    }
+
+    /// Records found by the committer's pre-park spin / its blocking receives.
+    pub(crate) fn leased_test_commit_spin_hits(&self) -> u64 {
+        self.live_leased
+            .committer
+            .as_ref()
+            .map_or(0, |committer| committer.shared().spin_hits())
+    }
+
+    pub(crate) fn leased_test_commit_parks(&self) -> u64 {
+        self.live_leased
+            .committer
+            .as_ref()
+            .map_or(0, |committer| committer.shared().parks())
+    }
+
+    /// Widen the pre-park spin so a test can send a record inside it.
+    pub(crate) fn leased_test_set_commit_spin(&self, micros: u64) {
+        if let Some(committer) = &self.live_leased.committer {
+            committer.shared().set_spin(micros);
+        }
+    }
+
+    /// Records the committer received (an install record is visible here even
+    /// when it does not advance the epoch).
+    pub(crate) fn leased_test_commit_records(&self) -> u64 {
+        self.live_leased
+            .committer
+            .as_ref()
+            .map_or(0, |committer| committer.shared().records())
+    }
+
+    /// Hold the committer's shutdown completion for `millis` and shorten the
+    /// bounded wait, so a test can prove the timeout path.
+    pub(crate) fn leased_test_hold_commit_shutdown(&mut self, hold_ms: u64, wait_ms: u64) {
+        if let Some(committer) = &self.live_leased.committer {
+            committer.shared().hold_shutdown(hold_ms);
+            committer.shared().set_shutdown_wait(wait_ms);
+        }
+    }
+
+    /// Shut the committer down now and report the sticky failure it left.
+    pub(crate) fn leased_test_shutdown_commit(&mut self) -> Option<String> {
+        let mut committer = self.live_leased.committer.take()?;
+        let shared = std::sync::Arc::clone(committer.shared());
+        committer.shutdown();
+        shared.failure()
+    }
+
+    /// The ledger record mode of `epoch`, for tests.
+    pub(crate) fn leased_test_commit_mode(&self, epoch: u64) -> Option<u8> {
+        if let Some(committer) = &self.live_leased.committer {
+            return committer.shared().synced(epoch).map(|record| record.mode);
+        }
+        self.live_leased.commit.mode(epoch)
+    }
+
+    /// The durable committed prefix of `epoch` in this client's ledger.
+    pub(crate) fn leased_test_commit(&self, epoch: u64) -> Option<(u64, u64, [u8; 32])> {
+        let record = match &self.live_leased.committer {
+            Some(committer) => committer.shared().synced(epoch),
+            None => self.live_leased.commit.durable(epoch),
+        };
+        record.map(|record| {
+            (
+                record.committed_end,
+                record.frame_count,
+                record.receipt_digest,
+            )
+        })
+    }
+
     pub(crate) fn leased_test_group_flush(&mut self) {
         self.live_config.as_mut().unwrap().leased_sync = LeasedSync::GroupFlush;
     }

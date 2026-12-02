@@ -121,6 +121,7 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
                 through: 0,
                 close: false,
                 lease_next: false,
+                witness: None,
             },
         };
         assert!(control::is_stream_request(&request));
@@ -425,6 +426,7 @@ fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
                 through: 4096,
                 close: false,
                 lease_next: false,
+                witness: None,
             },
         )
     };

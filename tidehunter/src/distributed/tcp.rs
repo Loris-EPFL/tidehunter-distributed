@@ -142,7 +142,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// `export_pins` leaves `WalFileObservation`, and write-protect counters join `LiveTargetStats`.
 /// 37 (coordinator leases) appends RenewCoordinatorLease (request 31) and its
 /// granted-duration reply (response 29).
-const PROTOCOL: u32 = 37;
+/// 38 (committed-prefix witness) adds the optional `witness` of AdoptLiveExtent
+/// and the optional `through` replay cut of ReplayLiveWal (payloads change in
+/// place; tags are unchanged).
+const PROTOCOL: u32 = 38;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -764,25 +767,30 @@ enum Request {
     ShutdownLiveTarget { epoch: u64 },
     /// Tag 17.
     LeaseLiveExtent { epoch: u64 },
-    /// Tag 18.
+    /// Tag 18. `witness` is the coordinator's committed-prefix witness of the
+    /// extent: the owner adopts and publishes nothing beyond `committed_end`
+    /// and verifies the receipt count and digest when `through` reaches it.
     AdoptLiveExtent {
         epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
         lease_next: bool,
+        witness: Option<super::nvmeof::live_storage::LiveCommitWitness>,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },
     /// Tag 20.
     PreleaseLiveExtent { epoch: u64, after: [u8; 16] },
-    /// Tag 21.
+    /// Tag 21. `through` is the committed-prefix witness of the replayed
+    /// generation: the replay returns no group that ends above it.
     ReplayLiveWal {
         authority_epoch: u64,
         source_epoch: u64,
         from: u64,
         limit: usize,
         require_end: u64,
+        through: Option<u64>,
     },
     /// Tag 22. Benchmark evidence; owners built without Linux `test-utils`
     /// reply with an error.

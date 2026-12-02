@@ -218,6 +218,25 @@ pub struct LiveAdoption {
     pub closed: bool,
 }
 
+/// The coordinator's committed-prefix witness for one extent (design §6.1).
+///
+/// Every frame below `committed_end` has a durable commit record; no frame at
+/// or above it is acknowledged. The owner bounds its own scan, its adoption
+/// rounds and the sealed replay at `committed_end`, and verifies the receipt
+/// count and digest when it adopts exactly that prefix.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveCommitWitness {
+    pub epoch: u64,
+    pub token: [u8; 16],
+    /// Absolute WAL offset the extent was granted at; the digest chain starts
+    /// there, so a recovery can verify the witness without the live extent.
+    pub start: u64,
+    pub committed_end: u64,
+    /// Cumulative receipts of the extent's prefix at `committed_end`.
+    pub receipt_count: u64,
+    pub receipt_digest: [u8; 32],
+}
+
 /// Extend the bounded I5 proof in physical receipt order. The fixed-width
 /// fields below are exactly AppendedBatch's little-endian bincode encoding.
 pub fn extend_live_receipt_digest(previous: [u8; 32], receipt: AppendedBatch) -> [u8; 32] {
