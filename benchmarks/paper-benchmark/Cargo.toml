@@ -1,0 +1,49 @@
+# Vendored from MystenLabs/tidehunter benchmarks/benchmark, branch
+# paper-experiments, commit 7e31b7fd. The driver logic is unchanged except
+# where the workspace `tidehunter` crate differs (see `README.md`, Adaptations).
+[package]
+name = "paper-benchmark"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+# RocksDB and BlobDB baseline backends. Off by default: the paper driver's
+# primary backend is Tidehunter, and librocksdb-sys needs a long C++ build.
+rocksdb-backends = ["dep:fdlimit", "dep:rocksdb"]
+
+[dependencies]
+rand = { workspace = true }
+clap = { version = "4.5.32", features = ["derive"] }
+tidehunter = { version = "0.1.0", path = "../../tidehunter", features = [
+    "experimental-distributed",
+] }
+# The reviewed distributed open path and the prepared-case options schema.
+kv-research = { path = "../kv-research" }
+serde_json = "1.0.140"
+parking_lot = { workspace = true }
+histogram = "0.11.3"
+prometheus = { workspace = true }
+bytes = { workspace = true }
+axum = "0.6.18"
+tempdir = "0.3.7"
+tokio = { version = "1.44.1", features = ["full"] }
+minibytes = { path = "../../third-party/minibytes", default-features = false, features = [
+    "frommmap",
+    "frombytes",
+] }
+rocksdb = { version = "0.21.0", optional = true, default-features = false, features = [
+    "snappy",
+    "lz4",
+    "zstd",
+    "zlib",
+    "multi-threaded-cf",
+] }
+anyhow = "1.0.97"
+fs_extra = "1.3.0"
+hostname = "0.3"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_yaml = "0.9.33"
+fdlimit = { version = "0.2.1", optional = true }
+rand_distr = "0.4"

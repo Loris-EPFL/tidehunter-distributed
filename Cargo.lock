@@ -2284,6 +2284,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
+name = "paper-benchmark"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "fdlimit",
+ "fs_extra",
+ "histogram",
+ "hostname",
+ "kv-research",
+ "minibytes",
+ "parking_lot",
+ "prometheus 0.14.0",
+ "rand 0.8.5",
+ "rand_distr",
+ "rocksdb",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempdir",
+ "tidehunter",
+ "tokio",
+]
+
+[[package]]
+name = "paper-benchmark-generator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "paper-benchmark",
+ "serde",
+ "serde_yaml",
+ "tidehunter",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

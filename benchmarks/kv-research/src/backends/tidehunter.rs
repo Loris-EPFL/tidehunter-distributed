@@ -823,12 +823,42 @@ async fn open_for(
     .await
 }
 
+/// Opens the prepared distributed case with the caller's key shape and the
+/// index rows of the caller's native `Config`
+/// (`RemoteDatabaseConfig::with_native_index`).
+///
+/// The paper stress client measures the distributed database with its own
+/// native-sized keyspace (key length, mutex count, cells per mutex) and its
+/// own `db_parameters`; the research route's synthetic shape and default index
+/// rows would make the two sides incomparable. Everything else, including the
+/// owner receipts, the durability tier and the prepared `remote.json`, is the
+/// reviewed open path.
+pub async fn open_with_native_index(
+    value: &serde_json::Value,
+    registry: &prometheus::Registry,
+    shape: KeyShape,
+    native_index: &tidehunter::config::Config,
+) -> BackendResult<TidehunterBackend> {
+    open_with_shape_and_index(value, registry, shape, Some(native_index.clone())).await
+}
+
 #[allow(clippy::unused_async)]
 #[allow(clippy::too_many_lines)]
 async fn open_with_shape(
     value: &serde_json::Value,
     registry: &prometheus::Registry,
     shape: KeyShape,
+) -> BackendResult<TidehunterBackend> {
+    open_with_shape_and_index(value, registry, shape, None).await
+}
+
+#[allow(clippy::unused_async)]
+#[allow(clippy::too_many_lines)]
+async fn open_with_shape_and_index(
+    value: &serde_json::Value,
+    registry: &prometheus::Registry,
+    shape: KeyShape,
+    index_override: Option<tidehunter::config::Config>,
 ) -> BackendResult<TidehunterBackend> {
     let options = parse_options(value)?;
     let transport = options.transport;
@@ -868,6 +898,9 @@ async fn open_with_shape(
             )
         }
     };
+    if let Some(native) = index_override {
+        remote_config = remote_config.with_native_index(&native);
+    }
     if !remote_config.tls.transport.same_protocol(&transport) {
         return Err(format!(
             "{} requires transport {}",
@@ -2005,6 +2038,16 @@ impl KvBackend for TidehunterBackend {
 }
 
 impl TidehunterBackend {
+    /// The distributed database this backend opened, while it is live.
+    pub fn distributed_database(&self) -> Option<&std::sync::Arc<sui::Db>> {
+        self.db.as_ref()
+    }
+
+    /// The configuration rows the open resolved and reported as evidence.
+    pub fn effective_configuration(&self) -> &serde_json::Value {
+        &self.effective_configuration
+    }
+
     fn close(&mut self) -> BackendResult<()> {
         let mut errors = Vec::new();
         if let Err(error) = self.write_read_evidence() {
