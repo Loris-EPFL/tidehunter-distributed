@@ -6,6 +6,7 @@ use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::types::{BatchVersion, MutationVersion, PhysicalValueAddress};
 use smallvec::SmallVec;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 struct Published {
     sequence: u64,
@@ -485,6 +486,13 @@ impl WriteCore {
                 epoch: self.epoch,
                 sequence: publisher.published_next,
             });
+            // Release: a caller that observes this value with `Acquire` in
+            // `wait_floor_covers_observed` returns without the publisher mutex,
+            // so the index cut advanced just above is visible to it. Stored after
+            // `advance_applied` and equal to `published_next`, which only grows
+            // here, so the mirror never regresses and never runs ahead of the cut.
+            self.published_floor
+                .store(publisher.published_next, Ordering::Release);
             self.floor_changed.notify_all();
             Ok(())
         }))
