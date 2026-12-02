@@ -1155,6 +1155,72 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
     }
 }
 
+/// S3 gate: the slot ring keeps K = 2 frames in flight with one submitter and
+/// resumes submission as soon as the release walk frees a slot. This is the
+/// in-process source of the campaign counters `max_leased_in_flight` and
+/// `leased_slots_in_flight_mean = leased_slots_in_flight / samples`.
+#[test]
+fn leased_worker_reports_two_slot_window_and_seal_shape() {
+    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        let fixture = Fixture::new(tier, 64 * 1024);
+        let mut client = fixture.writer();
+        client.leased_test_set_window(2);
+        client.leased_test_single_batch_groups();
+        client.leased_test_hold_completions(&[1, 2]);
+        let (worker, failure) = worker(&fixture, client);
+        let guard = worker.client.lock();
+        let replies: Vec<_> = (0..4)
+            .map(|sequence| worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap())
+            .collect();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Peak occupancy and its per-submission sample are two atomic updates;
+        // wait until both name the submitted frames before comparing.
+        while {
+            let counts = fixture.metrics.snapshot().counts;
+            !(counts.max_leased_in_flight >= 2 && counts.leased_slots_in_flight_samples >= 2)
+        } {
+            assert!(
+                Instant::now() < deadline,
+                "the two-slot window never filled: {:?}",
+                fixture.metrics.snapshot().counts
+            );
+            thread::yield_now();
+        }
+        let counts = fixture.metrics.snapshot().counts;
+        assert_eq!(
+            counts.max_leased_in_flight, 2,
+            "the window admitted more frames than its bound"
+        );
+        assert_eq!(
+            counts.leased_slots_in_flight_samples, 2,
+            "occupancy was not sampled once per submitted frame"
+        );
+        assert_eq!(
+            counts.leased_slots_in_flight, 3,
+            "inflight occupancy after each submit is 1, 2"
+        );
+        assert_eq!(counts.leased_frames, 0, "a frame released before its front");
+        assert_eq!(
+            counts.leased_seal_members, 2,
+            "each single-group frame reports one member"
+        );
+        assert_eq!(counts.max_leased_seal_members, 1);
+        worker.client.lock().leased_test_release_held();
+        for (sequence, reply) in replies.into_iter().enumerate() {
+            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(
+                receipts[0].appended().version(),
+                fixture.batch(sequence as u64).version(),
+                "release order differs at frame {sequence}"
+            );
+        }
+        assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
+        drop(worker);
+        assert!(!failure.load(Ordering::Acquire));
+    }
+}
+
 /// S2 decouples submit from harvest: with K = 4 and only the front frame's
 /// completion held, the worker seals frames 2..4 while frame 1 is outstanding,
 /// and no frame is released until the front completes, because release is the
