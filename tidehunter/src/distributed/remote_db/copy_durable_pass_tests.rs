@@ -361,7 +361,9 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
     // first (a no-op when it is current).
     log.persist_live_root()
         .expect("the live root catches up before the pass");
-    let (entered, resume) = log.pause_next_persist();
+    // Park the persist that actually covers the copies: a root-only catch-up
+    // or a lease namespace sync that runs first must not take the pause.
+    let (entered, resume) = log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
     // The pass must reach the parked persist before its own wait ends. The
     // deferral then comes from that parked sync, not from a timeout that ran
@@ -863,7 +865,9 @@ fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
     // Catch it up first (a no-op when it is current).
     log.persist_live_root()
         .expect("the live root catches up before the pass");
-    let (entered, resume) = log.pause_next_persist();
+    // Park the persist that actually covers the copies: a root-only catch-up
+    // or a lease namespace sync that runs first must not take the pause.
+    let (entered, resume) = log.pause_persist_covering(synced.saturating_add(1));
     drop(log);
     let cancel = AtomicBool::new(false);
     let targeted_syncs_before = core.durable_cut_stats().targeted_syncs;

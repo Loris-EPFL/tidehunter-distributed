@@ -2337,37 +2337,41 @@ async fn full_preload_read_of_another_keys_value_is_wrong_value() {
     assert_eq!(outcomes, ["wrong_value"]);
 }
 
-/// Reads that stay fast through qualification and then exceed the request
-/// timeout turn measured arrivals into timeout outcomes, as a ladder step above
-/// the store's service rate does.
-struct SlowReadBackend {
+/// Reads that stay fast through qualification and then answer with the
+/// request timeout a ladder step above the store's service rate produces.
+///
+/// The timeout is reported by the backend, not produced by sleeping past
+/// `request_timeout_ms`: the runner classifies both as the timeout outcome, and
+/// a reported one cannot turn a qualification read into a host-scheduling
+/// failure when the test host is loaded.
+struct TimeoutReadBackend {
     inner: MemoryBackend,
-    slow_from_read: usize,
-    slow_until_read: usize,
-    delay: Duration,
+    timeout_from_read: usize,
+    timeout_until_read: usize,
     reads: AtomicUsize,
 }
 
-impl SlowReadBackend {
-    fn new(slow_from_read: usize, slow_until_read: usize, delay: Duration) -> Self {
+impl TimeoutReadBackend {
+    fn new(timeout_from_read: usize, timeout_until_read: usize) -> Self {
         Self {
             inner: MemoryBackend::new(false, false),
-            slow_from_read,
-            slow_until_read,
-            delay,
+            timeout_from_read,
+            timeout_until_read,
             reads: AtomicUsize::new(0),
         }
     }
 }
 
-impl KvBackend for SlowReadBackend {
+impl KvBackend for TimeoutReadBackend {
     fn info(&self) -> BackendInfo {
         self.inner.info()
     }
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
         let call = self.reads.fetch_add(1, Ordering::Relaxed);
-        if call >= self.slow_from_read && call < self.slow_until_read {
-            tokio::time::sleep(self.delay).await;
+        if call >= self.timeout_from_read && call < self.timeout_until_read {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "injected read timeout").into(),
+            );
         }
         self.inner.get(key).await
     }
@@ -2392,7 +2396,10 @@ fn capacity_step_config() -> RunConfig {
     config.phases.measurement_operations = 2;
     config.execution.concurrency = 1;
     config.execution.queue_capacity = 1;
-    config.execution.request_timeout_ms = 5;
+    // The fixture injects the timeout outcome in the backend. The request
+    // timeout stays generous so scheduling delay on a loaded host cannot
+    // classify an instant qualification or measurement read as a timeout.
+    config.execution.request_timeout_ms = 1000;
     config.workload.capacity_step = Some(crate::config::CapacityStep {
         operation: crate::config::CapacityOperation::Read,
     });
@@ -2404,7 +2411,7 @@ async fn capacity_step_timeouts_are_admitted_as_an_unsustained_result() {
     let guard = result_directory("capacity-step-unsustained");
     let output = guard.path().join("result");
     let result = run(
-        SlowReadBackend::new(2, 4, Duration::from_millis(30)),
+        TimeoutReadBackend::new(2, 4),
         capacity_step_config(),
         &output,
         prometheus::Registry::new(),
@@ -2477,7 +2484,7 @@ async fn non_ladder_cell_keeps_the_strict_timeout_rule() {
     let mut config = capacity_step_config();
     config.workload.capacity_step = None;
     let result = run(
-        SlowReadBackend::new(2, 4, Duration::from_millis(30)),
+        TimeoutReadBackend::new(2, 4),
         config,
         &output,
         prometheus::Registry::new(),
@@ -2585,10 +2592,6 @@ async fn measurement_seconds_bounds_a_closed_loop_phase_by_wall_time() {
         "the phase must run to its duration bound, ran {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(15),
-        "a one-second window must not overrun its bound, ran {elapsed:?}"
-    );
-    assert!(
         (10..1_000_000).contains(&measured),
         "the window must bound the offered calls below the ceiling, offered {measured}"
     );
@@ -2611,6 +2614,13 @@ async fn measurement_seconds_bounds_a_closed_loop_phase_by_wall_time() {
     assert!(
         exposure >= 1_000_000_000,
         "the offered window must cover the one-second bound, got {exposure} ns"
+    );
+    // Bound the window itself, not the whole run: qualification, preload and
+    // post-qualification are outside the phase, and their wall time on a loaded
+    // host says nothing about whether the one-second window overran.
+    assert!(
+        exposure < 15_000_000_000,
+        "a one-second window must not overrun its bound, exposure {exposure} ns"
     );
 }
 

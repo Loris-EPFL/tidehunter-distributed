@@ -461,6 +461,42 @@ impl ClientWorker {
                                 let owner = policy.storage.partition;
                                 let room = completion.publication_room(owner);
                                 if room == 0 {
+                                    // The reservations that make room zero
+                                    // belong to frames whose receipts this turn
+                                    // harvested. Publishing them here, before
+                                    // the park, is what lets the actor's next
+                                    // pass free the room; skipping the release
+                                    // on this `continue` would hold the last
+                                    // reserved slot in `permits` with no
+                                    // message to consume it, and the seal gate
+                                    // would wait for room the release itself
+                                    // returns. The fast path keeps its order
+                                    // (submit the next frame, then publish);
+                                    // this path cannot submit, so it publishes
+                                    // first.
+                                    if let Err(error) = release_leased_replies(
+                                        &mut released,
+                                        client.take_released_members(),
+                                        &mut permits,
+                                        &write_timeline,
+                                    ) {
+                                        record_first_failure(
+                                            &first_failure,
+                                            Some(partition),
+                                            first_unresolved_leased(&client, None),
+                                            "leased_release_order",
+                                            &error,
+                                        );
+                                        client.record_live_write_error();
+                                        failure.store(true, std::sync::atomic::Ordering::Release);
+                                        break 'worker;
+                                    }
+                                    #[cfg(test)]
+                                    if permits.len() != client.leased_flights_in_flight() {
+                                        worker_accounting
+                                            .room_gate_stale_permits
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     drop(client);
                                     thread::park_timeout(Duration::from_micros(200));
                                     continue;

@@ -357,7 +357,12 @@ pub(super) fn run(
             }
             #[cfg(test)]
             state.idle_wait_enters.enter(lane.index);
-            if !inbox.wait_one(IDLE_GRANT_RELEASE) && !lane.scheduling.has_inline() {
+            #[cfg(test)]
+            state.idle_wait_enters.park(lane.index);
+            let woken = inbox.wait_one(IDLE_GRANT_RELEASE);
+            #[cfg(test)]
+            state.idle_wait_enters.unpark(lane.index);
+            if !woken && !lane.scheduling.has_inline() {
                 // Release: publish the hold before the cache is taken, so a
                 // caller of this owner declines the inline route on this lane
                 // instead of queueing behind the grant close.
