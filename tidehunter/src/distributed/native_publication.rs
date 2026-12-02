@@ -35,8 +35,8 @@ pub(crate) struct UnboundNativePublicationRouting<'a> {
 }
 
 /// One point member's routing: its keyspace, its native reduced key, and the
-/// CRC-32 of its entry payload computed once at encode time (never under the
-/// publisher lock).
+/// CRC-32 of its entry payload computed once at encode time (never while the
+/// publication actor inserts it).
 struct MemberRoute {
     keyspace: KeySpace,
     reduced_key: Bytes,
@@ -114,7 +114,8 @@ impl<'a> UnboundNativePublicationRouting<'a> {
             }
         }
         // One CRC pass per member runs here, in the caller's encode phase, so
-        // `publish` does no O(value bytes) work under the publisher mutex.
+        // `publish` does no O(value bytes) work while the publication actor
+        // runs it.
         for (index, route) in self.routes.iter_mut().enumerate() {
             let reference = batch
                 .record_reference(batch_address_of(batch), index)

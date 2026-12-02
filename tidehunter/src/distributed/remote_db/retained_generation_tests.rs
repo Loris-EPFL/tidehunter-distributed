@@ -262,13 +262,14 @@ pub(super) fn durable_end(db: &Db, generation: u64) -> u64 {
     let partition = partition(db);
     db.remote_for_test()
         .write_core()
-        .publisher
-        .lock()
-        .checkpoint_state()
-        .positions
-        .get(&(partition, generation))
-        .unwrap_or_else(|| panic!("no position for generation {generation}"))
-        .durable_end
+        .with_publisher(move |state| {
+            state
+                .positions
+                .get(&(partition, generation))
+                .unwrap_or_else(|| panic!("no position for generation {generation}"))
+                .durable_end
+        })
+        .unwrap()
 }
 
 /// The verdict trim asks for, from the same inputs `coordinator_eligible` uses.
@@ -281,15 +282,16 @@ fn unused(db: &Db, generation: u64) -> bool {
         .iter()
         .map(|endpoint| endpoint.partition)
         .collect();
-    let mut publisher = core.publisher.lock();
-    let state = publisher.checkpoint_state();
-    generation_unused(
-        state.positions,
-        state.callback_starts,
-        &fronts,
-        generation,
-        &partitions,
-    )
+    core.with_publisher(move |state| {
+        generation_unused(
+            &state.positions,
+            &state.callback_starts,
+            &fronts,
+            generation,
+            &partitions,
+        )
+    })
+    .unwrap()
 }
 
 /// Certifies the writes and stores one region; prints the rows, the cut and the
@@ -556,13 +558,15 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
 fn retained_generations(db: &Db) -> Vec<u64> {
     db.remote_for_test()
         .write_core()
-        .publisher
-        .lock()
-        .manifest
-        .generations
-        .iter()
-        .map(|entry| entry.generation)
-        .collect()
+        .with_publisher(|state| {
+            state
+                .manifest
+                .generations
+                .iter()
+                .map(|entry| entry.generation)
+                .collect()
+        })
+        .unwrap()
 }
 
 /// Prints every input of the trim decision for `generation`: coordinator
@@ -571,20 +575,20 @@ fn trim_inputs(db: &Db, fixture: &Fixture, generation: u64, label: &str) {
     let partition = partition(db);
     let verdict = unused(db, generation);
     let stored_row = row(&stored_fronts(db), generation);
+    let label_for_state = label.to_owned();
     let core = db.remote_for_test().write_core();
-    {
-        let mut publisher = core.publisher.lock();
-        let state = publisher.checkpoint_state();
+    core.with_publisher(move |state| {
         let position = state
             .positions
             .get(&(partition, generation))
             .map(|position| (position.complete, position.durable_end));
         let start = state.callback_starts.get(&(partition, generation)).copied();
         eprintln!(
-            "{label}: generation {generation}: (complete, durable_end) {position:?} adopted start \
-             {start:?} stored row {stored_row:?} unused {verdict}"
+            "{label_for_state}: generation {generation}: (complete, durable_end) {position:?} \
+             adopted start {start:?} stored row {stored_row:?} unused {verdict}"
         );
-    }
+    })
+    .unwrap();
     let directory = fixture
         .owner_database_root(0)
         .join(format!("epoch_{generation:016x}"));
@@ -863,12 +867,8 @@ fn a_sealed_stream_ending_mid_file_gets_its_callback_start_adopted() {
     let adopted = || {
         db.remote_for_test()
             .write_core()
-            .publisher
-            .lock()
-            .checkpoint_state()
-            .callback_starts
-            .get(&(partition, first))
-            .copied()
+            .with_publisher(move |state| state.callback_starts.get(&(partition, first)).copied())
+            .unwrap()
     };
     let expected = end.next_multiple_of(FILE);
     // A pass whose target is a budget cut (the per-owner percentage) rounds DOWN

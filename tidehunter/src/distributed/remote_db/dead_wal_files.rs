@@ -41,7 +41,6 @@ use super::file_inventory::{
 };
 use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
-use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
 use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::BTreeMap;
@@ -94,7 +93,7 @@ struct Snapshot {
 pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     core: &WriteCore,
 ) -> Result<(), LocalDbError> {
-    let snapshot = take_snapshot(core);
+    let snapshot = take_snapshot(core)?;
     let tls_config = core
         .config
         .tls
@@ -161,7 +160,7 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     Ok(())
 }
 
-fn take_snapshot(core: &WriteCore) -> Snapshot {
+fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
     // Two guards of the deleted Exact design are replaced, not lost:
     // `install_seq`/the installed-cut bound existed to freeze one image while
     // walking its references, and `referenced_files` existed because a file
@@ -171,8 +170,9 @@ fn take_snapshot(core: &WriteCore) -> Snapshot {
     // guarantees every live value in a reclaimed file was copied first. Reads
     // hold their cut latches (I6), which clamps the frontier they need.
     let (starts, durable_end, retained) = {
-        let mut publisher = core.publisher_lock(PublisherLockClass::Checkpoint);
-        let state = publisher.checkpoint_state();
+        // One consistent view from the actor: `published_next` names a prefix
+        // every position below covers, and no lock is held across the store.
+        let state = core.capture_publisher()?;
         let mut starts = BTreeMap::new();
         let mut durable_end = BTreeMap::new();
         let retained = state.retained_epochs.clone();
@@ -269,12 +269,12 @@ fn take_snapshot(core: &WriteCore) -> Snapshot {
              region this process stored; missing (partition, generation): {missing:?}"
         );
     }
-    Snapshot {
+    Ok(Snapshot {
         watermark,
         durable_end,
         persisted_cut_next,
         retained,
-    }
+    })
 }
 
 /// Serving stream: retire durably sealed whole files at or below the

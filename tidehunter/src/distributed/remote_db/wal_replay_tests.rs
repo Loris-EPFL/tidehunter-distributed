@@ -54,7 +54,7 @@ fn wal_replay_retry_older_than_window_is_written_again_and_newest_wins() {
     db.flush_index().unwrap();
     assert!(!db.core.path.join("receipt-history-v2").exists());
     assert_eq!(
-        db.core.publisher.lock().recent.len(),
+        db.core.with_publisher(|state| state.recent.len()).unwrap(),
         WAL_REPLAY_WINDOW_BATCHES
     );
     // `original` left the window above, so this retry is written again and its
@@ -172,7 +172,10 @@ fn wal_replay_reopen_fails_when_owner_wal_ends_below_checkpoint_position() {
     db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
         .unwrap();
     db.flush_index().unwrap();
-    let position = db.core.publisher.lock().positions[&(0, 1)].clone();
+    let position = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].clone())
+        .unwrap();
     assert!(position.durable_end > 0);
     fail_stop_without_checkpoint(db);
     fixture.stop_owners();
@@ -203,7 +206,10 @@ fn wal_replay_reopen_fails_when_owner_wal_is_short_below_its_durable_end() {
     db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
         .unwrap();
     db.flush_index().unwrap();
-    let position = db.core.publisher.lock().positions[&(0, 1)].clone();
+    let position = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].clone())
+        .unwrap();
     let end = position.durable_end;
     assert!(end > 1, "the durable end must cover the batch");
     fail_stop_without_checkpoint(db);
@@ -235,7 +241,10 @@ fn empty_unallocated_successor_wal_file_reopens() {
     db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
         .unwrap();
     db.flush_index().unwrap();
-    let position = db.core.publisher.lock().positions[&(0, 1)].clone();
+    let position = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].clone())
+        .unwrap();
     assert!(position.durable_end > 0);
     fail_stop_without_checkpoint(db);
     fixture.stop_owners();
@@ -288,7 +297,10 @@ fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position
     // checked against.
     db.core.flush_durable().unwrap();
     db.flush_index().unwrap();
-    let position = db.core.publisher.lock().positions[&(0, 1)].clone();
+    let position = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].clone())
+        .unwrap();
     assert!(position.durable_end > 0);
     fail_stop_without_checkpoint(db);
     fixture.stop_owners();

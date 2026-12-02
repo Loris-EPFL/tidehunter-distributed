@@ -40,35 +40,38 @@ fn a_receipt_the_window_pushed_out_reapplies() {
     // generation advanced and `wait_retry` cannot answer from the slot.
     assert_eq!(core.sequencer.generation(0), Some(2));
     {
-        let mut publisher = core.publisher.lock();
-        assert!(
-            publisher.recent.get(&published).is_some(),
-            "the receipt must be live before the pushes",
-        );
         let database = fixture.config.storage.database;
-        for sequence in 0..WAL_REPLAY_WINDOW_BATCHES as u64 {
-            // The fixture's operation ids only ever set bytes 0..8, so a marker in
-            // the last byte keeps every synthetic id distinct from a real one: a
-            // collision would replace the published entry in place instead of
-            // pushing it out.
-            let mut operation = [0xA5u8; 16];
-            operation[..8].copy_from_slice(&sequence.to_be_bytes());
-            publisher.recent.push(RecentReceipt {
-                id: BatchId {
-                    database,
-                    operation,
-                },
-                version: BatchVersion {
-                    epoch: core.epoch,
-                    sequence: sequence + 100,
-                },
-                digest: PayloadDigest([1; 32]),
-            });
-        }
-        assert!(
-            publisher.recent.get(&published).is_none(),
-            "the window must have pushed the published receipt out",
-        );
+        let epoch = core.epoch;
+        core.with_publisher(move |publisher| {
+            assert!(
+                publisher.recent.get(&published).is_some(),
+                "the receipt must be live before the pushes",
+            );
+            for sequence in 0..WAL_REPLAY_WINDOW_BATCHES as u64 {
+                // The fixture's operation ids only ever set bytes 0..8, so a marker in
+                // the last byte keeps every synthetic id distinct from a real one: a
+                // collision would replace the published entry in place instead of
+                // pushing it out.
+                let mut operation = [0xA5u8; 16];
+                operation[..8].copy_from_slice(&sequence.to_be_bytes());
+                publisher.recent.push(RecentReceipt {
+                    id: BatchId {
+                        database,
+                        operation,
+                    },
+                    version: BatchVersion {
+                        epoch,
+                        sequence: sequence + 100,
+                    },
+                    digest: PayloadDigest([1; 32]),
+                });
+            }
+            assert!(
+                publisher.recent.get(&published).is_none(),
+                "the window must have pushed the published receipt out",
+            );
+        })
+        .unwrap();
     }
     assert_eq!(
         core.wait_retry(published, version(&core, 0), Instant::now() + WAIT)

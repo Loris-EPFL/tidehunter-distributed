@@ -11,7 +11,6 @@ use super::super::native_publication::member_positions;
 #[allow(clippy::wildcard_imports)]
 // Private implementation shares its parent's internal types.
 use super::*;
-use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::lock_metrics::ProbedMutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -692,11 +691,11 @@ impl ConcurrentRemoteDatabase {
         &self,
     ) -> Result<Option<crate::distributed::types::MutationVersion>, LocalDbError> {
         self.ensure_healthy()?;
-        Ok(self
-            .database
-            .core
-            .publisher_lock(PublisherLockClass::Other)
-            .latest)
+        self.database.core.publisher.request(|reply| {
+            crate::distributed::remote_db::write_core::publisher_actor::ControlMsg::Frontier {
+                reply,
+            }
+        })
     }
 
     pub fn live_nvmeof_stats(&self) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {
@@ -1218,14 +1217,14 @@ impl ConcurrentRemoteDatabase {
     /// Bounded metrics snapshot; lock contention makes the whole snapshot unavailable.
     pub fn try_visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) -> Option<()> {
         // Copy each domain separately; metrics must not introduce a reverse
-        // stats/Admission→publisher lock order.
-        let stored = *self.database.core.stats.try_lock()?;
+        // stats/Admission→slot lock order.
+        let stored = self.database.core.stats.write();
+        let mut pipeline = self.database.core.stats.pipeline();
         let (requests, bytes) = {
             let budget = self.admission.budget.try_lock()?;
             (budget.peak_requests, budget.peak_bytes)
         };
         let profile = *self.write_profile.try_lock()?;
-        let mut pipeline = stored.pipeline;
         pipeline.concurrent_pending_peak = requests;
         pipeline.concurrent_queue_bytes_peak = bytes;
         pipeline.concurrent_queued_peak = requests;
@@ -1237,12 +1236,7 @@ impl ConcurrentRemoteDatabase {
             .map(|worker| worker.accounting.formed.load(Ordering::Relaxed))
             .sum();
         let snapshot = WriteMetricsSnapshot {
-            authority: AuthorityWriteStats {
-                storage_wait_ns: stored.database.storage_wait_ns,
-                publication_ns: stored.database.publication_ns,
-                dispatch_ns: stored.database.dispatch_ns,
-                ..stored.write
-            },
+            authority: stored,
             pipeline,
             read_cache: self.cache.stats(),
             write_profile: profile,
@@ -1258,7 +1252,7 @@ impl ConcurrentRemoteDatabase {
     }
     pub fn try_stats(&self) -> Option<LocalDbStats> {
         let core = &self.database.core;
-        let mut stats = core.stats.try_lock()?.database;
+        let mut stats = core.stats.database();
         // Relaxed diagnostic counters; see WriteCore::database_stats.
         stats.read_resolve_ns += core.read_resolve_ns.load(Ordering::Relaxed)
             + self.read_resolve_ns.load(Ordering::Relaxed);

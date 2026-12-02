@@ -10,10 +10,9 @@
 //! (`RelocationReport` gate); a crash before this write repeats the pass and
 //! never retires a file the start does not cover.
 
-use super::relocation::merge_callback_starts;
 use super::write_core::core::WriteCore;
+use super::write_core::publisher_actor::ControlMsg;
 use super::{CallbackStart, CoordinatorIoCategory, LocalDbError, persist_manifest};
-use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use std::collections::BTreeMap;
 
 impl WriteCore {
@@ -25,8 +24,9 @@ impl WriteCore {
     /// that run while the database serves (this and retirement) are serialised by
     /// `retirement`; `fencing_generations::{commit_trim, finish_trim}` also write
     /// the manifest without it, but only in offline maintenance at open, before
-    /// any relocation pass exists. The publisher lock is never held across the
-    /// write.
+    /// any relocation pass exists. The publication state is never held across
+    /// the write: the manifest is computed on the actor, persisted here, and
+    /// installed only after the store succeeded.
     ///
     /// # Errors
     /// A proposal naming no retained stream or an unaligned offset, or the
@@ -36,31 +36,28 @@ impl WriteCore {
         proposed: &BTreeMap<(u32, u64), u64>,
     ) -> Result<(), LocalDbError> {
         let _writer = self.retirement.lock();
-        let (manifest, merged) = {
-            let publisher = self.publisher_lock(PublisherLockClass::Other);
-            let merged = merge_callback_starts(
-                &publisher.callback_starts,
-                proposed,
-                &publisher.retained_epochs,
-                &self.partition_indexes,
-                self.config.storage.wal_file_bytes,
-            )?;
-            if merged == publisher.callback_starts {
-                return Ok(());
-            }
-            let mut manifest = publisher.manifest.clone();
-            manifest.callback_starts = to_manifest(&merged);
-            (manifest, merged)
+        let prepared = self
+            .publisher
+            .request(|reply| ControlMsg::PrepareCallbackStarts {
+                proposed: proposed.clone(),
+                reply,
+            })??;
+        // Three-step rule: the manifest is computed on the actor, persisted
+        // here with no lock held, and installed only after the store succeeded.
+        let Some((manifest, merged)) = prepared else {
+            return Ok(());
         };
         persist_manifest(&self.path, &manifest, CoordinatorIoCategory::ManifestAdopt)?;
-        let mut publisher = self.publisher_lock(PublisherLockClass::Other);
-        publisher.manifest.callback_starts = manifest.callback_starts;
-        publisher.callback_starts = merged;
-        Ok(())
+        self.publisher
+            .request(|reply| ControlMsg::InstallCallbackStarts {
+                merged,
+                manifest: Box::new(manifest),
+                reply,
+            })?
     }
 }
 
-fn to_manifest(starts: &BTreeMap<(u32, u64), u64>) -> Vec<CallbackStart> {
+pub(super) fn to_manifest(starts: &BTreeMap<(u32, u64), u64>) -> Vec<CallbackStart> {
     starts
         .iter()
         .map(|(&(partition, fencing_generation), &from)| CallbackStart {

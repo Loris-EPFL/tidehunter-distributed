@@ -58,7 +58,6 @@ use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::nvmeof::live_metrics::PublisherLockClass;
 use crate::distributed::storage::RelocationBatch;
 use crate::wal::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
@@ -826,16 +825,17 @@ impl ConcurrentRemoteDatabase {
         Ok(copied)
     }
 
-    /// `Q` and the retained streams' scan intervals, frozen together under the
-    /// publisher lock.
+    /// `Q` and the retained streams' scan intervals, frozen together in one
+    /// publication-actor capture.
     fn freeze_relocation_scan(
         &self,
     ) -> Result<(Option<BatchVersion>, Vec<StreamScan>), LocalDbError> {
         let core = self.write_core();
         let q = core.table.last_processed();
-        let mut publisher = core.publisher_lock(PublisherLockClass::Checkpoint);
-        let published_next = publisher.published_next;
-        let state = publisher.checkpoint_state();
+        // One consistent view from the actor: `published_next` and the scan
+        // intervals are captured together, and no lock is held across the pass.
+        let state = core.capture_publisher()?;
+        let published_next = state.published_next;
         // Cuts are exclusive (`below(cut) = version < cut`) and `published_next`
         // is the next sequence to publish, so `q == published_next` names only
         // published batches: it is the normal idle state (everything published
