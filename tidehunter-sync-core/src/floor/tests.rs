@@ -97,7 +97,7 @@ fn every_registered_waiter_is_woken_across_many_crossings() {
             loop {
                 match floor.wait_until(target, deadline, || false).0 {
                     FloorWait::Covered => return Ok(()),
-                    FloorWait::Woken => continue,
+                    FloorWait::Woken => {}
                     FloorWait::TimedOut => {
                         return Err(format!(
                             "waiter {index} timed out at {} waiting for {target}",

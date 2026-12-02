@@ -16,6 +16,10 @@ shuttle = { version = "=0.9.10", optional = true }
 default = []
 # Swaps the std atomics for shuttle's measured types and compiles the models.
 shuttle = ["dep:shuttle"]
+# Compiles the floor's observation counters outside this crate's own tests.
+# `tidehunter` enables it from its `[dev-dependencies]` entry only, so the
+# release build never writes a counter (the counters are inert in tests too).
+observation = []
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
