@@ -237,6 +237,84 @@ fn inline_reads_per_lane_default_to_eight_and_validate_bounds() {
 }
 
 #[test]
+fn leased_seal_policy_defaults_parse_and_validate() {
+    let fixture = Fixture::new();
+    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
+    let object = serialized.as_object_mut().unwrap();
+    for key in [
+        "target_inflight",
+        "max_wait_us",
+        "leased_min_batches_per_frame",
+    ] {
+        assert!(
+            object.remove(key).is_none(),
+            "a default config must not serialize {key}"
+        );
+    }
+    let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(
+        config.leased_seal_policy(),
+        LeasedSealPolicy::default(),
+        "absent keys keep the §5.5 policy"
+    );
+    assert_eq!(
+        config.leased_seal_policy().target_inflight,
+        None,
+        "absent target_inflight applies only the transport window"
+    );
+    assert_eq!(config.leased_seal_policy().max_wait_us, 0);
+    assert_eq!(config.leased_seal_policy().min_batches_per_frame, 2.0);
+    config.validate().unwrap();
+
+    // A configured target must fit the window and the resume retention.
+    config.target_inflight = Some(1);
+    config.max_wait_us = 10;
+    config.leased_min_batches_per_frame = 0.0;
+    config.validate().unwrap();
+    let bound = config.leased_in_flight_bound();
+    for target in [0, bound + 1] {
+        config.target_inflight = Some(target);
+        let error = config
+            .validate()
+            .expect_err("an out-of-range target must refuse the open")
+            .to_string();
+        assert!(error.contains("target_inflight"), "{error}");
+    }
+    config.target_inflight = None;
+    config.max_wait_us = 1_000_001;
+    let error = config
+        .validate()
+        .expect_err("a deadline above one second must refuse the open")
+        .to_string();
+    assert!(error.contains("max_wait_us"), "{error}");
+    config.max_wait_us = 0;
+    for p_min in [-1.0, 1024.5, f64::NAN] {
+        config.leased_min_batches_per_frame = p_min;
+        let error = config
+            .validate()
+            .expect_err("an out-of-range p_min must refuse the open")
+            .to_string();
+        assert!(error.contains("leased_min_batches_per_frame"), "{error}");
+    }
+
+    // Two largest frames fit the two-window resume budget; three do not.
+    config.leased_min_batches_per_frame = 2.0;
+    config.storage.batch_limits.max_encoded_bytes = 8 * 1024;
+    config.storage.group_limits.max_encoded_bytes = 64 * 1024;
+    config.storage.fragment_bytes = 128 * 1024;
+    config.storage.wal_file_bytes = 256 * 1024;
+    config.live_nvme.max_inflight_bytes = 80 * 1024;
+    config.target_inflight = Some(2);
+    config.validate().unwrap();
+    config.target_inflight = Some(3);
+    let error = config
+        .validate()
+        .expect_err("three largest frames must not fit the retention budget")
+        .to_string();
+    assert!(error.contains("resume retention budget"), "{error}");
+}
+
+#[test]
 fn owner_connection_budget_covers_the_automatic_lane_cap() {
     let auto = RemoteDatabaseConfig::generated_owner_connection_limit(None).unwrap();
     assert_eq!(

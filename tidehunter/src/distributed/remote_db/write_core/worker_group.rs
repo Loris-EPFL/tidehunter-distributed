@@ -1,5 +1,6 @@
 use super::super::{
-    AppendByteBudget, Client, LocalDbError, PartitionConfig, ReferenceDirectory, WorkerItem,
+    AppendByteBudget, Client, LeasedSealPolicy, LocalDbError, PartitionConfig, ReferenceDirectory,
+    WorkerItem,
 };
 use super::completion::{AppendCompletion, DrainStop, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
@@ -15,6 +16,8 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
     /// `RemoteDatabaseConfig::leased_submit_redrain`; only leased live writes
     /// have the pre-submit re-drain.
     pub leased_submit_redrain: bool,
+    /// Adaptive seal policy of the leased write path (S6).
+    pub seal: LeasedSealPolicy,
 }
 
 impl WorkerPolicy {
@@ -23,6 +26,7 @@ impl WorkerPolicy {
         max_pending_batches: usize,
         append_occupancy: usize,
         leased_submit_redrain: bool,
+        seal: LeasedSealPolicy,
     ) -> Result<Self, LocalDbError> {
         let largest_charge = storage
             .group_limits
@@ -41,6 +45,7 @@ impl WorkerPolicy {
             append_occupancy,
             append_bytes,
             leased_submit_redrain,
+            seal,
         })
     }
 }
