@@ -32,8 +32,7 @@ use self::admission::ReserveRefusal;
 mod live_inline;
 mod live_lane;
 mod read_trace;
-mod slots;
-use slots::{FingerprintTable, SlotCredit};
+use tidehunter_sync_core::slots::{FingerprintTable, PROBES, SlotCredit};
 
 /// One member's admission facts, computed once per request or batch: pending
 /// bytes to charge.
@@ -248,7 +247,7 @@ impl FlightRegistry {
         let slot_count = self.credit.slots();
         let start = self.index.window_start(fingerprint);
         let preferred =
-            (0..slots::PROBES.min(slot_count)).map(move |offset| (start + offset) % slot_count);
+            (0..PROBES.min(slot_count)).map(move |offset| (start + offset) % slot_count);
         let outcome = self
             .credit
             .claim(preferred, |local| ready[self.base + local].is_ready());
