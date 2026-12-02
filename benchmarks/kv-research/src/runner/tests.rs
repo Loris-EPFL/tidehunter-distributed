@@ -3828,6 +3828,8 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "control_adoption_wait_ns",
         "wait_readable_ns",
         "wait_readable_samples",
+        "native_fence_reresolves",
+        "native_ack_waits_avoided",
         // Always-on lock evidence: every class is a required delta field.
         // It is present in a boundary snapshot of this binary in every run.
         "lock_lane_driver_acquisitions",
@@ -3960,6 +3962,8 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "control_adoption_wait_ns",
         "wait_readable_ns",
         "wait_readable_samples",
+        "native_fence_reresolves",
+        "native_ack_waits_avoided",
         // Always-on lock evidence: every class is a required delta field.
         // It is present in a boundary snapshot of this binary in every run.
         "lock_lane_driver_acquisitions",

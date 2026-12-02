@@ -19,8 +19,13 @@ fn settle(core: &WriteCore) {
 /// released late sees both rows.
 #[test]
 fn the_watermark_is_a_published_prefix_never_a_resolved_set() {
+    // The watermark itself is mode independent; the live read below stops at
+    // it only under the global-prefix contract, so this pins that mode. The
+    // native live cut is covered in `visibility.rs`.
     let fixture = Fixture::new();
-    let mut db = fixture.open();
+    let mut config = fixture.config.clone();
+    config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
+    let mut db = fixture.try_open_with(config).unwrap();
     let core = Arc::clone(&db.core);
     // Owner 0's first write pauses before its receipts are handed to the actor:
     // the batch is durable at its owner and unpublished here.

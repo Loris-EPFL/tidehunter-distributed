@@ -44,6 +44,7 @@ fn case(seed: u64, owners: usize, hot: bool, profile: usize) -> Case {
     Case {
         concurrent: true,
         gate_waves: 1 + (seed as usize & 1),
+        visibility: super::model_visibility(),
         ..Case::new(seed, owners, hot, leased::profile(profile))
     }
 }

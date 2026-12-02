@@ -12,8 +12,11 @@ use crate::distributed::write_timeline::{WriteTimelineExport, WriteTimelineStage
 /// frame's slot comes only from harvesting the previous one. That is what makes
 /// "submitted before published" observable instead of free.
 fn single_flight_fixture() -> Fixture {
+    // The global-prefix contract: the later caller returns only after the
+    // earlier batch publishes. The native counterpart is in `visibility.rs`.
     Fixture::new_with_config(128, shape(), 2, |config| {
         config.live_nvme.leased_write_window = Some(1);
+        config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
     })
 }
 

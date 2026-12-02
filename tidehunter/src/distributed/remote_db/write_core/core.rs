@@ -418,6 +418,11 @@ impl WriteCore {
             .live_metrics
             .as_ref()
             .and_then(|metrics| metrics.register().ok());
+        // The live-read fence is on the read path of the table, which exists
+        // before these counters; attach them once, before the first write.
+        if let Some(counters) = &publication_counters {
+            open.table.attach_publication_counters(Arc::clone(counters));
+        }
         // The state moves into the actor thread as soon as the core exists.
         let publisher_state = open.publisher;
         let publisher = PublisherHandle::new(
@@ -778,6 +783,23 @@ impl WriteCore {
     ) -> Result<crate::distributed::types::BatchVersion, LocalDbError> {
         if version.epoch != self.epoch {
             return Ok(version);
+        }
+        if self.config.visibility.is_native() {
+            // `native` visibility: the slot outcome is installed by
+            // `finalize_published`, after the batch's index insert, so the
+            // caller's own batch is already readable and no floor wait belongs
+            // on the acknowledgement. A live read resolves at the unbounded
+            // all-epoch cut behind the batch fence, so an earlier
+            // unresolved batch on another owner delays nobody. The drain, a
+            // held checkpoint, the durable cut and recovery still wait for the
+            // global floor.
+            if let Some(counters) = &self.publication_counters {
+                counters.record_native_ack_wait_avoided();
+            }
+            return self
+                .ensure_healthy()
+                .map(|()| version)
+                .map_err(|error| LocalDbError::unknown(version, error));
         }
         #[cfg(test)]
         if !self.floor.covers(version.sequence + 1) {

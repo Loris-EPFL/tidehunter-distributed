@@ -217,6 +217,7 @@ pub fn prepare_external_case(
         resume_transient_writes: true,
         durable_cut: Default::default(),
         recovery: Default::default(),
+        visibility: Default::default(),
         index: Default::default(),
     };
     fs::write(

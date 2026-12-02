@@ -223,7 +223,10 @@ fn sparse_view_excludes_exactly_unpublished_and_floor_passes_resolved() {
         key: key.to_be_bytes().to_vec().into(),
         value: vec![value; 32].into(),
     };
-    let fixture = Fixture::new();
+    // The published-prefix view: this pins the sparse-cut exclusion. The native
+    // live cut admits the independent batch past the unresolved floor and is
+    // covered in `scenario_tests/visibility.rs`.
+    let fixture = Fixture::new().global_prefix();
     let mut database = fixture.open();
     let core = Arc::clone(&database.core);
     let version = |sequence| BatchVersion {
@@ -344,7 +347,10 @@ fn publication_actor_evidence_is_recorded_on_the_publishing_pass() {
     use crate::distributed::codec::Mutation;
     use crate::key_shape::KeySpace;
 
-    let fixture = Fixture::new();
+    // The floor-wait evidence exists only in `global_prefix` visibility: the
+    // native acknowledgement skips the floor and records
+    // `native_ack_waits_avoided` instead (see `scenario_tests/visibility.rs`).
+    let fixture = Fixture::new().global_prefix();
     let database = fixture.open();
     let core = Arc::clone(&database.core);
     let before = database
@@ -440,11 +446,17 @@ fn readable_wait_split_charges_the_earlier_prefix() {
 
     // Only the writes below are eligible for the readable split: the stage
     // budget is armed at open.
+    // The split times the acknowledgment's prefix wait, which exists only in
+    // `global_prefix` visibility: `native` acknowledges on the batch's own
+    // outcome and records `native_ack_waits_avoided` instead.
     let fixture = Fixture::new_with_config(
         128,
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
-        |config| config.write_profile_limit = 4,
+        |config| {
+            config.write_profile_limit = 4;
+            config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
+        },
     );
     let database = fixture.open();
     let core = Arc::clone(&database.core);
