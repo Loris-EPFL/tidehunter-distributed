@@ -53,6 +53,12 @@ use tidehunter::minibytes::Bytes;
 const RESEARCH_BATCH_BYTES: usize = 3 * 1024 * 1024;
 pub(super) const RESEARCH_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const RESEARCH_WAL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// The paper's owner WAL geometry (1 GiB fragments, ten fragments per file).
+/// Leased live extents must be smaller than 1 GiB, so the fragment is the
+/// largest 4 KiB-aligned value below it, as the Sui runs use. The file stays
+/// ten fragments so the fragment/file ratio is the paper's.
+pub(super) const PAPER_FRAGMENT_BYTES: u64 = 1024 * 1024 * 1024 - 4096;
+pub(super) const PAPER_WAL_FILE_BYTES: u64 = 10 * PAPER_FRAGMENT_BYTES;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,16 +67,22 @@ pub(super) enum OwnerWalGeometry {
     NativeDefault,
     Research,
     SuiHarness,
+    Paper,
 }
 
 impl OwnerWalGeometry {
     fn from_layout(fragment_bytes: u64, wal_file_bytes: u64) -> Option<Self> {
-        [Self::NativeDefault, Self::Research, Self::SuiHarness]
-            .into_iter()
-            .find(|geometry| {
-                geometry.fragment_bytes() == fragment_bytes
-                    && geometry.wal_file_bytes() == wal_file_bytes
-            })
+        [
+            Self::NativeDefault,
+            Self::Research,
+            Self::SuiHarness,
+            Self::Paper,
+        ]
+        .into_iter()
+        .find(|geometry| {
+            geometry.fragment_bytes() == fragment_bytes
+                && geometry.wal_file_bytes() == wal_file_bytes
+        })
     }
 
     const fn fragment_bytes(self) -> u64 {
@@ -78,6 +90,7 @@ impl OwnerWalGeometry {
             Self::NativeDefault => NATIVE_FRAGMENT_BYTES,
             Self::Research => RESEARCH_FRAGMENT_BYTES as u64,
             Self::SuiHarness => 16 * 1024 * 1024,
+            Self::Paper => PAPER_FRAGMENT_BYTES,
         }
     }
 
@@ -86,6 +99,7 @@ impl OwnerWalGeometry {
             Self::NativeDefault => NATIVE_WAL_FILE_BYTES,
             Self::Research => RESEARCH_WAL_FILE_BYTES,
             Self::SuiHarness => 256 * 1024 * 1024,
+            Self::Paper => PAPER_WAL_FILE_BYTES,
         }
     }
 }

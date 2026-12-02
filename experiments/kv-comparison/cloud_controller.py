@@ -4542,7 +4542,8 @@ class Controller:
         command([str(executable), "--prepare-external-case", directory / "prepare-input.json", "--output", prepared],
                 timeout=min(60, self.remaining()), env=environment(self.config))
         geometry = {"native_default": (134217728, 10737418240), "research": (4194304, 1073741824),
-                    "sui_harness": (16777216, 268435456)}.get(prep["owner_wal_geometry"])
+                    "sui_harness": (16777216, 268435456),
+                    "paper": (1073737728, 10737377280)}.get(prep["owner_wal_geometry"])
         if geometry is not None and "owner_wal_file_bytes" in prep:
             size = prep["owner_wal_file_bytes"]
             if type(size) is not int or size < 2 * geometry[0] or size > geometry[1] or size % geometry[0] or size % 4096:
