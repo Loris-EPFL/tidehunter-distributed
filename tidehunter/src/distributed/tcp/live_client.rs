@@ -646,15 +646,41 @@ enum FrameSeal<'a> {
     /// path, and its bytes must be identical to the original submission, so it
     /// re-encodes deterministically instead of asking the copy lanes.
     Retained(&'a crate::distributed::group::LiveFrame),
+    /// A packed page write: the exact page-range bytes to reproduce, including
+    /// the already-written prefix of its first page. The bytes are copied
+    /// verbatim, because a rewrite must not depend on the frame alone.
+    Packed(&'a [u8]),
     /// The fixed 4 KiB extent tail marker: zeros with the skip header. It has
     /// no member copies, so it is written directly on the ordering thread.
     Skip,
 }
 
-/// One submitted frame that the owner has not adopted yet, kept so a resume can
-/// rewrite it as identical bytes at its identical offset (W1). The group is
-/// retained instead of its encoded bytes: re-encoding is deterministic and
-/// costs no hot-path copy, and the owner's receipt digest proves the identity.
+/// What a resume re-sends for one retained write.
+enum RetainedBytes {
+    /// The block layout's frame: re-encoding is deterministic and costs no
+    /// hot-path copy, and the owner's receipt digest proves the identity.
+    Frame(crate::distributed::group::LiveFrame),
+    /// A packed page write: the exact bytes of the whole block range, including
+    /// the already-written prefix of its first page. A rewrite must reproduce
+    /// that prefix, so the frame alone is not enough.
+    Packed {
+        /// Page-aligned absolute start of `bytes`.
+        start: u64,
+        bytes: Vec<u8>,
+    },
+}
+
+impl RetainedBytes {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Frame(frame) => frame.len(),
+            Self::Packed { bytes, .. } => bytes.len(),
+        }
+    }
+}
+
+/// One submitted write that the owner has not adopted yet, kept so a resume can
+/// rewrite it as identical bytes at its identical offset (W1).
 struct RetainedFrame {
     /// The extent grant that owns these bytes; it names the binding a rewrite
     /// opens and keeps two extents' frames apart during a rollover.
@@ -664,7 +690,7 @@ struct RetainedFrame {
     /// The sync the original submission used, so a resent `synchronous` frame
     /// still implies the same barrier before its receipt is released.
     durable_at_completion: bool,
-    frame: crate::distributed::group::LiveFrame,
+    payload: RetainedBytes,
 }
 
 /// One frame a resume resent, as the test observes it: the grant it belongs to,
@@ -676,6 +702,127 @@ struct ResumeRewrite {
     start: u64,
     len: usize,
     id: u64,
+}
+
+/// The one page write in flight, design §17.2: a packed page is never written
+/// twice at the same time. One writer (the assembler) owns it.
+struct PackedPendingWrite {
+    /// Completion-queue identity of the page write.
+    id: u64,
+    /// Absolute end of the frame bytes that write covers.
+    through: u64,
+}
+
+/// Packed frame assembly and page rewrite state of one extent grant.
+///
+/// `buffer` starts at the page boundary `start` and holds every byte from
+/// there to `appended_end()`. A flush writes whole pages up to
+/// `page_ceil(appended_end())`; bytes below the locally appended frontier are
+/// reproduced identically, so a later rewrite of the same page cannot change an
+/// earlier frame (design §16.1). After a flush the buffer keeps only the last
+/// page's prefix, which is the only part a later write must reproduce.
+#[derive(Default)]
+struct PackedPages {
+    token: [u8; 16],
+    /// Page-aligned absolute start of `buffer`.
+    start: u64,
+    buffer: Vec<u8>,
+    /// Absolute end of the frame bytes appended so far.
+    appended_end: u64,
+    /// Absolute end of the bytes a completed page write covered.
+    written_end: u64,
+    pending: Option<PackedPendingWrite>,
+}
+
+impl PackedPages {
+    fn reset(&mut self, token: [u8; 16], start: u64) {
+        self.token = token;
+        self.start = start;
+        self.buffer.clear();
+        self.appended_end = start;
+        self.written_end = start;
+        self.pending = None;
+    }
+
+    /// Absolute offset at which the next frame starts.
+    fn appended_end(&self) -> u64 {
+        self.appended_end
+    }
+
+    /// Append one exact frame at `cursor`. The caller has already reserved
+    /// `cursor` in the extent, so the bytes here are exactly the bytes the
+    /// reservation names. The member bodies are placed by the copy lanes (or
+    /// inline when a lane did not return in time), exactly as the block layout
+    /// seals its frame; only the page prefix is the flush's own copy.
+    fn append(
+        &mut self,
+        cursor: u64,
+        frame: &crate::distributed::group::LiveFrame,
+        lanes: &mut leased_lanes::LeasedLanes,
+        assembly: &mut leased_lanes::FrameAssembly,
+    ) -> Result<(), super::TcpError> {
+        if self.buffer.is_empty() {
+            if !cursor.is_multiple_of(crate::distributed::group::packed::PACKED_PAGE_BYTES) {
+                return Err(super::TcpError::new(
+                    "packed page buffer starts off a page boundary",
+                ));
+            }
+            self.start = cursor;
+        }
+        if cursor != self.appended_end {
+            return Err(super::TcpError::new(
+                "packed append moved the write frontier",
+            ));
+        }
+        let at = self.buffer.len();
+        let end = at
+            .checked_add(frame.len())
+            .ok_or_else(|| super::TcpError::new("packed page buffer overflow"))?;
+        if self.buffer.len() < end {
+            self.buffer.resize(end, 0);
+        }
+        lanes.seal(frame, assembly, &mut self.buffer[at..end])?;
+        self.appended_end = cursor
+            .checked_add(frame.len() as u64)
+            .ok_or_else(|| super::TcpError::new("packed frame end overflow"))?;
+        Ok(())
+    }
+
+    /// Whether a flush can run now and at least one appended byte is unwritten.
+    fn can_flush(&self) -> bool {
+        self.pending.is_none() && self.appended_end > self.written_end
+    }
+
+    /// Drop everything below the last page boundary a completed flush covered.
+    /// Bytes above `through` are not yet written and stay in the buffer; only
+    /// the last covered page's prefix can be rewritten later.
+    fn trim_after_flush(&mut self, through: u64) {
+        let keep_from = crate::distributed::group::packed::page_floor(through);
+        if keep_from > self.start {
+            let drop = usize::try_from(keep_from - self.start).unwrap_or(usize::MAX);
+            let drop = drop.min(self.buffer.len());
+            self.buffer.drain(..drop);
+            self.start = keep_from;
+        }
+    }
+}
+
+/// Whether a slot's bytes have been handed to the device. A packed frame waits
+/// in its page buffer until the flush policy fires; its deadline has not
+/// started, so a wait must not probe it as a lost flight. Free function so the
+/// slot walk can borrow `packed` beside the writer's mutable queue borrow.
+fn slot_has_flight(
+    packing: crate::distributed::remote_db::FramePacking,
+    packed: &PackedPages,
+    slot: &Slot,
+) -> bool {
+    !packing.is_pack()
+        || slot.completed
+        || slot.end <= packed.written_end
+        || packed
+            .pending
+            .as_ref()
+            .is_some_and(|pending| slot.end <= pending.through)
 }
 
 /// The existing per-owner worker owns this state, with no additional lock.
@@ -739,6 +886,9 @@ pub(super) struct LeasedWriter {
     /// `LeasedSubmit::Deferred`, never into an unbounded queue.
     retained: std::collections::VecDeque<RetainedFrame>,
     retained_bytes: usize,
+    /// Packed frame assembly. Unused in the block layout, where `off` keeps the
+    /// writer byte-identical to the earlier implementation.
+    packed: PackedPages,
     /// A detached queue the reaper could not take. It is never dropped on the
     /// worker thread: `take_failed_writer` hands it to the shutdown drain.
     undrained: Option<LiveWriteQueue>,
@@ -1154,6 +1304,8 @@ impl super::Client {
 }
 
 #[cfg(test)]
+mod packed_tests;
+#[cfg(test)]
 mod tests;
 
 impl LeasedWriter {
@@ -1164,6 +1316,7 @@ impl LeasedWriter {
         receipt_config.inventory.epoch = leased.extent.segment.epoch;
         receipt_config.inventory.segment_generation = leased.extent.segment.generation;
         let start = leased.extent.start;
+        let token = leased.extent.token;
         let prefixes = std::mem::take(&mut self.prefix_buffers[0]);
         self.prefix_buffers.swap(0, 1);
         self.current = Some(Extent {
@@ -1195,6 +1348,7 @@ impl LeasedWriter {
             declared_through: start,
             prefixes,
         });
+        self.packed.reset(token, start);
     }
 
     fn recycle(&mut self, mut extent: Extent) {
@@ -1206,7 +1360,7 @@ impl LeasedWriter {
         self.retained.retain(|frame| {
             let keep = frame.token != token;
             if !keep {
-                dropped += frame.frame.len();
+                dropped += frame.payload.byte_len();
             }
             keep
         });
@@ -1359,6 +1513,23 @@ impl super::Client {
         contract: crate::distributed::remote_db::RecoveryContract,
     ) {
         self.live_leased.recovery = contract;
+    }
+
+    /// Install the database's physical frame layout. The caller validates that
+    /// `pack` is used only at the native tier; a client defaults to `off`.
+    pub(crate) fn set_frame_packing(
+        &mut self,
+        packing: crate::distributed::remote_db::FramePacking,
+    ) {
+        self.frame_packing = packing;
+    }
+
+    /// Whether the worker's adaptive seal gate must be bypassed for this
+    /// writer. In packed mode the page flush policy replaces K_target/p_min:
+    /// a page must never wait for a flight slot the seal gate would withhold.
+    /// Keep the transport bound (`in_flight < leased_write_window`) outside.
+    pub(crate) fn leased_flush_bypass(&self) -> bool {
+        self.frame_packing.is_pack()
     }
 
     /// The committed-prefix witness byte end of `epoch`, when the ledger holds
@@ -2646,6 +2817,10 @@ impl super::Client {
             FrameSeal::Retained(group) => group
                 .encode_into(&mut buffer)
                 .map_err(super::TcpError::component),
+            FrameSeal::Packed(bytes) => {
+                buffer.copy_from_slice(bytes);
+                Ok(())
+            }
             FrameSeal::Skip => {
                 buffer.fill(0);
                 buffer[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
@@ -2762,7 +2937,7 @@ impl super::Client {
             .is_some_and(|frame| frame.token == token && frame.end <= adopted_end)
         {
             if let Some(frame) = self.live_leased.retained.pop_front() {
-                dropped += frame.frame.len();
+                dropped += frame.payload.byte_len();
             }
         }
         self.live_leased.retained_bytes = self.live_leased.retained_bytes.saturating_sub(dropped);
@@ -2831,10 +3006,17 @@ impl super::Client {
     /// header, rounded up to a block, exactly as `RemoteDatabase::validate`
     /// bounds `max_inflight_bytes`. It sizes the owned DMA write pool.
     fn leased_write_frame_bytes(&self) -> Result<usize, super::TcpError> {
+        let slack = if self.frame_packing.is_pack() {
+            // A packed page write reproduces the last page's prefix and pads
+            // its last page, so it can exceed the largest frame by two pages.
+            8 + 4095 + 2 * 4096
+        } else {
+            8 + 4095
+        };
         self.expected
             .group_limits
             .max_encoded_bytes
-            .checked_add(8 + 4095)
+            .checked_add(slack)
             .map(|bytes| bytes & !4095)
             .ok_or_else(|| super::TcpError::new("live frame size overflow"))
     }
@@ -2961,7 +3143,10 @@ impl super::Client {
             .live_leased
             .slots
             .iter()
-            .find(|slot| !slot.completed)
+            .find(|slot| {
+                !slot.completed
+                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+            })
             .is_some_and(|slot| now >= slot.deadline)
         {
             if let Some(counters) = &self.live_counters {
@@ -3076,6 +3261,64 @@ impl super::Client {
                 crate::failpoints::write_model::boundary("leased_flush_completed");
                 continue;
             }
+            if self
+                .live_leased
+                .packed
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.id == completion.id)
+            {
+                if !matches!(completion.result, Ok(LiveIoResult::Written)) {
+                    if let Some(counters) = &self.live_counters {
+                        let failure = if after.timeouts > before.timeouts {
+                            LiveWriteFailure::TimedOut
+                        } else if after.short_write_ops > before.short_write_ops {
+                            LiveWriteFailure::Short
+                        } else {
+                            LiveWriteFailure::Failed
+                        };
+                        counters.record_leased_write_failure(failure);
+                        counters.record_unknown_write();
+                    }
+                    // The page write failed: its bytes are unknown, so no
+                    // frame it covers may be released. A resumed queue
+                    // rewrites the retained page at the same offset.
+                    self.live_leased.packed.pending = None;
+                    let errno = completion.errno;
+                    let lost = writer.completion_controller_lost(errno);
+                    return Err(resume::classify_io_error(
+                        crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
+                        errno,
+                        lost,
+                    ));
+                }
+                let Some(pending) = self.live_leased.packed.pending.take() else {
+                    continue;
+                };
+                self.live_leased.packed.written_end = pending.through;
+                // One page write covers every frame that ends below its fill
+                // point; they become durable together, in reservation order.
+                for slot in self.live_leased.slots.iter_mut() {
+                    if !slot.completed && slot.end <= pending.through {
+                        slot.completed = true;
+                        if let Some(counters) = &self.live_counters {
+                            let elapsed = completion
+                                .completed_at
+                                .saturating_duration_since(slot.submitted_at)
+                                .as_nanos()
+                                .min(u64::MAX as u128)
+                                as u64;
+                            counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
+                        }
+                        if let Some(timeline) = timeline {
+                            timeline.live_group_event(slot.sample, Stage::LiveIoCompleted);
+                        }
+                    }
+                }
+                #[cfg(test)]
+                crate::failpoints::write_model::boundary("leased_frame_completed");
+                continue;
+            }
             let Some(slot) = self.live_leased.slots.find_mut(completion.id) else {
                 if let Some(counters) = &self.live_counters {
                     counters.record_leased_write_failure(LiveWriteFailure::Failed);
@@ -3140,7 +3383,10 @@ impl super::Client {
             .live_leased
             .slots
             .iter()
-            .find(|slot| !slot.completed)
+            .find(|slot| {
+                !slot.completed
+                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+            })
             .is_some_and(|slot| harvested_at >= slot.deadline)
         {
             if let Some(counters) = &self.live_counters {
@@ -3503,6 +3749,12 @@ impl super::Client {
     ) -> Result<(), super::TcpError> {
         let result = (|| {
             while !self.live_leased.slots.is_empty() {
+                // A packed frame waits in its page until the flush policy
+                // fires. A drain is a lifecycle event, so flush the open page
+                // before waiting: otherwise its slots could never complete.
+                if self.live_leased.packed.can_flush() {
+                    self.flush_packed_page()?;
+                }
                 match self.wait_leased_flights(false) {
                     Ok(()) => {}
                     Err(error) => match self.break_kind(&error) {
@@ -3528,11 +3780,19 @@ impl super::Client {
     }
 
     pub(crate) fn wait_leased_flights(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
+        // A wait is a pause in submission, so it is the flush point for an
+        // open packed page: no frame may wait for an I/O that will not start.
+        if self.live_leased.packed.can_flush() {
+            self.flush_packed_page()?;
+        }
         let deadline = self
             .live_leased
             .slots
             .iter()
-            .find(|slot| !slot.completed)
+            .find(|slot| {
+                !slot.completed
+                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+            })
             .map(|slot| slot.deadline)
             .or_else(|| {
                 self.live_leased
@@ -3775,7 +4035,19 @@ impl super::Client {
         let cursor = current.cursor();
         let token = current.lease.extent.token;
         let prefix = current.reserved;
-        let offset = cursor % current.lease.extent.segment.bytes;
+        // Packed frames may end inside a page. The marker is a whole block, so
+        // it starts at the next page boundary (design §15.4); everything
+        // between the written prefix and that boundary is the zero padding of
+        // the last page write.
+        let marker = if self.frame_packing.is_pack() {
+            crate::distributed::group::packed::page_ceil(cursor)
+        } else {
+            cursor
+        };
+        if self.frame_packing.is_pack() && marker >= current.lease.extent.end {
+            return Ok(());
+        }
+        let offset = marker % current.lease.extent.segment.bytes;
         let (id, deadline, submitted_at, durable_at_completion, _) =
             self.submit_leased_frame(offset, 4096, true, &mut FrameSeal::Skip, false, None)?;
         self.live_leased.slots.push(Slot {
@@ -3806,6 +4078,92 @@ impl super::Client {
         if let Some(counters) = &self.live_counters {
             counters.record_leased_skip();
         }
+        Ok(())
+    }
+
+    /// Write every appended packed byte as whole pages, design §17.1-§17.2.
+    ///
+    /// The write starts at the page that holds the buffer's first byte and
+    /// covers whole pages through the last appended byte. Its first page may
+    /// already hold earlier frames, so their bytes are reproduced identically
+    /// from the buffer (the native tier's acknowledgement needs no atomicity
+    /// across the page, §16.2). At most one page write is in flight: the caller
+    /// only reaches this when `can_flush` is true, and the next flush waits for
+    /// the completion that clears `pending`.
+    fn flush_packed_page(&mut self) -> Result<(), super::TcpError> {
+        use crate::distributed::group::packed::{flush_len, page_ceil};
+        if !self.leased_flush_bypass() || !self.live_leased.packed.can_flush() {
+            return Ok(());
+        }
+        let (token, segment_bytes, extent_end) = {
+            let current = self
+                .live_leased
+                .current
+                .as_ref()
+                .ok_or_else(|| super::TcpError::new("leased extent missing"))?;
+            (
+                current.lease.extent.token,
+                current.lease.extent.segment.bytes,
+                current.lease.extent.end,
+            )
+        };
+        let start = self.live_leased.packed.start;
+        let appended = self.live_leased.packed.appended_end();
+        // One write may not exceed the queue's owned write-buffer size. A long
+        // run of frames that arrived while an earlier page write was in flight
+        // is therefore split at page boundaries; the next flush continues from
+        // the same page, and the frame that straddles the split is completed by
+        // the later write.
+        let max_write = self.leased_write_frame_bytes()?;
+        let chunk_end = page_ceil(appended).min(start.saturating_add(max_write as u64));
+        let write_end = chunk_end;
+        if write_end > extent_end {
+            return Err(super::TcpError::new(
+                "packed page write exceeds the granted extent",
+            ));
+        }
+        let write_len =
+            usize::try_from(flush_len(start, write_end - 1).ok_or_else(|| {
+                super::TcpError::new("packed page write length is not a page range")
+            })?)
+            .map_err(|_| super::TcpError::new("packed page write length overflow"))?;
+        let through = appended.min(write_end);
+        // Copy only the bytes this chunk writes, not a buffer that may hold
+        // several chunks while an earlier page write was in flight.
+        let copied = write_len.min(self.live_leased.packed.buffer.len());
+        let mut write_buf = self.live_leased.packed.buffer[..copied].to_vec();
+        write_buf.resize(write_len, 0);
+        let offset = start % segment_bytes;
+        let (id, _deadline, _submitted_at, durable_at_completion, _) = self.submit_leased_frame(
+            offset,
+            write_len,
+            true,
+            &mut FrameSeal::Packed(&write_buf),
+            false,
+            None,
+        )?;
+        self.live_leased.packed.pending = Some(PackedPendingWrite { id, through });
+        if let Some(counters) = &self.live_counters {
+            counters.record_leased_page(write_len as u64);
+        }
+        if self.resume_writes {
+            let retained = RetainedFrame {
+                token,
+                start,
+                end: through,
+                durable_at_completion,
+                payload: RetainedBytes::Packed {
+                    start,
+                    bytes: write_buf,
+                },
+            };
+            self.live_leased.retained_bytes = self
+                .live_leased
+                .retained_bytes
+                .saturating_add(retained.payload.byte_len());
+            self.live_leased.retained.push_back(retained);
+        }
+        self.live_leased.packed.trim_after_flush(through);
         Ok(())
     }
 
@@ -3857,12 +4215,23 @@ impl super::Client {
         // only, never a data-path decision.
         let build_started = (timeline.enabled() || sampled).then(Instant::now);
         // Keep ownership of immutable members, but encode only in the queue buffer.
-        let group = LiveFrame::new(
-            &self.shape,
-            batches,
-            self.expected.batch_limits,
-            self.expected.group_limits,
-        )
+        // Packed mode uses the exact length; the block layout keeps the
+        // block-rounded frame it has always written.
+        let group = if self.frame_packing.is_pack() {
+            LiveFrame::new_exact(
+                &self.shape,
+                batches,
+                self.expected.batch_limits,
+                self.expected.group_limits,
+            )
+        } else {
+            LiveFrame::new(
+                &self.shape,
+                batches,
+                self.expected.batch_limits,
+                self.expected.group_limits,
+            )
+        }
         .map_err(super::TcpError::component)?;
         let frame_len = group.len();
         let build_ns = build_started.map(super::elapsed_ns);
@@ -4136,6 +4505,101 @@ impl super::Client {
             .ok_or_else(|| super::TcpError::new("lease missing"))?
             .prefixes
             .push_back(prefix);
+        if self.frame_packing.is_pack() {
+            // Packed path: the exact frame is appended at the reservation
+            // front, bytes before position (I5), and the page write is
+            // deferred until the flush policy says so. The frame's slot is
+            // completed by that page write.
+            let tier = self
+                .live_leased
+                .current
+                .as_ref()
+                .ok_or_else(|| super::TcpError::new("lease missing"))?
+                .lease
+                .tier;
+            if tier != crate::distributed::durability::DurabilityTier::Native {
+                return Err(super::TcpError::new(
+                    "packed frames require the native durability tier",
+                ));
+            }
+            let id = self
+                .live_leased
+                .next_flight_id
+                .checked_add(1)
+                .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
+            self.live_leased.next_flight_id = id;
+            self.live_leased.packed.append(
+                cursor,
+                &group,
+                &mut self.live_leased.lanes,
+                &mut assembly,
+            )?;
+            // The frame's bytes are in the packed page buffer, which a resume
+            // rewrites from directly, so the lane blocks are free here.
+            self.live_leased.lanes.release(&mut assembly);
+            let current = self
+                .live_leased
+                .current
+                .as_mut()
+                .ok_or_else(|| super::TcpError::new("lease missing"))?;
+            match current.reserve(frame_len as u64) {
+                Some(reserved) if reserved == cursor => {}
+                _ => {
+                    return Err(super::TcpError::new(
+                        "leased reservation moved under a single sealer",
+                    ));
+                }
+            }
+            current.reserved = prefix;
+            if let Some(queue) = self.live_leased.reservations.as_mut() {
+                queue.extend(receipts.iter().map(|receipt| {
+                    let appended = receipt.appended();
+                    (appended.version(), appended.address())
+                }));
+            }
+            let now = Instant::now();
+            let io_timeout_ms = self
+                .live_config
+                .as_ref()
+                .ok_or_else(|| super::TcpError::new("live config missing"))?
+                .io_timeout_ms;
+            let deadline = now + std::time::Duration::from_millis(io_timeout_ms);
+            self.live_leased.slots.push(Slot {
+                id,
+                token,
+                start: cursor,
+                end,
+                prefix,
+                receipts,
+                members: LeasedMembers::new(),
+                deadline,
+                submitted_at: now,
+                completed: false,
+                // The native tier acknowledges from the page cache, so a
+                // completed page write is the tier's own durability proof.
+                durable_at_completion: true,
+                sample,
+                sampled,
+                frame_len,
+            })?;
+            if let Some(counters) = &self.live_counters {
+                counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
+                counters.record_leased_frame_shape(
+                    group.batches().len() as u64,
+                    self.live_leased.slots.len() as u64,
+                );
+            }
+            let unwritten =
+                self.live_leased.packed.appended_end() - self.live_leased.packed.written_end;
+            if self.live_leased.packed.can_flush()
+                && (queue_empty
+                    || unwritten >= crate::distributed::group::packed::PACKED_PAGE_BYTES)
+            {
+                self.flush_packed_page()?;
+            }
+            let _ = (build_ns, build_completed, frame_selected, submit_started);
+            return Ok(LeasedSubmit::Submitted(id));
+        }
         timeline.live_group_event(sample, Stage::LiveIoStarted);
         let (id, deadline, submitted_at, durable_at_completion, encode_ns) = self
             .submit_leased_frame(
@@ -4245,8 +4709,12 @@ impl super::Client {
                 start: cursor,
                 end,
                 durable_at_completion,
-                frame: group,
+                payload: RetainedBytes::Frame(group),
             });
+        } else {
+            // Keep the group alive for the packed branch's later use only when
+            // retention is disabled; the drop below is the ordinary path.
+            drop(group);
         }
         if std::mem::take(&mut self.live_leased.queue_rebound) {
             timeline.live_group_event(sample, Stage::LiveQueueRebound);

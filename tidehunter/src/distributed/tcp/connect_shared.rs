@@ -113,6 +113,7 @@ pub(super) fn connect(
         live_writer_closing: false,
         live_leased: live_client::LeasedWriter::default(),
         live_write_failed: false,
+        frame_packing: crate::distributed::remote_db::FramePacking::Off,
         #[cfg(any(test, feature = "test-utils"))]
         live_write_local_fixture: false,
         live_counters: None,

@@ -88,6 +88,12 @@ macro_rules! counter_fields {
         }
 
         impl LiveNvmeCounters {
+            /// Copy of every counter of this producer. Evidence readers and
+            /// tests take deltas from it; the snapshot is not a barrier.
+            pub fn counts(&self) -> LiveNvmeCounts {
+                self.snapshot()
+            }
+
             fn snapshot(&self) -> LiveNvmeCounts {
                 LiveNvmeCounts {
                     $($name: self.$name.load(Ordering::Relaxed),)+
@@ -173,6 +179,12 @@ counter_fields!(
     /// or an inline decline handed to the lane).
     read_controller_resumes,
     leased_bytes,
+    /// Device bytes of packed page writes: the write amplification numerator,
+    /// distinct from `leased_bytes` (exact file bytes of released frames).
+    leased_page_bytes,
+    /// Whole-page writes issued by packed mode. One flush may cover several
+    /// frames, so this is not the frame count.
+    leased_pages,
     leased_skip_markers,
     extents_leased,
     adoption_async_exchanges,
@@ -597,6 +609,13 @@ impl LiveNvmeCounters {
     pub(crate) fn record_read_lane_pin_failure(&self) {
         // Relaxed: diagnostic evidence, not lane-state publication.
         self.read_lane_pin_failures.fetch_add(1, Ordering::Relaxed);
+    }
+    /// One packed page write: `bytes` is what the device receives, which is a
+    /// whole number of exported blocks.
+    pub fn record_leased_page(&self, bytes: u64) {
+        // Relaxed: amplification evidence, not a stream ordering barrier.
+        self.leased_pages.fetch_add(1, Ordering::Relaxed);
+        self.leased_page_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
     pub fn record_leased_skip(&self) {
         // Relaxed: evidence only, not a stream ordering barrier.

@@ -1713,9 +1713,13 @@ impl PartitionLog {
             // bounds nothing; the adoption status check answers the request.
             return Ok(());
         };
+        // A packed stream commits at an exact frame end, which is 8-aligned
+        // but not necessarily page-aligned. A block-layout stream only ever
+        // declares a page-aligned end, so accepting every 8-aligned end keeps
+        // the block rule and admits packed frames without a wire mode field.
         if witness.start != open.extent.start
             || witness.committed_end > open.extent.end
-            || !witness.committed_end.is_multiple_of(4096)
+            || !witness.committed_end.is_multiple_of(8)
         {
             return Err(StorageError::Invalid(
                 "committed witness geometry differs from the extent",
@@ -2251,8 +2255,35 @@ impl PartitionLog {
         file_bytes: u64,
     ) -> [Option<PlannedLiveFrame>; ADOPTION_ROUND_FRAMES] {
         let mut plans = std::array::from_fn(|_| None);
+        if cursor >= through {
+            return plans;
+        }
+        // The block layout always starts a frame on a page boundary with a
+        // page-multiple length. Any other first frame is packed, and the round
+        // is planned by the exact-length scanner instead of one block probe per
+        // frame. This probe is also the round's first plan: the block path must
+        // keep exactly one header read per frame, because the CRC it publishes
+        // is the CRC of the header bytes that probe read, and re-reading the
+        // header would let a rewrite between the two reads publish a tail CRC
+        // the probed frame never had.
+        let first = self.probe_adoption_frame(file, buffer, cursor, through, end, file_bytes);
+        let block_shaped =
+            cursor.is_multiple_of(4096) && first.as_ref().is_ok_and(|len| len.is_multiple_of(4096));
+        if !block_shaped {
+            return self.plan_packed_round(file, buffer, cursor, through, end, file_bytes);
+        }
         let mut bytes = 0;
-        for slot in &mut plans {
+        // `block_shaped` just proved this probe succeeded, so slot 0 is the
+        // probe the loop would have run, not a re-read.
+        let len = first.as_ref().copied().unwrap_or(0);
+        plans[0] = Some(PlannedLiveFrame {
+            start: cursor,
+            len,
+            probe: first.map(|_| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]])),
+        });
+        cursor += len;
+        bytes += len;
+        for slot in &mut plans[1..] {
             if cursor >= through || bytes >= ADOPTION_ROUND_BYTES {
                 break;
             }
@@ -2278,6 +2309,96 @@ impl PartitionLog {
         plans
     }
 
+    /// Plan one adoption round of packed frames by their exact lengths. The
+    /// scanner reads four header bytes per frame; the frame body and its CRC
+    /// are validated by the round's existing readers. A shape break is
+    /// reported as the failing plan the block path would also produce, so the
+    /// round publishes exactly the valid prefix.
+    fn plan_packed_round(
+        &self,
+        file: &File,
+        buffer: &mut Vec<u8>,
+        cursor: u64,
+        through: u64,
+        end: u64,
+        file_bytes: u64,
+    ) -> [Option<PlannedLiveFrame>; ADOPTION_ROUND_FRAMES] {
+        let mut plans = std::array::from_fn(|_| None);
+        let max_frame =
+            (self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096;
+        let max_frame = max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64);
+        let scan = crate::distributed::group::packed::scan(
+            |offset, out| file.read_exact_at(out, offset % file_bytes),
+            cursor,
+            through,
+            end,
+            max_frame,
+            ADOPTION_ROUND_FRAMES,
+            None,
+        );
+        let scan = match scan {
+            Ok(scan) => scan,
+            Err(error) => {
+                plans[0] = Some(PlannedLiveFrame {
+                    start: cursor,
+                    len: 0,
+                    probe: Err(StorageError::Io(error)),
+                });
+                return plans;
+            }
+        };
+        let mut bytes = 0u64;
+        let mut index = 0usize;
+        let mut next = cursor;
+        for placed in &scan.frames {
+            if index == ADOPTION_ROUND_FRAMES || bytes >= ADOPTION_ROUND_BYTES {
+                break;
+            }
+            let len = u64::from(placed.len);
+            if bytes != 0 && len > ADOPTION_ROUND_BYTES - bytes {
+                break;
+            }
+            if buffer.len() < 8 {
+                buffer.resize(8, 0);
+            }
+            let probe = file
+                .read_exact_at(&mut buffer[..8], placed.start % file_bytes)
+                .map_err(Self::adoption_read_error)
+                .map(|()| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]));
+            #[cfg(test)]
+            self.pause_live_at(LivePausePoint::FrameProbe);
+            let failed = probe.is_err();
+            plans[index] = Some(PlannedLiveFrame {
+                start: placed.start,
+                len,
+                probe,
+            });
+            bytes += len;
+            index += 1;
+            next = placed.start + len;
+            if failed {
+                return plans;
+            }
+        }
+        if index == scan.frames.len()
+            && index < ADOPTION_ROUND_FRAMES
+            && next < through
+            && bytes < ADOPTION_ROUND_BYTES
+            && matches!(
+                scan.stop,
+                crate::distributed::group::packed::ScanStop::Zero
+                    | crate::distributed::group::packed::ScanStop::Invalid
+            )
+        {
+            plans[index] = Some(PlannedLiveFrame {
+                start: next,
+                len: 0,
+                probe: Err(StorageError::IncompleteLiveFrame),
+            });
+        }
+        plans
+    }
+
     fn probe_adoption_frame(
         &self,
         file: &File,
@@ -2287,24 +2408,33 @@ impl PartitionLog {
         end: u64,
         file_bytes: u64,
     ) -> Result<u64, StorageError> {
-        if through - start < 4096 || end - start < 4096 {
+        // A packed frame can be a few hundred bytes and start inside a page,
+        // so the probe reads only the declared bytes, not a whole block. The
+        // block layout always declares at least one block and is unchanged by
+        // this bound.
+        if through - start < crate::distributed::group::packed::PACKED_MIN_FRAME_BYTES
+            || end - start < crate::distributed::group::packed::PACKED_MIN_FRAME_BYTES
+        {
             return Err(StorageError::IncompleteLiveFrame);
         }
-        if buffer.len() < 4096 {
-            buffer.resize(4096, 0);
+        let read_len = (through - start).min(end - start).min(4096) as usize;
+        if buffer.len() < read_len {
+            buffer.resize(read_len, 0);
         }
-        file.read_exact_at(&mut buffer[..4096], start % file_bytes)
+        file.read_exact_at(&mut buffer[..read_len], start % file_bytes)
             .map_err(Self::adoption_read_error)?;
         let len = u64::from(u32::from_be_bytes([
             buffer[0], buffer[1], buffer[2], buffer[3],
         ])) + 8;
         let max_frame =
             (self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096;
-        if !len.is_multiple_of(4096)
-            || len > max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64)
-            || len > through - start
-            || len > end - start
-        {
+        if !crate::distributed::group::packed::frame_len_is_valid(
+            len,
+            start,
+            through,
+            end,
+            max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64),
+        ) {
             return Err(StorageError::IncompleteLiveFrame);
         }
         #[cfg(test)]
@@ -2347,7 +2477,12 @@ impl PartitionLog {
     fn decode_live_frame(&self, frame: &Bytes) -> Result<ValidatedLiveFrame, StorageError> {
         let payload =
             CrcFrame::read_from_bytes(frame, 0).map_err(|_| StorageError::IncompleteLiveFrame)?;
-        if payload.len() + 8 != frame.len() || payload.len() < 12 || payload[8..12] != [0, 3, 0, 12]
+        // Version 3 is the block layout (flag = block shift 12); version 2 is
+        // the exact packed layout, whose canonical length is the exact group
+        // payload and has no block tail.
+        if payload.len() + 8 != frame.len()
+            || payload.len() < 12
+            || !matches!(&payload[8..12], [0, 3, 0, 12] | [0, 2, 0, 0])
         {
             return Err(StorageError::IncompleteLiveFrame);
         }
@@ -2568,14 +2703,23 @@ impl PartitionLog {
         end: u64,
         bytes: u64,
     ) -> Result<(), StorageError> {
-        let mut cursor = through;
+        // A packed prefix can end inside a page. The marker is a whole block,
+        // so it starts at the next page boundary and the zero padding below it
+        // is part of the last page write (design §15.4). A block-aligned
+        // frontier keeps the earlier rule exactly.
+        let marker = if through.is_multiple_of(4096) {
+            through
+        } else {
+            crate::distributed::group::packed::page_ceil(through)
+        };
+        let mut cursor = marker;
         // At most ceil(extent remainder / 1 MiB) positional reads, with no
         // partition lock held. An extent is strictly smaller than 1 GiB.
         while cursor < end {
             let len = (end - cursor).min(1024 * 1024) as usize;
             buffer.resize(len, 0);
             file.read_exact_at(buffer, cursor % bytes)?;
-            let first = cursor == through;
+            let first = cursor == marker;
             if (first && buffer[..8] != [255; 8]) || !all_zero(&buffer[if first { 8 } else { 0 }..])
             {
                 return Err(StorageError::IncompleteLiveFrame);

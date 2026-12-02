@@ -35,11 +35,11 @@ fn limits() -> (BatchLimits, GroupLimits) {
     )
 }
 
-fn frame(sizes: &[usize]) -> LiveFrame {
+fn batches(sizes: &[usize]) -> Vec<CompleteBatch> {
     let shape = shape();
-    let (batch_limits, group_limits) = limits();
+    let (batch_limits, _) = limits();
     let keyspace = shape.iter_ks().next().unwrap().id();
-    let batches: Vec<_> = sizes
+    sizes
         .iter()
         .enumerate()
         .map(|(index, &size)| {
@@ -62,8 +62,19 @@ fn frame(sizes: &[usize]) -> LiveFrame {
             )
             .unwrap()
         })
-        .collect();
-    LiveFrame::new(&shape, batches, batch_limits, group_limits).unwrap()
+        .collect()
+}
+
+fn frame(sizes: &[usize]) -> LiveFrame {
+    let shape = shape();
+    let (batch_limits, group_limits) = limits();
+    LiveFrame::new(&shape, batches(sizes), batch_limits, group_limits).unwrap()
+}
+
+fn exact_frame(sizes: &[usize]) -> LiveFrame {
+    let shape = shape();
+    let (batch_limits, group_limits) = limits();
+    LiveFrame::new_exact(&shape, batches(sizes), batch_limits, group_limits).unwrap()
 }
 
 fn deadline() -> Instant {
@@ -138,6 +149,50 @@ fn lane_encoded_frames_are_byte_identical_to_the_inline_encoder() {
                 assert_eq!(
                     placed, expected,
                     "block placement differs from encode_into: sizes={sizes:?} lanes={lanes}"
+                );
+            }
+            pool.release(&mut assembly);
+        }
+    }
+}
+
+#[test]
+fn lane_sealed_exact_frames_match_the_inline_encoder() {
+    // Packed mode hands exact-length frames to the same sealer the block
+    // layout uses. The frame header differs (version 2, no block tail), so the
+    // lane placement paths must reproduce `encode_into` for exact frames too.
+    let shapes: &[&[usize]] = &[
+        &[1],
+        &[7],
+        &[1024],
+        &[1, 7, 8, 1024],
+        &[4089, 0, 3],
+        &[1024; 8],
+    ];
+    for sizes in shapes {
+        let group = exact_frame(sizes);
+        let expected = reference(&group);
+        for lanes in [0, 1, 2] {
+            let mut pool = pool(lanes);
+            let mut assembly = pool.dispatch(&group);
+            let mut encoded = vec![0xa5; group.len()];
+            pool.seal(&group, &mut assembly, &mut encoded).unwrap();
+            assert_eq!(
+                encoded, expected,
+                "exact lane frame differs from encode_into: sizes={sizes:?} lanes={lanes}"
+            );
+            let staged = lanes != 0 && sizes.len() >= LANE_MIN_MEMBERS;
+            if staged {
+                pool.collect(&mut assembly, deadline()).unwrap();
+                let mut placed = vec![0xa5; group.len()];
+                pool.seal(&group, &mut assembly, &mut placed).unwrap();
+                assert!(
+                    assembly.used_blocks(),
+                    "the exact seal fell back inline instead of placing lane blocks: sizes={sizes:?}"
+                );
+                assert_eq!(
+                    placed, expected,
+                    "exact block placement differs from encode_into: sizes={sizes:?}"
                 );
             }
             pool.release(&mut assembly);

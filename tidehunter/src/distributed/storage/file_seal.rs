@@ -270,13 +270,23 @@ impl PartitionLog {
                         .map_err(|error| self.seal_scan_failure(error))?;
                     break;
                 }
+                // A packed extent ends at an exact frame end; zeros pad the
+                // rest of its last page and the marker sits at the next page
+                // boundary (design §15.4).
+                if let Some(next) =
+                    crate::distributed::group::packed::packed_tail_skip(cursor, &header)
+                {
+                    cursor = next;
+                    continue;
+                }
                 let decoded = self
                     .decode_group_from_file(&candidate.file, cursor)
                     .map_err(|error| self.seal_scan_failure(error))?;
-                if !cursor.is_multiple_of(4096)
-                    || !decoded.position.frame_len().is_multiple_of(4096)
-                    || decoded.group.encoded()[8..12] != [0, 3, 0, 12]
-                {
+                if !crate::distributed::group::packed::frame_geometry_is_valid(
+                    cursor,
+                    decoded.position.frame_len(),
+                    &decoded.group.encoded()[8..12],
+                ) {
                     return Err(self.seal_scan_failure(StorageError::Invalid(
                         "invalid live frame geometry below the durable position",
                     )));
