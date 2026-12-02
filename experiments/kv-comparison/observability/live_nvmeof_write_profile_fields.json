@@ -84,6 +84,7 @@
     "publication_samples",
     "queue_ns",
     "queue_samples",
+    "read_enters",
     "read_io_inline_ns",
     "read_io_inline_samples",
     "read_io_ns",

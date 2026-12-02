@@ -229,10 +229,10 @@ impl LiveReadCache {
         let result = match slot {
             Some(slot) => grant
                 .inline_io_mut()
-                .submit_reads_at(flight, slot, &ranges, deadline, trace),
+                .submit_reads_at_deferred(flight, slot, &ranges, deadline, trace),
             None => grant
                 .inline_io_mut()
-                .submit_reads_traced(flight, &ranges, deadline, trace),
+                .submit_reads_traced_deferred(flight, &ranges, deadline, trace),
         };
         match result.map_err(live_error)? {
             LiveSubmitOutcome::Submitted => {}
@@ -741,22 +741,19 @@ impl LiveReadCache {
         self.next_flight = next;
         let result = {
             let grant = &mut self.grants[index];
-            match slot {
-                Some(slot) => grant
-                    .inline_io_mut()
-                    .submit_planned_reads_at(id, slot, plan, deadline, trace),
-                None => grant
-                    .inline_io_mut()
-                    .submit_planned_reads_traced(id, plan, deadline, trace),
-            }
+            grant
+                .inline_io_mut()
+                .submit_planned_reads_inline(id, slot, plan, deadline, trace)
         };
         match result {
             Ok(LiveSubmitOutcome::Submitted) => {
-                // The submitting enter has returned. The inline I/O stage ends
-                // at this flight's CQE harvest, as `read_io` does on the lane
-                // route. Set it under the driver lock: no other leader can
-                // harvest the CQE before this store.
-                flight.mark_submitted(Instant::now());
+                // A polled ring queued the SQE: the leader's first reap enter
+                // posts it and stamps the flight with that instant, so the
+                // stage still starts at the submit syscall. An interrupt ring
+                // posted it in this call, so its stage starts now.
+                if !self.grants[index].inline_io().polled() {
+                    flight.mark_submitted(Instant::now());
+                }
                 if let Some(counters) = &self.lane_counters {
                     let inline_flights = self
                         .inline_grants
@@ -851,7 +848,19 @@ impl LiveReadCache {
         self.reap_inline_residue(counters);
         let grant = &mut self.grants[index];
         let result = grant.inline_io_mut().progress();
+        let submitted_at = grant.inline_io_mut().take_submission_instant();
         fold_stats(counters, grant);
+        if let Some(at) = submitted_at {
+            // This enter posted every SQE queued for this grant. The driver
+            // lock is held, so no flight was pushed after that enter: every
+            // flight still unmarked was submitted by it, and its I/O stage
+            // starts at the submit syscall, not at the earlier queuing.
+            if let Some(state) = self.inline_grants.get_mut(&handle.grant_id) {
+                for flight in &state.flights {
+                    flight.mark_submitted(at);
+                }
+            }
+        }
         let completions = result.map_err(InlineProgressError::Ring)?;
         let mut failure: Option<TcpError> = None;
         for completion in completions {
