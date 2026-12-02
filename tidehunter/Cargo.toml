@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 tidehunter-fabric = { path = "../tidehunter-fabric" }
+tidehunter-sync-core = { path = "../tidehunter-sync-core" }
 arc-swap = { version = "1.6.0", features = ["weak"] }
 memmap2 = "0.7.0"
 minibytes = { path = "../third-party/minibytes", default-features = false, features = ["frommmap", "frombytes"] }
