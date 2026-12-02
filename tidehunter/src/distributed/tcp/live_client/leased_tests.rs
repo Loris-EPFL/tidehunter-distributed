@@ -380,11 +380,12 @@ fn polled_leased_frame_and_skip_complete_or_report_unsupported() {
             unsupported_write(&mut client, error);
             return;
         }
-        let cursor = client.live_leased.current.as_ref().unwrap().cursor;
+        let cursor = client.live_leased.current.as_ref().unwrap().cursor();
         if let Err(error) = client.write_leased_skip() {
             unsupported_write(&mut client, error);
             return;
         }
+        client.drain_leased_flights(&mut Vec::new(), None).unwrap();
         assert_eq!(client.live_writer.as_ref().unwrap().io.outstanding(), 0);
         assert_eq!(fixture.metrics.snapshot().counts.completed_write_ops, 2);
         let counts = fixture.metrics.snapshot().counts;
@@ -1177,6 +1178,7 @@ fn leased_noncontiguous_next_extent_poison_stops_writes() {
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     client.write_leased_skip().unwrap();
+    client.drain_leased_flights(&mut Vec::new(), None).unwrap();
     let token = client
         .live_leased
         .current
@@ -1271,6 +1273,7 @@ fn leased_first_and_next_tier_mismatch_fail_before_another_write() {
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     client.write_leased_skip().unwrap();
+    client.drain_leased_flights(&mut Vec::new(), None).unwrap();
     let token = client
         .live_leased
         .current
@@ -1396,6 +1399,10 @@ fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
         let fixture = Fixture::new(DurabilityTier::Native, 16384);
         let mut client = fixture.writer();
         write(&mut client, &fixture.batch(0));
+        // The worker drives the prelease before the submitting turn, so the
+        // switch reaches the skip. A late prelease defers instead of blocking
+        // (see `lease_ahead_switch_waits_when_prelease_is_late`).
+        client.wait_closing_extent(true).unwrap();
         let before = leased_latencies(&fixture.metrics.snapshot().counts);
         if let Some(result) = result {
             client.leased_test_fail_write(result);
@@ -1417,7 +1424,11 @@ fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
                 .is_err()
         );
         assert!(client.live_write_failed);
-        assert_eq!(leased_latencies(&fixture.metrics.snapshot().counts), before);
+        assert_eq!(
+            leased_latencies(&fixture.metrics.snapshot().counts),
+            before,
+            "a failed rollover skip sampled a latency stage: result={result:?}"
+        );
         let mut failed = client.take_failed_live_writer().unwrap();
         failed.drain_failed().unwrap();
         assert_eq!(leased_latencies(&fixture.metrics.snapshot().counts), before);
@@ -1614,6 +1625,8 @@ fn lease_ahead_switch_waits_when_prelease_is_late() {
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
     assert!(client.live_leased.next.is_none());
+    // With no slot in flight the submitting thread drives the adoption step
+    // itself, as the serial submit did; the wait is counted.
     client
         .submit_and_drain_leased_group(
             1,
@@ -2003,14 +2016,14 @@ fn leased_window_releases_receipts_in_frame_order_when_completions_reorder() {
         progress_until(&mut client, &mut released, &timeline, |client| {
             client
                 .live_leased
-                .flights
+                .slots
                 .iter()
                 .skip(1)
                 .all(|flight| flight.completed)
         });
         assert!(released.is_empty());
         let current = client.live_leased.current.as_ref().unwrap();
-        assert_eq!((current.cursor, current.written_end), (16384, 0));
+        assert_eq!((current.cursor(), current.written_end), (16384, 0));
         assert!(
             matches!(client.submit_leased_group(1, vec![fixture.batch(4)], &timeline, 2, true, false).unwrap(),
             LeasedSubmit::Deferred(batches) if batches.len() == 1)
@@ -2030,7 +2043,7 @@ fn leased_window_releases_receipts_in_frame_order_when_completions_reorder() {
             assert!(
                 client
                     .live_leased
-                    .flights
+                    .slots
                     .iter()
                     .all(|flight| flight.completed)
             );
@@ -2123,7 +2136,12 @@ fn group_flush_defaults_use_fua_for_small_frames_and_flush_large_frames() {
             LeasedSubmit::Submitted(_)
         ));
         assert_eq!(
-            client.live_leased.flights[0].durable_at_completion,
+            client
+                .live_leased
+                .slots
+                .at(0)
+                .unwrap()
+                .durable_at_completion,
             value_bytes < 65536
         );
         let mut released = Vec::new();
@@ -2157,7 +2175,7 @@ fn group_flush_polled_writes_use_fua_with_queued_work() {
     assert!(
         client
             .live_leased
-            .flights
+            .slots
             .iter()
             .all(|flight| flight.durable_at_completion)
     );
@@ -2216,7 +2234,14 @@ fn synchronous_leased_ack_follows_its_fua_completion_and_never_a_failed_one() {
                 .unwrap(),
             LeasedSubmit::Submitted(1)
         ));
-        assert!(client.live_leased.flights[0].durable_at_completion);
+        assert!(
+            client
+                .live_leased
+                .slots
+                .at(0)
+                .unwrap()
+                .durable_at_completion
+        );
         // The write SQE itself carried the data-sync (FUA) flag; the
         // `fua_writes` metric only records the chosen policy.
         assert_eq!(
@@ -2248,7 +2273,7 @@ fn synchronous_leased_ack_follows_its_fua_completion_and_never_a_failed_one() {
             released.is_empty(),
             "a Synchronous acknowledgement was released while its FUA completion was held"
         );
-        assert!(!client.live_leased.flights[0].completed);
+        assert!(!client.live_leased.slots.at(0).unwrap().completed);
         client.leased_test_release_held();
         if failed {
             assert!(client.drain_leased_flights(&mut released, None).is_err());
@@ -2331,8 +2356,8 @@ fn group_flush_threshold_selects_fua_or_covering_flush_with_queued_work() {
                 LeasedSubmit::Submitted(id) if id == sequence + 1
             ));
         }
-        assert_eq!(client.live_leased.flights.len(), 2);
-        for flight in &client.live_leased.flights {
+        assert_eq!(client.live_leased.slots.len(), 2);
+        for flight in client.live_leased.slots.iter() {
             assert_eq!(flight.frame_len, if big { 8192 } else { 4096 });
             assert_eq!(flight.durable_at_completion, fua);
         }
@@ -2349,7 +2374,7 @@ fn group_flush_threshold_selects_fua_or_covering_flush_with_queued_work() {
         progress_until(&mut client, &mut released, &timeline, |client| {
             client
                 .live_leased
-                .flights
+                .slots
                 .iter()
                 .all(|flight| flight.completed)
         });
@@ -2395,7 +2420,7 @@ fn group_flush_captures_only_the_completed_prefix_and_drain_covers_later_writes(
         .io
         .hold_completions(&[3, 4, 5]);
     progress_until(&mut client, &mut released, &timeline, |client| {
-        client.live_leased.flights[1].completed
+        client.live_leased.slots.at(1).unwrap().completed
     });
     assert_eq!(client.live_leased.flush_in_flight.unwrap().1, 1);
     assert!(released.is_empty());
@@ -2462,7 +2487,7 @@ fn group_flush_failure_and_timeout_poison_all_unreleased_flights() {
         assert!(client.drain_leased_flights(&mut released, None).is_err());
         assert!(released.is_empty());
         assert!(client.live_write_failed);
-        assert_eq!(client.live_leased.flights.len(), 2);
+        assert_eq!(client.live_leased.slots.len(), 2);
         assert_eq!(client.live_leased.current.as_ref().unwrap().written_end, 0);
         assert!(
             client
@@ -2528,7 +2553,7 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
         progress_until(&mut client, &mut released, &timeline, |client| {
             client
                 .live_leased
-                .flights
+                .slots
                 .iter()
                 .skip(1)
                 .all(|flight| flight.completed)
@@ -2592,7 +2617,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
         progress_until(&mut client, &mut released, &timeline, |client| {
             client
                 .live_leased
-                .flights
+                .slots
                 .iter()
                 .skip(1)
                 .all(|flight| flight.completed)
@@ -2886,4 +2911,358 @@ fn leased_control_flushes_the_prefix_before_a_checkpoint_proof_starts() {
         thread::yield_now();
     }
     drop(client);
+}
+
+/// §10.1: the slot ring releases only the contiguous durable prefix, never the
+/// completed set. Frames 1 and 3 are held while 2 and 4 complete, so nothing is
+/// acknowledged and the written frontier stays at the grant start; when the
+/// front arrives, all four release in slot order at increasing positions.
+#[test]
+fn leased_slot_ring_releases_only_the_contiguous_prefix() {
+    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let mut client = fixture.writer_without_ahead();
+    client.leased_test_set_window(4);
+    client.leased_test_hold_completions(&[1, 3]);
+    let timeline = WriteTimeline::default();
+    for sequence in 0..4 {
+        assert!(
+            matches!(
+                client
+                    .submit_leased_group(
+                        1,
+                        vec![fixture.batch(sequence)],
+                        &timeline,
+                        2,
+                        true,
+                        false
+                    )
+                    .unwrap(),
+                LeasedSubmit::Submitted(id) if id == sequence + 1
+            ),
+            "frame {sequence} was not reserved as slot {}",
+            sequence + 1
+        );
+    }
+    let mut released = Vec::new();
+    progress_until(&mut client, &mut released, &timeline, |client| {
+        client
+            .live_leased
+            .slots
+            .at(1)
+            .is_some_and(|slot| slot.completed)
+            && client
+                .live_leased
+                .slots
+                .at(3)
+                .is_some_and(|slot| slot.completed)
+    });
+    assert!(
+        released.is_empty(),
+        "a receipt was released past the held front: {released:?}"
+    );
+    let current = client.live_leased.current.as_ref().expect("an extent");
+    assert_eq!(
+        (current.cursor(), current.written_end),
+        (16384, 0),
+        "reservation advanced but the written frontier did not"
+    );
+    assert!(!client.live_leased.slots.at(0).unwrap().completed);
+    assert!(client.live_leased.slots.at(1).unwrap().completed);
+    assert!(!client.live_leased.slots.at(2).unwrap().completed);
+    assert!(client.live_leased.slots.at(3).unwrap().completed);
+    client.leased_test_release_held();
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .unwrap();
+    assert_eq!(
+        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4],
+        "release order differs from slot order"
+    );
+    let mut previous_end = 0;
+    for (_, receipts) in &released {
+        let address = receipts[0].appended().address();
+        assert!(
+            address.offset >= previous_end,
+            "released position {} is below the previous end {previous_end}",
+            address.offset
+        );
+        previous_end = address.offset + u64::from(address.len);
+    }
+    assert_eq!(
+        client
+            .live_leased
+            .current
+            .as_ref()
+            .expect("an extent")
+            .written_end,
+        16384,
+        "the released frontier differs from the last slot end"
+    );
+    assert!(client.live_leased.slots.is_empty());
+}
+
+/// §10.2 equivalent, short of the adaptive policy (S6): with no slot in flight
+/// a lone batch is sealed and submitted at once — there is no timer and no
+/// batching delay — and the flight window is what stops the next seal.
+#[test]
+fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
+    for window in [1usize, 2] {
+        let fixture = Fixture::new(DurabilityTier::Native, 32768);
+        let mut client = fixture.writer_without_ahead();
+        client.leased_test_set_window(window);
+        client.leased_test_hold_completions(&(1..=window as u64 + 1).collect::<Vec<_>>());
+        let timeline = WriteTimeline::default();
+        for sequence in 0..window as u64 {
+            assert!(
+                matches!(
+                    client
+                        .submit_leased_group(
+                            1,
+                            vec![fixture.batch(sequence)],
+                            &timeline,
+                            2,
+                            true,
+                            false
+                        )
+                        .unwrap(),
+                    LeasedSubmit::Submitted(id) if id == sequence + 1
+                ),
+                "window {window}: the lone frame {sequence} was not sealed at once"
+            );
+        }
+        assert!(
+            matches!(
+                client
+                    .submit_leased_group(
+                        1,
+                        vec![fixture.batch(window as u64)],
+                        &timeline,
+                        2,
+                        true,
+                        false
+                    )
+                    .unwrap(),
+                LeasedSubmit::Deferred(batches) if batches.len() == 1
+            ),
+            "window {window}: a full window admitted another frame"
+        );
+        assert_eq!(
+            client.leased_flights_in_flight(),
+            window,
+            "window {window}: the slot window is not full"
+        );
+        let mut released = Vec::new();
+        client.leased_test_release_held();
+        client
+            .drain_leased_flights(&mut released, Some(&timeline))
+            .unwrap();
+        assert_eq!(
+            released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            (1..=window as u64).collect::<Vec<_>>(),
+            "window {window}: the sealed frames did not release in order"
+        );
+    }
+}
+
+/// §10.7: a rollover with the closing grant's slots still in flight. The tail
+/// marker takes its place in the closing grant's release order, every frame is
+/// released into the grant named by its own token, and the closing grant is
+/// recycled only after its last slot and its adoption round.
+#[test]
+fn leased_switch_with_slots_in_flight_releases_per_token() {
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer();
+    client.leased_test_set_window(4);
+    client.leased_test_hold_completions(&[1, 2, 3]);
+    let timeline = WriteTimeline::default();
+    // Grant the successor before the switch, as the worker's adoption step
+    // does, so the switch itself is not deferred on a missing prelease.
+    client.wait_closing_extent(true).unwrap();
+    for sequence in 0..3 {
+        assert!(
+            matches!(
+                client
+                    .submit_leased_group(
+                        1,
+                        vec![fixture.batch(sequence)],
+                        &timeline,
+                        2,
+                        true,
+                        false
+                    )
+                    .unwrap(),
+                LeasedSubmit::Submitted(id) if id == sequence + 1
+            ),
+            "frame {sequence} was not submitted on the closing grant"
+        );
+    }
+    // A two-block frame leaves one block in the closing grant: the switch
+    // writes the marker above the three in-flight frames, and the marker takes
+    // the last window slot, so this frame defers to the next harvest turn.
+    let LeasedSubmit::Deferred(batches) = client
+        .submit_leased_group(1, vec![fixture.big_batch(3)], &timeline, 2, true, false)
+        .unwrap()
+    else {
+        panic!("the switched frame was submitted past the window");
+    };
+    assert_eq!(batches.len(), 1, "the deferred frame changed its batches");
+    assert_eq!(
+        fixture.metrics.snapshot().counts.leased_skip_markers,
+        1,
+        "the switch did not write its tail marker"
+    );
+    let closing_token = client
+        .live_leased
+        .closing
+        .as_ref()
+        .expect("a closing grant")
+        .lease
+        .extent
+        .token;
+    assert!(client.live_leased.closing.is_some());
+    assert!(
+        client.live_leased.next.is_none(),
+        "the preleased successor was not installed"
+    );
+    assert_eq!(
+        client.live_leased.slots.len(),
+        4,
+        "three frames and the marker must be in flight before the release"
+    );
+    assert!(
+        client.live_leased.slots.has_token(closing_token),
+        "the in-flight frames do not name the closing grant"
+    );
+    let mut released = Vec::new();
+    client.leased_test_release_held();
+    client.drain_leased_flights(&mut released, None).unwrap();
+    assert_eq!(
+        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "the closing grant's frames did not release in token order"
+    );
+    assert!(
+        client.live_leased.closing.is_some(),
+        "the closing grant was recycled before its adoption round"
+    );
+    assert!(
+        !client.live_leased.slots.has_token(closing_token),
+        "the closing grant still owns an in-flight frame"
+    );
+    // The close is the worker's asynchronous step; drive it here.
+    client.submit_leased_adoption(true).unwrap();
+    client.wait_closing_extent(false).unwrap();
+    assert!(
+        client.live_leased.closing.is_none(),
+        "the closing grant was not recycled after its last slot"
+    );
+    let receipts = client
+        .submit_and_drain_leased_group(1, batches, &timeline, 2)
+        .unwrap();
+    assert_eq!(
+        client
+            .leased_test_write_submissions()
+            .last()
+            .expect("the successor frame was submitted")
+            .0,
+        16384,
+        "the successor frame did not start at the successor grant's start"
+    );
+    let batch = fixture.big_batch(3);
+    let reference = batch
+        .record_reference(receipts[0].appended().address(), 0)
+        .unwrap();
+    assert_eq!(owner_read(&fixture, &reference), batch.mutations());
+    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+}
+
+/// A preleased successor that lives on another namespace binding cannot share
+/// the bound queue, and a rebind is illegal while the closing grant's frames
+/// still owe CQEs. The switch defers, writes no marker, keeps the successor,
+/// and proceeds once the release walk has emptied the ring.
+#[test]
+fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty() {
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer();
+    client.leased_test_set_window(4);
+    client.leased_test_hold_completions(&[1, 2, 3]);
+    let timeline = WriteTimeline::default();
+    client.wait_closing_extent(true).unwrap();
+    for sequence in 0..3 {
+        assert!(
+            matches!(
+                client
+                    .submit_leased_group(
+                        1,
+                        vec![fixture.batch(sequence)],
+                        &timeline,
+                        2,
+                        true,
+                        false
+                    )
+                    .unwrap(),
+                LeasedSubmit::Submitted(id) if id == sequence + 1
+            ),
+            "frame {sequence} was not submitted"
+        );
+    }
+    // The successor names another namespace, as a file rollover onto a new
+    // export does. Restored below so the post-release retry can open it.
+    let successor = client.live_leased.next.as_mut().expect("a prelease");
+    let original_nsid = successor.binding.nsid;
+    successor.binding.nsid += 1;
+    let LeasedSubmit::Deferred(batches) = client
+        .submit_leased_group(1, vec![fixture.big_batch(3)], &timeline, 2, true, false)
+        .unwrap()
+    else {
+        panic!("the switch ran across a namespace rebind with slots in flight");
+    };
+    assert_eq!(batches.len(), 1, "the deferred frame changed its batches");
+    assert!(
+        client.live_leased.closing.is_none(),
+        "the closing grant was retired before the rebind was legal"
+    );
+    assert!(
+        client.live_leased.next.is_some(),
+        "the deferred switch consumed the successor grant"
+    );
+    assert_eq!(
+        fixture.metrics.snapshot().counts.leased_skip_markers,
+        0,
+        "the tail marker was written before the rebind was legal"
+    );
+    client
+        .live_leased
+        .next
+        .as_mut()
+        .expect("a prelease")
+        .binding
+        .nsid = original_nsid;
+    let mut released = Vec::new();
+    client.leased_test_release_held();
+    client.drain_leased_flights(&mut released, None).unwrap();
+    assert_eq!(
+        released.len(),
+        3,
+        "the closing grant's frames did not release"
+    );
+    let receipts = client
+        .submit_and_drain_leased_group(1, batches, &timeline, 2)
+        .unwrap();
+    assert_eq!(
+        client
+            .leased_test_write_submissions()
+            .iter()
+            .rev()
+            .find(|(offset, len)| *offset == 16384 && *len > 0)
+            .map(|(offset, _)| *offset),
+        Some(16384),
+        "the retried frame did not start at the successor grant"
+    );
+    assert!(
+        !receipts.is_empty(),
+        "the retried frame released no receipt"
+    );
+    client.close_leased_extent(&mut Vec::new(), None).unwrap();
 }

@@ -12,7 +12,7 @@
 //! with the caller's allocate transaction.
 
 pub(super) mod allocation;
-pub(super) mod completion;
+pub(crate) mod completion;
 mod control;
 pub(super) mod core;
 mod dependencies;

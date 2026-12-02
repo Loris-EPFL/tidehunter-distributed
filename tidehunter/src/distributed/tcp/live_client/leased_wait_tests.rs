@@ -521,7 +521,7 @@ fn leased_wait_clamp_bounds_one_call_and_counts_its_slices() {
         counts.leased_worker_wait_polls
     );
     assert!(
-        !client.live_leased.flights.is_empty(),
+        !client.live_leased.slots.is_empty(),
         "a held completion released a frame before the caller progressed"
     );
     client.leased_test_release_held();
@@ -642,7 +642,8 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
     );
     // Pin the flight deadline: the second call must stop at it, not at a
     // fresh clamp window, and a call past it must spend no slice.
-    client.live_leased.flights[0].deadline = Instant::now() + Duration::from_millis(2);
+    client.live_leased.slots.at_mut(0).unwrap().deadline =
+        Instant::now() + Duration::from_millis(2);
     client
         .wait_leased_flights(true)
         .expect("the first window is not an error");

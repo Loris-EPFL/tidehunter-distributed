@@ -76,6 +76,11 @@ pub struct LiveCompletion {
     /// Observation time of the request's last terminal CQE.
     pub completed_at: Instant,
     pub result: Result<LiveIoResult, LiveIoError>,
+    /// The write's errno, captured where its CQE was parsed. A pass can reap
+    /// several write CQEs, and the queue-level `last_write_errno` then names
+    /// only the last one; this field keeps each completion's own verdict so a
+    /// failure behind a later success is not misread as an unknown outcome.
+    pub errno: Option<i32>,
 }
 
 /// Times are cumulative nanoseconds. Namespace flushes use barrier counters.
@@ -1480,13 +1485,17 @@ impl LiveIo {
             } else {
                 self.next_completion_result.take().unwrap_or(result)
             };
-            if write {
+            let errno = if write {
                 // A successful write clears the record, so the value always
                 // names the latest write's outcome and never an older failure.
                 // Read after the test override, which stands in for the device's
                 // verdict; without it the production order is unchanged.
-                self.last_write_errno = (result < 0).then_some(-result);
-            }
+                let errno = (result < 0).then_some(-result);
+                self.last_write_errno = errno;
+                errno
+            } else {
+                None
+            };
             self.stats.completions += 1;
             if let Some(started) = submitted {
                 self.stats.submit_to_cq_ns += started.elapsed().as_nanos();
@@ -1596,6 +1605,7 @@ impl LiveIo {
                     id: request,
                     completed_at: Instant::now(),
                     result,
+                    errno,
                 };
                 #[cfg(test)]
                 if self.held_ids.contains(&request) {

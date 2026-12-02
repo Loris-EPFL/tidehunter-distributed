@@ -1219,7 +1219,7 @@ fn timeout_probe_escalates_to_the_data_path_when_the_queue_stalls() {
     // retimed window is already spent, which is the escalation.
     client
         .live_leased
-        .flights
+        .slots
         .front_mut()
         .expect("one outstanding flight")
         .deadline = Instant::now();
@@ -1520,12 +1520,12 @@ struct ExtentSnapshot {
     segment_bytes: u64,
 }
 
-fn snapshot(extent: &super::ExtentState) -> ExtentSnapshot {
+fn snapshot(extent: &super::Extent) -> ExtentSnapshot {
     ExtentSnapshot {
         token: extent.lease.extent.token,
         start: extent.lease.extent.start,
         end: extent.lease.extent.end,
-        cursor: extent.cursor,
+        cursor: extent.cursor(),
         path: extent.lease.extent.segment.path.clone(),
         segment_bytes: extent.lease.extent.segment.bytes,
     }
