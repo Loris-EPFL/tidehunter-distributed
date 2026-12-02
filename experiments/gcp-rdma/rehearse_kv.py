@@ -76,7 +76,8 @@ CONTAINER_PREFIX = "reh-"
 COORDINATOR = "coordinator"
 OWNER_COUNT = 5
 # Fragment bytes of each owner WAL geometry, as in cloud_controller's geometry map.
-REHEARSAL_FRAGMENT_BYTES = {"research": 4 * 1024**2, "native_default": 128 * 1024**2}
+REHEARSAL_FRAGMENT_BYTES = {"research": 4 * 1024**2, "native_default": 128 * 1024**2,
+                            "paper": 1024 * 1024**2 - 4096}
 # RFC 2544 benchmarking space: private, not loopback, so the production live
 # route validator admits it. The driver creates these on a scoped dummy link.
 COORDINATOR_ADDRESS = "198.18.0.10"
