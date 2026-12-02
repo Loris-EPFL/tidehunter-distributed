@@ -351,6 +351,7 @@ impl WalMapper {
                 files: Arc::new(ArcSwap::from_pointee(WalFiles {
                     base_path: PathBuf::new(),
                     files: BTreeMap::new(),
+                    created: false,
                     read_pins: None,
                 })),
             },

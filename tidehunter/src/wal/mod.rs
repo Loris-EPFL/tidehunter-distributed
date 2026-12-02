@@ -72,6 +72,10 @@ pub struct Wal {
     /// single-node `Db` syncs each WAL's current file instead.
     #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
     synced_below: AtomicU64,
+    /// One-shot: this open created the stream's first file, which still holds
+    /// no byte any writer could find stale. Cleared by the first writer that
+    /// starts in that file.
+    first_file_created: std::sync::atomic::AtomicBool,
 }
 
 /// Sampled native benchmark barrier work, not isolated device latency.
@@ -486,6 +490,9 @@ impl Wal {
             }
             preparation
         };
+        // Read before `files` moves into the struct: the flag is one shot and
+        // one `Wal` creates each writer once.
+        let first_file_created = std::sync::atomic::AtomicBool::new(files.load().created);
         let wal = Wal {
             files,
             layout,
@@ -498,6 +505,7 @@ impl Wal {
             #[cfg(feature = "experimental-distributed")]
             external_preparation,
             synced_below: AtomicU64::new(0),
+            first_file_created,
         };
         Ok(Arc::new(wal))
     }
@@ -524,12 +532,22 @@ impl Wal {
             #[cfg(feature = "experimental-distributed")]
             external_preparation: Arc::new(external::ExternalPreparation::new(false)),
             synced_below: AtomicU64::new(0),
+            first_file_created: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn external_prewrite_stats(&self) -> (u64, u64, u64) {
         self.external_preparation.stats()
+    }
+
+    /// Takes the one-shot claim that this open created the stream's first
+    /// file. The file then holds no byte a writer could find stale: it is a
+    /// hole or a fallocated extent. Relaxed: the flag only decides whether the
+    /// calling thread clears pages it owns through its own mapping, and no
+    /// other thread reads data through it.
+    fn take_first_file_created(&self) -> bool {
+        self.first_file_created.swap(false, Ordering::Relaxed)
     }
 
     fn is_retained(&self) -> bool {
@@ -1478,7 +1496,18 @@ impl WalIterator {
             );
         }
 
-        self.clear_fragment_from_position(position);
+        // A writer that starts in file 0 of a stream this open created has
+        // nothing to clear: the new file reads as zero everywhere. Skipping the
+        // clear avoids faulting and journaling one page per 4 KiB of the first
+        // fragment inside the caller's open. At a 1 GiB fragment that clear
+        // costs seconds per stream and, with one stream per owner opening at
+        // once, exceeds the owner's fencing deadline. Every other writer keeps
+        // the clear, so a stale frame above its start can never replay.
+        let fresh_start = self.wal.layout.locate_file(position) == position::WalFileId(0)
+            && self.wal.take_first_file_created();
+        if !fresh_start {
+            self.clear_fragment_from_position(position);
+        }
 
         let syncer = WalSyncer::start(
             self.wal.metrics.clone(),
@@ -1671,6 +1700,10 @@ impl WalFailPoints {
         self.0.load().fp_multi_write_before_write_buf.fp();
     }
 }
+
+#[cfg(test)]
+#[path = "fresh_stream_tests.rs"]
+mod fresh_stream_tests;
 
 #[cfg(test)]
 mod tests {
