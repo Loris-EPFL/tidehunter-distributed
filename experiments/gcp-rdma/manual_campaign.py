@@ -108,7 +108,7 @@ REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_si
 # bytes. The coordinator read cache and the value LRU stay disabled in every
 # cell by owner decision. `legacy_case_ids` keeps the old matrix numbers
 # traceable; the digests below bind the exact cell order, ids and fields.
-TWO_TIER_SOURCE_CELLS = 72
+TWO_TIER_SOURCE_CELLS = 102
 TWO_TIER_HEADLINE_REPEATS = {
     'profiles': ['read-concurrent', 'write-concurrent'], 'value_size': 8192,
     'concurrency': 16, 'repeats': [1, 2]}
@@ -118,10 +118,176 @@ TWO_TIER_HEADLINE_REPEATS = {
 TWO_TIER_QUEUE_CELLS = {
     'profiles': ['read-concurrent', 'read-many32'], 'value_size': 8192,
     'concurrency': 16, 'tier': 'native', 'io_queues': [8, 16]}
-TWO_TIER_WINDOW_HOURS = 4
-TWO_TIER_CELL_MINUTES = 2.2
+# Measured time model from the 2026-11-30 relaunch (run bench-0963c110e1cd45d3):
+# 70 cells ran from the first to the last checkpoint in 06:30:02Z -> 07:14:29Z,
+# 44 min 27 s = 44.45 min, so 0.635 min per cell. The reviewed cell model is
+# 0.7 min per cell: it covers that measurement plus the ten seconds each
+# duration-bound probe adds.
+# The window is per-cell time plus the reviewed fleet overhead (in-place runtime
+# preparation, export reserve and cleanup margin). With the capacity ladder the
+# launch matrix holds 93 cells after the synchronous read copies are dropped, so
+# at 0.7 min per cell the model is 93 x 0.7 + 45 = 110.1 min inside two and a half
+# hours, leaving 39.9 min of spare above the 15 min margin. The 2.5 h window is the owner's budget decision:
+# a three-hour fleet would put the five-owner plus native-twin gate at 497.38,
+# above the 495.00 watch stop.
+TWO_TIER_WINDOW_HOURS = 2.5
+TWO_TIER_CELL_MINUTES = 0.7
 TWO_TIER_FLEET_MINUTES = 45
 TWO_TIER_MARGIN_MINUTES = 15
+# M3 capacity series and M5 latency series, plus the M1 read-profile cell.
+# The capacity probe keeps the reviewed 8 KiB read and write cells and changes
+# only the client shard count, so a sharded client series is comparable with the
+# single-shard rows. The capacity probes, the read latency probes and the durable
+# write latency probes are all duration-bound: ten seconds of closed-loop calls at
+# 1, 4, 8 and 16 callers, the read series with and without the live polled queues
+# (L1), and one PM QoS arm (L2) at 1 and 16 callers.
+#
+# A duration-bound cell must never end on its operation ceiling before its
+# wall-clock bound. The 2-owner stage3-4 rehearsal stopped on S3-B1-c8-native-cache0
+# when a one-million-call ceiling arrived at 18.4 s, so each ceiling is the bound
+# times a generous peak for that operation times three. The one-host native twin
+# answers 8 KiB reads above one million calls per second and page-cache writes
+# above three hundred thousand per second, and the ceilings below cover that
+# fastest arm for both.
+#
+# Measured bases for those peaks on one laptop with the release binary, 8 KiB
+# values, sixteen callers, the in-process native backend: 8 KiB reads near
+# 600k/s and page-cache writes at 18.6k/s. A server guest is faster, so the peaks
+# used are 1.5M reads/s and 100k writes/s.
+#
+# Bounds of one ten-second cell at its ceiling. The raw sample writer streams one
+# row per call through its bounded 4096-row queue, about 160 bytes per row, so a
+# 45 million-call read ceiling bounds samples.csv at about 7.2 GB and a 3 million
+# write ceiling at about 480 MB. A write cell stores a new 8 KiB version per call:
+# 3 million writes bound the WAL growth of one cell at 24 GB (8 GB at the
+# reachable 100k/s), against the 128 MiB fragments in 10 GiB owner WAL files and
+# the guest local SSD. The write ceiling also fits the prepared owner capacity:
+# (keys + warmup + ceiling) / 5 owners + 4096 = 604,921 batches per partition,
+# below the 1,000,000 the prepare step admits. A read cell's write batches stay at
+# the preload count, so its ceiling has no prepared-owner bound.
+TWO_TIER_BOUND_SECONDS = 10
+TWO_TIER_LATENCY_READ_LANES = 8
+TWO_TIER_CAPACITY_CALLERS = 128
+TWO_TIER_CAPACITY_SHARDS = 16
+TWO_TIER_READ_CEILING = 45_000_000   # 10 s x 1.5M reads/s x 3
+TWO_TIER_WRITE_CEILING = 3_000_000   # 10 s x 100k writes/s x 3
+# Sui checkpoints are prepared with the largest batch the shared kv-research
+# owner layout admits: its live prep fixes the group bound at 4 MiB - 8
+# (`backends/tidehunter.rs:388-391`), so storage.rs:154-157 admits at most this
+# batch byte bound. The Sui deployment bound is 8 MiB encoded; the measured
+# batches are 256 x 1 KiB (about 278 KiB encoded), far below either bound, so the
+# bound changes only admission and recovery sizing, not the measured work.
+SUI_CHECKPOINT_BATCH_LIMITS = {
+    'max_operations': 65536,
+    'max_encoded_bytes': workflow_input.cloud_campaign.admitted_group_batch_bytes(),
+}
+SUI_CHECKPOINT_LIVE_REQUESTS = (
+    workflow_input.cloud_campaign.required_live_inflight_requests(
+        SUI_CHECKPOINT_BATCH_LIMITS))
+SUI_CHECKPOINT_LIVE_OVERRIDE = (
+    {'live_max_inflight_requests': SUI_CHECKPOINT_LIVE_REQUESTS}
+    if SUI_CHECKPOINT_LIVE_REQUESTS
+    > workflow_input.cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS else {})
+
+TWO_TIER_CELL_SERIES = [
+    # Sui-shaped series (WriteResearch / SUI-CONCURRENCY §1.2-1.3, §4; mainnet
+    # sizes RESULTS.md). The 57 historical comparison cells stay untouched; every
+    # entry below is a new probe. Reads are duration-bound, profile off, and use
+    # client_shards = concurrency (<=16) so the benchmark generator is not the
+    # dispatch gate at c8/c16 (CpuResearch R1: one dispatcher reached 9.33 of 16).
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-read-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING}}
+      for c in (1, 2, 4, 8, 16)],
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-read-c' + str(c) + '-poll1',
+       'overrides': {'concurrency': c, 'client_shards': c, 'live_poll_queues': 1,
+                     'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING}}
+      for c in (1, 16)],
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 8192,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-read-8k-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING}}
+      for c in (1, 16)],
+    *[{'profiles': ['read-many32'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-getmany8-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'batch_size': 8,
+                     'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING}}
+      for c in (1, 4, 16)],
+    # Existence checks are not an engine operation; absent keys at c16 are the
+    # reviewed proxy (index/bloom negative lookup, no value fetch).
+    {'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+     'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-exists-proxy-c16',
+     'overrides': {'concurrency': 16, 'client_shards': 16, 'caller_dispatch': True,
+                   'mix': {'read': 0, 'put': 0, 'delete': 0, 'missing_read': 100,
+                           'get_many': 0, 'put_batch': 0},
+                   'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                   'measurement_operations': TWO_TIER_READ_CEILING}},
+    # Checkpoint-shaped put_batch: 256 x 1 KiB, Sui deployment batch limits
+    # (max_operations 65,536 / max_encoded_bytes 8,388,608; local://WriteResearch.md
+    # section 1 lines 38-40 cite the Sui deployment config).
+    *[{'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['synchronous', 'native'],
+       'suffix': 'sui-checkpoint-batch256-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'batch_size': 256,
+                     'mix': {'read': 0, 'put': 0, 'delete': 0, 'missing_read': 0,
+                             'get_many': 0, 'put_batch': 100},
+                     'batch_limits': dict(SUI_CHECKPOINT_BATCH_LIMITS),
+                     **SUI_CHECKPOINT_LIVE_OVERRIDE,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_WRITE_CEILING}}
+      for c in (1, 2, 4)],
+    {'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+     'repeat': 0, 'tiers': ['synchronous', 'native'],
+     'suffix': 'sui-checkpoint-batch256-catchup-c16',
+     'overrides': {'concurrency': 16, 'client_shards': 16, 'caller_dispatch': True,
+                   'batch_size': 256,
+                   'mix': {'read': 0, 'put': 0, 'delete': 0, 'missing_read': 0,
+                           'get_many': 0, 'put_batch': 100},
+                   'batch_limits': dict(SUI_CHECKPOINT_BATCH_LIMITS),
+                   **SUI_CHECKPOINT_LIVE_OVERRIDE,
+                   'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                   'measurement_operations': TWO_TIER_WRITE_CEILING}},
+    # One large checkpoint value: 64 KiB scalar put (the harness value bound is
+    # 64 KiB, so the 129 KiB mainnet value is represented by this proxy).
+    {'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 65536,
+     'repeat': 0, 'tiers': ['synchronous', 'native'], 'suffix': 'sui-checkpoint-64k-c1',
+     'overrides': {'concurrency': 1, 'client_shards': 1, 'caller_dispatch': True,
+                   'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                   'measurement_operations': TWO_TIER_WRITE_CEILING}},
+    *[{'profiles': ['write-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['synchronous', 'native'], 'suffix': 'sui-put-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_WRITE_CEILING}}
+      for c in (1, 2, 4)],
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-cap-read-' + str(rate),
+       'overrides': {'concurrency': TWO_TIER_CAPACITY_CALLERS,
+                     'client_shards': TWO_TIER_CAPACITY_SHARDS,
+                     'offered_ops_per_second': rate,
+                     'measurement_operations': rate * TWO_TIER_BOUND_SECONDS,
+                     'capacity_step': {'operation': 'read'}}}
+      for rate in (100_000, 200_000, 400_000, 800_000)],
+    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
+       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-diag-c' + str(c),
+       'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
+                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
+                     'measurement_operations': TWO_TIER_READ_CEILING,
+                     'read_profile': 4096, 'diagnostic': 'read_profile'}}
+      for c in (1, 16)],
+]
+# Cells each source-series entry adds per durability tier of its source cell.
+TWO_TIER_SERIES_CELLS = 35
+
 TWO_TIER_SOURCE_SPEC = {
     'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
     'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],
@@ -136,6 +302,18 @@ TWO_TIER_SOURCE_SPEC = {
     'cohorts': ['primary_rf1', 'cold_os_cache'],
     'cache': ['off'],
     'client_shards': 1, 'oracle_presence': 'legacy',
+    # W1 parity: the distributed owner WAL runs the native geometry (128 MiB
+    # fragments in 10 GiB files) instead of the earlier research geometry, so the
+    # write cells compare the same WAL geometry as their native twin.
+    'owner_wal_geometry': 'native_default',
+    'capture_block_sizes': True,
+    # Reads never touch the durability path, so one native-tier copy of every pure
+    # read cell stays, marked read-path-tier-independent, and its synchronous copy
+    # is dropped. Write-only and mixed cells keep both tiers.
+    'drop_synchronous_reads': True,
+    # Reviewed one-variable probes appended after the historical cells. Each
+    # clone keeps the source cell's workload and changes only the named fields.
+    'cell_series': TWO_TIER_CELL_SERIES,
     'legacy_case_ids': {
         'prefix': '5o-',
         'numbers': {
@@ -172,17 +350,20 @@ TWO_TIER_SOURCE_SPEC = {
         },
     },
 }
-TWO_TIER_SOURCE_MATRIX_SHA256 = '86848ace4e11a260b57bdc69bde8628c708fcc4511c6713437393397e50a9f43'
+TWO_TIER_FLOOR_CELLS = workflow_input.cloud_campaign.FLOOR_CELLS_V1
+TWO_TIER_FLOOR_TWIN_CELLS = workflow_input.cloud_campaign.FLOOR_TWIN_CELLS_V1
+
+TWO_TIER_SOURCE_MATRIX_SHA256 = 'ba75260d7525b406c2a56aa7896812798357bbde62130946542f0ca6d15369a2'
 # The launch matrix: the reviewed source without its two cold-OS-cache cells.
 # The legacy number 348 named only those cells, so it is not part of the 70-cell
 # mapping; every other cell keeps its exact id, fields and legacy number.
-TWO_TIER_CELLS = 70
+TWO_TIER_CELLS = 99
 TWO_TIER_SPEC = copy.deepcopy(TWO_TIER_SOURCE_SPEC)
 TWO_TIER_SPEC['cohorts'] = ['primary_rf1']
 TWO_TIER_SPEC['max_cases'] = TWO_TIER_CELLS
 TWO_TIER_SPEC['legacy_case_ids']['numbers'].pop(
     'tidehunter_nvme_rdma-65536-cold-os-large-cold_os_cache-r0')
-TWO_TIER_MATRIX_SHA256 = '9b39dc2c2d319667bcf5a9ccec37cee4eb8f3d34519064b19c093d7afd53014b'
+TWO_TIER_MATRIX_SHA256 = 'd789fc250b3b9ace09947a00284c526ca0c576600e827b8abec37242002152fc'
 
 # Native single-host twin. The 68 mirrorable distributed cells map one to one
 # onto 68 native cells on one z4m-highmem-16 host: the same profile, operation
@@ -195,17 +376,25 @@ TWO_TIER_MATRIX_SHA256 = '9b39dc2c2d319667bcf5a9ccec37cee4eb8f3d34519064b19c093d
 # distributed `synchronous` tier persists once per covering group, so its twin
 # runs `value_wal_group_barrier`. Native runs in one process on one host, which
 # is the topology difference this campaign labels.
-NATIVE_TWIN_CELLS = 68
+NATIVE_TWIN_CELLS = 85
+# The launched native-twin matrix is the mirrored cells plus the two local-SSD
+# floor cells (cloud_campaign.FLOOR_TWIN_CELLS_V1). Campaign accounting uses the
+# launched count; the mirrored count names the derivation digest only.
+NATIVE_TWIN_LAUNCH_CELLS = NATIVE_TWIN_CELLS + len(
+    workflow_input.cloud_campaign.FLOOR_TWIN_CELLS_V1)
 NATIVE_TWIN_WINDOW_HOURS = 4
-# Same reviewed per-cell workload model as the distributed cells. Native never
-# gets a shorter quote than the remote fleet it mirrors.
-NATIVE_TWIN_CELL_MINUTES = 2.2
+# Same measured per-cell model as the distributed cells: 0.635 min per cell from
+# the 2026-11-30 relaunch, raised to 0.7 min for the ten-second probes, which
+# leaves 122.9 min of spare inside the twin's four-hour window.
+NATIVE_TWIN_CELL_MINUTES = 0.7
 # One host: 900 s runtime preparation + 900 s export reserve + 720 s campaign
 # margin = 2520 s, rounded up to 45 minutes.
 NATIVE_TWIN_FLEET_MINUTES = 45
 # The whole-hour window must clear the model by this reviewed margin.
 NATIVE_TWIN_MARGIN_MINUTES = 15
-NATIVE_TWIN_MATRIX_SHA256 = 'd4b8409215c91904e3655084caa630758d2d0d9942095e80bfc8ac41f67c7663'
+NATIVE_TWIN_MATRIX_SHA256 = 'dc2cf79cfc000ee79910f564968208736ca8948a9c4268adeb6e3ca988cad15a'
+# The launch matrix adds the two local-SSD floor cells to the derived twin.
+NATIVE_TWIN_LAUNCH_SHA256 = '983616143347bcd71f559f11a75f245152cf17632a2aaa2f247f1d4ba0f5e737'
 NATIVE_TWIN_SPEC = {
     'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
     'seed': 1775, 'repeats': 1, 'value_sizes': [64, 256, 1024, 8192, 65536],
@@ -216,6 +405,7 @@ NATIVE_TWIN_SPEC = {
     # One coordinator host and no owners: the native client runs in process.
     'owner_hosts': 0, 'machine_type': workflow_input.cloud_campaign.NATIVE_TWIN_MACHINE,
     'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
+    'capture_block_sizes': True,
     'native_twin': {
         'source_spec': {key: copy.deepcopy(value) for key, value in TWO_TIER_SOURCE_SPEC.items()
                         if key != 'suite'},
@@ -469,6 +659,12 @@ def reservation_seconds(spec):
     # Only explicitly reviewed durations may use a fractional hour.
     if type(reviewed_hours) is float and type(hours) is float and hours == reviewed_hours:
         return int(hours * 3600)
+    # The five-owner window is a reviewed fractional duration of its own: two and
+    # a half hours, the smallest window that holds the 119-cell model of 0.7 min
+    # per cell plus the 45 min fleet overhead and the 15 min margin.
+    if (type(hours) is float and hours == TWO_TIER_WINDOW_HOURS
+            and spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']):
+        return int(hours * 3600)
     if type(hours) is not int or not 2 <= hours <= 6:
         raise ValueError('reservation_hours must be an integer from 2 to 6')
     return hours * 3600
@@ -584,7 +780,8 @@ def _reviewed_jobs(spec):
         jobs = workflow_input.cloud_campaign.make_matrix(
             {key: value for key, value in spec.items()
              if key not in ('suite', 'reservation_hours')})
-        if len(jobs) != NATIVE_TWIN_CELLS or _digest(_json(jobs)) != NATIVE_TWIN_MATRIX_SHA256:
+        if (len(jobs) != NATIVE_TWIN_CELLS + len(TWO_TIER_FLOOR_TWIN_CELLS)
+                or _digest(_json(jobs)) != NATIVE_TWIN_LAUNCH_SHA256):
             raise ValueError('native twin matrix differs from the reviewed specification')
         return jobs
     # P13 and P16 pin the reservation as part of their exact reviews;
@@ -683,7 +880,7 @@ def _check_config(config, spec, surcharge_cents):
         raise ValueError('machine type differs from reviewed specification')
     if (spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']
             and reservation_seconds(spec) != TWO_TIER_WINDOW_HOURS * 3600):
-        raise ValueError('five-owner matrix requires the reviewed four-hour window')
+        raise ValueError('five-owner matrix requires the reviewed two-and-a-half-hour window')
     if (spec.get('native_twin') is not None
             and reservation_seconds(spec) != NATIVE_TWIN_WINDOW_HOURS * 3600):
         raise ValueError('native twin requires the reviewed four-hour window')
@@ -1660,6 +1857,16 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
     root = runtime['package_root']
     mailbox = gcp_runtime.RemoteMailbox(_StoreApi(store, config['bucket']), config['bucket'],
                                         state['run_id'], fleet, state['source_sha256'], state['deadline'])
+    if spec.get('capture_block_sizes') is True:
+        # D1: the real block sizes of every host's NVMe devices, captured once
+        # per fleet at readiness and bound into the campaign state and each case
+        # receipt.
+        import mailbox_exec
+        block_sizes = await _blocking(mailbox_exec.capture_block_sizes, mailbox, fleet, output)
+        block_key = state['run_id'] + '/block-sizes.json'
+        await _blocking(_put_json, store, block_key, block_sizes)
+        state['block_sizes'] = {'key': block_key, 'sha256': _digest(_json(block_sizes))}
+        await _blocking(campaign.save, path, state)
     if len(fleet) > 2:
         state['headroom_probe'] = await _headroom(mailbox, fleet, state, root, rdma_device, output)
         await _blocking(campaign.save, path, state)

@@ -27,6 +27,18 @@ import cloud_controller as controller  # noqa: E402
 
 CELLS = cloud.PERF_CELL_COUNT
 CEILING_CENTS = 9668
+
+
+def planned_budget(spent_usd):
+    """The repository budget document at one admissible spend total.
+
+    The recorded launch spend (408.76) plus the four-hour perf ceiling (96.68)
+    exceeds the 495.00 watch stop, so a plan test exercises its own arithmetic at
+    a spend the gate admits; admission of the real spend is an owner decision.
+    """
+    value = json.loads((ROOT / 'experiments/gcp-rdma/budget.json').read_text())
+    value['campaign'] = dict(value['campaign'], spent_usd=spent_usd)
+    return value
 BINARY = Path(os.environ.get('KV_RESEARCH_BIN', ROOT / 'target' / 'debug' / 'kv-research'))
 
 
@@ -105,7 +117,8 @@ class PerfSpecTest(unittest.TestCase):
         """The planner never needs the preparing host to size the auto arm."""
         self.assertEqual(cloud.PERF_COORDINATOR_VCPUS, 16)
         self.assertEqual(cloud.resolved_read_lanes(None, 16, 5), 8)
-        plan = manual.dry_run(manual.perf_spec())
+        with mock.patch.object(manual.gcp_budget, 'load', return_value=planned_budget(370.0)):
+            plan = manual.dry_run(manual.perf_spec())
         self.assertEqual(plan['matrix_sha256'], manual.PERF_MATRIX_SHA256)
         jobs = manual._reviewed_jobs(manual.perf_spec())
         auto = next(job for job in jobs if job['perf_cell'] == 'lanesauto')
@@ -129,7 +142,7 @@ class PerfSpecTest(unittest.TestCase):
         two_tier = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
         self.assertEqual(manual.TWO_TIER_MATRIX_SHA256,
-                         '9b39dc2c2d319667bcf5a9ccec37cee4eb8f3d34519064b19c093d7afd53014b')
+                         'd789fc250b3b9ace09947a00284c526ca0c576600e827b8abec37242002152fc')
 
     def test_case_admission_requires_the_planned_client_lane_count(self):
         jobs = manual._reviewed_jobs(manual.perf_spec())
@@ -151,7 +164,8 @@ class PerfSpecTest(unittest.TestCase):
                 controller.verify_counter_evidence(job, evidence)
 
     def test_dry_run_prints_cells_window_and_gate(self):
-        plan = manual.dry_run(manual.perf_spec())
+        with mock.patch.object(manual.gcp_budget, 'load', return_value=planned_budget(370.0)):
+            plan = manual.dry_run(manual.perf_spec())
         self.assertEqual(plan['cells'], CELLS)
         self.assertEqual(plan['reservation_hours'], manual.PERF_WINDOW_HOURS)
         self.assertEqual(plan['reservation_seconds'], manual.PERF_WINDOW_HOURS * 3600)
@@ -214,11 +228,11 @@ class PreparedAdmissionTest(unittest.TestCase):
             emitted = config['backend']['options']
             actual = emitted['external_remote_config']
             if job.get('live_io_queues') is not None:
-                # The queue-width probes pin only the io queue count; the
-                # engine default queue size and poll count stay reviewed.
+                # A queue probe pins the io queue count; its poll count is the
+                # cell's own reviewed value (zero unless the cell polls).
                 self.assertEqual(actual['live_nvme']['queue_geometry'],
                                  {'io_queues': job['live_io_queues'], 'queue_size': 128,
-                                  'poll_queues': 0}, job['case_id'])
+                                  'poll_queues': job.get('live_poll_queues', 0)}, job['case_id'])
             if job.get('perf_family'):
                 planned = cloud.perf_planned_knobs(job)
                 self.assertEqual(emitted['coordinator_read_cache_bytes'],

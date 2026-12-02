@@ -796,7 +796,8 @@ def finish_case(spec, job, result_dir, *, metrics=None, status='completed', writ
                 read_profile_enabled=None, read_evidence=None, measurement_read_evidence=None,
                 resource_evidence=None, write_diagnostics=None, read_diagnostics=None,
                 read_tier_effective=None, cold_device_evidence=None, correlation_summaries=None,
-                spdk_target_io=None, nvmeof_target_evidence=None, nvmeof_trace_evidence=None):
+                spdk_target_io=None, nvmeof_target_evidence=None, nvmeof_trace_evidence=None,
+                capacity_step=None, measurement_counter_deltas=None, block_sizes=None):
     started = time.monotonic()
     spec = validate_spec(spec)
     state, _ = state_for(spec)
@@ -844,6 +845,20 @@ def finish_case(spec, job, result_dir, *, metrics=None, status='completed', writ
         terminal['nvmeof_target_evidence'] = nvmeof_target_evidence
     if nvmeof_trace_evidence is not None:
         terminal['nvmeof_trace_evidence'] = nvmeof_trace_evidence
+    if capacity_step is not None:
+        # The controller admits this verdict; the exporter renders it from the
+        # published selection, so an unsustained step stays visible in monitoring.
+        terminal['capacity_step'] = capacity_step
+    if measurement_counter_deltas is not None:
+        # Device and scheduler deltas of the measured interval, already bounded to
+        # admitted fields by the controller; the exporter derives per-call values.
+        terminal['measurement_counter_deltas'] = measurement_counter_deltas
+    if block_sizes is not None:
+        # The fleet readiness capture, already hash-checked against its receipt
+        # binding by the controller; the exporter renders the live gauges.
+        if not isinstance(block_sizes, dict):
+            raise ValueError('block-size evidence must be the admitted fleet artifact')
+        terminal['block_sizes'] = block_sizes
     import campaign_exporter
     if 'read_evidence' in terminal:
         terminal['read_evidence'] = campaign_exporter.project_read_evidence(terminal['read_evidence'])
@@ -1509,6 +1524,10 @@ def main():
             command.add_argument('--resource-evidence', type=Path)
             command.add_argument('--write-diagnostics', type=Path)
             command.add_argument('--read-diagnostics', type=Path)
+            command.add_argument('--capacity-step', type=Path,
+                                 help='admitted capacity-ladder verdict JSON')
+            command.add_argument('--measurement-counter-deltas', type=Path,
+                                 help='admitted measurement counter delta evidence JSON')
     command = commands.add_parser('export')
     command.add_argument('--destination', type=Path, required=True)
     command = commands.add_parser('replay')
@@ -1555,7 +1574,10 @@ def main():
                     nvmeof_trace_evidence=load_json(args.nvmeof_trace_evidence) if args.nvmeof_trace_evidence else None,
                     resource_evidence=load_json(args.resource_evidence) if args.resource_evidence else None,
                     write_diagnostics=load_json(args.write_diagnostics) if args.write_diagnostics else None,
-                    read_diagnostics=load_json(args.read_diagnostics) if args.read_diagnostics else None)
+                    read_diagnostics=load_json(args.read_diagnostics) if args.read_diagnostics else None,
+                    capacity_step=load_json(args.capacity_step) if args.capacity_step else None,
+                    measurement_counter_deltas=(load_json(args.measurement_counter_deltas)
+                                                if args.measurement_counter_deltas else None))
             elif args.command == 'export':
                 answer = export_session(spec, args.destination)
             elif args.command == 'verify':

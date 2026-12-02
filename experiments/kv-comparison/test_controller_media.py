@@ -91,7 +91,9 @@ class MediaEvidenceTests(unittest.TestCase):
     def test_fio_summary_uses_raw_io_and_depth(self):
         job = {"case_id": "case", "fio": {"location": "local_file", "block_bytes": 4096, "queue_depth": 16}}
         raw = {"jobs": [{"read": {"total_ios": 5, "io_bytes": 20480, "runtime": 1,
-                                   "clat_ns": {"percentile": {"50.000000": 1, "99.000000": 2, "99.900000": 3}}},
+                                   "clat_ns": {"percentile": {"50.000000": 1, "90.000000": 2,
+                                                              "99.000000": 2, "99.900000": 3},
+                                               "mean": 2, "bins": []}},
                          "write": {"total_ios": 0}, "elapsed": 10, "error": 0, "iodepth_level": {"16": 90.0}}]}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fio.json"
@@ -156,7 +158,7 @@ class MediaEvidenceTests(unittest.TestCase):
             instance.request = MagicMock(return_value={"raw_base64": base64.b64encode(raw).decode(),
                 "argv": argv, "device_identity": "259:0", "scratch": {"size": 2**31},
                 "opened_read_only": True, "actual_direct": True})
-            with patch.object(controller.cloud_campaign, "validate_focused_job"):
+            with patch.object(controller.cloud_campaign, "validate_case_job"):
                 receipt = instance.run_fio_case(job)
             self.assertEqual(receipt["status"], "completed")
             self.assertEqual((Path(tmp) / "cases/case/fio_raw.json").read_bytes(), raw)
@@ -180,3 +182,25 @@ class MediaEvidenceTests(unittest.TestCase):
         self.assertIn("exit status 0", message)
         self.assertIn("tail-message", message)
         self.assertNotIn("z" * 1024, message)
+
+class ArchivedFioShapeTests(unittest.TestCase):
+    """Raw output from before the current floor schema stays admissible."""
+
+    def test_archived_raw_without_optional_latencies_is_not_a_failure(self):
+        job = {"case_id": "case", "fio": {"location": "local_file", "block_bytes": 4096,
+                                          "queue_depth": 1}}
+        raw = {"jobs": [{"read": {"total_ios": 5, "io_bytes": 20480,
+                                  "clat_ns": {"percentile": {"50.000000": 1, "99.000000": 2,
+                                                             "99.900000": 3}}},
+                         "write": {"total_ios": 0}, "elapsed": 10, "error": 0,
+                         "iodepth_level": {"1": 100}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fio.json"
+            path.write_text(json.dumps(raw))
+            evidence = controller.fio_result_from_raw(
+                job, path, device_identity="259:0", namespace_uuid="scratch",
+                region_bytes=2**31, opened_read_only=True, actual_direct=True,
+                quiescent=True, target_buffered_io=None)
+            self.assertNotIn("p90", evidence["latency_ns"])
+            self.assertNotIn("mean", evidence["latency_ns"])
+            self.assertFalse(controller.analyze._verify_fio_raw(path.read_bytes(), evidence)[0])

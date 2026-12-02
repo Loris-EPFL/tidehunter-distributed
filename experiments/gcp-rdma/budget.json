@@ -6,11 +6,11 @@
   "quote_description": "USD conservative CI reservation for exactly six z4m-highmem-16 hosts in us-central1 for at most four hours: public on-demand VM/mandatory-Local-SSD rate $3.287109973 per host-hour, rounded compute base $78.90; $11.10 allowance for boot disks, object storage/requests and result transfer. Source: https://cloud.google.com/products/compute/pricing/storage-optimized . Estimate, not an invoice or project-wide hard spending cap; extra fleets, other machine types/regions and artifact retention beyond the campaign are not included in this CI quote. The reviewed manual campaign has its own aggregate $145 quote for one six-host six-hour fleet, including in-place runtime preparation and first-two-host qualification before the suite: rounded compute $118.34 and up to $26.66 for non-compute charges. The editable weekly limit applies to the shared GCP benchmark ledger for both manual and CI campaigns; paid CI activation stays disabled until guest-image and artifact-volume admission are qualified.",
   "campaign": {
     "cap_usd": 500.0,
-    "spent_usd": 382.76,
+    "spent_usd": 408.76,
     "hosts": 3,
     "nanodollars_per_host_hour": 3287109973,
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
-    "note": "True spend USD 382.76 = USD 378.83 sealed total plus USD 3.33 for the failed five-owner run and USD 0.60 for the completed native twin (host-hour estimates)."
+    "note": "True spend USD 408.76 = USD 382.76 earlier total plus USD 26.00 for the 2026-11-30 relaunch bench-0963c110e1cd45d3: six z4m-highmem-16 hosts from about 06:19Z to guest power-off 07:25:35Z, about 6.7 host-hours at USD 3.287109973 per host-hour (about USD 22.00), plus about USD 4.00 for boot disks, object storage and the powered-off interval until deletion. Host-hour estimates from the pricing page; the billing console is authoritative."
   }
 }

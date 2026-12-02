@@ -863,6 +863,87 @@ class MailboxTests(unittest.TestCase):
 
 
 
+class IrqAffinityTests(unittest.TestCase):
+    """Opt-in irdma completion IRQ pinning over a fake sysfs and proc tree."""
+
+    # The PCI sysfs ABI names each msi_irqs entry after its IRQ and keeps the
+    # MSI type as the content; /proc/interrupts names the action. 128 is the
+    # admin vector, 131 a colocated LAN queue with a lowercase name. 129/130 are
+    # the indexed form, 132/133 the current BDF form, 134 the bare 5.15 form.
+    INTERRUPTS = (
+        '          128:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    0-edge  irdma0-AEQ\n'
+        '          129:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    1-edge  irdma0-CEQ0\n'
+        '          130:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    2-edge  irdma0-AEQCEQ1\n'
+        '          131:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    3-edge  ice-ceq0\n'
+        '          132:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    4-edge  irdma-0000:3b:00.0-CEQ-0\n'
+        '          133:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    5-edge  irdma-0000:3b:00.0-AEQCEQ-0\n'
+        '          134:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    6-edge  CEQ\n'
+    )
+
+    def tree(self, root, irqs, interrupts=None):
+        vectors = root / 'sys/class/infiniband/irdma0/device/msi_irqs'
+        vectors.mkdir(parents=True, exist_ok=True)
+        for entry in vectors.iterdir():
+            entry.unlink()
+        for irq in irqs:
+            (vectors / str(irq)).write_text('msix\n')
+        (root / 'proc').mkdir(parents=True, exist_ok=True)
+        (root / 'proc/interrupts').write_text(self.INTERRUPTS if interrupts is None else interrupts)
+
+    def test_pins_only_completion_vectors_with_round_robin_cpus(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.tree(root, (128, 129, 130, 131, 132, 133, 134))
+            for irq in (129, 130, 132, 133, 134):
+                (root / 'proc/irq' / str(irq)).mkdir(parents=True)
+            mapping = runtime.pin_irdma_irqs('irdma0', [0, 2], sysfs=root / 'sys', proc=root / 'proc')
+            self.assertEqual(mapping, {129: 0, 130: 2, 132: 0, 133: 2, 134: 0})
+            for irq, cpu in mapping.items():
+                self.assertEqual(
+                    (root / 'proc/irq' / str(irq) / 'smp_affinity_list').read_text(), f'{cpu}\n')
+
+    def test_failures_name_the_device_or_irq(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'IRQ discovery failed'):
+                runtime.pin_irdma_irqs('absent', [0], sysfs=root / 'sys', proc=root / 'proc')
+            (root / 'sys/class/infiniband/empty/device/msi_irqs').mkdir(parents=True)
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'no MSI-X vector'):
+                runtime.pin_irdma_irqs('empty', [0], sysfs=root / 'sys', proc=root / 'proc')
+            self.tree(root, (128,))
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'no CEQ completion IRQ'):
+                runtime.pin_irdma_irqs('irdma0', [0], sysfs=root / 'sys', proc=root / 'proc')
+            self.tree(root, (129,))
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'IRQ 129'):
+                runtime.pin_irdma_irqs('irdma0', [0], sysfs=root / 'sys', proc=root / 'proc')
+            (root / 'proc/interrupts').unlink()
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'action discovery failed'):
+                runtime.pin_irdma_irqs('irdma0', [0], sysfs=root / 'sys', proc=root / 'proc')
+
+    def test_admission_records_pinning_and_stays_off_by_default(self):
+        addresses = json.dumps([{'ifname': 'eth1', 'addr_info': [{'local': '10.1.0.2'}]}])
+        links = 'link rdma0/1 state ACTIVE netdev eth1'
+
+        def admit(spec):
+            config = {'spec': {'backends': ['tidehunter_nvme_rdma'], **spec},
+                      'platform': {'runtime': {'fleet': fleet()}}}
+            with patch('shutil.which', return_value='/usr/bin/nvme'), \
+                 patch.object(Path, 'is_dir', return_value=True), \
+                 patch.object(Path, 'is_char_device', return_value=True), \
+                 patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='configfs')), \
+                 patch('subprocess.check_output', side_effect=[links, addresses]):
+                return runtime.admit_fabrics(config, 0, {}, '/tmp')
+
+        self.assertNotIn('irq_affinity', admit({}))
+        with patch.object(runtime, 'pin_irdma_irqs', return_value={129: 0}) as pin:
+            proof = admit({'irq_affinity': True})
+        self.assertEqual(pin.call_args.args[0], 'rdma0')
+        self.assertEqual(proof['irq_affinity'],
+                         {'device': 'rdma0', 'pins': [{'irq': 129, 'cpu': 0}]})
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'boolean'):
+            admit({'irq_affinity': 1})
+
+
 class SuiRuntimeTests(unittest.TestCase):
     """The worker admits the Sui campaign runtime without a KV matrix."""
 

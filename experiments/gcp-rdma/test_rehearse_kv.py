@@ -92,6 +92,14 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(cell["rehearsal_dataset_keys_from"], 4096)
         self.assertTrue(rehearse_kv.CASE_ID.fullmatch(cell["case_id"]))
 
+    def test_prepare_cell_sizes_the_wal_file_from_the_cell_geometry(self):
+        job = rehearse_kv.select_cells(matrix())[0]
+        for geometry, expected in (("research", 64 * 1024**2), ("native_default", 256 * 1024**2)):
+            cell = rehearse_kv.prepare_cell({**job, "owner_wal_geometry": geometry}, "abc123", 1024)
+            self.assertEqual(cell["owner_wal_file_bytes"], expected, geometry)
+        with self.assertRaises(rehearse_kv.RehearsalError):
+            rehearse_kv.prepare_cell({**job, "owner_wal_geometry": "other"}, "abc123", 1024)
+
 
 class ScopeTests(unittest.TestCase):
     def scope(self, root):
@@ -1472,10 +1480,10 @@ class NativeTwinRehearsalTest(unittest.TestCase):
         import manual_campaign
         jobs = rehearse_kv.catalogue_jobs(
             rehearse_kv.generation_spec(manual_campaign.native_twin_spec()))
-        self.assertEqual(len(jobs), manual_campaign.NATIVE_TWIN_CELLS)
+        self.assertEqual(len(jobs), manual_campaign.NATIVE_TWIN_CELLS + 2)
         self.assertEqual({job["backend"] for job in jobs}, {"native"})
         self.assertEqual(manual_campaign._digest(manual_campaign._json(jobs)),
-                         manual_campaign.NATIVE_TWIN_MATRIX_SHA256)
+                         manual_campaign.NATIVE_TWIN_LAUNCH_SHA256)
 
     def test_a_real_native_cell_completes_in_each_durability_arm(self):
         import manual_campaign
@@ -1496,7 +1504,7 @@ class NativeTwinRehearsalTest(unittest.TestCase):
             receipt = json.loads(
                 (Path(root) / "work/native/t1/native-rehearsal.json").read_text())
         self.assertTrue(receipt["complete"])
-        self.assertEqual(receipt["matrix_sha256"], manual_campaign.NATIVE_TWIN_MATRIX_SHA256)
+        self.assertEqual(receipt["matrix_sha256"], manual_campaign.NATIVE_TWIN_LAUNCH_SHA256)
         self.assertEqual({cell["native_durability"] for cell in receipt["cells"]},
                          {"value_wal_group_barrier", "page_cache"})
         self.assertTrue(all(cell["status"] == "completed" for cell in receipt["cells"]))
@@ -1508,7 +1516,8 @@ class NativeTwinRehearsalTest(unittest.TestCase):
         spec = manual_campaign.native_twin_spec()
         jobs = manual_campaign._reviewed_jobs(spec)
         order = risk_order.generate_order(jobs)
-        self.assertEqual(order["planned_cases"], manual_campaign.NATIVE_TWIN_CELLS)
+        self.assertEqual(order["planned_cases"],
+                         manual_campaign.NATIVE_TWIN_CELLS + len(manual_campaign.TWO_TIER_FLOOR_TWIN_CELLS))
         self.assertTrue(risk_order.validate_order(jobs, order))
         self.assertEqual([job["case_id"] for job in local_dry_run.ordered_jobs(spec, order)],
                          order["case_ids"])
