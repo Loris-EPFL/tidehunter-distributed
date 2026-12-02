@@ -45,7 +45,7 @@ How code enforces it. `Frontier::synced()` is a lock-free `Acquire` read of an o
 
 ## Native recovery: durable prefix
 
-Config: `RemoteDatabaseConfig::durable_cut` (`DurableCutConfig`: `lag_ms` default 1000, `lag_bytes` default 64 MiB; absent means the defaults). Recovery is always the durable prefix with the extend rule. The `per_owner` and `strict` options are removed designs (tag `archive/multi-design-*`).
+Config: `RemoteDatabaseConfig::durable_cut` (`DurableCutConfig`: `lag_ms` default 1000; `lag_bytes` default `owners * storage.fragment_bytes`, summed over all owners, that is one owner WAL fragment per owner, the unsynced span after which native Tidehunter syncs a WAL; an explicit `lag_bytes` overrides it; absent means the defaults). The owner syncer already syncs at each fragment crossing, so the byte trigger adds syncs only for an owner that holds the cut back. Recovery is always the durable prefix with the extend rule. The `per_owner` and `strict` options are removed designs (tag `archive/multi-design-*`).
 
 Problem. One native WAL loses at most a suffix after a power loss (paper §3.1). With one WAL for each owner, each owner can lose a different suffix. Per-owner recovery can keep `{x=2}` (version 1, owner B, synced) and lose `{x=1, y=1}` (version 0, owner A, unsynced). The recovered state is then not a state that the database ever had.
 

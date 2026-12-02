@@ -1680,6 +1680,7 @@ impl RemoteDatabase {
         // The durable-cut actor starts only after offline trim maintenance below:
         // trim may rewrite the open-time record, which the actor then owns.
         let durable_cut_config = config.durable_cut;
+        let fragment_bytes = config.storage.fragment_bytes;
         let durable_cut_targets: Option<Vec<durable_cut::PollTarget>> = tracked.then(|| {
             config
                 .endpoints
@@ -1834,6 +1835,7 @@ impl RemoteDatabase {
                 database.core.path.clone(),
                 epoch,
                 durable_cut_config,
+                fragment_bytes,
                 record,
                 targets,
                 database.core.table.cuts().clone(),

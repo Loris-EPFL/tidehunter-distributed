@@ -732,15 +732,16 @@ fn config_defaults_to_native_and_parses_from_yaml() {
 fn durable_cut_config_defaults_and_rejects_removed_recovery_modes() {
     use super::DurableCutConfig;
     let default = DurableCutConfig::default();
-    assert_eq!(
-        (default.lag_ms, default.lag_bytes),
-        (1000, 64 * 1024 * 1024)
-    );
+    assert_eq!((default.lag_ms, default.lag_bytes), (1000, None));
+    // The default byte trigger is one owner fragment per owner.
+    assert_eq!(default.lag_bytes_for(5, 128 << 20), 5 * (128 << 20));
     assert!(default.is_default() && default.validate().is_ok());
     let empty: DurableCutConfig = serde_yaml::from_str("{}").unwrap();
     assert_eq!(empty, default);
     let parsed: DurableCutConfig = serde_yaml::from_str("lag_ms: 5\nlag_bytes: 7\n").unwrap();
-    assert_eq!((parsed.lag_ms, parsed.lag_bytes), (5, 7));
+    assert_eq!((parsed.lag_ms, parsed.lag_bytes), (5, Some(7)));
+    // An explicit value overrides the fragment default.
+    assert_eq!(parsed.lag_bytes_for(5, 128 << 20), 7);
     assert!(!parsed.is_default());
     for invalid in ["lag_ms: 0", "lag_bytes: 0", "lag_ms: 3600001"] {
         let config: DurableCutConfig = serde_yaml::from_str(invalid).unwrap();

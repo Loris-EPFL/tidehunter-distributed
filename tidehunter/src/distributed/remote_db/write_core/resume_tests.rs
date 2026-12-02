@@ -144,7 +144,7 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
             config.durable_cut.lag_ms = 3_600_000;
-            config.durable_cut.lag_bytes = 1 << 40;
+            config.durable_cut.lag_bytes = Some(1 << 40);
         },
     );
     let mut db = fixture.open();
