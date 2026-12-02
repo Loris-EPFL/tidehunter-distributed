@@ -1171,7 +1171,8 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
         # read-path-tier-independent; the synchronous copy is dropped. Cells keep
         # their assigned ids, so surviving rows stay comparable.
         jobs = [job for job in jobs
-                if job.get("durability_tier") != "synchronous" or not _pure_read(job)]
+                if (job.get("durability_tier") != "synchronous" or not _pure_read(job)
+                    or job.get("keep_synchronous_tier") is True)]
         for job in jobs:
             if _pure_read(job):
                 job["read_tier_independent"] = True
@@ -1327,11 +1328,30 @@ def _cell_series(jobs, series):
                     and "series_suffix" not in job and "diagnostics" not in job]
         if {job["profile"] for job in selected} != set(profiles):
             raise ValueError("cell_series names a cell the matrix does not contain")
+        present = {job.get("durability_tier") for job in selected}
+        missing = (set(tiers) - present) if tiers is not None else set()
+        if missing:
+            # A pure-read source keeps only its tier-independent native copy, so
+            # an explicit two-tier series synthesizes the missing tier from the
+            # same source cell; only the tier field and its case-id label change.
+            if len(missing) != 1 or not present:
+                raise ValueError("cell_series can synthesize one missing tier")
+            tier = next(iter(missing))
+            base = [job for job in selected if job.get("durability_tier") in present]
+            for job in base:
+                fields = job["case_id"].split("-")
+                positions = [index for index, field in enumerate(fields)
+                             if field == job.get("durability_tier")]
+                if len(positions) != 1:
+                    raise ValueError("cell_series source case id carries no unique tier")
+                fields[positions[0]] = tier
+                selected.append({**copy.deepcopy(job), "durability_tier": tier,
+                                 "case_id": "-".join(fields)})
         pairs = {(job["profile"], job.get("durability_tier")) for job in selected}
         if len(pairs) != len(selected):
             raise ValueError("cell_series names a repeated cell")
-        tiers = {tier for _, tier in pairs}
-        if any({tier for profile, tier in pairs if profile == name} != tiers for name in profiles):
+        present = {tier for _, tier in pairs}
+        if any({tier for profile, tier in pairs if profile == name} != present for name in profiles):
             raise ValueError("cell_series sources differ in their durability tiers")
         for job in selected:
             clone = {**copy.deepcopy(job), **copy.deepcopy(overrides),
@@ -1342,6 +1362,10 @@ def _cell_series(jobs, series):
             # 4096 traced calls and would distort the probe's own p99. The knob
             # stays a job field so the native twin still mirrors the probe.
             clone.setdefault("read_profile", "off")
+            if tiers is not None and "synchronous" in tiers:
+                # A pure-read cell keeps only its native copy by default; a series
+                # that names both tiers asks for the synchronous copy explicitly.
+                clone["keep_synchronous_tier"] = True
             appended.append(clone)
     return appended
 
@@ -1355,7 +1379,7 @@ def _cell_series(jobs, series):
 # by concurrent callers), never the per-call `value_wal_barrier`.
 NATIVE_TWIN_MODE = "native-twin"
 NATIVE_TWIN_TOPOLOGY = "one-host-in-process-client"
-NATIVE_TWIN_CELLS = 85
+NATIVE_TWIN_CELLS = 96
 NATIVE_TWIN_MACHINE = "z4m-highmem-16"
 NATIVE_TWIN_CASE_PREFIX = "5n-"
 NATIVE_TWIN_DURABILITY = {"synchronous": "value_wal_group_barrier", "native": "page_cache"}
@@ -1385,7 +1409,8 @@ def native_twin_jobs(source_jobs, twin):
         if (job.get("live_io_queues") is not None
                 or job.get("live_poll_queues")
                 or job.get("cpu_dma_latency")
-                or "diagnostics" in job
+                or ("diagnostics" in job
+                    and not job["diagnostics"].get("write_profile_limit"))
                 or job.get("read_profile") not in (None, "off")
                 or job.get("case_kind") in FLOOR_CASE_KINDS):
             # Initiator probes (queue width, polled queues), the PM QoS arm and the
@@ -1404,6 +1429,13 @@ def native_twin_jobs(source_jobs, twin):
         native = {**job, "backend": "native",
                   "native_durability": durability[tier],
                   "native_wal_geometry": twin["native_wal_geometry"]}
+        if job.get("offered_ops_per_second") is None:
+            # The twin is one in-process client: a closed-loop cell keeps its
+            # calls in flight on the caller instead of one worker hop per call
+            # (~concurrency in flight, not 0.3-0.9). Open-loop cells pace by
+            # arrival time and keep the source settings.
+            native["caller_dispatch"] = True
+            native["client_shards"] = job["concurrency"]
         for name in ("durability_tier", "nvmeof_route", "owner_read_resident_first",
                      "owner_wal_geometry", "live_max_inflight_requests"):
             native.pop(name, None)
@@ -3102,6 +3134,9 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         config["phases"]["measurement_seconds"] = job["measurement_seconds"]
     if "diagnostics" in job:
         config["diagnostics"] = job["diagnostics"]
+    elif job.get("write_profile_limit") is not None:
+        config["diagnostics"] = {**config.get("diagnostics", {}),
+                                 "write_profile_limit": job["write_profile_limit"]}
     if job.get("read_profile") is not None or job.get("diagnostics", {}).get("read_profile_limit"):
         config["diagnostics"] = {**config.get("diagnostics", {}),
                                  "read_profile_limit": requested_read_profile_limit(job)}
@@ -3650,7 +3685,8 @@ def _write_diagnostic_exporter():
 
 def admit_write_diagnostics(directory, job, *, completed):
     path = Path(directory) / "result/write-diagnostics.json"
-    requested = job.get("diagnostics", {}).get("write_profile_limit", 0)
+    requested = job.get("diagnostics", {}).get("write_profile_limit",
+                                               job.get("write_profile_limit", 0))
     if not path.is_file():
         if completed and requested:
             raise ValueError("requested write-stage diagnostics artifact is missing")
@@ -4653,6 +4689,21 @@ def summarize_case(directory, *, local_mode=False):
             raise ValueError("media evidence unavailable")
         validate_media_sample_count(media, samples, config)
     totals = stream.aggregate()
+    span_ns = stream.end - stream.start if stream.start is not None else 0
+    window_ns = analyze.measurement_window_ns(manifest, span_ns)
+    if window_ns > 0:
+        concurrency = job.get("concurrency")
+        mean_inflight = stream.api_sum / window_ns
+        totals["mean_inflight_calls"] = mean_inflight
+        totals["generator_bound"] = (
+            type(concurrency) is int and concurrency > 0
+            and mean_inflight < 0.5 * concurrency)
+    else:
+        totals["mean_inflight_calls"] = None
+        totals["generator_bound"] = None
+    totals["mean_dispatch_gap_us"] = (
+        stream.dispatch_gap_sum / stream.dispatch_gap_count / 1000
+        if stream.dispatch_gap_count else None)
     if (job.get("case_kind") in ("media_read", "sealed_knee")
             and job.get("backend") in NVME_BACKENDS):
         successful_reads = stream.success_reads
@@ -4824,6 +4875,7 @@ def write_csv_report(root, results):
               "concurrency", "offered_ops_per_second", "observed_calls", "planned_calls",
               "measurement_rows_complete", "measurement_seconds", "measurement_end",
               "measurement_operation_ceiling", "successful_calls", "unsuccessful_calls", "elapsed_seconds",
+              "generator_bound", "mean_inflight_calls", "mean_dispatch_gap_us",
               "case_success_calls_per_second", "case_success_logical_keys_per_second", "case_success_value_mib_per_second",
               "operation", "outcome", "population_calls", "population_logical_keys",
               "acknowledgement", "consistency", "replication_factor", "measurement_boundary",
@@ -4855,6 +4907,9 @@ def write_csv_report(root, results):
                 "direct_file_bdev_no_OS_pagecache" if row["nvmeof_target"] == "spdk" else
                 "buffered_file_page_cache" if row["nvmeof_target"] == "kernel" else None)
             row.update(case_id=result["case_id"], status=result["status"], value_bytes=job["value_size"],
+                       generator_bound=metrics.get("generator_bound"),
+                       mean_inflight_calls=metrics.get("mean_inflight_calls"),
+                       mean_dispatch_gap_us=metrics.get("mean_dispatch_gap_us"),
                        error=result.get("error"), metrics_unavailable=result.get("metrics_unavailable"))
             evidence = result.get("focused_evidence", {})
             media = evidence.get("media_evidence", {})
@@ -5039,6 +5094,44 @@ def write_diagnostic_report(rows):
             mean = f"{clock['mean_ns'] / 1000:.3f}" if clock["mean_ns"] is not None else "—"
             lines.append(f"| {row['case_id']} | {clock['scope']} | {clock['stage']} | {count} | {total} | {mean} |")
     return lines
+
+
+def aborted_report(root):
+    """A bounded report for a campaign that stops on a failed case.
+
+    The full report re-summarizes every completed case (samples, oracle and
+    artifact hashes); with multi-gigabyte duration cells that is not a bounded
+    export. An aborted campaign only needs each case's recorded status, so this
+    reads receipts and never opens samples.csv.
+    """
+    root = Path(root)
+    planned = json.loads((root / "matrix.json").read_text())
+    cases = []
+    completed = 0
+    for job in planned.get("jobs", []):
+        directory = root / "cases" / job["case_id"]
+        receipt_path = directory / "receipt.json"
+        if not receipt_path.exists():
+            cases.append({"case_id": job["case_id"], "job": job, "status": "not_run"})
+            continue
+        try:
+            receipt = json.loads(receipt_path.read_text())
+            status = receipt.get("status")
+            if status not in ("completed", "failed", "not_started", "unknown"):
+                raise ValueError("unexpected receipt status")
+            row = {"case_id": job["case_id"], "job": job, "status": status}
+            if status == "completed":
+                completed += 1
+            if receipt.get("error") is not None:
+                row["error"] = str(receipt["error"])[:2048]
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            row = {"case_id": job["case_id"], "job": job, "status": "failed",
+                   "error": "unreadable case receipt: " + type(exc).__name__ + ": " + str(exc)[:1024]}
+        cases.append(row)
+    return {"schema_version": 1, "complete": False, "aborted": True,
+            "planned_cases": len(cases), "completed_cases": completed,
+            "cases": cases,
+            "interpretation": ["The campaign stopped on a failed case; this bounded report records receipts only and does not re-analyze measurements."]}
 
 
 def report(root):

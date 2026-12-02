@@ -206,6 +206,10 @@ pub async fn run<B: KvBackend>(
     let mut read_profile_arm_error = None;
     let mut timeline_arm_error = None;
     let mut measurement_drain_seconds: Option<f64> = None;
+    // Wall time the measurement phase kept offering calls; the raw row span is
+    // shorter because the first call starts after the epoch and the last
+    // completes after the bound.
+    let mut measurement_exposure_ns: Option<u64> = None;
     let mut timeline_armed = false;
     let mut read_profile_armed = false;
     let mut client_profile_armed = false;
@@ -376,6 +380,7 @@ pub async fn run<B: KvBackend>(
                 if let Ok(outcome) = &result {
                     measurement_end = Some(outcome.end.as_str());
                     measurement_drain_seconds = Some(outcome.drain_seconds);
+                    measurement_exposure_ns = Some(outcome.exposure_ns);
                 }
                 result.map(|_| ())
             };
@@ -852,6 +857,7 @@ pub async fn run<B: KvBackend>(
             "aging_operations": config.phases.aging_operations, "measurement_operations": config.phases.measurement_operations,
             "measurement_seconds": config.phases.measurement_seconds,
             "measurement_end": measurement_end,
+            "measurement_exposure_ns": measurement_exposure_ns,
             "measurement_ended_by_duration": measurement_end == Some("duration"),
             "measurement_key_sweep": config.phases.measurement_key_sweep,
             "relocation": config.phases.relocation,
@@ -3027,6 +3033,11 @@ impl PhaseEnd {
 struct PhaseOutcome {
     end: PhaseEnd,
     drain_seconds: f64,
+    /// Wall time the phase kept offering new calls, from its common start epoch
+    /// to the moment the duration bound stopped it. Raw row latency cannot show
+    /// this: the first call starts after the epoch and the last completes after
+    /// the bound, so a slow cell's rows span less than the offered window.
+    exposure_ns: u64,
 }
 
 struct ClientSchedule {
@@ -3089,6 +3100,7 @@ async fn run_phase<B: KvBackend>(
     // the common window, so one such end reports the phase as count-bound.
     let mut ends = PhaseEnd::Duration;
     let mut drain_seconds = 0.0_f64;
+    let mut exposure_ns = 0_u64;
     for (shard, mut generator) in std::mem::take(generators).into_iter().enumerate() {
         let mut client_config = config.clone();
         client_config.execution.concurrency =
@@ -3207,6 +3219,7 @@ async fn run_phase<B: KvBackend>(
                             ends = PhaseEnd::Count;
                         }
                         drain_seconds = drain_seconds.max(outcome.drain_seconds);
+                        exposure_ns = exposure_ns.max(outcome.exposure_ns);
                     }
                     Err(error) => {
                         first_error.get_or_insert(error);
@@ -3223,6 +3236,7 @@ async fn run_phase<B: KvBackend>(
         None => Ok(PhaseOutcome {
             end: ends,
             drain_seconds,
+            exposure_ns,
         }),
     }
 }
@@ -3515,7 +3529,18 @@ async fn run_client_phase<B: KvBackend>(
     } else {
         PhaseEnd::Count
     };
-    Ok(PhaseOutcome { end, drain_seconds })
+    // The offered window stops when the scheduling loop exits, before any drain.
+    let exposure_ns = if seconds > 0 {
+        u64::try_from(drain_started.duration_since(schedule.epoch).as_nanos())
+            .map_err(|_| invalid("phase exposure exceeds the representable bound"))?
+    } else {
+        0
+    };
+    Ok(PhaseOutcome {
+        end,
+        drain_seconds,
+        exposure_ns,
+    })
 }
 
 /// Sustained fraction below which a capacity step is not sustained.

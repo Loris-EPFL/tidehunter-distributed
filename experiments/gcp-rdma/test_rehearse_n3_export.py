@@ -26,7 +26,7 @@ BUCKET = 'mysten-research-bench-artifacts'
 RUN = 'bench-0123456789abcdef'
 SOURCE = 'a' * 64
 MANIFEST = 'b' * 64
-CASE_IDS = ['case-%02d' % index for index in range(87)]
+CASE_IDS = ['case-%02d' % index for index in range(98)]
 PREFIX = RUN + '/results/'
 
 
@@ -105,7 +105,7 @@ def _fixture(tmp, *, receipt_source=SOURCE, checkpoint_source=SOURCE,
                'outputs': {'package_manifest': MANIFEST,
                            'guest_names': [RUN + '-0']}},
         'N2': {'status': 'passed', 'inputs_digest': '1' * 64,
-               'outputs': {'complete': True, 'cells': 87, 'run_id': RUN,
+               'outputs': {'complete': True, 'cells': 98, 'run_id': RUN,
                            'store': str(store_dir),
                            'output': str(work / 'N2' / 'run' / 'output'),
                            'teardown_path': str(work / 'N2' / 'teardown.json')}},
@@ -142,8 +142,8 @@ class N3ExportProvenanceTest(unittest.TestCase):
     def test_accepts_the_sealed_source_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(tmp)
-        self.assertEqual(result['cells'], 87)
-        self.assertEqual(result['checkpoints'], 87)
+        self.assertEqual(result['cells'], 98)
+        self.assertEqual(result['checkpoints'], 98)
 
     def test_rejects_a_receipt_bound_to_the_manifest_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

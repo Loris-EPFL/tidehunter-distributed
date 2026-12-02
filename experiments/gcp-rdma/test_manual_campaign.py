@@ -2344,7 +2344,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         """A one-variable probe measures the engine, not the ~56 us traced call."""
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         probes = [job for job in jobs if job.get("series_suffix")]
-        self.assertEqual(len(probes), 35)
+        self.assertEqual(len(probes), 46)
         diagnostics = [job for job in probes if job.get("diagnostic") == "read_profile"]
         self.assertEqual({job["read_profile"] for job in diagnostics}, {4096})
         self.assertEqual({job["case_id"].rsplit("-diag-", 1)[1] for job in diagnostics},
@@ -2452,6 +2452,22 @@ class FiveOwnerCampaignTest(unittest.TestCase):
                 cloud.live_inflight_bytes(cloud.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
                 cloud.live_inflight_requirement(job['batch_limits']))
 
+    def test_write_diagnostic_cells_arm_the_stage_profile_without_trace(self):
+        import cloud_controller
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        cells = [job for job in jobs if 'write-diag' in job['case_id']]
+        self.assertEqual(len(cells), 3)
+        self.assertEqual({job['value_size'] for job in cells}, {64, 1024, 65536})
+        for job in cells:
+            self.assertEqual(job['write_profile_limit'], 2048, job['case_id'])
+            self.assertNotIn('diagnostics', job, job['case_id'])
+            self.assertEqual((job['durability_tier'], job['caller_dispatch'],
+                              job['client_shards'], job['concurrency']),
+                             ('native', True, 16, 16))
+            self.assertFalse(cloud_controller.requests_cold_trace(job), job['case_id'])
+        twin = manual._reviewed_jobs(manual.native_twin_spec())
+        self.assertEqual(len([job for job in twin if 'write-diag' in job['case_id']]), 3)
+
     def test_guard_rejects_a_batch_above_the_prepared_group_cap(self):
         cloud = manual.workflow_input.cloud_campaign
         job = {'case_id': 'candidate', 'backend': 'tidehunter_nvme_rdma',
@@ -2476,11 +2492,11 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
                                  separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(digest, manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(len({job['case_id'] for job in jobs}), 99)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 110)
         self.assertTrue(all(job['case_id'].startswith('5o-') for job in jobs))
         self.assertEqual(Counter(job['durability_tier'] for job in jobs),
-                         {'synchronous': 28, 'native': 71})
-        self.assertEqual(Counter(job['cache'] for job in jobs if 'case_kind' not in job), {'off': 92})
+                         {'synchronous': 32, 'native': 78})
+        self.assertEqual(Counter(job['cache'] for job in jobs if 'case_kind' not in job), {'off': 103})
         for job in jobs:
             self.assertEqual(job['coordinator_cache_bytes'], 0)
             self.assertNotIn('value_cache_size', job)
@@ -2525,14 +2541,19 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         kept_ids = {job['case_id'] for job in kept}
         dropped = [job for job in undropped if job['case_id'] not in kept_ids]
         pure_sync = [job for job in undropped if job['durability_tier'] == 'synchronous'
-                     and cloud._pure_read(job)]
+                     and cloud._pure_read(job)
+                     and job.get('keep_synchronous_tier') is not True]
         self.assertEqual(len(dropped), 13)
         self.assertEqual({job['case_id'] for job in dropped},
                          {job['case_id'] for job in pure_sync})
         self.assertIn('read-many32', {job['profile'] for job in dropped})
-        self.assertEqual([job['case_id'] for job in kept
-                          if job['durability_tier'] == 'synchronous'
-                          and cloud._pure_read(job)], [])
+        # The dispatch series asked for both tiers explicitly, so its two pure
+        # synchronous read copies survive with the tier-independent label.
+        surviving = [job for job in kept if job['durability_tier'] == 'synchronous'
+                     and cloud._pure_read(job)]
+        self.assertEqual({job['series_suffix'] for job in surviving},
+                         {'dispatch-read-1024-c16', 'dispatch-read-65536-c16'})
+        self.assertTrue(all(job.get('keep_synchronous_tier') is True for job in surviving))
         self.assertTrue(all(job['read_tier_independent']
                             for job in kept if cloud._pure_read(job)))
 
@@ -2541,7 +2562,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
             {key: value for key, value in manual.TWO_TIER_SOURCE_SPEC.items()
              if key != 'suite'})
         cold = [job for job in source if job['cohort'] == 'cold_os_cache']
-        self.assertEqual(len(source), 100)
+        self.assertEqual(len(source), 111)
         # The cold cell is a pure read, so its synchronous copy is dropped with the
         # other read copies and only the native-tier cold cell remains.
         self.assertEqual(len(cold), 1)
@@ -2579,7 +2600,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
     def test_headline_repeats_keep_every_r0_cell_byte_identical(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         r0 = [job for job in jobs if job['repeat'] == 0 and 'live_io_queues' not in job]
-        self.assertEqual(len(r0), 89)
+        self.assertEqual(len(r0), 100)
         repeats = [job for job in jobs if job['repeat'] != 0]
         # The read repeats keep only their tier-independent native copy.
         self.assertEqual(len(repeats), 6)
@@ -2656,8 +2677,8 @@ class FiveOwnerCampaignTest(unittest.TestCase):
 
     def test_dry_run_prints_the_reviewed_plan(self):
         plan = manual.dry_run()
-        self.assertEqual(plan['cells'], 99)
-        self.assertEqual(len(plan['ids']), 99)
+        self.assertEqual(plan['cells'], 110)
+        self.assertEqual(len(plan['ids']), 110)
         self.assertEqual(plan['ids'][0],
                          '5o-0288-tidehunter_nvme_rdma-1024-offered-50000-primary_rf1-synchronous-r0')
         self.assertIn('5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-native-r0-sui-cap-read-800000',
@@ -2667,8 +2688,8 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertEqual(plan['compute_cents'], 4931)
         self.assertEqual(plan['ceiling_cents'], 6042)
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(plan['modeled_minutes'], 114.3)
-        self.assertEqual(plan['spare_minutes'], 35.7)
+        self.assertEqual(plan['modeled_minutes'], 122.0)
+        self.assertEqual(plan['spare_minutes'], 28.0)
         self.assertEqual(plan['campaign']['line'], '408.76 + 60.42 = 469.18 <= 495.00')
         self.assertGreaterEqual(plan['spare_minutes'], manual.TWO_TIER_MARGIN_MINUTES)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
@@ -2676,7 +2697,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(manual.main(['--dry-run']), 0)
         printed = output.getvalue()
-        self.assertIn('"cells": 99', printed)
+        self.assertIn('"cells": 110', printed)
         self.assertIn('"reservation_seconds": 9000', printed)
         self.assertIn('"ceiling_cents": 6042', printed)
 
@@ -2779,10 +2800,11 @@ class NativeTwinCampaignTest(unittest.TestCase):
     # `native_wal_geometry` are the native backend's own fields.
     BACKEND_ONLY = {'backend', 'native_durability', 'native_wal_geometry',
                     'durability_tier', 'nvmeof_route', 'owner_read_resident_first',
-                    'owner_wal_geometry', 'live_max_inflight_requests', 'case_id'}
+                    'owner_wal_geometry', 'live_max_inflight_requests', 'case_id',
+                    'caller_dispatch', 'client_shards'}
     DROPPED = {'durability_tier', 'nvmeof_route', 'owner_read_resident_first',
                'owner_wal_geometry', 'live_max_inflight_requests'}
-    ADDED = {'native_wal_geometry'}
+    ADDED = {'native_wal_geometry', 'caller_dispatch', 'client_shards'}
 
     @staticmethod
     def budget(spent):
@@ -2797,7 +2819,7 @@ class NativeTwinCampaignTest(unittest.TestCase):
         digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
                                  separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(digest, manual.NATIVE_TWIN_LAUNCH_SHA256)
-        self.assertEqual(len({job['case_id'] for job in jobs}), 87)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 98)
         self.assertEqual({job['backend'] for job in jobs}, {'native'})
         self.assertEqual({job['native_wal_geometry'] for job in jobs
                           if 'case_kind' not in job}, {'native_default'})
@@ -2805,7 +2827,7 @@ class NativeTwinCampaignTest(unittest.TestCase):
                           if 'case_kind' not in job}, {'page_cache', 'value_wal_group_barrier'})
         self.assertEqual(Counter(job['native_durability'] for job in jobs
                                   if 'case_kind' not in job),
-                         {'value_wal_group_barrier': 28, 'page_cache': 57})
+                         {'value_wal_group_barrier': 32, 'page_cache': 64})
         self.assertTrue(all(job['case_id'].startswith('5n-') for job in jobs))
         self.assertEqual(jobs[0]['case_id'],
                          '5n-0288-native-1024-offered-50000-primary_rf1-group_barrier-r0')
@@ -2862,9 +2884,15 @@ class NativeTwinCampaignTest(unittest.TestCase):
             # Only live-namespace settings may be dropped; a cell that does not
             # carry one simply drops nothing.
             self.assertLessEqual(set(source) - set(twin), self.DROPPED, source['case_id'])
-            self.assertEqual(set(twin) - set(source), self.ADDED, source['case_id'])
+            # A closed-loop twin adds its caller dispatch keys; an open-loop cell
+            # keeps the source arrival pacing and adds only the WAL geometry.
+            self.assertLessEqual(set(twin) - set(source), self.ADDED, source['case_id'])
+            if source.get('offered_ops_per_second') is None:
+                self.assertEqual(twin['caller_dispatch'], True)
+                self.assertEqual(twin['client_shards'], source['concurrency'])
             for name in set(source) & set(twin):
-                if name in ('backend', 'native_durability', 'case_id'):
+                if name in ('backend', 'native_durability', 'case_id',
+                            'caller_dispatch', 'client_shards'):
                     continue
                 self.assertEqual(twin[name], source[name], (source['case_id'], name))
             self.assertEqual(source['backend'], 'tidehunter_nvme_rdma')
@@ -2872,7 +2900,9 @@ class NativeTwinCampaignTest(unittest.TestCase):
             self.assertEqual(twin['native_durability'], durability)
             changed = {name for name in set(source) & set(twin)
                        if source[name] != twin[name]}
-            self.assertEqual(changed, {'backend', 'native_durability', 'case_id'})
+            self.assertLessEqual(changed, {'backend', 'native_durability', 'case_id',
+                                           'caller_dispatch', 'client_shards'})
+            self.assertTrue({'backend', 'native_durability', 'case_id'} <= changed)
             self.assertEqual(self.DROPPED | self.ADDED | changed, self.BACKEND_ONLY)
             number = source['case_id'].split('-')[1]
             label = 'group_barrier' if durability == 'value_wal_group_barrier' else 'page_cache'
@@ -2921,21 +2951,21 @@ class NativeTwinCampaignTest(unittest.TestCase):
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(manual.main(['--dry-run', '--native-twin']), 0)
-        self.assertEqual(plan['cells'], 87)
-        self.assertEqual(len(plan['ids']), 87)
+        self.assertEqual(plan['cells'], 98)
+        self.assertEqual(len(plan['ids']), 98)
         self.assertEqual(plan['matrix_sha256'], manual.NATIVE_TWIN_LAUNCH_SHA256)
         self.assertEqual(plan['topology'], 'one-host-in-process-client')
         self.assertEqual(plan['reservation_hours'], 4)
         self.assertEqual(plan['reservation_seconds'], 14400)
         self.assertEqual(plan['compute_cents'], 1315)
         self.assertEqual(plan['ceiling_cents'], 1612)
-        self.assertEqual(plan['modeled_minutes'], 105.9)
-        self.assertEqual(plan['spare_minutes'], 134.1)
+        self.assertEqual(plan['modeled_minutes'], 113.6)
+        self.assertEqual(plan['spare_minutes'], 126.4)
         self.assertEqual(plan['campaign']['line'],
                          '408.76 + 60.42 + 16.12 = 485.30 <= 495.00')
         self.assertEqual(plan['campaign']['ceilings_cents'], [6042, 1612])
         printed = output.getvalue()
-        self.assertIn('"cells": 87', printed)
+        self.assertIn('"cells": 98', printed)
         self.assertIn('"topology": "one-host-in-process-client"', printed)
         self.assertIn(manual.NATIVE_TWIN_LAUNCH_SHA256, printed)
         self.assertIn('408.76 + 60.42 + 16.12 = 485.30 <= 495.00', printed)
@@ -3070,7 +3100,7 @@ class NativeTwinCampaignTest(unittest.TestCase):
             changed = {**spec, 'reservation_hours': hours}
             with self.subTest(hours=hours), self.assertRaisesRegex(ValueError, 'four-hour'):
                 manual._check_config(CONFIG, changed, 250)
-        self.assertEqual(manual.expected_case_count(spec), 87)
+        self.assertEqual(manual.expected_case_count(spec), 98)
 
 
 class FiveOwnerFleetEvidenceTest(unittest.TestCase):

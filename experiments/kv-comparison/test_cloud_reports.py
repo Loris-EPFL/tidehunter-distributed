@@ -1079,6 +1079,83 @@ class CloudReports(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "thread-cpu.json binding differs"):
                 cloud.summarize_case(directory)
 
+    def test_both_paths_use_the_recorded_exposure_window(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            result = directory / "result"
+            manifest = json.loads((result / "manifest.json").read_text())
+            exposure = 10_000_000_000
+            manifest["run"]["phase_semantics"]["measurement_exposure_ns"] = exposure
+            (result / "manifest.json").write_text(json.dumps(manifest))
+            fields = ["phase", "operation", "outcome", "scheduled_ns", "dispatched_ns",
+                      "dispatch_observed", "completed_ns", "api_ns", "response_ns",
+                      "scheduling_ns", "logical_keys", "bytes", "error_kind"]
+            with (result / "samples.csv").open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fields)
+                writer.writeheader()
+                for index in range(10):
+                    scheduled = index * 500_000_000
+                    api = 9_999_999_990
+                    completed = scheduled + api + 10
+                    writer.writerow({"phase": "measurement", "operation": "read",
+                        "outcome": "success", "scheduled_ns": scheduled,
+                        "dispatched_ns": scheduled + 10, "dispatch_observed": "true",
+                        "completed_ns": completed, "api_ns": api,
+                        "response_ns": completed - scheduled, "scheduling_ns": 10,
+                        "logical_keys": 1, "bytes": 8192, "error_kind": ""})
+            for name in ("manifest.json", "samples.csv"):
+                receipt["artifacts_sha256"][name] = hashlib.sha256(
+                    (result / name).read_bytes()).hexdigest()
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+
+            metrics = cloud.summarize_case(directory)["metrics"]
+            with patch.object(analyze, "boundary", return_value="fixture"), \
+                 patch.object(analyze, "independent_run_identity",
+                              return_value=("fixture",)):
+                legacy = analyze.analyze([directory])["per_run_accounting"][0]
+            self.assertAlmostEqual(metrics["mean_inflight_calls"],
+                                   legacy["mean_inflight_calls"], places=9,
+                                   msg="cloud and analyze must share the window")
+            self.assertIs(metrics["generator_bound"], legacy["generator_bound"],
+                          msg="one cell cannot get two generator-bound verdicts")
+            # The rows drain past the bound: the span denominator would flip the
+            # verdict, so the assertion above proves the recorded window is used.
+            span_mean = metrics["mean_inflight_calls"] * exposure / 14_500_000_000
+            self.assertLess(span_mean, 8,
+                            msg="the fixture must expose the denominator difference")
+            self.assertIs(metrics["generator_bound"], False,
+                          msg="the offered window must not look generator-bound")
+
+            manifest["run"]["phase_semantics"].pop("measurement_exposure_ns")
+            (result / "manifest.json").write_text(json.dumps(manifest))
+            receipt["artifacts_sha256"]["manifest.json"] = hashlib.sha256(
+                (result / "manifest.json").read_bytes()).hexdigest()
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            fallback = cloud.summarize_case(directory)["metrics"]
+            self.assertAlmostEqual(fallback["mean_inflight_calls"], span_mean,
+                                   places=9,
+                                   msg="an old manifest falls back to the row span")
+            self.assertIs(fallback["generator_bound"], True,
+                          msg="the span fallback keeps archived cells comparable")
+
+    def test_generator_bound_and_dispatch_gap_are_derived_per_cell(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            metrics = cloud.summarize_case(directory)["metrics"]
+            self.assertIs(metrics["generator_bound"], True)
+            self.assertGreater(metrics["mean_inflight_calls"], 0)
+            # Every fixture row is scheduled 10 ns before its dispatch.
+            self.assertAlmostEqual(metrics["mean_dispatch_gap_us"], 0.01, places=6)
+            # The derived fields reach the report CSV for filtering.
+            cloud.write_csv_report(root, [cloud.summarize_case(directory)])
+            header = (root / "comparison.csv").read_text().splitlines()[0].split(",")
+            for field in ("generator_bound", "mean_inflight_calls", "mean_dispatch_gap_us"):
+                self.assertIn(field, header)
+            row = list(csv.DictReader((root / "comparison.csv").open()))[0]
+            self.assertEqual(row["generator_bound"], "True")
+
     def test_timed_receipt_reports_duration_bound_rows_and_exports(self):
         import sys
         observer = str(Path(cloud.__file__).parent / "observability")
@@ -1922,3 +1999,42 @@ class SampleStreamEqualityTests(unittest.TestCase):
             analyze.SampleStream().aggregate()
         with self.assertRaises(ValueError):
             analyze.measurement_timeline([])
+
+class TimedExposureEvidenceTests(unittest.TestCase):
+    """A slow duration-bound cell exposes its offered window, not a row span."""
+
+    def config(self):
+        return {"phases": {"measurement_seconds": 10, "measurement_operations": 3_000_000}}
+
+    def manifest(self, exposure):
+        semantics = {"measurement_seconds": 10, "measurement_operations": 3_000_000,
+                     "measurement_end": "duration", "measurement_ended_by_duration": True}
+        if exposure is not None:
+            semantics["measurement_exposure_ns"] = exposure
+        return {"raw_samples_complete": True, "run": {"phase_semantics": semantics}}
+
+    def test_slow_cell_with_153_rows_is_admitted_on_its_recorded_exposure(self):
+        # The real failure shape: 153 put_batch calls, last one 2.7 s, so the
+        # rows span 9.55 s while the runner offered calls for the whole bound.
+        planned, complete, bound = cloud.measurement_row_accounting(
+            self.config(), self.manifest(10_000_000_000), 153, 9.552069809)
+        self.assertIsNone(planned)
+        self.assertTrue(complete)
+        self.assertEqual(bound["measurement_seconds"], 10)
+
+    def test_recorded_short_window_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+            cloud.measurement_row_accounting(
+                self.config(), self.manifest(9_000_000_000), 153, 9.552069809)
+
+    def test_archived_shape_without_the_field_keeps_the_row_span_rule(self):
+        with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+            cloud.measurement_row_accounting(
+                self.config(), self.manifest(None), 153, 9.552069809)
+
+    def test_malformed_recorded_exposure_is_refused(self):
+        for value in (0, -1, "10", 10.5):
+            with self.subTest(value=value), \
+                    self.assertRaisesRegex(ValueError, "invalid timed measurement exposure"):
+                cloud.measurement_row_accounting(
+                    self.config(), self.manifest(value), 153, 9.552069809)
