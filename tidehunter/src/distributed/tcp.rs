@@ -1106,6 +1106,8 @@ impl StorageNode {
             #[cfg(test)]
             before_open_live_exports: Mutex::new(None),
             #[cfg(test)]
+            before_publish_live_leases: Mutex::new(None),
+            #[cfg(test)]
             live_exports_served: AtomicUsize::new(0),
         });
         let control = control::ControlOwner::start(control_context.clone())?;
@@ -1338,6 +1340,67 @@ impl StorageNode {
             .load(Ordering::Relaxed)
     }
 
+    /// Release every live read pin the control session `session` owned. A
+    /// session that ended can no longer send `ReleaseLiveEpochPin`, so its pins
+    /// must not defer a retirement forever. Called when the session loop exits
+    /// (`reactor::serve_session`).
+    ///
+    /// Fault contract: losing the control session is a fault. RF1 has no
+    /// failover, and the session is the incarnation's liveness. A read that is
+    /// still in flight on a grant of that session is no longer pinned, so a
+    /// concurrent retirement revoke may make it fail-stop. The coordinator's
+    /// retry and the controller-loss probe bound it; it is never classified as
+    /// a retired member.
+    pub(crate) fn release_session_pins(&self, session: u64) {
+        let present = self
+            .inventory
+            .lock()
+            .live_pins
+            .values()
+            .any(|pin| pin.session == session);
+        if present {
+            // Lock order: live-control gate, then inventory.
+            let _gate = self.control_context.live_control_gate.lock();
+            self.inventory.lock().release_session_pins(session);
+        }
+        // The release can be what leaves a deferred poison quiescent; run it
+        // without the gate, which its own `try_lock` needs.
+        self.control_context.finish_poison_if_quiescent();
+    }
+
+    /// Test-only: whether `file_index`'s read-pin counter in `epoch` is closed.
+    #[cfg(test)]
+    pub(crate) fn file_pin_closed_for_test(&self, epoch: u64, file_index: u64) -> bool {
+        self.inventory
+            .lock()
+            .file_pin_closed_for_test(epoch, file_index)
+    }
+
+    /// Test-only: take one owner read pin on a file of `epoch` under `session`.
+    #[cfg(test)]
+    pub(crate) fn pin_file_for_test(
+        &self,
+        token: [u8; 16],
+        epoch: u64,
+        session: u64,
+        file_index: u64,
+    ) -> bool {
+        self.inventory
+            .lock()
+            .pin_file_for_test(token, epoch, session, file_index)
+    }
+
+    /// Test-only: `(token, authority epoch)` of every live owner read pin.
+    #[cfg(test)]
+    pub(crate) fn live_pin_tokens(&self) -> Vec<([u8; 16], u64)> {
+        self.inventory
+            .lock()
+            .live_pins
+            .iter()
+            .map(|(token, pin)| (*token, pin.epoch))
+            .collect()
+    }
+
     /// Test-only: owner-wide flush barriers this owner enqueued so far.
     #[cfg(test)]
     pub(crate) fn flush_barriers_sent(&self) -> u64 {
@@ -1349,6 +1412,43 @@ impl StorageNode {
     #[cfg(test)]
     pub(crate) fn pause_retirement_after_revoke(&self) -> inventory::RevokeParkTest {
         self.inventory.lock().pause_after_revoke()
+    }
+
+    /// Test-only: park the next serving retirement after its proofs are
+    /// validated and before it closes the victims' counters. Returns
+    /// `(entered, resume)`.
+    #[cfg(test)]
+    pub(crate) fn pause_retirement_before_reserve(&self) -> inventory::RevokeParkTest {
+        self.inventory.lock().pause_before_serving_reserve()
+    }
+
+    /// Test-only: park the next serving retirement after it closes the
+    /// victims' counters and before it revokes their bindings. Returns
+    /// `(entered, resume)`.
+    #[cfg(test)]
+    pub(crate) fn pause_retirement_after_reserve(&self) -> inventory::RevokeParkTest {
+        self.inventory.lock().pause_after_serving_reserve()
+    }
+
+    /// Test-only: park the next `ResolveLiveRecords` after its file leases
+    /// exist (counters incremented) and before its token is published.
+    /// Returns `(entered, resume)`.
+    #[cfg(test)]
+    pub(crate) fn pause_before_publish_live_leases(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        *self.control_context.before_publish_live_leases.lock() = Some(Box::new(move || {
+            // A dropped test receiver means "do not park".
+            if entered.send(()).is_ok() {
+                let _ = resume_rx.recv();
+            }
+        }));
+        (entered_rx, resume_tx)
     }
     #[cfg(test)]
     pub(crate) fn contains_batch(&self, epoch: u64, id: BatchId) -> Result<bool, TcpError> {
@@ -1386,8 +1486,10 @@ impl StorageNode {
             tls,
             limits,
             shutdown,
-            Arc::new(move |session, verifier, shutdown, wake| {
-                reactor::serve_session(&node, session, limits, shutdown, wake, verifier, None)
+            Arc::new(move |session_id, session, verifier, shutdown, wake| {
+                reactor::serve_session(
+                    &node, session_id, session, limits, shutdown, wake, verifier, None,
+                )
             }),
         )
     }
@@ -1479,6 +1581,15 @@ pub struct Client {
     route: connect_shared::ReconnectRoute,
     live_config: Option<LiveClientConfig>,
     live_exports: Option<(u64, LiveExportInfo, u64)>,
+    /// Test-only: unit fixtures that fake the owner's permanent export have no
+    /// live target to grant a real pin, so the permanent read path uses a
+    /// synthetic token. Never set in production.
+    #[cfg(test)]
+    synthetic_permanent_pin: bool,
+    /// Counts the control sessions of this client. A replaced session starts a
+    /// new value, so a live read grant opened under the old session is never
+    /// reused: the owner released that session's pins when it closed.
+    read_session: u64,
     live_pool: Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
     live_writer: Option<live_client::LiveWriteQueue>,
     live_writer_closing: bool,
@@ -1596,6 +1707,11 @@ impl Client {
                 progress: Some(stop),
             },
         )
+    }
+
+    /// The control session generation this client currently holds.
+    pub(crate) fn read_session(&self) -> u64 {
+        self.read_session
     }
 
     /// Latest authenticated status, from connect and every Status/Fence reply;

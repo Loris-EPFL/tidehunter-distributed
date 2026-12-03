@@ -314,7 +314,7 @@ impl ReadService {
                         // The I/O was attempted: it is an inline read even
                         // when the submission deadline had already passed.
                         self.record_inline_route(node, slot, lane.index, trace);
-                        self.inline_transport_error(node, error)
+                        self.inline_transport_error(node, position, error)
                     }
                 };
             }
@@ -393,7 +393,7 @@ impl ReadService {
                     trace,
                 )
             }
-            Err(error) => self.inline_transport_error(node, error),
+            Err(error) => self.inline_transport_error(node, position, error),
         }
     }
 
@@ -434,6 +434,7 @@ impl ReadService {
     fn inline_transport_error(
         &self,
         node: usize,
+        position: &VersionPosition,
         error: crate::distributed::tcp::TcpError,
     ) -> Result<Option<Vec<Bytes>>, LocalDbError> {
         let mapped = super::transport_error(error);
@@ -449,8 +450,8 @@ impl ReadService {
         {
             super::super::record_first_failure(
                 &self.state.first_failure,
-                None,
-                None,
+                Some(position.address.partition),
+                Some(position.batch),
                 "live_inline_read",
                 &mapped,
             );

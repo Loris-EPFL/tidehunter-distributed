@@ -420,10 +420,11 @@ impl OwnerHost {
             tls,
             limits,
             shutdown,
-            Arc::new(move |session, verifier, shutdown, wake| {
+            Arc::new(move |session_id, session, verifier, shutdown, wake| {
                 super::reactor::serve_host_session(
                     &host.core,
                     &host.actor,
+                    session_id,
                     session,
                     limits,
                     shutdown,

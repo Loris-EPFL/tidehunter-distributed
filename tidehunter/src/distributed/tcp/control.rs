@@ -114,6 +114,10 @@ pub(super) struct ControlContext {
     /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_exports: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: parks a `ResolveLiveRecords` after its file leases exist
+    /// (counters incremented) and before the token is published.
+    #[cfg(test)]
+    pub(super) before_publish_live_leases: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only: `OpenLiveExports` requests this owner began serving, so a
     /// test can prove a read sent its own export exchange instead of reusing
     /// a covering reply (see `StorageNode::live_exports_served`).
@@ -123,6 +127,9 @@ pub(super) struct ControlContext {
 
 pub(super) struct ControlWork {
     pub(super) id: u64,
+    /// The accepted control connection that sent this request. Pins it creates
+    /// are released when that session ends.
+    pub(super) session: u64,
     pub(super) request: Request,
     pub(super) limits: TcpLimits,
     pub(super) measured: bool,
@@ -695,11 +702,9 @@ impl ControlOwner {
         // expose a capability after teardown starts. The inventory is taken
         // only to check and, at the end, to install the shutdown state.
         let mut lifecycle = context.lifecycle.lock();
-        if !context.inventory.lock().live_pins.is_empty() {
-            return Err(TcpError::new(
-                "live NVMe-oF pins must drain before shutdown",
-            ));
-        }
+        // Final process teardown releases every pin: no retirement follows it,
+        // so a zombie coordinator's pins must not block shutdown.
+        context.inventory.lock().release_all_pins("shutdown");
         let (done, completed) = mpsc::sync_channel(0);
         {
             let mut queue = self.shared.queue.lock();
@@ -989,6 +994,7 @@ fn run(shared: &Shared) {
     while let Some((work, _slot)) = next_work(shared) {
         let ControlWork {
             id,
+            session,
             request,
             limits,
             measured,
@@ -1341,6 +1347,7 @@ fn run(shared: &Shared) {
         };
         let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shared.context.handle_profiled_draining(
+                session,
                 request,
                 limits,
                 measured.then_some(&mut profile),
@@ -1848,11 +1855,12 @@ impl ControlContext {
         limits: TcpLimits,
         profile: Option<&mut ConnectionProfile>,
     ) -> Result<Response, TcpError> {
-        self.handle_profiled_draining(request, limits, profile, |_| Ok(()))
+        self.handle_profiled_draining(0, request, limits, profile, |_| Ok(()))
     }
 
     fn handle_profiled_draining(
         &self,
+        session: u64,
         request: Request,
         limits: TcpLimits,
         profile: Option<&mut ConnectionProfile>,
@@ -1964,15 +1972,10 @@ impl ControlContext {
                 authority_epoch,
                 members,
             } => {
-                if members
-                    .iter()
-                    .any(|member| member.segment_generation == authority_epoch)
-                    && self.inventory.lock().live_target_configured
-                {
-                    return Err(TcpError::new(
-                        "live record resolution is disabled for the active epoch in permanent export mode",
-                    ));
-                }
+                // A serving-generation member resolves like any other: the
+                // grant pins it, so a sealed file of that generation cannot be
+                // retired under the read. The permanent export is the transport,
+                // never a pin-free bypass.
                 if members.is_empty() || members.len() > self.effective_max_reads(limits).min(256) {
                     return Err(TcpError::new("live record count exceeds negotiated bound"));
                 }
@@ -1988,8 +1991,15 @@ impl ControlContext {
                         TcpError::with_kind(error.wire_kind(), error.to_string())
                     })?);
                 }
+                #[cfg(test)]
+                let before = self.before_publish_live_leases.lock().take();
+                #[cfg(test)]
+                if let Some(before) = before {
+                    before();
+                }
                 let (token, locations) = self.publish_live_leases(
                     authority_epoch,
+                    session,
                     plans,
                     super::inventory::InlineExport::Resolve,
                 )?;
@@ -2075,6 +2085,7 @@ impl ControlContext {
                 };
                 let (token, locations) = self.publish_live_leases(
                     authority_epoch,
+                    session,
                     plans,
                     super::inventory::InlineExport::Replay,
                 )?;

@@ -185,15 +185,85 @@ pub struct LiveRecordLease {
     pub len: u32,
     pub(crate) _plan: crate::distributed::storage::RecordReadPlan,
     pub(crate) _file_pin: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set by [`Self::into_read_pin`]: the returned pin owns both counters, so
+    /// this lease must not release them again.
+    pub(crate) moved: bool,
 }
 
 impl Drop for LiveRecordLease {
     fn drop(&mut self) {
+        if self.moved {
+            return;
+        }
         // Release publishes the end of this lease to the retirement check.
         self._file_pin
             .fetch_sub(1, std::sync::atomic::Ordering::Release);
         self._plan._log.release_live_read_pin();
     }
+}
+
+impl LiveRecordLease {
+    /// Split this lease into its metadata and a pin that holds both read-pin
+    /// counters only.
+    ///
+    /// The owner keeps this pin in `NodeInventory::live_pins`. It deliberately
+    /// does not retain the log or the record plan, so a fence can seal and
+    /// reopen the log while the pin still defers a retirement of its file.
+    pub(crate) fn into_read_pin(mut self) -> LiveReadPin {
+        self.moved = true;
+        LiveReadPin {
+            // The pin owns the segment identity; the lease still drops it.
+            segment: self.segment.clone(),
+            file_pin: Arc::clone(&self._file_pin),
+            log_pins: self._plan._log.live_read_pins_handle(),
+        }
+    }
+}
+
+/// One pinned owner WAL file: the file's read-pin counter and the log's total
+/// counter. It holds no log handle, so the owner can drop the log at a fence
+/// while `victims_pinned` still defers that file's retirement.
+pub(crate) struct LiveReadPin {
+    pub(crate) segment: LiveWalSegment,
+    file_pin: Arc<std::sync::atomic::AtomicUsize>,
+    log_pins: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl LiveReadPin {
+    /// Test-only constructor for a pin built without a record lease.
+    pub(crate) fn new(
+        segment: LiveWalSegment,
+        file_pin: Arc<std::sync::atomic::AtomicUsize>,
+        log_pins: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            segment,
+            file_pin,
+            log_pins,
+        }
+    }
+}
+
+impl Drop for LiveReadPin {
+    fn drop(&mut self) {
+        // Release publishes the end of this pin to both retirement checks.
+        self.file_pin
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.log_pins
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// One owner pin token: the authority epoch it was granted under, the control
+/// session that asked for it, and the pinned files. It holds no log handle, so
+/// it survives a fence that seals and reopens the log. The owner releases it
+/// on the coordinator's `ReleaseLiveEpochPin`, or when the owning session
+/// disconnects, so a zombie coordinator cannot defer retirement forever.
+pub(crate) struct LiveEpochPin {
+    pub(crate) epoch: u64,
+    pub(crate) session: u64,
+    pub(crate) files: Vec<LiveReadPin>,
 }
 
 /// One fragment remainder granted to a single writer. Offsets are global WAL

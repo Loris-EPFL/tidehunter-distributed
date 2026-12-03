@@ -273,7 +273,14 @@ pub(crate) fn install_owner_local_token(
     assert!(
         inventory
             .live_pins
-            .insert(token, (generation, vec![lease]))
+            .insert(
+                token,
+                crate::distributed::nvmeof::live_storage::LiveEpochPin {
+                    epoch: generation,
+                    session: 0,
+                    files: vec![lease.into_read_pin()],
+                },
+            )
             .is_none()
     );
     drop(inventory);
@@ -296,10 +303,13 @@ pub(crate) fn install_existing_local(
     .unwrap();
     let io = LiveIo::new(namespace, 4, 65536, false).unwrap();
     let recorded = io.stats();
+    let authority = location.segment.epoch;
     cache.grants.push(Grant {
         id: cache.next_grant,
         scope: GrantScope::File(location),
-        token: Some(token),
+        authority,
+        session: 1,
+        tokens: smallvec::smallvec![(authority, token)],
         io,
         inline_io: None,
         inline_recorded: LiveIoStats::default(),
@@ -771,7 +781,9 @@ fn lane(slots: usize) -> Lane {
                 offset: 0,
                 len: 0,
             }),
-            token: Some([file as u8; 16]),
+            authority: 1,
+            session: 1,
+            tokens: smallvec::smallvec![(1, [file as u8; 16])],
             io,
             inline_io: None,
             inline_recorded: LiveIoStats::default(),
@@ -896,7 +908,9 @@ fn subsystem_lane() -> Lane {
             file_bytes: 8192,
             slots,
         },
-        token: None,
+        authority: 1,
+        session: 1,
+        tokens: SmallVec::new(),
         io,
         inline_io: None,
         inline_recorded: LiveIoStats::default(),
@@ -909,6 +923,9 @@ fn subsystem_lane() -> Lane {
         lease: None,
     });
     lane.client.expected.wal_file_bytes = 8192;
+    // This fixture fakes the owner's permanent export with a local pool; there
+    // is no live target to grant a real pin.
+    lane.client.synthetic_permanent_pin = true;
     lane
 }
 
@@ -1018,7 +1035,9 @@ fn subsystem_grant_reads_two_files_as_two_flights_and_checks_generation() {
     let mut second = Grant {
         id: lane.cache.grants[0].id + 100,
         scope: second_generation,
-        token: None,
+        authority: 1,
+        session: 1,
+        tokens: SmallVec::new(),
         io: LiveIo::new(
             LiveNamespace::open_local_file(
                 &lane._dir.path().join("wal-0"),
@@ -1064,7 +1083,7 @@ fn subsystem_grant_reads_two_files_as_two_flights_and_checks_generation() {
     );
     assert_eq!(lane.metrics.snapshot().counts.completed_read_ops, 2);
     assert_eq!(lane.metrics.snapshot().counts.metadata_requests, 0);
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     assert!(lane.cache.unreleased.is_empty());
 }
 
@@ -1072,7 +1091,7 @@ fn subsystem_grant_reads_two_files_as_two_flights_and_checks_generation() {
 fn failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures() {
     let mut lane = subsystem_lane();
     lane.cache.fail_grant(&lane.client, 0, &"test I/O failure");
-    lane.cache.retire_broken(&mut lane.client, 1);
+    lane.cache.retire_broken(&mut lane.client);
     assert!(lane.cache.grants.is_empty());
     assert!(lane.cache.failed_subsystems.contains(&(1, 0)));
     let before = lane.metrics.snapshot().counts;
@@ -1121,7 +1140,7 @@ fn failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures() {
 #[test]
 fn healthy_subsystem_retirement_does_not_block_later_use() {
     let mut lane = subsystem_lane();
-    lane.cache.retire(&mut lane.client, 1, 0).unwrap();
+    lane.cache.retire(&mut lane.client, 0).unwrap();
     assert!(lane.cache.failed_subsystems.is_empty());
     assert!(lane.cache.unreleased.is_empty());
     use crate::distributed::nvmeof::{
@@ -1189,7 +1208,7 @@ fn healthy_subsystem_retirement_does_not_block_later_use() {
         let done = lane.collect(1);
         assert_eq!(done[0].result.as_ref().unwrap(), &vec![frame]);
         assert!(lane.cache.inline_ready(&lane.b));
-        lane.cache.retire(&mut lane.client, 1, 0).unwrap();
+        lane.cache.retire(&mut lane.client, 0).unwrap();
         assert!(lane.cache.failed_subsystems.is_empty());
     }
     let counts = lane.metrics.snapshot().counts;
@@ -1448,7 +1467,7 @@ fn drain_cancels_in_flight_requests_and_waits_for_every_cqe() {
     assert_eq!(lane.cache.in_flight(), 0);
     // Closing with requests in flight is refused.
     lane.submit(vec![a]);
-    assert!(lane.cache.close(&mut lane.client, 1).is_err());
+    assert!(lane.cache.close(&mut lane.client).is_err());
     lane.collect(1);
 }
 
@@ -1472,10 +1491,14 @@ fn owner_release_control_retires_real_file_pin_and_rejects_wrong_epoch() {
     log.persist_through(appended).unwrap();
     let lease = log.resolve_live_record(&reference).unwrap();
     let token = [42; 16];
-    node.inventory
-        .lock()
-        .live_pins
-        .insert(token, (1, vec![lease]));
+    node.inventory.lock().live_pins.insert(
+        token,
+        crate::distributed::nvmeof::live_storage::LiveEpochPin {
+            epoch: 1,
+            session: 0,
+            files: vec![lease.into_read_pin()],
+        },
+    );
     assert!(
         node.handle(
             Request::ReleaseLiveEpochPin { epoch: 2, token },
@@ -1536,18 +1559,24 @@ fn failed_release_retains_token_for_later_cleanup() {
         }
     };
     let token = [43; 16];
-    running
-        .node
-        .inventory
-        .lock()
-        .live_pins
-        .insert(token, (1, vec![lease]));
+    running.node.inventory.lock().live_pins.insert(
+        token,
+        crate::distributed::nvmeof::live_storage::LiveEpochPin {
+            epoch: 1,
+            session: 0,
+            files: vec![lease.into_read_pin()],
+        },
+    );
     let mut cache = LiveReadCache::default();
-    cache.unreleased.push(token);
-    assert!(cache.close(&mut client, 2).is_err());
-    assert_eq!(cache.unreleased, vec![token]);
+    // The token is recorded under the wrong authority: the owner refuses the
+    // release and the lane retains the token for a later attempt.
+    cache.unreleased.push((2, token));
+    assert!(cache.close(&mut client).is_err());
+    assert_eq!(cache.unreleased, vec![(2, token)]);
     assert!(running.node.inventory.lock().live_pins.contains_key(&token));
-    cache.close(&mut client, 1).unwrap();
+    // A later attempt that names the authority the owner stored succeeds.
+    cache.unreleased[0].0 = 1;
+    cache.close(&mut client).unwrap();
     assert!(cache.unreleased.is_empty());
     assert!(!running.node.inventory.lock().live_pins.contains_key(&token));
 }
@@ -1703,7 +1732,7 @@ fn idle_sibling_grant_of_the_victim_subsystem_does_not_defer_retirement() {
         "both idle grants still pin the shared subsystem lease"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &[0])
         .unwrap();
     let ids: Vec<u64> = lane.cache.grants.iter().map(|grant| grant.id).collect();
     assert!(
@@ -1736,7 +1765,7 @@ fn in_flight_victim_read_still_defers_retirement() {
         "the victim read is in flight"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &[0])
         .unwrap();
     let ids: Vec<u64> = lane.cache.grants.iter().map(|grant| grant.id).collect();
     assert_eq!(
@@ -1753,7 +1782,7 @@ fn in_flight_victim_read_still_defers_retirement() {
     // The read drains: retirement then completes on the next pass.
     lane.cache
         .fail_grant(&lane.client, 0, &TcpError::new("test drain"));
-    lane.cache.retire_broken(&mut lane.client, 1);
+    lane.cache.retire_broken(&mut lane.client);
     assert_eq!(
         pool.evict_files(partition, 1, 8192, &[0], deadline)
             .unwrap(),
@@ -1803,7 +1832,7 @@ fn drain_and_close_refuse_while_an_inline_flight_is_registered() {
     );
     let before_close = lane.cache.grants.len();
     lane.cache
-        .close(&mut lane.client, 1)
+        .close(&mut lane.client)
         .expect("a close that races an inline flight defers its grant release");
     assert_eq!(
         lane.cache.grants.len(),
@@ -1837,7 +1866,7 @@ fn grant_retirement_waits_for_the_inline_refcount() {
     let at = index(&lane);
     let error = lane
         .cache
-        .retire(&mut lane.client, 1, at)
+        .retire(&mut lane.client, at)
         .expect_err("a grant with a registered inline flight stays pinned");
     assert!(
         error.to_string().contains("I/O in flight"),
@@ -1855,7 +1884,7 @@ fn grant_retirement_waits_for_the_inline_refcount() {
     // The refcount gate now passes. This fixture's synthetic pin token has no
     // owner-side pin, so the release itself may fail; the gate must not.
     let at = index(&lane);
-    match lane.cache.retire(&mut lane.client, 1, at) {
+    match lane.cache.retire(&mut lane.client, at) {
         Ok(()) => {}
         Err(error) => assert!(
             !error.to_string().contains("I/O in flight"),
@@ -2084,7 +2113,7 @@ fn abandoned_inline_residue_is_reaped_beside_a_live_flight() {
         !live.flight.is_done(),
         "the reap did not complete the live flight"
     );
-    match lane.cache.retire(&mut lane.client, 1, 0) {
+    match lane.cache.retire(&mut lane.client, 0) {
         Ok(()) => {}
         Err(error) => assert!(
             !error.to_string().contains("I/O in flight"),

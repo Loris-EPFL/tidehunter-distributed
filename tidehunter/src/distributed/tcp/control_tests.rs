@@ -15,6 +15,7 @@ fn command(
 ) -> Result<(), ControlWork> {
     node.control.try_submit(ControlWork {
         id,
+        session: 0,
         request,
         charge,
         limits: TcpLimits::default(),
@@ -1013,7 +1014,14 @@ pub(super) mod live_fencing {
             let lease = log.resolve_live_record(&reference).unwrap();
             let token = [7; 16];
             node.with_lifecycle(|inventory, slot| {
-                inventory.live_pins.insert(token, (1, vec![lease]));
+                inventory.live_pins.insert(
+                    token,
+                    crate::distributed::nvmeof::live_storage::LiveEpochPin {
+                        epoch: 1,
+                        session: 1,
+                        files: vec![lease.into_read_pin()],
+                    },
+                );
                 NodeInventory::release_live_pin(inventory, slot.as_mut(), 1, token).unwrap();
                 assert!(!inventory.live_pins.contains_key(&token));
                 let target = slot.as_mut().unwrap();
@@ -1446,17 +1454,26 @@ pub(super) mod live_fencing {
     }
 
     #[test]
-    fn permanent_owner_rejects_active_record_resolution() {
+    fn permanent_owner_resolves_active_record_resolution() {
         let temp = tempdir::TempDir::new("permanent-controls").unwrap();
         let (config, node) = open_live(temp.path(), DurabilityTier::Native);
-        // The refusal precedes address validation: naming the active generation suffices.
-        let member = PhysicalValueAddress {
-            partition: config.partition.partition,
-            segment_generation: 1,
-            offset: 0,
-            len: 64,
-        };
-        let error = node
+        // A serving-generation member of a written frame resolves and pins;
+        // a frame-less offset would be a NotFound, not a resolution.
+        let leased = lease(&node, 1);
+        let receipt = adopt_leased_frame(&node, &config, &leased, 0, 0);
+        let batch = batch(&config, 1, 0);
+        let descriptor = batch.record_descriptors()[0];
+        let entry = &batch.encoded()
+            [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
+        let member = crate::distributed::hybrid::position::VersionPosition::member(
+            batch.version(),
+            receipt.address,
+            0,
+            descriptor,
+            crc32fast::hash(entry),
+        )
+        .address;
+        let Response::LiveRecords(locations) = node
             .handle(
                 Request::ResolveLiveRecords {
                     authority_epoch: 1,
@@ -1464,11 +1481,20 @@ pub(super) mod live_fencing {
                 },
                 TcpLimits::default(),
             )
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.to_string(),
-            "live record resolution is disabled for the active epoch in permanent export mode"
+            .expect("the serving generation resolves")
+        else {
+            panic!("expected live locations")
+        };
+        assert_ne!(
+            locations.epoch_pin_token, [0; 16],
+            "a successful resolution carries a pin"
+        );
+        extent_exchange(
+            &node,
+            Request::ReleaseLiveEpochPin {
+                epoch: 1,
+                token: locations.epoch_pin_token,
+            },
         );
         shutdown(&node, 1);
     }
