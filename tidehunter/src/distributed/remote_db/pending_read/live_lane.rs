@@ -382,7 +382,7 @@ pub(super) fn run(
                         continue;
                     };
                     let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
-                    let closed = cache.close(&mut client, epoch);
+                    let closed = cache.close(&mut client);
                     drop(client);
                     drop(owner);
                     if closed.is_err() {
@@ -454,7 +454,7 @@ pub(super) fn run(
                     let mut client = lane.client.lock();
                     let result = cache
                         .drain(&mut client, epoch, &mut inbox.done)
-                        .and_then(|()| cache.close(&mut client, epoch))
+                        .and_then(|()| cache.close(&mut client))
                         .map_err(|error| error.to_string());
                     drop(client);
                     if result.is_err() {
@@ -472,12 +472,7 @@ pub(super) fn run(
                 let mut client = lane.client.lock();
                 for request in inbox.evictions.drain(..) {
                     let released = cache
-                        .evict_retirement_files(
-                            &mut client,
-                            epoch,
-                            request.generation,
-                            &request.files,
-                        )
+                        .evict_retirement_files(&mut client, request.generation, &request.files)
                         .is_ok();
                     let _ = request.reply.try_send(released);
                 }
@@ -656,16 +651,21 @@ pub(super) fn run(
             "live_poison_pool_drain",
             &error,
         );
-        eprintln!("live poison controller cleanup failed; pins retained until fence: {error}");
+        eprintln!(
+            "live poison controller cleanup failed; pins retained until the session closes: {error}"
+        );
     }
     drop(client);
     inbox.deliver();
     inbox.fail_all("live read lane stopped");
     if !unreleased.is_empty() {
+        // The client owns the control session, whose close releases its owner
+        // pins. `ReadService::stop` drains this list, which drops the client;
+        // until then the session stays open for a later release attempt.
         state
             .live_unreleased
             .lock()
-            .push((Arc::clone(&lane.client), epoch, unreleased));
+            .push((Arc::clone(&lane.client), unreleased));
         state.poison();
     }
 }

@@ -148,7 +148,7 @@ fn retry_runs_the_second_attempt_once_for_a_retired_address() {
 }
 
 #[test]
-fn retry_after_a_second_failure_is_the_typed_evicted_error() {
+fn retry_after_a_second_retired_failure_is_the_typed_evicted_error() {
     let mut attempts = 0;
     let error = retry_once(
         Err::<u32, _>(retired()),
@@ -159,7 +159,10 @@ fn retry_after_a_second_failure_is_the_typed_evicted_error() {
         || Ok(()),
         || {
             attempts += 1;
-            Err(LocalDbError::new("generation is not served"))
+            Err(LocalDbError::with_kind(
+                io::ErrorKind::NotFound,
+                "the re-resolved member is gone",
+            ))
         },
     )
     .unwrap_err();
@@ -174,11 +177,39 @@ fn retry_after_a_second_failure_is_the_typed_evicted_error() {
     // classifies by kind (`member_read_is_retired`), so the wording is the
     // fixture's own, not the owner's.
     assert!(error.message().contains("member file is gone"));
-    assert!(error.message().contains("generation is not served"));
+    assert!(error.message().contains("the re-resolved member is gone"));
     // `Other`, not `NotFound`: `NotFound` is the value path's retry marker
     // (`member_read_is_retired`), and a typed eviction is terminal
     // (`LocalDbError::evicted_during_read`).
     assert_eq!(error.kind(), io::ErrorKind::Other);
+}
+
+#[test]
+fn a_second_attempt_deadline_keeps_its_kind_and_is_not_an_eviction() {
+    // A latched view maps only a typed eviction to absent. A deadline on the
+    // re-resolved read stays a deadline, so the caller sees the timeout instead
+    // of a spurious absence.
+    let mut attempts = 0;
+    let error = retry_once(
+        Err::<u32, _>(retired()),
+        BatchVersion {
+            epoch: 1,
+            sequence: 8,
+        },
+        || Ok(()),
+        || {
+            attempts += 1;
+            Err(LocalDbError::with_kind(
+                io::ErrorKind::TimedOut,
+                "owner read timed out",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(!error.is_evicted_during_read());
+    assert!(error.message().contains("owner read timed out"));
 }
 
 #[test]
@@ -724,8 +755,13 @@ fn a_latched_read_of_a_reclaimed_member_answers_absent() {
             },
             || Ok(()),
             || {
-                Err(LocalDbError::new(
+                Err(LocalDbError::evicted_during_read(
+                    BatchVersion {
+                        epoch: 1,
+                        sequence: 7,
+                    },
                     "re-resolve returned the same physical member",
+                    "the member is unreachable",
                 ))
             },
         )

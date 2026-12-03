@@ -430,7 +430,11 @@ impl NodeInventory {
     fn trim_blocker(&self, generation: u64) -> Option<&'static str> {
         self.live_pins
             .values()
-            .any(|(_, leases)| leases.iter().any(|lease| lease.segment.epoch == generation))
+            .any(|pin| {
+                pin.files
+                    .iter()
+                    .any(|file| file.segment.epoch == generation)
+            })
             .then_some("pin")
     }
 

@@ -865,7 +865,7 @@ impl FlightSignal {
 #[cfg(test)]
 type ReactorPause = Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>;
 
-type UnreleasedLiveGrant = (Arc<Mutex<Client>>, u64, Vec<[u8; 16]>);
+type UnreleasedLiveGrant = (Arc<Mutex<Client>>, Vec<(u64, [u8; 16])>);
 
 /// Test pause at the admission wait: reports the observed credit count and
 /// generation, then waits for the resume signal.
@@ -881,6 +881,12 @@ struct State {
     /// Read lanes per owner, the stride of the global completion shards.
     read_lanes: usize,
     pin_read_lanes: bool,
+    /// The authority generation this read service serves, fixed when it is
+    /// built from the open epoch. Every read lane shares it; a permanent export
+    /// is used only for a member of this generation (and the read holds an
+    /// owner pin), and every older member resolves a pinned grant. A newer
+    /// authority is a new open, which builds a new read service.
+    serving_generation: Arc<AtomicU64>,
     /// Drain commands accepted by live workers and not yet completed.
     live_drains: AtomicUsize,
     live_unreleased: Mutex<Vec<UnreleasedLiveGrant>>,
@@ -1257,7 +1263,13 @@ impl Request {
         // caller-visible timeout where a consumer observes it, not here.
         if let Err(error) = &result
             && error.kind() != std::io::ErrorKind::TimedOut
+            && !member_read_is_retired(error)
         {
+            // A retired member is the one retryable read class: the value path
+            // re-resolves it once (`hybrid::read::retry_once`). It must reach
+            // the caller as a typed `NotFound`, not poison the authority. A
+            // device error is never `NotFound`, so no media failure is hidden.
+
             let partition = self
                 .flight
                 .positions
@@ -2276,6 +2288,7 @@ impl ReadService {
             live_inline_reads: config.live_nvme.inline_reads,
             max_inline_reads_per_lane: config.max_inline_reads_per_lane,
             read_lanes,
+            serving_generation: Arc::new(AtomicU64::new(epoch)),
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
@@ -2370,6 +2383,7 @@ impl ReadService {
                 let control_turn = ControlTurn::default();
                 let mut live_cache = super::super::tcp::live_read::LiveReadCache::default();
                 live_cache.set_lane_context(counters, io_timeout, pool, connect_timeout_ms);
+                live_cache.set_authority_handle(Arc::clone(&service.state.serving_generation));
                 live_cache.set_control_turn(control_turn.clone());
                 let driver = Arc::new(Mutex::new(ReactorLane {
                     #[cfg(test)]
@@ -2646,6 +2660,11 @@ impl ReadService {
         for lanes in &self.lanes {
             lanes.write().clear();
         }
+        // A lane that could not release its owner pins parked its client here.
+        // The client owns the control session, so it must drop for the owner to
+        // release those pins (`release_session_pins`); nothing else drains this
+        // list before the whole service does.
+        self.state.live_unreleased.lock().clear();
     }
     fn stop_actor(&self) {
         self.state.stopped.store(true, Ordering::Release);

@@ -2304,7 +2304,7 @@ impl RemoteDatabase {
     ///
     /// `refill` installs a fetched value into the native per-cell LRU, exactly
     /// what native `Db::get` does and native `DbCheckpoint::get` does not, so a
-    /// latched or checkpoint read passes `false`. A resident answer needs no
+    /// checkpoint or presence read passes `false`. A resident answer needs no
     /// refill: it came from that LRU. A keyspace without a value cache has no
     /// LRU to fill, and the refill then costs nothing.
     pub(super) fn read_value(
@@ -2440,7 +2440,8 @@ impl RemoteDatabase {
     /// bound. An invalid key fails only its own slot; a failed owner page fails
     /// the call. A resident value is answered without any owner contact, and a
     /// fetched one refills the native per-cell LRU only when `refill` says this
-    /// is a live read (see [`Self::read_value`]); a latched view passes `false`.
+    /// is a live read (see [`Self::read_value`]); a caller that is not a live
+    /// read passes `false`.
     ///
     /// A keyspace whose index key is a reduction of the full key is fetched the
     /// same way: the member's own key binds each slot, a member naming another
@@ -3517,3 +3518,6 @@ mod value_cache_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;
+
+#[cfg(test)]
+mod sealed_read_pin_tests;

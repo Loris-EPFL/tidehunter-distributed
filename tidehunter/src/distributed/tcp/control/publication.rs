@@ -14,6 +14,7 @@ impl ControlContext {
     pub(super) fn publish_live_leases(
         &self,
         epoch: u64,
+        session: u64,
         leases: Vec<crate::distributed::nvmeof::live_storage::LiveRecordLease>,
         kind: crate::distributed::tcp::inventory::InlineExport,
     ) -> Result<super::PublishedLiveLeases, TcpError> {
@@ -43,7 +44,20 @@ impl ControlContext {
                     .then_some(candidate)
             })
             .ok_or_else(|| TcpError::new("live pin token allocation failed"))?;
-        inventory.live_pins.insert(token, (epoch, leases));
+        // The pin keeps only the file read-pin counters, never a log handle:
+        // a fence can then seal and reopen the log while the pin still defers
+        // the file's retirement.
+        inventory.live_pins.insert(
+            token,
+            crate::distributed::nvmeof::live_storage::LiveEpochPin {
+                epoch,
+                session,
+                files: leases
+                    .into_iter()
+                    .map(crate::distributed::nvmeof::live_storage::LiveRecordLease::into_read_pin)
+                    .collect(),
+            },
+        );
         if let Some(events) = inventory.r1_events.as_mut() {
             events.pin(
                 "pin_held",

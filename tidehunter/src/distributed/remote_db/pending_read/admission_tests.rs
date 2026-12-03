@@ -30,6 +30,7 @@ impl State {
                 crate::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
             read_lanes: 1,
             pin_read_lanes: false,
+            serving_generation: Arc::new(AtomicU64::new(1)),
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
