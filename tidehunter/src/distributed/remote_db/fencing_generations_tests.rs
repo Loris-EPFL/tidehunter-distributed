@@ -59,7 +59,10 @@ impl Harness {
     }
 
     fn fail_after_one_fence(&self) {
-        assert!(self.open_with(OpenInterruption::AfterFences(1)).is_err());
+        assert_injected(
+            self.open_with(OpenInterruption::AfterFences(1)),
+            "injected coordinator interruption during partial fencing",
+        );
     }
 
     fn manifest(&self) -> AuthorityManifest {
@@ -264,6 +267,31 @@ fn a_trim_is_one_manifest_replacement_with_no_index_root() {
     validate(&cleared).unwrap();
 }
 
+/// The injected checkpoint must be the failure a crash test observes; an
+/// unrelated open error must not pass for it and leave the durable state the
+/// assertions below do not expect.
+fn assert_injected(result: Result<RemoteDatabase, LocalDbError>, marker: &str) {
+    match result {
+        Ok(_) => panic!("expected the injected failure {marker:?}, but the open succeeded"),
+        Err(error) => assert!(
+            error.message().contains(marker),
+            "expected the injected failure {marker:?}, got {error}"
+        ),
+    }
+}
+
+/// The error the maintenance step injects at `point`.
+fn trim_marker(point: TrimCrash) -> &'static str {
+    match point {
+        TrimCrash::BeforeCommit => "injected coordinator crash before trim commit",
+        TrimCrash::AfterCommit => "injected coordinator crash after trim commit",
+        TrimCrash::AfterOwnerAcks(_) => {
+            "injected coordinator crash after owner trim acknowledgements"
+        }
+        TrimCrash::BeforeClear => "injected coordinator crash before trim intent clear",
+    }
+}
+
 fn cycles(synchronous: bool, cycles: usize, failed: usize) {
     // Every open trims its predecessor: the cycle seeded both watermark terms
     // and retired its sealed files before closing.
@@ -344,10 +372,9 @@ fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
     for synchronous in [false, true] {
         // After the reservation is durable, before any fence.
         let harness = Harness::seeded(synchronous);
-        assert!(
-            harness
-                .open_with(OpenInterruption::AfterReservation)
-                .is_err()
+        assert_injected(
+            harness.open_with(OpenInterruption::AfterReservation),
+            "injected interruption after reservation",
         );
         let manifest = harness.manifest();
         assert_eq!(reserved(&manifest), vec![3]);
@@ -372,14 +399,20 @@ fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
 
         // After the open-time cut record, before Served(g).
         let harness = Harness::seeded(synchronous);
-        assert!(harness.open_with(OpenInterruption::AfterCutRecord).is_err());
+        assert_injected(
+            harness.open_with(OpenInterruption::AfterCutRecord),
+            "injected interruption after cut record",
+        );
         assert_eq!(reserved(&harness.manifest()), vec![3]);
         assert_eq!(harness.high_waters(), vec![3, 3]);
         assert_recovered(&harness);
 
         // After Served(g), before any trim: g is never aborted or reused.
         let harness = Harness::seeded(synchronous);
-        assert!(harness.open_with(OpenInterruption::AfterServed).is_err());
+        assert_injected(
+            harness.open_with(OpenInterruption::AfterServed),
+            "injected interruption after served",
+        );
         let manifest = harness.manifest();
         assert_eq!(ids(&manifest), vec![1, 2, 3]);
         assert!(
@@ -407,7 +440,10 @@ fn coordinator_crash_cuts_inside_the_trim_transaction() {
     {
         for point in points {
             let harness = Harness::seeded_with(synchronous, seed);
-            assert!(harness.open_with(OpenInterruption::Trim(point)).is_err());
+            assert_injected(
+                harness.open_with(OpenInterruption::Trim(point)),
+                trim_marker(point),
+            );
             let manifest = harness.manifest();
             let owners = harness.owner_generations();
             match point {

@@ -112,6 +112,16 @@ enum AdoptionPlan {
     },
 }
 
+/// A `flock` belongs to the open file description, which a forked child shares
+/// until it execs; closing our descriptor would leave the lock held in that
+/// window. `LOCK_UN` releases it on the shared description (the same rule
+/// `NamespaceGuard::HeldLocks` applies to directory locks).
+impl Drop for RegistryInner {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 impl LiveConnectionRegistry {
     /// Takes exclusive ownership of a private persistent directory and
     /// reconciles its durable intents before returning: `Retire` deletes every
@@ -143,6 +153,13 @@ impl LiveConnectionRegistry {
             mode,
             keep_alive_tmo,
         )
+    }
+
+    /// Test only: a second descriptor on the registry lock's open file
+    /// description, standing in for the copy a forked child inherits.
+    #[cfg(test)]
+    pub(super) fn lock_handle_for_test(&self) -> io::Result<File> {
+        self.inner._lock.try_clone()
     }
 
     /// Testable constructor with the controller sysfs root and udev queue
