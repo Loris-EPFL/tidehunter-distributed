@@ -207,6 +207,7 @@ impl LiveReadCache {
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, InlineFailure> {
+        self.sync_client_session(client);
         let index = self
             .find_grant(position)
             .ok_or_else(|| TcpError::new("inline live grant disappeared"))?;

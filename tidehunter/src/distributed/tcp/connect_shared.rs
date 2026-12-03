@@ -108,6 +108,9 @@ pub(super) fn connect(
         route,
         live_config: None,
         live_exports: None,
+        read_session: 1,
+        #[cfg(test)]
+        synthetic_permanent_pin: false,
         live_pool: None,
         live_writer: None,
         live_writer_closing: false,

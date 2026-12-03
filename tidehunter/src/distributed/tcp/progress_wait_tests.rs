@@ -28,6 +28,7 @@ fn submit(
 ) {
     let admitted = node.control.try_submit(control::ControlWork {
         id,
+        session: 0,
         request,
         limits: TcpLimits::default(),
         measured: false,

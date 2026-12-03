@@ -679,7 +679,17 @@ pub struct PartitionLog {
     // New file pins serialize only with retirement, never ordinary WAL fsync.
     // False permanently closes read admission after an interrupted retirement.
     read_admission: parking_lot::RwLock<bool>,
-    live_read_pins: std::sync::atomic::AtomicUsize,
+    // Serializes serving-stream retirements of this log from the counter
+    // reservation through commit or rollback, so a closed counter another pass
+    // observes always belongs to a committed pass. Lock order:
+    // `serving_retirement` -> `read_admission` (leaf below the lifecycle and
+    // inventory locks), and `serving_retirement` -> lifecycle -> inventory.
+    // The live-control gate sits above the lifecycle gate on the control paths
+    // that take it; no path takes this mutex while holding either.
+    serving_retirement: Mutex<()>,
+    /// Total record pins of this log. The handle is shared with the owner's
+    /// in-memory pins, which hold no log reference.
+    live_read_pins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     live_stream: bool,
     // Recovery of this handle stopped at a lost, torn or invalid frame and a valid
     // frame followed later: a hole below the recovered tail. Owner continuity input.
@@ -867,7 +877,8 @@ impl PartitionLog {
             serve_unsynced: AtomicBool::new(false),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
-            live_read_pins: std::sync::atomic::AtomicUsize::new(0),
+            serving_retirement: Mutex::new(()),
+            live_read_pins: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             live_stream: false,
             recovery_hole: false,
             #[cfg(test)]
@@ -4335,11 +4346,53 @@ impl PartitionLog {
             len,
             _plan: plan,
             _file_pin: file_pin,
+            moved: false,
         })
     }
 
     pub(crate) fn release_live_read_pin(&self) {
         self.live_read_pins.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// The log's total record-pin counter. An owner pin keeps this handle so
+    /// it can release the count without holding the log.
+    pub(crate) fn live_read_pins_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        std::sync::Arc::clone(&self.live_read_pins)
+    }
+
+    /// Test-only: whether the file's read-pin counter is closed.
+    #[cfg(test)]
+    pub(crate) fn file_pin_closed_for_test(&self, file_index: u64) -> bool {
+        let global = file_index.saturating_mul(self.config().wal_file_bytes);
+        self.wal
+            .file_read_pin_counters(std::iter::once(global))
+            .into_iter()
+            .next()
+            .and_then(|(_, pins)| pins)
+            .is_some_and(|pins| pins.load(Ordering::Acquire) & Wal::READ_PIN_CLOSED != 0)
+    }
+
+    /// Test-only: pin one WAL file through its real read-pin counters, without
+    /// a record plan.
+    #[cfg(test)]
+    pub(crate) fn pin_file_for_test(
+        &self,
+        file_index: u64,
+    ) -> Option<super::nvmeof::live_storage::LiveReadPin> {
+        let segment = self.live_segment(file_index).ok()?;
+        let metadata = std::fs::metadata(&segment.path).ok()?;
+        let global = file_index.checked_mul(self.config().wal_file_bytes)?;
+        let file_pin = self.wal.read_pin_counter(global, &metadata).ok()??;
+        let previous = file_pin.fetch_add(1, Ordering::AcqRel);
+        if previous >= crate::wal::Wal::READ_PIN_CLOSED - 1 {
+            file_pin.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        let log_pins = self.live_read_pins_handle();
+        log_pins.fetch_add(1, Ordering::AcqRel);
+        Some(super::nvmeof::live_storage::LiveReadPin::new(
+            segment, file_pin, log_pins,
+        ))
     }
 
     fn read_admission(&self) -> Result<parking_lot::RwLockReadGuard<'_, bool>, StorageError> {

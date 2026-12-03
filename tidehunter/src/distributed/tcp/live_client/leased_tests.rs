@@ -461,9 +461,9 @@ fn leased_both_tiers_acknowledge_cqe_and_match_owner_receipts() {
                 previous_adoptions
             );
             assert_eq!(owner_read(&fixture, &reference), batch.mutations());
-            // Active-epoch `ResolveLiveRecords` is refused in per-owner
-            // export mode; pin the owner's real WAL inode directly instead
-            // (the same grant the resolution used to return).
+            // This client test exercises the grant directly: pin the owner's
+            // real WAL inode without a control exchange (the same pin a
+            // serving-generation resolution now returns).
             let mut cache = crate::distributed::tcp::live_read::LiveReadCache::default();
             crate::distributed::tcp::live_read::tests::install_owner_local(
                 &mut cache,
@@ -484,7 +484,7 @@ fn leased_both_tiers_acknowledge_cqe_and_match_owner_receipts() {
                 .unwrap();
             assert_eq!(fetched.len(), 1);
             assert_eq!(fetched[0].as_ref(), member.as_slice());
-            cache.close(&mut owner_reader, 1).unwrap();
+            cache.close(&mut owner_reader).unwrap();
             client.settle_leased_extent(&mut Vec::new(), None).unwrap();
             let adopted = client.live_leased.current.as_mut().unwrap().adopted;
             assert_eq!(

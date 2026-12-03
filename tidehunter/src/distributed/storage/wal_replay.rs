@@ -1241,7 +1241,8 @@ impl PartitionLog {
             serve_unsynced: AtomicBool::new(false),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
-            live_read_pins: std::sync::atomic::AtomicUsize::new(0),
+            serving_retirement: Mutex::new(()),
+            live_read_pins: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             live_stream: live,
             // Set after the scan below.
             recovery_hole: false,

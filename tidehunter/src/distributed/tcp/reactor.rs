@@ -1711,8 +1711,13 @@ fn merge_adoption_lane(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the session context is one connection's fixed inputs; a struct only renames them"
+)]
 pub(super) fn serve_session(
     node: &Arc<StorageNode>,
+    session_id: u64,
     mut stream: Session,
     limits: TcpLimits,
     shutdown: &AtomicBool,
@@ -2163,6 +2168,7 @@ pub(super) fn serve_session(
                     let is_progress = notify.is_some();
                     let work = control::ControlWork {
                         id,
+                        session: session_id,
                         request,
                         limits,
                         measured: pending[&id].measured,
@@ -2272,5 +2278,8 @@ pub(super) fn serve_session(
         completions.recv().map_err(TcpError::component)?;
         workers -= 1;
     }
+    // The session can no longer release its own pins: drop them here so a
+    // zombie coordinator cannot defer a retirement forever.
+    node.release_session_pins(session_id);
     result
 }

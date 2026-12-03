@@ -82,7 +82,11 @@ fn retryable_read_error(error: &LocalDbError) -> bool {
 ///   re-resolved address holds the wrong bytes, which is a decode failure, not
 ///   an eviction.
 ///
-/// Only a second *transport* failure becomes `evicted_during_read`.
+/// Only a second retired-member failure becomes `evicted_during_read`: the
+/// re-resolved address was retired too, which a latched view answers as absent.
+/// An already typed eviction (the re-resolve named the same unreachable
+/// member) is preserved, and every other second failure (a timeout, poison,
+/// corruption) keeps its own kind and is not mapped to absent.
 pub(crate) fn retry_once<T>(
     first: Result<T, LocalDbError>,
     version: BatchVersion,
@@ -97,10 +101,12 @@ pub(crate) fn retry_once<T>(
             }
             guard()?;
             again().map_err(|second| {
-                if second.kind() == io::ErrorKind::InvalidData {
+                if second.is_evicted_during_read() {
                     second
-                } else {
+                } else if retryable_read_error(&second) {
                     LocalDbError::evicted_during_read(version, &first_error, &second)
+                } else {
+                    second
                 }
             })
         }
@@ -312,11 +318,14 @@ impl ValueReader {
             || match resolve()? {
                 Some(ResolvedValue::Resident { full_key, value }) => resident(full_key, value),
                 // The index returned the same physical member, so the fetch would
-                // fail again for the same reason: report the eviction instead of
-                // spending a second round trip.
+                // fail again for the same reason: the member is unreachable and
+                // no relocation exists. A latched view answers absent, as native
+                // does for a reclaimed position.
                 Some(ResolvedValue::Position(resolved)) if resolved.same_physical(&position) => {
-                    Err(LocalDbError::new(
+                    Err(LocalDbError::evicted_during_read(
+                        position.batch,
                         "re-resolve returned the same physical member",
+                        "the member is unreachable",
                     ))
                 }
                 Some(ResolvedValue::Position(resolved)) => read(resolved),

@@ -539,6 +539,7 @@ fn queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_wate
             node.control
                 .try_submit(ControlWork {
                     id: epoch,
+                    session: 0,
                     request: Request::Fence { epoch },
                     limits: TcpLimits::default(),
                     measured: false,

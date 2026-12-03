@@ -83,9 +83,14 @@ fn send_response(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the host session context is one connection's fixed inputs; a struct only renames them"
+)]
 pub(in super::super) fn serve_host_session(
     core: &Arc<HostCore>,
     actor: &ActorHandle,
+    session_id: u64,
     mut stream: Session,
     limits: TcpLimits,
     shutdown: &AtomicBool,
@@ -134,6 +139,7 @@ pub(in super::super) fn serve_host_session(
         let deadline = Instant::now() + first.body.timeout(limits.io_timeout);
         return serve_session(
             &node,
+            session_id,
             stream,
             limits,
             shutdown,
