@@ -70,7 +70,12 @@ pub(super) fn connect(
             config.partition_config(1, endpoint.partition),
             shape,
         )
-        .map_err(LocalDbError::component)?;
+        .map_err(|error| {
+            LocalDbError::with_kind(
+                error.kind(),
+                format!("connect {}: {error}", endpoint.address),
+            )
+        })?;
         if !client.connected_status().live_nvmeof {
             return Err(LocalDbError::new(
                 "owner and coordinator data-plane modes differ",
@@ -85,9 +90,9 @@ pub(super) fn connect(
             let metrics = metrics
                 .as_ref()
                 .ok_or_else(|| LocalDbError::new("missing live metrics"))?;
-            client
-                .set_live_metrics(metrics.clone())
-                .map_err(LocalDbError::component)?;
+            client.set_live_metrics(metrics.clone()).map_err(|error| {
+                LocalDbError::with_kind(error.kind(), format!("live metrics: {error}"))
+            })?;
             // Select the ordinary-file fixture before any live I/O, including
             // WAL replay during open.
             #[cfg(any(test, feature = "test-utils"))]
@@ -97,7 +102,9 @@ pub(super) fn connect(
             client.set_frame_packing(config.frame_packing);
             client
                 .configure_live_nvme(&config.live_nvme, config.effective_owner_append_occupancy())
-                .map_err(LocalDbError::component)?;
+                .map_err(|error| {
+                    LocalDbError::with_kind(error.kind(), format!("live nvme config: {error}"))
+                })?;
             client
         };
         Ok(client)
