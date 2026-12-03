@@ -1418,3 +1418,41 @@ fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
     );
     db.shutdown().unwrap();
 }
+
+/// A failed open must release the live-connection registry lock before it
+/// returns its error: the next open of the same authority must not find it
+/// held. The failure is injected after the read service starts its reactor and
+/// lane threads, so their clients (and their pool clones) must be joined first.
+#[test]
+fn a_failed_read_setup_leaves_the_registry_lock_free() {
+    use std::os::unix::io::AsRawFd;
+    let fixture = Fixture::new();
+    let root = fixture.temp.path().join("authority");
+    let lock_path = root.join("live-nvme-connections").join("lock");
+    let failed = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::AfterReadSetup),
+    );
+    assert!(failed.is_err(), "the injected open must fail");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    // SAFETY: `file` is an open descriptor for the registry lock file and
+    // `flock` only takes the descriptor and its operation flags.
+    let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(
+        held,
+        0,
+        "registry lock held immediately after the failed open returned: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `file` is still open and `LOCK_UN` only releases this probe's lock.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    drop(file);
+    let db = fixture.open();
+    db.shutdown().expect("the next open reserves a new epoch");
+}

@@ -1565,7 +1565,9 @@ impl RemoteDatabase {
                     super::nvmeof::live_connect::RegistryMode::Adopt,
                     super::nvmeof::live_connect::keep_alive_tmo(config.live_nvme.io_timeout_ms),
                 )
-                .map_err(LocalDbError::component)?;
+                .map_err(|error| {
+                    LocalDbError::with_kind(error.kind(), format!("connection registry: {error}"))
+                })?;
             let clients = config
                 .endpoints
                 .len()
@@ -1576,7 +1578,9 @@ impl RemoteDatabase {
                 .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
             Some(Arc::new(
                 super::nvmeof::live_pool::LiveControllerPool::new(registry, controllers, clients)
-                    .map_err(LocalDbError::component)?,
+                    .map_err(|error| {
+                    LocalDbError::with_kind(error.kind(), format!("controller pool: {error}"))
+                })?,
             ))
         };
         let mut live_open_guard = live_pool
@@ -1585,10 +1589,9 @@ impl RemoteDatabase {
         let live_metrics = Some(super::nvmeof::live_metrics::LiveNvmeMetrics::new());
         let mut recovery_stats = RecoveryStats::default();
         let tls_started = Instant::now();
-        let tls_config = config
-            .tls
-            .client_config_with_identity()
-            .map_err(LocalDbError::component)?;
+        let tls_config = config.tls.client_config_with_identity().map_err(|error| {
+            LocalDbError::with_kind(error.kind(), format!("TLS client config: {error}"))
+        })?;
         recovery_stats.tls_config_ns = elapsed(tls_started);
         // Read transports prepare concurrently, but own no authority/index and
         // cannot issue reads until every node is fenced and recovery completes.
@@ -1645,10 +1648,20 @@ impl RemoteDatabase {
                         &path,
                         endpoint.partition,
                     ))
-                    .map_err(LocalDbError::component)?;
+                    .map_err(|error| {
+                        LocalDbError::with_kind(
+                            error.kind(),
+                            format!("live commit ledger: {error}"),
+                        )
+                    })?;
                 client
                     .retain_live_commit_ledger(retain_from)
-                    .map_err(LocalDbError::component)?;
+                    .map_err(|error| {
+                        LocalDbError::with_kind(
+                            error.kind(),
+                            format!("live commit ledger retain: {error}"),
+                        )
+                    })?;
             }
         }
         // The one place the stream bound is enforced before anything is
@@ -1681,7 +1694,9 @@ impl RemoteDatabase {
         #[cfg(any(test, feature = "test-utils"))]
         let fence_count = fail_after_fences.unwrap_or(clients.len());
         let fenced = endpoint_map(&mut clients[..fence_count], |node, client| {
-            let status = client.fence_to(epoch).map_err(LocalDbError::component)?;
+            let status = client.fence_to(epoch).map_err(|error| {
+                LocalDbError::with_kind(error.kind(), format!("fence: {error}"))
+            })?;
             if !status.healthy
                 || status.active_epoch != Some(epoch)
                 || status.highest_fenced_generation != epoch
@@ -1694,7 +1709,9 @@ impl RemoteDatabase {
             // One frozen sweep of the complete ledger; no partial sweep is used.
             let entries = client
                 .inventory_sweep(status.incarnation, status.inventory_revision)
-                .map_err(LocalDbError::component)?;
+                .map_err(|error| {
+                    LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
+                })?;
             let history =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
             // The tail of each retained older stream is what its owner reports;

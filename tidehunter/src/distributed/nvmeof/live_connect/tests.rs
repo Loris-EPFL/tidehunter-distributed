@@ -2274,3 +2274,25 @@ fn keep_alive_fits_the_configured_resume_budget() {
         "the derived keep-alive reaches the connect options: {options}"
     );
 }
+
+/// A forked child shares the registry lock's open file description until it
+/// execs, so closing the registry alone would leave the `flock` held. Dropping
+/// the registry must release the lock on the shared description.
+#[test]
+fn a_dropped_registry_releases_its_lock_despite_an_inherited_description() {
+    let root = tempdir::TempDir::new("registry-inherit-lock").unwrap();
+    let directory = root.path().join("connections");
+    let udev = root.path().join("udev");
+    let registry =
+        LiveConnectionRegistry::open_at(&directory, root.path(), &udev, RegistryMode::Adopt, 1)
+            .unwrap();
+    // Stands in for the descriptor a concurrently forked child inherits: it
+    // is the same open file description, not a second open.
+    let inherited = registry.lock_handle_for_test().unwrap();
+    drop(registry);
+    let reopened =
+        LiveConnectionRegistry::open_at(&directory, root.path(), &udev, RegistryMode::Adopt, 1)
+            .expect("the dropped registry released the lock on the shared description");
+    drop(reopened);
+    drop(inherited);
+}
