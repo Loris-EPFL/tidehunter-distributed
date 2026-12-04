@@ -1443,6 +1443,494 @@ fn second_break_exhausts_the_budget() {
     );
 }
 
+/// A shutdown close that loses its control session while it still holds the
+/// writer resumes like any other session break. Admission is already closed, so
+/// the close itself is the only work left, and it adopts the whole prefix.
+#[test]
+fn close_resumes_a_session_break_while_it_holds_the_writer() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the break");
+    let (_, cursor, written_end, _) = client.leased_test_extent_ends().expect("an open extent");
+    assert_eq!(
+        written_end, cursor,
+        "the one frame is written at the extent cursor"
+    );
+    assert!(
+        client.live_writer.is_some(),
+        "the close still owns the write queue when it starts"
+    );
+    client.fail_connection_for_test();
+    client
+        .close_live_writer(&mut released, None)
+        .expect("the close resumes its control session and finishes");
+    let counts = counters(&fixture);
+    assert_eq!(
+        counts.resume_attempts, 1,
+        "the close ran exactly one resume episode"
+    );
+    assert_eq!(counts.resume_refused, 0, "the close was not refused");
+    assert!(
+        client.live_writer.is_none(),
+        "the finished drain released the write queue"
+    );
+    assert_eq!(
+        client.leased_test_retained(),
+        (0, 0),
+        "adoption prunes only frames its adopted end covers, so none is retained"
+    );
+    assert_eq!(released.len(), 1, "the one frame was released once");
+    assert_reads_back(&fixture, &fixture.batch(0), &released[0].1[0]);
+}
+
+/// A close whose resume runs into a lapsed lease reports the lapse, the real
+/// cause, instead of the closing state. The lease lapses between two resume
+/// steps, after the episode was admitted while the writer was still held.
+#[test]
+fn close_resume_with_a_lapsed_lease_reports_the_lapse() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the break");
+    let validity =
+        Arc::new(crate::distributed::remote_db::coordinator_lease::LeaseValidity::fresh_for_test());
+    client.set_lease_validity(Arc::clone(&validity));
+    client.leased_test_lapse_lease_after_step(1, validity);
+    client.fail_connection_for_test();
+    let error = client
+        .close_live_writer(&mut released, None)
+        .expect_err("a lapsed lease refuses the close's resume");
+    assert_eq!(
+        error.to_string(),
+        "coordinator lease lapsed on owner partition 2",
+        "the close must report the lapse, not the closing state"
+    );
+    assert!(
+        !error
+            .to_string()
+            .contains("live write resume is not available"),
+        "the closing refusal must not hide the lapsed lease: {error}"
+    );
+    assert_eq!(
+        counters(&fixture).resume_refused,
+        1,
+        "the lapsed resume is recorded as the one refusal"
+    );
+}
+
+/// The owner applied the final close of the current extent and the reply died
+/// with the session. A plain probe cannot reconcile that: the owner answers a
+/// closed extent only with its stored summary, so the resume re-issues the
+/// recorded declaration and retires the extent it names.
+#[test]
+fn final_close_with_a_lost_reply_is_reconciled() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the close");
+    // The production order harvests the prelease before the close request, so
+    // the owner promotes this grant when it applies the close.
+    client
+        .wait_leased_adoption()
+        .expect("the preleased successor is harvested");
+    assert!(
+        client.live_leased.next.is_some(),
+        "the successor is harvested before the close"
+    );
+    let (epoch, token, cursor, path, segment_bytes) = {
+        let extent = client.live_leased.current.as_ref().expect("an open extent");
+        (
+            extent.lease.extent.segment.epoch,
+            extent.lease.extent.token,
+            extent.cursor(),
+            extent.lease.extent.segment.path.clone(),
+            extent.lease.extent.segment.bytes,
+        )
+    };
+    client.write_leased_skip().expect("the close's tail marker");
+    let closed = client
+        .adopt_live_extent(epoch, token, cursor, true, false)
+        .expect("the owner closes the whole written prefix");
+    assert!(
+        closed.adoption.closed,
+        "the owner reports the extent closed"
+    );
+    let closed_marker = file_bytes(
+        &path,
+        cursor % segment_bytes,
+        (cursor + 4096) % segment_bytes,
+    );
+    // The client never saw that reply: it still holds the extent and records
+    // the declaration whose answer was lost.
+    assert!(
+        client.live_leased.current.is_some(),
+        "the lost reply left the extent installed"
+    );
+    client.leased_test_mark_close_in_flight(epoch, token, cursor);
+    client.fail_connection_for_test();
+    client
+        .close_live_writer(&mut released, None)
+        .expect("the close reconciles the lost reply and finishes");
+    let counts = counters(&fixture);
+    assert_eq!(counts.resume_attempts, 1, "one resume re-issued the close");
+    assert_eq!(counts.resume_refused, 0, "the close was not refused");
+    assert!(
+        client.live_leased.current.is_none(),
+        "the closed current extent is retired"
+    );
+    assert!(
+        client.live_leased.next.is_none(),
+        "the successor the owner promoted is closed, not abandoned"
+    );
+    assert!(
+        !client.live_write_failed,
+        "the reconciled close leaves the writer clean"
+    );
+    assert_eq!(
+        file_bytes(
+            &path,
+            cursor % segment_bytes,
+            (cursor + 4096) % segment_bytes
+        ),
+        closed_marker,
+        "the replayed close writes the same bytes and nothing else"
+    );
+    assert_eq!(released.len(), 1, "the one frame was released once");
+    assert_reads_back(&fixture, &fixture.batch(0), &released[0].1[0]);
+}
+
+/// A closed reply for an extent this coordinator never closed stays a hard
+/// mismatch. The reconciliation must retire only the declaration it sent, never
+/// a foreign close.
+#[test]
+fn closed_current_this_coordinator_did_not_close_stays_a_mismatch() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the close");
+    // Harvest the asynchronous prelease so the control slot is free for the
+    // direct close below.
+    client
+        .wait_leased_adoption()
+        .expect("the preleased successor is harvested");
+    let (epoch, token, cursor) = {
+        let extent = client.live_leased.current.as_ref().expect("an open extent");
+        (
+            extent.lease.extent.segment.epoch,
+            extent.lease.extent.token,
+            extent.cursor(),
+        )
+    };
+    client.write_leased_skip().expect("the close's tail marker");
+    let closed = client
+        .adopt_live_extent(epoch, token, cursor, true, false)
+        .expect("a foreign session closes the extent");
+    assert!(
+        closed.adoption.closed,
+        "the owner reports the extent closed"
+    );
+    // No pending close is recorded: this client never sent that declaration.
+    client.fail_connection_for_test();
+    let error = client
+        .resume_after_break(super::resume::BreakKind::Session)
+        .expect_err("a foreign closed extent is not retired");
+    assert!(
+        error
+            .to_string()
+            .contains("leased adoption identity or frontier mismatch"),
+        "the closed current extent stays a hard mismatch: {error}"
+    );
+    assert!(
+        client.live_leased.current.is_some(),
+        "the mismatch must not retire the extent"
+    );
+    assert_eq!(
+        counters(&fixture).resume_refused,
+        1,
+        "the mismatch is recorded as the refusal"
+    );
+}
+
+/// The final close of the current extent meets a close the owner is still
+/// executing: the re-issued declaration is refused as retry-later, the resume
+/// backs off and re-issues, and the finished close returns its summary. The
+/// resume session is rebuilt before the pause, so its status handshake is not
+/// held behind the owner's close.
+#[test]
+fn current_close_in_progress_is_reissued_then_reconciled() {
+    use crate::distributed::storage::LivePausePoint;
+    use crate::distributed::test_bounds::PROGRESS_CAP;
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the close");
+    let (epoch, token, cursor, path, segment_bytes) = {
+        let extent = client.live_leased.current.as_ref().expect("an open extent");
+        (
+            extent.lease.extent.segment.epoch,
+            extent.lease.extent.token,
+            extent.cursor(),
+            extent.lease.extent.segment.path.clone(),
+            extent.lease.extent.segment.bytes,
+        )
+    };
+    client.write_leased_skip().expect("the close's tail marker");
+    let marker = file_bytes(
+        &path,
+        cursor % segment_bytes,
+        (cursor + 4096) % segment_bytes,
+    );
+    let log = fixture.node.log_for_test(1);
+    let (owner_entered, owner_release) = log.pause_live(LivePausePoint::CloseSuffix);
+    // A session that must exist before the close starts: a new session's
+    // status handshake is an exclusive control and waits for the close's
+    // stream work to finish.
+    let mut closer = fixture.client();
+    // Pause the resume after it rebuilt its session, so the owner close can
+    // start and still be executing when the probe re-issues the declaration.
+    let (at_probe, probe_seen) = std::sync::mpsc::sync_channel(1);
+    let (release_probe, at_probe_release) = std::sync::mpsc::sync_channel(1);
+    client.leased_test_pause_before_resume_probe(at_probe, at_probe_release);
+    let (notified, notifies) = std::sync::mpsc::sync_channel(4);
+    client.leased_test_notify_close_in_progress(notified);
+    client.leased_test_mark_close_in_flight(epoch, token, cursor);
+    client.fail_connection_for_test();
+    let drained = std::thread::scope(|scope| {
+        let helper = scope.spawn(move || {
+            probe_seen
+                .recv_timeout(PROGRESS_CAP)
+                .expect("the resume reached its probe");
+            let owner_close =
+                scope.spawn(move || closer.adopt_live_extent(epoch, token, cursor, true, false));
+            owner_entered
+                .recv_timeout(PROGRESS_CAP)
+                .expect("the owner is closing the extent");
+            release_probe.send(()).expect("the probe is waiting");
+            let met = notifies
+                .recv_timeout(PROGRESS_CAP)
+                .and_then(|()| notifies.recv_timeout(PROGRESS_CAP))
+                .is_ok();
+            owner_release.send(()).expect("the paused close is live");
+            (owner_close.join().expect("the owner close panicked"), met)
+        });
+        let drained = client.close_live_writer(&mut released, None);
+        let (closed, met) = helper.join().expect("the helper thread panicked");
+        assert!(
+            met,
+            "the resume re-issued the close while the owner was closing: reprobes={}",
+            client.leased_test_close_reprobes()
+        );
+        assert!(
+            closed.expect("the held close is answered").adoption.closed,
+            "the owner finished the close"
+        );
+        drained
+    });
+    drained.expect("the close reconciles the in-progress close and finishes");
+    let counts = counters(&fixture);
+    assert_eq!(counts.resume_attempts, 1, "one resume reconciled the close");
+    assert_eq!(counts.resume_refused, 0, "the close was not refused");
+    assert!(
+        client.leased_test_close_reprobes() >= 2,
+        "the resume re-issued the close while the owner executed it"
+    );
+    assert!(
+        client.live_leased.current.is_none(),
+        "the closed current extent is retired"
+    );
+    assert!(
+        !client.live_write_failed,
+        "the reconciled close leaves the writer clean"
+    );
+    assert_eq!(
+        file_bytes(
+            &path,
+            cursor % segment_bytes,
+            (cursor + 4096) % segment_bytes
+        ),
+        marker,
+        "the in-progress close and its replay change no bytes"
+    );
+    assert_eq!(released.len(), 1, "the one frame was released once");
+    assert_reads_back(&fixture, &fixture.batch(0), &released[0].1[0]);
+}
+
+/// A resumed shutdown close must close the harvested successor too: the owner
+/// promotes the prelease when it applies the close of the current extent, so
+/// leaving it installed would abandon an open extent.
+#[test]
+fn resumed_shutdown_close_closes_the_harvested_successor() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the close");
+    // Production order: the prelease is harvested before the close request.
+    client
+        .wait_leased_adoption()
+        .expect("the preleased successor is harvested");
+    assert!(
+        client.live_leased.next.is_some(),
+        "the successor is harvested before the close"
+    );
+    client.fail_connection_for_test();
+    client
+        .close_live_writer(&mut released, None)
+        .expect("the close resumes and finishes");
+    assert!(
+        client.live_leased.current.is_none() && client.live_leased.next.is_none(),
+        "the close retires the current extent and its successor"
+    );
+    let counts = counters(&fixture);
+    assert_eq!(counts.resume_attempts, 1, "one resume reconciled the close");
+    assert_eq!(counts.resume_refused, 0, "the close was not refused");
+    // No open extent is left at the owner: a fresh lease is granted.
+    let mut probe = fixture.client();
+    probe
+        .lease_live_extent(1)
+        .expect("the owner has no open extent after the close");
+}
+
+/// The control close takes the same path. After it, the worker's next append
+/// must lease a new extent instead of failing with 'live extent already open'.
+#[test]
+fn resumed_control_close_closes_the_harvested_successor_and_admits() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the close");
+    client
+        .wait_leased_adoption()
+        .expect("the preleased successor is harvested");
+    assert!(
+        client.live_leased.next.is_some(),
+        "the successor is harvested before the close"
+    );
+    client.fail_connection_for_test();
+    client
+        .close_leased_extent_for_control(&mut released, None)
+        .expect("the control close resumes and finishes");
+    assert!(
+        client.live_leased.current.is_none() && client.live_leased.next.is_none(),
+        "the control close retires the current extent and its successor"
+    );
+    // The owner has no open extent, so the worker's next append can lease one.
+    submit(&mut client, &fixture, 1);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the append after the control close completes");
+    assert!(
+        !client.live_write_failed,
+        "the control close leaves the writer usable"
+    );
+}
+
+/// A close that loses the prelease request re-issues it: the owner answers a
+/// repeated prelease from the reservation it already made, so the successor is
+/// recovered and closed instead of abandoned.
+#[test]
+fn closing_resume_reharvests_a_dropped_prelease() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the close");
+    assert!(
+        client.live_leased.next.is_none(),
+        "the successor is not harvested yet"
+    );
+    assert!(
+        client
+            .live_leased
+            .pending
+            .is_some_and(|pending| pending.target == super::PendingTarget::Prelease),
+        "the prelease request is still in flight at the break"
+    );
+    client.fail_connection_for_test();
+    client
+        .close_live_writer(&mut released, None)
+        .expect("the close re-harvests the successor and finishes");
+    assert!(
+        client.live_leased.current.is_none() && client.live_leased.next.is_none(),
+        "the recovered successor is closed with the current extent"
+    );
+    assert_eq!(
+        counters(&fixture).resume_refused,
+        0,
+        "the close was not refused"
+    );
+    // No open extent is left at the owner.
+    let mut probe = fixture.client();
+    probe
+        .lease_live_extent(1)
+        .expect("the owner has no open extent after the close");
+}
+
+/// Once the close drained the writer there is nothing left to resume. The
+/// refusal names the closing state, the absent writer and the break that asked.
+#[test]
+fn resume_after_a_finished_close_is_refused() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes before the close");
+    client
+        .close_live_writer(&mut released, None)
+        .expect("the close finishes without a break");
+    assert!(
+        client.live_writer.is_none(),
+        "the drained close released the write queue"
+    );
+    let error = client
+        .resume_after_break(super::resume::BreakKind::Session)
+        .expect_err("a finished close has nothing to resume");
+    let message = error.to_string();
+    assert!(
+        message.contains("closing true"),
+        "the refusal names the closing state: {message}"
+    );
+    assert!(
+        message.contains("writer false"),
+        "the refusal names the absent writer: {message}"
+    );
+    assert!(
+        message.contains("break Session"),
+        "the refusal names the break that asked: {message}"
+    );
+    let counts = counters(&fixture);
+    assert_eq!(
+        counts.resume_attempts, 0,
+        "a refused resume is not an attempt"
+    );
+    assert_eq!(counts.resume_refused, 1, "the refusal is counted");
+}
+
 /// A reaper that cannot take the detached queue is a capacity condition, not a
 /// break: the resume fails once, the queue waits for the shutdown drain, and no
 /// later detach can replace it.
