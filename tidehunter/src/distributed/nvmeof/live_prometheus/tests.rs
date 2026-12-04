@@ -45,6 +45,8 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_resume_attempt();
     producer.record_resume_rewrite(3);
     producer.record_resume_refused();
+    producer.record_resume_failed_step(1);
+    producer.record_resume_failed_step(3);
     producer.record_lease_profile(crate::distributed::tcp::LeaseProfile {
         reserve_ns: 1_000_000_000,
         namespace_sync_ns: 2_000_000_000,
@@ -122,6 +124,8 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("resume_rewrites_total", 1.0),
         ("resume_frames_total", 3.0),
         ("resume_refused_total", 1.0),
+        ("resume_failed_step_session_total", 1.0),
+        ("resume_failed_step_probe_total", 1.0),
         ("lease_reserve_seconds_total", 1.0),
         ("lease_namespace_sync_seconds_total", 2.0),
         ("lease_publish_seconds_total", 3.0),

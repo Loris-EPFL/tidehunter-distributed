@@ -1577,8 +1577,19 @@ impl ServerPending {
     /// Names the owner deadline that ends the session: which request, at which
     /// stage, after how long. The owner logs it and sends it to the peer before
     /// closing, so the peer does not see only a TLS teardown. `detail` is the
-    /// replay-page stage note, empty for every other kind.
-    fn deadline_error(&self, id: u64, stage: &str, now: Instant, detail: String) -> TcpError {
+    /// replay-page stage note, empty for every other kind. The close is counted
+    /// by request kind, so a stalled storage path names the control that fired.
+    fn deadline_error(
+        &self,
+        control: Option<&super::control::ControlContext>,
+        id: u64,
+        stage: &str,
+        now: Instant,
+        detail: String,
+    ) -> TcpError {
+        if let Some(control) = control {
+            control.record_deadline_close(self.kind);
+        }
         let age = self
             .deadline
             .checked_sub(self.timeout)
@@ -1777,6 +1788,7 @@ pub(super) fn serve_session(
                     "was still executing"
                 };
                 return Err(request.deadline_error(
+                    Some(&node.control_context),
                     id,
                     stage,
                     now,
@@ -1791,6 +1803,8 @@ pub(super) fn serve_session(
                 .as_ref()
                 .filter(|(_, _, deadline)| now >= *deadline)
             {
+                node.control_context
+                    .record_deadline_close(request_kind_code(&envelope.body));
                 return Err(TcpError::new(format!(
                     "owner request deadline expired: request {} (kind {}) was still waiting \
                      for session byte credits; the session is closed",
@@ -1799,6 +1813,7 @@ pub(super) fn serve_session(
                 )));
             }
             if stream.partial_expired(now, limits.io_timeout) {
+                node.control_context.record_deadline_close(0);
                 return Err(TcpError::new(format!(
                     "owner I/O deadline expired: a request frame stayed incomplete for {:?}; \
                      the session is closed",
@@ -1809,6 +1824,7 @@ pub(super) fn serve_session(
                 && pending.is_empty()
                 && now.duration_since(idle_since) >= limits.io_timeout
             {
+                node.control_context.record_deadline_close(0);
                 return Err(TcpError::new(format!(
                     "owner I/O deadline expired: no Status request within {:?} of connect; \
                      the session is closed",
@@ -1993,6 +2009,9 @@ pub(super) fn serve_session(
                         Request::Status {
                             protocol: PROTOCOL,
                             ..
+                        } | Request::SessionProbe {
+                            protocol: PROTOCOL,
+                            ..
                         }
                     )
                 {
@@ -2002,6 +2021,10 @@ pub(super) fn serve_session(
                     // Reusing a live TLS channel must not let an expired client
                     // credential create a new authority. Initial status already
                     // follows a fresh mTLS handshake; ordinary I/O stays unchanged.
+                    // A probe-first session is initialized, so its later Status
+                    // takes this same check.
+                    #[cfg(test)]
+                    node.revalidation_checks.fetch_add(1, Ordering::Relaxed);
                     revalidate_client_peer(
                         stream.conn.as_ref(),
                         client_verifier,
@@ -2079,8 +2102,18 @@ pub(super) fn serve_session(
                 if matches!(&envelope.body, Request::ReplayLiveWal { .. }) {
                     replay_stages.accept(envelope.id);
                 }
-                // A lease renewal must not wait behind an exclusive control.
+                // A lease renewal must not wait behind an exclusive control,
+                // and the resume's session probe must not wait for the control
+                // queue or its owner-wide flush barrier.
                 if reply::answer_renewal(&mut pending, &envelope, &node.control_context)? {
+                    continue;
+                }
+                if reply::answer_session_probe(
+                    &mut pending,
+                    &envelope,
+                    &node.control_context,
+                    limits,
+                )? {
                     continue;
                 }
                 if matches!(&envelope.body, Request::AdoptLiveExtent { .. }) {
@@ -2208,6 +2241,7 @@ pub(super) fn serve_session(
                 limits,
                 diagnostics.as_mut(),
                 &replay_stages,
+                Some(&node.control_context),
             )? {
                 // Do not defer a bounded resident reply behind the next sweep's
                 // socket/CQ read. This is output-only; cold I/O stays off-owner.

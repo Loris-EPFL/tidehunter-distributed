@@ -74,6 +74,13 @@ impl StorageNode {
         (lease.grants(), lease.is_lapsed())
     }
 
+    /// Test hook: parks every admitted live-extent control before its handler.
+    /// The control worker is the owner path that reads the extent for adoption.
+    #[cfg(test)]
+    pub(crate) fn set_adopt_pause_for_test(&self, pause: Option<super::AdoptPause>) {
+        self.control_context.set_adopt_pause_for_test(pause);
+    }
+
     /// Test hook: cap of a durable-progress wait for requests submitted from now on.
     #[cfg(test)]
     pub(crate) fn set_durable_progress_cap_for_test(&self, cap: Duration) {

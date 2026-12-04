@@ -1271,10 +1271,11 @@ fn eio_resume_fails_stop_when_the_lease_lapses_mid_episode() {
         Err(error) => error,
         Ok(_) => panic!("a lapsed lease refuses the rewrite"),
     };
-    assert_eq!(
-        error.to_string(),
-        "coordinator lease lapsed on owner partition 2",
-        "the refusal names the lapse"
+    assert!(
+        error
+            .to_string()
+            .contains("coordinator lease lapsed on owner partition 2"),
+        "the refusal names the lapse: {error}"
     );
     assert!(client.live_write_failed, "the writer fail-stops");
     let counts = counters(&fixture);
@@ -1676,10 +1677,11 @@ fn close_resume_with_a_lapsed_lease_reports_the_lapse() {
     let error = client
         .close_live_writer(&mut released, None)
         .expect_err("a lapsed lease refuses the close's resume");
-    assert_eq!(
-        error.to_string(),
-        "coordinator lease lapsed on owner partition 2",
-        "the close must report the lapse, not the closing state"
+    assert!(
+        error
+            .to_string()
+            .contains("coordinator lease lapsed on owner partition 2"),
+        "the close must report the lapse, not the closing state: {error}"
     );
     assert!(
         !error
@@ -3091,10 +3093,11 @@ fn lapsed_lease_stops_the_rewrite_between_frames() {
         Err(error) => error,
         Ok(_) => panic!("a lapsed lease refuses the resume"),
     };
-    assert_eq!(
-        error.to_string(),
-        "coordinator lease lapsed on owner partition 2",
-        "the refusal names the lapse"
+    assert!(
+        error
+            .to_string()
+            .contains("coordinator lease lapsed on owner partition 2"),
+        "the refusal names the lapse: {error}"
     );
     let rewrites = client.leased_test_rewrites();
     assert_eq!(
@@ -3389,4 +3392,235 @@ fn a_lost_acquire_resumes_the_write() {
     client.live_pool = None;
     pool.shutdown(Instant::now() + std::time::Duration::from_secs(1))
         .expect("the pooled lease is released");
+}
+
+/// The episode's ceiling is not the lease: a stamp renewed after the break
+/// admits a step the copy taken at break detection would refuse. The frozen
+/// deadline is passed as a ceiling on purpose, so the contrast is observable
+/// without a clock or a sleep.
+#[test]
+fn a_lease_renewed_mid_episode_admits_a_step_the_frozen_copy_refuses() {
+    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+    use std::time::Duration;
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let validity = Arc::new(LeaseValidity::fresh_for_test());
+    // The stamp starts expired but repairable: a real renewer would extend it,
+    // and `renew_for_test` is that grant without a clock.
+    validity.renew_for_test(Duration::ZERO);
+    client.set_lease_validity(Arc::clone(&validity));
+    let ceiling = Instant::now() + Duration::from_secs(60);
+    // The old code stored this instant at break detection and never re-read it.
+    let frozen = validity.admitted_until();
+    assert!(
+        client.remaining_resume(frozen).is_err(),
+        "an expired stamp refuses the first step"
+    );
+    validity.renew_for_test(Duration::from_secs(30));
+    assert!(
+        client.remaining_resume(frozen).is_err(),
+        "a frozen copy stays spent after the renewal"
+    );
+    let live_bound = validity
+        .admitted_until()
+        .saturating_duration_since(Instant::now());
+    let ceiling_left = ceiling.saturating_duration_since(Instant::now());
+    let remaining = client
+        .remaining_resume(ceiling)
+        .expect("the re-read stamp admits the next step");
+    assert!(
+        live_bound < ceiling_left,
+        "the 30 s renewal is the binding bound: {live_bound:?} vs {ceiling_left:?}"
+    );
+    assert!(
+        remaining <= live_bound,
+        "the live lease caps the ceiling: {remaining:?} vs {live_bound:?}"
+    );
+    client
+        .within_resume_budget(ceiling, |client| client.progress_session())
+        .expect("a real exchange passes after the renewal");
+}
+
+/// The absolute ceiling still bounds the episode: a wider lease never extends
+/// it, and a spent ceiling refuses even when the lease is fresh.
+#[test]
+fn the_resume_ceiling_still_expires_with_a_live_lease() {
+    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+    use std::time::Duration;
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let validity = Arc::new(LeaseValidity::fresh_for_test());
+    client.set_lease_validity(Arc::clone(&validity));
+    let ceiling = Instant::now() + Duration::from_millis(200);
+    let remaining = client
+        .remaining_resume(ceiling)
+        .expect("a live ceiling admits the step");
+    assert!(
+        remaining <= Duration::from_millis(200),
+        "the ceiling bounds a fresh lease, saw {remaining:?}"
+    );
+    let spent = Instant::now() - Duration::from_millis(1);
+    assert!(
+        client.remaining_resume(spent).is_err(),
+        "a spent ceiling refuses even with a live lease"
+    );
+    // A live lease caps the same call below the wide ceiling. The relation is
+    // checked against the live bound, not an assumed elapsed window.
+    validity.renew_for_test(Duration::from_secs(30));
+    let live_bound = validity
+        .admitted_until()
+        .saturating_duration_since(Instant::now());
+    let ceiling = Instant::now() + Duration::from_secs(60);
+    let ceiling_left = ceiling.saturating_duration_since(Instant::now());
+    let remaining = client
+        .remaining_resume(ceiling)
+        .expect("a live lease still admits the step");
+    assert!(
+        live_bound < ceiling_left,
+        "the 30 s renewal is below the 60 s ceiling: {live_bound:?} vs {ceiling_left:?}"
+    );
+    assert!(
+        remaining <= live_bound,
+        "the live lease caps the ceiling: {remaining:?} vs {live_bound:?}"
+    );
+}
+
+/// A `SessionProbe` is answered while the owner's flush barrier is parked, and
+/// it returns the same decision state a blocked `Status` later returns. A later
+/// `Status` on that probe-first session still revalidates the certificate.
+#[test]
+fn session_probe_bypasses_a_parked_flush_barrier() {
+    use crate::distributed::storage::LivePausePoint;
+    use std::time::Duration;
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut writer = fixture.writer();
+    let mut status_client = fixture.client();
+    // One adopted frame so the parked syncer has pending bytes to publish.
+    let log = fixture.node.log_for_test(1);
+    let (sync_entered, sync_resume) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    let mut released = Vec::new();
+    submit(&mut writer, &fixture, 0);
+    writer
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    writer
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the frame");
+    log.frontier()
+        .expect("a live frontier")
+        .request_sync()
+        .expect("the syncer accepts the request");
+    sync_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the syncer parks before persisting");
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
+    let (status_reply, status_done) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let status_thread = scope.spawn(|| {
+            let result = status_client.status();
+            let _ = status_reply.send(result);
+        });
+        let probe = Client::connect_probe(
+            &fixture.endpoint,
+            &fixture.tls,
+            Duration::from_secs(2),
+            fixture.config.partition.clone(),
+            &shape,
+        );
+        let status_pending = status_done.try_recv().is_err();
+        sync_resume.send(()).expect("release the syncer");
+        let status = status_done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the Status completes after the barrier")
+            .expect("the Status succeeds");
+        status_thread.join().expect("the Status thread joins");
+        let probe = probe.expect("the probe handshake does not take the parked flush barrier");
+        assert!(
+            status_pending,
+            "the Status equivalent is still blocked behind the parked barrier"
+        );
+        let probed = probe.connected_status();
+        assert_eq!(
+            probed.incarnation, status.incarnation,
+            "the probe reports the same incarnation"
+        );
+        assert_eq!(
+            probed.active_epoch, status.active_epoch,
+            "the probe reports the same active epoch"
+        );
+        assert_eq!(
+            (probed.healthy, probed.recovery_clean),
+            (status.healthy, status.recovery_clean),
+            "the probe reports the same decision flags"
+        );
+        assert_eq!(
+            probed.durability_tier, status.durability_tier,
+            "the probe reports the same configured write tier"
+        );
+        assert_eq!(
+            (
+                probed.max_frame_bytes,
+                probed.max_reads,
+                probed.recovery_page_batches,
+                probed.polling
+            ),
+            (
+                status.max_frame_bytes,
+                status.max_reads,
+                status.recovery_page_batches,
+                status.polling
+            ),
+            "the probe reports the same negotiated limits"
+        );
+    });
+    let _ = status_client;
+}
+
+/// A probe-first session is still initialized for the certificate rule: every
+/// later `Status` revalidates the TLS peer, and the probe itself does not.
+#[test]
+fn a_probe_first_session_keeps_certificate_revalidation() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    // The non-default tier proves the probe stamps the configured value, not
+    // the inventory default that `status_snapshot` leaves.
+    let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
+    let mut probe = Client::connect_probe(
+        &fixture.endpoint,
+        &fixture.tls,
+        Duration::from_secs(2),
+        fixture.config.partition.clone(),
+        &shape,
+    )
+    .expect("the probe handshake is accepted as the first request");
+    assert_eq!(
+        probe.connected_status().durability_tier,
+        DurabilityTier::Synchronous,
+        "the probe stamps the configured write tier"
+    );
+    let status_client = fixture.client();
+    assert_eq!(
+        status_client.connected_status().durability_tier,
+        DurabilityTier::Synchronous,
+        "a Status handshake reports the same tier"
+    );
+    assert_eq!(
+        fixture.node.revalidation_checks.load(Ordering::Relaxed),
+        0,
+        "a probe as the first request does not revalidate"
+    );
+    probe.status().expect("a later Status succeeds");
+    assert_eq!(
+        fixture.node.revalidation_checks.load(Ordering::Relaxed),
+        1,
+        "a later Status after a probe still revalidates the certificate"
+    );
+    probe.status().expect("a second later Status succeeds");
+    assert_eq!(
+        fixture.node.revalidation_checks.load(Ordering::Relaxed),
+        2,
+        "every later Status revalidates, not only the first"
+    );
+    let _ = status_client;
 }

@@ -1,6 +1,6 @@
 //! Frozen owner-protocol wire tags. Bincode encodes an enum variant as its
 //! declaration index, so the ordered variant list below *is* the tag table of
-//! protocol 38. Changing it requires a protocol bump.
+//! protocol 39. Changing it requires a protocol bump.
 
 use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, wire_codec};
 use bincode::Options;
@@ -53,8 +53,8 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 }
 
 #[test]
-fn protocol_38_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 38);
+fn protocol_39_request_tags_are_frozen() {
+    assert_eq!(PROTOCOL, 39);
     assert_eq!(
         variants::<Request>(),
         [
@@ -90,12 +90,13 @@ fn protocol_38_request_tags_are_frozen() {
             "ProvisionDatabase",     // 29
             "DropDatabase",          // 30
             "RenewCoordinatorLease", // 31
+            "SessionProbe",          // 32
         ]
     );
 }
 
 #[test]
-fn protocol_38_response_tags_are_frozen() {
+fn protocol_39_response_tags_are_frozen() {
     assert_eq!(
         variants::<Response>(),
         [
@@ -161,6 +162,13 @@ fn bincode_tag_is_the_declaration_index() {
             },
             31,
         ),
+        (
+            Request::SessionProbe {
+                protocol: PROTOCOL,
+                database: Some([9; 16]),
+            },
+            32,
+        ),
     ] {
         assert_eq!(encode(&request)[..4], tag.to_le_bytes());
     }
@@ -215,5 +223,29 @@ fn resolve_live_records_carries_member_addresses() {
     assert!(matches!(
         decoded,
         Request::ResolveLiveRecords { authority_epoch: 5, members: decoded } if decoded == members
+    ));
+}
+
+/// The probe is an additive tag: decode it back and keep its fields, so an old
+/// peer can only fail closed and a new peer binds the same database.
+#[test]
+fn session_probe_tag_round_trips() {
+    let probe = Request::SessionProbe {
+        protocol: PROTOCOL,
+        database: Some([3; 16]),
+    };
+    let bytes = wire_codec(HARD_FRAME_LIMIT)
+        .serialize(&probe)
+        .expect("encode session probe");
+    assert_eq!(bytes[..4], 32u32.to_le_bytes(), "the probe appends tag 32");
+    let decoded: Request = wire_codec(HARD_FRAME_LIMIT)
+        .deserialize(&bytes)
+        .expect("decode session probe");
+    assert!(matches!(
+        decoded,
+        Request::SessionProbe {
+            protocol: PROTOCOL,
+            database: Some(database),
+        } if database == [3; 16]
     ));
 }
