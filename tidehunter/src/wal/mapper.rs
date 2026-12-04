@@ -150,6 +150,9 @@ struct WalMapperThread {
     layout: WalLayout,
     syncer: WalSyncer,
     metrics: Arc<Metrics>,
+    /// Whether maps this thread creates pre-fault their pages. See
+    /// `Wal::populate_maps`.
+    populate: bool,
     unlinker: UnlinkWorker,
     #[cfg(feature = "experimental-distributed")]
     external_preparation: Arc<ExternalPreparation>,
@@ -279,48 +282,41 @@ pub struct WalMaps {
 }
 
 impl WalMapper {
-    pub(super) fn start(
-        maps_arc: Arc<ArcSwap<WalMaps>>,
-        files: Arc<ArcSwap<WalFiles>>,
-        layout: WalLayout,
-        syncer: WalSyncer,
-        metrics: Arc<Metrics>,
-        #[cfg(feature = "experimental-distributed")] health: Arc<BackgroundHealth>,
-        #[cfg(feature = "experimental-distributed")] external_preparation: Arc<ExternalPreparation>,
-    ) -> Self {
-        let maps = maps_arc.load();
+    pub(super) fn start(wal: &Wal, syncer: WalSyncer) -> Self {
+        let maps = wal.maps.load();
         assert!(
             !maps.maps.is_empty(),
             "Should not pass empty maps to WalMapper::start"
         );
         let min_max_maps = INITIAL_MAPS_BUFFER + 1;
-        if layout.max_maps < min_max_maps {
+        if wal.layout.max_maps < min_max_maps {
             panic!(
                 "Provided layout with max_maps {}, minimum allowed {min_max_maps}",
-                layout.max_maps
+                wal.layout.max_maps
             );
         }
         let maps = WalMaps::clone(&maps);
         #[cfg(feature = "experimental-distributed")]
-        let this_files = files.clone();
+        let this_files = wal.files.clone();
         let (sender, receiver) = mpsc::sync_channel(5);
         let unlinker = UnlinkWorker::start(
-            metrics.clone(),
-            layout.kind.name(),
+            wal.metrics.clone(),
+            wal.layout.kind.name(),
             #[cfg(feature = "experimental-distributed")]
-            health.clone(),
+            wal.background_health.clone(),
         );
         let this = WalMapperThread {
             maps,
-            maps_arc,
-            files,
-            layout,
+            maps_arc: wal.maps.clone(),
+            files: wal.files.clone(),
+            layout: wal.layout.clone(),
             receiver,
-            metrics,
+            metrics: wal.metrics.clone(),
             syncer,
+            populate: wal.populate_maps,
             unlinker,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: external_preparation.clone(),
+            external_preparation: wal.external_preparation.clone(),
             #[cfg(feature = "experimental-distributed")]
             prewrite_buffer: Vec::new(),
             #[cfg(all(test, feature = "experimental-distributed"))]
@@ -332,13 +328,18 @@ impl WalMapper {
             this.run();
         };
         #[cfg(feature = "experimental-distributed")]
-        let run = move || {
-            health.run(BackgroundThread::WalMapper, || {
-                if let Err(error) = this.run() {
-                    health
-                        .record_error(BackgroundThread::WalMapper, &crate::db::DbError::Io(error));
-                }
-            });
+        let run = {
+            let health = wal.background_health.clone();
+            move || {
+                health.run(BackgroundThread::WalMapper, || {
+                    if let Err(error) = this.run() {
+                        health.record_error(
+                            BackgroundThread::WalMapper,
+                            &crate::db::DbError::Io(error),
+                        );
+                    }
+                });
+            }
         };
         let jh = thread::Builder::new()
             .name("wal-mapper".to_string())
@@ -350,7 +351,7 @@ impl WalMapper {
             jh,
             sender,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation,
+            external_preparation: wal.external_preparation.clone(),
             #[cfg(feature = "experimental-distributed")]
             files: this_files,
         }
@@ -770,6 +771,7 @@ impl WalMapperThread {
             &self.layout,
             map_id,
             self.metrics.wal_mmap_bytes.clone(),
+            self.populate,
         );
 
         self.publish_maps();
@@ -828,14 +830,19 @@ impl WalMaps {
         }
     }
 
+    /// mmap a fragment and insert it into the cache, evicting the oldest map
+    /// when the cache exceeds `max_maps`. `populate = true` pre-faults the
+    /// fragment with `MAP_POPULATE`; the single-host engine passes true, owner
+    /// WALs pass false (see `Wal::populate_maps`).
     pub fn map(
         &mut self,
         file: &File,
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
+        populate: bool,
     ) -> &Map {
-        let map = Self::create_map(file, layout, map_id, wal_mmap_bytes);
+        let map = Self::create_map(file, layout, map_id, wal_mmap_bytes, populate);
         assert!(self.maps.insert(map_id, map).is_none());
         if self.maps.len() > layout.max_maps {
             self.maps.pop_first();
@@ -844,13 +851,13 @@ impl WalMaps {
     }
 
     /// mmap an already-written fragment for reading only and insert it into
-    /// the cache. Unlike [`Self::map`] the pages are not pre-faulted: the
-    /// caller is restoring a read window over historical data, so paying
-    /// for every page up front (possibly from disk) would only delay open,
-    /// while partial reads (index lookups) touch a handful of pages per
-    /// blob. Whole-frame copies bypass such maps and use `pread` instead,
-    /// see `Wal::frame_source`. The map is marked non-writeable; the writer
-    /// never allocates below its start position, so nothing can write
+    /// the cache. These pages are never pre-faulted, even when the WAL's other
+    /// maps populate: the caller is restoring a read window over historical
+    /// data, so paying for every page up front (possibly from disk) would only
+    /// delay open, while partial reads (index lookups) touch a handful of
+    /// pages per blob. Whole-frame copies bypass such maps and use `pread`
+    /// instead, see `Wal::frame_source`. The map is marked non-writeable; the
+    /// writer never allocates below its start position, so nothing can write
     /// through it.
     ///
     /// Never evicts. The caller sizes the set so that the writer's map plus
@@ -873,14 +880,15 @@ impl WalMaps {
 
     /// mmap a single WAL fragment without inserting it into the cache.
     /// Used by the scan-mode iterator that doesn't need the map handoff
-    /// to a writer.
+    /// to a writer. `populate` selects `MAP_POPULATE`; owner WALs pass false.
     pub fn create_map(
         file: &File,
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
+        populate: bool,
     ) -> Map {
-        Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, true, true)
+        Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, populate, true)
     }
 
     /// Map only existing bytes in a sealed fragment, including a short crash tail.
@@ -942,3 +950,7 @@ impl WalMaps {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mapper_tests.rs"]
+mod tests;

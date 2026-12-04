@@ -836,6 +836,12 @@ impl PartitionLog {
         .sync_all()?;
         let lock = DbLock::acquire(&path, Duration::ZERO)?;
         let (references, reference_writer) = ReferenceDirectory::open(&registration.config)?;
+        // A live owner never writes frames through its WAL maps: frames arrive
+        // over NVMe-oF into the target file and adoption/replay read with
+        // `pread`. A non-live owner does append through the writer map, but
+        // those writes fault the pages they touch anyway. In both modes
+        // `MAP_POPULATE` would only pre-fault the writer fragment and its two
+        // lookahead fragments of a freshly allocated WAL, so open without it.
         let wal = Wal::open_owner(&path, registration.config.layout(), metrics, prewrite)?;
         wal.persist_registered_files()?;
         install_metadata(&path, REGISTRATION, &metadata)?;
