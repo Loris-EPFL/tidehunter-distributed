@@ -285,6 +285,14 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// once, then waits for the resume. Taken once, so the actor runs free
     /// afterwards.
     pub actor_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Parks the publication actor after its wake and before it takes the
+    /// publication guard: an already queued receipt then stays queued while a
+    /// worker is paused between its two inline checks. Taken once.
+    pub before_drain: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Parks an owner worker between the first `queue_depth` check and the
+    /// publication `try_lock`, so a test can enqueue a receipt in that window.
+    /// Taken once.
+    pub before_inline_lock: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_release: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub fail_publication: Option<u64>,
     /// Replaces the configuration-derived bound of `await_copies_durable`.
@@ -303,10 +311,13 @@ pub(in crate::distributed::remote_db) struct TestHooks {
 
 /// Lock order for the final engine: fresh-range gate → ascending key shards →
 /// owner order, release all, then slot data. Admission is never held with these
-/// locks. Publication runs on its own thread and takes no caller lock: it reads
-/// the range gate alone, then releases it before it touches an index, owner or
-/// slot lock. Transport I/O, encoding, index flush, checkpoint persistence and
-/// worker joins happen after all foreground guards are dropped.
+/// locks. A publication pass takes the publication lock and no caller
+/// allocation lock: it reads the range gate alone, then releases it before it
+/// touches an index, owner or slot lock. The inline fast path takes the
+/// publication lock after its `Client` mutex; no holder of the publication
+/// lock takes a `Client`, owner-queue or flight lock. Transport I/O, encoding,
+/// index flush, checkpoint persistence and worker joins happen after all
+/// foreground guards are dropped.
 pub(in crate::distributed::remote_db) struct WriteCore {
     pub config: RemoteDatabaseConfig,
     pub shape: KeyShape,
@@ -322,14 +333,15 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
     /// The publication actor's owner side: receipt inboxes, the control
-    /// channel and the thread handle. The publisher state itself lives inside
-    /// the actor, so no lock guards it.
+    /// channel and the thread handle. The publisher state lives behind one
+    /// publication lock shared with the owner worker's inline fast path.
     pub(in crate::distributed::remote_db) publisher: PublisherHandle,
     /// The published watermark every caller tests before it parks. Stored with
     /// `Release` by the actor after it advanced the index cut, loaded with
     /// `Acquire` by a caller that asks whether its own batch is readable, so a
     /// covering value also makes the cut it named visible. It never regresses:
-    /// the actor is the only writer and its value is monotone.
+    /// every write is a publication pass under the publication lock and its
+    /// value is monotone.
     pub(super) floor: Arc<PublishedFloor>,
     /// The fresh-`DropCells` publication barrier: owner of the deferred
     /// publication suffix and the atomic install of a range's sequence.
@@ -869,8 +881,13 @@ impl WriteCore {
         self.reads.begin_poison();
     }
 
-    /// Idempotent completion, called with no identity/key/owner/index/publisher
-    /// lock held. Each outcome is installed under its own condition predicate.
+    /// Idempotent completion. It may run under the publication guard (a failing
+    /// pass, and the actor's `fail_requested` sweep between passes) and, on an
+    /// inline pass, under that worker's `Client` mutex as well. That is safe:
+    /// this path takes only slot, admission and floor leaf paths, holds no
+    /// identity/key/owner/index lock, and every call except the post-exit local
+    /// fallback is serialized by the publication guard. Each outcome is
+    /// installed under its own condition predicate.
     pub(super) fn finish_failure(&self) {
         self.admission.close();
         self.reads.poison();
