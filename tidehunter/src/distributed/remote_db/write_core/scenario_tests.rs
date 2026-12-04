@@ -7,6 +7,7 @@
 mod actor;
 mod crash_cut;
 mod fast_path;
+mod inline;
 mod readable;
 mod visibility;
 

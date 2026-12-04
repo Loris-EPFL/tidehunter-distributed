@@ -15,7 +15,12 @@ use std::sync::{OnceLock, Weak};
 /// harvest, so submission does not wait for publication.
 ///
 /// The count only gates a bounded channel; the channel's own synchronization
-/// carries the receipts, so the atomics are relaxed accounting.
+/// carries the receipts, so the atomics are relaxed accounting. The owner worker
+/// is the only taker. One slot per message is spent at the hand-off; it returns
+/// when the actor consumes the message, or on the same owner worker after an
+/// inline pass that enqueued nothing. A reservation the frame does not spend
+/// returns through [`PublicationPermit`]'s `Drop`. Every reserved slot is
+/// returned exactly once, so a release never races another taker.
 pub(crate) struct PublicationBudget {
     available: AtomicUsize,
 }
@@ -29,8 +34,10 @@ impl PublicationBudget {
 
     /// Takes `messages` slots or nothing: no caller ever holds a partial
     /// reservation, so a frame is sealed only when every one of its messages
-    /// has room. One worker takes from a budget and only the actor releases
-    /// slots, so the update races the producer of tokens, never another taker.
+    /// has room. The owner worker is the only taker; the actor releases a
+    /// consumed message's slot and the same owner worker releases the slot of a
+    /// frame it published inline, so the update races producers of tokens,
+    /// never another taker.
     pub(crate) fn take(self: &Arc<Self>, messages: usize) -> Option<PublicationPermit> {
         // Relaxed: the count gates a bounded channel; the channel's own
         // synchronization carries the receipts.
