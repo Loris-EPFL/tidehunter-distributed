@@ -605,10 +605,6 @@ pub(crate) struct InlineHandle {
     pub(crate) grant_id: u64,
     pub(crate) flight: Arc<InlineFlight>,
     pub(crate) deadline: Instant,
-    /// Test-only rendezvous after submission and before the first wait, so a
-    /// test can hold K flights in flight at once.
-    #[cfg(test)]
-    pub(crate) barrier: Option<Arc<std::sync::Barrier>>,
 }
 
 impl LiveReadCache {
@@ -642,14 +638,6 @@ impl LiveReadCache {
     /// Transport I/O timeout captured at lane construction.
     pub(crate) fn lane_io_timeout(&self) -> Option<Duration> {
         self.lane_io_timeout
-    }
-
-    /// Test-only: every inline submission waits at this barrier after the SQE
-    /// is pushed and before its first wait, so a test can hold K flights in
-    /// flight on one lane.
-    #[cfg(test)]
-    pub(crate) fn set_inline_submit_barrier(&mut self, barrier: Option<Arc<std::sync::Barrier>>) {
-        self.inline_submit_barrier = barrier;
     }
 
     /// Test-only: the id the next inline submission takes.
@@ -773,8 +761,6 @@ impl LiveReadCache {
                     grant_id,
                     flight,
                     deadline,
-                    #[cfg(test)]
-                    barrier: self.inline_submit_barrier.clone(),
                 })
             }
             Ok(LiveSubmitOutcome::Full) => {

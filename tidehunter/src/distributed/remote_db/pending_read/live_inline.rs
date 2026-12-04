@@ -330,10 +330,6 @@ impl ReadService {
             entered.send(()).unwrap();
             resume.recv().unwrap();
         }
-        #[cfg(test)]
-        if let Some(barrier) = handle.barrier.clone() {
-            barrier.wait();
-        }
         let _poison = PoisonOnPanic(&self.state);
         let sampled = self.state.diagnostics.select();
         let started = sampled.then(Instant::now);
