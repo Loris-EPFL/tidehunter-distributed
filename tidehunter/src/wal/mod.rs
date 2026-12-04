@@ -491,6 +491,9 @@ impl Wal {
         )
     }
 
+    // Private constructor behind four public entry points; the distributed
+    // flags are cfg-gated, so the default build passes four arguments.
+    #[allow(clippy::too_many_arguments)]
     fn open_inner(
         base_path: &Path,
         layout: WalLayout,
