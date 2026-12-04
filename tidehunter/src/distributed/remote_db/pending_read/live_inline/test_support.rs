@@ -314,23 +314,4 @@ impl ReadService {
             .expect("the parked lane owns its cache")
             .set_inline_wake_slice(Some(slice));
     }
-
-    /// Arm a submission barrier for the next inline flights of lane 0, so a
-    /// test can hold exactly `count` flights in flight at once. The lane must
-    /// be parked so its cache is in the driver.
-    pub(in crate::distributed::remote_db) fn bench_arm_inline_barrier(
-        &self,
-        count: usize,
-    ) -> std::sync::Arc<std::sync::Barrier> {
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(count));
-        let lanes = self.lanes[0].read();
-        let lane = &lanes[0];
-        let mut driver = lane.driver.lock();
-        driver
-            .live_cache
-            .as_mut()
-            .expect("the parked lane owns its cache")
-            .set_inline_submit_barrier(Some(std::sync::Arc::clone(&barrier)));
-        barrier
-    }
 }

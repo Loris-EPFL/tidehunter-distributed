@@ -20,7 +20,7 @@ use crate::db::decode_record_frame;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::{
-    ReadBatch, ReadRequest, ReadService, admission_error,
+    ReadBatch, ReadRequest, ReadService, admission_error, deadline_error, lane_inline_refusal,
 };
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
@@ -427,16 +427,26 @@ impl ValueReader {
             }
             match self.lanes.submit_member_before(node, position, deadline) {
                 Ok(request) => return request.finish_member(),
-                Err(error) if admission_error(&error) => {
-                    // Lane work is refused while an inline flight runs. Park
-                    // on that lane's retirement instead of the admission
-                    // progress counter: the counter changes on every credit
-                    // release, so waiting on it returns at once and retries in
-                    // a spin that starves the inline leader on a small CPU
-                    // budget.
+                Err(error) if lane_inline_refusal(&error) => {
+                    // A peer's inline flight holds this lane, and lane work is
+                    // exclusive with it. That flight publishes its retirement
+                    // on the lane's own condition before its credit is
+                    // dropped; waiting on the admission generation instead
+                    // parks on the later credit release, which can outlast
+                    // this read's remaining budget. Park on the retirement,
+                    // then retry the inline route.
                     let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(deadline_error("remote read admission deadline expired"));
+                    }
                     self.lanes
                         .wait_inline_retired(node, INLINE_RETIRE_WAIT.min(remaining));
+                }
+                Err(error) if admission_error(&error) => {
+                    // Admission credit (or a paused/closed authority) refused
+                    // the lane route. Every release that can clear it bumps
+                    // the admission generation before it notifies, so park on
+                    // that progress instead of retrying in a spin.
                     self.lanes.wait_admission(generation, Some(deadline))?;
                 }
                 Err(error) => return Err(error),
@@ -676,7 +686,22 @@ impl ValueReader {
             match batch.dispatch(&self.lanes) {
                 Ok(()) => {
                     if batch.is_idle() {
-                        self.lanes.wait_admission(generation, Some(deadline))?;
+                        if let Some(node) = batch.take_lane_inline_refusal() {
+                            // A peer's inline flight held this owner's lane,
+                            // and lane work is exclusive with it. The lane
+                            // publishes that flight's retirement before its
+                            // credit; waiting on the generation would wait for
+                            // the later release and can outlast this page's
+                            // budget. Park on the lane, then retry the wave.
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return Err(deadline_error("remote read deadline expired"));
+                            }
+                            self.lanes
+                                .wait_inline_retired(node, INLINE_RETIRE_WAIT.min(remaining));
+                        } else {
+                            self.lanes.wait_admission(generation, Some(deadline))?;
+                        }
                     } else {
                         batch.finish_one()?;
                     }
