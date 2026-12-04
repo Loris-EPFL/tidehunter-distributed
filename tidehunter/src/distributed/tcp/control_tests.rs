@@ -525,21 +525,50 @@ pub(super) mod live_fencing {
         assert!(node.wal_prewrite_stats().0 >= bytes);
     }
 
+    /// `wal_prewrite: false` moves the zero fill off the owner open, not out
+    /// of the write path: a synchronous owner materializes the granted
+    /// fragment before the lease exposes it, and only that fragment.
     #[cfg(target_os = "linux")]
     #[test]
-    fn explicit_false_owner_grants_files_with_unwritten_extents() {
+    fn explicit_false_owner_materializes_the_granted_fragment() {
         let temp = tempdir::TempDir::new("explicit-false-owner-prewrite").unwrap();
         let mut explicit = config(&temp.path().join("node"));
         explicit.wal_prewrite = false;
-        let (_, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, explicit);
-        let (file, bytes) = leased_wal_file(&node);
-        assert!(
-            crate::wal::fiemap::extents(&file, bytes)
-                .iter()
-                .any(|&(_, _, unwritten)| unwritten),
-            "an opted-out owner must keep fallocated extents unwritten"
+        let (config, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, explicit);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "the owner open itself writes no file bytes"
         );
-        assert_eq!(node.wal_prewrite_stats(), (0, 0, 0));
+        let (file, _bytes) = leased_wal_file(&node);
+        let fragment = config.partition.fragment_bytes;
+        crate::wal::fiemap::assert_written_extents(&file, fragment);
+        assert!(
+            node.wal_prewrite_stats().0 >= fragment,
+            "the grant path filled the granted fragment, not the whole file"
+        );
+    }
+
+    /// The native tier acknowledges at the page cache: its grants must not pay
+    /// a fragment fill, unlike the synchronous tier above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_tier_grants_the_fragment_unwritten() {
+        let temp = tempdir::TempDir::new("native-owner-no-fill").unwrap();
+        let mut native = config(&temp.path().join("node"));
+        native.wal_prewrite = false;
+        let (config, node) = open_live_with(temp.path(), DurabilityTier::Native, native);
+        let (file, _bytes) = leased_wal_file(&node);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a native-tier owner writes no fill bytes"
+        );
+        let extents = crate::wal::fiemap::extents(&file, config.partition.fragment_bytes);
+        assert!(
+            extents.iter().all(|&(_, _, unwritten)| unwritten),
+            "native-tier fallocation stays unwritten, extents: {extents:?}"
+        );
     }
 
     #[test]
@@ -1138,8 +1167,9 @@ pub(super) mod live_fencing {
     /// A fenced epoch starts with no file and no published namespace. The
     /// owner prepares the first file (allocation, file sync, directory
     /// witness, permanent export) in the background after the fence, so the
-    /// epoch's first lease is memory work instead of two syncs under its
-    /// deadline.
+    /// first lease does not run that persistence itself. This observes file
+    /// preparation only: fragment materialization starts when the tier is
+    /// frozen, so it may still be in flight when the lease lands.
     #[test]
     fn fence_prepares_the_first_live_file_in_the_background() {
         for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {

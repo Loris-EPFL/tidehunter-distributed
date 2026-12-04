@@ -430,6 +430,8 @@ impl Wal {
             false,
             #[cfg(feature = "experimental-distributed")]
             false,
+            #[cfg(feature = "experimental-distributed")]
+            false,
         )
     }
 
@@ -449,6 +451,8 @@ impl Wal {
             false,
             #[cfg(feature = "experimental-distributed")]
             false,
+            #[cfg(feature = "experimental-distributed")]
+            false,
         )
     }
 
@@ -461,7 +465,17 @@ impl Wal {
         metrics: Arc<Metrics>,
         prewrite: bool,
     ) -> io::Result<Arc<Self>> {
-        Self::open_inner(base_path, layout, metrics, Arc::default(), prewrite, true)
+        // The owner grants fragments to a remote writer: materialize them in
+        // the background preparer before readiness publishes, never at open.
+        Self::open_inner(
+            base_path,
+            layout,
+            metrics,
+            Arc::default(),
+            prewrite,
+            /* pin_reads */ true,
+            /* live_owner */ true,
+        )
     }
 
     fn open_inner(
@@ -471,6 +485,7 @@ impl Wal {
         #[cfg(feature = "experimental-distributed")] background_health: Arc<BackgroundHealth>,
         #[cfg(feature = "experimental-distributed")] prewrite: bool,
         #[cfg(feature = "experimental-distributed")] pin_reads: bool,
+        #[cfg(feature = "experimental-distributed")] live_owner: bool,
     ) -> io::Result<Arc<Self>> {
         layout.assert_layout();
         let files = WalFiles::new(
@@ -481,7 +496,7 @@ impl Wal {
         )?;
         #[cfg(feature = "experimental-distributed")]
         let external_preparation = {
-            let preparation = Arc::new(external::ExternalPreparation::new(prewrite));
+            let preparation = Arc::new(external::ExternalPreparation::new(prewrite, live_owner));
             if prewrite {
                 let registry = files.load();
                 for (&id, file) in &registry.files {
@@ -530,7 +545,7 @@ impl Wal {
             background_health: Arc::default(),
             retained: true,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: Arc::new(external::ExternalPreparation::new(false)),
+            external_preparation: Arc::new(external::ExternalPreparation::new(false, false)),
             synced_below: AtomicU64::new(0),
             first_file_created: std::sync::atomic::AtomicBool::new(false),
         }))
@@ -539,6 +554,14 @@ impl Wal {
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn external_prewrite_stats(&self) -> (u64, u64, u64) {
         self.external_preparation.stats()
+    }
+
+    /// Fix whether this stream's leases need a fragment zero fill before they
+    /// are exposed. Called once with the durability tier that `attach_frontier`
+    /// freezes on the owner log.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn set_live_materialize_sync(&self, synchronous: bool) {
+        self.external_preparation.set_materialize_sync(synchronous);
     }
 
     /// Takes the one-shot claim that this open created the stream's first

@@ -394,6 +394,15 @@ impl Shared {
             syncer,
         });
         durability.started = true;
+        let synchronous = durability.config.tier == DurabilityTier::Synchronous;
+        // Release the control locks before the preparer can run: the lookahead
+        // starts exactly when the tier is frozen, and the trigger must not park
+        // control work behind a fragment fill.
+        drop(slots);
+        drop(durability);
+        if synchronous {
+            self.trigger_file_preparation(log);
+        }
         Ok(frontier)
     }
 

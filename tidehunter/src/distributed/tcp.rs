@@ -203,9 +203,12 @@ pub struct NodeConfig {
     /// live record resolution (see `max_device_reads_per_status`).
     #[serde(default = "default_async_read_policy")]
     pub wal_member_read_policy: super::storage::WalMemberReadPolicy,
-    /// Write and sync zeros across each external WAL file before it is usable,
-    /// so live writes never convert unwritten extents. On by default and always
-    /// serialized: an absent key means on, and opting out requires `false`.
+    /// Eagerly write and sync zeros across each whole external WAL file when the
+    /// owner creates it, instead of the default fragment fill. A synchronous
+    /// owner materializes each lease fragment before granting it even with this
+    /// off; a native owner pays no fill unless this is on. On by default and
+    /// always serialized: an absent key means on, and opting out requires
+    /// `false`.
     #[serde(default = "default_wal_prewrite")]
     pub wal_prewrite: bool,
     /// With `wal_member_read_policy: async`, caps `NodeStatus::max_reads` and
