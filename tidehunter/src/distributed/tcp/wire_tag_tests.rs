@@ -2,7 +2,7 @@
 //! declaration index, so the ordered variant list below *is* the tag table of
 //! protocol 38. Changing it requires a protocol bump.
 
-use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, wire_codec};
+use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
 use bincode::Options;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -216,4 +216,48 @@ fn resolve_live_records_carries_member_addresses() {
         decoded,
         Request::ResolveLiveRecords { authority_epoch: 5, members: decoded } if decoded == members
     ));
+}
+
+/// The owner-failed error class survives the wire as code 8 and nothing else
+/// takes that code: a plain `Other` stays 0, and an unknown future code
+/// decodes as `Other` without the flag.
+#[test]
+fn owner_failed_error_class_round_trips_and_unknown_codes_stay_other() {
+    let stopped = TcpError::owner_stopped("owner stopped");
+    let wire = WireError::from(&stopped);
+    assert_eq!(
+        wire.code, 8,
+        "owner-stopped maps to the frozen owner-failed code: {wire:?}"
+    );
+    let decoded = TcpError::from(wire);
+    assert!(
+        decoded.is_owner_failed(),
+        "code 8 decodes to the owner-failed flag"
+    );
+    assert_eq!(
+        decoded.kind(),
+        std::io::ErrorKind::Other,
+        "code 8 carries no separate ErrorKind"
+    );
+
+    let plain = WireError::from(TcpError::new("other"));
+    assert_eq!(plain.code, 0, "a plain Other error keeps code 0: {plain:?}");
+    assert!(
+        !TcpError::from(plain).is_owner_failed(),
+        "code 0 is not owner-failed"
+    );
+
+    let future = TcpError::from(WireError {
+        code: 9,
+        message: "future".into(),
+    });
+    assert_eq!(
+        future.kind(),
+        std::io::ErrorKind::Other,
+        "an unknown code decodes as Other"
+    );
+    assert!(
+        !future.is_owner_failed(),
+        "an unknown code does not set the owner-failed flag"
+    );
 }

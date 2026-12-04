@@ -630,14 +630,34 @@ fn a_pinned_serving_file_is_retired_only_after_its_session_closes() {
             "the writes never created a serving file"
         );
     }
-    for (index, &file) in files.iter().enumerate() {
-        assert!(
-            fixture
+    // Pin on the owner, not on the directory listing: a file can be retired
+    // or not yet registered between `wal_files` and this loop, so pin every
+    // file that is still live and require at least one. The claim is that a
+    // pinned file stays; a file that was already gone was never pinned. If a
+    // whole listing loses that race, create newer serving files and retry.
+    let mut pinned = Vec::new();
+    for _ in 0..ROUNDS {
+        files = fixture.wal_files(generation);
+        pinned.clear();
+        for (index, &file) in files.iter().enumerate() {
+            if fixture
                 .node()
-                .pin_file_for_test([0x30 + index as u8; 16], generation, session, file),
-            "file {file} is pinnable"
-        );
+                .pin_file_for_test([0x30 + index as u8; 16], generation, session, file)
+            {
+                pinned.push(file);
+            }
+        }
+        if !pinned.is_empty() {
+            break;
+        }
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+        stop_marker(&db);
     }
+    assert!(
+        !pinned.is_empty(),
+        "no listed serving file was still pinnable: {files:?}"
+    );
     let before = fixture.node().file_maintenance_stats().retired_files;
     let busy_before = fixture.node().file_maintenance_stats().busy_retirements;
     // The first pass may find no dead target. Churn until one exists: every
@@ -660,7 +680,7 @@ fn a_pinned_serving_file_is_retired_only_after_its_session_closes() {
         "the pass proposed a pinned file and answered Busy"
     );
     let current = fixture.wal_files(generation);
-    for file in &files {
+    for file in &pinned {
         assert!(
             current.contains(file),
             "pinned file {file} is unlinked: {current:?}"

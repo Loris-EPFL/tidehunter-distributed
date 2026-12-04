@@ -4555,6 +4555,14 @@ impl PartitionLog {
         self.references.read_stats()
     }
 
+    /// True when the writer is poisoned by a fatal persistence failure. An
+    /// `IncompleteLiveFrame` poison is not fatal: recovery replays the suffix,
+    /// so a progress poll on it must stay retryable and must not fail the
+    /// coordinator's durable cut.
+    pub(crate) fn persist_failed(&self) -> bool {
+        matches!(self.state.lock().poison, Some(WriterPoison::Fatal))
+    }
+
     /// A stopped worker may have emitted an unreported group. Preserve it for
     /// sealed recovery instead of allowing another writer to guess its outcome.
     pub(crate) fn poison_writer(&self) {

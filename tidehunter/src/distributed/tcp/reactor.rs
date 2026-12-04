@@ -2179,7 +2179,7 @@ pub(super) fn serve_session(
                         progress: notify,
                     };
                     match node.control.try_submit(work) {
-                        Ok(()) => {
+                        control::Submit::Accepted => {
                             if is_progress {
                                 progress.submitted(id);
                             }
@@ -2191,12 +2191,28 @@ pub(super) fn serve_session(
                             workers += 1;
                             replay_stages.dispatch(id);
                         }
-                        Err(work) => {
+                        control::Submit::Full(work) => {
                             // Do not let a later fence/seal pass a backpressured
                             // stream request on this authenticated lane.
                             controls.push_back((id, work.request));
                             blocked_control = true;
                             continue;
+                        }
+                        control::Submit::Stopped => {
+                            // The owner's workers exited after a failed
+                            // persistence or a shutdown, so a retry could only
+                            // wait out this request's deadline. Answer now and
+                            // let the caller fail fast. Nothing ran, so no
+                            // grant, pin or receipt changes.
+                            #[cfg(test)]
+                            node.control.note_owner_failed();
+                            queue_response(
+                                &mut pending,
+                                id,
+                                Response::Error(super::WireError::owner_failed(
+                                    "log control owner stopped (failed persistence or shutdown)",
+                                )),
+                            )?;
                         }
                     }
                 }

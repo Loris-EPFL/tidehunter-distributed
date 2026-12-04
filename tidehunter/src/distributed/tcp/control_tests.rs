@@ -13,7 +13,7 @@ fn command(
     charge: usize,
     completed: &mpsc::SyncSender<reactor::WorkCompletion>,
 ) -> Result<(), ControlWork> {
-    node.control.try_submit(ControlWork {
+    match node.control.try_submit(ControlWork {
         id,
         session: 0,
         request,
@@ -24,7 +24,11 @@ fn command(
         submitted: Some(Instant::now()),
         completed: completed.clone(),
         progress: None,
-    })
+    }) {
+        Submit::Accepted => Ok(()),
+        Submit::Full(work) => Err(work),
+        Submit::Stopped => panic!("control owner stopped in a test that expects a live owner"),
+    }
 }
 fn receive(
     completions: &mpsc::Receiver<reactor::WorkCompletion>,

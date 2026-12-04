@@ -19,6 +19,26 @@ impl StorageNode {
         self.control.durability()
     }
 
+    /// Test-only: whether the owner's control queue stopped (a failed
+    /// persistence or shutdown), so later requests are answered as terminal.
+    #[cfg(test)]
+    pub(crate) fn owner_control_stopped_for_test(&self) -> bool {
+        self.control.stopped_for_test()
+    }
+
+    /// Test-only: requests answered through the stopped-owner arm.
+    #[cfg(test)]
+    pub(crate) fn owner_failed_answers_for_test(&self) -> u64 {
+        self.control.owner_failed_answers()
+    }
+
+    /// Test-only: live owner pins, so a shutdown test can prove a release has
+    /// something to release.
+    #[cfg(test)]
+    pub(crate) fn live_pins_for_test(&self) -> usize {
+        self.inventory.lock().live_pins.len()
+    }
+
     /// Test accessor: the owner's log of `epoch`, for frontier assertions.
     #[cfg(test)]
     pub(crate) fn log_for_test(

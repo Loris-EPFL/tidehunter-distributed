@@ -433,6 +433,10 @@ pub struct TcpError {
     message: String,
     kind: io::ErrorKind,
     wait_unavailable: bool,
+    /// The owner reported that its control owner stopped after a persistence
+    /// failure. The request never ran and the owner cannot serve this epoch
+    /// again; a caller must fail closed instead of retrying.
+    owner_failed: bool,
 }
 impl TcpError {
     fn new(message: impl Into<String>) -> Self {
@@ -444,6 +448,7 @@ impl TcpError {
             message: message.into(),
             kind,
             wait_unavailable: false,
+            owner_failed: false,
         }
     }
     fn component(error: impl fmt::Display) -> Self {
@@ -452,6 +457,21 @@ impl TcpError {
     /// Typed class: local I/O kind, or the remote error code of the owner.
     pub fn kind(&self) -> io::ErrorKind {
         self.kind
+    }
+    /// True when the owner answered that its control owner stopped after a
+    /// persistence failure: the request never ran and no retry can succeed.
+    pub(crate) fn is_owner_failed(&self) -> bool {
+        self.owner_failed
+    }
+
+    /// The owner's control owner stopped (a failed persistence or a shutdown).
+    /// The request changed nothing and the owner cannot serve it before a
+    /// reopen.
+    pub(crate) fn owner_stopped(message: impl Into<String>) -> Self {
+        Self {
+            owner_failed: true,
+            ..Self::with_kind(io::ErrorKind::Other, message)
+        }
     }
 }
 impl fmt::Display for TcpError {
@@ -567,7 +587,8 @@ impl fmt::Display for WireError {
 
 /// `Response::Error` body: an explicit `u8` class and the message. Codes:
 /// 0 Other, 1 InvalidInput, 2 InvalidData, 3 PermissionDenied, 4 NotFound,
-/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut. Unknown codes decode as Other.
+/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut, 8 OwnerFailed. Unknown codes
+/// decode as Other.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WireError {
     pub code: u8,
@@ -577,6 +598,15 @@ impl WireError {
     pub(crate) fn other(message: impl Into<String>) -> Self {
         Self {
             code: 0,
+            message: message.into(),
+        }
+    }
+    /// The owner's control owner stopped (a failed persistence or a shutdown).
+    /// The request changed nothing and the owner cannot serve it before a
+    /// reopen.
+    pub(crate) fn owner_failed(message: impl Into<String>) -> Self {
+        Self {
+            code: 8,
             message: message.into(),
         }
     }
@@ -601,6 +631,8 @@ impl WireError {
             5 => io::ErrorKind::AlreadyExists,
             6 => io::ErrorKind::WouldBlock,
             7 => io::ErrorKind::TimedOut,
+            // Code 8 (OwnerFailed) carries no distinct `ErrorKind`; the flag
+            // on `TcpError` preserves it across the wire.
             _ => io::ErrorKind::Other,
         }
     }
@@ -608,7 +640,11 @@ impl WireError {
 impl From<&TcpError> for WireError {
     fn from(error: &TcpError) -> Self {
         Self {
-            code: Self::code_of(error.kind),
+            code: if error.owner_failed {
+                8
+            } else {
+                Self::code_of(error.kind)
+            },
             message: error.message.clone(),
         }
     }
@@ -616,7 +652,11 @@ impl From<&TcpError> for WireError {
 impl From<TcpError> for WireError {
     fn from(error: TcpError) -> Self {
         Self {
-            code: Self::code_of(error.kind),
+            code: if error.owner_failed {
+                8
+            } else {
+                Self::code_of(error.kind)
+            },
             message: error.message,
         }
     }
@@ -625,6 +665,7 @@ impl From<WireError> for TcpError {
     fn from(error: WireError) -> Self {
         Self {
             wait_unavailable: error.message.starts_with(progress_wait::WAIT_UNAVAILABLE),
+            owner_failed: error.code == 8,
             ..Self::with_kind(error.kind(), error.message)
         }
     }
