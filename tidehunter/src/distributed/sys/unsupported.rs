@@ -52,6 +52,10 @@ pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
     Err(unsupported())
 }
 
+pub(crate) fn drop_page_cache(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
+    Err(unsupported())
+}
+
 /// The io_uring features this ring was created with. No ring exists here, so
 /// none is present.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

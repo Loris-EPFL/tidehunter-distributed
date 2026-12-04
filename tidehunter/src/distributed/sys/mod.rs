@@ -1,5 +1,6 @@
 //! Linux system interface of the leased live NVMe-oF route: io_uring, eventfd,
-//! CPU affinity, block-device numbers, `O_DIRECT` and file preallocation.
+//! CPU affinity, block-device numbers, `O_DIRECT`, file preallocation and
+//! page-cache dropping.
 //!
 //! This is the only target-specific boundary of the distributed build. Other
 //! targets compile an unsupported stand-in whose operations fail. Every remote

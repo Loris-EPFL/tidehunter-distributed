@@ -1156,12 +1156,13 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
     }
 }
 
-/// The lookahead fills the current and next lease fragments, not the whole
-/// file: the grant that follows adds no fill bytes. The grant may still take
-/// the namespace cold path, so this is not a memory-only grant.
+/// The lookahead fills exactly the fragment the next grant covers, not the one
+/// after it and not the whole file: the grant that follows adds no fill bytes.
+/// The grant may still take the namespace cold path, so this is not a
+/// memory-only grant.
 #[cfg(target_os = "linux")]
 #[test]
-fn fragment_lookahead_materializes_the_next_fragments_before_their_grants() {
+fn fragment_lookahead_materializes_exactly_the_next_fragment() {
     let (_temp, config, log) = fixture();
     log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
         .unwrap();
@@ -1177,10 +1178,18 @@ fn fragment_lookahead_materializes_the_next_fragments_before_their_grants() {
     log.prepare_live_fragments();
     assert_eq!(
         log.live_file_preparation_stats().live_file_prewrite_bytes,
-        2 * config.fragment_bytes,
-        "lookahead fills the current and next fragment, and nothing more"
+        config.fragment_bytes,
+        "lookahead fills exactly one fragment"
     );
-    crate::wal::fiemap::assert_written_extents(&file, 2 * config.fragment_bytes);
+    crate::wal::fiemap::assert_written_extents(&file, config.fragment_bytes);
+    let extents = crate::wal::fiemap::extents(&file, config.wal_file_bytes);
+    assert!(
+        extents
+            .iter()
+            .filter(|&&(logical, length, _)| logical + length > config.fragment_bytes)
+            .all(|&(_, _, unwritten)| unwritten),
+        "lookahead never fills beyond the next grant's fragment, extents: {extents:?}"
+    );
     let prepared = log.live_file_preparation_stats().live_file_prewrite_bytes;
     let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
     assert_eq!(
