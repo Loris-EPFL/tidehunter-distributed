@@ -256,14 +256,29 @@ fn prewritten_live_files_are_ready_before_inline_and_background_grants() {
     assert!(stats.live_file_prewrite_ns > 0);
 }
 
+/// An opted-out owner (`wal_prewrite: false`) still fills on the synchronous
+/// tier: the first grant's cold path materializes exactly its fragment, so no
+/// budget is spent on the rest of the file.
 #[test]
-fn default_live_preparation_does_not_prewrite() {
+fn default_live_preparation_materializes_the_granted_fragment() {
     let (_temp, config, log) = fixture();
+    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+        .unwrap();
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        0,
+        "the owner open writes no bytes"
+    );
     log.lease_live_extent(authority(&config)).unwrap();
-    log.prepare_next_live_file().unwrap();
     let stats = log.live_file_preparation_stats();
-    assert_eq!(stats.live_file_prewrite_bytes, 0);
-    assert_eq!(stats.live_file_prewrite_ns, 0);
+    assert_eq!(
+        stats.live_file_prewrite_bytes, config.fragment_bytes,
+        "the first grant fills one fragment, not the file"
+    );
+    assert!(
+        stats.live_file_prewrite_ns > 0,
+        "materialization timed the data barrier"
+    );
 }
 
 #[test]

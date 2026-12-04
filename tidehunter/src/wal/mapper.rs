@@ -29,6 +29,10 @@ pub(crate) enum WalMapperMessage {
     DeleteFiles(Vec<WalFileId>, mpsc::SyncSender<()>),
     #[cfg(feature = "experimental-distributed")]
     EnsureExternalFile(WalFileId, mpsc::SyncSender<std::io::Result<()>>),
+    /// Materialize one lease fragment of a synchronous-tier owner. `u64` is the
+    /// absolute fragment start; the mapper allocates its file first.
+    #[cfg(feature = "experimental-distributed")]
+    EnsureLiveFragment(u64, mpsc::SyncSender<std::io::Result<()>>),
     #[cfg(all(test, feature = "experimental-distributed"))]
     PauseMap(
         MapId,
@@ -82,6 +86,30 @@ impl ExternalFilePreparer {
             .map_err(|_| std::io::Error::other("WAL mapper stopped"))?;
         rx.recv()
             .map_err(|_| std::io::Error::other("WAL mapper stopped"))?
+    }
+
+    /// Whether a grant may expose `fragment` (absolute start) without a fill.
+    pub(crate) fn is_fragment_ready(&self, fragment: u64) -> bool {
+        self.external_preparation.fragment_ready(fragment)
+    }
+
+    /// Ask the sole preparer to zero-fill and sync exactly one lease fragment.
+    /// A ready fragment, or a tier that needs no fill, returns without work.
+    pub(crate) fn ensure_fragment(&self, fragment: u64) -> std::io::Result<()> {
+        if self.external_preparation.fragment_ready(fragment) {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.sender
+            .send(WalMapperMessage::EnsureLiveFragment(fragment, tx))
+            .map_err(|_| std::io::Error::other("WAL mapper stopped"))?;
+        rx.recv()
+            .map_err(|_| std::io::Error::other("WAL mapper stopped"))?
+    }
+
+    /// Publish the exclusive end of a reserved grant to the fragment fillers.
+    pub(crate) fn note_granted_through(&self, end: u64) {
+        self.external_preparation.note_granted_through(end);
     }
 
     /// Detach durably retired files (sorted, at most 256, all below the
@@ -346,7 +374,7 @@ impl WalMapper {
                 jh: None,
                 sender: Some(sender),
                 #[cfg(feature = "experimental-distributed")]
-                external_preparation: Arc::new(ExternalPreparation::new(false)),
+                external_preparation: Arc::new(ExternalPreparation::new(false, false)),
                 #[cfg(feature = "experimental-distributed")]
                 files: Arc::new(ArcSwap::from_pointee(WalFiles {
                     base_path: PathBuf::new(),
@@ -496,6 +524,11 @@ impl WalMapperThread {
                     let result = self.ensure_external_file(id);
                     let _ = reply.send(result);
                 }
+                #[cfg(feature = "experimental-distributed")]
+                WalMapperMessage::EnsureLiveFragment(fragment, reply) => {
+                    let result = self.ensure_live_fragment(fragment);
+                    let _ = reply.send(result);
+                }
                 #[cfg(all(test, feature = "experimental-distributed"))]
                 WalMapperMessage::PauseMap(map, entered, resume, ack) => {
                     self.map_pause = Some((map, entered, resume));
@@ -534,6 +567,31 @@ impl WalMapperThread {
             file,
             id,
             self.layout.wal_file_size,
+            &mut self.prewrite_buffer,
+        )
+    }
+
+    /// Materialize one fragment: allocate its file through the same path that
+    /// publishes allocation readiness, then let the preparation write and sync
+    /// that fragment alone. The mapper is the sole filler, so a grant's ensure
+    /// and a lookahead ensure serialize here.
+    #[cfg(feature = "experimental-distributed")]
+    fn ensure_live_fragment(&mut self, fragment: u64) -> std::io::Result<()> {
+        if self.external_preparation.fragment_ready(fragment) {
+            return Ok(());
+        }
+        let id = self.layout.locate_file(fragment);
+        self.ensure_external_file(id)?;
+        let files = self.files.load();
+        let file = files
+            .get_checked(id)
+            .ok_or_else(|| std::io::Error::other("WAL file missing"))?;
+        let offset = fragment % self.layout.wal_file_size;
+        self.external_preparation.materialize_fragment(
+            file,
+            fragment,
+            offset,
+            self.layout.frag_size,
             &mut self.prewrite_buffer,
         )
     }

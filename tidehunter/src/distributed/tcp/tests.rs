@@ -148,7 +148,8 @@ pub(super) fn config(root: &Path) -> NodeConfig {
             max_reference_metadata_bytes: 1024 * 1024,
         },
         wal_member_read_policy: Default::default(),
-        // Shared fixture keeps fallocated, unwritten WAL extents; prewrite tests opt in.
+        // Shared fixture fills WAL extents lazily in the background preparer;
+        // `wal_prewrite` opts into an eager fill inside the owner open.
         wal_prewrite: false,
         max_device_reads_per_status: default_device_reads(),
         live_target: None,

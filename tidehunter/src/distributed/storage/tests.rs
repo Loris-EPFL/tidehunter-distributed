@@ -2263,3 +2263,29 @@ fn partition_geometry_requires_fragment_and_group_to_hold_their_members() {
         "a batch whose encoded member exceeds its group must be refused"
     );
 }
+
+/// The single-host create path shares `Wal::open_owner`, but no live grant can
+/// expose its fragments: preparation is never eligible, so the owner flag
+/// writes no file bytes and the static stream keeps its cheap fallocation.
+#[test]
+fn single_host_create_runs_no_live_materialization() {
+    let temp = tempdir::TempDir::new("static-no-materialization").unwrap();
+    let log = PartitionLog::create(
+        &temp.path().join("stream"),
+        config(vec![3], 3),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    assert_eq!(
+        log.prepare_next_live_file().unwrap(),
+        None,
+        "a static stream has no live file to prepare"
+    );
+    log.prepare_live_fragments();
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        0,
+        "a static stream never materializes WAL extents"
+    );
+}

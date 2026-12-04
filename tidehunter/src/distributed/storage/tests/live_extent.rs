@@ -1155,3 +1155,145 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
         }
     }
 }
+
+/// The lookahead fills the current and next lease fragments, not the whole
+/// file: the grant that follows adds no fill bytes. The grant may still take
+/// the namespace cold path, so this is not a memory-only grant.
+#[cfg(target_os = "linux")]
+#[test]
+fn fragment_lookahead_materializes_the_next_fragments_before_their_grants() {
+    let (_temp, config, log) = fixture();
+    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+        .unwrap();
+    let path = config
+        .layout()
+        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
+    let file = File::open(&path).unwrap();
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        0,
+        "allocating the owner writes no file bytes"
+    );
+    log.prepare_live_fragments();
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        2 * config.fragment_bytes,
+        "lookahead fills the current and next fragment, and nothing more"
+    );
+    crate::wal::fiemap::assert_written_extents(&file, 2 * config.fragment_bytes);
+    let prepared = log.live_file_preparation_stats().live_file_prewrite_bytes;
+    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
+    assert_eq!(
+        first.start, 0,
+        "the first grant starts at the prepared fragment"
+    );
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        prepared,
+        "a grant over a prepared fragment fills nothing"
+    );
+}
+
+/// A grant whose fragment the preparer has not reached completes exactly that
+/// one fragment's fill and data barrier before it returns; the following
+/// fragment stays unwritten (the cold fallback under the lease's lock).
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_grant_fills_exactly_the_granted_fragment() {
+    let (_temp, config, log) = fixture();
+    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+        .unwrap();
+    let path = config
+        .layout()
+        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
+    let file = File::open(&path).unwrap();
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        0,
+        "nothing prepared the file before the grant"
+    );
+    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
+    assert_eq!(first.start, 0);
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        config.fragment_bytes,
+        "the cold fallback fills exactly the granted fragment"
+    );
+    crate::wal::fiemap::assert_written_extents(&file, config.fragment_bytes);
+    let extents = crate::wal::fiemap::extents(&file, config.wal_file_bytes);
+    assert!(
+        extents
+            .iter()
+            .filter(|&&(logical, length, _)| logical + length > config.fragment_bytes)
+            .all(|&(_, _, unwritten)| unwritten),
+        "the cold fallback never fills beyond its fragment, extents: {extents:?}"
+    );
+}
+
+/// The native tier acknowledges at the page cache and converts extents during
+/// writeback: a grant there must not pay a fill.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_tier_grant_leaves_the_fragment_unwritten() {
+    let (_temp, config, log) = fixture();
+    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+        .unwrap();
+    let path = config
+        .layout()
+        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
+    let file = File::open(&path).unwrap();
+    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
+    assert_eq!(first.start, 0);
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        0,
+        "a native-tier grant writes no fill bytes"
+    );
+    let extents = crate::wal::fiemap::extents(&file, config.fragment_bytes);
+    assert!(
+        extents.iter().all(|&(_, _, unwritten)| unwritten),
+        "native-tier fallocation stays unwritten, extents: {extents:?}"
+    );
+}
+
+/// A granted fragment is never filled again: a later lookahead or rollover
+/// request for it is refused, so bytes the coordinator wrote survive.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_granted_fragment_is_never_refilled() {
+    let (_temp, config, log) = fixture();
+    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+        .unwrap();
+    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
+    let path = config
+        .layout()
+        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let marker = [0xA5_u8; 4096];
+    file.write_all_at(&marker, first.start + 4096).unwrap();
+    file.sync_all().unwrap();
+    let preparer = log
+        .state
+        .lock()
+        .writer
+        .as_ref()
+        .unwrap()
+        .external_file_preparer();
+    preparer.ensure_fragment(0).unwrap();
+    preparer.ensure_fragment(config.fragment_bytes).unwrap();
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        2 * config.fragment_bytes,
+        "only the ungranted successor fragment was filled"
+    );
+    let mut bytes = [0; 4096];
+    file.read_exact_at(&mut bytes, first.start + 4096).unwrap();
+    assert_eq!(
+        bytes, marker,
+        "granted fragment bytes survive a late fill request"
+    );
+}

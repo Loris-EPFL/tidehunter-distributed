@@ -1198,12 +1198,52 @@ impl PartitionLog {
         Some((next.extent.clone(), next.lease))
     }
 
+    /// Materialize the fragment the next grant will expose and the one after
+    /// it: bounded lookahead, not a whole-file fill. Best effort; a failed fill
+    /// leaves the grant path's cold fallback as the retry. The mapper serializes
+    /// fills and refuses any fragment below the grant watermark, so this can
+    /// never rewrite a granted fragment.
+    pub fn prepare_live_fragments(&self) {
+        let config = self.config();
+        let (position, preparer) = {
+            let state = self.state.lock();
+            if !state.live || state.sealed || state.is_sealing() || state.poison.is_some() {
+                return;
+            }
+            let Some(writer) = state.writer.as_ref() else {
+                return;
+            };
+            (writer.position(), writer.external_file_preparer())
+        };
+        let first = position - position % config.fragment_bytes;
+        for fragment in [first, first + config.fragment_bytes] {
+            if preparer.ensure_fragment(fragment).is_err() {
+                self.state
+                    .lock()
+                    .live_file_preparation
+                    .live_file_prepare_failures += 1;
+                return;
+            }
+        }
+    }
+
+    /// Prepare the next file and the fragments the next grants will expose.
+    /// Preparing a file implies its first lease fragment is materialized, so a
+    /// grant that follows a completed preparation never pays the cold fill.
+    pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
+        let prepared = self.prepare_next_live_file_inner();
+        if prepared.is_ok() {
+            self.prepare_live_fragments();
+        }
+        prepared
+    }
+
     /// Prepare the file after the durable namespace highwater, or the file the
     /// allocator is in when no namespace is published yet (the first file of a
     /// fenced epoch). At most one file beyond the allocator-position file (two
     /// beyond the last grant with two-fragment files). Allocation/file sync run
     /// unlocked; publication uses persistence -> state.
-    pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
+    fn prepare_next_live_file_inner(&self) -> Result<Option<u64>, StorageError> {
         use crate::wal::position::WalFileId;
         let config = self.config();
         let live = |state: &State| {
@@ -1385,7 +1425,41 @@ impl PartitionLog {
         }
         // State may have changed while waiting for persistence. Recheck authority,
         // lifecycle, token, geometry and readiness before any allocator mutation.
-        let (range, _ready) = self.validate_live_extent_grant(&state, authority, after)?;
+        let (mut range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
+        // A synchronous-tier lease must never expose a fallocated fragment:
+        // every DSYNC/FUA frame that lands in one pays an extent conversion plus
+        // a metadata journal commit on the acknowledgement path. The background
+        // preparer normally filled the next fragment before publishing
+        // readiness; this is the cold fallback, and it fills exactly this
+        // fragment, never the whole file. `fragment_ready` gates every grant and
+        // only a completed, data-synced fill of that fragment raises it; the
+        // preparation also refuses any fragment below the grant watermark, so a
+        // fill can never rewrite bytes the coordinator already names. Holding
+        // persistence freezes the writer position, so the validated range
+        // cannot move while its fragment is prepared.
+        let fragment = {
+            let len = self.config().fragment_bytes;
+            range.start - range.start % len
+        };
+        let preparer = if ready {
+            None
+        } else {
+            Some(
+                state
+                    .writer
+                    .as_ref()
+                    .ok_or(StorageError::Sealed)?
+                    .external_file_preparer(),
+            )
+        };
+        if let Some(preparer) = preparer {
+            drop(state);
+            preparer
+                .ensure_fragment(fragment)
+                .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
+            state = self.state.lock();
+            range = self.validate_live_extent_grant(&state, authority, after)?.0;
+        }
         let start = range.start;
         let previous_namespace = state.namespace_synced_file.map(|file| file.as_u64());
         let (extent, mut profile) =
@@ -1518,13 +1592,17 @@ impl PartitionLog {
         }
         let end = start.checked_add(len).ok_or(StorageError::Capacity)?;
         let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
+        let fragment = start - start % config.fragment_bytes;
+        let preparer = state
+            .writer
+            .as_ref()
+            .ok_or(StorageError::Sealed)?
+            .external_file_preparer();
+        // Allocation, namespace and the fragment's own block state all gate the
+        // grant: a synchronous-tier lease may not expose a fallocated fragment.
         let ready = state.namespace_synced_file.is_some_and(|last| last >= file)
-            && state
-                .writer
-                .as_ref()
-                .ok_or(StorageError::Sealed)?
-                .external_file_preparer()
-                .is_ready(file);
+            && preparer.is_ready(file)
+            && preparer.is_fragment_ready(fragment);
         Ok((start..end, ready))
     }
 
@@ -1554,6 +1632,14 @@ impl PartitionLog {
             .ok_or(StorageError::Sealed)?
             .reserve_external((end - start) as u32)
             .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
+        // No fill may touch this fragment again: the coordinator can name its
+        // bytes from the moment this grant returns.
+        state
+            .writer
+            .as_ref()
+            .ok_or(StorageError::Sealed)?
+            .external_file_preparer()
+            .note_granted_through(end);
         let reserve_ns = duration_ns(reserve_started.elapsed());
         let metadata = allocation
             .file
@@ -3374,6 +3460,12 @@ impl PartitionLog {
         if let Some(existing) = self.frontier.get() {
             return Ok(existing.clone());
         }
+        // The tier is frozen with the frontier, so the fragment-fill policy is
+        // fixed here too: only a synchronous owner pays an extent conversion on
+        // its acknowledgement path. Native acknowledges at the page cache.
+        self.wal.set_live_materialize_sync(
+            config.tier == super::durability::DurabilityTier::Synchronous,
+        );
         let frontier = super::durability::frontier::Frontier::with_config(
             config.frontier_config(state.durable_end, self.config().fragment_bytes),
         )
