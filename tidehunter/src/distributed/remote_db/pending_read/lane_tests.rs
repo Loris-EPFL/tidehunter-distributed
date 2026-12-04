@@ -38,6 +38,8 @@
 //! | `a_lane_start_waits_for_the_lent_cache_instead_of_building_one` | `CacheOwner::acquire` in `live_lane::start` (the old `acquire_or_create` built `unwrap_or_default`) | the start returns while the token is lent and reports "built a second cache instead of waiting for the lent one" |
 //! | `an_inline_caller_bounded_waits_for_a_peer_ring_token` | `INLINE_TOKEN_BUDGET` and `CacheOwner::wait_returned` in `read_live_inline` (`live_inline.rs`) | the caller retries until its read deadline, so the call returns at `SHORT_READ_TIMEOUT` and the bounded-wait assertion fails |
 //! | `a_lane_inline_retirement_wakes_the_admission_waiter` | `release_inline`'s retirement notify and `LaneScheduling::wait_inline_retired` (`pending_read.rs`) | the waiter returns only at its patience bound instead of when the inline flight retires |
+//! | `a_ring_declined_read_retries_when_the_lane_retires` | `lane_inline_refusal`'s own arm in `ValueReader::fetch` (`hybrid/read.rs`) | the refused read parks on the admission generation, which no refusal moved, so it returns `TimedOut` only at its read deadline instead of being served after the peer retires |
+//! | `a_page_wave_refused_by_an_inline_lane_retries_when_the_lane_retires` | the lane-inline refusal arm of `ValueReader::drain` (`hybrid/read.rs`) | the wave parks on the admission generation, which no refusal moved, so it returns `TimedOut` only at its page deadline instead of being served after the peer retires |
 
 use super::*;
 use crate::distributed::codec::{CompleteBatch, Mutation};
@@ -1324,15 +1326,27 @@ fn wait_for(case: &Case, what: &str, mut ready: impl FnMut(&Case) -> bool) {
 }
 
 /// A3: several callers run inline reads on one lane at the same time, and the
-/// lane worker never sees a request. The submission barrier holds exactly K
-/// flights in flight before any of them waits.
+/// lane worker never sees a request.
+///
+/// The rendezvous is the grant ring itself: the burst's inline completions are
+/// held, so a submitted flight cannot finish and release its lane admission
+/// until the test lets it. Every caller of the burst is therefore submitted
+/// and outstanding at once, and the wait for the K-th submission is a bounded
+/// progress wait in the test (`WAIT`), never a park inside the read path. A
+/// caller that leaves the inline route is reported by that wait instead of
+/// stranding the callers already in flight.
 #[test]
 fn k_inline_reads_share_one_lane_without_the_worker() {
     let case = Case::new(4);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
         .bench_install_owner_local(&case.fixture.node, case.positions[0]);
-    let _barrier = case.reads.bench_arm_inline_barrier(4);
+    // Hold the next inline completions of every cached grant. A submission
+    // whose `begin_inline` fails is retried by the value path and takes the
+    // next id, so the window is wider than the burst it must cover.
+    let first = case.reads.bench_next_inline_id();
+    let held = (0..32u64).map(|offset| first + offset).collect::<Vec<_>>();
+    case.reads.bench_hold_inline_completions(&held);
     let results = std::thread::scope(|scope| {
         let case = &case;
         let handles = (0..4)
@@ -1343,6 +1357,25 @@ fn k_inline_reads_share_one_lane_without_the_worker() {
                 })
             })
             .collect::<Vec<_>>();
+        let deadline = Instant::now() + WAIT;
+        while case.inline_reads() < 4 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let all_inline = case.inline_reads();
+        // Release the ring before joining or failing: a read must never be
+        // left waiting for its deadline by this test.
+        case.reads.bench_release_inline_held();
+        assert_eq!(
+            all_inline,
+            4,
+            "every read of the burst reached the inline route; \
+             busy fallbacks {}, ring fallbacks {}",
+            case.busy_fallbacks(),
+            case.ring_fallbacks()
+        );
         handles
             .into_iter()
             .map(|handle| handle.join().expect("an inline reader does not panic"))
@@ -2233,6 +2266,149 @@ fn an_inline_caller_bounded_waits_for_a_peer_ring_token() {
         waited < SHORT_READ_TIMEOUT / 2,
         "the caller waited {waited:?} for a peer ring token; the bounded wait must stay below {:?}",
         SHORT_READ_TIMEOUT / 2
+    );
+}
+
+/// A read refused the ring token while a peer inline flight holds the lane
+/// retries at that flight's retirement, not at the admission generation.
+///
+/// Interleaving forced by hand: the test owns the ring token as a peer inline
+/// submission does, and admits one peer inline flight, so a read declines the
+/// token and is then refused lane work. Neither refusal publishes admission
+/// progress — a refused reservation only subtracts its pair, and no credit was
+/// ever committed — so a wait on the generation would park for the whole read
+/// deadline even after the peer retires. The read must park on the lane's
+/// retirement condition and retry there.
+#[test]
+fn a_ring_declined_read_retries_when_the_lane_retires() {
+    let case = Case::new(1);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    let patience = Instant::now() + WAIT;
+    let token = loop {
+        if let Some(owner) = CacheOwner::try_acquire(&lane) {
+            break owner;
+        }
+        assert!(
+            Instant::now() < patience,
+            "the idle lane never lent its read cache"
+        );
+        std::thread::yield_now();
+    };
+    assert!(
+        lane.scheduling.try_admit_inline(8).is_some(),
+        "a peer inline admission is available"
+    );
+    let peer = InlineLaneReservation(Arc::clone(&lane.scheduling));
+    let refused = match case.reads.submit_positions(0, &[case.positions[0]], None) {
+        Ok(_) => panic!("lane work is refused while an inline flight holds the lane"),
+        Err(error) => error,
+    };
+    assert!(
+        lane_inline_refusal(&refused),
+        "a lane held by an inline flight is its own refusal: {refused}"
+    );
+    assert!(
+        admission_error(&refused),
+        "the refusal is load, not failure: {refused}"
+    );
+    // Sample after the probe: the probe itself refused lane work once.
+    let lane_refusals = case
+        .reads
+        .state
+        .diagnostics
+        .admission_retry_lane
+        .load(Ordering::Relaxed);
+    let ring = case.ring_fallbacks();
+    let result = std::thread::scope(|scope| {
+        let case = &case;
+        let reader = scope.spawn(move || {
+            case.reader
+                .read(KeySpace(0), &case.keys[0], case.positions[0])
+        });
+        // Release nothing before the read has taken both refusals: a ring
+        // decline first (the token is held here), then a lane refusal (the
+        // peer holds the lane). A peer released before the lane refusal lets
+        // the plain lane route serve the read, which would not exercise the
+        // wait under test.
+        wait_for(case, "the ring decline and the lane refusal", |case| {
+            case.ring_fallbacks() > ring
+                && case
+                    .reads
+                    .state
+                    .diagnostics
+                    .admission_retry_lane
+                    .load(Ordering::Relaxed)
+                    > lane_refusals
+        });
+        assert!(
+            case.ring_fallbacks() > ring,
+            "the read declined the ring token before the lane refusal"
+        );
+        // Retire the peer flight and the token together. No credit is released
+        // by either, so only the lane's retirement can wake the read.
+        drop(peer);
+        drop(token);
+        reader.join().expect("the retried read does not panic")
+    });
+    assert_eq!(
+        result.expect("the read is served once the peer retires"),
+        Some(case.values[0].clone())
+    );
+    assert_eq!(
+        case.inline_reads(),
+        0,
+        "the read was served by the lane route, not by an inline flight"
+    );
+}
+
+/// A page wave refused by a lane whose inline flight holds it retries at that
+/// flight's retirement, not at the admission generation.
+///
+/// Same interleaving as `a_ring_declined_read_retries_when_the_lane_retires`,
+/// on the batch route: the test admits one peer inline flight, so the wave is
+/// refused lane work. That refusal commits no credit, so a wait on the
+/// generation parks for the whole page deadline even after the peer retires.
+#[test]
+fn a_page_wave_refused_by_an_inline_lane_retries_when_the_lane_retires() {
+    let case = Case::new(1);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    assert!(
+        lane.scheduling.try_admit_inline(8).is_some(),
+        "a peer inline admission is available"
+    );
+    let peer = InlineLaneReservation(Arc::clone(&lane.scheduling));
+    let refusals = case
+        .reads
+        .state
+        .diagnostics
+        .admission_retry_lane
+        .load(Ordering::Relaxed);
+    let row = (case.keys[0].clone(), case.positions[0]);
+    let result = std::thread::scope(|scope| {
+        let case = &case;
+        let page = scope.spawn(move || case.reader.read_many(KeySpace(0), &[row]));
+        wait_for(case, "the page wave to be refused the lane", |case| {
+            case.reads
+                .state
+                .diagnostics
+                .admission_retry_lane
+                .load(Ordering::Relaxed)
+                > refusals
+        });
+        // Retire the peer flight. No credit is released, so only the lane's
+        // retirement can wake the wave.
+        drop(peer);
+        page.join().expect("the retried page does not panic")
+    });
+    assert_eq!(
+        result.expect("the page is served once the peer retires"),
+        vec![Some(case.values[0].clone())]
     );
 }
 
