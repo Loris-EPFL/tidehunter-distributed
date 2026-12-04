@@ -180,3 +180,69 @@ fn assert_durable_position_covers(log: &PartitionLog, through: u64) {
         "the position proof covers the adopted frame"
     );
 }
+
+/// A probe of the adopted prefix is answered from memory while a background
+/// round holds the extent gate across a stalled read. Before the memory answer
+/// moved above that gate, the probe waited for the whole round.
+#[test]
+fn adopted_prefix_probe_answers_above_a_held_round_gate() {
+    let (_temp, config, log) = fixture();
+    let log = std::sync::Arc::new(log);
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (_, first) = encoded(&config, vec![batch(&config, 0)]);
+    write(&extent, 0, &first);
+    let first_end = first.len() as u64;
+    let adopted = log
+        .adopt_live_extent(authority(&config), extent.token, first_end, false)
+        .unwrap()
+        .0;
+    assert_eq!(adopted.adopted_end, first_end);
+    // A second frame gives a background round work. The pause lands after that
+    // round took the extent gate and while it validates the frame.
+    let (_, second) = encoded(&config, vec![batch(&config, 1)]);
+    write(&extent, first_end, &second);
+    let end = first_end + second.len() as u64;
+    let (entered, resume) = log.pause_live(LivePausePoint::ValidateUnlocked);
+    let token = extent.token;
+    let (probe_reply, probe_done) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let round = scope.spawn(|| {
+            log.adopt_live_extent(authority(&config), token, end, false)
+                .map(|(summary, _)| summary)
+        });
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the background round holds the extent gate");
+        scope.spawn(|| {
+            let result = log
+                .adopt_live_extent(authority(&config), token, adopted.adopted_end, false)
+                .map(|(summary, _)| summary);
+            let _ = probe_reply.send(result);
+        });
+        let probe = probe_done.recv_timeout(Duration::from_secs(5));
+        resume.send(()).expect("release the background round");
+        let summary = round
+            .join()
+            .expect("the background round joins")
+            .expect("the background round adopts the second frame");
+        let probe = probe
+            .expect("the adopted-prefix probe is answered while the gate is held")
+            .expect("the probe succeeds");
+        assert_eq!(
+            probe.adopted_end, adopted.adopted_end,
+            "the probe returns the published adopted prefix"
+        );
+        assert_eq!(
+            probe.receipt_count, adopted.receipt_count,
+            "the probe returns the published receipt count"
+        );
+        assert_eq!(
+            probe.receipt_digest, adopted.receipt_digest,
+            "the probe returns the published receipt digest"
+        );
+        assert_eq!(
+            summary.adopted_end, end,
+            "the held round still publishes its declared prefix"
+        );
+    });
+}

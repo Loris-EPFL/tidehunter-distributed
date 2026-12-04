@@ -74,6 +74,10 @@ type PublishedLiveLeases = (
     )>,
 );
 
+/// Test-only pause on an admitted live-extent control, with its request kind.
+#[cfg(test)]
+pub(super) type AdoptPause = std::sync::Arc<dyn Fn(u8) + Send + Sync>;
+
 pub(super) struct ControlContext {
     pub(super) partition: PartitionConfig,
     pub(super) inventory: Arc<Mutex<NodeInventory>>,
@@ -109,6 +113,24 @@ pub(super) struct ControlContext {
     /// The coordinator lease of the current authority epoch. A leaf lock: the
     /// reactor renews it and the lapse watchdog takes it, never with I/O.
     pub(super) coordinator_lease: Arc<coordinator_lease::CoordinatorLeaseCell>,
+    /// Owner control liveness counters, reported by `PartitionStats` and read
+    /// by the reactor and the control workers. Relaxed: evidence only, never
+    /// publication of owner state.
+    pub(super) flush_barrier_expired: std::sync::atomic::AtomicU64,
+    /// Sessions closed on a request deadline, indexed by the stable request
+    /// kind code. Index 0 is an undecoded frame or a session that sent no
+    /// `Status`.
+    pub(super) deadline_closes: [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
+    /// The configured write tier, as a lock-free code for the status and probe
+    /// replies. `set_durability` is the only mutator and runs before the first
+    /// stream frontier; a reply never takes the durability mutex, which
+    /// `frontier_for` may hold across storage I/O.
+    pub(super) durability_tier: std::sync::atomic::AtomicU8,
+    /// Test hook: parks every admitted live-extent control (lease, prelease,
+    /// adoption) before its handler reads the extent. The control worker is the
+    /// owner path the design names as the stalled storage reader.
+    #[cfg(test)]
+    pub(super) adopt_pause: Mutex<Option<AdoptPause>>,
     #[cfg(test)]
     pub(super) before_fence: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
@@ -205,6 +227,26 @@ struct Shared {
     grant_profiles: Mutex<(Vec<TestGrantProfile>, u64)>,
     #[cfg(test)]
     before_target_shutdown: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+}
+
+/// Highest request kind code plus one, so every recorded close has a slot.
+pub(super) const DEADLINE_CLOSE_KINDS: usize = 64;
+
+/// Stable code of a write tier for [`ControlContext::durability_tier`].
+pub(super) const fn tier_code(tier: super::super::durability::DurabilityTier) -> u8 {
+    match tier {
+        super::super::durability::DurabilityTier::Native => 0,
+        super::super::durability::DurabilityTier::Synchronous => 1,
+    }
+}
+
+fn tier_from_code(code: u8) -> super::super::durability::DurabilityTier {
+    use super::super::durability::DurabilityTier;
+    if code == tier_code(DurabilityTier::Synchronous) {
+        DurabilityTier::Synchronous
+    } else {
+        DurabilityTier::Native
+    }
 }
 
 struct DurabilityState {
@@ -609,6 +651,12 @@ impl ControlOwner {
             };
         }
         current.config = config;
+        // Release pairs with the Acquire load of a status or probe reply. The
+        // tier is frozen once a frontier starts, so this is the last write.
+        self.shared
+            .context
+            .durability_tier
+            .store(tier_code(config.tier), Ordering::Release);
         Ok(())
     }
 
@@ -1062,6 +1110,18 @@ fn run(shared: &Shared) {
             request @ (Request::LeaseLiveExtent { .. }
             | Request::PreleaseLiveExtent { .. }
             | Request::AdoptLiveExtent { .. }) => {
+                #[cfg(test)]
+                {
+                    // The stable request-kind codes of owner_events.rs: 33
+                    // lease, 34 adoption, 36 prelease.
+                    let kind = match &request {
+                        Request::LeaseLiveExtent { .. } => 33,
+                        Request::AdoptLiveExtent { .. } => 34,
+                        Request::PreleaseLiveExtent { .. } => 36,
+                        _ => 0,
+                    };
+                    shared.context.pause_adopt_for_test(kind);
+                }
                 let epoch = match &request {
                     Request::LeaseLiveExtent { epoch }
                     | Request::PreleaseLiveExtent { epoch, .. }
@@ -1301,6 +1361,10 @@ fn run(shared: &Shared) {
             // The flusher did not answer this barrier in time; it may still be
             // running. Nothing was touched, so only this control fails with its
             // named stage and the authority stays live.
+            shared
+                .context
+                .flush_barrier_expired
+                .fetch_add(1, Ordering::Relaxed);
             complete(
                 shared,
                 id,
@@ -1404,6 +1468,43 @@ pub(super) fn deliver(
 }
 
 impl ControlContext {
+    /// Test-only: install or clear the live-extent control pause.
+    #[cfg(test)]
+    pub(super) fn set_adopt_pause_for_test(&self, pause: Option<AdoptPause>) {
+        *self.adopt_pause.lock() = pause;
+    }
+
+    /// Run the installed live-extent pause, if any, without holding its lock.
+    #[cfg(test)]
+    fn pause_adopt_for_test(&self, kind: u8) {
+        let pause = self.adopt_pause.lock().clone();
+        if let Some(pause) = pause {
+            pause(kind);
+        }
+    }
+
+    /// Record one session the owner closed on `kind`'s request deadline.
+    pub(super) fn record_deadline_close(&self, kind: u64) {
+        if let Some(counter) = usize::try_from(kind)
+            .ok()
+            .and_then(|kind| self.deadline_closes.get(kind))
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The owner control counters a `PartitionStats` reply reports.
+    fn control_stats(&self) -> super::ControlStats {
+        super::ControlStats {
+            flush_barrier_expired: self.flush_barrier_expired.load(Ordering::Relaxed),
+            deadline_closes: self
+                .deadline_closes
+                .iter()
+                .map(|counter| counter.load(Ordering::Relaxed))
+                .collect(),
+        }
+    }
+
     fn status(&self) -> Result<NodeStatus, TcpError> {
         if self.poison_pending.load(Ordering::Acquire)
             && self.recoverable_live_failure.load(Ordering::Acquire)
@@ -1411,6 +1512,34 @@ impl ControlContext {
             return self.inventory.lock().recoverable_status();
         }
         self.inventory.lock().status()
+    }
+
+    /// The authenticated session status: the inventory snapshot plus the
+    /// session's negotiated limits. `Status` and the inline `SessionProbe` share
+    /// these checks and fields, so a probe's decision state is the same.
+    pub(super) fn session_status(
+        &self,
+        protocol: u32,
+        database: Option<[u8; 16]>,
+        limits: TcpLimits,
+    ) -> Result<NodeStatus, TcpError> {
+        if protocol != PROTOCOL {
+            return Err(TcpError::new("unsupported wire protocol"));
+        }
+        // A database session is bound to exactly this database.
+        if database != Some(self.partition.inventory.database) {
+            return Err(TcpError::with_kind(
+                std::io::ErrorKind::InvalidInput,
+                "status scope differs from the bound database",
+            ));
+        }
+        let mut status = self.status()?;
+        status.durability_tier = tier_from_code(self.durability_tier.load(Ordering::Acquire));
+        status.max_frame_bytes = limits.max_frame_bytes;
+        status.max_reads = self.effective_max_reads(limits);
+        status.recovery_page_batches = limits.recovery_page_batches;
+        status.polling = limits.polling;
+        Ok(status)
     }
     pub(super) fn effective_max_reads(&self, limits: TcpLimits) -> usize {
         if self.wal_member_read_policy == super::super::storage::WalMemberReadPolicy::Async {
@@ -2266,24 +2395,9 @@ impl ControlContext {
                 )
                 .map(Response::Retired)
             }
-            Request::Status { protocol, database } => {
-                if protocol != PROTOCOL {
-                    return Err(TcpError::new("unsupported wire protocol"));
-                }
-                // A database session is bound to exactly this database.
-                if database != Some(self.partition.inventory.database) {
-                    return Err(TcpError::with_kind(
-                        std::io::ErrorKind::InvalidInput,
-                        "status scope differs from the bound database",
-                    ));
-                }
-                let mut status = self.status()?;
-                status.max_frame_bytes = limits.max_frame_bytes;
-                status.max_reads = self.effective_max_reads(limits);
-                status.recovery_page_batches = limits.recovery_page_batches;
-                status.polling = limits.polling;
-                Ok(Response::Status(StatusReply::Database(status)))
-            }
+            Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
+                self.session_status(protocol, database, limits)?,
+            ))),
             Request::Fence { epoch } => {
                 #[cfg(test)]
                 {
@@ -2367,6 +2481,7 @@ impl ControlContext {
                 Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
                     partition: self.inventory.lock().stats()?,
                     transport: self.transport.snapshot(),
+                    control: self.control_stats(),
                 })))
             }
             Request::Stats => {
@@ -2442,10 +2557,14 @@ impl ControlContext {
                     "provision and drop require a host-scope session",
                 ))
             }
-            // The reactor answers a renewal inline, ahead of this queue, so an
-            // exclusive control can never delay it.
+            // The reactor answers a renewal and a session probe inline, ahead
+            // of this queue, so an exclusive control or a flush barrier can
+            // never delay the resume's handshake.
             Request::RenewCoordinatorLease { .. } => {
                 Err(TcpError::new("lease renewal requires the session reactor"))
+            }
+            Request::SessionProbe { .. } => {
+                Err(TcpError::new("session probe requires the session reactor"))
             }
         }
     }
