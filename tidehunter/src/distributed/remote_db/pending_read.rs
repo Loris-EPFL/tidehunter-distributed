@@ -356,6 +356,12 @@ impl FlightRegistry {
 const MAX_REQUEST_MEMBERS: usize = 256;
 
 const BACKPRESSURE: &str = "remote read admission is full";
+/// Lane work refused because a peer's inline flight holds the lane. Distinct
+/// from [`BACKPRESSURE`] because the wait that clears it is the lane's own
+/// inline-retirement signal, not the admission generation: an inline flight
+/// retires (and releases the lane) before its credit is dropped, and the
+/// generation moves only with the credit.
+const LANE_INLINE: &str = "remote read lane is serving an inline flight";
 const BYTE_BUDGET: &str = "request exceeds pending read byte budget";
 const MIN_MEMBER_BYTES: usize = 3 * 256
     + 3 * std::mem::size_of::<VersionPosition>()
@@ -401,7 +407,15 @@ pub(crate) fn transport_error(error: crate::distributed::tcp::TcpError) -> Local
 }
 
 pub(crate) fn admission_error(error: &LocalDbError) -> bool {
-    matches!(error.message(), BACKPRESSURE | BYTE_BUDGET)
+    matches!(error.message(), BACKPRESSURE | BYTE_BUDGET | LANE_INLINE)
+}
+
+/// True when lane work was refused only because a peer's inline flight holds
+/// the lane. The lane publishes that flight's retirement on its own condition;
+/// parking on the admission generation instead waits for the credit release,
+/// which follows the retirement and can outlast the caller's read budget.
+pub(crate) fn lane_inline_refusal(error: &LocalDbError) -> bool {
+    error.message() == LANE_INLINE
 }
 
 struct ReadContext {
@@ -430,6 +444,10 @@ pub(crate) struct ReadBatch {
     wave_plans: SmallVec<[MemberPlan; 32]>,
     /// One absolute deadline for every wave and admission retry of this call.
     deadline: Instant,
+    /// The owner whose lane refused the last dispatch because an inline flight
+    /// holds it. That refusal is not admission pressure: nothing it did
+    /// publishes progress, so the wave waits on the lane's retirement instead.
+    lane_inline_refused: Option<usize>,
 }
 
 impl ReadBatch {
@@ -478,6 +496,7 @@ impl ReadBatch {
             wave_positions: Vec::new(),
             wave_plans: SmallVec::new(),
             deadline,
+            lane_inline_refused: None,
         })
     }
 
@@ -501,6 +520,14 @@ impl ReadBatch {
         self.reads.is_empty()
     }
 
+    /// The owner whose lane refused the last dispatch because an inline flight
+    /// held it. The caller waits on that lane's retirement and retries the
+    /// wave; parking on admission progress would wait for the flight's credit
+    /// release, which follows the retirement and can outlast the page budget.
+    pub(crate) fn take_lane_inline_refusal(&mut self) -> Option<usize> {
+        self.lane_inline_refused.take()
+    }
+
     pub(crate) fn dispatch(&mut self, service: &ReadService) -> Result<(), LocalDbError> {
         self.dispatch_traced(service, None, 0)
     }
@@ -522,8 +549,11 @@ impl ReadBatch {
             wave_positions,
             wave_plans,
             deadline,
+            lane_inline_refused,
             ..
         } = self;
+        // The flag describes the dispatch that is running now.
+        *lane_inline_refused = None;
         let mut skipped = 0;
         while skipped < groups.len() {
             let (node, group) = groups.front_mut().expect("nonempty groups");
@@ -575,6 +605,19 @@ impl ReadBatch {
                 *deadline,
             ) {
                 Ok(request) => request,
+                Err(error) if lane_inline_refusal(&error) => {
+                    if let Some(trace) = &child {
+                        trace.event("admission_lane_inline");
+                    }
+                    // Lane work is exclusive with the inline flight that held
+                    // this lane. That flight publishes its retirement before
+                    // its credit, so the wave waits on the lane, not on
+                    // admission progress.
+                    *lane_inline_refused = Some(*node);
+                    groups.rotate_left(1);
+                    skipped += 1;
+                    continue;
+                }
                 Err(error) if admission_error(&error) => {
                     if let Some(trace) = &child {
                         trace.event("admission_backpressured");
@@ -700,7 +743,8 @@ impl ReadBatch {
 }
 
 mod diagnostics;
-use self::diagnostics::{ReadDiagnostics, deadline_error};
+use self::diagnostics::ReadDiagnostics;
+pub(crate) use self::diagnostics::deadline_error;
 pub use diagnostics::ReadProfileMonitor;
 
 /// Readiness wake-up for one `get_many` batch.
@@ -1019,6 +1063,19 @@ impl Drop for AdmissionPause {
     }
 }
 
+/// Outcome of one lane-work admission attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LaneWork {
+    /// The lane admitted the request.
+    Admitted,
+    /// An inline flight held the lane at the admission decision. That flight's
+    /// retirement clears the refusal; its credit release comes later.
+    Inline,
+    /// The lane refused for another reason (closed, or a bounded
+    /// compare-exchange round lost to churn): generic admission pressure.
+    Refused,
+}
+
 /// One lane's admission gate: lane-worker requests and inline flights are
 /// mutually exclusive, and inline flights are bounded by the configured
 /// per-lane limit. Both counts live in one atomic so an admission of either
@@ -1104,15 +1161,23 @@ impl LaneScheduling {
     }
 
     /// Admit one lane-worker request when no inline flight is running.
-    fn try_admit_lane_work(&self) -> bool {
+    ///
+    /// The refusal names the state that produced it, so a caller knows which
+    /// signal clears it. Reading that state again after the refusal would race
+    /// the inline flight's retirement: the later read can miss the flight and
+    /// leave the caller parked on admission progress that no refusal moved.
+    fn try_admit_lane_work(&self) -> LaneWork {
         for _ in 0..Self::ATTEMPTS {
             // Acquire: observe a released inline flight before admitting work.
             let state = self.state.load(Ordering::Acquire);
-            if state & (Self::INLINE_MASK | Self::CLOSED) != 0 {
-                return false;
+            if state & Self::CLOSED != 0 {
+                return LaneWork::Refused;
+            }
+            if state & Self::INLINE_MASK != 0 {
+                return LaneWork::Inline;
             }
             let Some(next) = state.checked_add(Self::WORK_STEP) else {
-                return false;
+                return LaneWork::Refused;
             };
             // AcqRel: publish this request and observe the previous admission.
             if self
@@ -1120,10 +1185,10 @@ impl LaneScheduling {
                 .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return true;
+                return LaneWork::Admitted;
             }
         }
-        false
+        LaneWork::Refused
     }
 
     fn release_lane_work(&self) {
@@ -2169,6 +2234,14 @@ impl ReadService {
         LocalDbError::new(BACKPRESSURE)
     }
 
+    /// Backpressure from a lane whose inline flight holds it. The caller must
+    /// wait on that lane's retirement, not on the admission generation; see
+    /// [`LANE_INLINE`].
+    fn lane_inline_backpressure(&self, cause: &AtomicU64) -> LocalDbError {
+        cause.fetch_add(1, Ordering::Relaxed);
+        LocalDbError::new(LANE_INLINE)
+    }
+
     /// Backpressure from the per-owner byte share, counted on the owner whose
     /// retained bytes split the wave.
     fn owner_backpressure(&self, node: usize) -> LocalDbError {
@@ -2756,12 +2829,18 @@ impl ReadService {
         let Some(lanes) = self.lanes.get(node) else {
             return;
         };
-        let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lanes);
-        for lane in lanes.iter() {
-            if lane.scheduling.has_inline() {
-                lane.scheduling.wait_inline_retired(timeout);
-                return;
-            }
+        // Clone the lane's handle and release the lane-set guard before the
+        // park: a teardown takes that guard for writing, and this wait can
+        // spend a whole slice in the park.
+        let scheduling = {
+            let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lanes);
+            lanes
+                .iter()
+                .find(|lane| lane.scheduling.has_inline())
+                .map(|lane| Arc::clone(&lane.scheduling))
+        };
+        if let Some(scheduling) = scheduling {
+            scheduling.wait_inline_retired(timeout);
         }
     }
     /// A blocking scalar caller can own an idle lane directly. Deferred reads
@@ -2981,28 +3060,41 @@ impl ReadService {
             let lane = if new_request == 0 {
                 None
             } else {
-                let lane = [true, false]
-                    .into_iter()
-                    .find_map(|idle_only| {
-                        (0..lane_guard.len()).find_map(|offset| {
-                            let lane = &lane_guard[next.wrapping_add(offset) % lane_guard.len()];
-                            if idle_only && lane.outstanding.load(Ordering::Acquire) != 0 {
-                                return None;
+                // The atomic admission keeps lane work and inline flights
+                // exclusive. The refusal itself names the lane's inline flight,
+                // so the caller waits on that flight's retirement; a lane that
+                // refused for another reason keeps the generic backpressure.
+                let mut inline_held = false;
+                let mut admitted = None;
+                for idle_only in [true, false] {
+                    for offset in 0..lane_guard.len() {
+                        let lane = &lane_guard[next.wrapping_add(offset) % lane_guard.len()];
+                        if idle_only && lane.outstanding.load(Ordering::Acquire) != 0 {
+                            continue;
+                        }
+                        match lane.scheduling.try_admit_lane_work() {
+                            LaneWork::Admitted => {
+                                // AcqRel: publish lane occupancy before the
+                                // scheduling admission is relied on.
+                                lane.outstanding.fetch_add(1, Ordering::AcqRel);
+                                admitted = Some(lane.clone());
+                                break;
                             }
-                            // The atomic admission keeps lane work and inline
-                            // flights exclusive; a busy lane is skipped.
-                            if !lane.scheduling.try_admit_lane_work() {
-                                return None;
-                            }
-                            // AcqRel: publish lane occupancy before the
-                            // scheduling admission is relied on.
-                            lane.outstanding.fetch_add(1, Ordering::AcqRel);
-                            Some(lane.clone())
-                        })
-                    })
-                    .ok_or_else(|| {
+                            LaneWork::Inline => inline_held = true,
+                            LaneWork::Refused => {}
+                        }
+                    }
+                    if admitted.is_some() {
+                        break;
+                    }
+                }
+                let lane = admitted.ok_or_else(|| {
+                    if inline_held {
+                        self.lane_inline_backpressure(&self.state.diagnostics.admission_retry_lane)
+                    } else {
                         self.backpressure(&self.state.diagnostics.admission_retry_lane)
-                    })?;
+                    }
+                })?;
                 // The credit exists before any refusal can return, so every
                 // early exit below releases the lane's outstanding count.
                 Some(LaneAdmission {

@@ -882,9 +882,6 @@ pub(crate) struct LiveReadCache {
     /// This lane's control hold, shared with the worker and every inline
     /// caller of the lane. Setup once at lane build; never under the lock.
     control_turn: ControlTurn,
-    /// Test-only rendezvous after an inline submission; see `InlineHandle`.
-    #[cfg(test)]
-    inline_submit_barrier: Option<Arc<std::sync::Barrier>>,
     /// Test-only override of the follower wake slice. A large value makes a
     /// missed handoff sleep until the read deadline, so a test sees the
     /// timeout the bug produces instead of a short delay.
@@ -955,8 +952,6 @@ impl LiveReadCache {
             authority: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             client_session: 0,
             control_turn: ControlTurn::default(),
-            #[cfg(test)]
-            inline_submit_barrier: None,
             #[cfg(test)]
             inline_wake_slice: None,
             max_requests,

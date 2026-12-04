@@ -370,7 +370,7 @@ impl ReadProfileMonitor {
 
 /// A deadline the caller observes: typed, so the value path can tell a
 /// transient deadline from a broken authority and may retry the read.
-pub(super) fn deadline_error(message: &'static str) -> LocalDbError {
+pub(crate) fn deadline_error(message: &'static str) -> LocalDbError {
     LocalDbError::with_kind(std::io::ErrorKind::TimedOut, message)
 }
 
