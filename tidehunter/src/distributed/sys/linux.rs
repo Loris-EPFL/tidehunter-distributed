@@ -91,6 +91,24 @@ pub(crate) fn allocate(file: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Drop the page-cache pages of a written range. Callers pass only a range
+/// that is already durable: a dirty page would be written back and stay
+/// resident, so the drop would not free it.
+pub(crate) fn drop_page_cache(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    let offset = libc::off_t::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
+    let len = libc::off_t::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "length exceeds off_t"))?;
+    // SAFETY: the file retains its descriptor for the call, and offset and len
+    // are nonnegative and within off_t.
+    let result =
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    Ok(())
+}
+
 /// The io_uring features this ring was created with, as the kernel reports
 /// them. A flag is present only when the kernel accepted it: no version test
 /// decides it, because a vendor kernel can backport one flag and not another.

@@ -1198,11 +1198,11 @@ impl PartitionLog {
         Some((next.extent.clone(), next.lease))
     }
 
-    /// Materialize the fragment the next grant will expose and the one after
-    /// it: bounded lookahead, not a whole-file fill. Best effort; a failed fill
-    /// leaves the grant path's cold fallback as the retry. The mapper serializes
-    /// fills and refuses any fragment below the grant watermark, so this can
-    /// never rewrite a granted fragment.
+    /// Materialize exactly the fragment the next grant will expose: bounded
+    /// lookahead of one, not a whole-file fill. Best effort; a failed fill
+    /// leaves the grant path's cold fallback as the retry. The mapper
+    /// serializes fills and refuses any fragment below the grant watermark, so
+    /// this can never rewrite a granted fragment.
     pub fn prepare_live_fragments(&self) {
         let config = self.config();
         let (position, preparer) = {
@@ -1215,19 +1215,16 @@ impl PartitionLog {
             };
             (writer.position(), writer.external_file_preparer())
         };
-        let first = position - position % config.fragment_bytes;
-        for fragment in [first, first + config.fragment_bytes] {
-            if preparer.ensure_fragment(fragment).is_err() {
-                self.state
-                    .lock()
-                    .live_file_preparation
-                    .live_file_prepare_failures += 1;
-                return;
-            }
+        let fragment = position - position % config.fragment_bytes;
+        if preparer.ensure_fragment(fragment).is_err() {
+            self.state
+                .lock()
+                .live_file_preparation
+                .live_file_prepare_failures += 1;
         }
     }
 
-    /// Prepare the next file and the fragments the next grants will expose.
+    /// Prepare the next file and the fragment the next grant will expose.
     /// Preparing a file implies its first lease fragment is materialized, so a
     /// grant that follows a completed preparation never pays the cold fill.
     pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
