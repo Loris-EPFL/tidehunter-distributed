@@ -503,9 +503,19 @@ fn leased_wait_clamp_bounds_one_call_and_counts_its_slices() {
         wake.take().is_some(),
         "the held completion did not signal the registered wake"
     );
+    let started = Instant::now();
+    assert!(
+        client.live_leased.worker_wake_registered
+            && !client
+                .live_config
+                .as_ref()
+                .is_some_and(|config| config.polled_writes),
+        "premise: the wait parks in the slice loop on the worker wake"
+    );
     client
         .wait_leased_flights(true)
         .expect("a wait without a completion is not an error");
+    let elapsed = started.elapsed();
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
         counts.leased_worker_waits, 1,
@@ -515,10 +525,21 @@ fn leased_wait_clamp_bounds_one_call_and_counts_its_slices() {
         counts.leased_worker_wait_timeouts, 1,
         "no completion or wake arrived, which is the timeout class"
     );
+    // The loop stops at the clamp window or at 20 slices, whichever comes
+    // first, so one call never spends more than 20 slices. A descheduled
+    // thread can find the 1 ms window already elapsed at loop entry; it then
+    // spends zero slices, which is the same bound, not a missing wait.
     assert!(
-        (1..=20).contains(&counts.leased_worker_wait_polls),
-        "one clamp window spends between one and twenty 50 us slices, spent {}",
+        counts.leased_worker_wait_polls <= super::LEASED_WAIT_POLLS,
+        "one clamp window spends at most {} 50 us slices, spent {}",
+        super::LEASED_WAIT_POLLS,
         counts.leased_worker_wait_polls
+    );
+    assert!(
+        counts.leased_worker_wait_polls > 0 || elapsed >= super::LEASED_WAIT_CLAMP,
+        "a wait spent no slice before its clamp window elapsed (polls {}, elapsed {elapsed:?}, clamp {:?})",
+        counts.leased_worker_wait_polls,
+        super::LEASED_WAIT_CLAMP
     );
     assert!(
         !client.live_leased.slots.is_empty(),

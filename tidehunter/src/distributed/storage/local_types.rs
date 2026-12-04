@@ -50,6 +50,10 @@ pub struct LocalDbError {
     /// Set only by [`LocalDbError::mark_exact_era_manifest`]: a typed marker, so a
     /// caller never classifies the refused manifest by its message prefix.
     exact_era_manifest: bool,
+    /// Set only by [`LocalDbError::durable_cut_failed`]: the owner stopped or
+    /// poisoned, so the cut can never cover the wait. Distinct from a timeout,
+    /// which is a retryable deferral.
+    cut_failed: bool,
 }
 
 impl LocalDbError {
@@ -64,6 +68,7 @@ impl LocalDbError {
             uncertain_version: None,
             copies_not_durable: false,
             exact_era_manifest: false,
+            cut_failed: false,
         }
     }
     pub(crate) fn kind(&self) -> io::ErrorKind {
@@ -116,6 +121,21 @@ impl LocalDbError {
         self.copies_not_durable
     }
 
+    /// The durable cut cannot cover the wait because an owner reported a
+    /// terminal failure (its writer is poisoned or its control workers
+    /// stopped). This is fail-stop, not the retryable timeout deferral.
+    pub(crate) fn durable_cut_failed(cause: impl fmt::Display) -> Self {
+        Self {
+            cut_failed: true,
+            ..Self::with_kind(io::ErrorKind::Other, format!("durable cut failed: {cause}"))
+        }
+    }
+
+    /// True for [`Self::durable_cut_failed`].
+    pub(crate) fn is_durable_cut_failed(&self) -> bool {
+        self.cut_failed
+    }
+
     pub(crate) fn unknown(version: BatchVersion, error: impl fmt::Display) -> Self {
         Self {
             message: format!("outcome requires recovery for {version:?}: {error}"),
@@ -123,6 +143,7 @@ impl LocalDbError {
             uncertain_version: Some(version),
             copies_not_durable: false,
             exact_era_manifest: false,
+            cut_failed: false,
         }
     }
 

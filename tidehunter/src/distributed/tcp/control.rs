@@ -143,6 +143,21 @@ pub(super) struct ControlWork {
     pub(super) progress: Option<super::progress_wait::CompletionNotify>,
 }
 
+/// Admission answer for one control request.
+// `Full` hands the caller's request back by value for a retry, as the earlier
+// `Result<(), ControlWork>` did. Boxing it would allocate on the backpressure
+// path, and the enum only lives on the stack between admission and the reply.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Submit {
+    /// Queued for the control workers.
+    Accepted,
+    /// The queue is full; the session retries this same request later.
+    Full(ControlWork),
+    /// The owner stopped (a failed persistence or shutdown) and its workers
+    /// have exited. The request can never run on this owner; it was dropped.
+    Stopped,
+}
+
 struct Queue {
     work: VecDeque<ControlWork>,
     // Includes the command executing off-lock, not just waiting commands.
@@ -201,6 +216,10 @@ struct Shared {
     /// see that a request took no flush instead of inferring it from a timing.
     #[cfg(test)]
     flush_barriers_sent: std::sync::atomic::AtomicU64,
+    /// Test-only: requests answered by the `Submit::Stopped` arm, so a test
+    /// can prove a read-lane pin release reached a stopped owner.
+    #[cfg(test)]
+    owner_failed_answers: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     grant_profiles: Mutex<(Vec<TestGrantProfile>, u64)>,
     #[cfg(test)]
@@ -535,6 +554,8 @@ impl ControlOwner {
             session_barrier_waits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             flush_barriers_sent: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            owner_failed_answers: std::sync::atomic::AtomicU64::new(0),
         });
         let flush_shared = shared.clone();
         let flush_thread = thread::Builder::new()
@@ -667,6 +688,19 @@ impl ControlOwner {
         self.shared.queue.lock().stopped
     }
 
+    /// Test-only: count a request the session answered through `Submit::Stopped`.
+    #[cfg(test)]
+    pub(super) fn note_owner_failed(&self) {
+        self.shared
+            .owner_failed_answers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn owner_failed_answers(&self) -> u64 {
+        self.shared.owner_failed_answers.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub(super) fn pending_requests_for_test(&self) -> usize {
         self.shared.queue.lock().requests
@@ -684,21 +718,24 @@ impl ControlOwner {
 
     /// Full admission returns ownership unchanged; the session retains its
     /// original deadline and credits and retries without blocking progress.
-    // Returning the owned request avoids a heap allocation on every retry.
-    #[allow(clippy::result_large_err)]
-    pub(super) fn try_submit(&self, work: ControlWork) -> Result<(), ControlWork> {
+    /// A stopped owner returns `Stopped` instead: its workers already exited
+    /// (a failed persistence or shutdown), so a retry could only wait out the
+    /// request deadline on a lane that will never answer.
+    pub(super) fn try_submit(&self, work: ControlWork) -> Submit {
         let mut queue = self.shared.queue.lock();
-        if queue.stopped
-            || queue.requests == MAX_COMMANDS
+        if queue.stopped {
+            return Submit::Stopped;
+        }
+        if queue.requests == MAX_COMMANDS
             || work.charge > MAX_COMMAND_BYTES.saturating_sub(queue.bytes)
         {
-            return Err(work);
+            return Submit::Full(work);
         }
         queue.requests += 1;
         queue.bytes += work.charge;
         queue.work.push_back(work);
         self.shared.ready.notify_one();
-        Ok(())
+        Submit::Accepted
     }
     /// Final process teardown: prevent new controls only after the session
     /// owner and all admitted work have quiesced.
