@@ -150,7 +150,9 @@ impl Waiter {
             if let Wake::Synced(_) = self.wake
                 && let Some(reason) = log.frontier().and_then(|frontier| frontier.failure())
             {
-                return Some(Err(TcpError::new(format!(
+                // A failed frontier is terminal for this owner incarnation:
+                // tag it so the durable cut fails closed instead of retrying.
+                return Some(Err(TcpError::owner_stopped(format!(
                     "durable progress sync failed: {reason}"
                 ))));
             }
@@ -301,7 +303,7 @@ fn run(receiver: &mpsc::Receiver<Command>) {
                 let _ = done.send(());
             }
             Some(Command::Stop) | None => {
-                fail_all(&mut waiters, "owner stopped durable progress polls");
+                fail_all_stopped(&mut waiters, "owner stopped durable progress polls");
                 return;
             }
         }
@@ -321,6 +323,14 @@ fn run(receiver: &mpsc::Receiver<Command>) {
 fn fail_all(waiters: &mut Vec<Waiter>, reason: &str) {
     for waiter in waiters.drain(..) {
         waiter.answer(Err(TcpError::new(reason)));
+    }
+}
+
+/// The owner stopped (shutdown or a failed persistence): every parked poll is
+/// terminal for this owner incarnation, not a retryable fence/seal.
+fn fail_all_stopped(waiters: &mut Vec<Waiter>, reason: &str) {
+    for waiter in waiters.drain(..) {
+        waiter.answer(Err(TcpError::owner_stopped(reason)));
     }
 }
 

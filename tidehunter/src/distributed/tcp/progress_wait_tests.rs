@@ -38,7 +38,10 @@ fn submit(
         completed: completed.clone(),
         progress: None,
     });
-    assert!(admitted.is_ok(), "control queue rejected request {id}");
+    assert!(
+        matches!(admitted, control::Submit::Accepted),
+        "control queue rejected request {id}"
+    );
 }
 
 fn receive(

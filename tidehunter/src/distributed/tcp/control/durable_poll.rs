@@ -56,8 +56,11 @@ pub(super) fn durable_progress_poll(
         ));
     };
     let wake = if sync {
-        log.self_adopt_live_extent().map_err(TcpError::component)?;
-        let live = log.persist_live_progress().map_err(TcpError::component)?;
+        log.self_adopt_live_extent()
+            .map_err(|error| owner_error(&log, error))?;
+        let live = log
+            .persist_live_progress()
+            .map_err(|error| owner_error(&log, error))?;
         if live {
             // Other parked polls of this log see the barrier's publication.
             shared.progress.advanced();
@@ -66,10 +69,15 @@ pub(super) fn durable_progress_poll(
         // Lag implies an append, which starts the frontier and fixes the tier anyway;
         // an idle log must not start a frontier here.
         let target = if !live && progress.appended_end > progress.synced_end {
-            shared
-                .frontier_for(&log)?
-                .request_sync()
-                .map_err(TcpError::component)?
+            shared.frontier_for(&log)?.request_sync().map_err(|error| {
+                // A failed frontier is terminal; a stopped one is a normal
+                // fence/seal/retire and must stay retryable.
+                if error == crate::distributed::durability::frontier::FrontierError::Failed {
+                    TcpError::owner_stopped(format!("durable progress sync failed: {error}"))
+                } else {
+                    TcpError::component(error)
+                }
+            })?
         } else {
             progress.synced_end
         };
@@ -87,4 +95,28 @@ pub(super) fn durable_progress_poll(
         wake,
         deadline,
     })
+}
+
+/// A fatally poisoned owner writer cannot recover in this epoch, and its
+/// frontier is failed: tag the poll error so the durable cut fails closed
+/// instead of retrying to the waiter's timeout. Every other storage error
+/// keeps its ordinary class.
+fn owner_error(
+    log: &crate::distributed::storage::PartitionLog,
+    error: crate::distributed::storage::StorageError,
+) -> TcpError {
+    // Only a fatal writer poison is terminal. `IncompleteLiveFrame` also
+    // surfaces as `Poisoned`, but it is a recoverable state: a retry adopts the
+    // suffix. `Unknown` is set together with `Fatal` by `persist_scope_with`.
+    let terminal = log.persist_failed()
+        && matches!(
+            &error,
+            crate::distributed::storage::StorageError::Poisoned
+                | crate::distributed::storage::StorageError::Unknown(_)
+        );
+    if terminal {
+        TcpError::owner_stopped(error.to_string())
+    } else {
+        TcpError::component(error)
+    }
 }
