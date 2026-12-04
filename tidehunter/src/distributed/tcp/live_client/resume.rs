@@ -15,18 +15,26 @@
 //!
 //! Bounds: one reconnect after the first break (`MAX_RESUME_ATTEMPTS`), at most
 //! three resumes without an adopted frame between them
-//! (`MAX_CONSECUTIVE_RESUMES`), and one budget of `2 x io_timeout_ms` capped by
-//! the coordinator lease's own deadline (D-W1-5). That budget bounds **every**
-//! step, not only the reconnect: each control exchange is capped by the budget
-//! that remains, each queue open derives its controller and namespace deadlines
-//! from it, and the lease and the budget are rechecked before the resume
-//! reports success. The episode retries once after a transient failure unless
-//! the deadline has already passed, which is the one doomed retry the connect
-//! pre-check would refuse before any I/O; the first attempt's error stays in
-//! the record, alone or joined to the retry's error. Nothing here creates a
-//! session or a thread: the reconnect reuses the authenticated route a read
-//! lane already rebuilds from, and a detached data queue goes to the database's
-//! one DMA reaper.
+//! (`MAX_CONSECUTIVE_RESUMES`), and one absolute ceiling of `2 x io_timeout_ms`
+//! (D-W1-5). The ceiling is the caller's promised bound, not a copy of the
+//! lease: every step computes `min(ceiling, lease.admitted_until()) - now` from
+//! the live lease stamp, so a renewal during the episode extends the window up
+//! to the ceiling while a real lapse still refuses the next step. That bound
+//! applies to **every** step, not only the reconnect: each control exchange is
+//! capped by the budget that remains, each queue open derives its controller
+//! and namespace deadlines from it, and the lease and the bound are rechecked
+//! before the resume reports success. The episode retries once after a
+//! transient failure unless the live bound is already spent, which is the one
+//! doomed retry the connect pre-check would refuse before any I/O; the first
+//! attempt's error stays in the record, alone or joined to the retry's error.
+//! A failed step is named in that record with the budget and the live lease
+//! remaining. Nothing here creates a session or a thread: the reconnect reuses
+//! the authenticated route a read lane already rebuilds from, and a detached
+//! data queue goes to the database's one DMA reaper.
+//!
+//! The session rebuild uses `SessionProbe`, which the reactor answers inline:
+//! the handshake reads no log and takes no owner-wide flush barrier, so a
+//! stalled owner storage path cannot fail the resume at its first step.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -53,6 +61,40 @@ const RESUME_IO_TIMEOUTS: u32 = 2;
 /// wait is short and the episode budget is the only retry bound.
 const CLOSE_REPROBE_FIRST: Duration = Duration::from_micros(200);
 const CLOSE_REPROBE_MAX: Duration = Duration::from_millis(10);
+
+/// The resume steps a failed attempt can name. The numbers match the order in
+/// [`Client::resume_once`] and the step counts the tests observe.
+#[derive(Clone, Copy)]
+enum ResumeStep {
+    Session = 1,
+    Probe = 3,
+    Data = 4,
+    Declare = 5,
+    Reopen = 6,
+    Bound = 7,
+}
+
+impl ResumeStep {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Probe => "probe",
+            Self::Data => "data",
+            Self::Declare => "declare",
+            Self::Reopen => "reopen",
+            Self::Bound => "bound",
+        }
+    }
+
+    fn index(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Bounded milliseconds of a duration for a diagnostic record.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Which side of the write path lost its transport. It decides one thing: a
 /// data-queue break detaches the queue and rewrites the retained suffix, while
@@ -153,8 +195,8 @@ impl Client {
         // can never suppress a later legitimate resume.
         self.live_leased.resume_failed = false;
         let now = Instant::now();
-        let deadline = match self.resume_budget(now) {
-            Ok(deadline) => deadline,
+        let ceiling = match self.resume_budget(now) {
+            Ok(ceiling) => ceiling,
             Err(error) => {
                 self.live_leased.resume_failed = true;
                 self.record_resume_refused();
@@ -193,7 +235,7 @@ impl Client {
             self.live_leased.lapse_at = None;
             self.live_leased.close_reprobes = 0;
         }
-        let result = self.resume_episode(kind, deadline);
+        let result = self.resume_episode(kind, ceiling);
         self.live_leased.resuming = false;
         match result {
             Ok(()) => {
@@ -224,9 +266,11 @@ impl Client {
         }
     }
 
-    /// The resume's budget: `now + 2 x io_timeout_ms`, capped by the
-    /// coordinator lease's deadline, which is the authority on the right to
-    /// write. A leaseless fixture uses the time bound alone.
+    /// The episode's absolute ceiling: `now + 2 x io_timeout_ms`. The
+    /// coordinator lease is not copied here: it is re-read by
+    /// [`Self::remaining_resume`] at every step, so a renewal during the
+    /// episode extends the window up to this ceiling and a real lapse still
+    /// refuses the next step.
     fn resume_budget(&self, now: Instant) -> Result<Instant, TcpError> {
         let config = self
             .live_config
@@ -240,20 +284,32 @@ impl Client {
                 .io_timeout_ms
                 .saturating_mul(u64::from(RESUME_IO_TIMEOUTS)),
         );
-        let own = now
+        let ceiling = now
             .checked_add(window)
             .ok_or_else(|| TcpError::new("live resume budget overflow"))?;
-        let deadline = self
-            .lease_validity
-            .as_ref()
-            .map_or(own, |validity| own.min(validity.admitted_until()));
-        if deadline <= now {
+        if ceiling <= now {
             return Err(TcpError::with_kind(
                 io::ErrorKind::TimedOut,
                 "live write resume budget expired",
             ));
         }
-        Ok(deadline)
+        Ok(ceiling)
+    }
+
+    /// The earlier of the episode's ceiling and the coordinator lease's live
+    /// deadline. The lease load is the authority on the right to write; the
+    /// ceiling is the bound the caller was promised.
+    fn resume_bound(&self, ceiling: Instant) -> Instant {
+        self.lease_validity
+            .as_ref()
+            .map_or(ceiling, |validity| ceiling.min(validity.admitted_until()))
+    }
+
+    /// The remaining bound without rechecking the lease, for reporting and for
+    /// the one retry-skip decision that must not replace the first cause.
+    fn resume_remaining_budget(&self, ceiling: Instant) -> Duration {
+        self.resume_bound(ceiling)
+            .saturating_duration_since(Instant::now())
     }
 
     /// One resume, retried once when its own reconnect or rewrite fails
@@ -261,13 +317,14 @@ impl Client {
     ///
     /// The first attempt's error is never dropped. When the retry ran, the
     /// episode reports both when they differ; when both attempts met the same
-    /// message, one copy already names both. When the deadline is already spent,
-    /// the retry is skipped: it could only be refused by the connect pre-check
-    /// before any I/O, and that refusal would hide the first cause.
+    /// message, one copy already names both. When the live budget is already
+    /// spent, the retry is skipped: it could only be refused by the connect
+    /// pre-check before any I/O, and that refusal would hide the first cause.
+    /// `ceiling` is the absolute episode bound; each step re-reads the lease.
     pub(super) fn resume_episode(
         &mut self,
         kind: BreakKind,
-        deadline: Instant,
+        ceiling: Instant,
     ) -> Result<(), TcpError> {
         let mut attempt = 1;
         let mut first_error: Option<TcpError> = None;
@@ -282,7 +339,7 @@ impl Client {
                 self.live_leased.resume_attempt = attempt - 1;
                 self.live_leased.resume_steps = 0;
             }
-            let result = self.resume_once(kind, deadline);
+            let result = self.resume_once(kind, ceiling);
             #[cfg(test)]
             self.live_leased
                 .attempt_steps
@@ -293,7 +350,7 @@ impl Client {
                     Some(first) => {
                         // The second attempt's failure must not hide the first.
                         if first.to_string() == error.to_string() {
-                            return Err(error);
+                            return Err(self.episode_error(error, ceiling));
                         }
                         // A terminal verdict from the retry must not be labelled
                         // with the retryable class of the first attempt.
@@ -302,40 +359,45 @@ impl Client {
                         } else {
                             error.kind()
                         };
-                        return Err(TcpError::with_kind(
-                            kind,
-                            format!("attempt 1: {first}; attempt 2: {error}"),
+                        return Err(self.episode_error(
+                            TcpError::with_kind(
+                                kind,
+                                format!("attempt 1: {first}; attempt 2: {error}"),
+                            ),
+                            ceiling,
                         ));
                     }
                     None if attempt < MAX_RESUME_ATTEMPTS && is_transient_break(&error) => {
                         // A retry with no budget left is the one doomed case:
                         // the session setup pre-check refuses it before any
                         // I/O and replaces this cause with that refusal. The
-                        // lease's deadline stays the authority; this check
-                        // never extends it.
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(TcpError::with_kind(
-                                error.kind(),
-                                format!("attempt 1: {error}; attempt 2 skipped: budget spent"),
+                        // live lease and the ceiling stay the authority; this
+                        // check never extends either.
+                        if self.resume_remaining_budget(ceiling).is_zero() {
+                            return Err(self.episode_error(
+                                TcpError::with_kind(
+                                    error.kind(),
+                                    format!("attempt 1: {error}; attempt 2 skipped: budget spent"),
+                                ),
+                                ceiling,
                             ));
                         }
                         attempt += 1;
                         first_error = Some(error);
                     }
-                    None => return Err(error),
+                    None => return Err(self.episode_error(error, ceiling)),
                 },
             }
         }
     }
 
-    fn resume_once(&mut self, kind: BreakKind, deadline: Instant) -> Result<(), TcpError> {
-        // Steps 1-2: a fresh control session on the same authenticated route,
-        // then the decision checks.
-        self.rebuild_session(deadline)?;
+    fn resume_once(&mut self, kind: BreakKind, ceiling: Instant) -> Result<(), TcpError> {
+        // Step 1: a fresh control session on the same authenticated route.
+        let rebuilt = self.rebuild_session(ceiling);
+        self.resume_step(ResumeStep::Session, rebuilt)?;
         #[cfg(test)]
         self.after_resume_step();
-        // Step 3: only the state the old session owned is reset. The flight
+        // Step 2: only the state the old session owned is reset. The flight
         // deque, the receipts and the leased replies belong to the worker.
         // Remember a dropped prelease before clearing it: a close needs the
         // successor grant the owner may already have reserved.
@@ -350,16 +412,89 @@ impl Client {
         self.live_leased.pending_intent = None;
         #[cfg(test)]
         self.after_resume_step();
-        if dropped_prelease {
-            self.reharvest_dropped_prelease(deadline)?;
-        }
-        // Step 4: the owner is the oracle for each extent's real frontier. The
+        // Step 3: the owner is the oracle for each extent's real frontier. The
         // probe declares `through = adopted.end`, which is always at or below
         // the owner's frontier, so the owner answers from memory without a scan.
-        self.probe_leased_extents(deadline)?;
+        if dropped_prelease {
+            let reharvest = self.reharvest_dropped_prelease(ceiling);
+            self.resume_step(ResumeStep::Probe, reharvest)?;
+        }
+        let probe = self.probe_leased_extents(ceiling);
+        self.resume_step(ResumeStep::Probe, probe)?;
         #[cfg(test)]
         self.after_resume_step();
-        // Step 5: rebuild the data path, or keep a live queue as it is.
+        // Step 4: rebuild the data path, or keep a live queue as it is.
+        let data = self.resume_data_step(kind, ceiling);
+        self.resume_step(ResumeStep::Data, data)?;
+        #[cfg(test)]
+        self.after_resume_step();
+        // Step 5: declare what the owner can now prove, and settle the flights
+        // it covers. Nothing is popped and nothing is reordered.
+        #[cfg(test)]
+        if let Some((entered, release)) = self.live_leased.declaration_gate.take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        let declaration = self.declare_resumed_adoption(kind == BreakKind::Data, ceiling);
+        self.resume_step(ResumeStep::Declare, declaration)?;
+        #[cfg(test)]
+        self.after_resume_step();
+        // Step 6: a detached queue left the settled flights without a device to
+        // report on. Reopen one so their release, and the covering flush the
+        // synchronous tier needs, run on a live namespace.
+        if kind == BreakKind::Data {
+            let reopened = self.reopen_detached_queue(ceiling);
+            self.resume_step(ResumeStep::Reopen, reopened)?;
+        }
+        #[cfg(test)]
+        self.after_resume_step();
+        // Step 7: the lease is the authority on the right to write, and the
+        // budget is the bound the caller was promised: neither may have lapsed
+        // while the last exchange ran.
+        let bounded = self.remaining_resume(ceiling).map(|_| ());
+        self.resume_step(ResumeStep::Bound, bounded)?;
+        #[cfg(test)]
+        self.after_resume_step();
+        Ok(())
+    }
+
+    /// Name the step a failed attempt was in and count it by step. The suffix
+    /// is stable, so two attempts that fail in the same step with the same
+    /// cause still dedup into one message.
+    fn resume_step<T>(&self, step: ResumeStep, result: Result<T, TcpError>) -> Result<T, TcpError> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if let Some(counters) = &self.live_counters {
+                    counters.record_resume_failed_step(step.index());
+                }
+                Err(TcpError::with_kind(
+                    error.kind(),
+                    format!("{error}; resume step {}", step.name()),
+                ))
+            }
+        }
+    }
+
+    /// The episode numbers a resume failure reports once, on the error that
+    /// leaves [`Self::resume_episode`]: the budget and the live lease remaining
+    /// at that moment. They are not part of a per-step message, so the same
+    /// failure in two attempts still has one stable text.
+    fn episode_error(&self, error: TcpError, ceiling: Instant) -> TcpError {
+        let now = Instant::now();
+        let budget_ms = millis(ceiling.saturating_duration_since(now));
+        let lease_remaining_ms = self.lease_validity.as_ref().map_or(0, |validity| {
+            millis(validity.admitted_until().saturating_duration_since(now))
+        });
+        TcpError::with_kind(
+            error.kind(),
+            format!("{error}; budget_ms {budget_ms} lease_remaining_ms {lease_remaining_ms}"),
+        )
+    }
+
+    /// The data step: rebuild the dead queue and rewrite the retained suffix,
+    /// or keep a live queue and give its outstanding work one more window.
+    fn resume_data_step(&mut self, kind: BreakKind, ceiling: Instant) -> Result<(), TcpError> {
         match kind {
             BreakKind::Data => {
                 self.detach_live_queue()?;
@@ -369,46 +504,23 @@ impl Client {
                 // A cached lease and its namespace are the ones that just
                 // failed. Evict them before any open, so the rewrite reconnects
                 // through the registry instead of reusing the dead controller.
-                self.evict_lost_controllers(deadline)?;
-                let frames = self.rewrite_retained(deadline)?;
+                self.evict_lost_controllers(ceiling)?;
+                let frames = self.rewrite_retained(ceiling)?;
                 // Packed frames appended after the last flush have no retained
                 // entry yet; the open page buffer is their only copy.
-                self.rewrite_unflushed_packed(deadline)?;
+                self.rewrite_unflushed_packed(ceiling)?;
                 if let Some(counters) = &self.live_counters
                     && frames != 0
                 {
                     counters.record_resume_rewrite(frames);
                 }
+                Ok(())
             }
-            BreakKind::Session => self.retime_leased_work(),
+            BreakKind::Session => {
+                self.retime_leased_work();
+                Ok(())
+            }
         }
-        #[cfg(test)]
-        self.after_resume_step();
-        // Step 6: declare what the owner can now prove, and settle the flights
-        // it covers. Nothing is popped and nothing is reordered.
-        #[cfg(test)]
-        if let Some((entered, release)) = self.live_leased.declaration_gate.take() {
-            let _ = entered.send(());
-            let _ = release.recv();
-        }
-        self.declare_resumed_adoption(kind == BreakKind::Data, deadline)?;
-        #[cfg(test)]
-        self.after_resume_step();
-        // Step 7: a detached queue left the settled flights without a device to
-        // report on. Reopen one so their release, and the covering flush the
-        // synchronous tier needs, run on a live namespace.
-        if kind == BreakKind::Data {
-            self.reopen_detached_queue(deadline)?;
-        }
-        #[cfg(test)]
-        self.after_resume_step();
-        // The lease is the authority on the right to write, and the budget is
-        // the bound the caller was promised: neither may have lapsed while the
-        // last exchange ran.
-        self.remaining_resume(deadline)?;
-        #[cfg(test)]
-        self.after_resume_step();
-        Ok(())
     }
 
     /// Count one completed resume step and let a test lapse the coordinator
@@ -432,11 +544,16 @@ impl Client {
     /// The budget left for the next resume step, after rechecking the right to
     /// write. A lapsed lease and a spent budget both refuse the step, so no
     /// exchange, queue open or rewrite starts past the episode's bound.
-    pub(super) fn remaining_resume(&self, deadline: Instant) -> Result<Duration, TcpError> {
+    ///
+    /// `ceiling` is the episode's absolute bound. The lease stamp is read here,
+    /// at the step that spends it, not copied when the episode began: a renewal
+    /// during the episode extends the window up to `ceiling`, while a real
+    /// lapse still refuses the step.
+    pub(super) fn remaining_resume(&self, ceiling: Instant) -> Result<Duration, TcpError> {
         if let Some(validity) = &self.lease_validity {
             validity.ensure_writable(self.expected.partition)?;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = self.resume_remaining_budget(ceiling);
         if remaining.is_zero() {
             return Err(TcpError::with_kind(
                 io::ErrorKind::TimedOut,
@@ -490,9 +607,17 @@ impl Client {
 
     /// Replace only the transport session, so every live field of this client
     /// (the writer state, the flights, the pools and the counters) survives.
-    fn rebuild_session(&mut self, deadline: Instant) -> Result<(), TcpError> {
+    ///
+    /// The handshake is a `SessionProbe`, answered inline by the reactor: a
+    /// stalled owner storage path cannot delay it through the control queue or
+    /// the owner-wide flush barrier. The connect is capped by the earlier of
+    /// `ceiling` and the live lease deadline; the lease's `ensure_writable`
+    /// checks stay at the steps that owned them, so a lapse is still reported
+    /// at the same step as before this change.
+    fn rebuild_session(&mut self, ceiling: Instant) -> Result<(), TcpError> {
+        let deadline = self.resume_bound(ceiling);
         let route = self.route.clone();
-        let mut fresh = super::super::connect_shared::connect(
+        let mut fresh = super::super::connect_shared::connect_probe(
             &route.endpoint,
             &route.tls,
             route.config.clone(),
@@ -737,12 +862,13 @@ impl Client {
     /// any open, under the worker's own client borrow. The pool takes its
     /// existing state lock; this adds no lock and touches no per-frame path. A
     /// failed teardown fails the resume, and the writer fail-stops.
-    fn evict_lost_controllers(&mut self, deadline: Instant) -> Result<(), TcpError> {
+    fn evict_lost_controllers(&mut self, ceiling: Instant) -> Result<(), TcpError> {
         let Some(pool) = self.live_pool.clone() else {
             return Ok(());
         };
-        // The teardown gets its own connect window, capped by the episode so it
-        // never outlives the budget the resume promised.
+        // The teardown gets its own connect window, capped by the live bound so
+        // it never outlives the budget the resume promised.
+        let deadline = self.resume_bound(ceiling);
         let teardown = super::super::controller_teardown_deadline(
             self.live_config
                 .as_ref()
@@ -802,10 +928,11 @@ impl Client {
         result.map(|()| rewritten)
     }
 
-    fn rewrite_frame(&mut self, frame: &RetainedFrame, deadline: Instant) -> Result<(), TcpError> {
-        // One frame is one round trip: the episode budget bounds the sequence,
-        // so a long rewrite never outlives the lease it started under.
-        self.remaining_resume(deadline)?;
+    fn rewrite_frame(&mut self, frame: &RetainedFrame, ceiling: Instant) -> Result<(), TcpError> {
+        // One frame is one round trip: the live bound bounds the sequence, so a
+        // long rewrite never outlives the lease it started under.
+        self.remaining_resume(ceiling)?;
+        let deadline = self.resume_bound(ceiling);
         let Some(extent) = self.retained_extent(frame.token) else {
             return Err(TcpError::new(
                 "live resume retained a frame of an extent that is no longer open",

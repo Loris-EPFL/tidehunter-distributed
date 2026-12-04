@@ -89,6 +89,23 @@ impl LeaseValidity {
         stamp
     }
 
+    /// Re-arm this stamp as a grant measured from now, for a test that renews
+    /// mid-episode. The deadline keeps the real margin (`DEADLINE_MARGIN`), and
+    /// the stamp stays non-terminal, so a later `lapse_for_test` still refuses
+    /// the next check. `Duration::ZERO` acts as an expired stamp.
+    #[cfg(test)]
+    pub(crate) fn renew_for_test(&self, granted: Duration) {
+        // `valid_until_ns` is measured from `base`, not from now: add the time
+        // already elapsed, as `store_grant` does, so the grant starts here.
+        self.valid_until_ns.store(
+            nanos(self.base.elapsed())
+                .saturating_add(nanos(granted))
+                .saturating_sub(nanos(DEADLINE_MARGIN)),
+            Ordering::Release,
+        );
+        self.state.store(VALID, Ordering::Release);
+    }
+
     /// Lapse this owner's lease from a test and keep it lapsed.
     ///
     /// A resume step runs on the worker thread while the renewer of the same

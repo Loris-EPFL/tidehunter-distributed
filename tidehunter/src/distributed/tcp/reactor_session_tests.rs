@@ -57,6 +57,14 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
             .contains("connection requires replacement"),
         "a session the owner closed must not be reused"
     );
+    let mut diagnostics = server.client();
+    let stats = diagnostics
+        .partition_stats()
+        .expect("the owner serves diagnostics after a deadline close");
+    assert_eq!(
+        stats.control.deadline_closes[18], 1,
+        "the close is counted once under the checkpoint-position kind"
+    );
 }
 
 #[test]
@@ -467,4 +475,30 @@ fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
     controls.clear();
     merge_adoption_lane(&mut controls, &mut adoptions);
     assert!(controls.is_empty(), "an empty lane queues no work");
+}
+
+/// The highest request kind code (the probe's) still has a deadline-close slot,
+/// so a future variant cannot index the array out of bounds.
+#[test]
+fn deadline_close_slots_cover_every_request_kind() {
+    for code in super::reply::REQUEST_KIND_CODES {
+        assert!(
+            usize::try_from(*code)
+                .is_ok_and(|kind| kind < super::super::control::DEADLINE_CLOSE_KINDS),
+            "request kind {code} has no deadline-close slot"
+        );
+    }
+    let mut unique = super::reply::REQUEST_KIND_CODES.to_vec();
+    let all = unique.len();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), all, "request kind codes are never reused");
+    let probe = super::reply::request_kind_code(&Request::SessionProbe {
+        protocol: PROTOCOL,
+        database: None,
+    });
+    assert!(
+        super::reply::REQUEST_KIND_CODES.contains(&probe),
+        "the probe code {probe} is in the table"
+    );
 }

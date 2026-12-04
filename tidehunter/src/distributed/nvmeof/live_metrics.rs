@@ -330,6 +330,15 @@ counter_fields!(
     resume_rewrites,
     resume_frames,
     resume_refused,
+    /// Refused or failed resume attempts by the step that observed the cause:
+    /// session rebuild, extent probe, data rewrite, declaration, queue reopen,
+    /// and the final bound check. The infallible retain reset has no slot.
+    resume_failed_step_session,
+    resume_failed_step_probe,
+    resume_failed_step_data,
+    resume_failed_step_declare,
+    resume_failed_step_reopen,
+    resume_failed_step_bound,
     // The publication actor: hand-off to watermark lag, its busy time, its
     // inbox depth peak, and the caller's floor wait. These replace the publisher
     // mutex wait/hold split, which named a lock that no longer exists.
@@ -640,6 +649,21 @@ impl LiveNvmeCounters {
     pub(crate) fn record_resume_refused(&self) {
         // Relaxed: evidence only, not a failure publication.
         self.resume_refused.fetch_add(1, Ordering::Relaxed);
+    }
+    /// One resume attempt that failed in `step` (1-based, in resume order;
+    /// step 2, the retain reset, is infallible and has no slot).
+    pub(crate) fn record_resume_failed_step(&self, step: u8) {
+        let counter = match step {
+            1 => &self.resume_failed_step_session,
+            3 => &self.resume_failed_step_probe,
+            4 => &self.resume_failed_step_data,
+            5 => &self.resume_failed_step_declare,
+            6 => &self.resume_failed_step_reopen,
+            7 => &self.resume_failed_step_bound,
+            _ => return,
+        };
+        // Relaxed: evidence only, not a failure publication.
+        counter.fetch_add(1, Ordering::Relaxed);
     }
     pub(crate) fn record_extent_prelease(&self) {
         // Relaxed: grant evidence, not publication of the writer state.

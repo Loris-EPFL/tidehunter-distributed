@@ -19,7 +19,8 @@
 //! 40 and 41 retired (the removed RAM probe), 42 and 43 retired (the removed
 //! live export pins), 44 durable_progress, 45 partition_stats,
 //! 46 inventory_page, 47 check_trim_generation, 48 trim_generation.
-//! 49 file_inventory_page, 50 relocation_page.
+//! 49 file_inventory_page, 50 relocation_page, 51 provision_database,
+//! 52 drop_database, 53 renew_coordinator_lease, 54 session_probe.
 //! Control `a` is the envelope id.
 
 use parking_lot::Mutex;
