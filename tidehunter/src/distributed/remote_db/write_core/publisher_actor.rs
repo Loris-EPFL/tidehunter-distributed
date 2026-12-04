@@ -1,19 +1,28 @@
-//! The publication actor: one thread, one writer of [`PublisherState`].
+//! Publication: one writer of [`PublisherState`] at a time, normally the actor.
 //!
 //! Publication is a total order over one global sequence space: the contiguous
 //! prefix, the retry window's eviction order, the dependency map and the
 //! checkpoint target all advance together. That is a state machine with one
-//! writer, so the state is *moved into* this thread instead of being shared
-//! behind a mutex. Callers observe the result through
+//! writer, so the state sits behind a publication lock that only the actor and
+//! an owner's inline fast path take. Callers observe the result through
 //! [`PublishedFloor`](super::floor::PublishedFloor); cold paths (checkpoint
 //! capture, relocation freeze, trim, callback starts, the published frontier,
 //! metadata bytes, failure and stop) send a control request.
+//!
+//! Inline fast path: the owner worker that harvests a frame runs the same pass
+//! itself when it can do so without reordering publication — no receipt is
+//! queued and the publication lock is free (`PublisherHandle::try_inline`).
+//! Otherwise it hands the frame to the actor exactly as before. Both paths run
+//! the one pass implementation, so the order a caller can observe is the order
+//! of the publication lock: a queued receipt is always drained and published
+//! before an inline attempt that saw it, and the actor never drains a message
+//! without holding the lock.
 //!
 //! Channels and their bounds (owner: this module):
 //!
 //! | channel | producer → consumer | capacity | full policy |
 //! |---|---|---|---|
-//! | `receipts[owner]` | that owner's worker → actor | `RECEIPT_INBOX` messages, one per caller group of a harvested frame | applied before the seal: the worker reserves a slot per message from the owner's [`PublicationBudget`] and the actor returns the slot when it consumes the message, so the inbox fills only from frames that were already submitted, and a reserved hand-off is never refused |
+//! | `receipts[owner]` | that owner's worker → actor | `RECEIPT_INBOX` messages, one per caller group of a harvested frame | applied before the seal: the worker reserves a slot per message from the owner's [`PublicationBudget`] and the receiving side returns the slot (the actor when it consumes the message, the worker after an inline pass that enqueued nothing), so the inbox fills only from frames that were already submitted, and a reserved hand-off is never refused |
 //! | `control` | cold callers and worker wakes → actor | `CONTROL_CAPACITY` | the caller waits with its deadline (`send_control`); `Wake` is coalescing, so a full inbox already guarantees a wake |
 //!
 //! Shutdown: `ControlMsg::Stop` drains both inboxes, publishes what is still
@@ -45,6 +54,7 @@ use super::range::{Deferred, RangeGate, overflow_error};
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -173,14 +183,30 @@ pub(crate) enum Offered {
     Discarded,
 }
 
-/// Shared between the owner (`WriteCore`) and the actor thread.
+/// Shared between the owner (`WriteCore`), the owner workers and the actor
+/// thread.
+///
+/// Lock order at the types: an owner worker may hold its `Client` mutex (and
+/// the owner queue/flight bookkeeping it covers) before it takes `state`, so
+/// `Client → PublisherState` is the one order the inline fast path uses. No
+/// holder of `state` may take a `Client` mutex or an owner-queue/flight lock:
+/// the actor takes only slot-key shards, admission and index locks (all leaf
+/// relative to this one), and it wakes a worker through a channel `try_send`
+/// plus `unpark`, never through the worker's `Client`.
 pub(in crate::distributed::remote_db) struct PublisherShared {
     pub(super) floor: Arc<PublishedFloor>,
     pub(super) range: Arc<RangeGate>,
     /// Per-owner receipt-inbox capacity. The owner worker takes a token per
     /// message it will hand over before it seals a frame; the actor returns
-    /// one token as it consumes a message (this module, `drain_receipts`).
+    /// one token as it consumes a message (this module, `drain_receipts`), and
+    /// the inline path returns it after its pass (it consumes no message).
     pub(super) budgets: Vec<Arc<PublicationBudget>>,
+    /// The one publication state. The actor and an owner worker's inline fast
+    /// path write it; the lock makes one publication pass at a time, which is
+    /// the actor design's single-writer rule. The actor holds it across
+    /// `drain_receipts` and its pass, so a drained message is never in flight
+    /// while a worker can take the lock and publish a later frame.
+    state: Mutex<PublisherState>,
     /// Receipt messages queued but not yet consumed by a pass (gauge).
     queue_depth: AtomicUsize,
     /// `PublisherState.recent` resident bytes, published so the metadata
@@ -200,9 +226,22 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// may install outcomes locally only after observing this: a request
     /// timeout is not evidence that the publisher is gone.
     exited: AtomicBool,
+    /// Frames the inline fast path published (test observation).
+    #[cfg(test)]
+    inline_installs: AtomicU64,
+    /// Frames accepted into the actor inbox, the fallback path (test
+    /// observation).
+    #[cfg(test)]
+    actor_offers: AtomicU64,
+    /// A test parked the actor: inline publication must not bypass the park.
+    #[cfg(test)]
+    paused: AtomicBool,
     /// Frames the actor published since open (test observation).
     #[cfg(test)]
     published: AtomicU64,
+    /// Sequences in the order the passes inserted them (test observation).
+    #[cfg(test)]
+    order: Mutex<Vec<u64>>,
     /// Receipt messages a full inbox returned to their producer (test
     /// observation).
     #[cfg(test)]
@@ -219,8 +258,36 @@ impl PublisherShared {
     }
 
     #[cfg(test)]
+    pub(super) fn inline_installs(&self) -> u64 {
+        self.inline_installs.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn actor_offers(&self) -> u64 {
+        self.actor_offers.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(super) fn published(&self) -> u64 {
         self.published.load(Ordering::Relaxed)
+    }
+
+    /// True when the actor is not inside a publication pass and its inbox is
+    /// empty: the next frame takes the inline path. Test observation only; a
+    /// production decision rechecks both under the lock.
+    #[cfg(test)]
+    pub(super) fn publication_lock_free(&self) -> bool {
+        let Some(state) = self.state.try_lock() else {
+            return false;
+        };
+        let free = self.queue_depth() == 0;
+        drop(state);
+        free
+    }
+
+    #[cfg(test)]
+    pub(super) fn publication_order(&self) -> Vec<u64> {
+        self.order.lock().clone()
     }
 
     #[cfg(test)]
@@ -244,15 +311,17 @@ impl Drop for ExitGuard {
     }
 }
 
-/// The channels the actor thread takes at spawn.
+/// The channels the actor thread takes at spawn. The publication state itself
+/// is already in [`PublisherShared`]: an owner worker may publish inline
+/// before the actor thread starts.
 struct PendingActor {
     receivers: Vec<mpsc::Receiver<ReceiptMsg>>,
     inbox: mpsc::Receiver<ControlMsg>,
-    state: PublisherState,
 }
 
-/// The owner's side of the actor. Every method is cold-path: the put path
-/// reads the floor and hands receipts over with one `try_send`.
+/// The owner's side of the actor. The put path reads the floor and either runs
+/// the pass inline (`try_inline`) or hands receipts over with one `try_send`;
+/// the remaining methods are cold-path control or observation.
 pub(in crate::distributed::remote_db) struct PublisherHandle {
     receipts: Vec<mpsc::SyncSender<ReceiptMsg>>,
     control: mpsc::SyncSender<ControlMsg>,
@@ -271,9 +340,9 @@ pub(in crate::distributed::remote_db) struct PublisherHandle {
 }
 
 impl PublisherHandle {
-    /// Creates the channels and the shared floor; the thread starts in
-    /// [`Self::spawn`], which needs the finished `Arc<WriteCore>` for its weak
-    /// reference.
+    /// Creates the channels and the shared floor, and moves the recovered
+    /// state into the publication lock; the thread starts in [`Self::spawn`],
+    /// which needs the finished `Arc<WriteCore>` for its weak reference.
     pub(in crate::distributed::remote_db) fn new(
         owners: usize,
         timeout: Duration,
@@ -294,27 +363,33 @@ impl PublisherHandle {
         let budgets = (0..owners)
             .map(|_| PublicationBudget::new(RECEIPT_INBOX))
             .collect();
+        let resident_bytes = state.recent.resident_bytes();
         let shared = Arc::new(PublisherShared {
             floor,
             range,
             budgets,
+            state: Mutex::new(state),
             queue_depth: AtomicUsize::new(0),
-            resident_bytes: AtomicUsize::new(state.recent.resident_bytes()),
+            resident_bytes: AtomicUsize::new(resident_bytes),
             counters,
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             #[cfg(test)]
+            inline_installs: AtomicU64::new(0),
+            #[cfg(test)]
+            actor_offers: AtomicU64::new(0),
+            #[cfg(test)]
+            paused: AtomicBool::new(false),
+            #[cfg(test)]
             published: AtomicU64::new(0),
+            #[cfg(test)]
+            order: Mutex::new(Vec::new()),
             #[cfg(test)]
             retained: AtomicU64::new(0),
         });
         // The actors' receivers and inbox are moved into the thread by `spawn`.
-        let pending = PendingActor {
-            receivers,
-            inbox,
-            state,
-        };
+        let pending = PendingActor { receivers, inbox };
         Self {
             receipts: senders,
             control,
@@ -343,7 +418,6 @@ impl PublisherHandle {
             return Err(LocalDbError::new("publication actor already started"));
         };
         let actor = PublisherActor {
-            state: pending.state,
             core: Arc::downgrade(core),
             shared: Arc::clone(&self.shared),
         };
@@ -417,6 +491,10 @@ impl PublisherHandle {
         }
         match sender.try_send(message) {
             Ok(()) => {
+                // Counted only once the message is in the inbox: a test that
+                // waits for the count also waits for the enqueue.
+                #[cfg(test)]
+                self.shared.actor_offers.fetch_add(1, Ordering::Release);
                 // Enqueue, then wake: a token enqueued after the actor's drain
                 // is seen by its next blocking receive.
                 self.wake();
@@ -432,6 +510,115 @@ impl PublisherHandle {
                 self.shared.queue_depth.fetch_sub(1, Ordering::Relaxed);
                 Offered::Discarded
             }
+        }
+    }
+
+    /// Publishes one frame on the calling owner worker when that cannot
+    /// reorder publication, or returns the receipts for [`Self::offer`].
+    ///
+    /// The pass is the actor's own pass, run under the publication lock. It is
+    /// taken only when no receipt is queued (`queue_depth == 0`, rechecked
+    /// under the lock), the actor is not draining (it drains under the same
+    /// lock), and the frame's first sequence is exactly the publication
+    /// frontier: then this frame is the next generation in order, so the pass
+    /// cannot overtake an earlier admitted frame that has not reached its
+    /// receipt yet. A frame above a hole goes to the actor, which publishes it
+    /// beyond the frontier exactly as before. The frame's reserved inbox slot
+    /// is returned here because no message is enqueued; on the fallback the
+    /// actor returns it when it consumes the message, so the slot is returned
+    /// exactly once on every path.
+    ///
+    /// Lock order: the caller holds its `Client` mutex, then takes
+    /// `PublisherState`; see [`PublisherShared`].
+    pub(in crate::distributed::remote_db) fn try_inline(
+        &self,
+        core: &WriteCore,
+        owner: u32,
+        receipts: Vec<(u64, DurableBatch)>,
+    ) -> Result<Offered, Vec<(u64, DurableBatch)>> {
+        if receipts.is_empty()
+            || self.stopped()
+            || self.exited()
+            || self.shared.fail_requested.load(Ordering::Acquire)
+        {
+            return Err(receipts);
+        }
+        // A parked actor is a test state: the fast path must not bypass it. The
+        // hook is taken and `paused` is stored under the same `test_hooks`
+        // lock, so a worker that sees no hook also sees the park.
+        #[cfg(test)]
+        {
+            let parked = {
+                let hooks = core.test_hooks.lock();
+                hooks.actor_pause.is_some() || self.shared.paused.load(Ordering::Acquire)
+            };
+            if parked {
+                return Err(receipts);
+            }
+        }
+        if self.shared.queue_depth() != 0 {
+            return Err(receipts);
+        }
+        #[cfg(test)]
+        self.inline_pause(core);
+        let Some(mut state) = self.shared.state.try_lock() else {
+            return Err(receipts);
+        };
+        // A receipt enqueued between the check and the lock is published first:
+        // this frame falls back behind it. A frame whose first sequence is not
+        // the frontier is above an unresolved or unreceived earlier frame; the
+        // actor publishes it beyond the frontier, so the inline path must not
+        // move it ahead.
+        let frontier = state.published_next;
+        if self.shared.queue_depth() != 0
+            || self.stopped()
+            || self.exited()
+            || self.shared.fail_requested.load(Ordering::Acquire)
+            || receipts
+                .first()
+                .is_none_or(|(sequence, _)| *sequence != frontier)
+        {
+            return Err(receipts);
+        }
+        let message = ReceiptMsg {
+            owner,
+            receipts,
+            handed: Instant::now(),
+        };
+        let mut burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = SmallVec::new();
+        burst.push(message);
+        let installed =
+            run_publication(&self.shared, core, &mut state, burst, SmallVec::new(), true);
+        self.release_receipt_slot(owner);
+        #[cfg(test)]
+        self.shared.inline_installs.fetch_add(1, Ordering::Release);
+        Ok(if installed {
+            Offered::Accepted
+        } else {
+            // The pass already ran the fail-stop sequence (same as the actor's):
+            // every caller outcome is installed as unknown.
+            Offered::Discarded
+        })
+    }
+
+    /// Test rendezvous between the first depth check and the publication
+    /// `try_lock`: a test enqueues a receipt in this window and asserts the
+    /// worker falls back instead of publishing past it.
+    #[cfg(test)]
+    fn inline_pause(&self, core: &WriteCore) {
+        let pause = core.test_hooks.lock().before_inline_lock.take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.try_send(());
+            let _ = resume.recv();
+        }
+    }
+
+    /// Returns one reserved receipt-message slot the inline path did not use.
+    fn release_receipt_slot(&self, owner: u32) {
+        if let Some(index) = self.partition_indexes.get(&owner)
+            && let Some(budget) = self.shared.budgets.get(*index)
+        {
+            budget.release();
         }
     }
 
@@ -614,7 +801,6 @@ impl PublicationWork {
 }
 
 struct PublisherActor {
-    state: PublisherState,
     /// The database the actor publishes into. Weak, so the actor never keeps its
     /// own owner alive: an owner that drops stops and joins this thread.
     core: Weak<WriteCore>,
@@ -625,17 +811,14 @@ impl PublisherActor {
     /// The service loop. Every wait is either the blocking receive of the
     /// control channel (a coalescing wake) or bounded by the configured
     /// timeout.
-    fn run(
-        mut self,
-        receipts: Vec<mpsc::Receiver<ReceiptMsg>>,
-        control: mpsc::Receiver<ControlMsg>,
-    ) {
+    fn run(self, receipts: Vec<mpsc::Receiver<ReceiptMsg>>, control: mpsc::Receiver<ControlMsg>) {
         // Every way out of this function, panic included, confirms the exit.
         let _exit = ExitGuard(Arc::clone(&self.shared));
         loop {
             if self.shared.shut.load(Ordering::Acquire) {
                 // A stop that reached the flag: drain what is left, then exit.
-                self.drain_and_stop(&receipts, None);
+                let mut state = self.shared.state.lock();
+                self.drain_and_stop(&receipts, None, &mut state);
                 break;
             }
             let mut drained: SmallVec<[ControlMsg; 8]> = SmallVec::new();
@@ -649,6 +832,13 @@ impl PublisherActor {
                     Err(_) => break,
                 }
             }
+            #[cfg(test)]
+            self.before_drain_pause();
+            // One publication lock from before the drain to after the pass. A
+            // worker's inline attempt therefore either sees a queued receipt
+            // (and falls back behind it) or finds this lock taken: no frame can
+            // publish between a drained message and the pass that applies it.
+            let mut state = self.shared.state.lock();
             #[cfg(test)]
             self.test_pause();
             while drained.len() < CONTROL_CAPACITY {
@@ -664,33 +854,33 @@ impl PublisherActor {
                 match message {
                     ControlMsg::Wake => {}
                     ControlMsg::Capture { reply } => {
-                        let _ = reply.send(self.capture());
+                        let _ = reply.send(capture(&state));
                     }
                     ControlMsg::Frontier { reply } => {
-                        let _ = reply.send(self.state.latest);
+                        let _ = reply.send(state.latest);
                     }
                     #[cfg(test)]
                     ControlMsg::PublishedNext { reply } => {
-                        let _ = reply.send(self.state.published_next);
+                        let _ = reply.send(state.published_next);
                     }
                     ControlMsg::Manifest { reply } => {
-                        let _ = reply.send(self.state.manifest.clone());
+                        let _ = reply.send(state.manifest.clone());
                     }
                     ControlMsg::PrepareCallbackStarts { proposed, reply } => {
-                        let _ = reply.send(self.prepare_callback_starts(&proposed));
+                        let _ = reply.send(prepare_callback_starts(&self.core, &state, &proposed));
                     }
                     ControlMsg::InstallCallbackStarts {
                         merged,
                         manifest,
                         reply,
                     } => {
-                        let _ = reply.send(self.install_callback_starts(merged, *manifest));
+                        let _ = reply.send(install_callback_starts(&mut state, merged, *manifest));
                     }
                     ControlMsg::TrimCommit { generation, reply } => {
-                        let _ = reply.send(self.trim_commit(generation));
+                        let _ = reply.send(trim_commit(&mut state, generation));
                     }
                     ControlMsg::ClearTrimIntent { generation, reply } => {
-                        let _ = reply.send(self.clear_trim_intent(generation));
+                        let _ = reply.send(clear_trim_intent(&mut state, generation));
                     }
                     ControlMsg::Abort {
                         allocation,
@@ -712,7 +902,7 @@ impl PublisherActor {
                     }
                     #[cfg(test)]
                     ControlMsg::Inspect { apply, reply } => {
-                        apply(&mut self.state);
+                        apply(&mut state);
                         let _ = reply.send(());
                     }
                 }
@@ -722,7 +912,7 @@ impl PublisherActor {
                 let _ = reply.send(());
             }
             if let Some(reply) = stop {
-                self.drain_and_stop(&receipts, Some(reply));
+                self.drain_and_stop(&receipts, Some(reply), &mut state);
                 break;
             }
             // A sticky failure is serviced here and nowhere else: between
@@ -743,24 +933,47 @@ impl PublisherActor {
                 continue;
             }
             let burst = self.drain_receipts(&receipts);
-            if !burst.is_empty() || !aborts.is_empty() {
-                self.pass(burst, aborts);
+            if (!burst.is_empty() || !aborts.is_empty())
+                && let Some(core) = self.core.upgrade()
+            {
+                let _ = run_publication(&self.shared, &core, &mut state, burst, aborts, false);
             }
         }
         // The owner is gone or stopped: nothing else can be published.
         self.shared.floor.fail();
     }
 
-    /// Test rendezvous, taken after the wake and before anything is consumed:
-    /// the actor stops draining, so a producer's bounded inbox can fill. The
-    /// hook is one-shot, so the actor runs free afterwards.
+    /// Test rendezvous, taken after the wake and under the publication lock,
+    /// before anything is consumed: the actor stops draining and no worker can
+    /// publish inline, so a producer's bounded inbox can fill. The hook is
+    /// one-shot, so the actor runs free afterwards.
     #[cfg(test)]
     fn test_pause(&self) {
-        let hook = self
+        let hook = self.core.upgrade().and_then(|core| {
+            let mut hooks = core.test_hooks.lock();
+            let hook = hooks.actor_pause.take();
+            // Set under the same lock the inline check takes, so a worker that
+            // observes the hook gone also observes the park.
+            self.shared.paused.store(hook.is_some(), Ordering::Release);
+            hook
+        });
+        if let Some((entered, resume)) = hook {
+            let _ = entered.try_send(());
+            let _ = resume.recv();
+            self.shared.paused.store(false, Ordering::Release);
+        }
+    }
+
+    /// Test rendezvous after the wake and before the publication guard, so a
+    /// queued receipt stays queued while a test holds a worker between its two
+    /// inline checks. Taken once.
+    #[cfg(test)]
+    fn before_drain_pause(&self) {
+        let pause = self
             .core
             .upgrade()
-            .and_then(|core| core.test_hooks.lock().actor_pause.take());
-        if let Some((entered, resume)) = hook {
+            .and_then(|core| core.test_hooks.lock().before_drain.take());
+        if let Some((entered, resume)) = pause {
             let _ = entered.try_send(());
             let _ = resume.recv();
         }
@@ -770,7 +983,7 @@ impl PublisherActor {
     /// busy owner cannot starve another's lag, and accounts the queue gauge and
     /// the hand-off lag.
     fn drain_receipts(
-        &mut self,
+        &self,
         receipts: &[mpsc::Receiver<ReceiptMsg>],
     ) -> SmallVec<[ReceiptMsg; RECEIPT_BURST]> {
         let mut burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = SmallVec::new();
@@ -799,227 +1012,7 @@ impl PublisherActor {
         burst
     }
 
-    /// One publication pass over a burst of receipts plus the aborts collected
-    /// before it.
-    fn pass(
-        &mut self,
-        burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]>,
-        aborts: SmallVec<[AbortRequest; 2]>,
-    ) {
-        let Some(core) = self.core.upgrade() else {
-            return;
-        };
-        let started = Instant::now();
-        let from = self.state.published_next;
-        // `work` is seeded by `validate_receipts` only, after a receipt passes
-        // every check: seeding it here as well would push each sequence twice
-        // and the strictly-increasing pop invariant would fail-stop the pass.
-        let work = PublicationWork::default();
-        let mut workers: SmallVec<[u32; RECEIPT_BURST]> = SmallVec::new();
-        for message in &burst {
-            if let Some(counters) = &self.shared.counters {
-                counters.record_publication_lag(super::super::elapsed(message.handed));
-            }
-            workers.push(message.owner);
-        }
-        let mut published = SmallVec::<[Published; 4]>::new();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            publish_pass(
-                &mut self.state,
-                &self.shared,
-                &core,
-                burst,
-                &aborts,
-                &mut published,
-                work,
-            )
-        }))
-        .unwrap_or_else(|_| Err(LocalDbError::new("native publication callback panicked")));
-        let busy = super::super::elapsed(started);
-        if let Some(counters) = &self.shared.counters {
-            counters.record_actor_busy(busy);
-        }
-        #[cfg(test)]
-        self.shared
-            .published
-            .fetch_add(published.len() as u64, Ordering::Relaxed);
-        let result = match outcome {
-            Ok(next) => {
-                // Release: a caller that observes this value with `Acquire`
-                // returns without any lock, so the index cut advanced just
-                // before is visible to it.
-                self.shared.floor.advance(from, next);
-                Ok(())
-            }
-            Err(error) => {
-                core.begin_failure(&error);
-                Err(error)
-            }
-        };
-        self.shared
-            .resident_bytes
-            .store(self.state.recent.resident_bytes(), Ordering::Relaxed);
-        if core.write_timeline.enabled() {
-            for entry in &published {
-                core.write_timeline.batch_event(
-                    entry.batch.version(),
-                    WriteTimelineStage::Published,
-                    None,
-                    None,
-                );
-            }
-        }
-        if result.is_err() {
-            core.finish_failure();
-        }
-        // Finalization runs for every entry the pass inserted, on the failure
-        // path too: `finalize_published` installs the unknown outcome when the
-        // authority is failed, and the slot/charge release must still happen so
-        // shutdown's settle wait can finish.
-        let mut slots = 0usize;
-        let mut partitions = SmallVec::<[(usize, usize); 4]>::new();
-        partitions.resize(core.partition_indexes.len(), (0, 0));
-        for request in &aborts {
-            if let Some(entry) = partitions.get_mut(request.allocation.owner) {
-                entry.0 += 1;
-                entry.1 += request.allocation.records;
-            }
-            slots += finalize_slot(&core, request.allocation.sequence);
-        }
-        let published_count = published.len() as u64;
-        // Counted before `finalize_published` installs any caller outcome, so an
-        // acknowledged write always observes its own publication.
-        core.stats
-            .published_batches
-            .fetch_add(published_count, Ordering::Relaxed);
-        let mut finalize_error = None;
-        for entry in published.drain(..) {
-            let partition = core
-                .partition_indexes
-                .get(&entry.address.partition)
-                .copied();
-            if let Some(charges) = partition.and_then(|partition| partitions.get_mut(partition)) {
-                charges.0 += 1;
-                charges.1 += entry.batch.mutations().len();
-            }
-            match finalize_published(&core, entry) {
-                Ok(count) => slots += count,
-                Err(error) => {
-                    if finalize_error.is_none() {
-                        finalize_error = Some(error);
-                    }
-                }
-            }
-        }
-        if let Err(error) = core.admission.release_publication(slots, &partitions)
-            && finalize_error.is_none()
-        {
-            finalize_error = Some(error);
-        }
-        if let Some(error) = finalize_error {
-            core.begin_failure(&error);
-            core.finish_failure();
-        }
-        // A worker that stopped submitting on a full inbox retries as soon as
-        // the actor consumed its message.
-        for owner in workers {
-            if let Some(index) = core.partition_indexes.get(&owner).copied() {
-                let _ = core.wake_owner(index);
-            }
-        }
-        for request in aborts {
-            let _ = request.reply.send(match &result {
-                Ok(()) => Ok(()),
-                Err(error) => Err(LocalDbError::new(error.message())),
-            });
-        }
-    }
-
-    fn capture(&self) -> CaptureView {
-        CaptureView {
-            positions: self.state.positions.clone(),
-            callback_starts: self.state.callback_starts.clone(),
-            manifest: self.state.manifest.clone(),
-            retained_epochs: self.state.retained_epochs.clone(),
-            published_next: self.state.published_next,
-        }
-    }
-
-    fn prepare_callback_starts(
-        &self,
-        proposed: &CallbackStartSet,
-    ) -> Result<Option<(AuthorityManifest, CallbackStartSet)>, LocalDbError> {
-        let Some(core) = self.core.upgrade() else {
-            return Err(LocalDbError::new("publication actor lost its owner"));
-        };
-        let merged = super::super::relocation::merge_callback_starts(
-            &self.state.callback_starts,
-            proposed,
-            &self.state.retained_epochs,
-            &core.partition_indexes,
-            core.config.storage.wal_file_bytes,
-        )?;
-        if merged == self.state.callback_starts {
-            return Ok(None);
-        }
-        let mut manifest = self.state.manifest.clone();
-        manifest.callback_starts = super::super::callback_starts::to_manifest(&merged);
-        Ok(Some((manifest, merged)))
-    }
-
-    fn install_callback_starts(
-        &mut self,
-        merged: BTreeMap<(u32, u64), u64>,
-        manifest: AuthorityManifest,
-    ) -> Result<(), LocalDbError> {
-        // Monotone: a stream the state does not know yet is a first adoption and
-        // may enter at any aligned offset; a stream it already knows may only
-        // rise, because installing a smaller start would un-adopt a copied
-        // prefix. `merged` is a superset of the starts the prepare observed, so
-        // the only key that can be absent here is a new one.
-        if let Some(((partition, generation), from, adopted)) =
-            merged.iter().find_map(|(key, &from)| {
-                let old = self.state.callback_starts.get(key)?;
-                (from < *old).then_some((*key, from, *old))
-            })
-        {
-            return Err(LocalDbError::new(format!(
-                "callback-start install would lower an adopted start: stream \
-                 ({partition}, {generation}) from {from}, adopted {adopted}"
-            )));
-        }
-        self.state.manifest.callback_starts = manifest.callback_starts;
-        self.state.callback_starts = merged;
-        Ok(())
-    }
-
-    fn trim_commit(&mut self, generation: u64) -> Result<AuthorityManifest, LocalDbError> {
-        for streams in self.state.retained_epochs.iter_mut() {
-            streams.retain(|stream| *stream != generation);
-        }
-        self.state
-            .positions
-            .retain(|(_, stream), _| *stream != generation);
-        self.state
-            .callback_starts
-            .retain(|(_, stream), _| *stream != generation);
-        self.state
-            .manifest
-            .generations
-            .retain(|entry| entry.generation != generation);
-        self.state.manifest.trim_pending = Some(generation);
-        Ok(self.state.manifest.clone())
-    }
-
-    fn clear_trim_intent(&mut self, generation: u64) -> Result<AuthorityManifest, LocalDbError> {
-        if self.state.manifest.trim_pending != Some(generation) {
-            return Err(LocalDbError::new("authority trim intent changed"));
-        }
-        self.state.manifest.trim_pending = None;
-        Ok(self.state.manifest.clone())
-    }
-
-    fn finish_failure(&mut self) {
+    fn finish_failure(&self) {
         if let Some(core) = self.core.upgrade() {
             core.finish_failure();
         } else {
@@ -1032,9 +1025,10 @@ impl PublisherActor {
     /// The shutdown drain: publish everything still durable, then fail the
     /// floor so a leftover waiter cannot hang, reply and exit.
     fn drain_and_stop(
-        &mut self,
+        &self,
         receipts: &[mpsc::Receiver<ReceiptMsg>],
         reply: Option<mpsc::SyncSender<()>>,
+        state: &mut PublisherState,
     ) {
         // Bounded passes, as in the service loop: each pass pops at most the
         // admitted window, which is exactly the number of distinct sequences a
@@ -1044,7 +1038,11 @@ impl PublisherActor {
             if burst.is_empty() {
                 break;
             }
-            self.pass(burst, SmallVec::new());
+            // Without an owner nothing can publish; the outcome installs are
+            // moot and the stop reply below still releases the joiner.
+            if let Some(core) = self.core.upgrade() {
+                let _ = run_publication(&self.shared, &core, state, burst, SmallVec::new(), false);
+            }
         }
         if self.shared.fail_requested.swap(false, Ordering::AcqRel) {
             self.finish_failure();
@@ -1058,9 +1056,243 @@ impl PublisherActor {
     }
 }
 
+/// One publication pass over a burst of receipts plus the aborts collected
+/// before it. Runs under the publication lock, on the actor thread or on the
+/// owner worker of an inline frame. `inline` marks the worker path: that pass
+/// publishes only the caller's own frame message, so it returns its own permit
+/// slot and needs neither an owner wake nor an actor-busy sample.
+fn run_publication(
+    shared: &PublisherShared,
+    core: &WriteCore,
+    state: &mut PublisherState,
+    burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]>,
+    aborts: SmallVec<[AbortRequest; 2]>,
+    inline: bool,
+) -> bool {
+    let started = Instant::now();
+    let from = state.published_next;
+    // `work` is seeded by `validate_receipts` only, after a receipt passes
+    // every check: seeding it here as well would push each sequence twice
+    // and the strictly-increasing pop invariant would fail-stop the pass.
+    let work = PublicationWork::default();
+    let mut workers: SmallVec<[u32; RECEIPT_BURST]> = SmallVec::new();
+    for message in &burst {
+        if let Some(counters) = &shared.counters {
+            counters.record_publication_lag(super::super::elapsed(message.handed));
+        }
+        workers.push(message.owner);
+    }
+    let mut published = SmallVec::<[Published; 4]>::new();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        publish_pass(state, shared, core, burst, &aborts, &mut published, work)
+    }))
+    .unwrap_or_else(|_| Err(LocalDbError::new("native publication callback panicked")));
+    if !inline {
+        let busy = super::super::elapsed(started);
+        if let Some(counters) = &shared.counters {
+            counters.record_actor_busy(busy);
+        }
+    }
+    #[cfg(test)]
+    {
+        shared
+            .published
+            .fetch_add(published.len() as u64, Ordering::Relaxed);
+        shared
+            .order
+            .lock()
+            .extend(published.iter().map(|entry| entry.sequence));
+    }
+    let result = match outcome {
+        Ok(next) => {
+            // Release: a caller that observes this value with `Acquire`
+            // returns without any lock, so the index cut advanced just
+            // before is visible to it.
+            shared.floor.advance(from, next);
+            Ok(())
+        }
+        Err(error) => {
+            core.begin_failure(&error);
+            Err(error)
+        }
+    };
+    shared
+        .resident_bytes
+        .store(state.recent.resident_bytes(), Ordering::Relaxed);
+    if core.write_timeline.enabled() {
+        for entry in &published {
+            core.write_timeline.batch_event(
+                entry.batch.version(),
+                WriteTimelineStage::Published,
+                None,
+                None,
+            );
+        }
+    }
+    if result.is_err() {
+        core.finish_failure();
+    }
+    // Finalization runs for every entry the pass inserted, on the failure
+    // path too: `finalize_published` installs the unknown outcome when the
+    // authority is failed, and the slot/charge release must still happen so
+    // shutdown's settle wait can finish.
+    let mut slots = 0usize;
+    let mut partitions = SmallVec::<[(usize, usize); 4]>::new();
+    partitions.resize(core.partition_indexes.len(), (0, 0));
+    for request in &aborts {
+        if let Some(entry) = partitions.get_mut(request.allocation.owner) {
+            entry.0 += 1;
+            entry.1 += request.allocation.records;
+        }
+        slots += finalize_slot(core, request.allocation.sequence);
+    }
+    let published_count = published.len() as u64;
+    // Counted before `finalize_published` installs any caller outcome, so an
+    // acknowledged write always observes its own publication.
+    core.stats
+        .published_batches
+        .fetch_add(published_count, Ordering::Relaxed);
+    let mut finalize_error = None;
+    for entry in published.drain(..) {
+        let partition = core
+            .partition_indexes
+            .get(&entry.address.partition)
+            .copied();
+        if let Some(charges) = partition.and_then(|partition| partitions.get_mut(partition)) {
+            charges.0 += 1;
+            charges.1 += entry.batch.mutations().len();
+        }
+        match finalize_published(core, entry) {
+            Ok(count) => slots += count,
+            Err(error) => {
+                if finalize_error.is_none() {
+                    finalize_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Err(error) = core.admission.release_publication(slots, &partitions)
+        && finalize_error.is_none()
+    {
+        finalize_error = Some(error);
+    }
+    if let Some(error) = finalize_error {
+        core.begin_failure(&error);
+        core.finish_failure();
+    }
+    // A worker that stopped submitting on a full inbox retries as soon as
+    // the actor consumed its message. The inline caller is that worker, so it
+    // needs no wake; see `run_publication`'s contract.
+    if !inline {
+        for owner in workers {
+            if let Some(index) = core.partition_indexes.get(&owner).copied() {
+                let _ = core.wake_owner(index);
+            }
+        }
+    }
+    for request in aborts {
+        let _ = request.reply.send(match &result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(LocalDbError::new(error.message())),
+        });
+    }
+    result.is_ok()
+}
+
+fn capture(state: &PublisherState) -> CaptureView {
+    CaptureView {
+        positions: state.positions.clone(),
+        callback_starts: state.callback_starts.clone(),
+        manifest: state.manifest.clone(),
+        retained_epochs: state.retained_epochs.clone(),
+        published_next: state.published_next,
+    }
+}
+
+fn prepare_callback_starts(
+    core: &Weak<WriteCore>,
+    state: &PublisherState,
+    proposed: &CallbackStartSet,
+) -> Result<Option<(AuthorityManifest, CallbackStartSet)>, LocalDbError> {
+    let Some(core) = core.upgrade() else {
+        return Err(LocalDbError::new("publication actor lost its owner"));
+    };
+    let merged = super::super::relocation::merge_callback_starts(
+        &state.callback_starts,
+        proposed,
+        &state.retained_epochs,
+        &core.partition_indexes,
+        core.config.storage.wal_file_bytes,
+    )?;
+    if merged == state.callback_starts {
+        return Ok(None);
+    }
+    let mut manifest = state.manifest.clone();
+    manifest.callback_starts = super::super::callback_starts::to_manifest(&merged);
+    Ok(Some((manifest, merged)))
+}
+
+fn install_callback_starts(
+    state: &mut PublisherState,
+    merged: BTreeMap<(u32, u64), u64>,
+    manifest: AuthorityManifest,
+) -> Result<(), LocalDbError> {
+    // Monotone: a stream the state does not know yet is a first adoption and
+    // may enter at any aligned offset; a stream it already knows may only
+    // rise, because installing a smaller start would un-adopt a copied
+    // prefix. `merged` is a superset of the starts the prepare observed, so
+    // the only key that can be absent here is a new one.
+    if let Some(((partition, generation), from, adopted)) =
+        merged.iter().find_map(|(key, &from)| {
+            let old = state.callback_starts.get(key)?;
+            (from < *old).then_some((*key, from, *old))
+        })
+    {
+        return Err(LocalDbError::new(format!(
+            "callback-start install would lower an adopted start: stream \
+             ({partition}, {generation}) from {from}, adopted {adopted}"
+        )));
+    }
+    state.manifest.callback_starts = manifest.callback_starts;
+    state.callback_starts = merged;
+    Ok(())
+}
+
+fn trim_commit(
+    state: &mut PublisherState,
+    generation: u64,
+) -> Result<AuthorityManifest, LocalDbError> {
+    for streams in state.retained_epochs.iter_mut() {
+        streams.retain(|stream| *stream != generation);
+    }
+    state
+        .positions
+        .retain(|(_, stream), _| *stream != generation);
+    state
+        .callback_starts
+        .retain(|(_, stream), _| *stream != generation);
+    state
+        .manifest
+        .generations
+        .retain(|entry| entry.generation != generation);
+    state.manifest.trim_pending = Some(generation);
+    Ok(state.manifest.clone())
+}
+
+fn clear_trim_intent(
+    state: &mut PublisherState,
+    generation: u64,
+) -> Result<AuthorityManifest, LocalDbError> {
+    if state.manifest.trim_pending != Some(generation) {
+        return Err(LocalDbError::new("authority trim intent changed"));
+    }
+    state.manifest.trim_pending = None;
+    Ok(state.manifest.clone())
+}
+
 /// The resolution and insert of one pass. Mirrors the pre-actor publication
-/// pass, with the publisher state owned by the actor thread and the range
-/// barrier read through [`RangeGate`].
+/// pass, with the caller's publication state and the range barrier read through
+/// [`RangeGate`].
 fn publish_pass(
     state: &mut PublisherState,
     shared: &PublisherShared,
@@ -1487,9 +1719,9 @@ fn finalize_slot(core: &WriteCore, sequence: u64) -> usize {
 }
 
 impl WriteCore {
-    /// Hands one harvested frame's receipts to the publication actor. Runs on
-    /// the owner worker: the hand-off never blocks and never takes a lock the
-    /// actor takes.
+    /// Publishes one harvested frame inline or hands it to the actor. Runs on
+    /// the owner worker: neither path blocks on publication, and the inline
+    /// path takes the shared publication lock for one pass.
     pub(super) fn on_durable(&self, owner: u32, receipts: Vec<(u64, DurableBatch)>) -> Offered {
         #[cfg(test)]
         {
@@ -1517,7 +1749,10 @@ impl WriteCore {
             // already installed as unknown by the failure path.
             return Offered::Discarded;
         }
-        self.publisher.offer(owner, receipts)
+        match self.publisher.try_inline(self, owner, receipts) {
+            Ok(offered) => offered,
+            Err(receipts) => self.publisher.offer(owner, receipts),
+        }
     }
 
     pub(super) fn on_append_failed(&self, owner: u32, sequences: &[u64], error: LocalDbError) {
