@@ -521,6 +521,175 @@ fn resume_budget_bounds_every_step_and_is_restored() {
     );
 }
 
+/// An episode whose deadline is already spent must not start a second attempt:
+/// it could only fail in the connect pre-check before any I/O, and that
+/// refusal would hide the first cause. The error keeps the first attempt's
+/// message and says the retry was skipped. The spent deadline is passed
+/// directly, so no wall-clock wait and no owner state are involved.
+#[test]
+fn spent_budget_skips_the_retry_and_keeps_the_first_cause() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let spent = Instant::now() - std::time::Duration::from_millis(1);
+    let error = client
+        .resume_episode(super::resume::BreakKind::Session, spent)
+        .expect_err("a spent episode budget must refuse the resume");
+    let text = error.to_string();
+    assert!(
+        text.starts_with("attempt 1: "),
+        "the refusal must name the first attempt: {text}"
+    );
+    assert!(
+        text.contains("attempt 2 skipped: budget spent"),
+        "the refusal must name the skipped retry: {text}"
+    );
+    let counts = counters(&fixture);
+    assert_eq!(
+        counts.resume_attempts, 1,
+        "a retry that cannot pay for its setup is not started: {text}"
+    );
+    assert_eq!(
+        client.leased_test_attempt_steps(),
+        [0],
+        "the first attempt failed in its session setup"
+    );
+}
+
+/// A first attempt that fails fast leaves the budget intact, so the episode
+/// retries once as before. The failed queue open is consumed by the first
+/// attempt; the retry rewrites the retained frame and heals the extent.
+#[test]
+fn a_fast_first_attempt_with_budget_left_retries_once() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the adopted frame completes");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the first frame");
+    submit(&mut client, &fixture, 1);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the unadopted frame completes");
+    assert_eq!(
+        client.leased_test_retained().0,
+        1,
+        "the unadopted frame is retained for the rewrite"
+    );
+    let (_, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
+    let extent = current_snapshot(&client);
+    let frontier = owner_frontier(&mut client, &extent);
+    assert!(
+        frontier < cursor,
+        "the tear needs a frame above the owner's frontier, saw {frontier}..{cursor}"
+    );
+    let clean = owned_bytes(&client, frontier, cursor);
+    write_bytes(&client, frontier, &vec![0u8; clean.len()]);
+    // The first attempt's queue open reports a deleting controller and fails
+    // before any rewrite. The budget is wide, so the episode retries.
+    client.leased_test_fail_next_queue_open();
+    client.leased_test_fail_submit(libc::ENODEV);
+    submit(&mut client, &fixture, 2);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the retry rewrites the retained frame");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the healed suffix");
+    let counts = counters(&fixture);
+    assert_eq!(counts.resume_attempts, 2, "the retry started and ran");
+    assert_eq!(
+        client.leased_test_attempt_steps(),
+        [3, 7],
+        "the first attempt stops at the rewrite's queue open, the retry completes"
+    );
+    assert_eq!(counts.resume_refused, 0, "the retry was not refused");
+    assert_eq!(counts.resume_rewrites, 1, "one rewrite episode completed");
+    assert_eq!(
+        counts.resume_frames, 1,
+        "the retained frame was resent once"
+    );
+    assert_eq!(
+        owned_bytes(&client, frontier, cursor),
+        clean,
+        "the retry writes the retained bytes byte-identically"
+    );
+    for (sequence, (_, receipts)) in released.iter().enumerate() {
+        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
+    }
+}
+
+/// When both attempts run and fail differently, the record names each cause
+/// instead of keeping only the last. The first attempt fails at its queue open;
+/// the retry reaches the data step, where the lapsed lease refuses its
+/// declaration.
+#[test]
+fn a_second_attempt_error_is_joined_to_the_first() {
+    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the adopted frame completes");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the first frame");
+    submit(&mut client, &fixture, 1);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the unadopted frame completes");
+    assert_eq!(
+        client.leased_test_retained().0,
+        1,
+        "the unadopted frame is retained for the rewrite"
+    );
+    let (_, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
+    let extent = current_snapshot(&client);
+    let frontier = owner_frontier(&mut client, &extent);
+    assert!(
+        frontier < cursor,
+        "the tear needs a frame above the owner's frontier, saw {frontier}..{cursor}"
+    );
+    let clean = owned_bytes(&client, frontier, cursor);
+    write_bytes(&client, frontier, &vec![0u8; clean.len()]);
+    // The first attempt's queue open fails before its data step completes. The
+    // retry completes that step, where the lapse refuses its declaration. The
+    // budget is wide, so the retry starts and its error differs from the first.
+    let validity = Arc::new(LeaseValidity::fresh_for_test());
+    client.set_lease_validity(Arc::clone(&validity));
+    client.leased_test_lapse_lease_after_step(4, validity);
+    client.leased_test_fail_next_queue_open();
+    client.leased_test_fail_submit(libc::ENODEV);
+    let error = match client.submit_leased_group(
+        1,
+        vec![fixture.batch(2)],
+        &WriteTimeline::default(),
+        2,
+        true,
+        false,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("the retry's declaration must fail after the lapse"),
+    };
+    let text = error.to_string();
+    assert!(
+        text.starts_with("attempt 1: ") && text.contains("; attempt 2: "),
+        "the record must name both attempt causes: {text}"
+    );
+    assert!(
+        text.contains("coordinator lease lapsed on owner partition 2"),
+        "the record must keep the retry's cause: {text}"
+    );
+    let counts = counters(&fixture);
+    assert_eq!(counts.resume_attempts, 2, "both attempts ran");
+    assert_eq!(counts.resume_refused, 1, "the episode is one refusal");
+}
+
 /// A different owner incarnation proves the in-memory adoption prefix is gone,
 /// so the resume refuses and the database fail-stops.
 #[test]

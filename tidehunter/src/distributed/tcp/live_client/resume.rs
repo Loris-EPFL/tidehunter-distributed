@@ -20,9 +20,13 @@
 //! step, not only the reconnect: each control exchange is capped by the budget
 //! that remains, each queue open derives its controller and namespace deadlines
 //! from it, and the lease and the budget are rechecked before the resume
-//! reports success. Nothing here creates a session or a thread: the reconnect
-//! reuses the authenticated route a read lane already rebuilds from, and a
-//! detached data queue goes to the database's one DMA reaper.
+//! reports success. The episode retries once after a transient failure unless
+//! the deadline has already passed, which is the one doomed retry the connect
+//! pre-check would refuse before any I/O; the first attempt's error stays in
+//! the record, alone or joined to the retry's error. Nothing here creates a
+//! session or a thread: the reconnect reuses the authenticated route a read
+//! lane already rebuilds from, and a detached data queue goes to the database's
+//! one DMA reaper.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -253,9 +257,20 @@ impl Client {
     }
 
     /// One resume, retried once when its own reconnect or rewrite fails
-    /// transiently.
-    fn resume_episode(&mut self, kind: BreakKind, deadline: Instant) -> Result<(), TcpError> {
+    /// transiently and the episode deadline has not passed.
+    ///
+    /// The first attempt's error is never dropped. When the retry ran, the
+    /// episode reports both when they differ; when both attempts met the same
+    /// message, one copy already names both. When the deadline is already spent,
+    /// the retry is skipped: it could only be refused by the connect pre-check
+    /// before any I/O, and that refusal would hide the first cause.
+    pub(super) fn resume_episode(
+        &mut self,
+        kind: BreakKind,
+        deadline: Instant,
+    ) -> Result<(), TcpError> {
         let mut attempt = 1;
+        let mut first_error: Option<TcpError> = None;
         loop {
             if let Some(counters) = &self.live_counters {
                 counters.record_resume_attempt();
@@ -273,10 +288,43 @@ impl Client {
                 .attempt_steps
                 .push(self.live_leased.resume_steps);
             match result {
-                Err(error) if attempt < MAX_RESUME_ATTEMPTS && is_transient_break(&error) => {
-                    attempt += 1;
-                }
-                other => return other,
+                Ok(()) => return Ok(()),
+                Err(error) => match first_error.take() {
+                    Some(first) => {
+                        // The second attempt's failure must not hide the first.
+                        if first.to_string() == error.to_string() {
+                            return Err(error);
+                        }
+                        // A terminal verdict from the retry must not be labelled
+                        // with the retryable class of the first attempt.
+                        let kind = if is_transient_break(&error) {
+                            first.kind()
+                        } else {
+                            error.kind()
+                        };
+                        return Err(TcpError::with_kind(
+                            kind,
+                            format!("attempt 1: {first}; attempt 2: {error}"),
+                        ));
+                    }
+                    None if attempt < MAX_RESUME_ATTEMPTS && is_transient_break(&error) => {
+                        // A retry with no budget left is the one doomed case:
+                        // the session setup pre-check refuses it before any
+                        // I/O and replaces this cause with that refusal. The
+                        // lease's deadline stays the authority; this check
+                        // never extends it.
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(TcpError::with_kind(
+                                error.kind(),
+                                format!("attempt 1: {error}; attempt 2 skipped: budget spent"),
+                            ));
+                        }
+                        attempt += 1;
+                        first_error = Some(error);
+                    }
+                    None => return Err(error),
+                },
             }
         }
     }
