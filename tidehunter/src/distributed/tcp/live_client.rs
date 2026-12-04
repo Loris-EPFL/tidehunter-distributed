@@ -359,6 +359,26 @@ struct PendingAdoption {
     target: PendingTarget,
 }
 
+/// A close declaration this coordinator sent whose outcome it has not
+/// validated. A lost or transiently failed reply leaves the owner possibly
+/// closed, so a resume re-issues exactly this declaration. The owner answers a
+/// repeated close from its stored adoption, so the retry scans and writes
+/// nothing.
+///
+/// `lease_next` says whether the same request also granted a successor. Such a
+/// rollover close is recorded but never replayed: the replay would ask for a
+/// second successor, and the owner refuses a second grant while the first is
+/// open. A `Closing` close never leases a successor.
+#[derive(Clone, Debug)]
+struct PendingClose {
+    target: PendingTarget,
+    epoch: u64,
+    token: [u8; 16],
+    through: u64,
+    lease_next: bool,
+    witness: Option<crate::distributed::nvmeof::live_storage::LiveCommitWitness>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingTarget {
     Current,
@@ -834,6 +854,10 @@ pub(super) struct LeasedWriter {
     receipt_config: Option<super::PartitionConfig>,
     pending: Option<PendingAdoption>,
     pending_started: Option<Instant>,
+    /// The close whose reply this client has not validated. A resume re-issues
+    /// it instead of probing, because the owner answers a closed extent only
+    /// with the stored summary.
+    pending_close: Option<PendingClose>,
     /// First asynchronous adoption submission that found the control slot
     /// busy. Cleared by the successful submit that records the wait, and by a
     /// synchronous settle that closes the extent itself.
@@ -960,6 +984,18 @@ pub(super) struct LeasedWriter {
         std::sync::mpsc::SyncSender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    /// A test rendezvous at the start of a resume probe, after the session was
+    /// rebuilt: the resume announces the probe, then waits for the test. A test
+    /// uses it to put the owner in a close that is already executing before the
+    /// resume re-issues that close. A mutex lets the read-only probe path take
+    /// it; test-only, never contended.
+    #[cfg(test)]
+    probe_gate: std::sync::Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
     /// Extents a resume probed, in probe order.
     #[cfg(test)]
     resume_targets: Vec<PendingTarget>,
@@ -1372,6 +1408,18 @@ impl LeasedWriter {
             1
         };
         self.prefix_buffers[index] = extent.prefixes;
+    }
+
+    /// Forget the recorded close once `target`'s extent is retired. A close of
+    /// another extent, or a stale token, never clears it.
+    fn clear_pending_close(&mut self, target: PendingTarget, token: [u8; 16]) {
+        if self
+            .pending_close
+            .as_ref()
+            .is_some_and(|pending| pending.target == target && pending.token == token)
+        {
+            self.pending_close = None;
+        }
     }
 
     /// The open grant `token` names, if it is still installed. At most two
@@ -1832,7 +1880,32 @@ impl super::Client {
             .closing
             .take()
             .ok_or_else(|| super::TcpError::new("closed extent missing"))?;
+        let token = closing.lease.extent.token;
         self.live_leased.recycle(closing);
+        self.live_leased
+            .clear_pending_close(PendingTarget::Closing, token);
+        Ok(())
+    }
+
+    /// Retire the current extent the owner closed. The final close of the
+    /// shutdown drain targets `Current`, and a resume that re-issues its lost
+    /// declaration runs the same bookkeeping as the synchronous close.
+    fn recycle_current(&mut self) -> Result<(), super::TcpError> {
+        let Some(current) = self.live_leased.current.as_ref() else {
+            return Err(super::TcpError::new("current extent missing"));
+        };
+        let token = current.lease.extent.token;
+        if self.live_leased.slots.has_token(token) {
+            return Err(super::TcpError::new(
+                "closed extent still has frames in flight",
+            ));
+        }
+        let Some(current) = self.live_leased.current.take() else {
+            return Err(super::TcpError::new("current extent missing"));
+        };
+        self.live_leased.recycle(current);
+        self.live_leased
+            .clear_pending_close(PendingTarget::Current, token);
         Ok(())
     }
 
@@ -2161,6 +2234,20 @@ impl super::Client {
             lease_next,
             target: PendingTarget::Current,
         };
+        // Record the declaration before the request, so a lost reply leaves
+        // exactly what a resume must re-issue. A rollover close is recorded
+        // too, but the replay skips it: it would need the successor grant that
+        // the same request created, which the owner refuses to grant twice.
+        if close {
+            self.live_leased.pending_close = Some(PendingClose {
+                target: PendingTarget::Current,
+                epoch,
+                token,
+                through,
+                lease_next,
+                witness: witness.clone(),
+            });
+        }
         if let Some(counters) = &self.live_counters {
             counters.record_metadata_request();
             counters.record_adoption(true);
@@ -2175,6 +2262,10 @@ impl super::Client {
         }
         if close && let Some(current) = self.live_leased.current.take() {
             self.live_leased.recycle(current);
+        }
+        if close {
+            self.live_leased
+                .clear_pending_close(PendingTarget::Current, token);
         }
         if let Some(next) = reply.next {
             self.install_leased_extent(next)?;
@@ -2275,13 +2366,16 @@ impl super::Client {
             if let (Some(started), Some(counters)) = (adoption_wait, &client.live_counters) {
                 counters.record_control_adoption_wait(super::elapsed_ns(started));
             }
-            if client.live_leased.current.is_none() {
-                return Ok(());
+            // A resumed close can have retired Current already. The successor
+            // is independent: with lease-ahead the owner promoted the harvested
+            // prelease when it applied that close, so leaving `next` installed
+            // here would abandon an open extent and fail the next lease.
+            if client.live_leased.current.is_some() {
+                // The ring is empty here, so `write_leased_skip` reaps its marker
+                // before this close declares the prefix below it.
+                client.write_leased_skip()?;
+                client.adopt_leased_sync(true, false)?;
             }
-            // The ring is empty here, so `write_leased_skip` reaps its marker
-            // before this close declares the prefix below it.
-            client.write_leased_skip()?;
-            client.adopt_leased_sync(true, false)?;
             if let Some(next) = client.live_leased.next.take() {
                 client.live_leased.install(next, &client.expected);
                 client.begin_leased_extent()?;
@@ -5132,6 +5226,18 @@ impl super::Client {
     ) {
         self.live_leased.declaration_gate = Some((entered, release));
     }
+    /// Announce the first resume probe on `entered`, then wait on `release`
+    /// before it runs. The session is already rebuilt, so a test can start an
+    /// owner close that is still executing when the resume re-issues it.
+    pub(crate) fn leased_test_pause_before_resume_probe(
+        &mut self,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        if let Ok(mut gate) = self.live_leased.probe_gate.lock() {
+            *gate = Some((entered, release));
+        }
+    }
     /// Lapse `validity` once `steps` resume steps of one resume have completed,
     /// so the test decides the step that must observe the lapse.
     pub(crate) fn leased_test_lapse_lease_after_step(
@@ -5167,6 +5273,23 @@ impl super::Client {
                 extent.adopted.end,
             )
         })
+    }
+    /// Record a final close whose reply this client never validated, as a lost
+    /// reply or a transient failure leaves it.
+    pub(crate) fn leased_test_mark_close_in_flight(
+        &mut self,
+        epoch: u64,
+        token: [u8; 16],
+        through: u64,
+    ) {
+        self.live_leased.pending_close = Some(PendingClose {
+            target: PendingTarget::Current,
+            epoch,
+            token,
+            through,
+            lease_next: false,
+            witness: None,
+        });
     }
     pub(crate) fn leased_test_timeout_write(&mut self) {
         if let Some(config) = &mut self.live_config {

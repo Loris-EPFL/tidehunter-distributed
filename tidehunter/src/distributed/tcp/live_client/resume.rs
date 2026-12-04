@@ -28,7 +28,9 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use super::super::LiveLeased;
-use super::{LiveWriteQueue, PendingAdoption, PendingTarget, RetainedBytes, RetainedFrame};
+use super::{
+    LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget, RetainedBytes, RetainedFrame,
+};
 use crate::distributed::nvmeof::live_io::{LiveIoError, LiveIoResult, LiveWriteSync};
 
 use super::super::{Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno};
@@ -104,7 +106,11 @@ impl Client {
         match step(self) {
             Ok(value) => Ok(value),
             Err(error) => {
-                if self.break_kind(&error).is_none() {
+                // A failed resume already ran its bounded retry and named the
+                // cause. Feeding that error into another resume would count one
+                // refused episode twice and retry a lease or identity verdict
+                // that cannot change.
+                if self.live_leased.resume_failed || self.break_kind(&error).is_none() {
                     return Err(error);
                 }
                 self.resume_after_break(kind)?;
@@ -135,8 +141,13 @@ impl Client {
     /// Decision rule (D25): the same owner incarnation, a valid unexpired
     /// coordinator lease, and a healthy recovery-clean owner. A new
     /// incarnation, a lapsed lease or a dirty owner fails the database, and the
-    /// application reopens it.
+    /// application reopens it. A shutdown close resumes while it still holds the
+    /// writer; only after the drain took the writer is there nothing to resume.
     pub(crate) fn resume_after_break(&mut self, kind: BreakKind) -> Result<(), TcpError> {
+        // A new attempt owns the failure flag: a refusal below or an episode
+        // error sets it again, and a success leaves it clear, so a stale flag
+        // can never suppress a later legitimate resume.
+        self.live_leased.resume_failed = false;
         let now = Instant::now();
         let deadline = match self.resume_budget(now) {
             Ok(deadline) => deadline,
@@ -146,8 +157,13 @@ impl Client {
                 return Err(error);
             }
         };
+        // A close that still holds the writer is resumable: admission is
+        // already closed (`submit_leased_group`), so the only work left is the
+        // close itself. Once `drain_live_queue` took the writer there is no
+        // queue or extent left to resume.
+        let closing_without_writer = self.live_writer_closing && self.live_writer.is_none();
         if self.live_leased.resuming
-            || self.live_writer_closing
+            || closing_without_writer
             || self.live_leased.resume_consecutive >= MAX_CONSECUTIVE_RESUMES
         {
             self.live_leased.resume_failed = true;
@@ -155,15 +171,16 @@ impl Client {
             return Err(TcpError::with_kind(
                 io::ErrorKind::ConnectionAborted,
                 format!(
-                    "live write resume is not available: resuming {}, closing {}, {} consecutive resumes",
+                    "live write resume is not available: resuming {}, closing {}, writer {}, {} consecutive resumes, break {:?}",
                     self.live_leased.resuming,
                     self.live_writer_closing,
-                    self.live_leased.resume_consecutive
+                    self.live_writer.is_some(),
+                    self.live_leased.resume_consecutive,
+                    kind
                 ),
             ));
         }
         self.live_leased.resuming = true;
-        self.live_leased.resume_failed = false;
         #[cfg(test)]
         {
             self.live_leased.resume_steps = 0;
@@ -177,6 +194,9 @@ impl Client {
         match result {
             Ok(()) => {
                 self.live_leased.resume_consecutive += 1;
+                // A nested refused call inside a healed episode must not
+                // attribute a later failure to this resume.
+                self.live_leased.resume_failed = false;
                 Ok(())
             }
             Err(error) => {
@@ -269,6 +289,12 @@ impl Client {
         self.after_resume_step();
         // Step 3: only the state the old session owned is reset. The flight
         // deque, the receipts and the leased replies belong to the worker.
+        // Remember a dropped prelease before clearing it: a close needs the
+        // successor grant the owner may already have reserved.
+        let dropped_prelease = self
+            .live_leased
+            .pending
+            .is_some_and(|pending| pending.target == PendingTarget::Prelease);
         self.live_leased.pending = None;
         self.live_leased.pending_started = None;
         // The break is not adoption queue time: a request armed before it
@@ -276,6 +302,9 @@ impl Client {
         self.live_leased.pending_intent = None;
         #[cfg(test)]
         self.after_resume_step();
+        if dropped_prelease {
+            self.reharvest_dropped_prelease(deadline)?;
+        }
         // Step 4: the owner is the oracle for each extent's real frontier. The
         // probe declares `through = adopted.end`, which is always at or below
         // the owner's frontier, so the owner answers from memory without a scan.
@@ -474,13 +503,60 @@ impl Client {
             .map(|extent| extent.lease.extent.segment.epoch)
     }
 
+    /// Recover the successor of a prelease the break dropped, before a close
+    /// retires the extent the owner preleased from.
+    ///
+    /// The owner answers a repeated prelease from the reservation it already
+    /// made (`PartitionLog::repeated_prelease`), so re-issuing the same
+    /// `after` request returns the same grant; if the first request never
+    /// reached it, the same request creates the successor. Both outcomes are
+    /// the one the original request would have produced. A closing resume must
+    /// own that grant before it declares the close, because the owner promotes
+    /// the successor to its open extent when it applies the close.
+    fn reharvest_dropped_prelease(&mut self, deadline: Instant) -> Result<(), TcpError> {
+        if !self.live_writer_closing || self.live_leased.next.is_some() {
+            return Ok(());
+        }
+        let remaining = self.remaining_resume(deadline)?;
+        let previous = self.timeout;
+        self.timeout = previous.min(remaining);
+        let result = self
+            .submit_leased_adoption(true)
+            .and_then(|()| self.wait_leased_adoption());
+        self.timeout = previous;
+        result?;
+        self.remaining_resume(deadline)?;
+        if self.live_leased.next.is_none() {
+            return Err(TcpError::new(
+                "live write resume cannot close: the preleased successor was not recovered",
+            ));
+        }
+        Ok(())
+    }
+
     /// Probe the closing extent first, then the current one: a rollover closes
-    /// before the new extent is written. Each probe is one bounded exchange.
+    /// before the new extent is written. Each probe is one bounded exchange,
+    /// except a close this coordinator already sent and never validated: that
+    /// declaration is re-issued, because the owner answers a closed extent
+    /// only with its stored summary.
     fn probe_leased_extents(&mut self, deadline: Instant) -> Result<(), TcpError> {
         for target in [PendingTarget::Closing, PendingTarget::Current] {
             let Some((epoch, token, through)) = self.extent_adoption(target) else {
                 continue;
             };
+            #[cfg(test)]
+            self.live_leased.resume_targets.push(target);
+            if self
+                .live_leased
+                .pending_close
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.target == target && pending.token == token && !pending.lease_next
+                })
+            {
+                self.await_owner_close(target, epoch, token, deadline)?;
+                continue;
+            }
             let pending = PendingAdoption {
                 through,
                 close: false,
@@ -491,13 +567,11 @@ impl Client {
                 client.probe_live_extent(epoch, token, through)
             })?;
             self.check_leased_adoption(pending, &reply)?;
-            #[cfg(test)]
-            self.live_leased.resume_targets.push(target);
             if reply.adoption.closed {
                 // The owner applied the close whose reply died with the old
-                // session: the rollover is complete, so retire the closing
-                // extent with the harvest path's own bookkeeping.
-                self.recycle_closing()?;
+                // session: the extent is complete, so retire it with the
+                // harvest path's own bookkeeping.
+                self.retire_closed(target)?;
             }
             if let Some(extent) = self.extent_mut(target) {
                 // The owner's frontier is the only truth: a declaration whose
@@ -518,6 +592,17 @@ impl Client {
     /// `(epoch, token, adopted end)` of the extent a probe names, or `None`
     /// when that extent is not open.
     fn extent_adoption(&self, target: PendingTarget) -> Option<(u64, [u8; 16], u64)> {
+        #[cfg(test)]
+        if let Some((entered, release)) = self
+            .live_leased
+            .probe_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take())
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let extent = match target {
             PendingTarget::Closing => self.live_leased.closing.as_ref(),
             PendingTarget::Current | PendingTarget::Prelease => self.live_leased.current.as_ref(),
@@ -938,6 +1023,20 @@ impl Client {
                     lease_next: false,
                     target,
                 };
+                // A close owes an answer the resume may have to recover: the
+                // owner may have applied it before the reply was lost, and it
+                // then answers only from its stored adoption. Record the exact
+                // declaration so the next probe can re-issue it.
+                if close {
+                    self.live_leased.pending_close = Some(PendingClose {
+                        target,
+                        epoch,
+                        token,
+                        through: declare,
+                        lease_next: false,
+                        witness: None,
+                    });
+                }
                 let exchange = self.within_resume_budget(deadline, |client| {
                     client.adopt_live_extent(epoch, token, declare, close, false)
                 });
@@ -962,7 +1061,7 @@ impl Client {
                         if let Some(notify) = &self.live_leased.close_in_progress {
                             let _ = notify.try_send(());
                         }
-                        self.await_owner_close(epoch, token, deadline)?;
+                        self.await_owner_close(target, epoch, token, deadline)?;
                     }
                     Err(error) => return Err(error),
                 }
@@ -988,18 +1087,21 @@ impl Client {
         Ok(())
     }
 
-    /// Wait for a close the owner is still executing, by re-probing the closing
-    /// extent's frontier.
+    /// Wait for a close the owner is still executing, by re-issuing the same
+    /// declaration. The owner answers a repeated close from its stored
+    /// adoption once the close finished, and the typed retry-later refusal
+    /// while it runs.
     ///
-    /// The owner answers a probe from memory while it closes, and never
-    /// notifies the coordinator when the close finishes. Each round is one
-    /// bounded probe and a short backed-off wait; `remaining_resume` bounds the
-    /// whole wait with the episode budget and rechecks the lease before every
-    /// round, so a lapse or a spent budget still fails the resume. The closed
-    /// summary is read with the same rule as any other: its frontier must equal
-    /// this coordinator's whole written prefix.
+    /// The owner never notifies the coordinator when the close finishes. Each
+    /// round is one bounded exchange and a short backed-off wait;
+    /// `remaining_resume` bounds the whole wait with the episode budget and
+    /// rechecks the lease before every round, so a lapse or a spent budget
+    /// still fails the resume. The closed summary is read with the same rule
+    /// as any other: its frontier must equal this coordinator's whole written
+    /// prefix.
     fn await_owner_close(
         &mut self,
+        target: PendingTarget,
         epoch: u64,
         token: [u8; 16],
         deadline: Instant,
@@ -1007,46 +1109,140 @@ impl Client {
         let mut wait = CLOSE_REPROBE_FIRST;
         loop {
             self.remaining_resume(deadline)?;
-            let through = self
+            let recorded = self
                 .live_leased
-                .closing
+                .pending_close
                 .as_ref()
-                .ok_or_else(|| TcpError::new("closing extent missing"))?
+                .is_some_and(|pending| {
+                    pending.target == target && pending.token == token && !pending.lease_next
+                });
+            if recorded {
+                if self.reissue_pending_close_once(target, deadline)? {
+                    return Ok(());
+                }
+                #[cfg(test)]
+                {
+                    self.live_leased.close_reprobes += 1;
+                    if let Some(notify) = &self.live_leased.close_in_progress {
+                        let _ = notify.try_send(());
+                    }
+                }
+            } else {
+                // No declaration to replay: probe the frontier as the earlier
+                // resume did. A closed reply for an extent this coordinator
+                // did not close stays a mismatch below.
+                let through = match target {
+                    PendingTarget::Closing => self.live_leased.closing.as_ref(),
+                    PendingTarget::Current | PendingTarget::Prelease => {
+                        self.live_leased.current.as_ref()
+                    }
+                }
+                .ok_or_else(|| TcpError::new("extent being closed is missing"))?
                 .adopted
                 .end;
-            let reply = self.within_resume_budget(deadline, |client| {
-                client.probe_live_extent(epoch, token, through)
-            })?;
-            self.check_leased_adoption(
-                PendingAdoption {
-                    through,
-                    close: false,
-                    lease_next: false,
-                    target: PendingTarget::Closing,
-                },
-                &reply,
-            )?;
-            if reply.adoption.closed {
-                // The owner finished the close: the closed-reply rule has
-                // already compared its frontier with the written prefix.
-                self.recycle_closing()?;
-                return Ok(());
-            }
-            #[cfg(test)]
-            {
-                self.live_leased.close_reprobes += 1;
-                if let Some(notify) = &self.live_leased.close_in_progress {
-                    let _ = notify.try_send(());
+                let reply = self.within_resume_budget(deadline, |client| {
+                    client.probe_live_extent(epoch, token, through)
+                })?;
+                self.check_leased_adoption(
+                    PendingAdoption {
+                        through,
+                        close: false,
+                        lease_next: false,
+                        target,
+                    },
+                    &reply,
+                )?;
+                if reply.adoption.closed {
+                    // The closed-reply rule has already compared its frontier
+                    // with the written prefix.
+                    self.retire_closed(target)?;
+                    return Ok(());
+                }
+                #[cfg(test)]
+                {
+                    self.live_leased.close_reprobes += 1;
+                    if let Some(notify) = &self.live_leased.close_in_progress {
+                        let _ = notify.try_send(());
+                    }
                 }
             }
             // Nothing carries a completion: the coordinator waits for the
-            // owner's progress for one short slice, then probes again. The probe
-            // consumed part of the budget, so the sleep is bounded by what is
-            // left after it and never passes the episode deadline; that check
-            // also re-reads the lease after the exchange.
+            // owner's progress for one short slice, then tries again. The
+            // exchange consumed part of the budget, so the sleep is bounded by
+            // what is left after it and never passes the episode deadline;
+            // that check also re-reads the lease after the exchange.
             let remaining = self.remaining_resume(deadline)?;
             std::thread::sleep(wait.min(remaining));
             wait = wait.saturating_mul(2).min(CLOSE_REPROBE_MAX);
+        }
+    }
+
+    /// Re-issue the recorded close once. `Ok(true)` when the owner answered
+    /// the closed summary and the extent is retired; `Ok(false)` when the
+    /// owner is still executing that close and answered the typed
+    /// retry-later refusal.
+    ///
+    /// The declaration is replayed exactly as sent: same frontier and witness,
+    /// and no successor lease. The owner deduplicates it against the close it
+    /// already applied and changes nothing on disk.
+    fn reissue_pending_close_once(
+        &mut self,
+        target: PendingTarget,
+        deadline: Instant,
+    ) -> Result<bool, TcpError> {
+        let Some(close) = self
+            .live_leased
+            .pending_close
+            .as_ref()
+            .filter(|pending| pending.target == target && !pending.lease_next)
+            .cloned()
+        else {
+            return Err(TcpError::new("no close is pending for the extent"));
+        };
+        // The server leases the successor after the adopt returns
+        // (`control.rs` `handle_live_extent`), so a replay of a close that
+        // granted one would allocate a second grant. Only a final close is
+        // replayed.
+        debug_assert!(
+            !close.lease_next,
+            "a close that granted a successor must not be replayed"
+        );
+        let PendingClose {
+            epoch,
+            token,
+            through,
+            witness,
+            ..
+        } = close;
+        let pending = PendingAdoption {
+            through,
+            close: true,
+            lease_next: false,
+            target,
+        };
+        let exchange = self.within_resume_budget(deadline, |client| {
+            client.adopt_live_extent_witnessed(epoch, token, through, true, false, witness)
+        });
+        match exchange {
+            Ok(reply) => {
+                self.check_leased_adoption(pending, &reply)?;
+                self.retire_closed(target)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Retire the extent a closed reply names. The close adopted its whole
+    /// written prefix, so the same bookkeeping runs for either target.
+    fn retire_closed(&mut self, target: PendingTarget) -> Result<(), TcpError> {
+        match target {
+            PendingTarget::Closing => self.recycle_closing(),
+            PendingTarget::Current => self.recycle_current(),
+            PendingTarget::Prelease => Err(TcpError::new(
+                "a preleased extent cannot be closed by this resume",
+            )),
         }
     }
 
