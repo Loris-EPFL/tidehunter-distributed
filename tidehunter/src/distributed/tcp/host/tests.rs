@@ -535,22 +535,21 @@ fn queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_wate
     let node = served.host.database(&id).unwrap();
     let (completed, completions) = sync_channel(1);
     let submit_fence = |epoch| {
-        assert!(
-            node.control
-                .try_submit(ControlWork {
-                    id: epoch,
-                    session: 0,
-                    request: Request::Fence { epoch },
-                    limits: TcpLimits::default(),
-                    measured: false,
-                    queued: None,
-                    submitted: None,
-                    charge: 0,
-                    completed: completed.clone(),
-                    progress: None,
-                })
-                .is_ok()
-        );
+        assert!(matches!(
+            node.control.try_submit(ControlWork {
+                id: epoch,
+                session: 0,
+                request: Request::Fence { epoch },
+                limits: TcpLimits::default(),
+                measured: false,
+                queued: None,
+                submitted: None,
+                charge: 0,
+                completed: completed.clone(),
+                progress: None,
+            }),
+            super::super::control::Submit::Accepted
+        ));
     };
     let timeout = Duration::from_secs(30);
     submit_fence(1);

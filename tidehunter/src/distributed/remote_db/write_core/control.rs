@@ -193,8 +193,16 @@ impl WriteCore {
         // progress maximum, never a whole lag: `wait_through` only raises a
         // flag, so the retry is free of owner traffic.
         let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
-        cut.wait_through(next, timeout, renudge)
-            .map_err(|error| LocalDbError::copies_not_durable(next, error))
+        // A timeout is a retryable deferral; an owner that reported a terminal
+        // persistence failure is fail-stop, so the pass must poison instead of
+        // counting a deferral.
+        cut.wait_through(next, timeout, renudge).map_err(|error| {
+            if error.is_durable_cut_failed() {
+                error
+            } else {
+                LocalDbError::copies_not_durable(next, error)
+            }
+        })
     }
 
     /// Test hook: how many times the poller of `owner` has entered its idle

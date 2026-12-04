@@ -593,6 +593,11 @@ struct Shared {
     /// Wakes `wait_through`: notified by the actor after each cut advance.
     advanced: Mutex<()>,
     advanced_cv: Condvar,
+    /// Set once when an owner reports a terminal persistence failure: the cut
+    /// can never advance, so waiters fail closed instead of timing out. Read
+    /// and written under `advanced` with `advanced_cv`, so a waiter that
+    /// checked and parked cannot miss the wake.
+    failure: Mutex<Option<String>>,
     counters: Counters,
     /// Test hook: every persisted cut, sent with `try_send` (capacity 4096).
     #[cfg(test)]
@@ -620,6 +625,15 @@ impl Shared {
     /// `DurableCut::stop`, before its wakes.
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
+    }
+
+    /// Mark the cut failed because an owner reported a terminal persistence
+    /// failure. The lock order is `advanced` then `failure`, the same as
+    /// `wait_through`, so the wake cannot race a waiter's predicate check.
+    fn fail_cut(&self, reason: String) {
+        let _guard = self.advanced.lock();
+        *self.failure.lock() = Some(reason);
+        self.advanced_cv.notify_all();
     }
 
     /// Park until a control wake, `wait`, or a stop. True when stopping. A
@@ -736,6 +750,7 @@ impl DurableCut {
             stopping: AtomicBool::new(false),
             advanced: Mutex::new(()),
             advanced_cv: Condvar::new(),
+            failure: Mutex::new(None),
             counters: Counters::default(),
             #[cfg(test)]
             persisted_events: Mutex::new(None),
@@ -859,8 +874,11 @@ impl DurableCut {
     /// sends after the advance.
     ///
     /// # Errors
-    /// `timeout` elapsed first. Nothing is rolled back; the caller skips its
-    /// re-points and the next pass retries.
+    /// [`LocalDbError::durable_cut_failed`] when an owner reported a terminal
+    /// persistence failure: the cut can never advance, so the caller must fail
+    /// closed. Otherwise `timeout` elapsed first and the error is retryable:
+    /// nothing is rolled back, the caller skips its re-points, and the next
+    /// pass retries.
     pub(super) fn wait_through(
         &self,
         next: u64,
@@ -872,6 +890,9 @@ impl DurableCut {
         let mut guard = shared.advanced.lock();
         let mut nudge_at = Instant::now();
         loop {
+            if let Some(reason) = shared.failure.lock().clone() {
+                return Err(LocalDbError::durable_cut_failed(reason));
+            }
             // Acquire pairs with the actor's Release store of the persisted cut.
             if shared.consistent.load(Ordering::Acquire) >= next {
                 return Ok(());
@@ -1029,6 +1050,13 @@ fn poll_owner(
         if client.is_none() {
             match (target.connect)(wake.clone()) {
                 Ok(connection) => client = Some(connection),
+                Err(error) if error.is_owner_failed() => {
+                    shared.fail_cut(format!(
+                        "owner partition {} stopped: {error}",
+                        target.partition
+                    ));
+                    return;
+                }
                 Err(error) if error.is_wait_unavailable() => {
                     unavailable(&error);
                     return;
@@ -1051,6 +1079,16 @@ fn poll_owner(
             Ok(report) => Some(report).filter(|report| valid_report(report, epoch)),
             // The stop wake ended the wait; not a failed poll.
             Err(_) if shared.stopping() => return,
+            // The owner's control owner stopped after a persistence failure:
+            // its workers will never answer again, so fail the cut now instead
+            // of retrying to the waiter's timeout.
+            Err(error) if error.is_owner_failed() => {
+                shared.fail_cut(format!(
+                    "owner partition {} stopped: {error}",
+                    target.partition
+                ));
+                return;
+            }
             Err(error) if error.is_wait_unavailable() => {
                 unavailable(&error);
                 return;

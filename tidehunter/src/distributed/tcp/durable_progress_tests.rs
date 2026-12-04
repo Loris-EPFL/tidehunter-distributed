@@ -21,7 +21,10 @@ fn submit(
         completed: completed.clone(),
         progress: None,
     });
-    assert!(admitted.is_ok(), "control queue rejected request {id}");
+    assert!(
+        matches!(admitted, control::Submit::Accepted),
+        "control queue rejected request {id}"
+    );
 }
 
 /// Appends one batch to stream 1 with its frontier and syncer attached, as an
