@@ -1112,8 +1112,10 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     // harvest. It never shares the lane route's `read_io` population.
     "read_io_inline_ns",
     "read_io_inline_samples",
-    // Leased-write worker progress: a poll that found work instead of waiting.
+    // Leased-write worker progress: a poll that found work instead of waiting,
+    // and a wait whose spin the expected-completion gate turned off.
     "leased_worker_spin_hits",
+    "leased_worker_spin_skips",
     "read_controller_resumes",
     "route_evidence_dropped",
     "fence_evidence_dropped",

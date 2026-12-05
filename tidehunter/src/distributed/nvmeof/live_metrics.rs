@@ -162,6 +162,9 @@ counter_fields!(
     leased_worker_wait_timeouts,
     /// Waits whose CQE was already posted when the worker checked: no park.
     leased_worker_spin_hits,
+    /// Waits whose pre-park spin the expected-completion gate turned off: the
+    /// oldest flight was further from its predicted CQE than the spin budget.
+    leased_worker_spin_skips,
     /// Poll slices one parked acknowledgement wait spent, one syscall each. A
     /// wait call is hard-capped at 20 slices (`LEASED_WAIT_POLLS`).
     leased_worker_wait_polls,
@@ -584,6 +587,12 @@ impl LiveNvmeCounters {
     pub(crate) fn record_leased_worker_spin_hit(&self) {
         // Relaxed: independent wait evidence, not queue-state publication.
         self.leased_worker_spin_hits.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The expected-completion gate refused the pre-park spin.
+    pub(crate) fn record_leased_worker_spin_skip(&self) {
+        // Relaxed: independent wait evidence, not queue-state publication.
+        self.leased_worker_spin_skips
+            .fetch_add(1, Ordering::Relaxed);
     }
     /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
     pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
