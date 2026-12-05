@@ -215,9 +215,14 @@ fn an_inline_failure_is_the_actor_fail_stop() {
         Some(expected),
         "the failing write must name its own version: {error}"
     );
-    wait_for("the inline failure counted", || {
-        core.publisher.shared.inline_installs() == 1
-    });
+    // The failing pass ran on the inline path, not on the actor. The exported
+    // `inline_installs` counts successful installs only, so the failed pass is
+    // observed through the absent hand-off instead.
+    assert_eq!(
+        core.publisher.shared.actor_offers(),
+        0,
+        "a failed inline pass must not fall back to the actor"
+    );
     assert!(
         core.first_failure
             .get()

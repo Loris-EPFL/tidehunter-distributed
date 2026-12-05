@@ -272,6 +272,48 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Publication passes the actor ran",
         ),
         (
+            "actor_spin_hits_total",
+            c.actor_spin_hits,
+            false,
+            "Control messages the publication actor took during its pre-park spin",
+        ),
+        (
+            "actor_parks_total",
+            c.actor_parks,
+            false,
+            "Pre-park spins that found nothing and fell back to the blocking control receive",
+        ),
+        (
+            "inline_installs_total",
+            c.inline_installs,
+            false,
+            "Frames published inline by the owner worker without a receipt message",
+        ),
+        (
+            "inline_fallback_queue_nonempty_total",
+            c.inline_fallback_queue_nonempty,
+            false,
+            "Inline publication attempts refused because a receipt was queued",
+        ),
+        (
+            "inline_fallback_actor_draining_total",
+            c.inline_fallback_actor_draining,
+            false,
+            "Inline publication attempts refused because the actor held the publication lock for its turn",
+        ),
+        (
+            "inline_fallback_lock_busy_total",
+            c.inline_fallback_lock_busy,
+            false,
+            "Inline publication attempts refused because another inline pass held the publication lock",
+        ),
+        (
+            "inline_fallback_not_frontier_total",
+            c.inline_fallback_not_frontier,
+            false,
+            "Inline publication attempts refused because the frame was not at the publication frontier",
+        ),
+        (
             "publication_queue_depth_max",
             c.max_publication_queue_depth,
             true,

@@ -344,6 +344,24 @@ counter_fields!(
     actor_busy_samples,
     /// Publication passes the actor ran.
     actor_passes,
+    /// Control messages the actor took during its pre-park spin.
+    actor_spin_hits,
+    /// Pre-park spins that found nothing and fell back to the blocking control
+    /// receive.
+    actor_parks,
+    /// Frames the owner worker published inline, without a receipt message.
+    inline_installs,
+    /// Inline attempts refused because a receipt was already queued.
+    inline_fallback_queue_nonempty,
+    /// Inline attempts refused because the actor held the publication lock for
+    /// its service turn.
+    inline_fallback_actor_draining,
+    /// Inline attempts refused because another inline pass held the
+    /// publication lock.
+    inline_fallback_lock_busy,
+    /// Inline attempts refused because the frame was not at the publication
+    /// frontier (a hole or an unreceived earlier frame).
+    inline_fallback_not_frontier,
     /// Deepest per-owner receipt inbox backlog observed at a hand-off (gauge
     /// peak; a delta is the largest depth in the window, not a sum).
     max_publication_queue_depth,
@@ -475,6 +493,19 @@ pub(crate) enum OwnerDrainStop {
     Limit,
     /// Transport byte credit or owner append occupancy is exhausted.
     Credit,
+}
+
+/// Why the owner worker's inline publication attempt fell back to the actor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InlineFallback {
+    /// A receipt was already queued and must publish first.
+    QueueNonempty,
+    /// The actor held the publication lock for its service turn.
+    ActorDraining,
+    /// Another inline pass held the publication lock.
+    LockBusy,
+    /// The frame was not at the publication frontier.
+    NotFrontier,
 }
 
 impl LiveNvmeCounters {
@@ -844,6 +875,44 @@ impl LiveNvmeCounters {
         self.floor_wait_ns.fetch_add(waited_ns, Ordering::Relaxed);
         self.floor_wait_samples.fetch_add(1, Ordering::Relaxed);
         self.floor_wait_parks.fetch_add(parked, Ordering::Relaxed);
+    }
+
+    /// One control message the actor took during its pre-park spin.
+    pub(crate) fn record_actor_spin_hit(&self) {
+        // Relaxed: evidence only.
+        self.actor_spin_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One pre-park spin that found nothing and fell back to the blocking
+    /// control receive.
+    pub(crate) fn record_actor_park(&self) {
+        // Relaxed: evidence only.
+        self.actor_parks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One frame published by the inline fast path instead of the actor.
+    pub(crate) fn record_inline_install(&self) {
+        // Relaxed: evidence only.
+        self.inline_installs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One inline publication attempt refused, by the check that refused it.
+    pub(crate) fn record_inline_fallback(&self, reason: InlineFallback) {
+        let counter = match reason {
+            InlineFallback::QueueNonempty => &self.inline_fallback_queue_nonempty,
+            InlineFallback::ActorDraining => &self.inline_fallback_actor_draining,
+            InlineFallback::LockBusy => &self.inline_fallback_lock_busy,
+            InlineFallback::NotFrontier => &self.inline_fallback_not_frontier,
+        };
+        // Relaxed: evidence only.
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test observation: frames the inline fast path published.
+    #[cfg(test)]
+    pub(crate) fn inline_install_count(&self) -> u64 {
+        // Relaxed: the counter is evidence, not a barrier.
+        self.inline_installs.load(Ordering::Relaxed)
     }
 
     /// One submitted leased frame: its member count (the packing evidence) and

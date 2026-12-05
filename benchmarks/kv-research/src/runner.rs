@@ -1237,6 +1237,15 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "actor_busy_ns",
     "actor_busy_samples",
     "actor_passes",
+    // Pre-park spin hits and park fallbacks, and the inline fast path's
+    // installs with the reason each attempt fell back to the actor.
+    "actor_spin_hits",
+    "actor_parks",
+    "inline_installs",
+    "inline_fallback_queue_nonempty",
+    "inline_fallback_actor_draining",
+    "inline_fallback_lock_busy",
+    "inline_fallback_not_frontier",
     "floor_wait_ns",
     "floor_wait_samples",
     "floor_wait_parks",
