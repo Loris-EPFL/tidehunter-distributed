@@ -53,8 +53,15 @@ pub(crate) const LANE_FRAME_MAX: usize = 64 * 1024;
 pub(crate) const LANE_MEMBERS_MAX: usize = 64;
 
 /// Fewest members a frame needs to be staged. A single member has nothing to
-/// parallelize, so dispatching it would only pay the channel hand-off.
+/// parallelize: staging it pays a channel hand-off and a lane wake, and a seal
+/// that misses the return copies the member twice.
 pub(crate) const LANE_MIN_MEMBERS: usize = 2;
+
+/// Fewest frame bytes a frame needs to be staged. Below it a member copy costs
+/// less inline than one channel hand-off and one lane wake: the measured
+/// 4 KiB frames (one to two 64 B-4 KiB members) stage nothing, and a lane only
+/// gets a frame whose byte copy pays for the parallelism.
+pub(crate) const LANE_MIN_BYTES: usize = 16 * 1024;
 
 /// Upper bound on copy lanes per owner (design §5.2).
 const MAX_LANES: usize = 4;
@@ -252,6 +259,7 @@ impl LeasedLanes {
         let members = group.batches().len();
         if !self.started()
             || !(LANE_MIN_MEMBERS..=LANE_MEMBERS_MAX).contains(&members)
+            || group.len() < LANE_MIN_BYTES
             || group.len() > LANE_FRAME_MAX
         {
             return FrameAssembly::direct(members);

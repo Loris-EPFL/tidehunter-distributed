@@ -109,6 +109,9 @@ fn lane_encoded_frames_are_byte_identical_to_the_inline_encoder() {
         &[1, 7, 8, 1024],
         &[4089, 0, 3],
         &[1024; 8],
+        // At or above the byte threshold: these are the shapes a lane serves.
+        &[8192, 8192],
+        &[4096, 4096, 4000],
     ];
     for sizes in shapes {
         let group = frame(sizes);
@@ -116,7 +119,8 @@ fn lane_encoded_frames_are_byte_identical_to_the_inline_encoder() {
         for lanes in [0, 1, 2, 4] {
             let mut pool = pool(lanes);
             let mut assembly = pool.dispatch(&group);
-            let staged = lanes != 0 && sizes.len() >= LANE_MIN_MEMBERS;
+            let staged =
+                lanes != 0 && sizes.len() >= LANE_MIN_MEMBERS && group.len() >= LANE_MIN_BYTES;
             assert_eq!(
                 assembly.is_lane(),
                 staged,
@@ -157,6 +161,69 @@ fn lane_encoded_frames_are_byte_identical_to_the_inline_encoder() {
 }
 
 #[test]
+fn lane_staging_follows_the_frame_byte_threshold() {
+    let mut lanes = pool(2);
+    // Two 64 B members: the ~400 B encoded payload shape that used to be
+    // staged by the member count alone.
+    let small = frame(&[64, 64]);
+    assert_eq!(
+        small.batches().len(),
+        2,
+        "the small frame must have two members"
+    );
+    assert!(
+        small.len() < LANE_MIN_BYTES,
+        "the small frame is {} B, not below the {} B threshold",
+        small.len(),
+        LANE_MIN_BYTES
+    );
+    let payload: usize = small
+        .batches()
+        .iter()
+        .map(|batch| batch.encoded().len())
+        .sum();
+    assert!(
+        payload < 512,
+        "the small frame carries {payload} B of member payload (two 64 B values plus headers)"
+    );
+    let mut assembly = lanes.dispatch(&small);
+    assert!(
+        !assembly.is_lane(),
+        "a {} B two-member frame took a copy lane",
+        small.len()
+    );
+    assert_eq!(
+        assembly.inline_jobs(),
+        2,
+        "the inline path copied {} of 2 members",
+        assembly.inline_jobs()
+    );
+    lanes.release(&mut assembly);
+
+    let large = frame(&[8192, 8192]);
+    assert!(
+        large.len() >= LANE_MIN_BYTES,
+        "the large frame is {} B, below the {} B threshold",
+        large.len(),
+        LANE_MIN_BYTES
+    );
+    let mut assembly = lanes.dispatch(&large);
+    assert!(
+        assembly.is_lane(),
+        "a {} B frame did not take a copy lane",
+        large.len()
+    );
+    assert_eq!(
+        assembly.lane_jobs(),
+        2,
+        "the lanes took {} of 2 members",
+        assembly.lane_jobs()
+    );
+    lanes.collect(&mut assembly, deadline()).unwrap();
+    lanes.release(&mut assembly);
+}
+
+#[test]
 fn lane_sealed_exact_frames_match_the_inline_encoder() {
     // Packed mode hands exact-length frames to the same sealer the block
     // layout uses. The frame header differs (version 2, no block tail), so the
@@ -168,6 +235,7 @@ fn lane_sealed_exact_frames_match_the_inline_encoder() {
         &[1, 7, 8, 1024],
         &[4089, 0, 3],
         &[1024; 8],
+        &[8192, 8192],
     ];
     for sizes in shapes {
         let group = exact_frame(sizes);
@@ -181,7 +249,8 @@ fn lane_sealed_exact_frames_match_the_inline_encoder() {
                 encoded, expected,
                 "exact lane frame differs from encode_into: sizes={sizes:?} lanes={lanes}"
             );
-            let staged = lanes != 0 && sizes.len() >= LANE_MIN_MEMBERS;
+            let staged =
+                lanes != 0 && sizes.len() >= LANE_MIN_MEMBERS && group.len() >= LANE_MIN_BYTES;
             if staged {
                 pool.collect(&mut assembly, deadline()).unwrap();
                 let mut placed = vec![0xa5; group.len()];
@@ -202,7 +271,7 @@ fn lane_sealed_exact_frames_match_the_inline_encoder() {
 
 #[test]
 fn a_resumed_submission_seals_the_same_blocks_twice() {
-    let group = frame(&[7, 1024, 4089]);
+    let group = frame(&[8192, 8192]);
     let expected = reference(&group);
     let mut pool = pool(2);
     let mut assembly = pool.dispatch(&group);
@@ -232,7 +301,7 @@ fn a_resumed_submission_seals_the_same_blocks_twice() {
 
 #[test]
 fn an_unsealed_assembly_does_not_poison_the_next_frame() {
-    let abandoned = frame(&[64, 1024, 64]);
+    let abandoned = frame(&[8192, 8192]);
     let mut pool = pool(2);
     // The crash point: the member copies were dispatched, the frame was never
     // sealed and never submitted, then the coordinator dropped the assembly.
@@ -240,7 +309,7 @@ fn an_unsealed_assembly_does_not_poison_the_next_frame() {
     assert!(assembly.is_lane(), "the test needs a lane-backed assembly");
     drop(assembly);
 
-    let next = frame(&[7, 8, 9]);
+    let next = frame(&[8192, 8192]);
     let expected = reference(&next);
     let mut assembly = pool.dispatch(&next);
     // Waiting for this frame's blocks also recycles the abandoned stage's.
@@ -265,7 +334,7 @@ fn an_unsealed_assembly_does_not_poison_the_next_frame() {
 
 #[test]
 fn a_full_lane_queue_copies_inline_and_stays_bounded() {
-    let group = frame(&[64, 64, 64, 64]);
+    let group = frame(&[4096; 4]);
     let expected = reference(&group);
     // One lane whose job channel no thread drains: every slot stays full, so
     // dispatch is deterministic. The test thread then plays the lane, instead
@@ -351,7 +420,7 @@ fn shutdown_joins_the_lanes_and_the_next_frame_copies_inline() {
     assert!(pool.started(), "two lanes did not start");
     pool.shutdown();
     assert!(!pool.started(), "shutdown left a lane running");
-    let group = frame(&[64, 64]);
+    let group = frame(&[8192, 8192]);
     let assembly = pool.dispatch(&group);
     assert!(
         !assembly.is_lane(),
@@ -381,8 +450,8 @@ fn report(arm: &str, samples: &mut [Duration]) {
 
 /// In-process cost of one frame's ordering-thread copy work.
 ///
-/// Three arms over the same 4 KiB frame (two 64 B members, the measured
-/// 1.6-member shape):
+/// Three arms over the same 16 KiB frame (two 8 KiB members, the smallest
+/// shape a lane serves under `LANE_MIN_BYTES`):
 ///
 /// - **c_seq**: the ordering thread's own work, `seal` over blocks a lane
 ///   already returned: place the blocks, write the headers, compute the frame
@@ -401,8 +470,12 @@ fn leased_copy_seal_cost() {
         "run this ignored measurement with --release"
     );
     const SAMPLES: usize = 4000;
-    let group = frame(&[64, 64]);
-    assert_eq!(group.len(), 4096, "the measured frame must be one block");
+    let group = frame(&[8192, 8192]);
+    assert!(
+        group.len() >= LANE_MIN_BYTES,
+        "the measured frame must pass the byte threshold: {}",
+        group.len()
+    );
     let mut buffer = vec![0u8; group.len()];
 
     // Arm 1: the ordering thread's own seal work, blocks already returned.
