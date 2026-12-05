@@ -934,6 +934,13 @@ impl Drop for Slot<'_> {
 // including an unlocked close scan. Direct storage callers use `sealing`.
 // A durable-progress poll overlaps writes like a position proof: it takes no
 // append ticket and no flush barrier, and leaves its slot before it parks.
+// A live pin release removes one inventory entry under the live-control gate
+// and moves no bytes. As an exclusive control it waited for every active
+// stream operation, so a read lane's release at the queue front blocked every
+// later progress, adoption and resolve request while a parked proof held the
+// append ticket (observed: a `DurableProgress` poll queued 65 s). It has no
+// ordering dependency on those operations, so it overlaps them; the
+// live-control gate still orders it against fence, seal and retirement.
 pub(super) fn is_stream_request(request: &Request) -> bool {
     matches!(
         request,
@@ -943,6 +950,7 @@ pub(super) fn is_stream_request(request: &Request) -> bool {
             | Request::PreleaseLiveExtent { .. }
             | Request::AdoptLiveExtent { .. }
             | Request::ResolveLiveRecords { .. }
+            | Request::ReleaseLiveEpochPin { .. }
     )
 }
 
@@ -1337,10 +1345,15 @@ fn run(shared: &Shared) {
         // Live export creation reads file names and inodes and grants no
         // bytes: an owner-wide flush would only delay a read. So despite its
         // name, `read_owned_barrier` means "takes no owner-wide flush".
+        // A pin release removes one inventory entry and touches no WAL byte:
+        // an owner-wide flush would only couple read-side bookkeeping to the
+        // flusher, and a parked persist would hold the release (and, with it,
+        // the lane's control turn) for as long as the flush barrier stalls.
         let read_owned_barrier = match &request {
             Request::CheckpointPosition { .. }
             | Request::ResolveLiveRecords { .. }
-            | Request::OpenLiveExports { .. } => true,
+            | Request::OpenLiveExports { .. }
+            | Request::ReleaseLiveEpochPin { .. } => true,
             request => is_maintenance_request(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {

@@ -672,6 +672,40 @@ fn retirement_pause_refuses_outstanding_reads_and_blocks_admission() {
     assert_eq!(value, case.values[0]);
 }
 
+/// An idle lane keeps its owner pin for the reuse window of the next grant
+/// and then releases the pins no grant serves. The bound matters for the
+/// owner: a poisoned owner reaches terminal authority only when `live_pins`
+/// drains, so an idle lane must not hold pins without bound. The reuse after
+/// the release is a cache-level case (`tcp::live_read::pin_table_tests`).
+#[test]
+fn an_idle_lane_releases_its_unserved_pins_after_the_bound() {
+    let case = Case::new(1);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let value = case
+        .reader
+        .read(KeySpace(0), &case.key, case.positions[0])
+        .unwrap();
+    assert_eq!(
+        value.as_ref(),
+        Some(&case.values[0]),
+        "the fixture grant serves the member"
+    );
+    assert!(
+        owner_holds_live_pin(&case.fixture.node, OWNER_LOCAL_PIN),
+        "premise: the lane owns the fixture grant's pin"
+    );
+    // The production window is `LANE_PIN_IDLE_RELEASE`, which the Sui replay's
+    // one-to-two-second grant reuse never exceeds; a test shortens it.
+    case.reads
+        .bench_set_pin_idle_release(0, Some(Duration::from_millis(1)));
+    // The idle close drops the grant; the bound then releases its pin.
+    wait_for(&case, "the idle lane to release its pin", |case| {
+        !owner_holds_live_pin(&case.fixture.node, OWNER_LOCAL_PIN)
+    });
+    case.reads.stop();
+}
+
 /// A transport deadline is a transient, idempotent-read failure, not a
 /// permanent authority failure.
 ///

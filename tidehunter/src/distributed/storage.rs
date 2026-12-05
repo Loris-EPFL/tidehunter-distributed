@@ -4504,6 +4504,38 @@ impl PartitionLog {
         ))
     }
 
+    /// Test-only: the file indices this log serves: registered in the WAL file
+    /// table with a read-pin counter, extended to their final geometry and not
+    /// closed. A retirement can target exactly these files. `wal_files()` in
+    /// the dead-WAL tests is a directory view instead, and lists a preallocated
+    /// file the mapper has not extended or registered yet, which
+    /// [`Self::pin_file_for_test`] rejects.
+    #[cfg(test)]
+    pub(crate) fn live_serving_files_for_test(&self) -> Vec<u64> {
+        self.wal
+            .registered_file_indices_for_test()
+            .into_iter()
+            .filter(|&file| {
+                let Ok(segment) = self.live_segment(file) else {
+                    return false;
+                };
+                let Ok(metadata) = std::fs::metadata(&segment.path) else {
+                    return false;
+                };
+                let Some(global) = file.checked_mul(self.config().wal_file_bytes) else {
+                    return false;
+                };
+                self.wal
+                    .read_pin_counter(global, &metadata)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|pins| {
+                        pins.load(Ordering::Acquire) & crate::wal::Wal::READ_PIN_CLOSED == 0
+                    })
+            })
+            .collect()
+    }
+
     fn read_admission(&self) -> Result<parking_lot::RwLockReadGuard<'_, bool>, StorageError> {
         let admission = self.read_admission.read();
         if !*admission {

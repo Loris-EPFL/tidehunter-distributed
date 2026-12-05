@@ -764,6 +764,22 @@ impl Wal {
     #[cfg(feature = "experimental-distributed")]
     pub(crate) const READ_PIN_CLOSED: usize = 1 << (usize::BITS - 1);
 
+    /// Test-only: WAL file indices registered in the file table together with
+    /// a read-pin counter, in offset order. This is the set a retirement can
+    /// target; a file the mapper preallocated but has not registered yet is
+    /// absent even though it exists on disk.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn registered_file_indices_for_test(&self) -> Vec<u64> {
+        let files = self.files.load();
+        let mut ids: Vec<u64> = files
+            .read_pins
+            .as_ref()
+            .map(|pins| pins.keys().map(|id| id.as_u64()).collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Returns the pin counter for the registered inode containing `offset`.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn read_pin_counter(

@@ -909,7 +909,10 @@ impl FlightSignal {
 #[cfg(test)]
 type ReactorPause = Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>;
 
-type UnreleasedLiveGrant = (Arc<Mutex<Client>>, Vec<(u64, [u8; 16])>);
+type UnreleasedLiveGrant = (
+    Arc<Mutex<Client>>,
+    Vec<crate::distributed::tcp::live_read::UnreleasedPin>,
+);
 
 /// Test pause at the admission wait: reports the observed credit count and
 /// generation, then waits for the resume signal.

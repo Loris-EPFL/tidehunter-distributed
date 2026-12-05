@@ -12,6 +12,9 @@ mod subsystem_tests;
 #[path = "reconnect_tests.rs"]
 mod reconnect_tests;
 
+#[path = "pin_table_tests.rs"]
+mod pin_table_tests;
+
 #[test]
 fn namespace_device_is_owned_before_the_cached_grant_is_retired() {
     let mut lane = lane(4);
@@ -270,19 +273,17 @@ pub(crate) fn install_owner_local_token(
         segment,
     };
     let mut inventory = node.inventory.lock();
-    assert!(
-        inventory
-            .live_pins
-            .insert(
-                token,
-                crate::distributed::nvmeof::live_storage::LiveEpochPin {
-                    epoch: generation,
-                    session: 0,
-                    files: vec![lease.into_read_pin()],
-                },
-            )
-            .is_none()
-    );
+    // A repeated install is legal: the lane keeps an owner pin past its idle
+    // close, so the token of an earlier install may still be live here. The
+    // fixture guarantees one live pin per token, which `insert` replaces.
+    drop(inventory.live_pins.insert(
+        token,
+        crate::distributed::nvmeof::live_storage::LiveEpochPin {
+            epoch: generation,
+            session: 0,
+            files: vec![lease.into_read_pin()],
+        },
+    ));
     drop(inventory);
     install_existing_local(cache, location, token);
     path
@@ -304,12 +305,38 @@ pub(crate) fn install_existing_local(
     let io = LiveIo::new(namespace, 4, 65536, false).unwrap();
     let recorded = io.stats();
     let authority = location.segment.epoch;
+    // The grant no longer owns the pin: the lane table does, so this fixture
+    // puts the token a resolve would have returned in the table too. The
+    // session is the lane's adopted one; a fresh cache starts at 1
+    // (`connect_shared` starts there).
+    let session = if cache.client_session == 0 {
+        1
+    } else {
+        cache.client_session
+    };
+    let generation = segment.generation;
+    let file = segment.file_index;
+    cache.clock += 1;
+    match cache.pin_index(authority, session, generation, file) {
+        // The lane kept the pin of an earlier install across its idle close.
+        Some(index) => {
+            cache.pins[index].token = token;
+            cache.pins[index].last_used = cache.clock;
+        }
+        None => cache.pins.push(LanePin {
+            authority,
+            session,
+            generation,
+            file,
+            token,
+            last_used: cache.clock,
+        }),
+    }
     cache.grants.push(Grant {
         id: cache.next_grant,
         scope: GrantScope::File(location),
         authority,
-        session: 1,
-        tokens: smallvec::smallvec![(authority, token)],
+        session,
         io,
         inline_io: None,
         inline_recorded: LiveIoStats::default(),
@@ -645,9 +672,12 @@ fn idle_wait_blocks_without_spinning_and_a_waker_ends_it() {
 }
 
 struct Lane {
-    _dir: tempdir::TempDir,
-    client: Client,
+    // Fields drop in declaration order, so the cache goes before the client.
+    // A cached grant holds a controller lease; the pool is owned by the client
+    // and aborts in `Drop` while a lease user exists. Production stops every
+    // lane (`LiveReadCache::shutdown`) before its clients and pool go.
     cache: LiveReadCache,
+    client: Client,
     metrics: Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>,
     first: CompleteBatch,
     second: CompleteBatch,
@@ -655,6 +685,9 @@ struct Lane {
     b: VersionPosition,
     // Keeps the node behind the client alive.
     _running: super::super::tests::multiplexed::Running,
+    // Last: the controller pool's fixture controllers unlink their files from
+    // this directory in `Drop`.
+    _dir: tempdir::TempDir,
 }
 
 /// The member position of a fixture batch's first record at `batch_address`.
@@ -783,7 +816,6 @@ fn lane(slots: usize) -> Lane {
             }),
             authority: 1,
             session: 1,
-            tokens: smallvec::smallvec![(1, [file as u8; 16])],
             io,
             inline_io: None,
             inline_recorded: LiveIoStats::default(),
@@ -910,7 +942,6 @@ fn subsystem_lane() -> Lane {
         },
         authority: 1,
         session: 1,
-        tokens: SmallVec::new(),
         io,
         inline_io: None,
         inline_recorded: LiveIoStats::default(),
@@ -985,7 +1016,6 @@ fn shared_grant_route_names_the_opened_member() {
             file_bytes: 8192,
             slots: vec![None; 1024],
         },
-        None,
         7,
         LiveNamespaceAccess::ReadShared,
         Instant::now() + Duration::from_secs(1),
@@ -1037,7 +1067,6 @@ fn subsystem_grant_reads_two_files_as_two_flights_and_checks_generation() {
         scope: second_generation,
         authority: 1,
         session: 1,
-        tokens: SmallVec::new(),
         io: LiveIo::new(
             LiveNamespace::open_local_file(
                 &lane._dir.path().join("wal-0"),
@@ -1570,12 +1599,23 @@ fn failed_release_retains_token_for_later_cleanup() {
     let mut cache = LiveReadCache::default();
     // The token is recorded under the wrong authority: the owner refuses the
     // release and the lane retains the token for a later attempt.
-    cache.unreleased.push((2, token));
+    cache.unreleased.push(UnreleasedPin {
+        authority: 2,
+        session: 1,
+        token,
+    });
     assert!(cache.close(&mut client).is_err());
-    assert_eq!(cache.unreleased, vec![(2, token)]);
+    assert_eq!(
+        cache.unreleased,
+        vec![UnreleasedPin {
+            authority: 2,
+            session: 1,
+            token,
+        }]
+    );
     assert!(running.node.inventory.lock().live_pins.contains_key(&token));
     // A later attempt that names the authority the owner stored succeeds.
-    cache.unreleased[0].0 = 1;
+    cache.unreleased[0].authority = 1;
     cache.close(&mut client).unwrap();
     assert!(cache.unreleased.is_empty());
     assert!(!running.node.inventory.lock().live_pins.contains_key(&token));
@@ -1703,7 +1743,6 @@ fn pooled_file_grants() -> (
             1,
             target,
             GrantScope::File(location),
-            None,
             file + 1,
             LiveNamespaceAccess::ReadOnly,
             deadline,

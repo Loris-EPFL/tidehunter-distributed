@@ -756,6 +756,9 @@ impl LiveReadCache {
                         self.grants[index].outstanding() as u64,
                     );
                 }
+                // An inline read never wakes the worker: only the cache stamp
+                // keeps the idle pin window honest for it.
+                self.start_pin_window();
                 Ok(InlineHandle {
                     grant_index: index,
                     grant_id,

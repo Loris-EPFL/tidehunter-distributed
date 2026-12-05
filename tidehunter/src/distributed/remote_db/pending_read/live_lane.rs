@@ -381,8 +381,23 @@ pub(super) fn run(
                     let Some(cache) = owner.cache() else {
                         continue;
                     };
+                    // Past the reuse window, give up the pins no grant serves
+                    // too: an idle lane must not defer the owner's retirement
+                    // or terminal authority without bound. The window restarts
+                    // at every admitted read, inline ones included.
+                    let release = cache.pin_idle_due();
                     let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
                     let closed = cache.close(&mut client);
+                    if closed.is_ok() && release {
+                        // A release failure is ambiguous, not a broken lane:
+                        // the token stays queued for the next release and the
+                        // owning session releases it at close. Poisoning here
+                        // would turn one owner-side release error into a dead
+                        // read authority for every later read.
+                        let _ = cache.release_pins(&mut client);
+                        // One release per window, not on every idle tick.
+                        cache.start_pin_window();
+                    }
                     drop(client);
                     drop(owner);
                     if closed.is_err() {
@@ -452,9 +467,12 @@ pub(super) fn run(
             {
                 if !inbox.drains.is_empty() {
                     let mut client = lane.client.lock();
+                    // A test drains to stop the lanes for a reopen or a
+                    // retirement, exactly as `ReadService::stop` does: the
+                    // retained lane pins must go too, or the owner's Seal
+                    // refuses while they exist.
                     let result = cache
-                        .drain(&mut client, epoch, &mut inbox.done)
-                        .and_then(|()| cache.close(&mut client))
+                        .shutdown(&mut client, epoch, &mut inbox.done)
                         .map_err(|error| error.to_string());
                     drop(client);
                     if result.is_err() {
@@ -462,7 +480,8 @@ pub(super) fn run(
                     }
                     inbox.deliver();
                     for reply in inbox.drains.drain(..) {
-                        // Release: CQ retirement and grant close precede drain completion.
+                        // Release: CQ retirement, grant close and pin release
+                        // precede drain completion.
                         state.live_drains.fetch_sub(1, Ordering::Release);
                         let _ = reply.send(result.clone());
                     }
