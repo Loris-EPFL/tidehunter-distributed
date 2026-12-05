@@ -25,6 +25,13 @@ use buffers::*;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MERGE_MEMBERS: usize = 32;
+/// Reserved user data of the worker-wake poll request. Request tokens start at
+/// one and are bounded by the queue's slot count, so these values never name a
+/// frame.
+const WAKE_USER_DATA: u64 = u64::MAX;
+/// Reserved user data of the poll-remove request issued when the wake is
+/// released or the queue shuts down.
+const WAKE_CANCEL_USER_DATA: u64 = u64::MAX - 1;
 // Assigned lazily only to queues carrying a sampled read.
 static NEXT_TRACE_QUEUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -313,6 +320,15 @@ pub struct LiveIo {
     /// enter posted, so their I/O stage starts at the submit syscall even when
     /// the submission was merged into the leader's waiting enter.
     last_submit_at: Option<Instant>,
+    /// Worker wake eventfd that producers and the committer write.
+    wake_fd: Option<RawFd>,
+    /// The ring watches `wake_fd` with a poll request, so a write posts a CQE
+    /// and ends a blocked enter. False after a refusal or at teardown.
+    wake_poll_enabled: bool,
+    /// One poll request is queued or in the kernel for `wake_fd`.
+    wake_poll_armed: bool,
+    #[cfg(test)]
+    wake_poll_completions: u64,
     #[cfg(test)]
     fail_buffer_after: Option<usize>,
     #[cfg(test)]
@@ -408,6 +424,11 @@ impl LiveIo {
             },
             used_bytes: 0,
             last_submit_at: None,
+            wake_fd: None,
+            wake_poll_enabled: false,
+            wake_poll_armed: false,
+            #[cfg(test)]
+            wake_poll_completions: 0,
             #[cfg(test)]
             fail_buffer_after: None,
             #[cfg(test)]
@@ -506,8 +527,145 @@ impl LiveIo {
         }
     }
 
-    pub(crate) fn register_worker_wake(&self, fd: std::os::fd::RawFd) -> io::Result<()> {
+    /// Watch the worker wake eventfd with a ring poll request.
+    ///
+    /// A producer or the committer writes this descriptor, so its poll CQE
+    /// ends a blocked `io_uring_enter(GETEVENTS)` exactly as a frame CQE does.
+    /// The descriptor is deliberately *not* registered as the ring completion
+    /// eventfd in this mode: that signal would make the poll fire on its own
+    /// CQEs. One-shot poll, re-armed after every completion; the eventfd is
+    /// level-triggered, so a write that races the re-arm still fires.
+    ///
+    /// A refused descriptor falls back to registering the completion eventfd,
+    /// which the caller's wake-poll path uses instead.
+    pub(crate) fn register_worker_wake(&mut self, fd: RawFd) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: fcntl F_GETFD reads descriptor flags and touches no memory.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        self.wake_fd = Some(fd);
+        self.wake_poll_enabled = true;
+        self.wake_poll_armed = false;
+        if self.push_wake_poll() {
+            return Ok(());
+        }
+        self.wake_poll_enabled = false;
         self.ring.register_eventfd(fd)
+    }
+
+    /// Whether a ring poll watches the worker wake. The caller keeps the ring
+    /// wait for a wait with no completion when this is true; otherwise it
+    /// polls the descriptor itself.
+    pub(crate) fn wake_poll_active(&self) -> bool {
+        self.wake_poll_enabled
+    }
+
+    /// Stop watching the worker wake; the caller releases the descriptor. The
+    /// poll removal is queued so teardown does not leave the request armed.
+    pub(crate) fn clear_worker_wake(&mut self) {
+        self.cancel_wake_poll();
+        self.wake_fd = None;
+    }
+
+    /// Queue one one-shot poll on the worker wake. False leaves the SQ as it
+    /// was (full), and the next progress pass retries.
+    fn push_wake_poll(&mut self) -> bool {
+        let Some(fd) = self.wake_fd else {
+            return false;
+        };
+        // SAFETY: the eventfd stays open for as long as this queue owns the
+        // wake, and the poll entry names no buffer. The kernel holds its own
+        // file reference for the request.
+        let pushed = unsafe { self.ring.push(&[(Sqe::PollAdd { fd }, WAKE_USER_DATA)]) };
+        if pushed {
+            self.queued.push_back(WAKE_USER_DATA);
+            self.wake_poll_armed = true;
+        }
+        pushed
+    }
+
+    /// Put the one-shot poll back after its CQE. Called at the end of every
+    /// progress pass, so a consumed wake is re-armed before the next wait and
+    /// the next enter submits it with its other SQEs.
+    fn ensure_wake_poll(&mut self) {
+        if self.wake_poll_enabled && !self.wake_poll_armed && !self.closed {
+            let _ = self.push_wake_poll();
+        }
+    }
+
+    /// Remove the wake poll at teardown, or when the caller takes the
+    /// descriptor back. A full SQ drops the removal; dropping the ring cancels
+    /// the request.
+    fn cancel_wake_poll(&mut self) {
+        if self.wake_poll_enabled && self.wake_poll_armed {
+            // SAFETY: the remove entry names the poll request's user data and
+            // no buffer.
+            let pushed = unsafe {
+                self.ring.push(&[(
+                    Sqe::PollRemove {
+                        target: WAKE_USER_DATA,
+                    },
+                    WAKE_CANCEL_USER_DATA,
+                )])
+            };
+            if pushed {
+                self.queued.push_back(WAKE_CANCEL_USER_DATA);
+            }
+        }
+        self.wake_poll_enabled = false;
+        self.wake_poll_armed = false;
+    }
+
+    /// Consume the wake poll's CQE. It is not a frame completion: drain the
+    /// eventfd once and let the next progress pass re-arm the poll.
+    fn handle_wake_completion(&mut self, result: i32) {
+        self.wake_poll_armed = false;
+        #[cfg(test)]
+        {
+            self.wake_poll_completions += 1;
+        }
+        if !self.wake_poll_enabled {
+            return;
+        }
+        if result < 0 {
+            // A kernel without poll support, or a canceled request, must not
+            // spin. Fall back to the completion eventfd and the caller's poll;
+            // the clamp still bounds a silent ring.
+            self.wake_poll_enabled = false;
+            if !self.closed
+                && -result != libc::ECANCELED
+                && let Some(fd) = self.wake_fd
+            {
+                let _ = self.ring.register_eventfd(fd);
+            }
+            return;
+        }
+        if let Some(fd) = self.wake_fd {
+            let mut value = 0u64;
+            // SAFETY: value is writable for eight bytes and fd is the worker's
+            // open eventfd.
+            let read = unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) };
+            if read < 0 {
+                let error = io::Error::last_os_error();
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    // A descriptor that cannot be drained would make the
+                    // level-triggered poll fire forever; stop watching it and
+                    // leave the clamp (and the completion-eventfd poll) as the
+                    // bounds.
+                    self.wake_poll_enabled = false;
+                    if !self.closed {
+                        let _ = self.ring.register_eventfd(fd);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn attach(
@@ -1275,6 +1433,12 @@ impl LiveIo {
     pub fn begin_shutdown(&mut self) {
         self.closed = true;
         self.shutdown_at.get_or_insert_with(Instant::now);
+        // Remove the wake poll so teardown does not leave it armed. The
+        // cancellation CQE is drained by `progress` and is not a request.
+        self.cancel_wake_poll();
+        // Submit the removal (and any queued request) now; with no request
+        // left to drain, `shutdown` would otherwise only drop the ring.
+        let _ = self.flush_submissions();
     }
     /// Submit queued SQEs and wait for a CQE until the timeout. Polled queues
     /// spin with non-blocking kernel enters; interrupt queues sleep.
@@ -1364,25 +1528,23 @@ impl LiveIo {
         // Even ETIME/EINTR may follow consumed SQEs. With no SQPOLL and one
         // queue owner, the SQ head gives the exact number consumed by this enter.
         let submitted = pending - self.ring.queued();
-        // A polled enter with no queued SQE only reaps completions: it is not
-        // submission time. The interrupt ring keeps its accounting unchanged.
-        if pending > 0 || !self.polled {
-            let elapsed = started.elapsed();
-            self.stats.submit_ns += elapsed.as_nanos();
-            if submitted != 0 {
-                // An inline flight's I/O stage starts when the enter that posts
-                // it starts, so a merged submit-and-wait enter stays inside the
-                // stage exactly as the separate wait enter did before.
-                self.last_submit_at = Some(started);
-            }
-        }
-        self.stats.submissions += submitted as u64;
-        self.stats.submit_calls += u64::from(submitted != 0);
+        // Stop the submission clock before the per-token bookkeeping: this
+        // interval is the enter syscall, not the work done after it.
+        let elapsed = started.elapsed();
+        let mut requests = 0usize;
         for _ in 0..submitted {
             let Some(token) = self.queued.pop_front() else {
                 eprintln!("live io: submitted SQE has no queued token");
                 std::process::abort()
             };
+            if token == WAKE_USER_DATA {
+                // Armed at push time; the CQE handler clears it.
+                continue;
+            }
+            if token == WAKE_CANCEL_USER_DATA {
+                continue;
+            }
+            requests += 1;
             let Some(op) = self.operations.get_mut(&token) else {
                 eprintln!("live io: queued token {token} has no operation");
                 std::process::abort()
@@ -1405,6 +1567,21 @@ impl LiveIo {
                 trace.event_io("live_io_sqe_submitted", queue, token);
             }
         }
+        // A polled enter with no queued SQE only reaps completions: it is not
+        // submission time. The interrupt ring keeps its accounting unchanged.
+        if pending > 0 || !self.polled {
+            self.stats.submit_ns += elapsed.as_nanos();
+            if requests != 0 {
+                // An inline flight's I/O stage starts when the enter that posts
+                // it starts, so a merged submit-and-wait enter stays inside the
+                // stage exactly as the separate wait enter did before.
+                self.last_submit_at = Some(started);
+            }
+        }
+        // Wake-poll entries are not data submissions: keep the per-frame
+        // submission counters on the request SQEs only.
+        self.stats.submissions += requests as u64;
+        self.stats.submit_calls += u64::from(requests != 0);
     }
     fn mark_submission_error(&mut self, error: &io::Error) {
         self.stats.errors += 1;
@@ -1450,11 +1627,22 @@ impl LiveIo {
                 }
             }
         }
+        self.ensure_wake_poll();
         let _ = self.flush_submissions();
-        for _ in 0..self.operations.len() {
+        // Frame CQEs, one wake-poll CQE and one poll-remove CQE can be present
+        // in one pass. The wake entries are handled here and are not requests.
+        let limit = self.operations.len() + 2;
+        for _ in 0..limit {
             let Some((user_data, result)) = self.ring.next_completion() else {
                 break;
             };
+            if user_data == WAKE_USER_DATA {
+                self.handle_wake_completion(result);
+                continue;
+            }
+            if user_data == WAKE_CANCEL_USER_DATA {
+                continue;
+            }
             let Some(op) = self.operations.remove(&user_data) else {
                 eprintln!("live io: CQE {user_data} has no operation");
                 std::process::abort()
@@ -1615,6 +1803,10 @@ impl LiveIo {
                 on_completion(completion);
             }
         }
+        // A consumed wake leaves the one-shot poll unarmed. Queue it now, while
+        // this pass still owns the ring: the next wait's enter submits it in
+        // the same syscall, and the level-triggered eventfd closes the gap.
+        self.ensure_wake_poll();
         let now = Instant::now();
         let expired = |at: Instant| {
             now.checked_duration_since(at)

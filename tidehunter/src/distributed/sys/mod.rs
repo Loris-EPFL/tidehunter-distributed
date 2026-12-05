@@ -44,4 +44,12 @@ pub(crate) enum Sqe {
         fd: std::os::fd::RawFd,
         fixed_file: bool,
     },
+    /// Wait until `fd` reports `POLLIN`. The owner uses it on the worker wake
+    /// eventfd, so a producer or committer write posts a CQE and wakes a
+    /// blocked `io_uring_enter`; the eventfd counter is read by the owner when
+    /// the completion is reaped. One-shot: the owner re-arms it.
+    PollAdd { fd: std::os::fd::RawFd },
+    /// Remove the poll request whose user data is `target` (the kernel's
+    /// `IORING_OP_POLL_REMOVE`).
+    PollRemove { target: u64 },
 }

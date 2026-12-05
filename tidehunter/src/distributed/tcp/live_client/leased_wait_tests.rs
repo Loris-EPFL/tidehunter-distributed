@@ -1,6 +1,8 @@
-//! The leased write-worker wait: spin before a park, and drain the wake
-//! descriptor only when `poll` reported it readable.
+//! The leased write-worker wait: a flight blocks in the ring enter for its
+//! CQE or a polled work wake, and the ppoll fallback drains the wake only when
+//! `poll` reported it readable.
 
+use super::LEASED_WAIT_CLAMP;
 use super::leased_tests::Fixture;
 use super::leased_wake_readable;
 use crate::distributed::durability::DurabilityTier;
@@ -176,14 +178,11 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
     client.clear_worker_wake();
 }
 
-/// An empty ring parks, an armed wake ends the park without a timeout, and the
-/// wait drains that wake.
-///
-/// The test arms the wake itself. The kernel arms the same descriptor when a
-/// CQE posts, so this is the signal the parked worker receives; the test does
-/// not depend on the timing of the CQE behind the held completion.
+/// A producer's wake ends a wait that has a flight outstanding: the ring poll
+/// posts a wake CQE, so the wait returns before the clamp. Frame 1 stays held,
+/// and the frame submitted next is entered before frame 1's CQE is released.
 #[test]
-fn leased_wait_parks_on_the_completion_wake_and_drains_it() {
+fn leased_wait_wake_poll_wakes_a_held_flight() {
     let fixture = Fixture::new(DurabilityTier::Native, 32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
@@ -197,10 +196,10 @@ fn leased_wait_parks_on_the_completion_wake_and_drains_it() {
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(1)
         ),
-        "the fixture frame was not submitted with the first flight id"
+        "the fixture frame was not submitted"
     );
     // Reap the CQE into the held slot: the frame stays open and the ring is
-    // empty, which is the state that has to park. Progress repeats until the
+    // empty, which is the state that has to block. Progress repeats until the
     // queue reports the write reaped, because the kernel posts the CQE after
     // the entering syscall returns.
     let mut released = Vec::new();
@@ -215,40 +214,105 @@ fn leased_wait_parks_on_the_completion_wake_and_drains_it() {
             .expect("a held completion is not an error");
         assert!(released.is_empty(), "a held completion released its frame");
     }
+    // A producer writes the same eventfd the ring polls. Skip the spin so the
+    // enter itself has to claim the wake CQE.
+    client.leased_test_skip_wait_spin(true);
     wake.signal();
+    let started = Instant::now();
     client
         .wait_leased_flights(true)
-        .expect("the armed wake ends the park");
+        .expect("a wake CQE ends a flight wait");
+    let waited = started.elapsed();
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
         counts.leased_worker_spin_hits, 0,
-        "the spin claimed a completion the ring no longer held"
+        "the skipped spin claimed a completion"
     );
     assert_eq!(
         counts.leased_worker_waits, 1,
-        "the parked wait was not counted"
+        "the flight wait was not counted"
     );
     assert_eq!(
         counts.leased_worker_wait_timeouts, 0,
-        "the armed wake did not end the park"
+        "the wake CQE ended the wait, not the timeout clamp"
     );
-    assert_eq!(wake.take(), None, "the parked wait left the wake undrained");
-    client.leased_test_release_held();
+    assert_eq!(
+        counts.leased_worker_wait_polls, 0,
+        "a flight wait polled the work wake instead of entering the ring"
+    );
+    assert!(
+        waited <= LEASED_WAIT_CLAMP.saturating_mul(50),
+        "one flight wait took {waited:?}, past its {:?} outer bound",
+        LEASED_WAIT_CLAMP
+    );
+    // Progress consumes the wake CQE, drains the eventfd once and re-arms the
+    // poll; the held frame still owns its slot.
     client
-        .drain_leased_flights(&mut released, None)
-        .expect("the released completion drains");
-    assert_eq!(released.len(), 1, "the held write released no frame");
-    assert_eq!(released[0].0, 1, "the released frame differs");
+        .progress_leased_flights(&mut released, None)
+        .expect("the wake CQE is not a frame completion");
+    assert!(released.is_empty(), "the held frame released early");
+    assert_eq!(
+        client
+            .live_writer
+            .as_ref()
+            .expect("a bound leased queue")
+            .io
+            .wake_poll_completions(),
+        1,
+        "the wake CQE was not reaped exactly once"
+    );
+    assert_eq!(
+        wake.take(),
+        None,
+        "the wake handler did not drain the eventfd once"
+    );
+    // New work is entered while frame 1 is still unreleased. Release is
+    // prefix-ordered, so observe the enter before releasing frame 1.
+    assert!(
+        matches!(
+            client
+                .submit_leased_group(1, vec![fixture.batch(1)], &timeline, 2, true, false)
+                .expect("the fixture submits a second frame"),
+            LeasedSubmit::Submitted(2)
+        ),
+        "the window had room for the new frame"
+    );
+    let entered = submitted_writes(&client);
+    client
+        .wait_leased_flights(true)
+        .expect("the new frame's wait is not an error");
+    assert_eq!(
+        submitted_writes(&client) - entered,
+        1,
+        "the new frame was not submitted after the bounded wait"
+    );
+    client.leased_test_release_held();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while released.len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the released frames did not both drain"
+        );
+        client
+            .wait_leased_flights(true)
+            .expect("the pair's wait is not an error");
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("the pair drains in prefix order");
+    }
+    assert_eq!(
+        released.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2],
+        "the released prefix differs"
+    );
     client.clear_worker_wake();
 }
 
-/// A park waits for a completion the kernel can deliver, and the kernel's own
-/// wake ends it. The queued SQE reaches the ring before the park, and at least
-/// one park on the registered descriptor returns `POLLIN`. The test never
-/// signals the descriptor, and the `POLLIN` count is separate from the wait
-/// counters, so neither the ring-wait fallback nor an interrupt can satisfy it.
+/// A flight wait enters the ring for a completion the kernel delivers, and the
+/// CQE ends it without a poll slice. The queued SQE reaches the ring before the
+/// enter, so no frame can wait for a submission that never started.
 #[test]
-fn leased_wait_kernel_completion_ends_the_park() {
+fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
     let fixture = Fixture::new(DurabilityTier::Native, 32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
@@ -256,7 +320,7 @@ fn leased_wait_kernel_completion_ends_the_park() {
     client.set_worker_wake(wake.registration());
     assert!(
         client.live_leased.worker_wake_registered,
-        "the fixture queue did not register the wake descriptor, so the park would take the fallback"
+        "the fixture queue did not register the wake descriptor"
     );
     let timeline = WriteTimeline::default();
     let frames = 16u64;
@@ -301,13 +365,18 @@ fn leased_wait_kernel_completion_ends_the_park() {
         assert_eq!(
             submitted_writes(&client) - entered,
             1,
-            "the park of frame {sequence} did not enter its queued write first"
+            "the wait of frame {sequence} did not enter its queued write first"
         );
     }
-    let pollin = client.leased_test_wake_pollins();
-    assert!(
-        pollin > 0,
-        "{frames} frames completed, and no registered wake reported POLLIN: every park took the fallback, a timeout or an interrupt"
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.leased_worker_wait_polls, 0,
+        "{frames} flight waits polled the work wake; the ring enter must claim every CQE"
+    );
+    assert_eq!(
+        client.leased_test_wake_pollins(),
+        0,
+        "{frames} flight waits read the work wake, which only a wait with no flight may do"
     );
     client
         .close_leased_extent(&mut Vec::new(), None)
@@ -351,9 +420,9 @@ fn submit_until_ring_ready(client: &mut Client, from: &Fixture) {
     }
 }
 
-/// A completion already in the ring ends the wait without one poll syscall,
-/// even when the wake descriptor is empty. This is the state the old single
-/// poll paid the whole 1 ms clamp for.
+/// A completion already in the ring ends the authoritative wait without one
+/// poll syscall, even when the work wake is empty. This is the state the old
+/// single poll paid the whole 1 ms clamp for.
 #[test]
 fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
     let fixture = Fixture::new(DurabilityTier::Native, 32768);
@@ -362,32 +431,32 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
     client.leased_test_hold_completions(&[]);
     client.set_worker_wake(wake.registration());
     submit_until_ring_ready(&mut client, &fixture);
-    // Drain the signal the CQE posted, so `poll` would block on this
-    // descriptor: the ring, not the wake, is what ends the wait.
-    assert!(
-        wake.take().is_some(),
-        "the posted CQE did not signal the registered wake"
-    );
+    // The wake is silent: no producer wrote it and the kernel no longer
+    // signals it for CQEs, so the frame CQE is the only completion.
+    assert_eq!(wake.take(), None, "the fixture signalled the work wake");
     client.leased_test_skip_wait_spin(true);
+    let before = fixture.metrics.snapshot().counts;
     client
         .wait_leased_flights(true)
         .expect("a posted completion ends the wait");
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
         counts.leased_worker_spin_hits, 0,
-        "the pre-park spin was skipped, so the ring check inside the poll loop found the CQE"
+        "the pre-park spin was skipped, so the ring enter found the CQE"
     );
     assert_eq!(
-        counts.leased_worker_waits, 1,
+        counts.leased_worker_waits - before.leased_worker_waits,
+        1,
         "the wait was not counted exactly once"
     );
     assert_eq!(
-        counts.leased_worker_wait_timeouts, 1,
-        "the wait ended without a readable wake, which is the timeout class"
+        counts.leased_worker_wait_timeouts, before.leased_worker_wait_timeouts,
+        "the ring enter claimed the posted CQE, which is a completion and not a timeout"
     );
     assert_eq!(
-        counts.leased_worker_wait_polls, 0,
-        "the ring check had to spend a poll syscall"
+        counts.leased_worker_wait_polls - before.leased_worker_wait_polls,
+        0,
+        "the authoritative wait spent a poll syscall"
     );
     let mut released = Vec::new();
     client
@@ -397,80 +466,82 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
     client.clear_worker_wake();
 }
 
-/// A wake that arrives while the loop polls ends the wait in that slice, and
-/// the slices spent are counted.
+/// With no completion outstanding, a committer release is a work wait. When
+/// the ring cannot watch the wake, the fallback polls the descriptor and the
+/// committer's write ends it. The ring stays empty, so only the poll can.
 #[test]
-fn leased_wait_wake_inside_a_slice_ends_the_wait() {
+fn leased_wait_work_wait_falls_back_to_the_wake_poll() {
     let fixture = Fixture::new(DurabilityTier::Native, 32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[1]);
-    client.set_worker_wake(wake.registration());
+    // Bind the leased queue first: the wake registration and the fallback
+    // below act on its ring, and the fixture has no live writer before the
+    // first accepted frame.
     let timeline = WriteTimeline::default();
-    assert!(
-        matches!(
-            client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true, false)
-                .expect("the fixture submits one frame"),
-            LeasedSubmit::Submitted(1)
-        ),
-        "the fixture frame was deferred"
+    client
+        .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &timeline, 2)
+        .expect("the fixture binds the leased queue");
+    client.set_worker_wake(wake.registration());
+    let directory = tempdir::TempDir::new("leased-work-wait").expect("a unique ledger directory");
+    let ledger = super::commit::CommitLedger::open(&directory.path().join("commit.log"))
+        .expect("the commit ledger opens");
+    client.live_leased.committer = Some(
+        super::committer::CommitCommitter::start(ledger, Some(wake.registration()))
+            .expect("the committer starts"),
     );
-    // Reap the CQE into the held slot: the ring stays empty, so the wait has
-    // to poll and cannot end on the ring check.
-    let mut released = Vec::new();
+    // Make the ring refuse the wake poll, as an unsupported kernel does. The
+    // fallback registers the completion eventfd for the poll below.
+    client
+        .live_writer
+        .as_mut()
+        .expect("a bound leased queue")
+        .io
+        .force_ppoll_fallback();
+    // One record makes the committer append, sync and signal the work wake.
+    client
+        .live_leased
+        .committer
+        .as_ref()
+        .expect("a committer")
+        .try_commit(super::commit::CommitRecord {
+            mode: super::commit::MODE_WITNESS,
+            epoch: 1,
+            token: [1; 16],
+            committed_end: 4096,
+            frame_count: 1,
+            receipt_digest: [2; 32],
+        })
+        .expect("the committer queue has room");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while client.leased_test_reaped_writes() == 0 {
+    while client.leased_test_wake_pollins() == 0 {
         assert!(
             Instant::now() < deadline,
-            "the fixture ring posted no write CQE"
+            "the committer never signalled the work wake"
         );
         client
-            .progress_leased_flights(&mut released, None)
-            .expect("a held completion is not an error");
+            .wait_leased_flights(true)
+            .expect("a work wait without a flight is not an error");
     }
-    // The held CQE still signalled the registered wake when it posted: drain
-    // it, so the only readable event is the one this test arms below.
-    assert!(
-        wake.take().is_some(),
-        "the held completion did not signal the registered wake"
-    );
-    client.leased_test_signal_wake_after_polls(1);
-    client
-        .wait_leased_flights(true)
-        .expect("the signalled wake ends the wait");
     let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(
-        counts.leased_worker_waits, 1,
-        "the wait was not counted exactly once"
+    assert!(
+        counts.leased_worker_waits >= 1,
+        "the work wait was not counted"
     );
     assert!(
-        counts.leased_worker_wait_timeouts == 0,
-        "the signalled wake ended the wait, so it is not a timeout (polls {}, waits {}, spin {})",
-        counts.leased_worker_wait_polls,
-        counts.leased_worker_waits,
-        counts.leased_worker_spin_hits
+        counts.leased_worker_wait_polls >= 1,
+        "the fallback wait did not poll the work wake"
     );
     assert!(
-        counts.leased_worker_wait_polls == 2,
-        "the first slice timed out and the second reported the wake (polls {}, timeouts {}, spin {})",
-        counts.leased_worker_wait_polls,
-        counts.leased_worker_wait_timeouts,
-        counts.leased_worker_spin_hits
+        client.leased_test_wake_pollins() > 0,
+        "the committer's write did not report readable"
     );
-    assert_eq!(wake.take(), None, "the wait left its own signal undrained");
-    client.leased_test_release_held();
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the released completion drains");
-    assert_eq!(released.len(), 1, "the held write released no frame");
     client.clear_worker_wake();
 }
 
-/// One wait call covers at most the clamp window and spends at most 20 slices,
-/// while the flight deadline that the caller repeats against stays in place.
+/// One flight wait call covers at most the clamp window, while the flight
+/// deadline that the caller repeats against stays in place.
 #[test]
-fn leased_wait_clamp_bounds_one_call_and_counts_its_slices() {
+fn leased_wait_clamp_bounds_one_flight_call() {
     let fixture = Fixture::new(DurabilityTier::Native, 32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
@@ -497,15 +568,14 @@ fn leased_wait_clamp_bounds_one_call_and_counts_its_slices() {
             .progress_leased_flights(&mut released, None)
             .expect("a held completion is not an error");
     }
-    // The held CQE still signalled the registered wake when it posted: drain
-    // it, so the wait below has to spend its slices.
-    assert!(
-        wake.take().is_some(),
-        "the held completion did not signal the registered wake"
-    );
+    // The wake stays silent: the kernel no longer signals it for a frame CQE,
+    // so the wait below enters an empty ring and stops at the clamp.
+    assert_eq!(wake.take(), None, "the fixture signalled the work wake");
+    let started = Instant::now();
     client
         .wait_leased_flights(true)
         .expect("a wait without a completion is not an error");
+    let waited = started.elapsed();
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
         counts.leased_worker_waits, 1,
@@ -513,12 +583,16 @@ fn leased_wait_clamp_bounds_one_call_and_counts_its_slices() {
     );
     assert_eq!(
         counts.leased_worker_wait_timeouts, 1,
-        "no completion or wake arrived, which is the timeout class"
+        "no completion arrived, which is the timeout class"
+    );
+    assert_eq!(
+        counts.leased_worker_wait_polls, 0,
+        "a flight wait polled the work wake instead of entering the ring"
     );
     assert!(
-        (1..=20).contains(&counts.leased_worker_wait_polls),
-        "one clamp window spends between one and twenty 50 us slices, spent {}",
-        counts.leased_worker_wait_polls
+        waited <= LEASED_WAIT_CLAMP.saturating_mul(50),
+        "one flight wait took {waited:?}, past its {:?} clamp bound",
+        LEASED_WAIT_CLAMP
     );
     assert!(
         !client.live_leased.slots.is_empty(),
@@ -532,21 +606,22 @@ fn leased_wait_clamp_bounds_one_call_and_counts_its_slices() {
     client.clear_worker_wake();
 }
 
-/// A completion that posts while the loop polls ends the wait on the ring
-/// check, even though the kernel's wake went to a descriptor the wait never
-/// reads. This is the missed-wake workload F2 targets; the frame is synced
-/// (synchronous tier), so its CQE cannot be ready before the first slice.
+/// A completion that posts during the ring enter is harvested without a poll
+/// slice, even though the kernel's wake went to a descriptor the wait never
+/// reads. The frame is synced (synchronous tier), so the CQE can post after
+/// one clamp; the test repeats the bounded wait until the frame is released
+/// and asserts that no wait in the loop polled.
 #[test]
-fn leased_wait_ring_check_harvests_a_completion_posted_during_the_polls() {
+fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
     let registered = WakeFd::new();
     let inert = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
     client.set_worker_wake(registered.registration());
-    // The wait polls `worker_wake`. Point it at the inert descriptor while the
-    // ring keeps the registered one: the kernel still signals the completion,
-    // but the wait cannot be woken by it.
+    // A work wait would poll `worker_wake`. Point it at the inert descriptor
+    // while the ring keeps the registered one: a flight wait must still end
+    // without touching either descriptor.
     client.live_leased.worker_wake = Some(inert.registration());
     let timeline = WriteTimeline::default();
     assert!(
@@ -558,56 +633,38 @@ fn leased_wait_ring_check_harvests_a_completion_posted_during_the_polls() {
         ),
         "the fixture frame was deferred"
     );
-    let started = Instant::now();
-    client
-        .wait_leased_flights(true)
-        .expect("a posted completion ends the wait");
-    let waited = started.elapsed();
-    let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(
-        counts.leased_worker_waits, 1,
-        "the wait was not counted exactly once"
-    );
-    assert_eq!(
-        counts.leased_worker_wait_timeouts, 1,
-        "the wait ended without a readable wake, which is the timeout class"
-    );
-    assert!(
-        counts.leased_worker_wait_polls >= 1,
-        "the synced frame must take longer than the first ring check: waited {waited:?}"
-    );
-    // The wait polled the inert descriptor, so the completion it harvested
-    // could only come from the ring check; no readable event is left there.
-    assert_eq!(
-        inert.take(),
-        None,
-        "the wait returned with the inert descriptor still readable"
-    );
-    // A synchronous acknowledgement can need its covering flush too, so the
-    // release may follow one more wait and progress.
+    let before = fixture.metrics.snapshot().counts;
     let mut released = Vec::new();
-    client
-        .progress_leased_flights(&mut released, None)
-        .expect("the posted completion is delivered");
     let deadline = Instant::now() + Duration::from_secs(5);
     while released.is_empty() {
         assert!(
             Instant::now() < deadline,
-            "the harvested write released no frame"
+            "the synced write released no frame"
         );
         client
             .wait_leased_flights(true)
-            .expect("the covering flush's wait is not an error");
+            .expect("the authoritative wait is not an error");
         client
             .progress_leased_flights(&mut released, None)
-            .expect("the covering flush is delivered");
+            .expect("the synced completion is delivered");
     }
+    let counts = fixture.metrics.snapshot().counts;
+    assert!(
+        counts.leased_worker_waits > before.leased_worker_waits,
+        "no wait was counted for the synced write"
+    );
+    assert_eq!(
+        counts.leased_worker_wait_polls, before.leased_worker_wait_polls,
+        "an authoritative wait spent a poll syscall"
+    );
+    assert_eq!(inert.take(), None, "a wait polled the inert descriptor");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
     client.clear_worker_wake();
 }
 
-/// A wait that starts past its flight deadline returns without a poll slice,
-/// and one that starts before it never runs past it.
+/// A wait that starts past its flight deadline enters the ring with a zero
+/// timeout and spends no poll slice, and one that starts before it stops at
+/// the deadline instead of a fresh clamp window.
 #[test]
 fn leased_wait_deadline_expiry_returns_without_a_poll() {
     let fixture = Fixture::new(DurabilityTier::Native, 32768);
@@ -636,10 +693,9 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
             .progress_leased_flights(&mut released, None)
             .expect("a held completion is not an error");
     }
-    assert!(
-        wake.take().is_some(),
-        "the held completion did not signal the registered wake"
-    );
+    // The wake is silent, so the held frame's completion is the only CQE that
+    // ever existed; the waits below must time out at the deadline.
+    assert_eq!(wake.take(), None, "the fixture signalled the work wake");
     // Pin the flight deadline: the second call must stop at it, not at a
     // fresh clamp window, and a call past it must spend no slice.
     client.live_leased.slots.at_mut(0).unwrap().deadline =
@@ -648,10 +704,9 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
         .wait_leased_flights(true)
         .expect("the first window is not an error");
     let first = fixture.metrics.snapshot().counts;
-    assert!(
-        (1..=20).contains(&first.leased_worker_wait_polls),
-        "the first window spends between one and twenty slices, spent {}",
-        first.leased_worker_wait_polls
+    assert_eq!(
+        first.leased_worker_wait_polls, 0,
+        "the first window polled the work wake instead of entering the ring"
     );
     client
         .wait_leased_flights(true)

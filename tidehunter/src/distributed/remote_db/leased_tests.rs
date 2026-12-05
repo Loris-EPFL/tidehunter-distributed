@@ -1339,7 +1339,12 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_in_prefix_order() {
             .collect();
         drop(guard);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while fixture.metrics.snapshot().counts.max_leased_in_flight < 4 {
+        // Peak occupancy and its per-submission sample are separate relaxed
+        // updates. Wait until both name all four frames, not only the peak.
+        while {
+            let counts = fixture.metrics.snapshot().counts;
+            !(counts.max_leased_in_flight >= 4 && counts.leased_slots_in_flight_samples >= 4)
+        } {
             assert!(
                 Instant::now() < deadline,
                 "the window never filled behind the held front: {:?}",
