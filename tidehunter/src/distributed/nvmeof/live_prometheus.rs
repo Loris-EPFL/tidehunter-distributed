@@ -38,6 +38,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Acknowledgement waits that found a completion already posted and did not park",
         ),
         (
+            "leased_worker_spin_skips_total",
+            c.leased_worker_spin_skips,
+            false,
+            "Acknowledgement waits whose pre-park spin the expected-completion gate turned off",
+        ),
+        (
             "leased_worker_wait_timeouts_total",
             c.leased_worker_wait_timeouts,
             false,

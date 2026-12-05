@@ -2,9 +2,9 @@
 //! CQE or a polled work wake, and the ppoll fallback drains the wake only when
 //! `poll` reported it readable.
 
-use super::LEASED_WAIT_CLAMP;
 use super::leased_tests::Fixture;
 use super::leased_wake_readable;
+use super::{LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_span_ewma};
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::tcp::{Client, LeasedSubmit};
 use crate::distributed::write_timeline::WriteTimeline;
@@ -108,7 +108,9 @@ fn leased_wake_read_requires_poll_to_report_readable() {
 }
 
 /// A posted CQE ends the wait without a park and without a wake-descriptor
-/// read: the parked path is the slow path, not the first choice.
+/// read: the parked path is the slow path, not the first choice. The
+/// expected-completion gate needs history, so the test harvests one frame
+/// before it checks the spin on the next.
 #[test]
 fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
     let fixture = Fixture::new(DurabilityTier::Native, 32768);
@@ -120,38 +122,29 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
         client.live_leased.worker_wake_registered,
         "the fixture queue did not register the wake descriptor"
     );
-    let timeline = WriteTimeline::default();
-    assert!(
-        matches!(
-            client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true, false)
-                .expect("the fixture submits one frame"),
-            LeasedSubmit::Submitted(1)
-        ),
-        "the fixture frame was not submitted with the first flight id"
-    );
-    // Enter the queued SQE without waiting, then let the kernel post its CQE.
+    // Frame 1 teaches the gate: its completion sets the span estimate.
+    submit_until_ring_ready(&mut client, &fixture, 0);
+    let mut released = Vec::new();
     client
-        .live_writer
-        .as_mut()
-        .expect("a bound leased queue")
-        .io
-        .wait(Duration::ZERO)
-        .expect("a zero-timeout enter is not an error");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !client
-        .live_writer
-        .as_mut()
-        .expect("a bound leased queue")
-        .io
-        .completion_ready()
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the fixture ring posted no write CQE"
-        );
-        std::hint::spin_loop();
-    }
+        .progress_leased_flights(&mut released, None)
+        .expect("the posted completion is delivered");
+    assert_eq!(released.len(), 1, "the harvested write released no frame");
+    released.clear();
+    // Frame 2: its CQE is posted before the wait, so the elapsed span is the
+    // measured one and the spin can claim it. The wait must not park.
+    submit_until_ring_ready(&mut client, &fixture, 1);
+    // Make the oldest flight's measured span meet the prediction, so this
+    // check does not depend on the two frames taking the same time.
+    let span = client
+        .live_leased
+        .leased_write_span_ewma_ns
+        .expect("frame 1 set the span estimate");
+    client
+        .live_leased
+        .slots
+        .at_mut(0)
+        .expect("frame 2 owns a slot")
+        .submitted_at = Instant::now() - Duration::from_nanos(span);
     wake.signal();
     client
         .wait_leased_flights(true)
@@ -169,12 +162,11 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
         wake.take().is_some(),
         "the spin path drained the wake descriptor"
     );
-    let mut released = Vec::new();
     client
         .progress_leased_flights(&mut released, None)
         .expect("the posted completion is delivered");
     assert_eq!(released.len(), 1, "the harvested write released no frame");
-    assert_eq!(released[0].0, 1, "the released frame differs");
+    assert_eq!(released[0].0, 2, "the released frame differs");
     client.clear_worker_wake();
 }
 
@@ -384,19 +376,23 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
     client.clear_worker_wake();
 }
 
-/// Submit one frame on the fixture queue and return once its kernel CQE is
-/// posted in the ring. The caller keeps the ring entry: nothing harvests it.
-fn submit_until_ring_ready(client: &mut Client, from: &Fixture) {
+/// Submit frame `sequence` on the fixture queue without entering its SQE.
+fn submit_frame(client: &mut Client, from: &Fixture, sequence: u64) {
     let timeline = WriteTimeline::default();
     assert!(
         matches!(
             client
-                .submit_leased_group(1, vec![from.batch(0)], &timeline, 2, true, false)
+                .submit_leased_group(1, vec![from.batch(sequence)], &timeline, 2, true, false)
                 .expect("the fixture submits one frame"),
             LeasedSubmit::Submitted(_)
         ),
         "the fixture frame was deferred, so no CQE can post"
     );
+}
+
+/// Enter the queued SQE without waiting and return once the kernel posts its
+/// CQE. The caller keeps the ring entry: nothing harvests it.
+fn await_ring_completion(client: &mut Client) {
     client
         .live_writer
         .as_mut()
@@ -420,6 +416,13 @@ fn submit_until_ring_ready(client: &mut Client, from: &Fixture) {
     }
 }
 
+/// Submit one frame on the fixture queue and return once its kernel CQE is
+/// posted in the ring. The caller keeps the ring entry: nothing harvests it.
+fn submit_until_ring_ready(client: &mut Client, from: &Fixture, sequence: u64) {
+    submit_frame(client, from, sequence);
+    await_ring_completion(client);
+}
+
 /// A completion already in the ring ends the authoritative wait without one
 /// poll syscall, even when the work wake is empty. This is the state the old
 /// single poll paid the whole 1 ms clamp for.
@@ -430,7 +433,7 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
     client.set_worker_wake(wake.registration());
-    submit_until_ring_ready(&mut client, &fixture);
+    submit_until_ring_ready(&mut client, &fixture, 0);
     // The wake is silent: no producer wrote it and the kernel no longer
     // signals it for CQEs, so the frame CQE is the only completion.
     assert_eq!(wake.take(), None, "the fixture signalled the work wake");
@@ -742,5 +745,218 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
         client.progress_leased_flights(&mut released, None).is_err(),
         "an expired flight must reach the deadline verdict"
     );
+    client.clear_worker_wake();
+}
+
+/// One sample of the span estimate moves it by an eighth of the distance.
+#[test]
+fn leased_write_span_ewma_moves_an_eighth_toward_the_sample() {
+    assert_eq!(
+        leased_write_span_ewma(None, 40_000),
+        40_000,
+        "the first sample must become the estimate"
+    );
+    assert_eq!(
+        leased_write_span_ewma(Some(40_000), 48_000),
+        41_000,
+        "a slower sample must raise the estimate by one eighth of the gap"
+    );
+    assert_eq!(
+        leased_write_span_ewma(Some(40_000), 32_000),
+        39_000,
+        "a faster sample must lower the estimate by one eighth of the gap"
+    );
+    assert_eq!(
+        leased_write_span_ewma(Some(40_000), 40_007),
+        40_000,
+        "a gap below the eighth step must not move the estimate"
+    );
+}
+
+/// A long span estimate puts the completion far outside the spin budget, so a
+/// fresh flight's wait enters the ring instead of spinning. The gate counts
+/// the skip and stays off for every repeat of the wait.
+#[test]
+fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
+    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let wake = WakeFd::new();
+    let mut client = fixture.writer();
+    client.leased_test_hold_completions(&[]);
+    client.set_worker_wake(wake.registration());
+    // Ten seconds of history: no fixture write lands inside the 4 us spin.
+    client.leased_test_seed_write_span(Some(10_000_000_000));
+    submit_frame(&mut client, &fixture, 0);
+    // The SQE is still queued, so the elapsed span is far below the estimate.
+    let before = fixture.metrics.snapshot().counts;
+    let mut released = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while released.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the entered frame released no reply"
+        );
+        client
+            .wait_leased_flights(true)
+            .expect("the wait is not an error");
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("the entered frame completes");
+    }
+    let counts = fixture.metrics.snapshot().counts;
+    assert!(
+        counts.leased_worker_spin_skips > before.leased_worker_spin_skips,
+        "the gate did not turn the spin off: {} skips, {} before, for a completion ten seconds away",
+        counts.leased_worker_spin_skips,
+        before.leased_worker_spin_skips
+    );
+    assert_eq!(
+        counts.leased_worker_spin_hits, before.leased_worker_spin_hits,
+        "the wait spun for a completion outside its budget"
+    );
+    assert!(
+        counts.leased_worker_waits > before.leased_worker_waits,
+        "the skipped spin did not enter the ring: {} waits, {} before",
+        counts.leased_worker_waits,
+        before.leased_worker_waits
+    );
+    assert_eq!(released.len(), 1, "the entered frame released no reply");
+    client.clear_worker_wake();
+}
+
+/// A posted completion whose oldest flight is at its predicted span ends the
+/// wait in the spin: the gate keeps the cheap win.
+#[test]
+fn leased_wait_spins_when_the_oldest_flight_is_near_its_completion() {
+    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let wake = WakeFd::new();
+    let mut client = fixture.writer();
+    client.leased_test_hold_completions(&[]);
+    client.set_worker_wake(wake.registration());
+    let span = 1_000_000u64;
+    client.leased_test_seed_write_span(Some(span));
+    submit_until_ring_ready(&mut client, &fixture, 0);
+    // The CQE is posted. Move the flight's start one half budget short of the
+    // estimate: the completion is due now, so the spin must run.
+    let elapsed = span - LEASED_WAIT_SPIN_BUDGET.as_nanos() as u64 / 2;
+    client
+        .live_leased
+        .slots
+        .at_mut(0)
+        .expect("the submitted frame owns a slot")
+        .submitted_at = Instant::now() - Duration::from_nanos(elapsed);
+    wake.signal();
+    let before = fixture.metrics.snapshot().counts;
+    client
+        .wait_leased_flights(true)
+        .expect("a posted completion ends the wait");
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.leased_worker_spin_hits,
+        before.leased_worker_spin_hits + 1,
+        "the gate refused the spin for a completion inside its budget"
+    );
+    assert_eq!(
+        counts.leased_worker_waits, before.leased_worker_waits,
+        "the spin did not end the wait before it parked"
+    );
+    assert_eq!(
+        counts.leased_worker_spin_skips, before.leased_worker_spin_skips,
+        "the gate counted a skip for a wait it let spin"
+    );
+    assert!(
+        wake.take().is_some(),
+        "the spin path drained the wake descriptor"
+    );
+    let mut released = Vec::new();
+    client
+        .progress_leased_flights(&mut released, None)
+        .expect("the posted completion is delivered");
+    assert_eq!(released.len(), 1, "the harvested write released no frame");
+    client.clear_worker_wake();
+}
+
+/// A pending SQE reaches the kernel before the spin. The spin claims an older
+/// frame's posted CQE and returns at once, so without the submit-first step
+/// the new frame would stay unsubmitted until the next progress pass.
+#[test]
+fn leased_wait_submits_a_pending_sqe_before_the_spin() {
+    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let wake = WakeFd::new();
+    let mut client = fixture.writer();
+    client.leased_test_hold_completions(&[]);
+    client.set_worker_wake(wake.registration());
+    // Frame 1 is entered and its CQE stays posted, unharvested.
+    submit_until_ring_ready(&mut client, &fixture, 0);
+    // One nanosecond of history puts every elapsed span inside the budget.
+    client.leased_test_seed_write_span(Some(1));
+    // Frame 2 is sealed but its SQE is still queued.
+    submit_frame(&mut client, &fixture, 1);
+    let entered = submitted_writes(&client);
+    assert_eq!(entered, 1, "only frame 1 had been entered");
+    let before = fixture.metrics.snapshot().counts;
+    client
+        .wait_leased_flights(true)
+        .expect("a posted completion ends the wait");
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.leased_worker_spin_hits,
+        before.leased_worker_spin_hits + 1,
+        "the spin did not claim frame 1's posted completion"
+    );
+    assert_eq!(
+        submitted_writes(&client),
+        entered + 1,
+        "the queued SQE was not entered before the spin"
+    );
+    let mut released = Vec::new();
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("both frames drain in reservation order");
+    assert_eq!(
+        released.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2],
+        "the released prefix differs"
+    );
+    client.clear_worker_wake();
+}
+
+/// With no measured span the gate has nothing to predict, so the first wait
+/// enters the ring instead of spinning.
+#[test]
+fn leased_wait_first_wait_without_history_does_not_spin() {
+    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let wake = WakeFd::new();
+    let mut client = fixture.writer();
+    client.leased_test_hold_completions(&[]);
+    client.set_worker_wake(wake.registration());
+    submit_until_ring_ready(&mut client, &fixture, 0);
+    assert_eq!(
+        client.live_leased.leased_write_span_ewma_ns, None,
+        "the fixture produced a span estimate before the first wait"
+    );
+    let before = fixture.metrics.snapshot().counts;
+    client
+        .wait_leased_flights(true)
+        .expect("a posted completion ends the wait");
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.leased_worker_spin_hits, before.leased_worker_spin_hits,
+        "the first wait with no history spun"
+    );
+    assert_eq!(
+        counts.leased_worker_spin_skips,
+        before.leased_worker_spin_skips + 1,
+        "the no-history gate was not counted as a skip"
+    );
+    assert_eq!(
+        counts.leased_worker_waits,
+        before.leased_worker_waits + 1,
+        "the ring enter did not claim the posted completion"
+    );
+    let mut released = Vec::new();
+    client
+        .progress_leased_flights(&mut released, None)
+        .expect("the posted completion is delivered");
+    assert_eq!(released.len(), 1, "the harvested write released no frame");
     client.clear_worker_wake();
 }

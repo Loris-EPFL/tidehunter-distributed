@@ -14,4 +14,9 @@ impl Client {
     pub(crate) fn leased_test_skip_wait_spin(&mut self, skip: bool) {
         self.live_leased.skip_wait_spin = skip;
     }
+    /// Seed the leased write span estimate. `None` restores the no-history
+    /// state, where the expected-completion gate never spins.
+    pub(crate) fn leased_test_seed_write_span(&mut self, nanos: Option<u64>) {
+        self.live_leased.leased_write_span_ewma_ns = nanos;
+    }
 }
