@@ -688,9 +688,32 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
         before,
         "no re-point and no drop over a failed owner persist"
     );
+    // The failed appended persist poisons the owner's writer and fails its
+    // frontier. The pass's copy wait reports an owner poll failure as a
+    // bounded deferral by design (the sibling progress test owns that class),
+    // so the pass alone never reports it; the poison surfaces on the next
+    // pass's write to that owner, which must fail-stop. Retry the pass until
+    // the coordinator records it: observed progress, bounded by WAIT, not a
+    // latency premise. (Before the read-lane pin release stopped taking the
+    // owner-wide flush barrier, that release happened to observe the poison
+    // first; a bookkeeping request must not be the mechanism.)
+    let deadline = Instant::now() + WAIT;
+    while core.ensure_healthy().is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the owner's writer poison never reached the coordinator"
+        );
+        db.remote_for_test()
+            .background_relocation_pass(&AtomicBool::new(false));
+    }
     assert!(
         core.ensure_healthy().is_err(),
         "a failed persist of the copies is fail-stop, never a silent skip"
+    );
+    assert_eq!(
+        offsets(&db, ks),
+        before,
+        "no re-point and no drop after the fail-stop was recorded"
     );
     // The injected failure is fail-stop: the owner poisons its writer and the
     // coordinator records the uncertain version, so no read is claimed here.

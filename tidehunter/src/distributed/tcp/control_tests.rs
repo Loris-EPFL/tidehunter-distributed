@@ -278,6 +278,105 @@ fn unknown_live_pin_release_is_not_acknowledged() {
     assert!(node.status().is_ok());
 }
 
+/// A live pin release removes one inventory entry and moves no WAL byte: it
+/// must not take the owner-wide flush barrier. A failed flusher answers a
+/// barrier by stopping the control workers and poisoning the readers, so a
+/// read lane's bookkeeping release must never reach the flusher.
+///
+/// The barrier decision precedes the handler, so an unknown token exercises
+/// the scheduling this test guards without a live target or WAL file.
+#[test]
+fn a_live_pin_release_takes_no_owner_flush_barrier() {
+    let temp = tempdir::TempDir::new("live-pin-release-barrier").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let barriers = node.flush_barriers_sent();
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            1,
+            Request::ReleaseLiveEpochPin {
+                epoch: 1,
+                token: [0x5b; 16],
+            },
+            1,
+            &completed
+        )
+        .is_ok()
+    );
+    assert!(receive(&completions, 1).response.is_err());
+    assert_eq!(
+        node.flush_barriers_sent(),
+        barriers,
+        "a live pin release took the owner-wide flush barrier"
+    );
+}
+
+/// A live pin release overlaps stream work. As an exclusive control it waited
+/// for `active_appends == 0`, so an idle read lane's release at the queue front
+/// blocked every later request behind a parked stream operation; that is the
+/// 65 s `DurableProgress` queueing this test rules out.
+#[test]
+fn a_live_pin_release_does_not_wait_for_active_stream_work() {
+    let temp = tempdir::TempDir::new("live-pin-release-stream").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let log = node.inventory.lock().active(1).unwrap();
+    log.append_complete_batch(
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        &batch(&config, 1, 0),
+    )
+    .unwrap();
+    // The position proof is a stream request: it holds the append ticket for
+    // as long as it is parked here.
+    let (entered, resume) = node.control.pause_next_stream_request();
+    let (proof, proof_result) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let prover = node.clone();
+        scope.spawn(move || {
+            let response = live_fencing::extent_exchange(
+                &prover,
+                Request::CheckpointPosition {
+                    authority_epoch: 1,
+                    epoch: 1,
+                    through: 0,
+                },
+            );
+            proof.send(response).unwrap();
+        });
+        entered
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the position proof parked");
+        // The parked proof holds the append ticket. The concurrent release must
+        // still complete instead of queueing behind it.
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &node,
+                2,
+                Request::ReleaseLiveEpochPin {
+                    epoch: 1,
+                    token: [0x5c; 16],
+                },
+                1,
+                &completed
+            )
+            .is_ok()
+        );
+        assert!(
+            receive(&completions, 2).response.is_err(),
+            "the fixture token is unknown; the exchange itself completes"
+        );
+        resume.send(()).unwrap();
+        proof_result
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the parked proof completes after its release");
+    });
+}
+
 #[test]
 fn native_tier_controls_flush_the_appended_frontier_first() {
     let temp = tempdir::TempDir::new("control-native-tier").unwrap();

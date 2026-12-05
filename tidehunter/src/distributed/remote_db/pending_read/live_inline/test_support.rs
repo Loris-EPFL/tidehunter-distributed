@@ -124,6 +124,17 @@ impl ReadService {
         });
     }
 
+    /// Bound after which an idle lane releases the owner pins no grant serves.
+    /// A test cannot wait `LANE_PIN_IDLE_RELEASE`.
+    pub(in crate::distributed::remote_db) fn bench_set_pin_idle_release(
+        &self,
+        lane: usize,
+        bound: Option<Duration>,
+    ) {
+        let lanes = self.lanes[0].read();
+        self.with_lending_cache(&lanes[lane], |cache| cache.set_pin_idle_release(bound));
+    }
+
     /// Point one lane's captured inline counters at the metrics its client
     /// adopted after the lane was built. A harness installs its fixture metrics
     /// on the clients; the lane captured the open's counters at construction,

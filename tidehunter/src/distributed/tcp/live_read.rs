@@ -58,6 +58,17 @@ use std::time::{Duration, Instant};
 pub(crate) const LIVE_READ_CACHE_CAPACITY: usize = 8;
 /// Default bound on requests one lane holds in flight.
 pub(crate) const LIVE_READ_LANE_REQUESTS: usize = 32;
+/// Owner pins one lane holds at once: two per cached grant, so a grant
+/// rollover never has to release a pin the new grant needs.
+pub(crate) const LIVE_READ_PIN_TABLE: usize = LIVE_READ_CACHE_CAPACITY * 2;
+/// Idle time after which a lane releases the owner pins no grant serves.
+///
+/// The pin survives the idle grant close so a reopened grant runs no
+/// `ResolveLiveRecords` exchange; that reuse window is about one to two
+/// seconds in the Sui replay. The timeout also bounds the owner's delay from a
+/// poison to terminal authority, which waits for `live_pins` to drain:
+/// `LANE_PIN_IDLE_RELEASE` plus one idle grant-release tick.
+pub(crate) const LANE_PIN_IDLE_RELEASE: Duration = Duration::from_secs(10);
 /// Longest drain in `shutdown`. `LiveIo` aborts the process at 30 s on its own.
 const DRAIN_BOUND: Duration = Duration::from_secs(35);
 /// Pause before a request retries a controller pool that had no free slot.
@@ -419,14 +430,10 @@ struct Grant {
     /// Authority generation this grant was opened under. A grant is never used
     /// for a later generation: its owner pin belongs to the old authority.
     authority: u64,
-    /// Control session this grant's owner pins belong to. The owner releases
-    /// them when that session closes, so a grant of an older session is never
-    /// reused without a fresh pin.
+    /// Control session this grant's owner pin belongs to. The owner releases a
+    /// session's pins when that session closes, so a grant of an older session
+    /// is never reused.
     session: u64,
-    /// Owner pins held for this grant, each with the authority epoch it was
-    /// acquired under, from grant open to grant retirement. A subsystem grant
-    /// pins one entry per WAL file it serves; a file grant pins its file.
-    tokens: SmallVec<[(u64, [u8; 16]); 1]>,
     io: LiveIo,
     inline_io: Option<LiveIo>,
     inline_recorded: LiveIoStats,
@@ -517,6 +524,44 @@ impl GrantScope {
             }
         }
     }
+    /// Whether this grant can serve bytes of `generation`'s WAL `file`. A live
+    /// grant keeps that file's lane pin: releasing the pin first would let the
+    /// owner retire a file this grant can still submit reads against.
+    ///
+    /// A file index is unique only inside one generation, so the generation is
+    /// part of the identity.
+    ///
+    /// A subsystem grant counts only the files it attached. It is safe even
+    /// though such a grant *could* attach any file of its subsystem later: one
+    /// lane serves its reads in order, `open_permanent` pins a file, attaches
+    /// that file's slot and submits the group before the next grant is opened
+    /// or evicted, and `evict_pin` never chooses the file it is ensuring. A
+    /// file whose slot is detached therefore has no read in flight or admitted
+    /// through this grant, and a later read pins it again before attaching.
+    fn serves_file(&self, generation: u64, file: u64) -> bool {
+        match self {
+            Self::File(location) => {
+                location.segment.generation == generation && location.segment.file_index == file
+            }
+            Self::Subsystem {
+                generation: source,
+                subsystem,
+                files_per_subsystem,
+                slots,
+                ..
+            } => {
+                // Only an attached namespace can serve that file: a subsystem
+                // grant with a detached slot for `file` has never submitted
+                // I/O for it and cannot do so without first pinning it, so it
+                // must not keep that file's pin alive (that would mark every
+                // file of the subsystem as served and force a whole-grant
+                // retirement to free one pin).
+                *source == generation
+                    && file / files_per_subsystem == *subsystem
+                    && slots[(file % files_per_subsystem) as usize].is_some()
+            }
+        }
+    }
     fn slot(&self, position: &VersionPosition) -> Option<NamespaceSlot> {
         match self {
             Self::File(_) => None,
@@ -565,6 +610,52 @@ enum Slot {
     Pending,
     InFlight,
     Done,
+}
+
+/// One owner pin this lane holds for a WAL file, independent of any grant.
+///
+/// The pin, not the grant, is what defers the file's retirement. Keeping it
+/// when a grant closes is what lets a reopened grant skip the owner
+/// `ResolveLiveRecords` exchange: the grant is only a ring and a namespace
+/// attachment, and the file stays pinned under the same authority and session.
+#[derive(Clone, Copy)]
+struct LanePin {
+    /// Authority epoch the pin was published under; a release names it, which
+    /// is the epoch the owner stored with the pin.
+    authority: u64,
+    /// Control session that owns the pin. The owner drops a closed session's
+    /// pins, so an entry of an older session is dead and is dropped without a
+    /// release exchange.
+    session: u64,
+    /// Generation of the pinned WAL file. A file index is unique only inside
+    /// one generation, so the key is `(authority, session, generation, file)`.
+    generation: u64,
+    /// WAL file index inside `generation`.
+    file: u64,
+    token: [u8; 16],
+    /// Lane clock value at the last hit; the smallest is evicted first.
+    last_used: u64,
+}
+
+/// One owner pin whose release exchange has not completed. `session` names the
+/// control session that owns the pin: the owner drops a closed session's pins
+/// with the session, so a queued release is discarded without an exchange once
+/// the client advances its session or breaks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UnreleasedPin {
+    pub(crate) authority: u64,
+    pub(crate) session: u64,
+    pub(crate) token: [u8; 16],
+}
+
+/// Whether the lane holds a pin for the file a read needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PinReady {
+    /// The pin exists; the read may be admitted.
+    Ready,
+    /// Every pin the table bounds is still needed by a live grant: retry after
+    /// a completion instead of serving the file unpinned.
+    Retry,
 }
 
 struct Flight {
@@ -846,7 +937,29 @@ pub(crate) struct LiveReadCache {
     // Each entry records the authority epoch the pin was acquired under, so a
     // release always names the epoch the owner stored; a fence drops the pin
     // and the release is then an idempotent `Ok`.
-    unreleased: Vec<(u64, [u8; 16])>,
+    unreleased: Vec<UnreleasedPin>,
+    /// Owner pins this lane holds for WAL files, bounded by
+    /// [`LIVE_READ_PIN_TABLE`] and independent of the grants. A grant close
+    /// keeps them, so a reopened grant runs no `ResolveLiveRecords` exchange.
+    /// See [`LiveReadCache::ensure_pin`] for the release rule.
+    pins: Vec<LanePin>,
+    /// Instant of the last admitted read, inline ones included. The idle
+    /// worker releases the pins no grant serves once this is older than
+    /// [`LANE_PIN_IDLE_RELEASE`]. A cache stamp, not a worker-local clock: an
+    /// inline read never wakes the worker, so only the cache sees it.
+    last_read: Instant,
+    /// Test-only: owner exchanges `resolve_member_pin` ran (or the fixture
+    /// handed a token for). The number of `ResolveLiveRecords` calls.
+    #[cfg(test)]
+    pin_resolves: u64,
+    /// Test-only: tokens a fixture hands to the next resolves in order, so a
+    /// lane test measures the pin table without a kernel target.
+    #[cfg(test)]
+    fixture_pins: std::collections::VecDeque<[u8; 16]>,
+    /// Test-only: override the idle bound after which unserved pins are
+    /// released; a test cannot wait `LANE_PIN_IDLE_RELEASE`.
+    #[cfg(test)]
+    pin_idle_release: Option<Duration>,
     /// In submission order, which is the order parked work gets credit.
     requests: BTreeMap<LiveReadToken, InFlightRequest>,
     flights: HashMap<u64, Flight>,
@@ -943,6 +1056,14 @@ impl LiveReadCache {
             grants: Vec::with_capacity(LIVE_READ_CACHE_CAPACITY),
             failed_subsystems: HashSet::new(),
             unreleased: Vec::new(),
+            pins: Vec::with_capacity(LIVE_READ_PIN_TABLE),
+            last_read: Instant::now(),
+            #[cfg(test)]
+            pin_resolves: 0,
+            #[cfg(test)]
+            fixture_pins: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            pin_idle_release: None,
             requests: BTreeMap::new(),
             flights: HashMap::new(),
             active_requests: 0,
@@ -994,9 +1115,17 @@ impl LiveReadCache {
     }
 
     /// Adopt the client's current control session before an admission. Grants
-    /// of a closed session hold no owner pin any more.
+    /// and pins of a closed session are dead: the owner released that
+    /// session's pins when it closed, so the lane drops their entries without a
+    /// release exchange. A session advance therefore never reuses a token, and
+    /// no token of a closed session can be handed out again.
     fn sync_client_session(&mut self, client: &Client) {
-        self.client_session = client.read_session();
+        let session = client.read_session();
+        if session == self.client_session {
+            return;
+        }
+        self.client_session = session;
+        self.pins.retain(|pin| pin.session == session);
     }
 
     /// A unit fixture that fakes the owner's permanent export has no live
@@ -1067,6 +1196,7 @@ impl LiveReadCache {
         if self.requests.len() >= self.max_requests {
             return Err(LiveReadSubmitError::Full(request));
         }
+        self.start_pin_window();
         let epoch = self.ensure_authority(epoch);
         if !self.unreleased.is_empty()
             && let Err(error) = client
@@ -1221,7 +1351,7 @@ impl LiveReadCache {
         Ok(())
     }
 
-    /// `drain`, then `close`.
+    /// `drain`, then `close`, then release the lane's owner pins.
     pub(crate) fn shutdown(
         &mut self,
         client: &mut Client,
@@ -1229,10 +1359,12 @@ impl LiveReadCache {
         done: &mut Vec<LiveReadDone>,
     ) -> Result<(), TcpError> {
         self.drain(client, epoch, done)?;
-        self.close(client)
+        self.close(client)?;
+        self.release_pins(client)
     }
 
-    /// Closes every grant and releases the owner pins. Requires an idle lane.
+    /// Closes every grant. The lane's owner pins stay: a reopened grant of the
+    /// same file reuses them and runs no owner exchange. Requires an idle lane.
     pub(crate) fn close(&mut self, client: &mut Client) -> Result<(), TcpError> {
         self.sync_client_session(client);
         if !self.requests.is_empty() {
@@ -1249,18 +1381,18 @@ impl LiveReadCache {
         for mut grant in self.grants.drain(..) {
             let _ = drain_failed_io(&mut grant);
             fold_stats(client.live_counters.as_deref(), &mut grant);
-            self.unreleased.extend(grant.tokens.drain(..));
         }
         self.release_pending(client)
     }
 
-    /// Retire idle grants of the retired files' subsystems. A pooled
-    /// controller serves every namespace of one subsystem, so an idle cached
-    /// grant of a sibling file would otherwise keep the subsystem lease live
-    /// and defer the retirement indefinitely. In-flight grants keep their pins
-    /// and the owner can defer the retirement with `Busy`; each finished read
-    /// returns credit, and the next pass (or the idle close in `live_lane`)
-    /// retires the grant and releases its pins, so `victims_pinned` clears.
+    /// Retire idle grants of the retired files' subsystems and release the
+    /// lane pins of those files. A pooled controller serves every namespace of
+    /// one subsystem, so an idle cached grant of a sibling file would otherwise
+    /// keep the subsystem lease live and defer the retirement indefinitely.
+    /// In-flight grants keep their pins and the owner can defer the retirement
+    /// with `Busy`; each finished read returns credit, and the next pass (or
+    /// the idle close in `live_lane`) retires the grant and releases its pins,
+    /// so `victims_pinned` clears.
     pub(crate) fn evict_retirement_files(
         &mut self,
         client: &mut Client,
@@ -1270,14 +1402,37 @@ impl LiveReadCache {
         self.sync_client_session(client);
         let mut index = 0;
         while index < self.grants.len() {
-            let grant = &self.grants[index];
-            let idle = grant.outstanding() == 0
-                && self
-                    .inline_grants
-                    .get(&grant.id)
-                    .is_none_or(inline::InlineGrant::is_empty);
-            if grant.scope.covers_retirement(generation, files) && idle {
+            if self.grants[index]
+                .scope
+                .covers_retirement(generation, files)
+                && self.grant_idle(index)
+            {
                 self.retire(client, index)?;
+            } else {
+                index += 1;
+            }
+        }
+        // The pin is the other half of the same deferral: the owner answers
+        // `Busy` while a pin names a victim file. Release the entries whose
+        // file no grant can serve any more, after dropping those grants above.
+        let bytes = client.expected.wal_file_bytes;
+        let mut index = 0;
+        while index < self.pins.len() {
+            let pin = self.pins[index];
+            let victim =
+                pin.generation == generation && files.contains(&(pin.file.saturating_mul(bytes)));
+            if victim
+                && self
+                    .serving_grants(pin.generation, pin.file)
+                    .next()
+                    .is_none()
+            {
+                let pin = self.pins.remove(index);
+                self.unreleased.push(UnreleasedPin {
+                    authority: pin.authority,
+                    session: pin.session,
+                    token: pin.token,
+                });
             } else {
                 index += 1;
             }
@@ -1285,17 +1440,83 @@ impl LiveReadCache {
         self.release_pending(client)
     }
 
-    pub(crate) fn take_unreleased(&mut self) -> Vec<(u64, [u8; 16])> {
+    /// Releases every lane pin no grant can serve any more, through the owning
+    /// session. `shutdown` calls it after `close` dropped the grants, and an
+    /// idle lane calls it after [`LANE_PIN_IDLE_RELEASE`].
+    pub(crate) fn release_pins(&mut self, client: &mut Client) -> Result<(), TcpError> {
+        let mut index = 0;
+        while index < self.pins.len() {
+            let pin = self.pins[index];
+            if self
+                .serving_grants(pin.generation, pin.file)
+                .next()
+                .is_some()
+            {
+                index += 1;
+            } else {
+                let pin = self.pins.remove(index);
+                self.unreleased.push(UnreleasedPin {
+                    authority: pin.authority,
+                    session: pin.session,
+                    token: pin.token,
+                });
+            }
+        }
+        self.release_pending(client)
+    }
+
+    pub(crate) fn take_unreleased(&mut self) -> Vec<UnreleasedPin> {
         std::mem::take(&mut self.unreleased)
     }
 
-    fn retire(&mut self, client: &mut Client, index: usize) -> Result<(), TcpError> {
-        if self.grants[index].outstanding() != 0
-            || self
+    /// Start a new idle-pin window: a read was admitted, or the idle worker
+    /// released the pins no grant serves.
+    pub(crate) fn start_pin_window(&mut self) {
+        self.last_read = Instant::now();
+    }
+
+    /// Whether no read was admitted for [`LANE_PIN_IDLE_RELEASE`], so the idle
+    /// worker must release the pins no grant serves.
+    pub(crate) fn pin_idle_due(&self) -> bool {
+        Instant::now().saturating_duration_since(self.last_read) >= self.pin_idle_release_bound()
+    }
+
+    /// Idle interval after which the lane releases the pins no grant serves.
+    fn pin_idle_release_bound(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(bound) = self.pin_idle_release {
+            return bound;
+        }
+        LANE_PIN_IDLE_RELEASE
+    }
+
+    /// Test-only: override [`LANE_PIN_IDLE_RELEASE`] for one lane.
+    #[cfg(test)]
+    pub(crate) fn set_pin_idle_release(&mut self, bound: Option<Duration>) {
+        self.pin_idle_release = bound;
+    }
+
+    /// Whether this grant holds no I/O, so it can be retired or made room for.
+    fn grant_idle(&self, index: usize) -> bool {
+        let grant = &self.grants[index];
+        grant.outstanding() == 0
+            && self
                 .inline_grants
-                .get(&self.grants[index].id)
-                .is_some_and(|state| !state.is_empty())
-        {
+                .get(&grant.id)
+                .is_none_or(inline::InlineGrant::is_empty)
+    }
+
+    /// Grants that can still serve bytes of `generation`'s WAL `file`.
+    fn serving_grants(&self, generation: u64, file: u64) -> impl Iterator<Item = usize> + '_ {
+        self.grants
+            .iter()
+            .enumerate()
+            .filter(move |(_, grant)| grant.scope.serves_file(generation, file))
+            .map(|(index, _)| index)
+    }
+
+    fn retire(&mut self, client: &mut Client, index: usize) -> Result<(), TcpError> {
+        if !self.grant_idle(index) {
             return Err(TcpError::new("live read grant has I/O in flight"));
         }
         let grant_id = self.grants[index].id;
@@ -1313,12 +1534,22 @@ impl LiveReadCache {
         }
         fold_stats(client.live_counters.as_deref(), &mut grant);
         // No operation remains: only drained grants are retired, and a drained
-        // ring has returned every CQE.
-        self.unreleased.extend(grant.tokens.drain(..));
+        // ring has returned every CQE. The lane pin of the grant's file stays
+        // in the table for the next grant of that file.
         drop(grant);
         self.release_pending(client)
     }
     fn release_pending(&mut self, client: &mut Client) -> Result<(), TcpError> {
+        // The owner releases a closed session's pins with the session, so a
+        // queued release of another session (or of a broken client, whose
+        // session the replacement or the lane stop closes) needs no exchange:
+        // discarding it is the same guarantee `sync_client_session` gives the
+        // table. Retrying it instead would fail every later `submit` and defer
+        // retirement for a pin the owner no longer holds.
+        let session = client.read_session();
+        let broken = client.broken;
+        self.unreleased
+            .retain(|pin| !broken && pin.session == session);
         let mut first = None;
         let mut index = 0;
         while index < self.unreleased.len() {
@@ -1326,8 +1557,10 @@ impl LiveReadCache {
                 counters.record_metadata_request();
             }
             let _control = LiveReadTiming::start(&client.live_counters, LiveTimingStage::Control);
-            let (epoch, token) = self.unreleased[index];
-            match client.release_live_epoch_pin(epoch, token) {
+            let UnreleasedPin {
+                authority, token, ..
+            } = self.unreleased[index];
+            match client.release_live_epoch_pin(authority, token) {
                 Ok(()) => {
                     self.unreleased.remove(index);
                 }
@@ -1343,6 +1576,150 @@ impl LiveReadCache {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// The lane pin published for `generation`'s WAL `file` under `authority`
+    /// and `session`. A pin of another authority or session is never reused:
+    /// the key names the exact pin the owner stored.
+    fn pin_index(&self, authority: u64, session: u64, generation: u64, file: u64) -> Option<usize> {
+        self.pins.iter().position(|pin| {
+            pin.authority == authority
+                && pin.session == session
+                && pin.generation == generation
+                && pin.file == file
+        })
+    }
+
+    /// Ensure this lane holds an owner pin for `generation`'s WAL `file` under
+    /// the current authority and session, resolving it on a miss.
+    ///
+    /// Safety invariant: every byte served from a retirable WAL file is
+    /// covered by an owner pin acquired under the current authority and
+    /// session before the read is admitted. A hit is the pin the previous
+    /// grant of that file held, so a reopened grant needs no owner exchange.
+    fn ensure_pin(
+        &mut self,
+        client: &mut Client,
+        authority: u64,
+        address: crate::distributed::types::PhysicalValueAddress,
+        generation: u64,
+        file: u64,
+    ) -> Result<PinReady, TcpError> {
+        let session = client.read_session();
+        self.clock += 1;
+        if let Some(index) = self.pin_index(authority, session, generation, file) {
+            self.pins[index].last_used = self.clock;
+            return Ok(PinReady::Ready);
+        }
+        let token = self.resolve_member_pin(client, authority, address)?;
+        if !self.adopt_pin(client, authority, generation, file, token)? {
+            return Ok(PinReady::Retry);
+        }
+        Ok(PinReady::Ready)
+    }
+
+    /// Record a token this lane just resolved for `generation`'s WAL `file`.
+    /// Returns `false` when every bounded entry is still needed; the caller
+    /// then retries and the token is released instead of served unpinned.
+    fn adopt_pin(
+        &mut self,
+        client: &mut Client,
+        authority: u64,
+        generation: u64,
+        file: u64,
+        token: [u8; 16],
+    ) -> Result<bool, TcpError> {
+        let session = client.read_session();
+        if self
+            .pin_index(authority, session, generation, file)
+            .is_some()
+        {
+            // A second resolve of a file the lane already pins: the resident
+            // entry is the one live grants were admitted under, so keep it and
+            // give this one back. Two pins on one file would only defer the
+            // same retirement twice.
+            self.unreleased.push(UnreleasedPin {
+                authority,
+                session,
+                token,
+            });
+            self.release_pending(client)?;
+            return Ok(true);
+        }
+        if self.pins.len() >= LIVE_READ_PIN_TABLE {
+            let room = self.evict_pin(client, generation, file);
+            if !matches!(room, Ok(true)) {
+                // The freshly resolved pin has no table entry: hand it back
+                // through the one release path whatever eviction did, so no
+                // token outlives this call.
+                self.unreleased.push(UnreleasedPin {
+                    authority,
+                    session,
+                    token,
+                });
+                let _ = self.release_pending(client);
+                return room.map(|_| false);
+            }
+        }
+        self.clock += 1;
+        self.pins.push(LanePin {
+            authority,
+            session,
+            generation,
+            file,
+            token,
+            last_used: self.clock,
+        });
+        Ok(true)
+    }
+
+    /// Free one pin-table slot by releasing the least recently used entry whose
+    /// file no live grant can serve any more.
+    ///
+    /// Safety invariant: releasing a pin is always preceded by dropping every
+    /// grant of that file in this lane, so no read can be admitted against a
+    /// released pin. An entry a grant still covers is never chosen, and
+    /// `retire` refuses a grant with I/O in flight, so a file with a read
+    /// outstanding keeps its pin. Returns `false` when no entry qualifies.
+    fn evict_pin(
+        &mut self,
+        client: &mut Client,
+        keep_generation: u64,
+        keep_file: u64,
+    ) -> Result<bool, TcpError> {
+        let mut victim = None;
+        for (index, pin) in self.pins.iter().enumerate() {
+            if pin.generation == keep_generation && pin.file == keep_file {
+                continue;
+            }
+            if !self
+                .serving_grants(pin.generation, pin.file)
+                .all(|grant| self.grant_idle(grant))
+            {
+                continue;
+            }
+            let better = victim.is_none_or(|best: usize| self.pins[best].last_used > pin.last_used);
+            if better {
+                victim = Some(index);
+            }
+        }
+        let Some(index) = victim else {
+            return Ok(false);
+        };
+        let pin = self.pins[index];
+        let mut grants = SmallVec::<[usize; 2]>::new();
+        grants.extend(self.serving_grants(pin.generation, pin.file));
+        for grant in grants.into_iter().rev() {
+            self.retire(client, grant)?;
+        }
+        let pin = self.pins.remove(index);
+        self.unreleased.push(UnreleasedPin {
+            authority: pin.authority,
+            session: pin.session,
+            token: pin.token,
+        });
+        self.release_pending(client)?;
+        Ok(true)
     }
 
     /// The cached grant that serves `position` under the current authority. A
@@ -1576,14 +1953,33 @@ impl LiveReadCache {
         }
         let pin = locations.epoch_pin_token;
         let Some(location) = locations.entries.into_iter().next() else {
-            self.unreleased.push((authority, pin));
+            self.unreleased.push(UnreleasedPin {
+                authority,
+                session: client.read_session(),
+                token: pin,
+            });
             self.release_pending(client)?;
             return Err(TcpError::new("missing live location"));
         };
+        // A file grant needs the resolved location, so this path always runs the
+        // owner exchange; the token it returns joins the lane pin table, which
+        // then keeps the file pinned beyond this grant.
+        if !self.adopt_pin(
+            client,
+            authority,
+            location.segment.generation,
+            location.segment.file_index,
+            pin,
+        )? {
+            // No pin-table entry is available; the member waits for a grant to
+            // drain instead of being read unpinned.
+            state.retry_at = Some(Instant::now() + POOL_RETRY);
+            return Ok(Opened::Retry);
+        }
         let since = *state.connect_since.get_or_insert_with(Instant::now);
         let connect_deadline = connect_budget(state.deadline, since, connect_timeout);
         let id = self.next_grant;
-        match Self::connect_grant(client, authority, location, pin, id, connect_deadline) {
+        match Self::connect_grant(client, authority, location, id, connect_deadline) {
             Ok(mut grant) => {
                 self.next_grant += 1;
                 self.clock += 1;
@@ -1593,9 +1989,8 @@ impl LiveReadCache {
                 Ok(Opened::Grant(self.grants.len() - 1))
             }
             Err(error) => {
-                // The owner pin is released; a retry resolves a fresh one.
-                self.unreleased.push((authority, pin));
-                self.release_pending(client)?;
+                // The lane keeps the owner pin: the next attempt of this file
+                // reuses it instead of resolving a fresh one.
                 match error {
                     ConnectError::PoolFull(_) if Instant::now() < connect_deadline => {
                         // Other lanes retire idle grants on their own. Retry
@@ -1611,22 +2006,37 @@ impl LiveReadCache {
     }
 
     /// Resolve one member through the current authority and return its owner
-    /// pin. `None` means the authority advanced and the caller must retry.
+    /// pin. The lane records the exchange so a test can count the owner calls
+    /// a grant reused from the pin table does not make.
     fn resolve_member_pin(
         &mut self,
         client: &mut Client,
         authority: u64,
         address: crate::distributed::types::PhysicalValueAddress,
-    ) -> Result<Option<[u8; 16]>, TcpError> {
+    ) -> Result<[u8; 16], TcpError> {
+        #[cfg(test)]
+        {
+            self.pin_resolves += 1;
+            // A local-file fixture has no kernel target to publish a pin. The
+            // test hands the token the exchange site would return, so the
+            // exchange count above stays the same.
+            if let Some(token) = self.fixture_pins.pop_front() {
+                return Ok(token);
+            }
+        }
         // Stale authority is fail-stop, not adopted: see `open_grant`.
         let locations = client.resolve_live_records(authority, &[address])?;
         let pin = locations.epoch_pin_token;
         if locations.entries.is_empty() {
-            self.unreleased.push((authority, pin));
+            self.unreleased.push(UnreleasedPin {
+                authority,
+                session: client.read_session(),
+                token: pin,
+            });
             self.release_pending(client)?;
             return Err(TcpError::new("missing live location"));
         }
-        Ok(Some(pin))
+        Ok(pin)
     }
 
     fn open_permanent(
@@ -1697,6 +2107,18 @@ impl LiveReadCache {
         );
         let since = *state.connect_since.get_or_insert_with(Instant::now);
         let deadline = connect_budget(state.deadline, since, connect_timeout);
+        // Pin the file before any member of it can be admitted. A hit is the
+        // pin the last grant of this file held, so the idle close does not cost
+        // an owner exchange on the next grant (safety invariant on
+        // `ensure_pin`). The table may retire a grant to make room, so the
+        // reusable scan below runs after it.
+        if !Self::synthetic_pin(client)
+            && self.ensure_pin(client, authority, address, address.segment_generation, file)?
+                != PinReady::Ready
+        {
+            state.retry_at = Some(Instant::now() + POOL_RETRY);
+            return Ok(Opened::Retry);
+        }
         // A grant's lease can be verified dead after the write path evicted it:
         // never attach a member to that controller. Mark it lost (not a
         // subsystem failure) and fall through to a fresh connect below.
@@ -1726,22 +2148,6 @@ impl LiveReadCache {
             }
         }
         if let Some(index) = reusable {
-            // The export serves this file only through an owner pin acquired
-            // when the namespace was attached: a serving-generation file can be
-            // sealed and retired by the serving stream.
-            let attached = matches!(
-                &self.grants[index].scope,
-                GrantScope::Subsystem { slots, .. }
-                    if slots[(file % files) as usize].is_some()
-            );
-            let pin = if attached || Self::synthetic_pin(client) {
-                None
-            } else {
-                match self.resolve_member_pin(client, authority, address)? {
-                    Some(pin) => Some(pin),
-                    None => return Ok(Opened::Retry),
-                }
-            };
             let grant = &mut self.grants[index];
             let _setup =
                 LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
@@ -1778,9 +2184,6 @@ impl LiveReadCache {
                 Ok::<(), TcpError>(())
             })();
             if let Err(error) = result {
-                if let Some(pin) = pin {
-                    self.unreleased.push((authority, pin));
-                }
                 // A namespace setup that hit its deadline is transient: the
                 // grant keeps its other namespaces, so a retry may attach again.
                 if error.kind() == std::io::ErrorKind::ConnectionAborted {
@@ -1805,25 +2208,14 @@ impl LiveReadCache {
                 let _ = self.release_pending(client);
                 return Err(error);
             }
-            if let Some(pin) = pin {
-                self.grants[index].tokens.push((authority, pin));
-            }
             if let Some(counters) = &client.live_counters {
                 counters.record_grant_miss();
             }
             state.connect_since = None;
             return Ok(Opened::Grant(index));
         }
-        // A new subsystem grant pins the member before it connects: the
-        // permanent export is a transport optimization, never an unpinned read.
-        let pin = if Self::synthetic_pin(client) {
-            None
-        } else {
-            match self.resolve_member_pin(client, authority, address)? {
-                Some(pin) => Some(pin),
-                None => return Ok(Opened::Retry),
-            }
-        };
+        // The member is pinned above, before this grant connects: the permanent
+        // export is a transport optimization, never an unpinned read.
         let target = LiveConnectTarget {
             nqn: name.nqn,
             uuid: name.uuid,
@@ -1844,20 +2236,9 @@ impl LiveReadCache {
                 )
             }));
             let Some(victim) = victim else {
-                if let Some(pin) = pin {
-                    self.unreleased.push((authority, pin));
-                }
-                self.release_pending(client)?;
                 return Ok(Opened::NoCapacity);
             };
-            if let Err(error) = self.retire(client, victim) {
-                // The member is not admitted; give its pin back first.
-                if let Some(pin) = pin {
-                    self.unreleased.push((authority, pin));
-                }
-                let _ = self.release_pending(client);
-                return Err(error);
-            }
+            self.retire(client, victim)?;
             if let Some(counters) = &client.live_counters {
                 counters.record_grant_eviction();
             }
@@ -1877,16 +2258,12 @@ impl LiveReadCache {
             authority,
             target,
             scope,
-            None,
             self.next_grant,
             LiveNamespaceAccess::ReadShared,
             deadline,
             true,
         ) {
             Ok(mut grant) => {
-                if let Some(pin) = pin {
-                    grant.tokens.push((authority, pin));
-                }
                 self.next_grant += 1;
                 self.clock += 1;
                 grant.last_used = self.clock;
@@ -1898,10 +2275,6 @@ impl LiveReadCache {
                 Ok(Opened::Grant(self.grants.len() - 1))
             }
             Err(error) => {
-                if let Some(pin) = pin {
-                    self.unreleased.push((authority, pin));
-                }
-                let _ = self.release_pending(client);
                 match error {
                     ConnectError::PoolFull(_) if Instant::now() < deadline => {
                         state.retry_at = Some(Instant::now() + POOL_RETRY);
@@ -1932,7 +2305,6 @@ impl LiveReadCache {
         client: &Client,
         authority_epoch: u64,
         location: LiveRecordLocation,
-        token: [u8; 16],
         id: u64,
         connect_deadline: Instant,
     ) -> Result<Grant, ConnectError> {
@@ -1963,7 +2335,6 @@ impl LiveReadCache {
             authority_epoch,
             target,
             GrantScope::File(location),
-            Some(token),
             id,
             access,
             connect_deadline,
@@ -1979,7 +2350,6 @@ impl LiveReadCache {
         authority_epoch: u64,
         target: LiveConnectTarget,
         mut scope: GrantScope,
-        token: Option<[u8; 16]>,
         id: u64,
         access: LiveNamespaceAccess,
         connect_deadline: Instant,
@@ -2144,9 +2514,6 @@ impl LiveReadCache {
             scope,
             authority: authority_epoch,
             session: client.read_session(),
-            tokens: token
-                .map(|token| smallvec::smallvec![(authority_epoch, token)])
-                .unwrap_or_default(),
             io,
             inline_io,
             inline_recorded: LiveIoStats::default(),
