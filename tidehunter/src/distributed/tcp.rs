@@ -104,7 +104,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -145,7 +145,13 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 38 (committed-prefix witness) adds the optional `witness` of AdoptLiveExtent
 /// and the optional `through` replay cut of ReplayLiveWal (payloads change in
 /// place; tags are unchanged).
-const PROTOCOL: u32 = 38;
+/// 39 (stall diagnostics) appends SessionProbe (request tag 32) after
+/// RenewCoordinatorLease and adds the `control` counters of the
+/// `PartitionStats` reply (response tag 12; payload change in place). The
+/// version is bumped with the payload change, as 29 shipped the transport
+/// field, so a mixed fleet refuses at the preface instead of decoding a reply
+/// with one extra field.
+const PROTOCOL: u32 = 39;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -889,6 +895,16 @@ enum Request {
         holder: [u8; 16],
         duration_ms: u32,
     },
+    /// Tag 32. A storage-free session probe for a write resume. The reactor
+    /// answers it inline from the latched inventory snapshot and the session
+    /// limits, so the handshake reads no log, grants nothing and never waits
+    /// for the control queue or the owner-wide flush barrier. It is accepted as
+    /// the session's first request with the same protocol and database binding
+    /// checks as `Status`; a later `Status` still revalidates the certificate.
+    SessionProbe {
+        protocol: u32,
+        database: Option<[u8; 16]>,
+    },
 }
 impl Request {
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
@@ -918,7 +934,10 @@ impl Request {
             // A lease renewal is memory work on a lease thread: it must not
             // wait for a lifecycle-class budget, and the data timeout bounds
             // the request's own flight.
-            | Self::RenewCoordinatorLease { .. } => false,
+            | Self::RenewCoordinatorLease { .. }
+            // The reactor answers a probe from memory; the data timeout bounds
+            // its own flight, like a renewal.
+            | Self::SessionProbe { .. } => false,
             // A long-poll parks for its capped wait on top of the data-path SLA.
             Self::DurableProgress { max_wait_ms, .. } => {
                 return data_timeout.saturating_add(durable_progress::capped_wait(*max_wait_ms));
@@ -992,6 +1011,20 @@ pub struct PartitionStatsReply {
     /// Owner-side OFI transport counters summed over open and closed sessions;
     /// zero without an OFI transport.
     pub transport: OwnerTransportStats,
+    /// Owner control counters: liveness evidence for a stalled storage path.
+    pub control: ControlStats,
+}
+
+/// Owner control counters reported by `PartitionStats`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ControlStats {
+    /// Exclusive controls whose owner-wide flush barrier was not answered in
+    /// time, so the caller was told the barrier expired.
+    pub flush_barrier_expired: u64,
+    /// Sessions the owner closed because a request deadline expired, indexed by
+    /// the stable request kind code. Index `0` is an undecoded frame or a
+    /// session that sent no `Status`; unused codes stay zero.
+    pub deadline_closes: Vec<u64>,
 }
 /// See `Request` for the wire-tag rules.
 #[derive(Serialize, Deserialize, strum::AsRefStr)]
@@ -1102,6 +1135,9 @@ pub struct StorageNode {
     close_wake: WakeFd,
     #[cfg(test)]
     progress_wait_hook: Mutex<Option<Arc<progress_wait::WaitHook>>>,
+    /// Test-only: later `Status`/host requests that revalidated the TLS peer.
+    #[cfg(test)]
+    revalidation_checks: AtomicU64,
     pub(super) live_nvme_selected: bool,
 }
 impl StorageNode {
@@ -1145,6 +1181,13 @@ impl StorageNode {
             transport: Arc::default(),
             live_control_gate: Mutex::new(()),
             coordinator_lease: Arc::new(coordinator_lease::CoordinatorLeaseCell::new()),
+            flush_barrier_expired: AtomicU64::new(0),
+            deadline_closes: std::array::from_fn(|_| AtomicU64::new(0)),
+            durability_tier: AtomicU8::new(control::tier_code(
+                super::durability::DurabilityTier::Native,
+            )),
+            #[cfg(test)]
+            adopt_pause: Mutex::new(None),
             #[cfg(test)]
             before_fence: Mutex::new(None),
             #[cfg(test)]
@@ -1162,6 +1205,8 @@ impl StorageNode {
             close_wake,
             #[cfg(test)]
             progress_wait_hook: Mutex::new(None),
+            #[cfg(test)]
+            revalidation_checks: AtomicU64::new(0),
             live_nvme_selected,
         }))
     }
@@ -1729,6 +1774,34 @@ impl Client {
             },
         )
     }
+    /// Connect with a `SessionProbe` as the session's first request.
+    ///
+    /// Test handle on the resume's handshake: the probe is answered inline, so
+    /// this constructor succeeds while the owner's control queue or flusher is
+    /// parked. Production code reaches the same path through
+    /// `connect_shared::connect_probe`.
+    #[cfg(test)]
+    pub(crate) fn connect_probe(
+        endpoint: &str,
+        tls: &TlsFiles,
+        timeout: Duration,
+        expected: PartitionConfig,
+        shape: &KeyShape,
+    ) -> Result<Self, TcpError> {
+        let client_config = tls.client_config_with_identity()?;
+        connect_shared::connect_probe(
+            endpoint,
+            tls,
+            client_config,
+            expected,
+            shape,
+            connect_shared::SessionSetup {
+                deadline: Instant::now() + timeout,
+                timeout,
+                progress: None,
+            },
+        )
+    }
 
     pub(crate) fn connect_progress_shared(
         endpoint: &str,
@@ -2107,6 +2180,21 @@ impl Client {
         })? {
             Response::Status(StatusReply::Database(status)) => self.check_status("Status", status),
             response => self.wrong_variant("Status", &response, "Status(Database)"),
+        }
+    }
+    /// The write resume's storage-free handshake: the same authenticated
+    /// decision state as `status`, answered inline by the reactor. Only a
+    /// resume's session rebuild uses it; every open path, read lane and
+    /// durable-cut poller keeps `status`.
+    pub(crate) fn session_probe(&mut self) -> Result<NodeStatus, TcpError> {
+        match self.request(Request::SessionProbe {
+            protocol: PROTOCOL,
+            database: Some(self.expected.inventory.database),
+        })? {
+            Response::Status(StatusReply::Database(status)) => {
+                self.check_status("SessionProbe", status)
+            }
+            response => self.wrong_variant("SessionProbe", &response, "Status(Database)"),
         }
     }
     pub fn fence_to(&mut self, epoch: u64) -> Result<NodeStatus, TcpError> {

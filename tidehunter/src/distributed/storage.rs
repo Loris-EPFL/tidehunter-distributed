@@ -1909,6 +1909,20 @@ impl PartitionLog {
                     )? {
                         return Ok(summary);
                     }
+                    // A probe of a prefix the owner already adopted is answered
+                    // from memory under this lock, before the extent's round
+                    // gate: a background round can hold that gate across a
+                    // stalled read. `adopted_end` is prefix-monotone and only
+                    // published under this lock, and a round only publishes
+                    // above its own cursor, so this snapshot is the same answer
+                    // the gated path returns when nothing is left to publish
+                    // below `through`.
+                    if !close
+                        && let Some(open) = state.open_live_extent.as_ref()
+                        && through <= open.adoption.adopted_end
+                    {
+                        return Ok(open.adoption.clone());
+                    }
                     Arc::clone(
                         &state
                             .open_live_extent

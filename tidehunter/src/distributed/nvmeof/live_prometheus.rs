@@ -410,6 +410,42 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Write resumes refused by a decision check or by the budget",
         ),
         (
+            "resume_failed_step_session_total",
+            c.resume_failed_step_session,
+            false,
+            "Write-resume attempts that failed in the session rebuild",
+        ),
+        (
+            "resume_failed_step_probe_total",
+            c.resume_failed_step_probe,
+            false,
+            "Write-resume attempts that failed in the extent probe",
+        ),
+        (
+            "resume_failed_step_data_total",
+            c.resume_failed_step_data,
+            false,
+            "Write-resume attempts that failed in the data rewrite",
+        ),
+        (
+            "resume_failed_step_declare_total",
+            c.resume_failed_step_declare,
+            false,
+            "Write-resume attempts that failed in the adoption declaration",
+        ),
+        (
+            "resume_failed_step_reopen_total",
+            c.resume_failed_step_reopen,
+            false,
+            "Write-resume attempts that failed in the detached-queue reopen",
+        ),
+        (
+            "resume_failed_step_bound_total",
+            c.resume_failed_step_bound,
+            false,
+            "Write-resume attempts that failed the final budget or lease check",
+        ),
+        (
             "leased_failed_writes_total",
             c.leased_failed_writes,
             false,

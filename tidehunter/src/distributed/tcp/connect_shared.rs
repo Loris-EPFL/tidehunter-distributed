@@ -43,7 +43,7 @@ pub(super) struct SessionSetup {
 
 /// Connect an authenticated client and run its Status handshake.
 ///
-/// `setup.deadline` bounds every stage, including the Status exchange whose
+/// `setup.deadline` bounds every stage, including the handshake exchange whose
 /// own policy is the lifecycle deadline: the constructor caps it with the
 /// remaining budget at that point and clears the cap before returning.
 pub(super) fn connect(
@@ -53,6 +53,58 @@ pub(super) fn connect(
     expected: PartitionConfig,
     shape: &KeyShape,
     setup: SessionSetup,
+) -> Result<Client, TcpError> {
+    connect_session(
+        endpoint,
+        tls,
+        client_config,
+        expected,
+        shape,
+        setup,
+        Handshake::Status,
+    )
+}
+
+/// Connect with the storage-free resume handshake.
+///
+/// Only a write resume's session rebuild uses this: its first request is a
+/// `SessionProbe`, answered inline by the reactor, so it never waits for the
+/// owner's control queue or its owner-wide flush barrier. The tag ships with a
+/// protocol bump; a peer that predates it refuses at the preface, so the resume
+/// fails closed before any request.
+pub(super) fn connect_probe(
+    endpoint: &str,
+    tls: &TlsFiles,
+    client_config: ClientTlsConfig,
+    expected: PartitionConfig,
+    shape: &KeyShape,
+    setup: SessionSetup,
+) -> Result<Client, TcpError> {
+    connect_session(
+        endpoint,
+        tls,
+        client_config,
+        expected,
+        shape,
+        setup,
+        Handshake::SessionProbe,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Handshake {
+    Status,
+    SessionProbe,
+}
+
+fn connect_session(
+    endpoint: &str,
+    tls: &TlsFiles,
+    client_config: ClientTlsConfig,
+    expected: PartitionConfig,
+    shape: &KeyShape,
+    setup: SessionSetup,
+    handshake: Handshake,
 ) -> Result<Client, TcpError> {
     let SessionSetup {
         deadline,
@@ -128,14 +180,21 @@ pub(super) fn connect(
     };
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
+        let exchange = match handshake {
+            Handshake::Status => "Status",
+            Handshake::SessionProbe => "SessionProbe",
+        };
         return Err(TcpError::with_kind(
             io::ErrorKind::TimedOut,
-            "client Status deadline expired",
+            format!("client {exchange} deadline expired"),
         ));
     }
     let began = Instant::now();
     client.reactor.control_cap = Some(budget);
-    let status = client.status();
+    let status = match handshake {
+        Handshake::Status => client.status(),
+        Handshake::SessionProbe => client.session_probe(),
+    };
     client.reactor.control_cap = None;
     client.connected_status = Some(status?);
     client.connect_profile.status_ns = elapsed_ns(began);

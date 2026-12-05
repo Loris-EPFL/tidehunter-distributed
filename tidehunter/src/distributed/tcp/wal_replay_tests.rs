@@ -369,6 +369,13 @@ fn replay_page_barrier_names_the_flush_barrier_timeout() {
         "the released page returned {} batches",
         page.batches.len()
     );
+    let stats = released
+        .partition_stats()
+        .expect("the owner serves diagnostics after a barrier timeout");
+    assert_eq!(
+        stats.control.flush_barrier_expired, 1,
+        "the one timed-out barrier is counted exactly once"
+    );
 }
 
 /// Fix 2: the page control of a sealed epoch completes while a stream request
