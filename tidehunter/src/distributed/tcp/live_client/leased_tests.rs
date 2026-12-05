@@ -484,7 +484,11 @@ fn leased_both_tiers_acknowledge_cqe_and_match_owner_receipts() {
                 .unwrap();
             assert_eq!(fetched.len(), 1);
             assert_eq!(fetched[0].as_ref(), member.as_slice());
-            cache.close(&mut owner_reader).unwrap();
+            // The lane keeps its owner pin past `close`, so stop the cache to
+            // release it before the next iteration installs the fixture pin.
+            cache
+                .shutdown(&mut owner_reader, 1, &mut Vec::new())
+                .unwrap();
             client.settle_leased_extent(&mut Vec::new(), None).unwrap();
             let adopted = client.live_leased.current.as_mut().unwrap().adopted;
             assert_eq!(

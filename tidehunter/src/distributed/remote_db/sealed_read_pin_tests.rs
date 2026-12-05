@@ -92,3 +92,31 @@ fn a_sealed_generation_read_after_a_reopen_holds_an_owner_pin() {
         "the earlier-generation read holds an owner pin under generation {serving}: {pins:?}"
     );
 }
+
+/// The lane keeps its owner pin when it closes an idle grant, so the pin lives
+/// past the grant. Closing the database must stop the read lanes first and
+/// release every retained pin through its session: the owner refuses a seal
+/// while a pin of the sealed generation exists (`NodeInventory::seal_epoch`),
+/// and a failed seal fails the close.
+#[test]
+fn close_releases_retained_lane_pins_before_seal() {
+    let mut fixture = super::pipeline_tests::Fixture::new();
+    // The lane route is the path under test, not an inline cached read.
+    fixture.config.live_nvme.inline_reads = false;
+    let mut db = fixture.open();
+    db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
+    db.drain().unwrap();
+    db.clear_read_cache();
+    assert_eq!(value(&mut db, 0), Some(vec![1; 32]));
+    let pins = fixture.nodes[0].live_pin_tokens();
+    assert!(
+        !pins.is_empty(),
+        "the lane retains the read's owner pin past its grant: {pins:?}"
+    );
+    db.shutdown()
+        .expect("the owner seals once the lanes released their pins");
+    assert!(
+        fixture.nodes[0].live_pin_tokens().is_empty(),
+        "closing the database releases every lane pin through its session"
+    );
+}

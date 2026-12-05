@@ -391,6 +391,17 @@ impl Fixture {
     }
 
     /// Sorted WAL file indexes of `generation` on the owner.
+    /// The owner's live, registered serving files of `generation`: in the WAL
+    /// file table with a read-pin counter, final geometry and an open counter.
+    /// This is the set a retirement can target. `wal_files` is a directory
+    /// view instead and also names a preallocated file the mapper has not
+    /// extended or registered yet, which cannot be pinned.
+    fn live_serving_files(&self, generation: u64) -> Vec<u64> {
+        self.node()
+            .log_for_test(generation)
+            .live_serving_files_for_test()
+    }
+
     fn wal_files(&self, generation: u64) -> Vec<u64> {
         let directory = self
             .database_root()
@@ -616,18 +627,22 @@ fn a_pinned_serving_file_is_retired_only_after_its_session_closes() {
     // A synthetic session no real control connection can reuse: a real
     // session id releases its pins when it closes, including this test's.
     let session = u64::MAX - 1;
-    // File allocation follows the writes asynchronously: churn until a
-    // serving file exists (progress wait, bounded), never a timing premise.
+    // File allocation follows the writes asynchronously, and the WAL mapper
+    // preallocates a file before it extends and registers it. `wal_files()` is
+    // a directory view, so it can name a file that is not yet pinnable; the
+    // live serving set is the one a retirement can target. Churn until that
+    // set exists (observed progress, bounded), never a timing premise.
     let mut written = INITIAL_WRITES;
-    let mut files = fixture.wal_files(generation);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut files = fixture.live_serving_files(generation);
     while files.is_empty() {
         churn(&db, written, ROUND_WRITES);
         written += ROUND_WRITES;
         stop_marker(&db);
-        files = fixture.wal_files(generation);
+        files = fixture.live_serving_files(generation);
         assert!(
-            written < 64 * INITIAL_WRITES,
-            "the writes never created a serving file"
+            Instant::now() < deadline,
+            "the writes never created a live serving file"
         );
     }
     for (index, &file) in files.iter().enumerate() {
