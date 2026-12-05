@@ -17,6 +17,9 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_read_lane_pin_failure();
     producer.record_native_fence_reresolve();
     producer.record_native_fence_reresolve();
+    producer.record_native_insert_hold(3_000_000_000);
+    producer.record_native_insert_park_start();
+    producer.record_native_insert_park_wait(2_000_000_000);
     producer.record_native_ack_wait_avoided();
     producer.record_native_ack_wait_avoided();
     producer.record_native_ack_wait_avoided();
@@ -133,6 +136,10 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("lease_publish_seconds_total", 3.0),
         ("lease_profile_samples_total", 1.0),
         ("native_fence_reresolves_total", 2.0),
+        ("native_insert_hold_seconds_total", 3.0),
+        ("native_insert_hold_samples_total", 1.0),
+        ("native_insert_park_seconds_total", 2.0),
+        ("native_insert_park_samples_total", 1.0),
         ("native_ack_waits_avoided_total", 3.0),
         ("adopt_owner_seconds_total", 5.0),
         ("adopt_close_scan_seconds_total", 4.0),
