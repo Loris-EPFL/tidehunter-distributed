@@ -25,6 +25,12 @@
 //! | `receipts[owner]` | that owner's worker → actor | `RECEIPT_INBOX` messages, one per caller group of a harvested frame | applied before the seal: the worker reserves a slot per message from the owner's [`PublicationBudget`] and the receiving side returns the slot (the actor when it consumes the message, the worker after an inline pass that enqueued nothing), so the inbox fills only from frames that were already submitted, and a reserved hand-off is never refused |
 //! | `control` | cold callers and worker wakes → actor | `CONTROL_CAPACITY` | the caller waits with its deadline (`send_control`); `Wake` is coalescing, so a full inbox already guarantees a wake |
 //!
+//! Waiting: the actor spins on `try_recv` for at most
+//! `PUBLICATION_ACTOR_SPIN_BUDGET` before it blocks on `control`, so a message
+//! that arrives just after a pass does not pay the park-to-wake latency. The
+//! spin only shortens that park; the coalescing `Wake` still ends a blocked
+//! receive and the shutdown flag ends the spin at its next check.
+//!
 //! Shutdown: `ControlMsg::Stop` drains both inboxes, publishes what is still
 //! durable, fails the floor so a leftover waiter cannot hang, replies and
 //! exits; the owner joins the thread.
@@ -52,7 +58,7 @@ use super::core::{PendingExtent, PublisherState, WriteCore};
 use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
 use super::sequencer::{Resolution, SlotPublication};
-use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
+use crate::distributed::nvmeof::live_metrics::{InlineFallback, LiveNvmeCounters};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -81,6 +87,25 @@ const RECEIPT_INBOX: usize = crate::distributed::tcp::APPEND_COMMAND_WINDOW + 1;
 /// request waits behind a burst; a leftover is drained by the next pass before
 /// the actor blocks.
 const RECEIPT_BURST: usize = 8;
+/// Spin budget before the actor blocks on its control channel.
+///
+/// The actor is busy only 16.0/19.2/19.4 us per pass (21% of one core), yet a
+/// receipt message waited 69.6/83.8/78.2 us from hand-off to watermark at c16
+/// 64 B native. That difference is the park-to-wake latency, not queueing, so
+/// a message that lands inside this window is cheaper to take by spinning than
+/// to park for. The budget equals the measured pass cost, so one empty spin
+/// spends at most the CPU of the pass it would have run and every later
+/// arrival still blocks.
+const PUBLICATION_ACTOR_SPIN_BUDGET: Duration = Duration::from_micros(20);
+/// Spin iterations between two clock reads of the spin budget, borrowed from
+/// `LEASED_WAIT_SPIN_CHUNK` in `tcp/live_client.rs`. That loop's basis (one
+/// `spin_loop` of a few nanoseconds, one `Instant::now` of 12 ns) does not
+/// cover this loop: each iteration also calls `mpsc::try_recv`, which takes
+/// the channel's atomics and costs tens of nanoseconds. The overshoot past the
+/// 20 us budget for this loop is therefore not measured here; one clock read
+/// per 64 iterations keeps it to a few microseconds and spends far less than
+/// the park-to-wake latency the spin is there to avoid.
+const PUBLICATION_ACTOR_SPIN_CHUNK: u32 = 64;
 
 /// One harvested frame's receipts. Moved, never copied: `DurableBatch` is a
 /// descriptor set (member address and digest), not the value bytes.
@@ -226,9 +251,15 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// may install outcomes locally only after observing this: a request
     /// timeout is not evidence that the publisher is gone.
     exited: AtomicBool,
-    /// Frames the inline fast path published (test observation).
+    /// The actor holds the publication lock for its service turn (the drain
+    /// plus the pass). Evidence only: `try_inline` reads it to name the reason
+    /// its `try_lock` failed, so a drain is not counted as another inline
+    /// publisher. Nothing orders against it.
+    actor_draining: AtomicBool,
+    /// Test rendezvous inside the pre-park spin: the actor sends once, then
+    /// waits for the resume. Taken once, so the actor runs free afterwards.
     #[cfg(test)]
-    inline_installs: AtomicU64,
+    spin_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     /// Frames accepted into the actor inbox, the fallback path (test
     /// observation).
     #[cfg(test)]
@@ -259,7 +290,9 @@ impl PublisherShared {
 
     #[cfg(test)]
     pub(super) fn inline_installs(&self) -> u64 {
-        self.inline_installs.load(Ordering::Acquire)
+        self.counters
+            .as_ref()
+            .map_or(0, |counters| counters.inline_install_count())
     }
 
     #[cfg(test)]
@@ -309,6 +342,28 @@ impl Drop for ExitGuard {
     fn drop(&mut self) {
         self.0.exited.store(true, Ordering::Release);
     }
+}
+
+/// Clears the actor-draining flag when a turn ends, on the normal path, a
+/// `continue`, or a panic out of `run`. Evidence only: a flag left set by a
+/// panic only misnames one fallback counter.
+struct DrainingGuard<'a>(&'a AtomicBool);
+
+impl Drop for DrainingGuard<'_> {
+    fn drop(&mut self) {
+        // Relaxed: evidence only, nothing orders against it.
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// What the actor's pre-park wait returned.
+enum ControlWait {
+    /// A control message, taken by the spin or by the blocking receive.
+    Message(ControlMsg),
+    /// The owner set the shutdown flag during the spin.
+    Shutdown,
+    /// Every control sender dropped.
+    Closed,
 }
 
 /// The channels the actor thread takes at spawn. The publication state itself
@@ -375,8 +430,9 @@ impl PublisherHandle {
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            actor_draining: AtomicBool::new(false),
             #[cfg(test)]
-            inline_installs: AtomicU64::new(0),
+            spin_pause: Mutex::new(None),
             #[cfg(test)]
             actor_offers: AtomicU64::new(0),
             #[cfg(test)]
@@ -557,11 +613,21 @@ impl PublisherHandle {
             }
         }
         if self.shared.queue_depth() != 0 {
+            self.record_inline_fallback(InlineFallback::QueueNonempty);
             return Err(receipts);
         }
         #[cfg(test)]
         self.inline_pause(core);
         let Some(mut state) = self.shared.state.try_lock() else {
+            // The actor holds the lock for its service turn; another inline
+            // pass is the other holder. Evidence only, so a flag read that is
+            // one turn late only misnames a fallback.
+            let reason = if self.shared.actor_draining.load(Ordering::Relaxed) {
+                InlineFallback::ActorDraining
+            } else {
+                InlineFallback::LockBusy
+            };
+            self.record_inline_fallback(reason);
             return Err(receipts);
         };
         // A receipt enqueued between the check and the lock is published first:
@@ -570,14 +636,18 @@ impl PublisherHandle {
         // actor publishes it beyond the frontier, so the inline path must not
         // move it ahead.
         let frontier = state.published_next;
-        if self.shared.queue_depth() != 0
-            || self.stopped()
-            || self.exited()
-            || self.shared.fail_requested.load(Ordering::Acquire)
-            || receipts
-                .first()
-                .is_none_or(|(sequence, _)| *sequence != frontier)
+        if self.shared.queue_depth() != 0 {
+            self.record_inline_fallback(InlineFallback::QueueNonempty);
+            return Err(receipts);
+        }
+        if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire) {
+            return Err(receipts);
+        }
+        if receipts
+            .first()
+            .is_none_or(|(sequence, _)| *sequence != frontier)
         {
+            self.record_inline_fallback(InlineFallback::NotFrontier);
             return Err(receipts);
         }
         let message = ReceiptMsg {
@@ -590,8 +660,9 @@ impl PublisherHandle {
         let installed =
             run_publication(&self.shared, core, &mut state, burst, SmallVec::new(), true);
         self.release_receipt_slot(owner);
-        #[cfg(test)]
-        self.shared.inline_installs.fetch_add(1, Ordering::Release);
+        if installed && let Some(counters) = &self.shared.counters {
+            counters.record_inline_install();
+        }
         Ok(if installed {
             Offered::Accepted
         } else {
@@ -599,6 +670,14 @@ impl PublisherHandle {
             // every caller outcome is installed as unknown.
             Offered::Discarded
         })
+    }
+
+    /// Counts one fallback of the inline fast path to the actor, by the check
+    /// that refused it. Evidence only: a missing counter registry is inert.
+    fn record_inline_fallback(&self, reason: InlineFallback) {
+        if let Some(counters) = &self.shared.counters {
+            counters.record_inline_fallback(reason);
+        }
     }
 
     /// Test rendezvous between the first depth check and the publication
@@ -808,9 +887,9 @@ struct PublisherActor {
 }
 
 impl PublisherActor {
-    /// The service loop. Every wait is either the blocking receive of the
-    /// control channel (a coalescing wake) or bounded by the configured
-    /// timeout.
+    /// The service loop. Every wait is a bounded spin followed by the blocking
+    /// receive of the control channel (a coalescing wake), so it is bounded by
+    /// the configured timeout and exits on the shutdown flag.
     fn run(self, receipts: Vec<mpsc::Receiver<ReceiptMsg>>, control: mpsc::Receiver<ControlMsg>) {
         // Every way out of this function, panic included, confirms the exit.
         let _exit = ExitGuard(Arc::clone(&self.shared));
@@ -826,10 +905,13 @@ impl PublisherActor {
             // counts the messages the inboxes hold, so a leftover from a
             // capped burst cannot be slept on.
             if self.shared.queue_depth() == 0 {
-                match control.recv() {
-                    Ok(message) => drained.push(message),
+                match self.wait_control(&control) {
+                    ControlWait::Message(message) => drained.push(message),
+                    // The shutdown flag is checked again at the loop top, which
+                    // runs the drain-and-stop path.
+                    ControlWait::Shutdown => continue,
                     // Every control sender dropped: the owner is gone.
-                    Err(_) => break,
+                    ControlWait::Closed => break,
                 }
             }
             #[cfg(test)]
@@ -839,6 +921,10 @@ impl PublisherActor {
             // (and falls back behind it) or finds this lock taken: no frame can
             // publish between a drained message and the pass that applies it.
             let mut state = self.shared.state.lock();
+            // Evidence for `try_inline`'s fallback reason: this turn owns the
+            // lock until the guard drops, after the pass.
+            self.shared.actor_draining.store(true, Ordering::Relaxed);
+            let _draining = DrainingGuard(&self.shared.actor_draining);
             #[cfg(test)]
             self.test_pause();
             while drained.len() < CONTROL_CAPACITY {
@@ -941,6 +1027,66 @@ impl PublisherActor {
         }
         // The owner is gone or stopped: nothing else can be published.
         self.shared.floor.fail();
+    }
+
+    /// Waits for one control message: a bounded spin, then the blocking
+    /// receive exactly as before. The spin skips the park-to-wake latency (see
+    /// [`PUBLICATION_ACTOR_SPIN_BUDGET`]) and consumes nothing but a message,
+    /// so it is cancellation safe.
+    fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
+        #[cfg(test)]
+        self.spin_pause();
+        let started = Instant::now();
+        let mut spins = 0u32;
+        loop {
+            match control.try_recv() {
+                Ok(message) => {
+                    if let Some(counters) = &self.shared.counters {
+                        counters.record_actor_spin_hit();
+                    }
+                    return ControlWait::Message(message);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return ControlWait::Closed,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            // The owner sets this before it wakes the actor, so a stop never
+            // waits out the budget.
+            if self.shared.shut.load(Ordering::Acquire) {
+                return ControlWait::Shutdown;
+            }
+            if spins == PUBLICATION_ACTOR_SPIN_CHUNK {
+                if started.elapsed() >= PUBLICATION_ACTOR_SPIN_BUDGET {
+                    return self.block_control(control);
+                }
+                spins = 0;
+            }
+            spins += 1;
+            std::hint::spin_loop();
+        }
+    }
+
+    /// The pre-spin behaviour: block until a message arrives or every sender
+    /// drops. Counted as a park fallback because the spin found nothing.
+    fn block_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
+        if let Some(counters) = &self.shared.counters {
+            counters.record_actor_park();
+        }
+        match control.recv() {
+            Ok(message) => ControlWait::Message(message),
+            Err(_) => ControlWait::Closed,
+        }
+    }
+
+    /// Test rendezvous inside the pre-park spin: the actor sends once, then
+    /// waits for the resume before it checks the channel. Taken once, so the
+    /// actor runs free afterwards.
+    #[cfg(test)]
+    fn spin_pause(&self) {
+        let pause = self.shared.spin_pause.lock().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.try_send(());
+            let _ = resume.recv();
+        }
     }
 
     /// Test rendezvous, taken after the wake and under the publication lock,
