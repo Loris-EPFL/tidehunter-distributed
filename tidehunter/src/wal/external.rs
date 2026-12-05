@@ -158,6 +158,10 @@ impl ExternalPreparation {
             return Ok(());
         }
         self.zero_and_sync_at(file, offset, len, scratch)?;
+        // The filled pages are clean and durable. Drop them so a fill does not
+        // pin a whole zeroed fragment in the page cache until eviction. A
+        // refused drop only costs memory, so it is not an error.
+        let _ = crate::distributed::sys::drop_page_cache(file, offset, len);
         // Entries below the watermark are dead: both readiness checks answer
         // from `granted_through` first, so the set never needs to keep them.
         let mut materialized = self.materialized.lock();
