@@ -122,13 +122,24 @@ const ADOPTION_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
 /// descriptor costs 0.2 us. A completion that lands inside the park cost is
 /// therefore cheaper to harvest by spinning. The budget equals that p50 cost,
 /// so a spin that finds nothing spends no more CPU than the park it avoids,
-/// and every slower completion still blocks in the enter.
+/// and every slower completion still blocks in the enter. The spin itself runs
+/// only when the measured write span puts the next completion inside this
+/// budget, so a wait that cannot win gives the time to the submitting enter
+/// instead.
 const LEASED_WAIT_SPIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(4);
 /// Spin iterations between two clock reads of the spin budget. One
 /// `spin_loop` is a few nanoseconds on this class of host and one `Instant::now`
 /// is 12 ns, so this chunk keeps the clock below a tenth of the loop and the
 /// budget overshoot below 0.3 us.
 const LEASED_WAIT_SPIN_CHUNK: u32 = 64;
+/// EWMA shift of one leased write span: alpha is 1/8.
+///
+/// The span a frame owes (submission return to CQE harvest) is stable inside
+/// one cell: 23.9-25.9 us at concurrency 1 and 41.6-42.1 us at concurrency 16
+/// across three ABBA pairs (NativeResidual report, section 2). An estimate
+/// that follows a change in eight frames is accurate enough to predict the
+/// next completion, and it does not inherit one slow frame.
+const LEASED_WRITE_SPAN_EWMA_SHIFT: u32 = 3;
 /// One work-wake poll slice on the acknowledgement path. It is the fallback
 /// when the ring cannot watch the worker wake: the wait then polls the
 /// descriptor itself, and with a flight in the ring the enter below is
@@ -852,6 +863,23 @@ fn slot_has_flight(
             .is_some_and(|pending| slot.end <= pending.through)
 }
 
+/// Fold one measured leased write span into the EWMA.
+///
+/// Integer arithmetic keeps the budget comparison exact for sub-microsecond
+/// spans. Alpha is `1/8` ([`LEASED_WRITE_SPAN_EWMA_SHIFT`]), so one outlier
+/// moves the estimate by an eighth of its distance from the history.
+fn leased_write_span_ewma(previous: Option<u64>, sample: u64) -> u64 {
+    let Some(previous) = previous else {
+        return sample;
+    };
+    let delta = previous.abs_diff(sample) >> LEASED_WRITE_SPAN_EWMA_SHIFT;
+    if sample >= previous {
+        previous.saturating_add(delta)
+    } else {
+        previous.saturating_sub(delta)
+    }
+}
+
 /// The existing per-owner worker owns this state, with no additional lock.
 #[derive(Default)]
 pub(super) struct LeasedWriter {
@@ -908,6 +936,17 @@ pub(super) struct LeasedWriter {
     /// another flush even if the device happened to persist them too.
     flush_in_flight: Option<(u64, u64, Instant)>,
     flush_submitted_at: Option<Instant>,
+    /// EWMA of one leased write span (submission return to CQE harvest),
+    /// integer nanoseconds with alpha 1/8. The pre-park spin reads it to decide
+    /// whether the completion it would wait for falls inside its budget.
+    ///
+    /// c1 spends 23.9-25.9 us per frame against a 4 us budget, so a spin there
+    /// can only see a completion that is already overdue: it hit 0.04% of
+    /// 1.264 M waits and cost 0.64-0.83 us of SQE dwell per frame. c16 spends
+    /// 41.6-42.1 us and hit 12% of 1.03 M waits, so the gate keeps the spin
+    /// there (NativeResidual report, sections 2, 3 (C10) and 5 (F2)). `None`
+    /// until the first frame completes: with no history the gate never spins.
+    leased_write_span_ewma_ns: Option<u64>,
     flushed_through_seq: u64,
     worker_wake: Option<std::os::fd::RawFd>,
     worker_wake_registered: bool,
@@ -3406,13 +3445,16 @@ impl super::Client {
                 for slot in self.live_leased.slots.iter_mut() {
                     if !slot.completed && slot.end <= pending.through {
                         slot.completed = true;
+                        let elapsed = completion
+                            .completed_at
+                            .saturating_duration_since(slot.submitted_at)
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64;
+                        self.live_leased.leased_write_span_ewma_ns = Some(leased_write_span_ewma(
+                            self.live_leased.leased_write_span_ewma_ns,
+                            elapsed,
+                        ));
                         if let Some(counters) = &self.live_counters {
-                            let elapsed = completion
-                                .completed_at
-                                .saturating_duration_since(slot.submitted_at)
-                                .as_nanos()
-                                .min(u64::MAX as u128)
-                                as u64;
                             counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
                         }
                         if let Some(timeline) = timeline {
@@ -3463,12 +3505,16 @@ impl super::Client {
                     lost,
                 ));
             }
+            let elapsed = completion
+                .completed_at
+                .saturating_duration_since(slot.submitted_at)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            self.live_leased.leased_write_span_ewma_ns = Some(leased_write_span_ewma(
+                self.live_leased.leased_write_span_ewma_ns,
+                elapsed,
+            ));
             if let Some(counters) = &self.live_counters {
-                let elapsed = completion
-                    .completed_at
-                    .saturating_duration_since(slot.submitted_at)
-                    .as_nanos()
-                    .min(u64::MAX as u128) as u64;
                 counters.record_timing(LiveTimingStage::LeasedWrite, elapsed, 1);
                 if slot.sampled {
                     // The sampled put's own completion wait: the same span as
@@ -3923,18 +3969,66 @@ impl super::Client {
             })
     }
 
+    /// Submit instant of the oldest flight that still owes a completion, or
+    /// `None` when nothing outstanding can post a CQE.
+    ///
+    /// The spin predicts one completion, so it measures from the flight that
+    /// will complete first: the oldest non-completed slot with a flight, or a
+    /// covering flush, whichever was submitted earlier.
+    fn leased_oldest_flight_submitted_at(&self) -> Option<Instant> {
+        let slot = self
+            .live_leased
+            .slots
+            .iter()
+            .filter(|slot| {
+                !slot.completed
+                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+            })
+            .map(|slot| slot.submitted_at)
+            .min();
+        let flush = self
+            .live_leased
+            .flush_in_flight
+            .and(self.live_leased.flush_submitted_at);
+        match (slot, flush) {
+            (Some(slot), Some(flush)) => Some(slot.min(flush)),
+            (slot, flush) => slot.or(flush),
+        }
+    }
+
+    /// Whether the pre-park spin can still see the next completion.
+    ///
+    /// The spin spends at most [`LEASED_WAIT_SPIN_BUDGET`], so it earns that
+    /// time only when the oldest flight is within the budget of its predicted
+    /// CQE. The prediction is the measured leased write span. With no history
+    /// there is nothing to predict against, so the wait parks at once.
+    fn leased_spin_expected(&self, now: Instant) -> bool {
+        let Some(span_ns) = self.live_leased.leased_write_span_ewma_ns else {
+            return false;
+        };
+        let Some(submitted_at) = self.leased_oldest_flight_submitted_at() else {
+            return false;
+        };
+        let elapsed_ns = now
+            .saturating_duration_since(submitted_at)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        elapsed_ns.saturating_add(LEASED_WAIT_SPIN_BUDGET.as_nanos() as u64) >= span_ns
+    }
+
     /// Wait for the next leased terminal event.
     ///
     /// A submitted flight (a slot or a covering flush) owes a CQE, so the ring
-    /// enter is authoritative: one bounded spin, then
-    /// `io_uring_enter(GETEVENTS, min_complete=1)` for at most the clamp and
-    /// never past the flight deadline. The ring also polls the worker wake, so
-    /// a producer or committer write posts a CQE and ends the enter at once;
-    /// the clamp is the outer bound if that poll is unavailable. Without the
-    /// poll, a wait with no CQE due falls back to wake slices. The worker is
-    /// the only thread that submits on this ring; producers enqueue on their
-    /// own threads and signal `worker_wake` (`remote_db.rs:3252-3260,3332`),
-    /// which the ring poll turns into a completion.
+    /// enter is authoritative: one bounded spin when the measured write span
+    /// says that CQE is due, then `io_uring_enter(GETEVENTS, min_complete=1)`
+    /// for at most the clamp and never past the flight deadline. The ring also
+    /// polls the worker wake, so a producer or committer write posts a CQE and
+    /// ends the enter at once; the clamp is the outer bound if that poll is
+    /// unavailable. Without the poll, a wait with no CQE due falls back to wake
+    /// slices. The worker is the only thread that submits on this ring;
+    /// producers enqueue on their own threads and signal `worker_wake`
+    /// (`remote_db.rs:3252-3260,3332`), which the ring poll turns into a
+    /// completion.
     pub(crate) fn wait_leased_flights(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
         // A wait is a pause in submission, so it is the flush point for an
         // open packed page: no frame may wait for an I/O that will not start.
@@ -3956,15 +4050,26 @@ impl super::Client {
             .is_some_and(|config| config.polled_writes);
         // An IOPOLL ring is already driven by short non-blocking enters, so the
         // spin below would only repeat its work.
-        if !polled
-            && !remaining.is_zero()
-            && self.wait_spin_enabled()
-            && self.spin_leased_completion(remaining.min(LEASED_WAIT_SPIN_BUDGET))
-        {
-            if let Some(counters) = &self.live_counters {
-                counters.record_leased_worker_spin_hit();
+        if !polled && !remaining.is_zero() && self.wait_spin_enabled() {
+            if self.leased_spin_expected(now) {
+                // The spin is dead time for a frame whose SQE the kernel has
+                // not received: enter it first, so the spin cannot delay the
+                // very completion it predicts. `submit_pending_write` skips
+                // the enter when nothing is queued. A refused enter stays
+                // recorded on the queue, and the wait below reports it with
+                // its own classification.
+                if let Some(writer) = self.live_writer.as_mut() {
+                    let _ = writer.io.submit_pending_write();
+                }
+                if self.spin_leased_completion(remaining.min(LEASED_WAIT_SPIN_BUDGET)) {
+                    if let Some(counters) = &self.live_counters {
+                        counters.record_leased_worker_spin_hit();
+                    }
+                    return Ok(());
+                }
+            } else if let Some(counters) = &self.live_counters {
+                counters.record_leased_worker_spin_skip();
             }
-            return Ok(());
         }
         // A flight leaves a CQE due, so the ring is ground truth and the enter
         // below blocks for it. When the ring also polls the worker wake, a
@@ -4145,8 +4250,9 @@ impl super::Client {
             .is_some_and(|writer| writer.io.completion_ready())
     }
 
-    /// Whether the pre-park spin runs. A test skips it to reach the poll loop
-    /// with a completion already posted; production always spins.
+    /// Whether the pre-park spin may run at all. A test skips it to reach the
+    /// poll loop with a completion already posted. Production leaves it on;
+    /// [`Self::leased_spin_expected`] decides each wait.
     fn wait_spin_enabled(&self) -> bool {
         #[cfg(test)]
         {
