@@ -100,9 +100,11 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "control_adoption_waits", "control_adoption_wait_ns",
     "wait_readable_ns", "wait_readable_samples",
     # Native visibility (default): live resolutions that resolved again behind
-    # the batch fence, and acknowledgements that needed no floor wait. Monotonic
+    # the batch fence, the batch member-loop hold and a live read's park on the
+    # insert gate, and acknowledgements that needed no floor wait. Monotonic
     # counts in live_metrics.rs.
-    "native_fence_reresolves", "native_ack_waits_avoided",
+    "native_fence_reresolves", "native_insert_hold_ns", "native_insert_hold_samples",
+    "native_insert_park_ns", "native_insert_park_samples", "native_ack_waits_avoided",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes",
     # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):

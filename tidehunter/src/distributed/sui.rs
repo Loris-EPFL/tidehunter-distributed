@@ -54,6 +54,8 @@ fn remote_error(e: super::storage::LocalDbError) -> DbError {
 
 #[cfg(test)]
 mod marker_tests;
+#[cfg(test)]
+mod read_tests;
 
 /// Cumulative completed spans, including failed calls and unwinding. Nanoseconds
 /// are sums across callers, not wall time or means. Recording allocates nothing.
@@ -579,12 +581,15 @@ impl EngineOpMetrics {
         }
     }
 
-    fn get_timer(&self, ks: KeySpace) -> impl Drop {
-        self.get[ks.as_usize()].clone().mcs_timer()
+    /// The scalar read timer borrows the pre-resolved per-keyspace handle:
+    /// the label lookup happened at open, and a per-call clone of it is a
+    /// needless pair of `Arc` bumps on a path that records every call.
+    fn get_timer(&self, ks: KeySpace) -> impl Drop + '_ {
+        self.get[ks.as_usize()].mcs_timer_ref()
     }
 
-    fn exists_timer(&self, ks: KeySpace) -> impl Drop {
-        self.exists[ks.as_usize()].clone().mcs_timer()
+    fn exists_timer(&self, ks: KeySpace) -> impl Drop + '_ {
+        self.exists[ks.as_usize()].mcs_timer_ref()
     }
 
     fn write_batch_timer(&self) -> impl Drop {
@@ -628,14 +633,12 @@ fn remote_multi_get<K: AsRef<[u8]>>(
     keys: &[K],
     caller_id: Option<u64>,
 ) -> Vec<Result<Option<Bytes>>> {
-    let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
+    // An empty page has nothing to resolve and no owner to contact: answer it
+    // before the trace, the stage timer and the output vector exist.
     if keys.is_empty() {
-        if let Some(trace) = trace {
-            trace.event("api_finished");
-            trace.finish(true);
-        }
         return Vec::new();
     }
+    let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
     // One call for any key count: the table pages internally at the value
     // reader's bounded window, so no separate large-read path exists.
     let values = remote.bulk_read.run(|| {
@@ -1606,6 +1609,11 @@ impl Db {
         keys: &[K],
         caller_id: Option<u64>,
     ) -> Vec<Result<Option<Bytes>>> {
+        // Sui issues empty `multi_get` pages during catch-up. They are not a
+        // read: skip the capture, the counters and the vector of results.
+        if keys.is_empty() {
+            return Vec::new();
+        }
         if let Some(call) =
             kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_GET, keys.len())
         {
@@ -1633,6 +1641,11 @@ impl Db {
         output
     }
     pub fn multi_exists(&self, ks: KeySpace, keys: &[Vec<u8>]) -> Vec<Result<bool>> {
+        // As `multi_get`: an empty page is not a call and has no keys to
+        // count, so it never enters the capture or the per-key counters.
+        if keys.is_empty() {
+            return Vec::new();
+        }
         if let Some(call) =
             kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_EXISTS, keys.len())
         {
@@ -1662,9 +1675,6 @@ impl Db {
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys
             .fetch_add(keys.len() as u64, Ordering::Relaxed);
-        if keys.is_empty() {
-            return Vec::new();
-        }
         match &self.backend {
             Backend::Native(db) => keys.iter().map(|key| db.exists(ks, key)).collect(),
             Backend::Remote(remote) => keys
