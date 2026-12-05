@@ -115,24 +115,25 @@ const ADOPTION_COALESCE_FRAMES: usize = crate::distributed::storage::ADOPTION_RO
 /// fences, closes and checkpoints adopt synchronously (`adopt_leased_sync`), so
 /// a lifecycle event never waits for this threshold.
 const ADOPTION_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
-/// Spin budget before the leased write worker parks on its completion wake.
+/// Spin budget before the leased write worker blocks in the ring enter.
 ///
 /// One park-to-wake pair of the completed-frame eventfd costs 3.79 us at p50
 /// and 41 us at p90 on this class of host, and one poll plus one drain of that
 /// descriptor costs 0.2 us. A completion that lands inside the park cost is
 /// therefore cheaper to harvest by spinning. The budget equals that p50 cost,
 /// so a spin that finds nothing spends no more CPU than the park it avoids,
-/// and every slower completion still parks.
+/// and every slower completion still blocks in the enter.
 const LEASED_WAIT_SPIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(4);
 /// Spin iterations between two clock reads of the spin budget. One
 /// `spin_loop` is a few nanoseconds on this class of host and one `Instant::now`
 /// is 12 ns, so this chunk keeps the clock below a tenth of the loop and the
 /// budget overshoot below 0.3 us.
 const LEASED_WAIT_SPIN_CHUNK: u32 = 64;
-/// One completion-wake poll slice on the acknowledgement path. The completion
-/// ring, not the wake descriptor, is ground truth: a CQE that posted without a
-/// readable wake is harvested by the ring re-check between two slices instead
-/// of at the end of the whole window.
+/// One work-wake poll slice on the acknowledgement path. It is the fallback
+/// when the ring cannot watch the worker wake: the wait then polls the
+/// descriptor itself, and with a flight in the ring the enter below is
+/// authoritative. The ring is re-checked between two slices, so a release or
+/// adopt signal that races the poll is still seen inside the window.
 ///
 /// One poll(2) costs 0.164 us and a park-to-wake pair costs 3.79 us at p50 and
 /// 41 us at p90 on this class of host, so a 50 us slice costs at most one extra
@@ -146,8 +147,14 @@ const LEASED_WAIT_POLLS: u64 = 20;
 /// Longest one wait call stays parked: the window the previous single poll
 /// covered. Returning to the caller at this cadence keeps queue merges,
 /// shutdown checks and newly admitted work on the same 1 ms progress step, so
-/// a stalled frame cannot hold the worker for a whole flight deadline. The
-/// caller repeats the wait until the flight deadline.
+/// a stalled frame cannot hold the worker for a whole flight deadline.
+///
+/// It is the outer bound of the ring wait. The ring normally watches the worker
+/// wake with a poll request (`live_io.rs` `register_worker_wake`), so a
+/// producer or committer write posts a CQE and ends the enter immediately. A
+/// kernel that refuses that request, a released wake, or a silent descriptor
+/// leaves this clamp as the bound. The caller repeats the wait until the
+/// flight deadline.
 const LEASED_WAIT_CLAMP: std::time::Duration =
     std::time::Duration::from_micros(LEASED_WAIT_POLL_SLICE.as_micros() as u64 * LEASED_WAIT_POLLS);
 
@@ -1043,18 +1050,16 @@ pub(super) struct LeasedWriter {
     drain_pause: Option<WriteDrainPause>,
     #[cfg(test)]
     flight_adoption_waits: u64,
-    /// Parks the registered wake ended with `POLLIN`. A test proves that a
-    /// real kernel wake ended the park, not the ring-wait fallback and not the
-    /// deadline clamp; those increment `leased_worker_waits` too.
+    /// Parks where the registered wake reported `POLLIN` on a wait with no
+    /// flight outstanding. A test proves that a real work wake ended that
+    /// wait, not the ring and not the deadline clamp; those increment
+    /// `leased_worker_waits` too.
     #[cfg(test)]
     wake_pollins: u32,
-    /// Skip the pre-park spin, so a test reaches the poll loop with a
-    /// completion already posted in the ring.
+    /// Skip the pre-park spin, so a test reaches the ring enter with a
+    /// completion already posted.
     #[cfg(test)]
     skip_wait_spin: bool,
-    /// Poll slice after which the wait signals its own registered wake.
-    #[cfg(test)]
-    signal_wake_after_polls: Option<u64>,
     #[cfg(test)]
     largest_close_profile: super::AdoptProfile,
     /// Discard the next prelease reply, as a session break loses it, and record
@@ -2651,6 +2656,9 @@ impl super::Client {
     pub(crate) fn clear_worker_wake(&mut self) {
         self.live_leased.worker_wake = None;
         self.live_leased.worker_wake_registered = false;
+        if let Some(writer) = self.live_writer.as_mut() {
+            writer.io.clear_worker_wake();
+        }
     }
 
     fn register_leased_worker_wake(&mut self) {
@@ -2662,7 +2670,7 @@ impl super::Client {
         {
             return;
         }
-        if let (Some(fd), Some(writer)) = (self.live_leased.worker_wake, &self.live_writer) {
+        if let (Some(fd), Some(writer)) = (self.live_leased.worker_wake, &mut self.live_writer) {
             if writer.io.register_worker_wake(fd).is_ok() {
                 self.live_leased.worker_wake_registered = true;
             } else if let Some(counters) = &self.live_counters {
@@ -3227,6 +3235,9 @@ impl super::Client {
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
         if self.live_leased.slots.is_empty() {
+            // A wake CQE can remain here: the ring poll fires on producer and
+            // committer writes even with no frame in flight. It can make one
+            // wait return immediately; the next non-empty pass reaps it.
             return Ok(());
         }
         // The pre-harvest probe and the trailing probes take separate samples:
@@ -3873,14 +3884,11 @@ impl super::Client {
         result
     }
 
-    pub(crate) fn wait_leased_flights(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
-        // A wait is a pause in submission, so it is the flush point for an
-        // open packed page: no frame may wait for an I/O that will not start.
-        if self.live_leased.packed.can_flush() {
-            self.flush_packed_page()?;
-        }
-        let deadline = self
-            .live_leased
+    /// Deadline of the next terminal event a wait must observe. A submitted
+    /// slot or a covering flush owes a CQE; a committer release owes only its
+    /// wake. `None` means nothing is outstanding.
+    fn leased_wait_deadline(&self) -> Option<Instant> {
+        self.live_leased
             .slots
             .iter()
             .find(|slot| {
@@ -3901,7 +3909,39 @@ impl super::Client {
                     .committer
                     .is_some()
                     .then(|| Instant::now() + LEASED_WAIT_CLAMP)
-            });
+            })
+    }
+
+    /// Whether a submitted flight still owes a completion. A completed slot
+    /// that only waits for its committer does not: no CQE is left, so that
+    /// wait may poll the work wake instead of entering the ring.
+    fn leased_flight_outstanding(&self) -> bool {
+        self.live_leased.flush_in_flight.is_some()
+            || self.live_leased.slots.iter().any(|slot| {
+                !slot.completed
+                    && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
+            })
+    }
+
+    /// Wait for the next leased terminal event.
+    ///
+    /// A submitted flight (a slot or a covering flush) owes a CQE, so the ring
+    /// enter is authoritative: one bounded spin, then
+    /// `io_uring_enter(GETEVENTS, min_complete=1)` for at most the clamp and
+    /// never past the flight deadline. The ring also polls the worker wake, so
+    /// a producer or committer write posts a CQE and ends the enter at once;
+    /// the clamp is the outer bound if that poll is unavailable. Without the
+    /// poll, a wait with no CQE due falls back to wake slices. The worker is
+    /// the only thread that submits on this ring; producers enqueue on their
+    /// own threads and signal `worker_wake` (`remote_db.rs:3252-3260,3332`),
+    /// which the ring poll turns into a completion.
+    pub(crate) fn wait_leased_flights(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
+        // A wait is a pause in submission, so it is the flush point for an
+        // open packed page: no frame may wait for an I/O that will not start.
+        if self.live_leased.packed.can_flush() {
+            self.flush_packed_page()?;
+        }
+        let deadline = self.leased_wait_deadline();
         let Some(deadline) = deadline else {
             return Ok(());
         };
@@ -3926,7 +3966,22 @@ impl super::Client {
             }
             return Ok(());
         }
-        let park_fd = if !polled && worker_wake && self.live_leased.worker_wake_registered {
+        // A flight leaves a CQE due, so the ring is ground truth and the enter
+        // below blocks for it. When the ring also polls the worker wake, a
+        // producer or committer write posts its own CQE, so the same enter
+        // covers a release or a new arrival without waiting for the clamp.
+        // Only without that poll does the wait with no CQE to claim fall back
+        // to the wake slices.
+        let wake_poll = self
+            .live_writer
+            .as_ref()
+            .is_some_and(|writer| writer.io.wake_poll_active());
+        let park_fd = if !polled
+            && worker_wake
+            && !wake_poll
+            && !self.leased_flight_outstanding()
+            && self.live_leased.worker_wake_registered
+        {
             self.live_leased.worker_wake
         } else {
             None
@@ -3939,12 +3994,12 @@ impl super::Client {
         if let Some(fd) = park_fd {
             // The kernel re-arms the registered wake on the next enter, and a
             // signal that does not arrive would cost the whole clamp. The ring
-            // is therefore checked between short slices: a CQE that posted
-            // without a readable wake ends the wait within one slice instead of
-            // at the end of the window. One call stays inside the clamp window
-            // (`LEASED_WAIT_CLAMP`) and spends at most `LEASED_WAIT_POLLS` poll
-            // syscalls; the caller repeats it until the flight deadline, so a
-            // completion without any wake is still harvested at that deadline.
+            // is therefore checked between short slices: a completion that a
+            // racing progress step left posted ends the wait within one slice
+            // instead of at the end of the window. One call stays inside the
+            // clamp window (`LEASED_WAIT_CLAMP`) and spends at most
+            // `LEASED_WAIT_POLLS` poll syscalls; the caller repeats it until
+            // the deadline.
             let mut woke = false;
             let mut polls = 0u64;
             loop {
@@ -4001,8 +4056,6 @@ impl super::Client {
                     woke = true;
                     break;
                 }
-                #[cfg(test)]
-                self.signal_wake_after_polls(polls);
             }
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_worker_wait(!woke);
@@ -4038,13 +4091,13 @@ impl super::Client {
     /// Enter the SQEs the submission path queued, without waiting for one.
     ///
     /// Submission queues an entry and leaves the enter to the next progress
-    /// pass. A park on the completion wake needs that entry in the kernel now:
-    /// a CQE cannot signal the wake before the entry exists.
+    /// pass. A wait that polls the work wake needs that entry in the kernel
+    /// now: a release that arrives cannot be acted on before the entry exists.
     ///
     /// The enter also carries `GETEVENTS`, which clears the kernel's wake
     /// latch. The kernel stops signalling a registered eventfd after one
     /// signal until a `GETEVENTS` enter re-arms it, and a plain submit does
-    /// not, so a park without this step can wait for a signal that the kernel
+    /// not, so a wait without this step can wait for a signal that the kernel
     /// will not send.
     ///
     /// A failed enter keeps the entry queued and records the queue's fatal

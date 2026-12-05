@@ -535,6 +535,149 @@ fn a_sync_failure_fail_stops_without_acking() {
     );
 }
 
+/// A committer release must wake a wait that still has another flight
+/// outstanding: the ring polls the same eventfd the committer writes, so the
+/// release is not left to the clamp. Frame 2's completion is held, so no frame
+/// CQE can end the wait after the write is reaped.
+#[test]
+fn a_committer_release_wakes_the_wait_behind_an_outstanding_flight() {
+    use super::leased_wait_tests::WakeFd;
+
+    let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
+    let mut client = witness_writer(&fixture);
+    client.leased_test_set_window(4);
+    let wake = WakeFd::new();
+    client.set_worker_wake(wake.registration());
+    let (_directory, _path) = ledger(&mut client, "leased-witness-committer-wake");
+    let timeline = WriteTimeline::default();
+    assert!(matches!(
+        client
+            .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true, false)
+            .expect("submit frame 1"),
+        LeasedSubmit::Submitted(1)
+    ));
+    // Frame 1's write CQE is not held: reap it now, then hand its record to a
+    // committer whose sync is delayed, so the release stays pending.
+    client.leased_test_delay_commit_sync(200_000);
+    let mut released = Vec::new();
+    let deadline = Instant::now() + WITNESS_PROGRESS_DEADLINE;
+    while client.leased_test_reaped_writes() == 0 {
+        assert!(Instant::now() < deadline, "frame 1 posted no write CQE");
+        client
+            .wait_leased_flights(true)
+            .expect("wait for frame 1's write");
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("reap frame 1's write");
+    }
+    assert!(
+        released.is_empty(),
+        "frame 1 released before its commit: {:?}",
+        released.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+    );
+    // Frame 2's completion is held, so a flight is outstanding while the
+    // committer finishes frame 1's record.
+    client.leased_test_hold_completions(&[2]);
+    assert!(matches!(
+        client
+            .submit_leased_group(1, vec![fixture.batch(1)], &timeline, 2, true, false)
+            .expect("submit frame 2"),
+        LeasedSubmit::Submitted(2)
+    ));
+    let wake_cqes_before = client
+        .live_writer
+        .as_ref()
+        .expect("a bound leased queue")
+        .io
+        .wake_poll_completions();
+    let deadline = Instant::now() + WITNESS_PROGRESS_DEADLINE;
+    // Frame 2's CQE is reaped into the hold list; after that only the
+    // committer's signal can make the release progress.
+    while released.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the committer release did not wake the wait"
+        );
+        client
+            .wait_leased_flights(true)
+            .expect("wait for the commit");
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("observe the commit");
+    }
+    assert_eq!(
+        released.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1],
+        "the committed release differs"
+    );
+    // The committer publishes before it notifies, so a pass can observe the
+    // release before reaping the wake CQE. Wait for the wake CQE itself, still
+    // bounded by the progress deadline.
+    let deadline = Instant::now() + WITNESS_PROGRESS_DEADLINE;
+    while client
+        .live_writer
+        .as_ref()
+        .expect("a bound leased queue")
+        .io
+        .wake_poll_completions()
+        == wake_cqes_before
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the committer's wake CQE was not reaped"
+        );
+        client
+            .wait_leased_flights(true)
+            .expect("wait for the committer wake");
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("reap the committer wake");
+    }
+    let wake_cqes = client
+        .live_writer
+        .as_ref()
+        .expect("a bound leased queue")
+        .io
+        .wake_poll_completions();
+    assert!(
+        wake_cqes > wake_cqes_before,
+        "the committer's write did not post a ring wake CQE"
+    );
+    assert_eq!(
+        wake.take(),
+        None,
+        "the committer wake handler did not drain the eventfd once"
+    );
+    // Reap frame 2 into the hold list, then release both in prefix order.
+    let deadline = Instant::now() + WITNESS_PROGRESS_DEADLINE;
+    while client.leased_test_reaped_writes() < 2 {
+        assert!(Instant::now() < deadline, "frame 2 posted no write CQE");
+        client
+            .wait_leased_flights(true)
+            .expect("wait for frame 2's write");
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("reap frame 2's write");
+    }
+    client.leased_test_release_held();
+    let deadline = Instant::now() + WITNESS_PROGRESS_DEADLINE;
+    while released.len() < 2 {
+        assert!(Instant::now() < deadline, "frame 2 did not release");
+        client
+            .wait_leased_flights(true)
+            .expect("wait for frame 2's release");
+        client
+            .progress_leased_flights(&mut released, None)
+            .expect("release frame 2");
+    }
+    assert_eq!(
+        released.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2],
+        "the committed prefix differs"
+    );
+    client.clear_worker_wake();
+}
+
 #[test]
 fn shutdown_drains_the_pending_commit() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);

@@ -4,6 +4,35 @@
 use super::*;
 
 impl LiveIo {
+    /// Wake-poll CQEs reaped so far. Test only: proves a producer or committer
+    /// write reached the ring without being mistaken for a frame completion.
+    pub(crate) fn wake_poll_completions(&self) -> u64 {
+        self.wake_poll_completions
+    }
+
+    /// Stop the ring wake poll and register the completion eventfd, as an
+    /// unsupported kernel does. Lets a test pin the ppoll fallback. The poll
+    /// removal's CQEs are drained so the fallback starts on an empty ring.
+    pub(crate) fn force_ppoll_fallback(&mut self) {
+        self.cancel_wake_poll();
+        if let Some(fd) = self.wake_fd {
+            self.ring
+                .register_eventfd(fd)
+                .expect("the test eventfd registers as the completion wake");
+        }
+        let _ = self.wait(Duration::from_millis(10));
+        let _ = self.progress();
+        let _ = self.progress();
+        if let Some(fd) = self.wake_fd {
+            // The kernel may have signalled the completion eventfd for the
+            // removal's CQEs. Drain that notification, so the next poll sees
+            // only a caller's write.
+            let mut value = 0u64;
+            // SAFETY: value is writable for eight bytes and fd is open.
+            unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) };
+        }
+    }
+
     pub(crate) fn hold_completions(&mut self, ids: &[u64]) {
         self.held_ids.clear();
         self.held_ids.extend_from_slice(ids);
