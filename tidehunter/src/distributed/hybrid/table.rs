@@ -101,6 +101,22 @@ const LIVE_CUT: BatchVersion = BatchVersion {
 /// insert is one bounded member loop, so parking is a bounded wait.
 const LIVE_FENCE_ATTEMPTS: usize = 8;
 
+/// Bounded spin on the batch fence before a live read parks on the insert
+/// gate. A hold is one member loop, so its tail is often shorter than a futex
+/// round trip; 20 µs bounds what a reader can waste when it is not.
+const LIVE_FENCE_SPIN_BUDGET_NS: u64 = 20_000;
+
+/// Spin iterations between two clock reads in [`TableInner::get_value_live`].
+/// `Instant::now` dominates a tight `spin_loop`, and the odd-to-even
+/// transition is visible in the loaded value.
+const LIVE_FENCE_SPIN_CLOCK_EVERY: u32 = 1024;
+
+/// A duration as nanoseconds, saturating instead of panicking on a clock that
+/// outlived the `u64` range.
+fn nanos_since(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// One-shot test pause inside a published batch's member loop: the member
 /// index, the entered signal and the resume channel.
 #[cfg(test)]
@@ -180,6 +196,20 @@ pub(crate) struct TableInner {
     /// end, so a concurrent caller waits and then runs its own pass on the
     /// fresh stored cut. Lock order: `pass` -> cut latch -> `region`. Cold path.
     pass: Mutex<()>,
+    /// Test-only: the bounded fence spin budget of [`Self::get_value_live`].
+    /// A test that must observe the spin settle raises it above its own
+    /// handshake so the reader cannot fall through to the gate first.
+    #[cfg(test)]
+    spin_budget_ns: AtomicU64,
+    /// Test-only: live reads that entered the bounded fence spin, and those
+    /// whose spin observed the fence settle to even.
+    #[cfg(test)]
+    fence_spin_entries: AtomicU64,
+    #[cfg(test)]
+    fence_spin_settles: AtomicU64,
+    /// Test-only: live reads whose fence-bracketed resolve skipped the gate.
+    #[cfg(test)]
+    fence_gate_skips: AtomicU64,
     /// Test hook: park a pass after it chose its head, to prove single-flight.
     #[cfg(test)]
     pass_pause: Mutex<
@@ -369,6 +399,14 @@ impl HybridTable {
             region_loaded: region.is_some(),
             region_load_ns,
             pass: Mutex::new(()),
+            #[cfg(test)]
+            spin_budget_ns: AtomicU64::new(LIVE_FENCE_SPIN_BUDGET_NS),
+            #[cfg(test)]
+            fence_spin_entries: AtomicU64::new(0),
+            #[cfg(test)]
+            fence_spin_settles: AtomicU64::new(0),
+            #[cfg(test)]
+            fence_gate_skips: AtomicU64::new(0),
             #[cfg(test)]
             pass_pause: Mutex::new(None),
             cuts,
@@ -653,9 +691,13 @@ impl TableInner {
     /// it after the last member. A reader that resolves inside that loop could
     /// return one member of a half-inserted batch (a position, a resident
     /// value, a tombstone or a miss: every variant is affected), so it resolves
-    /// again after the insert. The loop is bounded; a persistent overlap parks
-    /// on the insert gate, which the actor holds for exactly one member loop,
-    /// so the read cannot spin forever and cannot return a partial batch.
+    /// again after the insert. The loop is bounded; a persistent overlap spins
+    /// briefly on the fence, then retries once bracketed by two even, equal
+    /// fence samples. An unchanged fence across that retry proves it saw a
+    /// whole-batch state and skips the gate; a fence that moved under it parks
+    /// on the insert gate, which the actor holds for exactly one member loop.
+    /// The read cannot spin forever and cannot return a partial batch: the
+    /// value returned is always one resolved under a frozen fence or the gate.
     fn get_value_live(
         &self,
         ks: KeySpace,
@@ -678,10 +720,74 @@ impl TableInner {
             }
             self.count_fence_reresolve();
         }
+        // Spin on the same Acquire load before paying a futex round trip: the
+        // remaining hold is often a few microseconds, and an even sample ends
+        // the wait. The clock is read every `CLOCK_EVERY` iterations and the
+        // budget bounds a reader whose batch is genuinely still running.
+        #[cfg(test)]
+        let spin_budget_ns = self.spin_budget_ns.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let spin_budget_ns = LIVE_FENCE_SPIN_BUDGET_NS;
+        let spin_started = std::time::Instant::now();
+        let mut polls = 0u32;
+        #[cfg(test)]
+        let mut spin_entered = false;
+        loop {
+            if self.insert_fence.load(Ordering::Acquire) & 1 == 0 {
+                #[cfg(test)]
+                if spin_entered {
+                    // The spin saw the hold end; the test observes that the
+                    // bounded spin path, not only the park, covered the tail.
+                    self.fence_spin_settles.fetch_add(1, Ordering::Relaxed);
+                }
+                break;
+            }
+            #[cfg(test)]
+            if !spin_entered {
+                spin_entered = true;
+                self.fence_spin_entries.fetch_add(1, Ordering::Relaxed);
+            }
+            polls = polls.wrapping_add(1);
+            if polls.is_multiple_of(LIVE_FENCE_SPIN_CLOCK_EVERY)
+                && nanos_since(spin_started) >= spin_budget_ns
+            {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        // One resolution attempt bounded by two even, equal fence samples,
+        // taken before any park. The fence only ever rises, so an even value
+        // that is unchanged across the attempt proves no member loop opened or
+        // completed inside it: the resolution saw one whole-batch state, and
+        // the gate and its second resolve are skipped. A moving fence falls
+        // through to the gate, which is the only place a park can happen.
+        let pre_park = self.insert_fence.load(Ordering::Acquire);
+        if (pre_park & 1) == 0 {
+            let resolved = self.resolve_value(ks, key, cut)?;
+            // Acquire pairs with the actor's Release: an unchanged even fence
+            // means the resolution above ran without any member loop in it.
+            if self.insert_fence.load(Ordering::Acquire) == pre_park {
+                #[cfg(test)]
+                self.fence_gate_skips.fetch_add(1, Ordering::Relaxed);
+                return Ok(resolved);
+            }
+            self.count_fence_reresolve();
+        }
+        let _gate = match self.insert_gate.try_read() {
+            Some(gate) => gate,
+            // A failed fast path is the only place a park can happen, so the
+            // duration histogram never touches an uncontended read.
+            None => {
+                self.note_fence_park_start();
+                let parked = std::time::Instant::now();
+                let gate = self.insert_gate.read();
+                self.note_fence_park_wait(nanos_since(parked));
+                gate
+            }
+        };
         // The actor holds the write side for one bounded member loop, so this
         // waits only for that loop. Reading under the shared side guarantees
         // that no insert is in progress for the whole resolution.
-        let _gate = self.insert_gate.read();
         self.resolve_value(ks, key, cut)
     }
 
@@ -694,9 +800,41 @@ impl TableInner {
             .map_or(0, |counters| counters.native_fence_reresolve_count())
     }
 
+    /// Test observation: live reads that entered the bounded fence spin, those
+    /// whose spin observed the fence settle, and those whose bracketed resolve
+    /// skipped the insert gate entirely.
+    #[cfg(test)]
+    pub(crate) fn fence_spin_counts(&self) -> (u64, u64, u64) {
+        (
+            self.fence_spin_entries.load(Ordering::Relaxed),
+            self.fence_spin_settles.load(Ordering::Relaxed),
+            self.fence_gate_skips.load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fence_spin_budget_for_test(&self, budget: std::time::Duration) {
+        self.spin_budget_ns.store(
+            u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
     fn count_fence_reresolve(&self) {
         if let Some(counters) = self.publication_counters.get() {
             counters.record_native_fence_reresolve();
+        }
+    }
+
+    fn note_fence_park_start(&self) {
+        if let Some(counters) = self.publication_counters.get() {
+            counters.record_native_insert_park_start();
+        }
+    }
+
+    fn note_fence_park_wait(&self, waited_ns: u64) {
+        if let Some(counters) = self.publication_counters.get() {
+            counters.record_native_insert_park_wait(waited_ns);
         }
     }
 
@@ -1343,10 +1481,19 @@ impl TableInner {
         let _gate = self.insert_gate.write();
         let before = self.insert_fence.fetch_add(1, Ordering::AcqRel);
         debug_assert_eq!(before & 1, 0, "one native batch insert at a time");
+        // One clock pair per batch, never per member: the hold is the member
+        // loop the live readers wait for, and it is off the read fast path.
+        let hold_started = std::time::Instant::now();
         let result = self.insert_members(mutations, value_bytes);
         // Release pairs with the reader's Acquire: the even value publishes
-        // every member inserted above.
+        // every member inserted above. Release the gate before the evidence
+        // update so a reader parked on it wakes on the publication, not on a
+        // counter.
         self.insert_fence.fetch_add(1, Ordering::Release);
+        drop(_gate);
+        if let Some(counters) = self.publication_counters.get() {
+            counters.record_native_insert_hold(nanos_since(hold_started));
+        }
         result
     }
 

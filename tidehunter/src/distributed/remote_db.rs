@@ -2509,6 +2509,9 @@ impl RemoteDatabase {
             trace.event("index_resolution_started");
         }
         self.ensure_healthy()?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
         let mut results = Vec::with_capacity(keys.len());
@@ -2517,8 +2520,11 @@ impl RemoteDatabase {
         let timing = self.reader.profile_timing();
         for page in keys.chunks(PAGE_KEYS) {
             let resolve_started = timing.then(Instant::now);
-            let mut rows: Vec<(Bytes, VersionPosition)> = Vec::with_capacity(page.len());
-            let mut slots = Vec::with_capacity(page.len());
+            // Allocated on the first position of the page: a page answered
+            // entirely from resident values and empty cells touches no owner,
+            // and pre-sizing these two vectors would allocate for nothing.
+            let mut rows: Vec<(Bytes, VersionPosition)> = Vec::new();
+            let mut slots: Vec<usize> = Vec::new();
             for key in page {
                 let key = key.as_ref();
                 match table.get_value(ks, key, cut) {
@@ -2528,6 +2534,10 @@ impl RemoteDatabase {
                             .then_some(value)));
                     }
                     Ok(Some(ResolvedValue::Position(position))) => {
+                        if rows.is_empty() {
+                            rows.reserve(page.len());
+                            slots.reserve(page.len());
+                        }
                         slots.push(results.len());
                         rows.push((
                             Bytes::copy_from_slice(descriptor.reduce_key(key).as_ref()),

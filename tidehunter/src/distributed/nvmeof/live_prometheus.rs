@@ -230,6 +230,30 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Live resolutions that re-resolved or parked because a native-visibility batch insert overlapped them",
         ),
         (
+            "native_insert_hold_seconds_total",
+            c.native_insert_hold_ns,
+            false,
+            "Native-visibility batch member-loop seconds, the hold a live reader waits for",
+        ),
+        (
+            "native_insert_hold_samples_total",
+            c.native_insert_hold_samples,
+            false,
+            "Native-visibility batches whose member-loop hold was timed",
+        ),
+        (
+            "native_insert_park_seconds_total",
+            c.native_insert_park_ns,
+            false,
+            "Native-visibility live reads' seconds parked on the insert gate",
+        ),
+        (
+            "native_insert_park_samples_total",
+            c.native_insert_park_samples,
+            false,
+            "Native-visibility live reads that parked on the insert gate",
+        ),
+        (
             "native_ack_waits_avoided_total",
             c.native_ack_waits_avoided,
             false,

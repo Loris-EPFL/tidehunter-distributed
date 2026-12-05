@@ -1252,9 +1252,14 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "wait_readable_ns",
     "wait_readable_samples",
     // Native visibility (`RemoteDatabaseConfig::visibility`): live point
-    // resolutions that had to resolve again behind the batch fence, and
+    // resolutions that had to resolve again behind the batch fence, the batch
+    // member-loop hold and the live reads' park on the insert gate, and
     // acknowledged writes that needed no published-floor wait.
     "native_fence_reresolves",
+    "native_insert_hold_ns",
+    "native_insert_hold_samples",
+    "native_insert_park_ns",
+    "native_insert_park_samples",
     "native_ack_waits_avoided",
     // Always-on lock evidence (lock_metrics.rs): acquisitions, contended
     // acquisitions, their blocking wait and the sampled hold of every

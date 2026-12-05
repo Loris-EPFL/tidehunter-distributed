@@ -703,6 +703,37 @@ impl Drop for McsHistogramTimer {
     }
 }
 
+/// A stage timer that borrows a pre-resolved histogram handle instead of
+/// cloning it per call. The scalar read path records one observation per
+/// call, so the two `Arc` bumps of [`TimerExt::mcs_timer`] are avoidable
+/// there; the clock is still taken only when the series is enabled. Only the
+/// distributed Sui adapter uses it.
+#[cfg(feature = "experimental-distributed")]
+pub(crate) struct McsHistogramRefTimer<'a> {
+    histogram: &'a MetricHistogram,
+    start: Option<Instant>,
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl MetricHistogram {
+    /// The borrowing form of [`TimerExt::mcs_timer`].
+    pub(crate) fn mcs_timer_ref(&self) -> McsHistogramRefTimer<'_> {
+        McsHistogramRefTimer {
+            histogram: self,
+            start: self.inner.is_some().then(Instant::now),
+        }
+    }
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl Drop for McsHistogramRefTimer<'_> {
+    fn drop(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.histogram.observe(start.elapsed().as_micros() as f64)
+        }
+    }
+}
+
 impl TimerExt for MetricIntCounter {
     fn mcs_timer(self) -> impl Drop {
         McsCounterTimer {
