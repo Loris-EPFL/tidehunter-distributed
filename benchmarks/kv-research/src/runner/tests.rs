@@ -3783,6 +3783,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_worker_wait_timeouts",
         "leased_worker_wait_polls",
         "leased_worker_spin_hits",
+        "leased_worker_spin_skips",
         "leased_flushes",
         "leased_flush_ns",
         "leased_flush_samples",

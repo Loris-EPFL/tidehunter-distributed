@@ -51,6 +51,7 @@ const COUNTERS: &[&str] = &[
     "leased_worker_wait_timeouts",
     "leased_worker_wait_polls",
     "leased_worker_spin_hits",
+    "leased_worker_spin_skips",
     "leased_flushes",
     "leased_flush_ns",
     "leased_flush_samples",

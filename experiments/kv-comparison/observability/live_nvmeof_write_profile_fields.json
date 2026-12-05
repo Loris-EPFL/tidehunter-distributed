@@ -76,6 +76,7 @@
     "leased_skip_markers",
     "leased_timed_out_writes",
     "leased_worker_spin_hits",
+    "leased_worker_spin_skips",
     "leased_worker_wait_polls",
     "leased_worker_wait_timeouts",
     "leased_worker_waits",
