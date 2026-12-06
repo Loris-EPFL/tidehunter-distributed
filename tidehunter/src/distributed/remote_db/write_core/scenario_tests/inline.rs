@@ -249,12 +249,12 @@ fn an_inline_failure_is_the_actor_fail_stop() {
     assert!(db.shutdown().is_err());
 }
 
-/// A receipt enqueued between the two inline checks is published first. The
-/// worker is parked after the first depth check, the actor before it can take
-/// the guard; the worker's recheck under the guard then sees the queue and
-/// falls back.
+/// A receipt enqueued before the inline lock is drained by the inline pass,
+/// not fallen back behind: the worker takes the free lock, runs the actor's
+/// drain (the dummy message carries no receipts), appends its own message
+/// last, and publishes its frame inline.
 #[test]
-fn a_receipt_between_the_inline_checks_forces_the_fallback() {
+fn a_receipt_enqueued_before_the_inline_lock_is_drained_by_the_inline_pass() {
     use crate::distributed::remote_db::write_core::publisher_actor::Offered;
     let fixture = Fixture::new();
     let db = fixture.open();
@@ -269,11 +269,11 @@ fn a_receipt_between_the_inline_checks_forces_the_fallback() {
     let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
     inline_entered
         .recv_timeout(WAIT)
-        .expect("the worker paused between its inline checks");
+        .expect("the worker paused before its inline lock");
     let offers = core.publisher.shared.actor_offers();
     // Enqueue one receipt message in the window. Its reserved slot is spent so
     // the message is metered exactly like a real hand-off; the actor is parked
-    // before the guard, so the queue stays non-empty across the recheck.
+    // before the guard, so the queue stays non-empty across the worker's lock.
     let mut permit = core
         .publisher
         .try_reserve(0, 1)
@@ -291,25 +291,37 @@ fn a_receipt_between_the_inline_checks_forces_the_fallback() {
         "the queued receipt must survive the actor's pause"
     );
     inline_resume.send(()).unwrap();
-    wait_for("the worker fell back behind the queued receipt", || {
-        core.publisher.shared.actor_offers() == offers + 2
-    });
-    assert_eq!(
-        core.publisher.shared.inline_installs(),
-        0,
-        "the second depth check must refuse the inline pass"
+    // The worker takes the free lock and drains the dummy message together
+    // with its own frame: no fallback, and the dummy's slot is returned by
+    // the drain.
+    wait_for(
+        "the worker published inline behind the queued receipt",
+        || core.publisher.shared.inline_installs() == 1,
     );
-    drain_resume.send(()).unwrap();
+    assert_eq!(
+        core.publisher.shared.actor_offers(),
+        offers + 1,
+        "only the dummy receipt was handed to the actor"
+    );
+    wait_for("the inline drain counted", || {
+        core.publisher.shared.inline_drained() == 1
+    });
     assert_eq!(
         writer.recv_timeout(WAIT).unwrap().unwrap(),
         version(&core, 0),
-        "the actor publishes the queued frame"
+        "the inline pass publishes the frame"
     );
     assert_eq!(
         core.publisher.shared.publication_order(),
         vec![0],
-        "the frame published once, behind the queued receipt"
+        "the frame published once; the dummy carried no receipts"
     );
+    assert_eq!(
+        core.publisher.shared.queue_depth(),
+        0,
+        "the inline drain consumed the dummy message"
+    );
+    drain_resume.send(()).unwrap();
     wait_for("every permit slot returned", || {
         every_receipt_room_full(&core)
     });

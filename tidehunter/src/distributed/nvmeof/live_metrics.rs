@@ -358,8 +358,12 @@ counter_fields!(
     /// Pre-park spins that found nothing and fell back to the blocking control
     /// receive.
     actor_parks,
-    /// Frames the owner worker published inline, without a receipt message.
+    /// Frames the owner worker published inline instead of handing them to
+    /// the actor.
     inline_installs,
+    /// Receipt messages an inline pass drained from the inboxes in addition
+    /// to its own frame message (the combined inline pass).
+    inline_drained_messages,
     /// Inline attempts refused because a receipt was already queued.
     inline_fallback_queue_nonempty,
     /// Inline attempts refused because the actor held the publication lock for
@@ -515,13 +519,20 @@ pub(crate) enum OwnerDrainStop {
 /// Why the owner worker's inline publication attempt fell back to the actor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InlineFallback {
-    /// A receipt was already queued and must publish first.
+    /// A receipt was already queued. The combined inline pass drains the
+    /// inbox instead of falling back, so the current path no longer records
+    /// this reason; the variant and its exported counter remain for artifacts
+    /// recorded before the change.
+    #[allow(dead_code)]
     QueueNonempty,
     /// The actor held the publication lock for its service turn.
     ActorDraining,
     /// Another inline pass held the publication lock.
     LockBusy,
-    /// The frame was not at the publication frontier.
+    /// The frame was not at the publication frontier. The combined inline
+    /// pass publishes beyond the frontier as the actor's pass does, so the
+    /// current path no longer records this reason; kept as above.
+    #[allow(dead_code)]
     NotFrontier,
 }
 
@@ -928,6 +939,14 @@ impl LiveNvmeCounters {
         self.inline_installs.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Receipt messages an inline pass drained from the inboxes in addition
+    /// to its own frame message.
+    pub(crate) fn record_inline_drained(&self, messages: u64) {
+        // Relaxed: evidence only, not a publication barrier.
+        self.inline_drained_messages
+            .fetch_add(messages, Ordering::Relaxed);
+    }
+
     /// One inline publication attempt refused, by the check that refused it.
     pub(crate) fn record_inline_fallback(&self, reason: InlineFallback) {
         let counter = match reason {
@@ -945,6 +964,13 @@ impl LiveNvmeCounters {
     pub(crate) fn inline_install_count(&self) -> u64 {
         // Relaxed: the counter is evidence, not a barrier.
         self.inline_installs.load(Ordering::Relaxed)
+    }
+
+    /// Test observation: receipt messages the inline fast path drained.
+    #[cfg(test)]
+    pub(crate) fn inline_drained_count(&self) -> u64 {
+        // Relaxed: the counter is evidence, not a barrier.
+        self.inline_drained_messages.load(Ordering::Relaxed)
     }
 
     /// One submitted leased frame: its member count (the packing evidence) and
