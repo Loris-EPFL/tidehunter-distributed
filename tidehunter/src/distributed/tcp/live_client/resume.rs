@@ -17,10 +17,15 @@
 //! three resumes without an adopted frame between them
 //! (`MAX_CONSECUTIVE_RESUMES`), and one absolute ceiling of `2 x io_timeout_ms`
 //! (D-W1-5). The ceiling is the caller's promised bound, not a copy of the
-//! lease: every step computes `min(ceiling, lease.admitted_until()) - now` from
-//! the live lease stamp, so a renewal during the episode extends the window up
-//! to the ceiling while a real lapse still refuses the next step. That bound
-//! applies to **every** step, not only the reconnect: each control exchange is
+//! lease: every state-changing step computes
+//! `min(ceiling, lease.admitted_until()) - now` from the live lease stamp, so a
+//! renewal during the episode extends the window up to the ceiling while a real
+//! lapse still refuses the next step. The read-only frontier probe is the one
+//! exception: it is capped by the ceiling alone, so a slow but alive owner is
+//! waited out instead of failing the resume at the lease's remaining window.
+//! The probe changes no owner state, so it may outlive a lease that lapses
+//! while it waits; every later state-changing step rechecks the lease before it
+//! writes, so no write lands after a lapse. Each control exchange is
 //! capped by the budget that remains, each queue open derives its controller
 //! and namespace deadlines from it, and the lease and the bound are rechecked
 //! before the resume reports success. The episode retries once after a
@@ -520,6 +525,9 @@ impl Client {
         // Step 3: the owner is the oracle for each extent's real frontier. The
         // probe declares `through = adopted.end`, which is always at or below
         // the owner's frontier, so the owner answers from memory without a scan.
+        // Both probe sub-steps below log the probe bound; start from a clean
+        // flag so the reharvest never reads a previous attempt's refusal.
+        self.live_leased.probe_bound_lease = false;
         if dropped_prelease {
             let started = Instant::now();
             let reharvest = self.reharvest_dropped_prelease(ceiling);
@@ -588,12 +596,22 @@ impl Client {
             Ok(_) => "ok",
             Err(_) => "error",
         };
+        // The read-only probe runs under the episode ceiling; every other step
+        // is capped by the earlier of the ceiling and the live lease. A probe
+        // whose entry lease check refused is bounded by the lease.
+        let (bound, deadline) =
+            if matches!(step, ResumeStep::Probe) && !self.live_leased.probe_bound_lease {
+                ("probe_ceiling", ceiling)
+            } else {
+                ("lease", self.resume_bound(ceiling))
+            };
         eprintln!(
-            "resume step={} partition={} t={} deadline_ms={} lease_remaining_ms={} elapsed_ms={} outcome={}",
+            "resume step={} partition={} t={} bound={} deadline_ms={} lease_remaining_ms={} elapsed_ms={} outcome={}",
             step.name(),
             self.expected.partition,
             wall_clock_ms(),
-            millis(self.resume_bound(ceiling).saturating_duration_since(now)),
+            bound,
+            millis(deadline.saturating_duration_since(now)),
             self.lease_validity.as_ref().map_or(0, |validity| {
                 millis(validity.admitted_until().saturating_duration_since(now))
             }),
@@ -710,6 +728,51 @@ impl Client {
         step: impl FnOnce(&mut Self) -> Result<T, TcpError>,
     ) -> Result<T, TcpError> {
         let remaining = self.remaining_resume(deadline)?;
+        let previous = self.timeout;
+        self.timeout = previous.min(remaining);
+        let result = step(self);
+        self.timeout = previous;
+        result
+    }
+
+    /// Run one read-only probe exchange inside the episode ceiling.
+    ///
+    /// The probe (`AdoptLiveExtent{close:false}`) reads the owner's adoption
+    /// frontier and changes no owner state, so its bound is the episode ceiling
+    /// alone, not the earlier of the ceiling and the lease deadline. A slow but
+    /// alive owner may therefore answer past the lease's remaining window, up
+    /// to the ceiling, instead of failing the resume at the lease deadline.
+    ///
+    /// The lease is still checked once, at entry: a lease that has already
+    /// lapsed refuses the probe, so a lapsed lease fails the resume at the
+    /// probe exactly as before. The probe does not re-check the lease after the
+    /// reply, so it may outlive a lease that lapses while it waits. That is
+    /// safe because the probe is read-only and every later state-changing step
+    /// rechecks the lease before it writes, so no write lands after a lapse.
+    ///
+    /// Like [`Self::within_resume_budget`], the session timeout is capped for
+    /// the call and restored afterwards; a spent ceiling never reaches the
+    /// wire. The `probe_bound_lease` flag records whether the entry lease check
+    /// refused, so the step log can name the bound that applied.
+    pub(super) fn within_probe_budget<T>(
+        &mut self,
+        ceiling: Instant,
+        step: impl FnOnce(&mut Self) -> Result<T, TcpError>,
+    ) -> Result<T, TcpError> {
+        if let Some(validity) = &self.lease_validity
+            && let Err(error) = validity.ensure_writable(self.expected.partition)
+        {
+            self.live_leased.probe_bound_lease = true;
+            return Err(error);
+        }
+        self.live_leased.probe_bound_lease = false;
+        let remaining = ceiling.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TcpError::with_kind(
+                io::ErrorKind::TimedOut,
+                "live write resume budget expired",
+            ));
+        }
         let previous = self.timeout;
         self.timeout = previous.min(remaining);
         let result = step(self);
@@ -874,7 +937,9 @@ impl Client {
                 lease_next: false,
                 target,
             };
-            let reply = self.within_resume_budget(deadline, |client| {
+            // The read-only probe is capped by the episode ceiling, not the
+            // lease deadline, so a slow but alive owner is waited out.
+            let reply = self.within_probe_budget(deadline, |client| {
                 client.probe_live_extent(epoch, token, through)
             })?;
             self.check_leased_adoption(pending, &reply)?;
