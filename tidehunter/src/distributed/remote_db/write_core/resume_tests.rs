@@ -229,6 +229,10 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
         "the cause names the resume: {first}"
     );
     assert!(
+        first.contains("original break:"),
+        "the cause names the original transient break: {first}"
+    );
+    assert!(
         first.contains("coordinator lease lapsed on owner partition 1"),
         "the cause names the lapse: {first}"
     );

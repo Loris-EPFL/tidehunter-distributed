@@ -936,6 +936,11 @@ pub(super) struct LeasedWriter {
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
     resume_failed: bool,
+    /// The transient break that triggered the resume now running or last
+    /// failed, recorded before the resume runs so a resume failure can name
+    /// the break it was healing. The worker's one thread owns this record; a
+    /// successful resume clears it and the next break overwrites it.
+    original_break: Option<resume::OriginalBreak>,
     #[cfg(test)]
     resume_retain_bytes: Option<usize>,
     /// The window a session resume grants outstanding work instead of one I/O
@@ -2281,7 +2286,7 @@ impl super::Client {
         released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
-        let result = self.leased_step(BreakKind::Session, |client| {
+        let result = self.leased_step(BreakKind::Session, "wait_control", |client| {
             client
                 .drain_leased_flights(released, timeline)
                 .and_then(|()| client.wait_leased_adoption())
@@ -2301,7 +2306,7 @@ impl super::Client {
         let has_extent = self.live_leased.current.is_some();
         // The sequence is idempotent, so a transient break resumes once and
         // runs it again from the owner's real frontier.
-        let result = self.leased_step(BreakKind::Session, |client| {
+        let result = self.leased_step(BreakKind::Session, "settle_extent", |client| {
             client
                 .drain_leased_flights(released, timeline)
                 .and_then(|()| client.wait_closing_extent(false))
@@ -2350,7 +2355,7 @@ impl super::Client {
         // second pass counts nothing rather than the wait twice.
         let mut adoption_wait = None;
         let mut counted = false;
-        let result = self.leased_step(BreakKind::Session, |client| {
+        let result = self.leased_step(BreakKind::Session, "close_extent", |client| {
             client.ensure_leased_healthy()?;
             client.drain_leased_flights(released, timeline)?;
             if control_wait
@@ -2741,6 +2746,7 @@ impl super::Client {
                 if attempt < resume::MAX_RESUME_ATTEMPTS && self.break_kind(&error).is_some() {
                     attempt += 1;
                     self.live_leased.probe_unhealed = false;
+                    self.record_original_break(BreakKind::Data, "bind_queue", &error);
                     self.resume_after_break(BreakKind::Data)?;
                     continue;
                 }
@@ -2816,6 +2822,7 @@ impl super::Client {
                         // A failed submission lost the queue itself, so this
                         // resume rewrites rather than probing.
                         self.live_leased.probe_unhealed = false;
+                        self.record_original_break(BreakKind::Data, "submit_frame", &error);
                         self.resume_after_break(BreakKind::Data)?;
                         continue;
                     }
@@ -3210,6 +3217,7 @@ impl super::Client {
                     // window passes without a CQE the next expiry reports a
                     // data break and only the rewrite remains (design 7.3).
                     self.live_leased.probe_unhealed = kind == BreakKind::Session;
+                    self.record_original_break(kind, "progress_flights", &error);
                     self.resume_after_break(kind)?;
                 }
                 other => return other,
@@ -3858,6 +3866,7 @@ impl super::Client {
                             // A kept queue is a probe; its window decides
                             // whether the next break rewrites (design 7.3).
                             self.live_leased.probe_unhealed = kind == BreakKind::Session;
+                            self.record_original_break(kind, "drain_flights", &error);
                             self.resume_after_break(kind)?;
                         }
                         None => return Err(error),
@@ -4402,9 +4411,10 @@ impl super::Client {
                 counters.record_metadata_request();
                 counters.record_lease_exchange();
             }
-            let leased =
-                self.leased_step(BreakKind::Session, |client| client.lease_live_extent(epoch))?;
-            self.leased_step(BreakKind::Session, |client| {
+            let leased = self.leased_step(BreakKind::Session, "lease_extent", |client| {
+                client.lease_live_extent(epoch)
+            })?;
+            self.leased_step(BreakKind::Session, "install_extent", |client| {
                 client.install_leased_extent(leased.clone())
             })?;
             if let Some(counters) = &self.live_counters {
@@ -4451,7 +4461,7 @@ impl super::Client {
                     if !self.live_leased.slots.is_empty() {
                         return Ok(LeasedSubmit::Deferred(group.into_batches()));
                     }
-                    self.leased_step(BreakKind::Session, |client| {
+                    self.leased_step(BreakKind::Session, "wait_closing", |client| {
                         client.wait_closing_extent(true)
                     })?;
                     if self.live_leased.closing.is_some() || self.live_leased.next.is_none() {
@@ -4476,7 +4486,9 @@ impl super::Client {
                     }
                     return Ok(LeasedSubmit::Deferred(group.into_batches()));
                 }
-                self.leased_step(BreakKind::Session, |client| client.write_leased_skip())?;
+                self.leased_step(BreakKind::Session, "extent_switch_skip", |client| {
+                    client.write_leased_skip()
+                })?;
                 let current = self
                     .live_leased
                     .current
@@ -4502,8 +4514,10 @@ impl super::Client {
                 // No frame with receipts can be in the ring here (the switch
                 // deferred until the grant's slots were released), so the
                 // marker is reaped by the skip itself.
-                self.leased_step(BreakKind::Session, |client| client.write_leased_skip())?;
-                self.leased_step(BreakKind::Session, |client| {
+                self.leased_step(BreakKind::Session, "extent_switch_skip", |client| {
+                    client.write_leased_skip()
+                })?;
+                self.leased_step(BreakKind::Session, "extent_switch_adopt", |client| {
                     client.adopt_leased_sync(true, true)
                 })?;
             }
