@@ -21,8 +21,6 @@
         "adoption_settle_ns",
         "adoption_settle_samples",
         "adoption_sync_exchanges",
-        "backstop_drains",
-        "combining_passes",
         "completed_read_bytes",
         "completed_read_ops",
         "completed_write_bytes",

@@ -262,32 +262,23 @@ fn a_non_frontier_frame_above_a_hole_publishes_with_the_hole_frame_in_order() {
     db.shutdown().expect("the database shuts down");
 }
 
-/// The publication lock held by the actor's service turn (parked under it
-/// after its drain): a worker's frame falls back to an enqueue, its combining
-/// attempt defers without waking the actor, and the actor's post-release
-/// re-check — not a wake — publishes the frame.
+/// The lock held by the actor (parked under it): the frame falls back to an
+/// enqueue, and the actor's resumed turn drains it — no wake is lost.
 #[test]
-fn a_frame_queued_behind_the_actor_is_published_by_the_post_release_recheck() {
+fn a_frame_queued_behind_the_actor_holding_the_lock_is_drained_when_it_resumes() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     wait_for("the actor is idle", || {
         core.publisher.shared.publication_lock_free()
     });
-    // Park the actor under the lock, after its drain: the lock stays held and
-    // the actor's own drain is already done, so only the post-release re-check
-    // can publish a frame queued from here on.
     let (hook, parked, resume) = gate();
-    core.publisher.shared.after_drain.lock().replace(hook);
-    // Wake the actor so it takes a service turn and parks at the hook. The
-    // queue is empty, so the turn's drain is empty.
-    core.publisher.wake();
+    core.test_hooks.lock().actor_pause = Some(hook);
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
     parked
         .recv_timeout(WAIT)
-        .expect("the actor parked under the lock after its drain");
-    // The frame falls back behind the parked actor: its receipt is enqueued and
-    // its combining attempt defers (the actor holds the lock). No wake is sent.
-    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+        .expect("the actor parked under the lock");
+    // The frame falls back behind the parked actor: its receipt is enqueued.
     wait_for("the frame queued behind the parked actor", || {
         core.publisher.shared.actor_offers() == 1
     });
@@ -296,18 +287,11 @@ fn a_frame_queued_behind_the_actor_is_published_by_the_post_release_recheck() {
         0,
         "no frame published inline while the actor held the lock"
     );
-    assert_eq!(
-        core.publisher.shared.combining_passes(),
-        0,
-        "the fallback worker deferred at the busy lock: it ran no combining pass"
-    );
-    // Resume the actor: its parked turn drained nothing, so it releases the
-    // lock; the post-release re-check sees the queued frame and publishes it.
     resume.send(()).expect("the actor resumes");
     assert_eq!(
         writer.recv_timeout(WAIT).unwrap().unwrap(),
         version(&core, 0),
-        "the actor's post-release re-check publishes the queued frame"
+        "the actor's resumed turn publishes the queued receipt"
     );
     wait_for("the inbox drained", || {
         core.publisher.shared.queue_depth() == 0
@@ -318,22 +302,17 @@ fn a_frame_queued_behind_the_actor_is_published_by_the_post_release_recheck() {
     assert_eq!(
         core.publisher.shared.publication_order(),
         vec![0],
-        "the queued frame published exactly once"
+        "the queued receipt published exactly once"
     );
     core.wait_settled().expect("the publication settles");
     db.shutdown().expect("the database shuts down");
 }
 
-/// The actor's bounded control wait is the backstop for a stranded message:
-/// the test thread holds the publication lock, so the worker's `try_lock`
-/// fails, the frame falls back to an enqueue, and its combining attempt
-/// defers. The test thread is not a publication holder and never re-checks
-/// the queue, so when it releases the lock the actor's bounded wait — not a
-/// wake — finds the stranded frame and publishes it. `backstop_drains` shows
-/// the backstop fired; in production this stays near zero because the holder
-/// a fallback defers behind re-checks after it releases.
+/// The lock held by another thread: the worker's `try_lock` fails, the frame
+/// falls back to an enqueue, and the woken actor drains it — the fallback
+/// path loses no message.
 #[test]
-fn a_stranded_fallback_receipt_is_drained_by_the_actor_backstop() {
+fn a_frame_falling_back_on_a_busy_lock_is_drained_by_the_woken_actor() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -348,7 +327,7 @@ fn a_stranded_fallback_receipt_is_drained_by_the_actor_backstop() {
         .expect("the publication lock is free");
     let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
     // The worker's `try_lock` fails behind the held lock: the frame is
-    // enqueued, not published, and its combining attempt defers.
+    // enqueued, not published.
     wait_for("the frame fell back behind the held lock", || {
         core.publisher.shared.actor_offers() == 1
     });
@@ -357,25 +336,16 @@ fn a_stranded_fallback_receipt_is_drained_by_the_actor_backstop() {
         0,
         "no frame published inline while the lock was busy"
     );
-    assert_eq!(
-        core.publisher.shared.combining_passes(),
-        0,
-        "the fallback worker deferred at the busy lock: it ran no combining pass"
-    );
     drop(hold);
-    // The test thread never re-checked the queue, so the actor's bounded
-    // control wait is what finds the stranded frame: it takes the free lock,
-    // drains the message and publishes it.
+    // The enqueue woke the actor: it takes the free lock, drains the message
+    // and publishes it. No wake was lost.
     assert_eq!(
         writer.recv_timeout(WAIT).unwrap().unwrap(),
         version(&core, 0),
-        "the actor's backstop publishes the stranded fallback receipt"
+        "the woken actor publishes the fallback receipt"
     );
     wait_for("the inbox drained", || {
         core.publisher.shared.queue_depth() == 0
-    });
-    wait_for("the backstop counter recorded the drain", || {
-        core.publisher.shared.backstop_drains() >= 1
     });
     wait_for("every permit slot returned", || {
         every_receipt_room_full(&core)
@@ -479,182 +449,6 @@ fn a_fail_stop_in_a_combined_pass_installs_every_outcome_and_returns_every_slot(
         core.publisher.shared.inline_drained() == 1
     });
     drain_resume.send(()).expect("the actor park releases");
-    assert!(
-        db.shutdown().is_err(),
-        "a failed authority does not shut down clean"
-    );
-}
-
-/// The publication lock held by another inline worker (parked under it after
-/// its drain): a second worker's frame falls back to an enqueue and its
-/// combining attempt defers without waking the actor, and the holding worker's
-/// post-release re-check drains and publishes it — the combining hand-off
-/// between two workers. The actor is parked before its guard so it cannot
-/// drain the queued frame first: the holder's re-check is the publisher.
-#[test]
-fn a_frame_queued_behind_an_inline_worker_is_drained_by_that_workers_recheck() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    wait_for("the actor is idle", || {
-        core.publisher.shared.publication_lock_free()
-    });
-    // Park the actor before its guard: it holds no lock and never drains, so
-    // the two workers below own the whole hand-off.
-    let (actor_hook, actor_parked, actor_resume) = gate();
-    core.test_hooks.lock().before_drain = Some(actor_hook);
-    core.publisher.wake();
-    actor_parked
-        .recv_timeout(WAIT)
-        .expect("the actor parked before its guard");
-    // Park the first worker under the lock, after its drain: it holds the lock
-    // and its own frame sits in the burst, unpublished.
-    let (hook, holder_parked, holder_resume) = gate();
-    core.publisher.shared.after_drain.lock().replace(hook);
-    let holder = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
-    holder_parked
-        .recv_timeout(WAIT)
-        .expect("the first worker parked under the lock after its drain");
-    // The second worker's `try_lock` fails behind the holder: its frame is
-    // enqueued and its combining attempt defers. No wake is sent.
-    let other = spawn_write(&core, fixture.operation(1, 2), vec![put(2, 1)]);
-    wait_for("the second frame queued behind the holder", || {
-        core.publisher.shared.actor_offers() == 1
-    });
-    assert_eq!(
-        core.publisher.shared.inline_installs(),
-        0,
-        "neither frame published inline while the holder parked under the lock"
-    );
-    // Release the holder: its inline pass publishes its own frame, then its
-    // post-release re-check drains the queued frame in a combining pass.
-    holder_resume.send(()).expect("the holder resumes");
-    assert_eq!(
-        holder.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 0),
-        "the holder's inline pass publishes its own frame"
-    );
-    assert_eq!(
-        other.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 1),
-        "the holder's post-release re-check publishes the queued frame"
-    );
-    assert_eq!(
-        core.publisher.shared.publication_order(),
-        vec![0, 1],
-        "the holder published its frame then the queued frame, in sequence order"
-    );
-    wait_for(
-        "the holder ran a combining pass to drain the queued frame",
-        || core.publisher.shared.combining_passes() >= 1,
-    );
-    wait_for("the inbox drained", || {
-        core.publisher.shared.queue_depth() == 0
-    });
-    wait_for("every permit slot returned", || {
-        every_receipt_room_full(&core)
-    });
-    actor_resume.send(()).expect("the actor park releases");
-    core.wait_settled().expect("the publication settles");
-    db.shutdown().expect("the database shuts down");
-}
-
-/// A multi-chunk combined pass — more than [`RECEIPT_BURST`] queued messages —
-/// with a failure injected in the first chunk: the sequences of the chunks
-/// that never ran are installed as unknown by the fail-stop, every inbox slot
-/// is returned, and the queue is empty. The actor is parked before its guard
-/// and the test thread holds the lock while the frames queue, so the tenth
-/// frame's inline pass is the one that drains the whole multi-chunk burst.
-#[test]
-fn a_multi_chunk_combined_pass_failure_unknowns_the_unrun_chunks() {
-    let fixture = Fixture::new_with_owners(10);
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    wait_for("the actor is idle", || {
-        core.publisher.shared.publication_lock_free()
-    });
-    // Park the actor before its guard so it cannot drain the queued frames:
-    // the tenth frame's inline pass must be the multi-chunk combined pass.
-    let (actor_hook, actor_parked, actor_resume) = gate();
-    core.test_hooks.lock().before_drain = Some(actor_hook);
-    core.publisher.wake();
-    actor_parked
-        .recv_timeout(WAIT)
-        .expect("the actor parked before its guard");
-    // Hold the lock: the next nine frames fall back and queue. They sit on nine
-    // distinct owners — one owner merges its frames into fewer inbox messages,
-    // so distinct owners are what carry ten messages (nine queued plus the
-    // drainer's own) into a two-chunk burst. The first frame (owner 0, sequence
-    // 0) is spawned alone and drained first, which puts the injected failure at
-    // the head of the first chunk.
-    let hold = core
-        .publisher
-        .shared
-        .state
-        .try_lock()
-        .expect("the publication lock is free");
-    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
-    wait_for("the first frame queued", || {
-        core.publisher.shared.actor_offers() == 1
-    });
-    let mut queued = vec![first];
-    for owner in 1..9u32 {
-        queued.push(spawn_write(
-            &core,
-            fixture.operation(owner, u64::from(owner) + 1),
-            vec![put(owner + 1, 1)],
-        ));
-    }
-    wait_for("nine frames queued", || {
-        core.publisher.shared.actor_offers() == 9
-    });
-    // Fail the pass at sequence 0: it is the first sequence the work heap
-    // pops, so the first chunk fail-stops before publishing anything and the
-    // later chunks never run.
-    core.test_hooks.lock().fail_publication = Some(0);
-    drop(hold);
-    // The tenth frame's inline pass drains the nine queued messages plus its
-    // own: ten messages in two chunks.
-    let drainer = spawn_write(&core, fixture.operation(9, 10), vec![put(10, 1)]);
-    let drainer_error = drainer
-        .recv_timeout(WAIT)
-        .expect("the draining frame answers")
-        .unwrap_err();
-    assert_eq!(
-        drainer_error.uncertain_version,
-        Some(version(&core, 9)),
-        "the draining frame's outcome is the failure path's unknown: {drainer_error}"
-    );
-    // Every sequence in the window — the run chunk's and the unrun chunks' —
-    // carries the failure path's unknown outcome.
-    wait_for("every sequence carries the unknown outcome", || {
-        (0..10u64).all(|sequence| {
-            matches!(
-                &core.sequencer.slot(sequence).data.lock().outcome,
-                Some(Err(outcome)) if outcome.uncertain_version == Some(version(&core, sequence))
-            )
-        })
-    });
-    assert_eq!(
-        core.publisher.shared.publication_order(),
-        Vec::<u64>::new(),
-        "the failed multi-chunk pass published nothing"
-    );
-    wait_for("every permit slot returned", || {
-        every_receipt_room_full(&core)
-    });
-    assert_eq!(
-        core.publisher.shared.queue_depth(),
-        0,
-        "the failed pass consumed every queued message"
-    );
-    assert!(core.ensure_healthy().is_err(), "the authority is failed");
-    // The nine queued frames answered through their slots; let their writers
-    // finish, then release the actor and confirm the failed authority.
-    for writer in queued {
-        let _ = writer.recv_timeout(WAIT);
-    }
-    actor_resume.send(()).expect("the actor park releases");
     assert!(
         db.shutdown().is_err(),
         "a failed authority does not shut down clean"

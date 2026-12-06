@@ -458,10 +458,7 @@ fn a_stopped_actor_never_blocks_the_hand_off() {
     core.publisher.stop_and_join();
     assert!(core.publisher.stopped());
     assert!(
-        matches!(
-            core.publisher.offer(&core, 0, Vec::new()),
-            Offered::Discarded
-        ),
+        matches!(core.publisher.offer(0, Vec::new()), Offered::Discarded),
         "an offer to a stopped actor is discarded, not queued"
     );
     // A second stop is a no-op (idempotent join). Shutdown then finds the
