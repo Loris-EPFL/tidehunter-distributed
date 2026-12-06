@@ -254,6 +254,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Native-visibility live reads that parked on the insert gate",
         ),
         (
+            "native_insert_key_filter_skips_total",
+            c.native_insert_key_filter_skips,
+            false,
+            "Native-visibility live reads that resolved past an in-progress batch through the key filter",
+        ),
+        (
             "native_ack_waits_avoided_total",
             c.native_ack_waits_avoided,
             false,

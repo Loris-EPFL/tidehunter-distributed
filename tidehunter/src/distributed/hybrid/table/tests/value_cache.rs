@@ -594,9 +594,12 @@ fn a_concurrent_overwrite_never_lets_a_later_read_return_the_old_value() {
 ///
 /// Batch C writes key 9 at sequence 20 and is published first. A paused batch B
 /// (sequence 10, keys 1 and 2) then holds the insert fence after its first
-/// member. A live read of key 9 must park and resolve after B, returning C's
-/// resident value; it must never answer from a cut below B, which would make
-/// key 9 absent (C is above that cut).
+/// member. Key 9 is not a member of B, so the key filter answers a live read
+/// of key 9 immediately, at LIVE_CUT with C's resident value, without parking
+/// for B. The read must never answer from a cut below B, which would make key
+/// 9 absent; the test requires the resident value while B is still paused, so
+/// a filter that resolved at B's lower cut (answering `None`) or parked for B
+/// (timing out) both fail.
 #[test]
 fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
     use std::sync::mpsc;
@@ -604,6 +607,7 @@ fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
     use std::time::Duration;
 
     let fixture = Cached::new("hybrid-fence-unrelated-batch", 16, 1);
+    let counters = super::attached_counters(&fixture.table);
     let ks = fixture.ks();
     fixture.publish(RecordKind::Put, 9, 20, b"newer");
     let live = |key: u8| match fixture.lookup(key, fixture.table.live_cut()) {
@@ -659,38 +663,42 @@ fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
     started_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("the reader started");
-    // The reader must not answer from the in-progress batch's window.
-    assert!(
-        matches!(result_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
-        "a live read returned while an unrelated batch's insert was in progress"
-    );
-    resume.send(()).expect("the insert resumes");
-    writer
-        .join()
-        .expect("the insert thread joins")
-        .expect("publish");
+    // The key filter answers a non-member read with the committed resident
+    // value while the batch is still paused: the read resolves past the
+    // batch at LIVE_CUT, never from a cut below it. If the filter ever
+    // resolved at the paused batch's lower cut this answers `None`, and if
+    // it parked for the batch the recv times out; both fail the test.
     let answer = result_rx
         .recv_timeout(Duration::from_secs(30))
-        .expect("the read resolves after the insert")
+        .expect("the non-member read answers through the filter while the batch is paused")
         .expect("lookup");
     match answer {
-        Some(ResolvedValue::Resident { value, .. }) => {
-            assert_eq!(
-                value.as_ref(),
-                b"newer",
-                "the read must return the newer resident value, not a cut below the paused batch"
-            );
-        }
+        Some(ResolvedValue::Resident { value, .. }) => assert_eq!(
+            value.as_ref(),
+            b"newer",
+            "the read must return the newer resident value, not a cut below the paused batch",
+        ),
         Some(ResolvedValue::Position(found)) => panic!(
             "key 9 was not resident; the index named {}:{}",
             found.batch.epoch, found.batch.sequence
         ),
         None => panic!("the read answered from a cut below the paused batch"),
     }
+    // The batch is unrelated to key 9; release it so the fixture tears down.
+    resume.send(()).expect("the insert resumes");
+    writer
+        .join()
+        .expect("the insert thread joins")
+        .expect("publish");
     reader.join().expect("the reader joins");
+    assert_eq!(
+        counters.native_insert_key_filter_skip_count(),
+        1,
+        "the non-member read skipped the insert gate exactly once through the filter",
+    );
     assert_eq!(
         live(9).as_deref(),
         Some(&b"newer"[..]),
-        "the value must not regress after the insert completes"
+        "the value must not regress after the insert completes",
     );
 }

@@ -1537,3 +1537,341 @@ fn a_live_read_spins_through_the_batch_tail_before_parking() {
         "the bracketed resolve skipped the insert gate instead of parking",
     );
 }
+
+/// A reader of a key that is not a member of the paused batch resolves
+/// through the key filter without parking: the batch's partial state cannot
+/// touch this key's rows, so the reader returns its committed value while
+/// the member loop is still held. The skip counter sees one skip and the
+/// park counter sees no park.
+#[test]
+fn a_reader_of_a_key_outside_the_paused_batch_resolves_without_parking() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("hybrid-native-filter-skip");
+    let counters = attached_counters(&fixture.table);
+    let ks = fixture.ks();
+    // Commit key 1 at seq 3 before any batch is in flight.
+    fixture.publish(RecordKind::Put, 1, 3, 128);
+    // A batch for key 2, paused inside its member loop: the fence is odd and
+    // the published key set holds key 2's hash, not key 1's.
+    let (entered, resume) = fixture.table.pause_after_member(0);
+    let writer = spawn_paused_put(&fixture.table, ks, [2; 4], 5, 192);
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the batch pauses inside its member loop");
+
+    // A reader of key 1: not a member of the in-progress batch.
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        std::thread::spawn(move || {
+            let answer = table.get_value(ks, &[1; 4], table.live_cut());
+            let _ = answer_tx.send(answer);
+        })
+    };
+    // The reader must answer while the batch is still held: it resolved
+    // through the key filter, not by parking.
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the non-member read answers without waiting for the held batch")
+        .expect("the lookup succeeds")
+        .expect("the committed value is visible");
+    match answer {
+        ResolvedValue::Position(found) => assert_eq!(
+            found.batch,
+            version(3),
+            "the non-member read resolves key 1's committed value, not the paused batch",
+        ),
+        ResolvedValue::Resident { .. } => panic!("the fixture's cache is disabled"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        counters.native_insert_key_filter_skip_count(),
+        1,
+        "the key filter skipped the park exactly once",
+    );
+    assert_eq!(
+        counters.native_insert_park_samples(),
+        0,
+        "a non-member read never parks on the insert gate",
+    );
+    // Release the batch so the fixture tears down cleanly.
+    resume.send(()).expect("the batch insert resumes");
+    writer
+        .join()
+        .expect("the writer joins")
+        .expect("the put publishes");
+}
+
+/// A reader of a key that is a member of the paused batch waits for the whole
+/// batch: it never sees the member's value while the batch is only partially
+/// inserted. The batch writes two members and pauses after the first, so the
+/// first member's row is already inserted when the reader of that member
+/// arrives; the reader must still wait for the second member and the
+/// completed batch, and the filter must never skip it.
+#[test]
+fn a_reader_of_a_key_inside_the_paused_batch_waits_for_the_whole_batch() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("hybrid-native-filter-member");
+    let counters = attached_counters(&fixture.table);
+    let ks = fixture.ks();
+    // A two-member batch (keys 1 and 2, both at seq 5), paused after the
+    // first member so key 1's row is inserted and key 2's is not.
+    let (entered, resume) = fixture.table.pause_after_member(0);
+    let writer = {
+        let table = fixture.table.clone();
+        let key_a = [1u8; 4];
+        let key_b = [2u8; 4];
+        let value_a = Bytes::copy_from_slice(b"member-a");
+        let value_b = Bytes::copy_from_slice(b"member-b");
+        std::thread::spawn(move || {
+            table.insert_published(
+                &[
+                    PublishedMutation {
+                        keyspace: ks,
+                        key: &key_a,
+                        kind: RecordKind::Put,
+                        position: position(5, 192),
+                        value: Some(&value_a),
+                    },
+                    PublishedMutation {
+                        keyspace: ks,
+                        key: &key_b,
+                        kind: RecordKind::Put,
+                        position: position(5, 256),
+                        value: Some(&value_b),
+                    },
+                ],
+                128,
+            )
+        })
+    };
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the batch pauses after its first member");
+
+    // A reader of key 1: a member whose row is already inserted. The filter
+    // must NOT skip; the reader waits for the whole batch.
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        std::thread::spawn(move || {
+            let answer = table.get_value(ks, &[1; 4], table.live_cut());
+            let _ = answer_tx.send(answer);
+        })
+    };
+    wait_for_progress("the member read decides to park on the insert gate", || {
+        counters.native_insert_park_samples() > 0
+    });
+    assert!(
+        matches!(answer_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "a member read cannot answer while its batch is only partially inserted",
+    );
+    resume.send(()).expect("the batch insert resumes");
+    writer
+        .join()
+        .expect("the writer joins")
+        .expect("the put publishes");
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the member read answers after the release")
+        .expect("the lookup succeeds")
+        .expect("the released member is visible");
+    match answer {
+        ResolvedValue::Position(found) => assert_eq!(
+            found.batch,
+            version(5),
+            "the member read resolves the whole batch's value for key 1",
+        ),
+        ResolvedValue::Resident { .. } => panic!("the fixture's cache is disabled"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        counters.native_insert_key_filter_skip_count(),
+        0,
+        "a member read never skips through the key filter",
+    );
+}
+
+/// The key filter lets a non-member reader resolve while a batch is in
+/// flight, but the post-resolve fence check must reject the result when a
+/// later batch containing the reader's key starts during the resolve. The
+/// hook forces that interleaving: it fires after the filtered resolve (the
+/// reader holds the stale pre-batch-2 value) and before the fence check,
+/// while the test resumes batch 1 and runs batch 2 (the reader's key, new
+/// position) to completion. The reader must fall back to the existing path
+/// and return batch 2's value, never the stale one, and the rejected resolve
+/// must never count as a skip.
+#[test]
+fn a_filter_admit_overridden_during_resolve_falls_back_to_the_new_batch() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("hybrid-native-filter-override");
+    let counters = attached_counters(&fixture.table);
+    let ks = fixture.ks();
+    // Commit the reader's key 1 at seq 3: this is the stale value the
+    // filtered resolve will hold.
+    fixture.publish(RecordKind::Put, 1, 3, 128);
+    // Batch 1 writes a different key (2) and pauses inside its member loop,
+    // so the fence is odd and key 1 is not a member: the filter admits.
+    let (entered1, resume1) = fixture.table.pause_after_member(0);
+    let writer1 = spawn_paused_put(&fixture.table, ks, [2; 4], 4, 160);
+    entered1
+        .recv_timeout(Duration::from_secs(30))
+        .expect("batch 1 pauses inside its member loop");
+
+    // The hook signals that the filtered resolve is done (the reader holds
+    // the stale value) and waits until the test has started batch 2.
+    let (resolved_tx, resolved_rx) = mpsc::sync_channel::<()>(1);
+    let (proceed_tx, proceed_rx) = mpsc::sync_channel::<()>(1);
+    // The hook waits on the proceed receiver held in a Mutex: a bare
+    // `Receiver` is not `Sync`, but `Mutex<Receiver<()>>` is, so the closure
+    // stays `Send + Sync`, and `recv_timeout` bounds the wait.
+    let proceed = std::sync::Mutex::new(proceed_rx);
+    fixture.table.set_after_filter_resolve(Box::new(move || {
+        resolved_tx
+            .send(())
+            .expect("the test is waiting for the filtered resolve");
+        proceed
+            .lock()
+            .expect("proceed mutex")
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the test releases the hook");
+    }));
+
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        std::thread::spawn(move || {
+            let answer = table.get_value(ks, &[1; 4], table.live_cut());
+            let _ = answer_tx.send(answer);
+        })
+    };
+    // Wait until the reader has resolved through the filter (holding the
+    // stale seq-3 value) and is parked in the hook.
+    resolved_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the filtered resolve completed");
+
+    // Resume batch 1 and let it finish, then run batch 2: the reader's key 1
+    // re-written at seq 5. Batch 2 completes before the hook is released, so
+    // the reader's post-resolve fence check sees a moved fence.
+    resume1.send(()).expect("batch 1 resumes");
+    writer1
+        .join()
+        .expect("batch 1 writer joins")
+        .expect("batch 1 publishes");
+    let value = Bytes::copy_from_slice(b"rewritten");
+    fixture
+        .table
+        .insert_published(
+            &[PublishedMutation {
+                keyspace: ks,
+                key: &[1; 4],
+                kind: RecordKind::Put,
+                position: position(5, 192),
+                value: Some(&value),
+            }],
+            64,
+        )
+        .expect("batch 2 publishes the reader's key at seq 5");
+
+    // Release the hook: the reader's fence check now runs against a moved
+    // fence and must reject the stale resolve.
+    proceed_tx.send(()).expect("the test releases the hook");
+
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the read answers after falling back")
+        .expect("the lookup succeeds")
+        .expect("the fallback resolves");
+    match answer {
+        ResolvedValue::Position(found) => assert_eq!(
+            found.batch,
+            version(5),
+            "the overridden filter must return batch 2's value for key 1, not the stale seq-3 value",
+        ),
+        ResolvedValue::Resident { .. } => panic!("the fixture's cache is disabled"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        counters.native_insert_key_filter_skip_count(),
+        0,
+        "the filter's resolve was rejected by the fence check, so it never counted as a skip",
+    );
+}
+
+/// A hash collision in the published key set behaves like membership: a
+/// reader whose hash is present, even though its key is not a real member of
+/// the in-progress batch, must wait rather than skip. The test injects a set
+/// carrying the reader's exact hash while the batch for a different key is
+/// held.
+#[test]
+fn a_filter_hash_collision_behaves_like_membership() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("hybrid-native-filter-collision");
+    let counters = attached_counters(&fixture.table);
+    let ks = fixture.ks();
+    // Commit key 1 at seq 3.
+    fixture.publish(RecordKind::Put, 1, 3, 128);
+    // A batch for key 2 (not key 1), paused inside its member loop.
+    let (entered, resume) = fixture.table.pause_after_member(0);
+    let writer = spawn_paused_put(&fixture.table, ks, [2; 4], 5, 192);
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the batch pauses inside its member loop");
+    // Inject a collision: the published set now carries key 1's hash, even
+    // though key 1 is not a member of the in-progress batch. The tag is
+    // kept, so it still names the odd fence the reader will sample.
+    let key1_hash = fixture.table.filter_hash_for_test(ks, &[1; 4]);
+    fixture.table.inject_inflight_hashes_for_test(&[key1_hash]);
+
+    // A reader of key 1: its hash is present (collision), so the filter must
+    // treat it like a member and wait.
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        std::thread::spawn(move || {
+            let answer = table.get_value(ks, &[1; 4], table.live_cut());
+            let _ = answer_tx.send(answer);
+        })
+    };
+    wait_for_progress(
+        "the colliding read decides to park on the insert gate",
+        || counters.native_insert_park_samples() > 0,
+    );
+    assert!(
+        matches!(answer_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "a colliding read waits like a member and cannot answer while the batch is held",
+    );
+    resume.send(()).expect("the batch insert resumes");
+    writer
+        .join()
+        .expect("the writer joins")
+        .expect("the put publishes");
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the colliding read answers after the release")
+        .expect("the lookup succeeds")
+        .expect("the committed value is visible");
+    match answer {
+        ResolvedValue::Position(found) => assert_eq!(
+            found.batch,
+            version(3),
+            "key 1 is not a real member of the batch; after the batch it still resolves its committed seq-3 value",
+        ),
+        ResolvedValue::Resident { .. } => panic!("the fixture's cache is disabled"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        counters.native_insert_key_filter_skip_count(),
+        0,
+        "a colliding read never skips through the key filter",
+    );
+}

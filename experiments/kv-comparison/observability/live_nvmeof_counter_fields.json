@@ -184,6 +184,7 @@
         "native_fence_reresolves",
         "native_insert_hold_ns",
         "native_insert_hold_samples",
+        "native_insert_key_filter_skips",
         "native_insert_park_ns",
         "native_insert_park_samples",
         "owner_drain_batches",
