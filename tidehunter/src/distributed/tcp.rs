@@ -1025,6 +1025,12 @@ pub struct ControlStats {
     /// the stable request kind code. Index `0` is an undecoded frame or a
     /// session that sent no `Status`; unused codes stay zero.
     pub deadline_closes: Vec<u64>,
+    /// Control requests whose queue wait plus handling passed the slow-log
+    /// threshold; each one logs one timestamped line on the owner.
+    pub control_slow_requests: u64,
+    /// Largest control queue wait (enqueue to dequeue) in nanoseconds, over
+    /// every request this owner admitted.
+    pub control_queue_wait_max_ns: u64,
 }
 /// See `Request` for the wire-tag rules.
 #[derive(Serialize, Deserialize, strum::AsRefStr)]
@@ -1182,6 +1188,8 @@ impl StorageNode {
             live_control_gate: Mutex::new(()),
             coordinator_lease: Arc::new(coordinator_lease::CoordinatorLeaseCell::new()),
             flush_barrier_expired: AtomicU64::new(0),
+            control_slow_requests: AtomicU64::new(0),
+            control_queue_wait_max_ns: AtomicU64::new(0),
             deadline_closes: std::array::from_fn(|_| AtomicU64::new(0)),
             durability_tier: AtomicU8::new(control::tier_code(
                 super::durability::DurabilityTier::Native,
@@ -2476,4 +2484,14 @@ fn encode_sized_frame_into<T: Serialize>(
 }
 fn elapsed_ns(started: Instant) -> u64 {
     started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+/// Wall clock in epoch milliseconds for diagnostic log lines. Zero if the
+/// host clock predates the Unix epoch, which cannot happen on a running host.
+pub(crate) fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }

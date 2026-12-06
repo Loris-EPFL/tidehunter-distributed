@@ -37,7 +37,7 @@ mod plain_tests;
 #[path = "reactor_replay_page.rs"]
 mod replay_page;
 #[path = "reactor_reply.rs"]
-mod reply;
+pub(super) mod reply;
 #[cfg(test)]
 #[path = "reactor_session_tests.rs"]
 mod session_tests;
@@ -1274,6 +1274,11 @@ impl Client {
             if self.break_kind(&error).is_some() {
                 // The control session is what failed, so the queue is kept and
                 // its outstanding CQEs are harvested as usual.
+                self.record_original_break(
+                    super::live_client::BreakKind::Session,
+                    "progress_session",
+                    &error,
+                );
                 self.resume_after_break(super::live_client::BreakKind::Session)?;
                 return Ok(());
             }

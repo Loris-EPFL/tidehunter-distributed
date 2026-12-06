@@ -704,12 +704,14 @@ impl ClientWorker {
                                 // resumes inside the step.
                                 client.leased_step(
                                     crate::distributed::tcp::BreakKind::Session,
+                                    "harvest_adoption",
                                     |client| client.harvest_leased_adoption(),
                                 )?;
                             }
                             if matches!(queued.front(), Some(WorkerItem::Append(..)) | None) {
                                 client.leased_step(
                                     crate::distributed::tcp::BreakKind::Session,
+                                    "submit_adoption",
                                     |client| client.submit_leased_adoption(false),
                                 )?;
                             }

@@ -11,6 +11,7 @@ use super::super::durability::DurabilityTier;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::storage::LogDurableProgress;
 use super::durable_progress::{self, HubSender, PollIdentity, Wake};
+use super::reactor::reply::request_kind_name;
 use super::*;
 use durable_poll::{DurablePoll, durable_progress_poll};
 use parking_lot::Condvar;
@@ -64,6 +65,17 @@ const CONTROL_WORKERS: usize = 4;
 // nothing is poisoned, and the flusher may still complete the barrier.
 const FLUSH_BARRIER_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A control request whose queue wait plus handling passed this many
+/// milliseconds logs one timestamped line: the diagnostic evidence a stalled
+/// owner FIFO is measured with. Slow events are rare, so the line volume
+/// stays bounded by the completions themselves.
+const SLOW_REQUEST_LOG_MS: u64 = 250;
+/// Pacing of the resume-probe lines. Ordinary adoptions share the probe's
+/// wire kind (`AdoptLiveExtent { close: false }`), so at most one probe line
+/// per second keeps a healthy run's log bounded. A probe that is slow never
+/// relies on this slot: the slow clause logs it unconditionally.
+const PROBE_LOG_INTERVAL_MS: u64 = 1_000;
+
 type PublishedLiveLeases = (
     [u8; 16],
     Vec<(
@@ -77,6 +89,11 @@ type PublishedLiveLeases = (
 /// Test-only pause on an admitted live-extent control, with its request kind.
 #[cfg(test)]
 pub(super) type AdoptPause = std::sync::Arc<dyn Fn(u8) + Send + Sync>;
+
+/// Test-only sink of the control request log lines, called once per logged
+/// line so a test observes the lines without reading stderr.
+#[cfg(test)]
+pub(super) type ControlLogSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(super) struct ControlContext {
     pub(super) partition: PartitionConfig,
@@ -117,6 +134,13 @@ pub(super) struct ControlContext {
     /// by the reactor and the control workers. Relaxed: evidence only, never
     /// publication of owner state.
     pub(super) flush_barrier_expired: std::sync::atomic::AtomicU64,
+    /// Control requests whose queue wait plus handling passed the slow-log
+    /// threshold; each one logs a line. Relaxed: evidence only, never
+    /// publication of owner state.
+    pub(super) control_slow_requests: std::sync::atomic::AtomicU64,
+    /// Largest control queue wait (enqueue to dequeue), in nanoseconds, over
+    /// every request this owner admitted. Relaxed: evidence only.
+    pub(super) control_queue_wait_max_ns: std::sync::atomic::AtomicU64,
     /// Sessions closed on a request deadline, indexed by the stable request
     /// kind code. Index 0 is an undecoded frame or a session that sent no
     /// `Status`.
@@ -195,6 +219,15 @@ struct Queue {
     active_retirements: usize,
     // An exclusive control is executing; nothing else may start.
     control_active: bool,
+    /// Diagnostic: the request kind name of the exclusive control executing
+    /// now. Set when a `WorkClass::Control` is dequeued and cleared when its
+    /// slot leaves, paired with `control_active`.
+    active_control: Option<&'static str>,
+    /// Diagnostic: what gated the FIFO at the last park — the executing
+    /// exclusive control, or the front request every later request waits
+    /// behind. Taken by the next dequeue, so a slow request can name its
+    /// head-of-line blocker.
+    last_blocker: Option<&'static str>,
 }
 struct Shared {
     queue: Mutex<Queue>,
@@ -246,6 +279,17 @@ struct Shared {
     grant_profiles: Mutex<(Vec<TestGrantProfile>, u64)>,
     #[cfg(test)]
     before_target_shutdown: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    /// A control request logs one line when its queue wait plus handling
+    /// passed this many milliseconds. Default `SLOW_REQUEST_LOG_MS`; a test
+    /// may lower it.
+    slow_log_threshold_ms: std::sync::atomic::AtomicU64,
+    /// Epoch-ms of the last rate-limited resume-probe line. Relaxed: pacing
+    /// of one diagnostic line per second, never a coordination value.
+    probe_log_last_ms: std::sync::atomic::AtomicU64,
+    /// Test-only sink of the control request log lines, so a test observes
+    /// the slow-request and probe lines without reading stderr.
+    #[cfg(test)]
+    control_log_sink: Mutex<Option<ControlLogSink>>,
 }
 
 /// Highest request kind code plus one, so every recorded close has a slot.
@@ -316,6 +360,18 @@ impl Shared {
         let mut queue = self.queue.lock();
         queue.stopped = true;
         self.ready.notify_all();
+    }
+
+    /// Claim the once-per-second slot for a resume-probe line. Relaxed: a
+    /// lost race only drops or duplicates one diagnostic line.
+    fn claim_probe_log_slot(&self) -> bool {
+        let now = super::wall_clock_ms();
+        let last = self.probe_log_last_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < PROBE_LOG_INTERVAL_MS {
+            return false;
+        }
+        self.probe_log_last_ms.store(now, Ordering::Relaxed);
+        true
     }
 
     /// Prepare the first live file of a fenced epoch in the background, as the
@@ -567,6 +623,8 @@ impl ControlOwner {
                 active_exports: 0,
                 active_retirements: 0,
                 control_active: false,
+                active_control: None,
+                last_blocker: None,
             }),
             ready: Condvar::new(),
             context,
@@ -592,6 +650,10 @@ impl ControlOwner {
             grant_profiles: Mutex::new((Vec::new(), 0)),
             #[cfg(test)]
             before_target_shutdown: Mutex::new(None),
+            slow_log_threshold_ms: std::sync::atomic::AtomicU64::new(SLOW_REQUEST_LOG_MS),
+            probe_log_last_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            control_log_sink: Mutex::new(None),
             #[cfg(test)]
             session_barrier_waits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -764,12 +826,29 @@ impl ControlOwner {
                 .is_some_and(|work| !is_stream_request(&work.request))
     }
 
+    /// Test-only: lower the slow-request log threshold, so a test can observe
+    /// the slow line without waiting the production threshold.
+    #[cfg(test)]
+    pub(super) fn set_slow_request_threshold_ms_for_test(&self, ms: u64) {
+        // Relaxed: a test observes the value through the lines it produces.
+        self.shared
+            .slow_log_threshold_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    /// Test-only: install a sink of the control request log lines, or clear
+    /// it with `None`.
+    #[cfg(test)]
+    pub(super) fn set_control_log_sink_for_test(&self, sink: Option<ControlLogSink>) {
+        *self.shared.control_log_sink.lock() = sink;
+    }
+
     /// Full admission returns ownership unchanged; the session retains its
     /// original deadline and credits and retries without blocking progress.
     /// A stopped owner returns `Stopped` instead: its workers already exited
     /// (a failed persistence or shutdown), so a retry could only wait out the
     /// request deadline on a lane that will never answer.
-    pub(super) fn try_submit(&self, work: ControlWork) -> Submit {
+    pub(super) fn try_submit(&self, mut work: ControlWork) -> Submit {
         let mut queue = self.shared.queue.lock();
         if queue.stopped {
             return Submit::Stopped;
@@ -778,6 +857,12 @@ impl ControlOwner {
             || work.charge > MAX_COMMAND_BYTES.saturating_sub(queue.bytes)
         {
             return Submit::Full(work);
+        }
+        // Stamp the enqueue of every admitted request, not only a measured
+        // one: the queue wait is diagnostic evidence for every request, and
+        // the measured admission stamp above stays the earlier of the two.
+        if work.queued.is_none() {
+            work.queued = Some(Instant::now());
         }
         queue.requests += 1;
         queue.bytes += work.charge;
@@ -1037,7 +1122,10 @@ impl WorkClass {
                 queue.active_appends -= 1;
                 queue.active_exports -= 1;
             }
-            Self::Control => queue.control_active = false,
+            Self::Control => {
+                queue.control_active = false;
+                queue.active_control = None;
+            }
         }
         debug_assert!(queue.active_exports + queue.active_retirements <= queue.active_appends);
     }
@@ -1053,13 +1141,114 @@ pub(super) fn is_sealed_replay_page(request: &Request) -> bool {
     matches!(request, Request::ReplayLiveWal { .. })
 }
 
+/// Bounded milliseconds of a duration for a diagnostic line.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One request's control diagnostic, captured at dequeue under the queue lock
+/// and reported once at completion. The blocker names the control that gated
+/// the FIFO at the last park before this request was dequeued: a request
+/// waits only behind the FIFO front or an executing exclusive control, so
+/// that gate is its head-of-line blocker.
+struct ControlDiag {
+    id: u64,
+    kind: &'static str,
+    detail: &'static str,
+    queue_wait: Duration,
+    depth: usize,
+    blocker: Option<&'static str>,
+    probe: bool,
+}
+
+impl ControlDiag {
+    /// Capture the diagnostic of one request the queue is about to dequeue.
+    /// Lock: the queue lock, held by [`next_work`].
+    fn capture(work: &ControlWork, depth: usize, blocker: Option<&'static str>) -> Self {
+        let queue_wait = work
+            .queued
+            .map_or(Duration::ZERO, |queued| queued.elapsed());
+        let (kind, detail) = match &work.request {
+            Request::AdoptLiveExtent { close, .. } => (
+                request_kind_name(&work.request),
+                if *close {
+                    " close=true"
+                } else {
+                    " close=false"
+                },
+            ),
+            request => (request_kind_name(request), ""),
+        };
+        Self {
+            id: work.id,
+            kind,
+            detail,
+            queue_wait,
+            depth,
+            blocker,
+            probe: matches!(&work.request, Request::AdoptLiveExtent { close: false, .. }),
+        }
+    }
+
+    /// Report this request once, when it completes: one timestamped line if
+    /// its queue wait plus handling passed the slow threshold, or if it is a
+    /// write-resume probe and the per-second pacing slot is free. The slow
+    /// count rises with every request that passed the threshold, logged or
+    /// not. A parked durable-progress poll is excluded: it leaves the FIFO at
+    /// park time and its wait is the sync it asks for.
+    fn report(self, shared: &Shared, handling: Duration) {
+        // Relaxed: evidence only, never publication of owner state.
+        let total = self.queue_wait.saturating_add(handling);
+        let threshold = Duration::from_millis(shared.slow_log_threshold_ms.load(Ordering::Relaxed));
+        let slow = total > threshold;
+        if slow {
+            shared
+                .context
+                .control_slow_requests
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let probe = self.probe;
+        // A slow request always logs; a probe logs when its pacing slot is
+        // free. The short-circuit order matters: a slow probe never spends a
+        // pacing slot.
+        let line_wanted = slow || (probe && shared.claim_probe_log_slot());
+        if !line_wanted {
+            return;
+        }
+        let line = format!(
+            "control {}: t={} partition={} request={}{} id={} queue_wait_ms={} handle_ms={} total_ms={} fifo_depth={} blocker={}",
+            if slow { "slow" } else { "probe" },
+            super::wall_clock_ms(),
+            shared.context.partition.partition,
+            self.kind,
+            self.detail,
+            self.id,
+            millis(self.queue_wait),
+            millis(handling),
+            millis(total),
+            self.depth,
+            self.blocker.unwrap_or("none"),
+        );
+        #[cfg(test)]
+        {
+            // Clone the sink off its lock: a test closure runs off-lock, and
+            // a cold path must not hold a mutex across user code.
+            let sink = shared.control_log_sink.lock().clone();
+            if let Some(sink) = sink {
+                sink(&line);
+            }
+        }
+        eprintln!("{line}");
+    }
+}
+
 /// Stream requests overlap; the log orders their state changes. Exports
 /// overlap stream work and read-only file pages, but not a serving retirement,
 /// and that retirement waits for an export that has not started. Exclusive
 /// controls wait for all earlier stream, maintenance and export operations,
 /// including position proofs, and block later work until completion. Returns
 /// `None` once stopped and empty.
-fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>)> {
+fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
     let mut queue = shared.queue.lock();
     loop {
         let runnable = match queue.work.front() {
@@ -1081,19 +1270,51 @@ fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>)> {
             Some(_) => (queue.active_appends == 0).then_some(WorkClass::Control),
         };
         let Some(class) = runnable else {
+            // Diagnostic: name what gates the FIFO — the executing exclusive
+            // control, or the front request every later request waits behind —
+            // so a slow request can report its head-of-line blocker.
+            let blocker = queue.active_control.or_else(|| {
+                queue
+                    .work
+                    .front()
+                    .map(|front| request_kind_name(&front.request))
+            });
+            if let Some(blocker) = blocker {
+                queue.last_blocker = Some(blocker);
+            }
             shared.ready.wait(&mut queue);
             continue;
         };
+        // Diagnostic capture under the same lock: the FIFO depth, inclusive,
+        // at dequeue, and the gate last recorded before this dequeue. A
+        // drained FIFO clears the record, so the next gate starts fresh.
+        let depth = queue.work.len();
+        let blocker = queue.last_blocker;
         let work = queue.work.pop_front()?;
+        if queue.work.is_empty() {
+            queue.last_blocker = None;
+        }
+        if matches!(class, WorkClass::Control) {
+            queue.active_control = Some(request_kind_name(&work.request));
+        }
+        // Relaxed: evidence only, never publication of owner state.
+        if let Some(queued) = work.queued {
+            let wait_ns = queued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            shared
+                .context
+                .control_queue_wait_max_ns
+                .fetch_max(wait_ns, Ordering::Relaxed);
+        }
+        let diag = ControlDiag::capture(&work, depth, blocker);
         class.enter(&mut queue);
-        return Some((work, Slot { shared, class }));
+        return Some((work, Slot { shared, class }, diag));
     }
 }
 
 fn run(shared: &Shared) {
     // CONTROL_WORKERS identical workers drain one FIFO. Stream requests run in
     // parallel; controls are exclusive barriers (see `next_work`).
-    while let Some((work, _slot)) = next_work(shared) {
+    while let Some((work, _slot, diag)) = next_work(shared) {
         let ControlWork {
             id,
             session,
@@ -1107,8 +1328,10 @@ fn run(shared: &Shared) {
             progress,
         } = work;
         let mut profile = ConnectionProfile::default();
-        let began = measured.then(Instant::now);
-        if let (Some(queued), Some(began)) = (queued, began) {
+        // Every request is stamped at dequeue, not only a measured one: the
+        // completion diagnostic reports the handling time of all requests.
+        let began = Some(Instant::now());
+        if measured && let (Some(queued), Some(began)) = (queued, began) {
             profile.control_queue_ns = queued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             if let Some(submitted) = submitted {
                 profile.session_admission_wait_ns = submitted
@@ -1157,6 +1380,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -1266,7 +1490,7 @@ fn run(shared: &Shared) {
                     ))
                 });
                 complete(
-                    shared, id, charge, completed, response, profile, measured, began,
+                    shared, id, charge, completed, response, profile, measured, began, diag,
                 );
                 continue;
             }
@@ -1319,6 +1543,7 @@ fn run(shared: &Shared) {
                         profile,
                         measured,
                         began,
+                        diag,
                     ),
                     Err(error) => complete(
                         shared,
@@ -1329,6 +1554,7 @@ fn run(shared: &Shared) {
                         profile,
                         measured,
                         began,
+                        diag,
                     ),
                 }
                 continue;
@@ -1397,6 +1623,7 @@ fn run(shared: &Shared) {
                     profile,
                     measured,
                     began,
+                    diag,
                 );
                 continue;
             }
@@ -1436,6 +1663,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -1455,6 +1683,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -1501,7 +1730,7 @@ fn run(shared: &Shared) {
             response => response,
         });
         complete(
-            shared, id, charge, completed, response, profile, measured, began,
+            shared, id, charge, completed, response, profile, measured, began, diag,
         );
     }
 }
@@ -1561,6 +1790,9 @@ impl ControlContext {
                 .iter()
                 .map(|counter| counter.load(Ordering::Relaxed))
                 .collect(),
+            // Relaxed: evidence only, never publication of owner state.
+            control_slow_requests: self.control_slow_requests.load(Ordering::Relaxed),
+            control_queue_wait_max_ns: self.control_queue_wait_max_ns.load(Ordering::Relaxed),
         }
     }
 

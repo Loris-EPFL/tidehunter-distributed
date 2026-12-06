@@ -45,7 +45,9 @@ use super::{
 };
 use crate::distributed::nvmeof::live_io::{LiveIoError, LiveIoResult, LiveWriteSync};
 
-use super::super::{Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno};
+use super::super::{
+    Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno, wall_clock_ms,
+};
 
 /// One reconnect after the first break. A link that flaps twice inside one
 /// write is not transient, so its second break fail-stops.
@@ -120,6 +122,57 @@ impl BreakKind {
     }
 }
 
+/// The transient break that triggered a resume, recorded before the resume
+/// runs. A resume failure names this record, so the first causal failure
+/// keeps the break's class, request kind, owner, error text and timestamp
+/// instead of only the resume's own error. Diagnostic only: the record
+/// changes no decision, deadline or lease check.
+#[derive(Clone, Debug)]
+pub(crate) struct OriginalBreak {
+    kind: BreakKind,
+    request: &'static str,
+    partition: u32,
+    error: String,
+    wall_ms: u64,
+    at: Instant,
+}
+
+impl OriginalBreak {
+    fn new(
+        kind: BreakKind,
+        request: &'static str,
+        partition: u32,
+        error: String,
+        wall_ms: u64,
+        at: Instant,
+    ) -> Self {
+        Self {
+            kind,
+            request,
+            partition,
+            error,
+            wall_ms,
+            at,
+        }
+    }
+}
+
+/// The break error's text, capped so one record stays bounded: the first
+/// failure record caps its own message, and this text is its input.
+const BREAK_TEXT_MAX: usize = 256;
+
+fn capped_break_text(error: &TcpError) -> String {
+    let text = error.to_string();
+    if text.len() <= BREAK_TEXT_MAX {
+        return text;
+    }
+    let mut end = BREAK_TEXT_MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} [truncated]", &text[..end])
+}
+
 impl Client {
     /// Install the database's write-resume decision. Only a write worker's
     /// client enables it; every other client keeps the fail-stop behaviour.
@@ -143,10 +196,12 @@ impl Client {
     /// Run one leased operation, and if it fails with a transient transport
     /// break, resume the write path once and run the operation again. A
     /// resumed operation returns its own `Ok`, so the caller's wrapper never
-    /// sees the error and never poisons the writer.
+    /// sees the error and never poisons the writer. `request` names the
+    /// interrupted operation in the break record a failed resume reports.
     pub(crate) fn leased_step<T>(
         &mut self,
         kind: BreakKind,
+        request: &'static str,
         mut step: impl FnMut(&mut Self) -> Result<T, TcpError>,
     ) -> Result<T, TcpError> {
         match step(self) {
@@ -159,6 +214,10 @@ impl Client {
                 if self.live_leased.resume_failed || self.break_kind(&error).is_none() {
                     return Err(error);
                 }
+                // Keep the break that triggered the resume: a failed resume
+                // names it, so the first causal failure is not only the
+                // resume's own error.
+                self.record_original_break(kind, request, &error);
                 self.resume_after_break(kind)?;
                 step(self)
             }
@@ -200,7 +259,7 @@ impl Client {
             Err(error) => {
                 self.live_leased.resume_failed = true;
                 self.record_resume_refused();
-                return Err(error);
+                return Err(self.join_original_break(error));
             }
         };
         // A close that still holds the writer is resumable: admission is
@@ -214,7 +273,7 @@ impl Client {
         {
             self.live_leased.resume_failed = true;
             self.record_resume_refused();
-            return Err(TcpError::with_kind(
+            return Err(self.join_original_break(TcpError::with_kind(
                 io::ErrorKind::ConnectionAborted,
                 format!(
                     "live write resume is not available: resuming {}, closing {}, writer {}, {} consecutive resumes, break {:?}",
@@ -224,7 +283,7 @@ impl Client {
                     self.live_leased.resume_consecutive,
                     kind
                 ),
-            ));
+            )));
         }
         self.live_leased.resuming = true;
         #[cfg(test)]
@@ -243,12 +302,15 @@ impl Client {
                 // A nested refused call inside a healed episode must not
                 // attribute a later failure to this resume.
                 self.live_leased.resume_failed = false;
+                // A healed episode leaves no break for a later failure to
+                // name: the next break records its own.
+                self.live_leased.original_break = None;
                 Ok(())
             }
             Err(error) => {
                 self.live_leased.resume_failed = true;
                 self.record_resume_refused();
-                Err(error)
+                Err(self.join_original_break(error))
             }
         }
     }
@@ -264,6 +326,48 @@ impl Client {
         if let Some(counters) = &self.live_counters {
             counters.record_resume_refused();
         }
+    }
+
+    /// Record the transient break that is about to trigger a resume, before
+    /// the resume runs, so a resume failure can name the break it was
+    /// healing. `request` names the interrupted operation. The next break
+    /// overwrites the record and a successful resume clears it.
+    pub(crate) fn record_original_break(
+        &mut self,
+        kind: BreakKind,
+        request: &'static str,
+        error: &TcpError,
+    ) {
+        self.live_leased.original_break = Some(OriginalBreak::new(
+            kind,
+            request,
+            self.expected.partition,
+            capped_break_text(error),
+            wall_clock_ms(),
+            Instant::now(),
+        ));
+    }
+
+    /// Join the recorded original break into a resume failure: the first
+    /// causal failure then names the break's class, request kind, owner,
+    /// capped error text and wall clock, followed by the resume's own error.
+    /// A failure without a record passes through unchanged.
+    fn join_original_break(&self, error: TcpError) -> TcpError {
+        let Some(record) = &self.live_leased.original_break else {
+            return error;
+        };
+        TcpError::with_kind(
+            error.kind(),
+            format!(
+                "original break: owner={} kind={:?} request={} error={:?} at={} epoch-ms age_ms={}; resume: {error}",
+                record.partition,
+                record.kind,
+                record.request,
+                record.error,
+                record.wall_ms,
+                millis(record.at.elapsed()),
+            ),
+        )
     }
 
     /// The episode's absolute ceiling: `now + 2 x io_timeout_ms`. The
@@ -393,8 +497,9 @@ impl Client {
 
     fn resume_once(&mut self, kind: BreakKind, ceiling: Instant) -> Result<(), TcpError> {
         // Step 1: a fresh control session on the same authenticated route.
+        let started = Instant::now();
         let rebuilt = self.rebuild_session(ceiling);
-        self.resume_step(ResumeStep::Session, rebuilt)?;
+        self.resume_step(ResumeStep::Session, ceiling, started, rebuilt)?;
         #[cfg(test)]
         self.after_resume_step();
         // Step 2: only the state the old session owned is reset. The flight
@@ -416,16 +521,19 @@ impl Client {
         // probe declares `through = adopted.end`, which is always at or below
         // the owner's frontier, so the owner answers from memory without a scan.
         if dropped_prelease {
+            let started = Instant::now();
             let reharvest = self.reharvest_dropped_prelease(ceiling);
-            self.resume_step(ResumeStep::Probe, reharvest)?;
+            self.resume_step(ResumeStep::Probe, ceiling, started, reharvest)?;
         }
+        let started = Instant::now();
         let probe = self.probe_leased_extents(ceiling);
-        self.resume_step(ResumeStep::Probe, probe)?;
+        self.resume_step(ResumeStep::Probe, ceiling, started, probe)?;
         #[cfg(test)]
         self.after_resume_step();
         // Step 4: rebuild the data path, or keep a live queue as it is.
+        let started = Instant::now();
         let data = self.resume_data_step(kind, ceiling);
-        self.resume_step(ResumeStep::Data, data)?;
+        self.resume_step(ResumeStep::Data, ceiling, started, data)?;
         #[cfg(test)]
         self.after_resume_step();
         // Step 5: declare what the owner can now prove, and settle the flights
@@ -435,24 +543,27 @@ impl Client {
             let _ = entered.send(());
             let _ = release.recv();
         }
+        let started = Instant::now();
         let declaration = self.declare_resumed_adoption(kind == BreakKind::Data, ceiling);
-        self.resume_step(ResumeStep::Declare, declaration)?;
+        self.resume_step(ResumeStep::Declare, ceiling, started, declaration)?;
         #[cfg(test)]
         self.after_resume_step();
         // Step 6: a detached queue left the settled flights without a device to
         // report on. Reopen one so their release, and the covering flush the
         // synchronous tier needs, run on a live namespace.
         if kind == BreakKind::Data {
+            let started = Instant::now();
             let reopened = self.reopen_detached_queue(ceiling);
-            self.resume_step(ResumeStep::Reopen, reopened)?;
+            self.resume_step(ResumeStep::Reopen, ceiling, started, reopened)?;
         }
         #[cfg(test)]
         self.after_resume_step();
         // Step 7: the lease is the authority on the right to write, and the
         // budget is the bound the caller was promised: neither may have lapsed
         // while the last exchange ran.
+        let started = Instant::now();
         let bounded = self.remaining_resume(ceiling).map(|_| ());
-        self.resume_step(ResumeStep::Bound, bounded)?;
+        self.resume_step(ResumeStep::Bound, ceiling, started, bounded)?;
         #[cfg(test)]
         self.after_resume_step();
         Ok(())
@@ -461,7 +572,34 @@ impl Client {
     /// Name the step a failed attempt was in and count it by step. The suffix
     /// is stable, so two attempts that fail in the same step with the same
     /// cause still dedup into one message.
-    fn resume_step<T>(&self, step: ResumeStep, result: Result<T, TcpError>) -> Result<T, TcpError> {
+    ///
+    /// Also logs one line per step: the step name, the request deadline the
+    /// step ran under, the live lease remaining, the outcome and the elapsed
+    /// time, so a stalled step is visible before any failure is recorded.
+    fn resume_step<T>(
+        &self,
+        step: ResumeStep,
+        ceiling: Instant,
+        started: Instant,
+        result: Result<T, TcpError>,
+    ) -> Result<T, TcpError> {
+        let now = Instant::now();
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(_) => "error",
+        };
+        eprintln!(
+            "resume step={} partition={} t={} deadline_ms={} lease_remaining_ms={} elapsed_ms={} outcome={}",
+            step.name(),
+            self.expected.partition,
+            wall_clock_ms(),
+            millis(self.resume_bound(ceiling).saturating_duration_since(now)),
+            self.lease_validity.as_ref().map_or(0, |validity| {
+                millis(validity.admitted_until().saturating_duration_since(now))
+            }),
+            millis(started.elapsed()),
+            outcome,
+        );
         match result {
             Ok(value) => Ok(value),
             Err(error) => {

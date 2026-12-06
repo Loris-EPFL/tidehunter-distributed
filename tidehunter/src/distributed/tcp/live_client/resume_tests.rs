@@ -678,8 +678,10 @@ fn a_second_attempt_error_is_joined_to_the_first() {
     };
     let text = error.to_string();
     assert!(
-        text.starts_with("attempt 1: ") && text.contains("; attempt 2: "),
-        "the record must name both attempt causes: {text}"
+        text.starts_with("original break:")
+            && text.contains("attempt 1: ")
+            && text.contains("; attempt 2: "),
+        "the record must name the break and both attempt causes: {text}"
     );
     assert!(
         text.contains("coordinator lease lapsed on owner partition 2"),
@@ -688,6 +690,60 @@ fn a_second_attempt_error_is_joined_to_the_first() {
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 2, "both attempts ran");
     assert_eq!(counts.resume_refused, 1, "the episode is one refusal");
+}
+
+/// A resume that fails after a transient break names the break in the first
+/// failure text: the record keeps the break's class, request, owner, error
+/// and wall clock, followed by the resume's own error. Without the record the
+/// first causal failure would name only the resume.
+#[test]
+fn a_failed_resume_after_a_transient_break_names_the_original_break() {
+    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the first frame");
+    // The lease lapses once the episode finished its first step, so the
+    // resume must fail at its probe step.
+    let validity = Arc::new(LeaseValidity::fresh_for_test());
+    client.set_lease_validity(Arc::clone(&validity));
+    client.leased_test_lapse_lease_after_step(1, validity);
+    // The transient break: the next frame submission loses its controller.
+    client.leased_test_fail_submit(libc::ENODEV);
+    let error = match client.submit_leased_group(
+        1,
+        vec![fixture.batch(1)],
+        &WriteTimeline::default(),
+        2,
+        true,
+        false,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("the resume must fail after the lapse"),
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("original break:"),
+        "the first failure must name the original break: {text}"
+    );
+    assert!(
+        text.contains("kind=Data") && text.contains("request=submit_frame"),
+        "the record must name the break class and the interrupted request: {text}"
+    );
+    assert!(
+        text.contains("owner=") && text.contains("epoch-ms"),
+        "the record must carry the owner and the break's wall clock: {text}"
+    );
+    assert!(
+        text.contains("resume:") && text.contains("coordinator lease lapsed"),
+        "the record must keep the resume's own error: {text}"
+    );
 }
 
 /// A different owner incarnation proves the in-memory adoption prefix is gone,
@@ -756,10 +812,14 @@ fn lapsed_lease_is_refused() {
         std::io::ErrorKind::ConnectionAborted,
         "the lapse keeps the Phase 2 error shape"
     );
-    assert_eq!(
-        error.to_string(),
-        "coordinator lease lapsed on owner partition 2",
-        "the lapse names the partition"
+    let text = error.to_string();
+    assert!(
+        text.contains("coordinator lease lapsed on owner partition 2"),
+        "the lapse names the partition: {text}"
+    );
+    assert!(
+        text.starts_with("original break:") && text.contains("request=progress_session"),
+        "the refusal names the break that triggered the resume: {text}"
     );
     let counts = counters(&fixture);
     assert_eq!(counts.resume_rewrites, 0, "a lapse rewrites nothing");
