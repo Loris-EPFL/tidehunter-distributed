@@ -91,6 +91,10 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
     "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
     "inline_installs", "inline_drained_messages", "inline_fallback_queue_nonempty",
+    # Combining hand-off: the worker passes it ran after enqueueing (or after
+    # its inline pass left the queue non-empty), and the actor's bounded-wait
+    # backstop drains (monotonic counts in live_metrics.rs).
+    "combining_passes", "backstop_drains",
     "inline_fallback_actor_draining", "inline_fallback_lock_busy",
     "inline_fallback_not_frontier", "floor_wait_ns", "floor_wait_samples",
     "floor_wait_parks", "leased_seal_members", "leased_seal_samples",

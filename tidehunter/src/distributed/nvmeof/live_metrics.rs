@@ -363,6 +363,16 @@ counter_fields!(
     /// Inline attempts refused because the frame was not at the publication
     /// frontier (a hole or an unreceived earlier frame).
     inline_fallback_not_frontier,
+    /// Publication passes a worker ran in the combining hand-off: after it
+    /// enqueued a receipt (the `try_lock`-failed fallback path) or after its
+    /// inline pass left the queue non-empty, it re-took the lock and drained.
+    /// Counts every pass the combining loop ran, not every hand-off.
+    combining_passes,
+    /// Times the actor's bounded control wait found a non-empty receipt queue
+    /// after a timeout and drained it: a holder exited without the post-release
+    /// re-check (stop/fail path). Expected ~0; a nonzero rate means a message
+    /// was nearly stranded.
+    backstop_drains,
     /// Deepest per-owner receipt inbox backlog observed at a hand-off (gauge
     /// peak; a delta is the largest depth in the window, not a sum).
     max_publication_queue_depth,
@@ -916,6 +926,35 @@ impl LiveNvmeCounters {
         };
         // Relaxed: evidence only.
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One publication pass a worker ran in the combining hand-off (after it
+    /// enqueued a receipt, or after its inline pass left the queue non-empty).
+    pub(crate) fn record_combining_pass(&self) {
+        // Relaxed: evidence only, not a publication barrier.
+        self.combining_passes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One bounded control wait that found a non-empty receipt queue after a
+    /// timeout and drained it: the backstop for a holder that exited without
+    /// the post-release re-check.
+    pub(crate) fn record_backstop_drain(&self) {
+        // Relaxed: evidence only, not a publication barrier.
+        self.backstop_drains.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test observation: combining passes the worker ran after a hand-off.
+    #[cfg(test)]
+    pub(crate) fn combining_pass_count(&self) -> u64 {
+        // Relaxed: the counter is evidence, not a barrier.
+        self.combining_passes.load(Ordering::Relaxed)
+    }
+
+    /// Test observation: backstop drains the actor ran.
+    #[cfg(test)]
+    pub(crate) fn backstop_drain_count(&self) -> u64 {
+        // Relaxed: the counter is evidence, not a barrier.
+        self.backstop_drains.load(Ordering::Relaxed)
     }
 
     /// Test observation: frames the inline fast path published.

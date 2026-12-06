@@ -191,6 +191,27 @@ impl Fixture {
         Self::new_with_capacity(128)
     }
 
+    /// A fixture with `owner_count` partitions. Tests that need more distinct
+    /// owners than the default five use this: one owner merges its frames into
+    /// fewer inbox messages, so N distinct owners queue N messages.
+    pub(super) fn new_with_owners(owner_count: usize) -> Self {
+        Self::new_with_root(
+            tempdir::TempDir::new("remote-pipeline-mtls").unwrap(),
+            owner_count,
+            128,
+            KeyShape::new_single(4, 1, KeyType::uniform(1)),
+            2,
+            // Read lanes scale per owner, so the open-time read-memory budget
+            // must scale with the owner count: 64 MiB per owner for the lanes,
+            // plus headroom over the fixed cache and pending pools.
+            move |config| {
+                config.read_memory_allowance_bytes =
+                    owner_count * 64 * 1024 * 1024 + 128 * 1024 * 1024;
+            },
+            |_| {},
+        )
+    }
+
     pub(super) fn new_with_capacity(max_batches: usize) -> Self {
         Self::new_with_shape(max_batches, KeyShape::new_single(4, 1, KeyType::uniform(1)))
     }

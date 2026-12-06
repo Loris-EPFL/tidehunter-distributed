@@ -1236,11 +1236,14 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "actor_busy_samples",
     "actor_passes",
     // Pre-park spin hits and park fallbacks, the inline fast path's installs
-    // and inbox drains, and the reason each attempt fell back to the actor.
+    // and inbox drains, the combining hand-off's worker passes and the actor's
+    // backstop drains, and the reason each attempt fell back to the actor.
     "actor_spin_hits",
     "actor_parks",
     "inline_installs",
     "inline_drained_messages",
+    "combining_passes",
+    "backstop_drains",
     "inline_fallback_queue_nonempty",
     "inline_fallback_actor_draining",
     "inline_fallback_lock_busy",

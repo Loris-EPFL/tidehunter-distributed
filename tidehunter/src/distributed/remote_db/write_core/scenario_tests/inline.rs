@@ -280,7 +280,10 @@ fn a_receipt_enqueued_before_the_inline_lock_is_drained_by_the_inline_pass() {
         .expect("the owner inbox has room");
     assert!(permit.consume(), "the dummy message spends its slot");
     assert!(
-        matches!(core.publisher.offer(0, Vec::new()), Offered::Accepted),
+        matches!(
+            core.publisher.enqueue_and_wake(0, Vec::new()),
+            Offered::Accepted
+        ),
         "the dummy receipt is queued"
     );
     drain_entered

@@ -14,11 +14,17 @@
 //! publication — it takes the publication lock by `try_lock`, drains the
 //! queued receipts with the actor's own drain, appends its frame's message
 //! last, and runs the one pass implementation on the burst
-//! (`PublisherHandle::try_inline`). Otherwise it hands the frame to the actor
-//! exactly as before. Both paths run the one pass implementation under the one
-//! lock, so the order a caller can observe is the order of the publication
-//! lock: the combined inline pass equals "enqueue, then one actor service turn
-//! runs now", and the actor never drains a message without holding the lock.
+//! (`PublisherHandle::try_inline`). Otherwise it enqueues the frame's receipts
+//! and combines the hand-off itself (`PublisherHandle::offer`): without waking
+//! the actor it re-takes the lock when free, drains the queue, and runs the
+//! passes, repeating while the queue is non-empty. A worker whose `try_lock`
+//! failed relies on the holder it failed behind re-checking `queue_depth`
+//! after it releases — a SeqCst store-load pair argued at
+//! [`PublisherHandle::try_enqueue`] — and the actor's bounded control wait is
+//! the backstop for a holder that exits without the re-check. Both paths run
+//! the one pass implementation under the one lock, so the order a caller can
+//! observe is the order of the publication lock, and no message is drained
+//! without the lock.
 //!
 //! Channels and their bounds (owner: this module):
 //!
@@ -30,8 +36,11 @@
 //! Waiting: the actor spins on `try_recv` for at most
 //! `PUBLICATION_ACTOR_SPIN_BUDGET` before it blocks on `control`, so a message
 //! that arrives just after a pass does not pay the park-to-wake latency. The
-//! spin only shortens that park; the coalescing `Wake` still ends a blocked
-//! receive and the shutdown flag ends the spin at its next check.
+//! block is a bounded `recv_timeout` of `PUBLICATION_ACTOR_BACKSTOP`: after
+//! each timeout the actor re-checks the receipt queue and drains a non-empty
+//! one, so a message whose lock holder exited without the post-release
+//! re-check is still published within one timeout. The coalescing `Wake` ends
+//! a blocked receive and the shutdown flag ends the spin at its next check.
 //!
 //! Shutdown: `ControlMsg::Stop` drains both inboxes, publishes what is still
 //! durable, fails the floor so a leftover waiter cannot hang, replies and
@@ -108,6 +117,14 @@ const PUBLICATION_ACTOR_SPIN_BUDGET: Duration = Duration::from_micros(20);
 /// per 64 iterations keeps it to a few microseconds and spends far less than
 /// the park-to-wake latency the spin is there to avoid.
 const PUBLICATION_ACTOR_SPIN_CHUNK: u32 = 64;
+/// Backstop bound for the actor's blocking control wait. The wait is now a
+/// bounded `recv_timeout`: after each timeout the actor re-checks the receipt
+/// queue and drains a non-empty one, so a message whose lock holder exited
+/// without the post-release re-check (a stop or fail path) is published within
+/// one timeout even if every re-check is missed. The `backstop_drains` counter
+/// is expected to stay near zero: the holder re-check is the primary
+/// guarantee, this is the bound that catches a missed one.
+const PUBLICATION_ACTOR_BACKSTOP: Duration = Duration::from_millis(1);
 
 /// One harvested frame's receipts. Moved, never copied: `DurableBatch` is a
 /// descriptor set (member address and digest), not the value bytes.
@@ -272,6 +289,14 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// waits for the resume. Taken once, so the actor runs free afterwards.
     #[cfg(test)]
     spin_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    /// Test rendezvous under the publication lock, after a drain and before
+    /// the pass: the holder sends once, then waits for the resume. Taken once,
+    /// so the holder runs free afterwards. It parks a lock holder between its
+    /// drain and its release, so a message enqueued in that window is published
+    /// by the holder's post-release re-check rather than by the holder's
+    /// current-turn drain (see `after_drain_pause`).
+    #[cfg(test)]
+    after_drain: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     /// Frames accepted into the actor inbox, the fallback path (test
     /// observation).
     #[cfg(test)]
@@ -315,6 +340,20 @@ impl PublisherShared {
     }
 
     #[cfg(test)]
+    pub(super) fn combining_passes(&self) -> u64 {
+        self.counters
+            .as_ref()
+            .map_or(0, |counters| counters.combining_pass_count())
+    }
+
+    #[cfg(test)]
+    pub(super) fn backstop_drains(&self) -> u64 {
+        self.counters
+            .as_ref()
+            .map_or(0, |counters| counters.backstop_drain_count())
+    }
+
+    #[cfg(test)]
     pub(super) fn actor_offers(&self) -> u64 {
         self.actor_offers.load(Ordering::Acquire)
     }
@@ -346,17 +385,34 @@ impl PublisherShared {
     pub(super) fn retained(&self) -> u64 {
         self.retained.load(Ordering::Relaxed)
     }
+
+    /// Test rendezvous under the publication lock, after a drain and before
+    /// the pass: the holder sends once, then waits for the resume. Taken once,
+    /// so the holder runs free afterwards. It lets a test exercise the
+    /// post-release re-check deterministically: park a holder between its
+    /// drain and its release, enqueue from another thread (whose `try_lock`
+    /// fails and whose deferred offer returns), then release the holder — the
+    /// holder's post-release re-check publishes the enqueued frame.
+    #[cfg(test)]
+    pub(super) fn after_drain_pause(&self) {
+        let pause = self.after_drain.lock().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.try_send(());
+            let _ = resume.recv();
+        }
+    }
 }
 
 /// Consumes at most `RECEIPT_BURST` messages, round-robin by owner so one
 /// busy owner cannot starve another's lag, and accounts the queue gauge and
 /// returns each consumed message's receipt slot.
 ///
-/// The one drain of the inboxes: the actor's service turn and an inline
-/// worker's combined pass call it alike, each under the publication lock (the
-/// lock order is written at [`PublisherShared`]). A message leaves an inbox
-/// exactly once, through this function, and its slot is returned exactly once
-/// here.
+/// The one drain of the inboxes: the actor's service turn, an inline
+/// worker's combined pass, and a worker's combining loop
+/// (`PublisherHandle::combine_receipts`) call it alike, each under the
+/// publication lock (the lock order is written at [`PublisherShared`]). A
+/// message leaves an inbox exactly once, through this function, and its slot
+/// is returned exactly once here.
 fn drain_receipts(shared: &PublisherShared) -> SmallVec<[ReceiptMsg; RECEIPT_BURST]> {
     let receivers = shared.receipts.lock();
     let mut burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = SmallVec::new();
@@ -367,6 +423,10 @@ fn drain_receipts(shared: &PublisherShared) -> SmallVec<[ReceiptMsg; RECEIPT_BUR
                 break;
             }
             if let Ok(message) = receiver.try_recv() {
+                // Relaxed: this is the holder's own gauge accounting under
+                // the publication lock. It is not the load of the store-load
+                // pair argued at `try_enqueue` (that is the post-release
+                // `queue_depth` re-check), so the lock's release orders it.
                 shared.queue_depth.fetch_sub(1, Ordering::Relaxed);
                 // The message left the inbox: its slot is free for the
                 // owner's next frame, which is the whole bound the
@@ -420,6 +480,9 @@ enum ControlWait {
     Shutdown,
     /// Every control sender dropped.
     Closed,
+    /// The bounded control wait expired and the receipt queue was non-empty:
+    /// the backstop drain. No control message was taken.
+    Backstop,
 }
 
 /// The control receiver the actor thread takes at spawn. The receipt
@@ -430,8 +493,10 @@ struct PendingActor {
 }
 
 /// The owner's side of the actor. The put path reads the floor and either runs
-/// the pass inline (`try_inline`) or hands receipts over with one `try_send`;
-/// the remaining methods are cold-path control or observation.
+/// the pass inline (`try_inline`) or offers the receipts: `offer` enqueues
+/// them and the offering worker combines them itself (`combine_receipts`),
+/// waking the actor only for control, stop and failure paths. The remaining
+/// methods are cold-path control or observation.
 pub(in crate::distributed::remote_db) struct PublisherHandle {
     receipts: Vec<mpsc::SyncSender<ReceiptMsg>>,
     control: mpsc::SyncSender<ControlMsg>,
@@ -489,6 +554,8 @@ impl PublisherHandle {
             actor_draining: AtomicBool::new(false),
             #[cfg(test)]
             spin_pause: Mutex::new(None),
+            #[cfg(test)]
+            after_drain: Mutex::new(None),
             #[cfg(test)]
             actor_offers: AtomicU64::new(0),
             #[cfg(test)]
@@ -575,14 +642,54 @@ impl PublisherHandle {
             .map_or(0, |budget| budget.available())
     }
 
-    /// Hands one frame's receipts over without blocking. Runs on the owner
-    /// worker, which holds its `Client` mutex, so a blocking send here could
-    /// deadlock shutdown against `close_live_writer`.
+    /// Hands one frame's receipts over and combines the publication hand-off.
+    /// Runs on the owner worker, which holds its `Client` mutex, so neither
+    /// the enqueue nor the combining pass blocks on publication.
+    ///
+    /// This is the fallback path for a frame whose [`Self::try_inline`] could
+    /// not take the publication lock. The receipts are pushed into the owner's
+    /// inbox (the slot was reserved before the seal, so the enqueue is never
+    /// refused), and then — without waking the actor — the worker runs the
+    /// combining loop ([`Self::combine_receipts`]): it re-takes the lock when
+    /// it is free, drains every queued receipt (this frame's message is in the
+    /// inbox), runs the passes, and repeats while the queue is non-empty. If
+    /// the lock is busy the worker returns: the holder it failed behind
+    /// re-checks `queue_depth` after it releases (the store-load pair argued
+    /// in [`Self::try_enqueue`]) and drains this message, so nothing is
+    /// stranded and the actor is not woken for the receipt path.
+    ///
+    /// A pass that fail-stops maps to [`Offered::Discarded`] (every caller
+    /// outcome is installed as unknown); a deferred or published hand-off maps
+    /// to [`Offered::Accepted`]. [`Offered::Retained`] never occurs for a
+    /// reserved hand-off: it means the permit accounting and the channel
+    /// disagree, and the caller fail-stops its stream.
     pub(in crate::distributed::remote_db) fn offer(
         &self,
+        core: &WriteCore,
         owner: u32,
         receipts: Vec<(u64, DurableBatch)>,
     ) -> Offered {
+        match self.try_enqueue(owner, receipts) {
+            Offered::Accepted => self.combine_receipts(core, owner),
+            offered => offered,
+        }
+    }
+
+    /// Pushes one frame's receipts into the owner's inbox without waking the
+    /// actor. The slot was reserved by [`Self::try_reserve`] before the seal,
+    /// so the enqueue is never refused for a reserved hand-off.
+    ///
+    /// Ordering: the `queue_depth` increment is `SeqCst` and happens before
+    /// this caller's `try_lock` (in [`Self::combine_receipts`]) and before the
+    /// actor's or a worker's post-pass depth re-check. The increment and a
+    /// lock holder's post-release depth load form a store-load pair across two
+    /// threads: the holder that a `try_lock` failed behind loads the depth
+    /// after a `SeqCst` fence once it releases the lock. `SeqCst` on both sides
+    /// is what guarantees the holder observes this increment, so the message
+    /// this enqueue added is drained by that holder and is never stranded.
+    /// `Relaxed` would let the store be reordered after the load on weakly
+    /// ordered cores, stranding the message until the backstop fires.
+    fn try_enqueue(&self, owner: u32, receipts: Vec<(u64, DurableBatch)>) -> Offered {
         if self.stopped() {
             return Offered::Discarded;
         }
@@ -598,7 +705,9 @@ impl PublisherHandle {
             receipts,
             handed: Instant::now(),
         };
-        let depth = self.shared.queue_depth.fetch_add(1, Ordering::Relaxed) + 1;
+        // SeqCst: the store of the store-load pair argued above; the holder's
+        // load is fenced after its unlock.
+        let depth = self.shared.queue_depth.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(counters) = &self.shared.counters {
             counters.record_publication_queue_depth(depth as u64);
         }
@@ -608,21 +717,151 @@ impl PublisherHandle {
                 // waits for the count also waits for the enqueue.
                 #[cfg(test)]
                 self.shared.actor_offers.fetch_add(1, Ordering::Release);
-                // Enqueue, then wake: a token enqueued after the actor's drain
-                // is seen by its next blocking receive.
-                self.wake();
                 Offered::Accepted
             }
             Err(mpsc::TrySendError::Full(message)) => {
+                // Relaxed: accounting only. This decrement pairs with a
+                // refused enqueue, never with a holder's re-check.
                 self.shared.queue_depth.fetch_sub(1, Ordering::Relaxed);
                 #[cfg(test)]
                 self.shared.retained.fetch_add(1, Ordering::Relaxed);
                 Offered::Retained(message.receipts)
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
+                // Relaxed: accounting only, as above.
                 self.shared.queue_depth.fetch_sub(1, Ordering::Relaxed);
                 Offered::Discarded
             }
+        }
+    }
+
+    /// Test primitive: enqueue one frame's receipts and wake the actor, the
+    /// pre-combining hand-off. The combining [`Self::offer`] would drain a
+    /// queued message itself, so a test that needs a message to stay queued
+    /// while the actor parks uses this instead. Production receipt hand-off is
+    /// [`Self::offer`], which does not wake.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn enqueue_and_wake(
+        &self,
+        owner: u32,
+        receipts: Vec<(u64, DurableBatch)>,
+    ) -> Offered {
+        let offered = self.try_enqueue(owner, receipts);
+        if matches!(offered, Offered::Accepted) {
+            self.wake();
+        }
+        offered
+    }
+
+    /// The combining loop. Takes the publication lock when it is free, drains
+    /// every queued receipt (the caller's frame message is in the inbox), runs
+    /// the passes in [`RECEIPT_BURST`] chunks with [`PassRunner::Worker`],
+    /// releases, fences, and repeats while the queue is non-empty.
+    ///
+    /// This is the holder side of the store-load pair argued in
+    /// [`Self::try_enqueue`]: after releasing, the fence orders the unlock
+    /// before the `queue_depth` load, so a message a concurrent enqueuer added
+    /// after this loop's drain is seen and drained here. The loop is bounded:
+    /// each iteration drains the whole queue, so it makes progress, and it
+    /// ends when a drain leaves the queue empty or the lock is busy (whose
+    /// holder re-checks after its release).
+    ///
+    /// Control work the actor owns — a stop, an exit, a failure — is rechecked
+    /// under the lock: no pass runs once one is requested. On those paths the
+    /// actor is woken so it runs its drain-and-stop or services the failure.
+    ///
+    /// Slot accounting: the frame's own message was enqueued, so its slot is
+    /// returned by the drain that consumes it; every drained message's slot is
+    /// returned by [`drain_receipts`]. Each slot is returned exactly once.
+    fn combine_receipts(&self, core: &WriteCore, owner: u32) -> Offered {
+        // A parked actor is a test state that the combining path must not
+        // bypass either: mirror `try_inline`'s refusal so a fallback worker
+        // leaves its message queued (the actor's backstop then drives it to
+        // the park) instead of publishing it itself.
+        #[cfg(test)]
+        {
+            let parked = {
+                let hooks = core.test_hooks.lock();
+                hooks.actor_pause.is_some() || self.shared.paused.load(Ordering::Acquire)
+            };
+            if parked {
+                return Offered::Accepted;
+            }
+        }
+        loop {
+            let Some(mut state) = self.shared.state.try_lock() else {
+                // The lock is busy: another holder is running a pass. That
+                // holder re-checks `queue_depth` after it releases (the
+                // store-load pair in `try_enqueue`), so this frame's queued
+                // message is drained by it. Nothing is stranded; do not wake
+                // the actor for the receipt path.
+                return Offered::Accepted;
+            };
+            // Control work the actor owns is rechecked under the lock: no pass
+            // runs once a stop, an exit, or a failure is requested. Wake the
+            // actor so it runs its drain-and-stop or services the failure.
+            if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire)
+            {
+                drop(state);
+                self.wake();
+                return Offered::Discarded;
+            }
+            // Drain everything the inboxes hold now, in the actor's
+            // round-robin order and slot accounting. The loop is bounded by
+            // the inbox capacity: every iteration removes at least one
+            // message, and one owner's inbox holds at most `RECEIPT_INBOX`.
+            let mut burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = SmallVec::new();
+            loop {
+                let more = drain_receipts(&self.shared);
+                if more.is_empty() {
+                    break;
+                }
+                burst.extend(more);
+            }
+            #[cfg(test)]
+            self.shared.after_drain_pause();
+            // One pass per chunk, as the actor's turn and `try_inline` do. A
+            // failed chunk runs the fail-stop sequence inside
+            // [`run_publication`]: every caller outcome, including the
+            // sequences of the chunks not yet run, is installed as unknown.
+            let mut installed = true;
+            while !burst.is_empty() {
+                let take = burst.len().min(RECEIPT_BURST);
+                let chunk: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = burst.drain(..take).collect();
+                // Evidence ordering: record the pass before it runs. The
+                // pass publishes the chunk's outcomes and notifies their
+                // callers from inside `run_publication`, so an observer of a
+                // published outcome must already see this count.
+                if let Some(counters) = &self.shared.counters {
+                    counters.record_combining_pass();
+                }
+                installed = run_publication(
+                    &self.shared,
+                    core,
+                    &mut state,
+                    chunk,
+                    SmallVec::new(),
+                    PassRunner::Worker(owner),
+                );
+                if !installed {
+                    break;
+                }
+            }
+            drop(state);
+            // Ordering: the fence orders this release before the depth load
+            // below (the store-load pair with a concurrent enqueuer's
+            // `try_enqueue`), so a message enqueued during the passes is seen
+            // and drained here rather than slept on.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.shared.queue_depth() == 0 {
+                return if installed {
+                    Offered::Accepted
+                } else {
+                    Offered::Discarded
+                };
+            }
+            // The queue is non-empty: a message arrived during the passes.
+            // Loop and re-take the lock (bounded: each iteration drains).
         }
     }
 
@@ -643,9 +882,11 @@ impl PublisherHandle {
     /// the same lock on the same inbox state with the own message last. The
     /// actor cannot interleave — it takes this lock for its whole service
     /// turn — so every message already queued is drained here, and a message
-    /// enqueued during the pass is drained by the actor's next turn: its
-    /// enqueue sent the wake, and the recheck below wakes the actor again if
-    /// this pass left the queue non-empty. A frame cannot overtake an earlier
+    /// enqueued during the pass is drained by the post-release re-check below:
+    /// the re-check re-takes the lock and combines, by the same SeqCst
+    /// store-load pair `offer` argues (the enqueuer's increment precedes its
+    /// `try_lock`; this holder's fenced depth load follows its release). A
+    /// frame cannot overtake an earlier
     /// admitted frame that has not reached its receipt: that frame's sequence
     /// is neither in the inbox nor durable, so this pass cannot insert it —
     /// the work heap waits for the receipt exactly as the actor's pass would.
@@ -728,6 +969,8 @@ impl PublisherHandle {
             receipts,
             handed: Instant::now(),
         });
+        #[cfg(test)]
+        self.shared.after_drain_pause();
         // One pass per chunk: a pass pops at most the admitted window, exactly
         // as the actor's turn pops one drain.
         let mut installed = true;
@@ -758,10 +1001,19 @@ impl PublisherHandle {
             counters.record_inline_drained(drained as u64);
         }
         drop(state);
-        // Liveness: a message enqueued during the pass is woken by its own
-        // enqueue; this recheck keeps the guarantee local — the actor cannot
-        // sleep on a queue this pass left non-empty.
-        if self.shared.queue_depth() != 0 {
+        // Liveness re-check (holder side of the store-load pair with an
+        // enqueuer's `try_enqueue`): the fence orders this release before the
+        // depth load, so a message enqueued during the pass is seen here and
+        // combined now instead of waking the actor. The combining result is
+        // this worker's extra work, not its own frame's outcome, so it is
+        // ignored here. On a failed pass the fail-stop already ran, so wake
+        // the actor to service the failure.
+        if installed {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.shared.queue_depth() != 0 {
+                self.combine_receipts(core, owner);
+            }
+        } else if self.shared.queue_depth() != 0 {
             self.wake();
         }
         Ok(if installed {
@@ -995,6 +1247,16 @@ impl PublisherActor {
         // Every way out of this function, panic included, confirms the exit.
         let _exit = ExitGuard(Arc::clone(&self.shared));
         loop {
+            // Ordering: this fence orders the previous turn's lock release
+            // (the `state` guard dropping at the end of the loop body) before
+            // this turn's `queue_depth` load below. With the enqueuer's SeqCst
+            // depth increment (`PublisherHandle::try_enqueue`) this is the
+            // holder side of the store-load pair that guarantees a queued
+            // message is never slept on: an enqueuer whose `try_lock` failed
+            // knows the holder it failed behind re-checks the depth here after
+            // releasing, and drains. SeqCst on both sides is what makes the
+            // pair hold on weakly ordered cores (see `try_enqueue`).
+            std::sync::atomic::fence(Ordering::SeqCst);
             if self.shared.shut.load(Ordering::Acquire) {
                 // A stop that reached the flag: drain what is left, then exit.
                 let mut state = self.shared.state.lock();
@@ -1013,6 +1275,9 @@ impl PublisherActor {
                     ControlWait::Shutdown => continue,
                     // Every control sender dropped: the owner is gone.
                     ControlWait::Closed => break,
+                    // The bounded wait expired on a non-empty queue: the
+                    // backstop. Fall through and drain it below.
+                    ControlWait::Backstop => {}
                 }
             }
             #[cfg(test)]
@@ -1120,6 +1385,8 @@ impl PublisherActor {
                 continue;
             }
             let burst = drain_receipts(&self.shared);
+            #[cfg(test)]
+            self.shared.after_drain_pause();
             if (!burst.is_empty() || !aborts.is_empty())
                 && let Some(core) = self.core.upgrade()
             {
@@ -1137,10 +1404,10 @@ impl PublisherActor {
         self.shared.floor.fail();
     }
 
-    /// Waits for one control message: a bounded spin, then the blocking
-    /// receive exactly as before. The spin skips the park-to-wake latency (see
-    /// [`PUBLICATION_ACTOR_SPIN_BUDGET`]) and consumes nothing but a message,
-    /// so it is cancellation safe.
+    /// Waits for one control message: a bounded spin, then the bounded
+    /// blocking receive ([`Self::block_control`]). The spin skips the
+    /// park-to-wake latency (see [`PUBLICATION_ACTOR_SPIN_BUDGET`]) and
+    /// consumes nothing but a message, so it is cancellation safe.
     fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
         #[cfg(test)]
         self.spin_pause();
@@ -1173,15 +1440,43 @@ impl PublisherActor {
         }
     }
 
-    /// The pre-spin behaviour: block until a message arrives or every sender
-    /// drops. Counted as a park fallback because the spin found nothing.
+    /// The pre-park wait: a bounded receive, not an unbounded block. The spin
+    /// found nothing, so the actor parks; the timeout is the backstop bound.
+    /// After each timeout the actor re-checks the receipt queue and returns
+    /// [`ControlWait::Backstop`] for a non-empty queue, so a message whose
+    /// lock holder exited without the post-release re-check (a stop or fail
+    /// path) is still published within one timeout. Counted as a park fallback
+    /// because the spin found nothing; a backstop drain is counted separately
+    /// when it fires.
     fn block_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
         if let Some(counters) = &self.shared.counters {
             counters.record_actor_park();
         }
-        match control.recv() {
-            Ok(message) => ControlWait::Message(message),
-            Err(_) => ControlWait::Closed,
+        loop {
+            // The owner sets this before it wakes the actor, so a stop never
+            // waits out the backstop timeout.
+            if self.shared.shut.load(Ordering::Acquire) {
+                return ControlWait::Shutdown;
+            }
+            match control.recv_timeout(PUBLICATION_ACTOR_BACKSTOP) {
+                Ok(message) => return ControlWait::Message(message),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return ControlWait::Closed,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Backstop: the bounded wait expired with no control
+                    // message. A non-empty receipt queue means a holder left a
+                    // message behind without the post-release re-check, so the
+                    // actor drains it now. The timeout is far longer than any
+                    // store visibility delay, so the plain depth load observes
+                    // a queued increment.
+                    if self.shared.queue_depth() != 0 {
+                        if let Some(counters) = &self.shared.counters {
+                            counters.record_backstop_drain();
+                        }
+                        return ControlWait::Backstop;
+                    }
+                    // The queue is still empty: keep waiting.
+                }
+            }
         }
     }
 
@@ -1995,7 +2290,7 @@ impl WriteCore {
         }
         match self.publisher.try_inline(self, owner, receipts) {
             Ok(offered) => offered,
-            Err(receipts) => self.publisher.offer(owner, receipts),
+            Err(receipts) => self.publisher.offer(self, owner, receipts),
         }
     }
 
