@@ -982,6 +982,10 @@ pub(super) struct LeasedWriter {
     /// The last failure of this client came from a resume that refused or
     /// failed, so the worker names that stage instead of the operation's own.
     resume_failed: bool,
+    /// Set by the read-only resume probe when its entry lease check refused, so
+    /// the step log can name the bound that applied. Cleared at the start of
+    /// every probe step. Read by the step log; it changes no decision.
+    probe_bound_lease: bool,
     /// The transient break that triggered the resume now running or last
     /// failed, recorded before the resume runs so a resume failure can name
     /// the break it was healing. The worker's one thread owns this record; a
