@@ -1370,6 +1370,86 @@ pub(super) mod live_fencing {
         }
     }
 
+    /// A stream request that waits behind an exclusive control logs one slow
+    /// line naming the control that gated the FIFO while it waited: the
+    /// head-of-line blocker is the evidence a stalled owner FIFO is measured
+    /// with. The fence is held with the existing before-fence hook, and the
+    /// line is observed through the test log sink.
+    #[test]
+    fn a_slow_stream_request_names_its_head_of_line_blocker() {
+        let temp = tempdir::TempDir::new("control-slow-blocker").unwrap();
+        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        // Every request is slow at this threshold: the test observes the line,
+        // not the production threshold.
+        node.control.set_slow_request_threshold_ms_for_test(0);
+        let (lines, captured) = mpsc::sync_channel(16);
+        node.control
+            .set_control_log_sink_for_test(Some(Arc::new(move |line: &str| {
+                // A full channel means the test stopped reading: drop the line.
+                let _ = lines.try_send(line.to_owned());
+            })));
+        // Hold the exclusive fence inside its handler.
+        let (entered, parked) = mpsc::sync_channel(1);
+        let (release, resumed) = mpsc::sync_channel(1);
+        *node.control_context.before_fence.lock() = Some(Box::new(move || {
+            // Runs on an owner control thread, which must not panic: a test
+            // that failed early dropped its ends, and that means "do not park".
+            if entered.send(()).is_ok() {
+                let _ = resumed.recv_timeout(PROGRESS_CAP);
+            }
+        }));
+        let (completed, completions) = mpsc::sync_channel(4);
+        assert!(command(&node, 1, Request::Fence { epoch: 2 }, 1, &completed).is_ok());
+        parked.recv_timeout(PROGRESS_CAP).unwrap();
+        // The stream request queues behind the held fence. It is served after
+        // the fence, so it names the epoch the fence installed.
+        assert!(
+            command(
+                &node,
+                2,
+                Request::CheckpointPosition {
+                    authority_epoch: 2,
+                    epoch: 2,
+                    through: 0,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        // The stream request may not be served while the fence holds the
+        // owner: no completion at all may arrive before the fence returns.
+        // This is a negative check, so a slow machine only makes it certain.
+        assert!(
+            matches!(
+                completions.recv_timeout(Duration::from_millis(500)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "the stream request completed while the fence held the owner"
+        );
+        release.send(()).unwrap();
+        receive(&completions, 1).response.unwrap();
+        receive(&completions, 2).response.unwrap();
+        // The report runs inside `complete`, before the reply is delivered, so
+        // both lines are captured once the two completions arrived.
+        let lines = captured.try_iter().collect::<Vec<_>>();
+        let slow = lines
+            .iter()
+            .find(|line| line.contains("request=checkpoint_position"))
+            .unwrap_or_else(|| panic!("no slow line for the stream request: {lines:?}"));
+        assert!(
+            slow.contains("blocker=fence"),
+            "the slow line must name the blocking control: {slow}"
+        );
+        assert!(
+            slow.contains("queue_wait_ms=")
+                && slow.contains("handle_ms=")
+                && slow.contains("fifo_depth="),
+            "the slow line must carry the wait, the handling and the depth: {slow}"
+        );
+        shutdown(&node, 2);
+    }
+
     /// The other direction of the same exclusion: a serving retirement must
     /// not start while an export is installing bindings, because the export
     /// could republish a victim the retirement is about to tombstone.
