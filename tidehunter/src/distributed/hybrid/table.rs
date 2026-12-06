@@ -117,6 +117,27 @@ fn nanos_since(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// A stable 64-bit FNV-1a hash of `(keyspace, reduced key)`, the identity the
+/// in-flight key filter is published and probed by. The writer hashes each
+/// member's reduced key before the fence goes odd; a reader hashes the key it
+/// is about to resolve. FNV-1a is deterministic and cheap, and a collision is
+/// harmless here: it only makes a non-member reader take the existing
+/// wait-and-park path, never skip a true member, because the set is built from
+/// the members' own hashes so every member is present. Never `RandomState`:
+/// the two sides must agree across threads and runs.
+fn filter_hash(keyspace: KeySpace, reduced: &[u8]) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    // Seed with the keyspace id so the same reduced bytes under two keyspaces
+    // hash differently, then fold in the reduced key bytes.
+    let mut hash = (FNV_OFFSET_BASIS ^ u64::from(keyspace.0)).wrapping_mul(FNV_PRIME);
+    for &byte in reduced {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 /// One-shot test pause inside a published batch's member loop: the member
 /// index, the entered signal and the resume channel.
 #[cfg(test)]
@@ -239,6 +260,17 @@ pub(crate) struct TableInner {
     /// gate, so no path can form a cycle. A row lock is never held while
     /// taking the gate.
     insert_gate: RwLock<()>,
+    /// Key filter for the native-mode batch fence: the odd fence value one
+    /// `insert_published` member loop is about to take, and the sorted,
+    /// deduplicated FNV-1a hashes of `(keyspace, reduced key)` for that
+    /// batch's members. Published before the fence goes odd, so a live read
+    /// that samples the odd fence can skip the insert gate when its own key
+    /// is not a member (see `resolve_outside_inflight_batch`). The `Vec`
+    /// buffer is reused across batches (`clear` + `extend`), so a warm table
+    /// allocates nothing per batch. Lock order: taken briefly by the writer
+    /// before the fence goes odd and by a reader for the tag/membership
+    /// check; never held across a resolve or the insert gate.
+    inflight_keys: RwLock<(u64, Vec<u64>)>,
     /// The live NVMe-oF counters of the owning database, attached once the
     /// write core exists. Evidence only: an unattached table (unit tests, a
     /// refused producer) counts nothing.
@@ -270,6 +302,12 @@ pub(crate) struct TableInner {
     /// See [`HybridTable::pause_after_member`].
     #[cfg(test)]
     insert_member_pause: Mutex<Option<InsertMemberPause>>,
+    /// Test hook run after the key filter's resolve and before its
+    /// post-resolve fence check, to force an interleaving where a later
+    /// batch starts during the resolve. See
+    /// [`HybridTable::set_after_filter_resolve`].
+    #[cfg(test)]
+    after_filter_resolve: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl HybridTable {
@@ -414,6 +452,7 @@ impl HybridTable {
             visibility,
             insert_fence: AtomicU64::new(0),
             insert_gate: RwLock::new(()),
+            inflight_keys: RwLock::new((0, Vec::new())),
             publication_counters: OnceLock::new(),
             health,
             streams: OnceLock::new(),
@@ -428,6 +467,8 @@ impl HybridTable {
             naive_pin: AtomicBool::new(false),
             #[cfg(test)]
             insert_member_pause: Mutex::new(None),
+            #[cfg(test)]
+            after_filter_resolve: Mutex::new(None),
         });
         inner.seed_cell_bytes(&stored_cell_bytes);
         // The threads hold only a `Weak`; dropping the handles detaches them and
@@ -709,6 +750,17 @@ impl TableInner {
             // means no member loop is in progress at this instant.
             let before = self.insert_fence.load(Ordering::Acquire);
             if (before & 1) != 0 {
+                // The batch fence is odd: a member loop is in progress. Try
+                // the key filter first: if this read's key is not a member of
+                // the in-progress batch, the member loop cannot touch this
+                // key's rows, so the read resolves past the batch without
+                // waiting on the insert gate (see
+                // `resolve_outside_inflight_batch` for the correctness
+                // argument). A filter that does not apply falls through to
+                // the existing spin, bracketed resolve and gate below.
+                if let Some(resolved) = self.resolve_outside_inflight_batch(before, ks, key, cut)? {
+                    return Ok(Some(resolved));
+                }
                 self.count_fence_reresolve();
                 break;
             }
@@ -838,6 +890,121 @@ impl TableInner {
         }
     }
 
+    /// Resolves a live read past an in-progress batch whose published member
+    /// key set does not contain the read's key. Returns the key's
+    /// `Option<ResolvedValue>` answer inside `Ok` when the key-filtered fast
+    /// path applied and its post-resolve fence check accepted the result.
+    /// Returns `Ok(None)` when the filter does not apply (stale tag, member
+    /// hash present, or the fence moved during the resolve), and the caller
+    /// must fall through to the existing spin, bracketed resolve and gate
+    /// path. A resolve of an absent key is also `Ok(None)`, and the
+    /// fall-through re-resolves it to the same miss.
+    ///
+    /// Correctness: a batch's partial state is invisible to a reader whose
+    /// `(keyspace, reduced key)` is not a member of that batch, because the
+    /// index rows are row-locked and the member loop changes only member
+    /// rows, so this key's row is untouched while the batch is in flight.
+    /// The read does not take the insert gate and so never waits for the
+    /// member loop to complete; it can still contend briefly on the sharded
+    /// index-row lock while a member insert holds it, exactly as any
+    /// concurrent read would, but that hold is bounded by one member, not
+    /// the whole loop.
+    /// The set is published tagged with the odd fence value *before* the
+    /// fence goes odd, so a reader that samples that odd fence always finds
+    /// the set tagged with it. A hash match (a true member, or a collision)
+    /// conservatively takes the existing path. The post-resolve fence check
+    /// rules out a later batch starting during the resolve: the result is
+    /// accepted only if the fence is still the sampled odd value, which
+    /// proves no batch completed or started between the sample and the
+    /// check. The visibility contract does not change: a reader never
+    /// returns a partially inserted batch member, and members wait exactly
+    /// as they did before the filter existed.
+    fn resolve_outside_inflight_batch(
+        &self,
+        fence: u64,
+        ks: KeySpace,
+        key: &[u8],
+        cut: BatchVersion,
+    ) -> Result<Option<ResolvedValue>, LocalDbError> {
+        let context = self.contexts.ks_context(ks);
+        // Reduce once: the same reduced bytes feed the filter hash and the
+        // lookup, so a hashing keyspace pays its digest a single time.
+        let reduced = context.ks_config.reduce_key(key);
+        let hash = filter_hash(ks, reduced.as_ref());
+        {
+            let inflight = self.inflight_keys.read();
+            // A stale tag means this set belongs to a different batch than
+            // the one the fence named. A present hash means this key is a
+            // member of the in-progress batch (or a collision). Either way
+            // the reader waits exactly as it did before the filter existed.
+            if inflight.0 != fence || inflight.1.binary_search(&hash).is_ok() {
+                return Ok(None);
+            }
+        }
+        // The read lock is dropped before the resolve: the resolve does index
+        // work and must not run under the filter lock.
+        let resolved = self.resolve_reduced(context, reduced.as_ref(), cut)?;
+        #[cfg(test)]
+        self.run_after_filter_resolve();
+        // Acquire pairs with the actor's Release: the fence is still `fence`
+        // only if no batch completed or started during the resolve, so this
+        // result is one whole-batch state for this key. A moved fence means a
+        // later batch may have begun inserting this key: discard the result
+        // and fall through to the gated path.
+        if self.insert_fence.load(Ordering::Acquire) != fence {
+            return Ok(None);
+        }
+        self.count_key_filter_skip();
+        Ok(resolved)
+    }
+
+    fn count_key_filter_skip(&self) {
+        if let Some(counters) = self.publication_counters.get() {
+            counters.record_native_insert_key_filter_skip();
+        }
+    }
+
+    /// Test hook: install a closure run after the key filter's resolve and
+    /// before its post-resolve fence check, to force an interleaving where a
+    /// later batch starts during the resolve.
+    #[cfg(test)]
+    pub(crate) fn set_after_filter_resolve(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        *self.after_filter_resolve.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    fn run_after_filter_resolve(&self) {
+        if let Some(hook) = &*self.after_filter_resolve.lock() {
+            hook();
+        }
+    }
+
+    /// Test-only: replace the in-flight key set's hashes while keeping the
+    /// published fence tag, to exercise the collision path (a reader whose
+    /// hash is present but whose key is not a real member behaves like a
+    /// member). The caller obtains the reader's hash from
+    /// [`Self::filter_hash_for_test`].
+    #[cfg(test)]
+    pub(crate) fn inject_inflight_hashes_for_test(&self, hashes: &[u64]) {
+        let mut inflight = self.inflight_keys.write();
+        // Keep the tag: the injection simulates a collision inside the set
+        // the current odd fence names.
+        inflight.1.clear();
+        inflight.1.extend_from_slice(hashes);
+        inflight.1.sort_unstable();
+    }
+
+    /// Test-only: the filter hash [`Self::resolve_outside_inflight_batch`]
+    /// computes for `key`, so a test can inject a set carrying the reader's
+    /// exact hash (the collision path) without duplicating the reduce and
+    /// hash logic.
+    #[cfg(test)]
+    pub(crate) fn filter_hash_for_test(&self, ks: KeySpace, key: &[u8]) -> u64 {
+        let context = self.contexts.ks_context(ks);
+        let reduced = context.ks_config.reduce_key(key);
+        filter_hash(ks, reduced.as_ref())
+    }
+
     /// The index lookup behind [`Self::get_value`], without the live fence.
     fn resolve_value(
         &self,
@@ -847,9 +1014,21 @@ impl TableInner {
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
         let context = self.contexts.ks_context(ks);
         let reduced = context.ks_config.reduce_key(key);
+        self.resolve_reduced(context, reduced.as_ref(), cut)
+    }
+
+    /// The index lookup for an already-reduced key. Split out of
+    /// [`Self::resolve_value`] so the key-filtered live path reduces once and
+    /// reuses the reduced slice for both the filter hash and the lookup.
+    fn resolve_reduced(
+        &self,
+        context: &KsContext,
+        reduced: &[u8],
+        cut: BatchVersion,
+    ) -> Result<Option<ResolvedValue>, LocalDbError> {
         match self
             .table
-            .get_checkpoint(context, reduced.as_ref(), cut, self.loader.as_ref())?
+            .get_checkpoint(context, reduced, cut, self.loader.as_ref())?
         {
             GetResult::WalPosition(position) => Ok(position
                 .is_valid()
@@ -1479,8 +1658,19 @@ impl TableInner {
         // a reader that samples the fence around its resolution either sees the
         // pre-batch state (an unchanged even value) or resolves again.
         let _gate = self.insert_gate.write();
-        let before = self.insert_fence.fetch_add(1, Ordering::AcqRel);
+        // The fence is stable while the write gate is held: only this
+        // function's member loops move it, and the gate serializes them.
+        // `fence` is the odd value this batch's member loop is about to take.
+        let before = self.insert_fence.load(Ordering::Acquire);
         debug_assert_eq!(before & 1, 0, "one native batch insert at a time");
+        let fence = before + 1;
+        // Publish the member key set before the fence goes odd, so a live
+        // reader that samples the odd fence always finds the set tagged with
+        // it and can skip the gate for a key this batch does not touch (see
+        // `resolve_outside_inflight_batch`).
+        self.publish_inflight_keys(mutations, fence);
+        let raced = self.insert_fence.fetch_add(1, Ordering::AcqRel);
+        debug_assert_eq!(raced, before, "the write gate serializes the fence");
         // One clock pair per batch, never per member: the hold is the member
         // loop the live readers wait for, and it is off the read fast path.
         let hold_started = std::time::Instant::now();
@@ -1495,6 +1685,35 @@ impl TableInner {
             counters.record_native_insert_hold(nanos_since(hold_started));
         }
         result
+    }
+
+    /// Publishes the member key filter set for the batch that is about to
+    /// take the odd fence value `fence`: the sorted, deduplicated FNV-1a
+    /// hashes of `(keyspace, reduced key)` for every member. Called by
+    /// [`Self::insert_published`] under the write gate and before the fence
+    /// goes odd, so a live reader that samples the odd fence always finds the
+    /// set tagged with it. The `Vec` buffer is reused across batches
+    /// (`clear` + `reserve` + `extend`), so a warm table allocates nothing
+    /// per batch. The reduced key is the same reduction [`Self::resolve_value`]
+    /// looks up, so a member and a read of its key hash identically.
+    fn publish_inflight_keys(&self, mutations: &[PublishedMutation<'_>], fence: u64) {
+        let mut inflight = self.inflight_keys.write();
+        inflight.0 = fence;
+        let keys = &mut inflight.1;
+        // Reuse the buffer: `clear` keeps the capacity grown by earlier
+        // batches, and `reserve` only grows it geometrically if a later batch
+        // is wider than any before.
+        keys.clear();
+        keys.reserve(mutations.len());
+        for mutation in mutations {
+            let context = self.contexts.ks_context(mutation.keyspace);
+            let reduced = context.ks_config.reduce_key(mutation.key);
+            keys.push(filter_hash(mutation.keyspace, reduced.as_ref()));
+        }
+        // Sorted so a reader can binary-search the set; dedup keeps a key
+        // written twice by one batch to a single entry.
+        keys.sort_unstable();
+        keys.dedup();
     }
 
     /// The member loop of [`Self::insert_published`], under the caller's fence.

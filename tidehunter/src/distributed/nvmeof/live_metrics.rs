@@ -395,6 +395,9 @@ counter_fields!(
     /// and the parks measured. A failed fast path is the only park.
     native_insert_park_ns,
     native_insert_park_samples,
+    /// Native visibility: live reads that resolved past an in-progress batch
+    /// insert through the key filter instead of waiting on the insert gate.
+    native_insert_key_filter_skips,
     /// Native visibility: acknowledged writes that skipped the published-floor
     /// wait (the slot outcome is the acknowledgement).
     native_ack_waits_avoided;
@@ -941,6 +944,14 @@ impl LiveNvmeCounters {
         self.native_insert_park_samples.load(Ordering::Relaxed)
     }
 
+    /// Test observation: live reads that resolved past an in-progress batch
+    /// insert through the key filter instead of waiting on the insert gate.
+    /// Relaxed; nothing orders against it.
+    #[cfg(test)]
+    pub(crate) fn native_insert_key_filter_skip_count(&self) -> u64 {
+        self.native_insert_key_filter_skips.load(Ordering::Relaxed)
+    }
+
     /// One live resolution that re-resolved or parked on the insert gate
     /// because a native-visibility batch insert overlapped it.
     pub(crate) fn record_native_fence_reresolve(&self) {
@@ -971,6 +982,14 @@ impl LiveNvmeCounters {
         // Relaxed: evidence only, not a visibility barrier.
         self.native_insert_park_ns
             .fetch_add(waited_ns, Ordering::Relaxed);
+    }
+
+    /// One live read that resolved past an in-progress native-visibility batch
+    /// insert through the key filter instead of waiting on the insert gate.
+    pub(crate) fn record_native_insert_key_filter_skip(&self) {
+        // Relaxed: evidence only, not a visibility barrier.
+        self.native_insert_key_filter_skips
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// One acknowledged write whose acknowledgement needed no published-floor

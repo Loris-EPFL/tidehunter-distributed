@@ -1260,6 +1260,9 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "native_insert_hold_samples",
     "native_insert_park_ns",
     "native_insert_park_samples",
+    // Live reads that resolved past an in-progress batch through the key
+    // filter instead of parking on the insert gate.
+    "native_insert_key_filter_skips",
     "native_ack_waits_avoided",
     // Always-on lock evidence (lock_metrics.rs): acquisitions, contended
     // acquisitions, their blocking wait and the sampled hold of every
