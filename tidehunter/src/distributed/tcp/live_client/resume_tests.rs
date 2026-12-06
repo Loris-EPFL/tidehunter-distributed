@@ -3684,3 +3684,181 @@ fn a_probe_first_session_keeps_certificate_revalidation() {
     );
     let _ = status_client;
 }
+
+/// A slow but alive owner answers the adoption probe later than the
+/// coordinator lease's remaining window. The read-only probe is capped by the
+/// episode ceiling, not the lease, so the resume waits out the owner instead of
+/// dying at the lease deadline: the lease really lapses while the probe is
+/// parked, it is renewed before the state-changing steps run, and the rewritten
+/// frame is byte-identical.
+#[test]
+fn a_slow_owner_probe_past_the_lease_window_heals() {
+    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+    use crate::distributed::test_bounds::PROGRESS_CAP;
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    // Four frames are submitted, released and adopted by the owner.
+    for sequence in 0..4 {
+        submit(&mut client, &fixture, sequence);
+    }
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the first four frames complete");
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the released prefix");
+    // Two more frames are written and released but the owner never adopts them.
+    for sequence in 4..6 {
+        submit(&mut client, &fixture, sequence);
+    }
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the two later frames complete");
+    let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
+    let clean = owned_bytes(&client, start, cursor);
+    // Tear the retained tail so the owner can prove only the prefix below it and
+    // the resume owes a rewrite.
+    tear_retained_tail(&client, cursor);
+    // A short lease: it lapses while the probe is parked at the owner.
+    let validity = Arc::new(LeaseValidity::fresh_for_test());
+    validity.renew_for_test(Duration::from_millis(1_500));
+    client.set_lease_validity(Arc::clone(&validity));
+    // The owner's adoption reply is parked until the test releases it.
+    let (owner_entered, owner_entered_rx) = mpsc::sync_channel::<u8>(8);
+    let (owner_release, owner_release_rx) = mpsc::channel::<()>();
+    let owner_release_rx = Arc::new(Mutex::new(owner_release_rx));
+    let pause = Arc::new(move |kind: u8| {
+        let _ = owner_entered.try_send(kind);
+        if let Ok(release) = owner_release_rx.lock() {
+            let _ = release.recv();
+        }
+    });
+    fixture.node.set_adopt_pause_for_test(Some(pause));
+
+    // The resume runs on this thread inside the submission. The helper waits
+    // until the lease has really lapsed under the parked probe, renews it so the
+    // state-changing steps pass, and then lets the owner answer.
+    std::thread::scope(|scope| {
+        let helper = scope.spawn(move || {
+            owner_entered_rx
+                .recv_timeout(PROGRESS_CAP)
+                .expect("the probe parks at the owner");
+            let lapse_deadline = Instant::now() + PROGRESS_CAP;
+            while validity.admitted_until() > Instant::now() {
+                assert!(
+                    Instant::now() < lapse_deadline,
+                    "the lease never lapsed under the parked probe"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            validity.renew_for_test(Duration::from_secs(30));
+            // Dropping the sender releases the parked owner so the probe is
+            // answered; the renewal above already made the lease valid again.
+            drop(owner_release);
+        });
+        client.leased_test_fail_submit(libc::ENODEV);
+        submit(&mut client, &fixture, 6);
+        client
+            .drain_leased_flights(&mut released, None)
+            .expect("the resumed submission completes");
+        helper.join().expect("the helper thread panicked");
+    });
+    client
+        .settle_leased_extent(&mut released, None)
+        .expect("the owner adopts the recovered suffix");
+    let counts = counters(&fixture);
+    assert!(
+        counts.resume_frames > 0,
+        "the resume rewrote the unadopted suffix, saw {} frames",
+        counts.resume_frames
+    );
+    assert_eq!(
+        owned_bytes(&client, start, cursor),
+        clean,
+        "the rewrite is byte-identical at identical offsets"
+    );
+    for (sequence, (_, receipts)) in released.iter().enumerate() {
+        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
+    }
+}
+
+/// A dead owner never answers the adoption probe. The probe is capped by the
+/// episode ceiling, not healed: the episode fails at the ceiling and no frame
+/// is rewritten, so a dead owner still fail-stops instead of living forever.
+/// The lease check stays on the state-changing steps, so a lease that lapsed
+/// under a parked probe also refuses the next write; that refusal is the
+/// existing `lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix`
+/// guarantee, reached here without a rewrite ever being submitted.
+#[test]
+fn a_dead_owner_probe_fails_at_the_ceiling() {
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    let mut released = Vec::new();
+    // One frame establishes the open extent the resume will probe.
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    // The owner's live-extent control parks and is never released during the
+    // test: a dead owner. The sender is dropped after the assertions so the
+    // parked handler unblocks before the fixture tears down.
+    let (owner_release, owner_release_rx) = mpsc::channel::<()>();
+    let owner_release_rx = Arc::new(Mutex::new(owner_release_rx));
+    let pause = Arc::new(move |_kind: u8| {
+        if let Ok(release) = owner_release_rx.lock() {
+            let _ = release.recv();
+        }
+    });
+    fixture.node.set_adopt_pause_for_test(Some(pause));
+    // A short ceiling: the unanswered probe fails at the episode bound, so the
+    // test does not wait out the writer's full I/O deadline.
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 1_000;
+    client.leased_test_fail_submit(libc::ENODEV);
+    let error = match client.submit_leased_group(
+        1,
+        vec![fixture.batch(1)],
+        &WriteTimeline::default(),
+        2,
+        true,
+        false,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("a dead owner never heals the resume"),
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("original break:") && text.contains("request=submit_frame"),
+        "the record must name the break and the interrupted request: {text}"
+    );
+    assert!(
+        text.contains("resume:"),
+        "the record must keep the resume's own error: {text}"
+    );
+    let counts = counters(&fixture);
+    assert_eq!(
+        counts.resume_rewrites, 0,
+        "a dead owner's probe fails before any rewrite episode"
+    );
+    assert_eq!(
+        counts.resume_frames, 0,
+        "a dead owner's probe fails before any frame is rewritten, saw {}",
+        counts.resume_frames
+    );
+    assert!(
+        counts.resume_attempts >= 1,
+        "the resume ran against the dead owner"
+    );
+    drop(owner_release);
+}
