@@ -341,7 +341,9 @@ fn sparse_view_excludes_exactly_unpublished_and_floor_passes_resolved() {
 /// and the caller's park is charged to the floor counters. The write path waits
 /// for its own slot outcome before it asks the floor, so holding *this* write's
 /// handoff would block it in `sequencer.wait`, never at the floor: the park is
-/// exercised by a later, independent write behind a held lower sequence.
+/// exercised by a later, independent write behind a held lower sequence. That
+/// later write is held behind the parked actor, so its receipt is handed over
+/// and the actor's pass — not an inline pass — publishes it beyond the hole.
 #[test]
 fn publication_actor_evidence_is_recorded_on_the_publishing_pass() {
     use crate::distributed::codec::Mutation;
@@ -363,6 +365,12 @@ fn publication_actor_evidence_is_recorded_on_the_publishing_pass() {
     let (paused, publishing) = mpsc::sync_channel(1);
     let (resume, resuming) = mpsc::sync_channel(1);
     core.test_hooks.lock().before_publish = Some((paused, resuming));
+    // Park the actor under the publication lock: the later frame's inline
+    // attempt falls back and its receipt is queued, so the actor's pass — not
+    // an inline pass — publishes it and records the actor evidence.
+    let (actor_entering, actor_parked) = mpsc::sync_channel(1);
+    let (actor_resuming, actor_paused) = mpsc::sync_channel(1);
+    core.test_hooks.lock().actor_pause = Some((actor_entering, actor_paused));
     // A plain item, not a closure: both threads move it.
     fn put_one(key: u32) -> Mutation {
         Mutation::Put {
@@ -384,8 +392,15 @@ fn publication_actor_evidence_is_recorded_on_the_publishing_pass() {
         let operation = fixture.operation(1, 32);
         std::thread::spawn(move || core.write(operation, vec![put_one(32)], None))
     };
-    // The later batch is published (its own outcome is installed) but the hole
-    // holds the watermark, so its caller parks on a floor shard.
+    // The later frame falls back behind the parked actor: its receipt is
+    // queued and the actor holds it under the lock.
+    actor_parked
+        .recv_timeout(WAIT)
+        .expect("the actor parked under its lock");
+    actor_resuming.send(()).expect("the actor resumes");
+    // The actor publishes the later batch beyond the hole: its own outcome is
+    // installed but the hole holds the watermark, so its caller parks on a
+    // floor shard.
     wait_for("the later caller parked on the held floor", || {
         core.floor.parked_waiters() >= 1
     });

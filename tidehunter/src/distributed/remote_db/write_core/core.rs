@@ -289,9 +289,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// publication guard: an already queued receipt then stays queued while a
     /// worker is paused between its two inline checks. Taken once.
     pub before_drain: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-    /// Parks an owner worker between the first `queue_depth` check and the
-    /// publication `try_lock`, so a test can enqueue a receipt in that window.
-    /// Taken once.
+    /// Parks an owner worker before its publication `try_lock`, so a test can
+    /// enqueue a receipt in that window. Taken once.
     pub before_inline_lock: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_release: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub fail_publication: Option<u64>,
