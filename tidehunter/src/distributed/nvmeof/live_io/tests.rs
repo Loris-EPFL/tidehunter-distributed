@@ -1501,8 +1501,8 @@ fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
 }
 
 /// nvmet buffered namespaces can fail a partially cached read with `EIO`
-/// (see `READ_EIO_RETRIES`): one failed CQE is resubmitted and the read
-/// returns the stored bytes.
+/// (see `READ_RETRY_PAGE`): the operation re-reads its range one page per
+/// command and returns the stored bytes.
 #[test]
 fn read_eio_is_resubmitted_and_returns_the_data() {
     let (_dir, mut io) = fixture();
@@ -1548,8 +1548,8 @@ fn persistent_read_eio_fails_after_the_bound() {
     let stats = io.stats();
     assert_eq!(
         (stats.read_eio_retries, stats.read_eio_exhausted),
-        (u64::from(READ_EIO_RETRIES), 1),
-        "every retry used, one exhausted read"
+        (1, 1),
+        "one re-read started, and its failed page ended it"
     );
     assert_eq!(io.credit(), io.capacity(), "credit returns after failure");
     assert_eq!(
@@ -1575,4 +1575,48 @@ fn write_eio_is_not_resubmitted() {
         (0, 1),
         "the write failed once and was not retried"
     );
+}
+
+/// A re-read spanning several pages issues one command per page, in order,
+/// into the same buffer, and returns the whole range.
+#[test]
+fn a_multi_page_read_eio_is_re_read_page_by_page() {
+    let (_dir, mut io) = fixture();
+    let mut expected = write_pattern(&mut io, 0, 37);
+    expected.extend(write_pattern(&mut io, 4096, 41));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.override_completion_result(12, -libc::EIO);
+    io.submit_reads(12, &[(0, 8192)], deadline).unwrap();
+    let done = completion(&mut io);
+    let Ok(LiveIoResult::Reads(records)) = done.result else {
+        panic!("a paged re-read must succeed: {:?}", done.result);
+    };
+    assert_eq!(records[0].as_ref(), &expected[..], "both pages in order");
+    let stats = io.stats();
+    assert_eq!(
+        (
+            stats.read_eio_retries,
+            stats.read_eio_exhausted,
+            stats.errors
+        ),
+        (1, 0, 0),
+        "one re-read, no failed page, no terminal error"
+    );
+}
+
+/// The one-page commands of a re-read never cross a page boundary.
+#[test]
+fn re_read_pages_stop_at_page_boundaries() {
+    let retry = ReadRetry {
+        target: FileTarget {
+            file: 0,
+            fixed_file: false,
+        },
+        offset: 4096 + 512,
+        len: 9000,
+        paged: Some(0),
+    };
+    assert_eq!(retry.next_page(0), (0, 3584), "first page ends at 8192");
+    assert_eq!(retry.next_page(3584), (3584, 4096), "a whole middle page");
+    assert_eq!(retry.next_page(7680), (7680, 1320), "the tail of the range");
 }
