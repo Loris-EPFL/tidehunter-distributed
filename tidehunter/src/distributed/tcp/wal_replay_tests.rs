@@ -236,36 +236,6 @@ impl PageSource {
     }
 }
 
-/// One barrier control through the owner's control queue: the read-only
-/// `Stats` request, which still joins the owner-wide flush barrier. `Status`
-/// was the vehicle of the queue tests before it stopped joining that barrier;
-/// `Stats` keeps the mechanism under test unchanged and leaves no owner state
-/// behind.
-fn barrier_control(node: &StorageNode, id: u64) -> Result<Response, TcpError> {
-    let (completed, received) = std::sync::mpsc::sync_channel(1);
-    let admitted = node.control.try_submit(control::ControlWork {
-        id,
-        session: 0,
-        request: Request::Stats,
-        limits: TcpLimits::default(),
-        measured: false,
-        queued: None,
-        submitted: None,
-        charge: 1,
-        completed,
-        progress: None,
-    });
-    assert!(
-        matches!(admitted, control::Submit::Accepted),
-        "control queue rejected fence {id}"
-    );
-    let completion = received
-        .recv_timeout(Duration::from_secs(60))
-        .expect("the barrier control answered");
-    assert_eq!(completion.id, id);
-    completion.response
-}
-
 /// The suspected wait, proved deterministically. A Fence owns the owner's
 /// single exclusive control slot through the existing `before_fence` pause. A
 /// replay page that the session already passed to the control owner then
@@ -526,7 +496,7 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
     let flush_queue = u64::try_from(control::FLUSH_QUEUE).expect("the queue bound fits");
     let mut rejected = false;
     for id in 0..flush_queue + 4 {
-        match barrier_control(&source.fixture.node, id) {
+        match source.fixture.node.barrier_control_for_test(id) {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     error.to_string().contains("flush queue is full"),
@@ -550,9 +520,11 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
     );
     // The owner still schedules and answers controls: the next one takes the
     // same typed rejection promptly instead of hanging on the queue lock.
-    let again = barrier_control(&source.fixture.node, flush_queue + 4)
-        .err()
-        .expect("the queue is still full");
+    let again = source
+        .fixture
+        .node
+        .barrier_control_for_test(flush_queue + 4)
+        .expect_err("the queue is still full");
     assert_eq!(
         again.kind(),
         std::io::ErrorKind::WouldBlock,
@@ -569,7 +541,7 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
     let mut answered = false;
     let mut id = flush_queue + 5;
     while Instant::now() < answered_by {
-        match barrier_control(&source.fixture.node, id) {
+        match source.fixture.node.barrier_control_for_test(id) {
             Ok(_) => {
                 answered = true;
                 break;
@@ -612,7 +584,7 @@ fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
     // Fill the channel with the barriers of timed-out controls.
     let mut full = false;
     for id in 0..flush_queue + 4 {
-        match barrier_control(&source.fixture.node, id) {
+        match source.fixture.node.barrier_control_for_test(id) {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 full = true;
                 break;

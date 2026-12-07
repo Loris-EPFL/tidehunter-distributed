@@ -456,12 +456,15 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
 /// synced. An owner fsync failure of the copies is the claim of
 /// `an_owner_sync_failure_of_the_copies_defers_the_pass_without_re_pointing`.
 ///
-/// Every ordering is forced by hooks, not by time: the first progress nudge
-/// parks before it runs; the test arms the single-shot failure and, before it
-/// releases that nudge, parks the next one (the poller's retry), so no later
-/// nudge can cover the copies. The test then requires proof that the failure
-/// fired (`live_progress_failure_consumed` and exactly one more failed poll
-/// counted by the durable cut) before it accepts the deferral. The pass's own
+/// Every ordering is forced by hooks, not by time: the persist that would
+/// sync the copies is parked for the whole sequence, so no background round
+/// can make them durable while the failed poll is the only durability path
+/// under test; the first progress nudge parks before it runs; the test arms
+/// the single-shot failure and, before it releases that nudge, parks the next
+/// one (the poller's retry), so no later nudge can cover the copies. The test
+/// then requires proof that the failure fired
+/// (`live_progress_failure_consumed` and exactly one more failed poll counted
+/// by the durable cut) before it accepts the deferral. The pass's own
 /// deadline only ends the wait; it is 30 s so that it never ends before the
 /// first park is reached.
 ///
@@ -508,6 +511,15 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
     };
     let progress = crate::distributed::storage::LivePausePoint::ProgressBeforePersist;
     let (entered, resume) = log.pause_live(progress);
+    // Park the persist that would sync the copies: under the current
+    // semantics a raised demand (the relocation scan's deferral, the lag
+    // timer, or the nudge itself) runs a serving round whose Appended persist
+    // covers the copies. The covering pause freezes exactly that persist, so
+    // the copies stay unsynced and the pass's wait can only end in the
+    // deferral the failed poll produces. A shorter persist (a root catch-up
+    // or a lease namespace sync) leaves the pause armed for the covering one.
+    let (_cover_entered, cover_resume) =
+        log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
     let poll_failures_before = core.durable_cut_stats().poll_failures;
     let retry_parked = std::thread::scope(|scope| {
@@ -544,6 +556,11 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
         relocation.join().unwrap();
         retry.1
     });
+    // Release the covering pause: the parked round now syncs the copies, and
+    // the completing pass below waits on a synced owner. A pause that never
+    // fired keeps its resume pending: the first covering persist takes it and
+    // runs through without blocking.
+    cover_resume.send(()).unwrap();
     assert_eq!(
         core.durable_cut_stats().poll_failures,
         poll_failures_before + 1,
@@ -830,27 +847,23 @@ fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
     // The fail-stopped coordinator worker refuses control commands before
     // they reach the owner (`write_core/worker.rs`: it breaks on `failure`
     // before dequeuing `Command::Control`), so it cannot drive the owner's
-    // queue. Use a fresh owner session: its exclusive Status takes the
-    // owner's flush barrier, which fails on the failed frontier and stops the
-    // queue. That is the state the pre-patch release retried for the whole
-    // owner deadline.
+    // queue. Drive the owner's queue directly with a barrier control: it takes
+    // the owner-wide flush barrier, which fails on the failed frontier and
+    // stops the queue. That is the state the pre-patch release retried for the
+    // whole owner deadline. (`Status` takes no owner-wide flush.)
     let refused = core.control_owner(0, |client| client.status());
     assert!(
         refused.is_err(),
         "premise: the fail-stopped coordinator worker refuses its queued control"
     );
-    let mut owner = fixture.try_owner_control_client(0);
-    if let Ok(client) = owner.as_mut() {
-        assert!(
-            client.status().is_err(),
-            "premise: the failed frontier fails the owner's Status flush barrier"
-        );
-    }
+    assert!(
+        node.barrier_control_for_test(u64::MAX).is_err(),
+        "premise: the failed frontier fails the owner's flush barrier"
+    );
     assert!(
         node.owner_control_stopped_for_test(),
         "premise: the failed flush barrier stopped the owner's control queue"
     );
-    drop(owner);
     let answered_before = node.owner_failed_answers_for_test();
     let started = Instant::now();
     drop(db);

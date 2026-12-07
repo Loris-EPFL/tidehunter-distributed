@@ -447,30 +447,6 @@ impl Fixture {
         .unwrap();
         client.fence_to(epoch).unwrap();
     }
-
-    /// A fresh authenticated control session to owner `node`, independent of
-    /// the write worker's leased session. Once that worker's core failed it
-    /// breaks before dequeuing its control commands, so those never reach the
-    /// owner; a test that must drive the owner's queue uses this session.
-    ///
-    /// The connect handshake is itself an exclusive Status: on a failed
-    /// frontier it fails the owner's flush barrier and stops the queue before
-    /// returning `Err`, which is the state the caller wanted to reach.
-    pub(super) fn try_owner_control_client(
-        &self,
-        node: usize,
-    ) -> Result<Client, crate::distributed::tcp::TcpError> {
-        let endpoint = &self.config.endpoints[node];
-        let mut tls = self.config.tls.clone();
-        tls.server_name = endpoint.server_name.clone();
-        Client::connect(
-            &endpoint.address,
-            &tls,
-            PROGRESS_CAP,
-            self.config.partition_config(1, endpoint.partition),
-            &self.shape,
-        )
-    }
 }
 
 impl Drop for Fixture {

@@ -32,6 +32,41 @@ impl StorageNode {
         self.control.owner_failed_answers()
     }
 
+    /// Test-only: one control through the owner's queue that still joins the
+    /// owner-wide flush barrier. The read-only `Stats` request is the vehicle:
+    /// `Status` stopped joining that barrier, and `Stats` leaves no owner state
+    /// behind. A stopped queue answers with an owner-stopped error.
+    #[cfg(test)]
+    pub(crate) fn barrier_control_for_test(&self, id: u64) -> Result<(), TcpError> {
+        let (completed, received) = mpsc::sync_channel(1);
+        let admitted = self.control.try_submit(ControlWork {
+            id,
+            session: 0,
+            request: Request::Stats,
+            limits: TcpLimits::default(),
+            measured: false,
+            queued: None,
+            submitted: None,
+            charge: 1,
+            completed,
+            progress: None,
+        });
+        match admitted {
+            Submit::Accepted => {}
+            Submit::Stopped => {
+                return Err(TcpError::owner_stopped(format!(
+                    "control {id} reached a stopped owner queue"
+                )));
+            }
+            Submit::Full(_) => panic!("control queue rejected barrier control {id}"),
+        }
+        let completion = received
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the barrier control answered");
+        assert_eq!(completion.id, id);
+        completion.response.map(|_| ())
+    }
+
     /// Test-only: live owner pins, so a shutdown test can prove a release has
     /// something to release.
     #[cfg(test)]
