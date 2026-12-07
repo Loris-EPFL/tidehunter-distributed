@@ -76,14 +76,17 @@ pub struct Wal {
     /// no byte any writer could find stale. Cleared by the first writer that
     /// starts in that file.
     first_file_created: std::sync::atomic::AtomicBool,
-    /// Whether maps created for this WAL pre-fault their pages
-    /// (`MAP_POPULATE`). The single-host engine writes through its writer map
-    /// and keeps the lookahead resident, so it populates. A distributed owner
-    /// does not need the pre-fault: live frames are written to the target file
-    /// by the coordinator (the owner writes only skip markers through the
-    /// map), and a non-live append faults the pages it writes anyway. For an
-    /// owner, populating a freshly allocated WAL would read holes at open for
-    /// no benefit.
+    /// Whether map creation on this WAL's synchronous paths (the open-path
+    /// writer fragment and scan iterators) pre-faults pages (`MAP_POPULATE`).
+    /// The single-host engine writes through its writer map and keeps the
+    /// lookahead resident, so it populates. A distributed owner passes false:
+    /// populating a freshly allocated WAL at open reads holes and delays
+    /// open, and live frames reach the target file over NVMe-oF anyway (the
+    /// owner writes only skip markers through the map). The mapper thread
+    /// ignores this flag: it is background work, so it always populates the
+    /// maps it creates and prefaults the open-path writer fragment at
+    /// startup (`WalMapperThread::prefault_open_path_maps`), off the open
+    /// path.
     populate_maps: bool,
 }
 
@@ -121,11 +124,12 @@ pub(crate) struct Map {
     id: MapId,
     pub data: Bytes,
     writeable: bool,
-    /// Whether the pages were pre-faulted at mmap time (`MAP_POPULATE`).
-    /// False for the read-only historical maps restored by
-    /// `WalIterator::premap_live_fragments` and for every map of a WAL opened
-    /// with `populate_maps` off (a distributed owner). See `Wal::frame_source`
-    /// for how reads treat them.
+    /// Whether the pages were prefaulted: at mmap time (`MAP_POPULATE`) or
+    /// by the mapper thread's startup `MADV_POPULATE_READ` of an open-path
+    /// map. False for the read-only historical maps restored by
+    /// `WalIterator::premap_live_fragments`, and for an owner's maps before
+    /// the mapper prefaults them. See `Wal::frame_source` for how reads
+    /// treat them.
     populated: bool,
 }
 
@@ -1005,14 +1009,16 @@ impl Wal {
     /// dimension belongs here, not in a caller.
     ///
     /// `whole_frame` says the caller will copy the entire frame. A map whose
-    /// pages were not pre-faulted (a read-only historical map, or any map of
-    /// an owner WAL; see `Wal::populate_maps`) is then resolved to the file
-    /// instead: the WAL fd carries `POSIX_FADV_RANDOM`, so copying a cold
-    /// frame through such a map would fault it in one page at a time, while a
-    /// single `pread` fetches the whole range at once. Partial reads keep
-    /// using the map; they touch a handful of pages. The file always exists
-    /// while such a map does: premapping requires it at open and
-    /// `delete_files` skips files that have a map.
+    /// pages were not prefaulted (a read-only historical map, or an owner
+    /// map before the mapper's startup prefault; see `Wal::populate_maps`) is
+    /// then resolved to the file instead: the WAL fd carries
+    /// `POSIX_FADV_RANDOM`, so copying a cold frame through such a map would
+    /// fault it in one page at a time, while a single `pread` fetches the
+    /// whole range at once. Once the mapper prefaults an owner fragment,
+    /// whole-frame reads use its resident map. Partial reads keep using the
+    /// map; they touch a handful of pages. The file always exists while such
+    /// a map does: premapping requires it at open and `delete_files` skips
+    /// files that have a map.
     fn frame_source(&self, pos: WalPosition, whole_frame: bool) -> Option<FrameSource> {
         assert_ne!(
             pos,

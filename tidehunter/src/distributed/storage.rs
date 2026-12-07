@@ -839,9 +839,10 @@ impl PartitionLog {
         // A live owner never writes frames through its WAL maps: frames arrive
         // over NVMe-oF into the target file and adoption/replay read with
         // `pread`. A non-live owner does append through the writer map, but
-        // those writes fault the pages they touch anyway. In both modes
-        // `MAP_POPULATE` would only pre-fault the writer fragment and its two
-        // lookahead fragments of a freshly allocated WAL, so open without it.
+        // those writes fault the pages they touch anyway. Open stays
+        // non-blocking: no `MAP_POPULATE` on the open path. The mapper thread
+        // prefaults the writer fragment and its lookahead fragments in the
+        // background (see `WalMapperThread::prefault_open_path_maps`).
         let wal = Wal::open_owner(&path, registration.config.layout(), metrics, prewrite)?;
         wal.persist_registered_files()?;
         install_metadata(&path, REGISTRATION, &metadata)?;

@@ -1,10 +1,12 @@
-//! Which WAL maps pre-fault their pages (`MAP_POPULATE`).
+//! Which WAL maps prefault their pages (`MAP_POPULATE` at creation, or the
+//! mapper thread's startup `MADV_POPULATE_READ`).
 //!
 //! The single-host engine writes through its writer map and sizes the
-//! lookahead for it, so it populates. A distributed owner needs no pre-fault:
-//! live frames reach the target file over NVMe-oF, and non-live appends fault
-//! the pages they write. `Map::populated` records the policy that was used and
-//! is the observable this file checks.
+//! lookahead for it, so it populates at mmap time. A distributed owner keeps
+//! the open path free of prefaults, but the mapper thread prefaults every
+//! map off the open path: its own lookahead maps via `MAP_POPULATE` and the
+//! writer fragment map via a startup `MADV_POPULATE_READ`. `Map::populated`
+//! records the prefault and is the observable this file checks.
 
 use super::*;
 use crate::wal::layout::WalKind;
@@ -68,16 +70,16 @@ fn a_single_host_wal_populates_its_writer_and_lookahead_maps() {
     drop(writer);
 }
 
-/// An owner partition log needs no pre-fault: a live owner receives its frames
-/// through NVMe-oF writes to the target file, and a non-live append writes
-/// through the writer map and faults those pages on demand. Opening a fresh
-/// WAL must leave the writer fragment and both lookahead fragments
-/// unpopulated.
+/// An owner partition log prefaults its maps off the open path: open creates
+/// the writer fragment without `MAP_POPULATE`, so open never waits on a
+/// prefault, and the mapper thread prefaults that fragment at startup and
+/// creates its lookahead maps populated. After the mapper publishes the full
+/// lookahead, every owner map reports `populated`.
 #[cfg(feature = "experimental-distributed")]
 #[test]
-fn an_owner_partition_log_does_not_populate_its_writer_or_lookahead_maps() {
+fn an_owner_partition_log_populates_its_maps_from_the_mapper_thread_off_the_open_path() {
     const FRAG: u64 = 64 * 1024;
-    let dir = tempdir::TempDir::new("wal-populate-owner").expect("temp dir");
+    let dir = tempdir::TempDir::new("wal-populate-owner-mapper").expect("temp dir");
     let wal = Wal::open_owner(dir.path(), layout(FRAG), Metrics::new(), false)
         .expect("open the owner WAL");
     let writer = wal.writer_after(None).expect("first owner writer");
@@ -89,8 +91,8 @@ fn an_owner_partition_log_does_not_populate_its_writer_or_lookahead_maps() {
     );
     for (id, map) in &maps.maps {
         assert!(
-            !map.populated,
-            "owner map {id:?} must not pre-fault its pages"
+            map.populated,
+            "owner map {id:?} must be prefaulted by the mapper thread, off the open path"
         );
     }
     drop(writer);
