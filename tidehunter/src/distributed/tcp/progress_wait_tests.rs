@@ -978,10 +978,9 @@ fn wake_fd_coalesces_and_close_notices_classify_the_route() {
 fn nudged_barrier_outliving_the_cap_then_reports_the_synced_target() {
     const CAP: Duration = Duration::from_millis(300);
     let mut lane = Lane::start("progress-wait-nudge-cap");
-    // Connect before holding the syncer: the handshake `status` runs an
-    // owner-wide flush barrier that would wait on the held syncer and time
-    // out. A DurableProgress nudge skips that barrier, so the nudge below is
-    // sent while the syncer holds.
+    // Connect before holding the syncer: neither the handshake `status` nor a
+    // DurableProgress nudge runs an owner-wide flush barrier anymore, so the
+    // nudge below is sent while the syncer holds.
     let mut progress = lane.connect();
     let log = lane.node.stream_log_for_test(1);
     let (entered, release) =

@@ -239,6 +239,14 @@ struct State {
     /// round may only install a lagging root. Consumed by
     /// [`Frontier::take_barrier_demand`] in the round that serves it.
     barrier_demand: bool,
+    /// Count of barrier demands raised since the frontier was created. A round
+    /// that consumes the demand serves every raise up to the count it reads at
+    /// consume time: its adoption runs after the consume, so it covers every
+    /// byte written before any raise it serves.
+    barrier_raises: u64,
+    /// High-water of barrier raise epochs a completed round has served. A parked
+    /// nudge waits for this to reach the epoch its own raise read.
+    barriers_served: u64,
     /// When the oldest unsynced appended position was appended.
     unsynced_since: Option<Instant>,
     stopping: bool,
@@ -318,6 +326,8 @@ impl Frontier {
                 pending: VecDeque::with_capacity(config.max_pending),
                 demand_end: config.start,
                 barrier_demand: false,
+                barrier_raises: 0,
+                barriers_served: 0,
                 unsynced_since: None,
                 stopping: false,
                 syncer_running: false,
@@ -530,15 +540,17 @@ impl Frontier {
     /// now and apply the sync callback's barrier policy (for an owner log, install
     /// the strict live root, which is what publishes a durable-progress report).
     /// Never blocks: the demand is raised and the syncer is notified, and the round
-    /// runs on the syncer thread. Returns the position to wait for. Unlike
-    /// [`Frontier::request_sync`], the demand also runs a round when nothing is
-    /// appended above the synced frontier, because the round may still install a
-    /// lagging root.
+    /// runs on the syncer thread. Returns the position to wait for and the raise
+    /// epoch: the count of demands raised so far, which the serving round reports
+    /// back through [`Frontier::note_barrier_served`] so a parked nudge can prove
+    /// its own demand was served. Unlike [`Frontier::request_sync`], the demand
+    /// also runs a round when nothing is appended above the synced frontier,
+    /// because the round may still install a lagging root.
     ///
     /// # Errors
     /// [`FrontierError::Failed`] if the frontier failed, [`FrontierError::Stopped`]
     /// if its syncer ended: the condition can never become true in those states.
-    pub fn request_barrier_sync(&self) -> Result<u64, FrontierError> {
+    pub fn request_barrier_sync(&self) -> Result<(u64, u64), FrontierError> {
         let mut st = self.state.lock();
         if st.failure.is_some() {
             return Err(FrontierError::Failed);
@@ -554,17 +566,38 @@ impl Frontier {
         // The flag alone must wake an idle syncer: a root catch-up round runs
         // even when the frontier is fully synced.
         st.barrier_demand = true;
+        st.barrier_raises += 1;
         self.syncer_cv.notify_one();
-        Ok(target)
+        Ok((target, st.barrier_raises))
     }
 
     /// Take the queued barrier demand, if any. The sync callback calls this when
     /// it selects the policy of its round: a round that takes the demand runs the
     /// callback's barrier policy. One round consumes the demand; a request that
-    /// arrives while a round runs raises it again for the next round.
-    pub fn take_barrier_demand(&self) -> bool {
+    /// arrives while a round runs raises it again for the next round. The returned
+    /// epoch is the raise count at consume time: the round serves every demand
+    /// raised up to it, because its adoption runs after this take.
+    pub fn take_barrier_demand(&self) -> Option<u64> {
         let mut st = self.state.lock();
-        std::mem::take(&mut st.barrier_demand)
+        if std::mem::take(&mut st.barrier_demand) {
+            Some(st.barrier_raises)
+        } else {
+            None
+        }
+    }
+
+    /// Publish a completed barrier round as having served every demand raised up
+    /// to `epoch`. Called by the sync callback after its round persisted
+    /// successfully, before it announces the advance: a parked nudge re-reads
+    /// [`Frontier::barriers_served`] only after that announcement.
+    pub fn note_barrier_served(&self, epoch: u64) {
+        let mut st = self.state.lock();
+        st.barriers_served = st.barriers_served.max(epoch);
+    }
+
+    /// The high-water of barrier raise epochs a completed round has served.
+    pub fn barriers_served(&self) -> u64 {
+        self.state.lock().barriers_served
     }
 
     /// Wait for the position returned by [`Frontier::request_sync`] to be synced and

@@ -113,6 +113,13 @@ pub(super) enum Wake {
     Generation(u64),
     /// The nudge sync reached this WAL end.
     Synced(u64),
+    /// A nudge raised a barrier demand with this raise epoch. Only the
+    /// frontier's served high-water reaching the epoch completes it (checked
+    /// against the frontier in [`Waiter::outcome`]): the synced point alone
+    /// cannot tell a served round from a round that has not run yet, and
+    /// answering before the round would reply from a report missing bytes
+    /// written before the raise.
+    Barrier(u64),
 }
 
 impl Wake {
@@ -120,6 +127,8 @@ impl Wake {
         match self {
             Self::Generation(after) => progress.generation > after,
             Self::Synced(target) => progress.synced_end >= target,
+            // The served epoch lives on the frontier, not in the report.
+            Self::Barrier(_) => false,
         }
     }
 }
@@ -146,11 +155,26 @@ impl Waiter {
         let Some(log) = self.log.upgrade() else {
             return Some(Err(TcpError::new("durable progress stream was retired")));
         };
+        let frontier = log.frontier();
+        // A barrier wake completes on the frontier's served high-water, which
+        // the serving round notes only after its publication. Checking it
+        // before reading the report keeps the reply from predating the round
+        // the check confirmed: the note follows the publication, so a read
+        // after a successful check is current. The other wakes decide from
+        // the report itself.
+        let barrier_served = match self.wake {
+            Wake::Barrier(epoch) => {
+                frontier.is_some_and(|frontier| frontier.barriers_served() >= epoch)
+            }
+            _ => false,
+        };
         let progress = log.durable_progress();
-        if !self.wake.ready(&progress) {
-            if let Wake::Synced(_) = self.wake
-                && let Some(frontier) = log.frontier()
-            {
+        let ready = match self.wake {
+            Wake::Barrier(_) => barrier_served,
+            wake => wake.ready(&progress),
+        };
+        if !ready {
+            if let (Wake::Synced(_) | Wake::Barrier(_), Some(frontier)) = (self.wake, frontier) {
                 if let Some(reason) = frontier.failure() {
                     // A failed frontier is terminal for this owner incarnation:
                     // tag it so the durable cut fails closed instead of retrying.
@@ -350,11 +374,11 @@ impl Client {
     /// [`DurableProgressReport`]). Without `sync`, the reply comes when the owner's
     /// generation exceeds `after`, or after `max_wait` (capped at
     /// [`DURABLE_PROGRESS_MAX_WAIT`]) with the current report. With `sync` (a nudge), the
-    /// owner adopts leased frames and asks its log syncer to sync everything appended
-    /// now; the reply comes when that sync completes, or after `max_wait` with the
-    /// current report. A failed or stopped sync, a stale or fenced `authority_epoch`, an
-    /// abandoned epoch, or a fence, seal or shutdown during the wait is an error. Use a
-    /// dedicated connection: the wait occupies it.
+    /// owner raises a barrier demand its log syncer serves by adopting leased frames
+    /// and syncing everything appended now; the reply comes when that round completes,
+    /// or after `max_wait` with the current report. A failed or stopped sync, a stale or
+    /// fenced `authority_epoch`, an abandoned epoch, or a fence, seal or shutdown during
+    /// the wait is an error. Use a dedicated connection: the wait occupies it.
     pub fn durable_progress(
         &mut self,
         authority_epoch: u64,

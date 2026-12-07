@@ -14,10 +14,13 @@ pub(super) enum DurablePoll {
 }
 
 /// Validate a poll and answer it now when its condition holds or its wait is zero.
-/// A nudge (`sync`) adopts leased frames and asks the log syncer to run one barrier
-/// that syncs everything appended and installs the strict live root over it. The
-/// nudge never syncs on this worker: it parks, and the hub answers it when the
-/// barrier publishes, or at the deadline with the current report.
+/// A nudge (`sync`) asks, under one state lock and with no file I/O, whether the
+/// log syncer has work: an open live extent with leased bytes it has not adopted,
+/// or a synced frontier lagging the appended one. When it does, the nudge raises
+/// a barrier demand and parks; the syncer adopts before it persists, so the
+/// serving round makes the leased bytes durable and installs the strict live root
+/// over them. The hub answers the parked poll when the round completes, or at the
+/// deadline with the current report.
 pub(super) fn durable_progress_poll(
     shared: &Shared,
     authority_epoch: u64,
@@ -35,7 +38,7 @@ pub(super) fn durable_progress_poll(
     ));
     let deadline = Instant::now() + wait;
     let (identity, log) = {
-        // A lookup only: the guard drops before any adoption or sync below.
+        // A lookup only: the guard drops before the demand raise below.
         let inventory = shared.context.inventory.lock();
         let identity = PollIdentity {
             database: shared.context.partition.inventory.database,
@@ -55,38 +58,37 @@ pub(super) fn durable_progress_poll(
         ));
     };
     let wake = if sync {
-        // The adoption scan is bounded in-memory work; the barrier is not. The
-        // nudge raises a barrier demand on the log's syncer instead of running one
-        // here: a slow fsync must not hold this request's control slot, and the
-        // hub answers the poll when the barrier publishes or at the deadline.
-        log.self_adopt_live_extent()
-            .map_err(|error| owner_error(&log, error))?;
-        // The nudge's test hooks run at the top of every live nudge, before the
-        // lag gate: a nudge that finds the report already current must still
-        // reach them, as the inline barrier's hooks did.
+        // The nudge runs no adoption scan and no sync on this worker: the scan
+        // reads the WAL file, and a control worker that ran it inline was held
+        // for minutes behind a stalled disk. The syncer adopts before it
+        // persists every round, so a raised demand covers the work; the poll
+        // parks on the raise epoch and the hub answers it when the serving
+        // round completes.
         #[cfg(test)]
         log.progress_nudge_hooks()
             .map_err(|error| owner_error(&log, error))?;
-        let progress = log.durable_progress();
-        // Lag implies an append, which starts the frontier and fixes the tier anyway;
-        // an idle log must not start a frontier here.
-        let target = if progress.appended_end > progress.synced_end {
-            shared
-                .frontier_for(&log)?
-                .request_barrier_sync()
-                .map_err(|error| {
-                    // A failed frontier is terminal; a stopped one is a normal
-                    // fence/seal/retire and must stay retryable.
-                    if error == crate::distributed::durability::frontier::FrontierError::Failed {
-                        TcpError::owner_stopped(format!("durable progress sync failed: {error}"))
-                    } else {
-                        TcpError::component(error)
-                    }
-                })?
+        let (progress, unadopted) = log.nudge_progress();
+        let lagging = progress.appended_end > progress.synced_end;
+        if lagging || unadopted {
+            // Lag implies an append, which starts the frontier and fixes the
+            // tier anyway; unadopted leased bytes imply a live grant. An idle
+            // log must not start a frontier here.
+            let frontier = shared.frontier_for(&log)?;
+            let (_target, raise_epoch) = frontier.request_barrier_sync().map_err(|error| {
+                // A failed frontier is terminal; a stopped one is a normal
+                // fence/seal/retire and must stay retryable.
+                if error == crate::distributed::durability::frontier::FrontierError::Failed {
+                    TcpError::owner_stopped(format!("durable progress sync failed: {error}"))
+                } else {
+                    TcpError::component(error)
+                }
+            })?;
+            Wake::Barrier(raise_epoch)
         } else {
-            progress.synced_end
-        };
-        Wake::Synced(target)
+            // No work the owner can see: the report is current and the ready
+            // check below answers it at once.
+            Wake::Synced(progress.synced_end)
+        }
     } else {
         Wake::Generation(after)
     };
