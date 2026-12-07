@@ -281,7 +281,7 @@ struct Operation {
     read_retry: Option<ReadRetry>,
 }
 
-/// Resubmissions allowed for one read operation that completes with `EIO`.
+/// Page size of a page-by-page re-read after a read `EIO`.
 ///
 /// Linux nvmet file namespaces with `buffered_io` first try a read with
 /// `IOCB_NOWAIT` (`nvmet_file_execute_rw` in
@@ -289,17 +289,34 @@ struct Operation {
 /// are cached and a later page is not, the buffered read returns a short
 /// positive count instead of `-EAGAIN`; nvmet completes the command with
 /// Internal Error and DNR, so the host does not retry and the read CQE carries
-/// `EIO`. The miss starts readahead, so a resubmission normally completes. A
-/// read changes no state, so repeating it is always safe; a persistent device
-/// error still fails after the bound.
-const READ_EIO_RETRIES: u8 = 3;
+/// `EIO`. Resubmitting the same range fails the same way while the range stays
+/// partly cached (observed: five failures over 50 ms). A one-page read cannot
+/// be partial: its page is cached (the copy succeeds) or not (`-EAGAIN`, and
+/// nvmet completes it on its blocking workqueue). So after an `EIO` the
+/// operation re-reads its range one page per command, in order, into the same
+/// buffer. A read changes no state, so repeating it is always safe; an `EIO`
+/// on a one-page read is a real device error and is terminal.
+const READ_RETRY_PAGE: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct ReadRetry {
     target: FileTarget,
     offset: u64,
     len: u32,
-    attempts: u8,
+    /// Bytes of the range already re-read; `None` until the first `EIO`.
+    paged: Option<u32>,
+}
+
+impl ReadRetry {
+    /// The next one-page command of the re-read: buffer offset and length.
+    /// A page boundary of the file ends each command, so a command never
+    /// spans two pages.
+    fn next_page(&self, done: u32) -> (usize, u32) {
+        let at = self.offset + u64::from(done);
+        let to_boundary = READ_RETRY_PAGE - (at % READ_RETRY_PAGE as u64) as usize;
+        let left = (self.len - done) as usize;
+        (done as usize, to_boundary.min(left) as u32)
+    }
 }
 struct Request {
     remaining: usize,
@@ -1739,54 +1756,84 @@ impl LiveIo {
                     self.stats.barrier_ns += started.elapsed().as_nanos();
                 }
             }
-            let complete = usize::try_from(result).is_ok_and(|n| n == buffer.len);
-            // A retry never outlives the request: past its deadline or after a
-            // cancel the existing error path decides.
-            if result == -libc::EIO
-                && !write
-                && req.cancelled_at.is_none()
-                && Instant::now() < req.deadline
-            {
-                if let Some(retry) = read_retry.filter(|r| r.attempts < READ_EIO_RETRIES) {
-                    let entry = Sqe::Read {
-                        fd: retry.target.file,
-                        buf: buffer.ptr(),
-                        len: retry.len,
-                        offset: retry.offset,
-                        fixed_file: retry.target.fixed_file,
-                    };
-                    // SAFETY: the SQE names `buffer`, which moves back into
-                    // `operations` below and stays there until this token's
-                    // next terminal CQE; the file target is the one the first
-                    // submission used, and registered files are only
-                    // re-registered while `operations` is empty.
-                    if unsafe { self.ring.push(&[(entry, user_data)]) } {
+            let mut result = result;
+            // A re-read never outlives the request: past its deadline or after
+            // a cancel the existing error path decides.
+            let may_retry = !write && req.cancelled_at.is_none() && Instant::now() < req.deadline;
+            let next = match read_retry {
+                Some(retry) if !write => match retry.paged {
+                    None if result == -libc::EIO && may_retry => {
                         self.stats.read_eio_retries += 1;
-                        resubmitted = true;
-                        // The next enter consumes this SQE; its token must be
-                        // queued so submission accounting finds the operation.
-                        self.queued.push_back(user_data);
-                        self.operations.insert(
-                            user_data,
-                            Operation {
-                                request,
-                                members,
-                                buffer,
-                                write,
-                                owned,
-                                queued: Instant::now(),
-                                submitted: None,
-                                read_retry: Some(ReadRetry {
-                                    attempts: retry.attempts + 1,
-                                    ..retry
-                                }),
-                            },
-                        );
-                        continue;
+                        Some(ReadRetry {
+                            paged: Some(0),
+                            ..retry
+                        })
                     }
+                    Some(done) => {
+                        let (_, page) = retry.next_page(done);
+                        if result == page as i32 {
+                            let done = done + page;
+                            if done == retry.len {
+                                // Every page arrived: the operation is complete.
+                                result = retry.len as i32;
+                                None
+                            } else if may_retry {
+                                Some(ReadRetry {
+                                    paged: Some(done),
+                                    ..retry
+                                })
+                            } else {
+                                result = -libc::EIO;
+                                None
+                            }
+                        } else {
+                            self.stats.read_eio_exhausted += 1;
+                            None
+                        }
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
+            if let Some(retry) = next {
+                let (at, page) = retry.next_page(retry.paged.unwrap_or(0));
+                let entry = Sqe::Read {
+                    fd: retry.target.file,
+                    buf: buffer.slice_mut()[at..].as_mut_ptr(),
+                    len: page,
+                    offset: retry.offset + at as u64,
+                    fixed_file: retry.target.fixed_file,
+                };
+                // SAFETY: the SQE names a page of `buffer`, which moves back
+                // into `operations` below and stays there until this token's
+                // next terminal CQE; the file target is the one the first
+                // submission used, and registered files are only re-registered
+                // while `operations` is empty. This token's previous SQE has
+                // completed, so the submission queue has a free entry.
+                if unsafe { self.ring.push(&[(entry, user_data)]) } {
+                    resubmitted = true;
+                    // The next enter consumes this SQE; its token must be
+                    // queued so submission accounting finds the operation.
+                    self.queued.push_back(user_data);
+                    self.operations.insert(
+                        user_data,
+                        Operation {
+                            request,
+                            members,
+                            buffer,
+                            write,
+                            owned,
+                            queued: Instant::now(),
+                            submitted: None,
+                            read_retry: Some(retry),
+                        },
+                    );
+                    continue;
                 }
                 self.stats.read_eio_exhausted += 1;
+                result = -libc::EIO;
             }
+            let complete = usize::try_from(result).is_ok_and(|n| n == buffer.len);
             if !complete {
                 self.stats.errors += 1;
                 if write && !req.flush {

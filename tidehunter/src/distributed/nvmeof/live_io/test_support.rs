@@ -60,10 +60,10 @@ impl LiveIo {
         self.completion_results.push((id, result));
     }
 
-    /// Fail every CQE of read request `id` with `EIO` until the bounded
-    /// resubmission gives up: the original attempt plus each retry.
+    /// Fail read request `id` with `EIO` on its first CQE and again on the
+    /// first one-page command of its re-read, so the operation fails.
     pub(crate) fn override_read_eio_exhausted(&mut self, id: u64) {
-        for _ in 0..=READ_EIO_RETRIES {
+        for _ in 0..2 {
             self.completion_results.push((id, -libc::EIO));
         }
     }
