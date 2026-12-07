@@ -269,9 +269,10 @@ fn a_lost_controller_read_reconnects_and_returns_the_same_member() {
     // The kernel cancelled the member with EIO, and the pinned controller is
     // not live: a stopped controller, not a media verdict.
     lane.cache.grants[index].controller_lost = Some(true);
+    let flight = lane.cache.next_flight;
     lane.cache.grants[index]
         .io
-        .override_next_completion_result(-libc::EIO);
+        .override_read_eio_exhausted(flight);
     lane.submit(vec![a]);
     let done = lane.collect(1);
     assert_eq!(
@@ -322,9 +323,10 @@ fn a_live_controller_read_eio_stays_fatal() {
         .find_grant(&a)
         .expect("the first read cached its grant");
     lane.cache.grants[index].controller_lost = Some(false);
+    let flight = lane.cache.next_flight;
     lane.cache.grants[index]
         .io
-        .override_next_completion_result(-libc::EIO);
+        .override_read_eio_exhausted(flight);
     lane.submit(vec![a]);
     let done = lane.collect(1);
     let error = done[0]
@@ -375,9 +377,10 @@ fn a_lost_controller_inline_read_declines_without_quarantining() {
         .nqn
         .clone();
     lane.cache.grants[index].controller_lost = Some(true);
+    let flight = lane.cache.next_flight;
     lane.cache.grants[index]
         .io
-        .override_next_completion_result(-libc::EIO);
+        .override_read_eio_exhausted(flight);
     let error = lane
         .cache
         .read_inline_cached(
@@ -485,10 +488,10 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
     let first = lane.cache.next_flight;
     lane.cache.grants[index]
         .io
-        .override_completion_result(first, -libc::EIO);
+        .override_read_eio_exhausted(first);
     lane.cache.grants[index]
         .io
-        .override_completion_result(first + 1, -libc::EIO);
+        .override_read_eio_exhausted(first + 1);
     let (fa, fb) = (
         member_frame(&lane.first, &a),
         member_frame(&lane.second, &b),

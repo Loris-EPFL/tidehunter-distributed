@@ -1115,6 +1115,8 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     // Leased-write worker progress: a poll that found work instead of waiting.
     "leased_worker_spin_hits",
     "read_controller_resumes",
+    "read_eio_retries",
+    "read_eio_exhausted",
     "route_evidence_dropped",
     "fence_evidence_dropped",
     "lane_inflight_samples",
