@@ -29,6 +29,12 @@ pub(crate) enum WalMapperMessage {
     DeleteFiles(Vec<WalFileId>, mpsc::SyncSender<()>),
     #[cfg(feature = "experimental-distributed")]
     EnsureExternalFile(WalFileId, mpsc::SyncSender<std::io::Result<()>>),
+    /// Synchronous-tier owner: the deferred prefault trigger. Sent once from
+    /// `attach_frontier` when the tier is synchronous; the mapper prefaults the
+    /// maps that already exist and populates the maps it creates from now on. A
+    /// native-tier owner never sends it, so its mapper never prefaults.
+    #[cfg(feature = "experimental-distributed")]
+    PrefaultOwnerMaps,
     #[cfg(all(test, feature = "experimental-distributed"))]
     PauseMap(
         MapId,
@@ -99,6 +105,15 @@ impl ExternalFilePreparer {
             .map_err(|_| std::io::Error::other("WAL mapper stopped"))?;
         rx.recv()
             .map_err(|_| std::io::Error::other("WAL mapper stopped"))?
+    }
+
+    /// Queue the mapper's deferred owner prefault. A synchronous-tier owner
+    /// calls this once from `attach_frontier`; the mapper prefaults the maps
+    /// that already exist and populates the maps it creates from now on. A
+    /// native-tier owner never calls it. Fire-and-forget: the prefault is a
+    /// background optimization, and a stopped mapper simply skips it.
+    pub(crate) fn prefault_owner_maps(&self) {
+        let _ = self.sender.send(WalMapperMessage::PrefaultOwnerMaps);
     }
 
     #[cfg(test)]
@@ -507,6 +522,21 @@ impl WalMapperThread {
                     let result = self.detach_retired_files(&ids);
                     let _ = reply.send(result);
                 }
+                #[cfg(feature = "experimental-distributed")]
+                WalMapperMessage::PrefaultOwnerMaps => {
+                    // A synchronous-tier owner just attached its frontier. Raise
+                    // the populate flag for the maps this mapper creates from now
+                    // on, and prefault the maps that already exist (the writer
+                    // fragment and the lookahead created before the tier was
+                    // known). A native-tier owner never sends this message.
+                    self.populate = true;
+                    self.prefault_open_path_maps();
+                    // Publish: the prefault set `populated` on this thread's
+                    // private `self.maps` clone; storing it makes the flag
+                    // visible on the published maps that readers and the
+                    // mapper tests observe through `wal.maps`.
+                    self.publish_maps();
+                }
             }
         }
         Ok(())
@@ -719,6 +749,54 @@ impl WalMapperThread {
         self.publish_maps();
         Ok(())
     }
+
+    /// Prefault the writable maps that are not yet resident — for a
+    /// synchronous-tier distributed owner, its writer fragment map and the
+    /// lookahead maps. The mapper runs this only in response to
+    /// `PrefaultOwnerMaps` (sent once from `attach_frontier`), so a native-tier
+    /// owner never prefaults. The mapper thread is background work: this never
+    /// blocks open, and it holds no lock the write, grant, or validation paths
+    /// need (`self.maps` is this thread's private clone; those paths read the
+    /// published `ArcSwap` maps without a lock the prefault touches). Read-only
+    /// historical maps stay lazily faulted. `populated` records the prefault
+    /// for `Wal::frame_source` and the mapper tests.
+    ///
+    /// Crash consistency: prefaulting changes only page residency and page
+    /// tables, never on-disk state. A crash at any point leaves the same
+    /// recoverable on-disk state as without the prefault.
+    #[cfg(all(feature = "experimental-distributed", target_os = "linux"))]
+    fn prefault_open_path_maps(&mut self) {
+        for map in self.maps.maps.values_mut() {
+            if !map.writeable || map.populated {
+                continue;
+            }
+            // SAFETY: `Map` owns the complete, page-aligned `MAP_SHARED`
+            // mapping of its fragment, and `&mut self` keeps it mapped for
+            // the call. `MADV_POPULATE_READ` faults the fragment's pages into
+            // the page cache and this process's page tables for read access;
+            // file contents are unchanged, and concurrent writers fault
+            // through the same page cache without interfering.
+            let status = unsafe {
+                libc::madvise(
+                    map.data.as_ptr().cast_mut().cast(),
+                    map.data.len(),
+                    libc::MADV_POPULATE_READ,
+                )
+            };
+            if status != 0 {
+                // The prefault is an optimization: a kernel without
+                // `MADV_POPULATE_READ` (before 5.14) or a transient failure
+                // leaves the pages to fault on first use, as before.
+                let error = std::io::Error::last_os_error();
+                eprintln!("wal mapper: owner prefault skipped: {error}");
+                return;
+            }
+            map.populated = true;
+        }
+    }
+
+    #[cfg(all(feature = "experimental-distributed", not(target_os = "linux")))]
+    fn prefault_open_path_maps(&mut self) {}
 
     fn publish_maps(&self) {
         let new_maps = self.maps.clone();

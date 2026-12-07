@@ -3394,6 +3394,16 @@ impl PartitionLog {
             config.tier == super::durability::DurabilityTier::Native,
             Ordering::Release,
         );
+        // Synchronous-tier owner: queue the mapper's deferred prefault of the
+        // owner's open-path maps (writer fragment and lookahead). Fire-and-forget
+        // into the mapper, which runs independently of this state lock. A
+        // native-tier owner never queues it, so its mapper never prefaults and
+        // the native write tier is unchanged.
+        if config.tier == super::durability::DurabilityTier::Synchronous
+            && let Some(writer) = state.writer.as_ref()
+        {
+            writer.external_file_preparer().prefault_owner_maps();
+        }
         let _ = self.frontier.set(frontier.clone());
         Ok(frontier)
     }
