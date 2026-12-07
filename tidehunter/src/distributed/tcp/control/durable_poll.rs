@@ -65,8 +65,7 @@ pub(super) fn durable_progress_poll(
         // parks on the raise epoch and the hub answers it when the serving
         // round completes.
         #[cfg(test)]
-        log.progress_nudge_hooks()
-            .map_err(|error| owner_error(&log, error))?;
+        log.progress_nudge_hooks().map_err(TcpError::component)?;
         let (progress, unadopted) = log.nudge_progress();
         let lagging = progress.appended_end > progress.synced_end;
         if lagging || unadopted {
@@ -102,28 +101,4 @@ pub(super) fn durable_progress_poll(
         wake,
         deadline,
     })
-}
-
-/// A fatally poisoned owner writer cannot recover in this epoch, and its
-/// frontier is failed: tag the poll error so the durable cut fails closed
-/// instead of retrying to the waiter's timeout. Every other storage error
-/// keeps its ordinary class.
-fn owner_error(
-    log: &crate::distributed::storage::PartitionLog,
-    error: crate::distributed::storage::StorageError,
-) -> TcpError {
-    // Only a fatal writer poison is terminal. `IncompleteLiveFrame` also
-    // surfaces as `Poisoned`, but it is a recoverable state: a retry adopts the
-    // suffix. `Unknown` is set together with `Fatal` by `persist_scope_with`.
-    let terminal = log.persist_failed()
-        && matches!(
-            &error,
-            crate::distributed::storage::StorageError::Poisoned
-                | crate::distributed::storage::StorageError::Unknown(_)
-        );
-    if terminal {
-        TcpError::owner_stopped(error.to_string())
-    } else {
-        TcpError::component(error)
-    }
 }

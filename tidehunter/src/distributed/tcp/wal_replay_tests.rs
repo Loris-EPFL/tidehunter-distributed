@@ -255,7 +255,10 @@ fn barrier_control(node: &StorageNode, id: u64) -> Result<Response, TcpError> {
         completed,
         progress: None,
     });
-    assert!(admitted.is_ok(), "control queue rejected fence {id}");
+    assert!(
+        matches!(admitted, control::Submit::Accepted),
+        "control queue rejected fence {id}"
+    );
     let completion = received
         .recv_timeout(Duration::from_secs(60))
         .expect("the barrier control answered");
