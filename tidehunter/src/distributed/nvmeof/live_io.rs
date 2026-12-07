@@ -152,6 +152,13 @@ pub struct LiveIoStats {
     /// submits plain descriptors.
     #[serde(default)]
     pub file_ring_registered: bool,
+    /// Read CQEs that returned `EIO` and were resubmitted (see
+    /// [`READ_EIO_RETRIES`]).
+    #[serde(default)]
+    pub read_eio_retries: u64,
+    /// Read operations that still returned `EIO` after every retry.
+    #[serde(default)]
+    pub read_eio_exhausted: u64,
 }
 
 /// Read-path counters since a recorded baseline.
@@ -175,6 +182,8 @@ pub(crate) struct ReadIoDelta {
     pub(crate) queue_ns: u64,
     pub(crate) submit_ns: u64,
     pub(crate) submit_to_cq_ns: u64,
+    pub(crate) read_eio_retries: u64,
+    pub(crate) read_eio_exhausted: u64,
 }
 
 impl LiveIoStats {
@@ -185,7 +194,9 @@ impl LiveIoStats {
             active: self.submissions != before.submissions
                 || self.completions != before.completions
                 || self.enters != before.enters
-                || self.copy_bytes_avoided != before.copy_bytes_avoided,
+                || self.copy_bytes_avoided != before.copy_bytes_avoided
+                || self.read_eio_retries != before.read_eio_retries
+                || self.read_eio_exhausted != before.read_eio_exhausted,
             operations: self
                 .completed_read_ops
                 .saturating_sub(before.completed_read_ops),
@@ -201,6 +212,12 @@ impl LiveIoStats {
             queue_ns: ns(self.queue_ns.saturating_sub(before.queue_ns)),
             submit_ns: ns(self.submit_ns.saturating_sub(before.submit_ns)),
             submit_to_cq_ns: ns(self.submit_to_cq_ns.saturating_sub(before.submit_to_cq_ns)),
+            read_eio_retries: self
+                .read_eio_retries
+                .saturating_sub(before.read_eio_retries),
+            read_eio_exhausted: self
+                .read_eio_exhausted
+                .saturating_sub(before.read_eio_exhausted),
         }
     }
 }
@@ -253,6 +270,29 @@ struct Operation {
     owned: bool,
     queued: Instant,
     submitted: Option<Instant>,
+    /// Present for reads only: what a resubmission after `EIO` needs.
+    read_retry: Option<ReadRetry>,
+}
+
+/// Resubmissions allowed for one read operation that completes with `EIO`.
+///
+/// Linux nvmet file namespaces with `buffered_io` first try a read with
+/// `IOCB_NOWAIT` (`nvmet_file_execute_rw` in
+/// `drivers/nvme/target/io-cmd-file.c`). When the leading pages of the range
+/// are cached and a later page is not, the buffered read returns a short
+/// positive count instead of `-EAGAIN`; nvmet completes the command with
+/// Internal Error and DNR, so the host does not retry and the read CQE carries
+/// `EIO`. The miss starts readahead, so a resubmission normally completes. A
+/// read changes no state, so repeating it is always safe; a persistent device
+/// error still fails after the bound.
+const READ_EIO_RETRIES: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct ReadRetry {
+    target: FileTarget,
+    offset: u64,
+    len: u32,
+    attempts: u8,
 }
 struct Request {
     remaining: usize,
@@ -1190,6 +1230,12 @@ impl LiveIo {
                     owned,
                     queued: Instant::now(),
                     submitted: None,
+                    read_retry: data.is_none().then_some(ReadRetry {
+                        target,
+                        offset,
+                        len: len as u32,
+                        attempts: 0,
+                    }),
                 },
             ));
         }
@@ -1451,6 +1497,7 @@ impl LiveIo {
             }
         }
         let _ = self.flush_submissions();
+        let mut resubmitted = false;
         for _ in 0..self.operations.len() {
             let Some((user_data, result)) = self.ring.next_completion() else {
                 break;
@@ -1462,11 +1509,12 @@ impl LiveIo {
             let Operation {
                 request,
                 members,
-                buffer,
+                mut buffer,
                 write,
                 owned,
+                queued: _,
                 submitted,
-                ..
+                read_retry,
             } = op;
             let Some(req) = self.requests.get_mut(&request) else {
                 eprintln!("live io: operation names missing request {request}");
@@ -1504,6 +1552,53 @@ impl LiveIo {
                 }
             }
             let complete = usize::try_from(result).is_ok_and(|n| n == buffer.len);
+            // A retry never outlives the request: past its deadline or after a
+            // cancel the existing error path decides.
+            if result == -libc::EIO
+                && !write
+                && req.cancelled_at.is_none()
+                && Instant::now() < req.deadline
+            {
+                if let Some(retry) = read_retry.filter(|r| r.attempts < READ_EIO_RETRIES) {
+                    let entry = Sqe::Read {
+                        fd: retry.target.file,
+                        buf: buffer.ptr(),
+                        len: retry.len,
+                        offset: retry.offset,
+                        fixed_file: retry.target.fixed_file,
+                    };
+                    // SAFETY: the SQE names `buffer`, which moves back into
+                    // `operations` below and stays there until this token's
+                    // next terminal CQE; the file target is the one the first
+                    // submission used, and registered files are only
+                    // re-registered while `operations` is empty.
+                    if unsafe { self.ring.push(&[(entry, user_data)]) } {
+                        self.stats.read_eio_retries += 1;
+                        resubmitted = true;
+                        // The next enter consumes this SQE; its token must be
+                        // queued so submission accounting finds the operation.
+                        self.queued.push_back(user_data);
+                        self.operations.insert(
+                            user_data,
+                            Operation {
+                                request,
+                                members,
+                                buffer,
+                                write,
+                                owned,
+                                queued: Instant::now(),
+                                submitted: None,
+                                read_retry: Some(ReadRetry {
+                                    attempts: retry.attempts + 1,
+                                    ..retry
+                                }),
+                            },
+                        );
+                        continue;
+                    }
+                }
+                self.stats.read_eio_exhausted += 1;
+            }
             if !complete {
                 self.stats.errors += 1;
                 if write && !req.flush {
@@ -1614,6 +1709,11 @@ impl LiveIo {
                 }
                 on_completion(completion);
             }
+        }
+        if resubmitted {
+            // Hand the resubmitted reads to the kernel now; a waiter that
+            // only reaps would otherwise never see them complete.
+            let _ = self.flush_submissions();
         }
         let now = Instant::now();
         let expired = |at: Instant| {

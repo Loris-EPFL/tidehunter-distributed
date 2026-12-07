@@ -201,6 +201,8 @@
         "queue_ns",
         "queue_samples",
         "read_controller_resumes",
+        "read_eio_exhausted",
+        "read_eio_retries",
         "read_enters",
         "read_io_inline_ns",
         "read_io_inline_samples",
