@@ -1,7 +1,7 @@
 use crate::distributed::codec::CompleteBatch;
 use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const ALLOCATED: u64 = 1;
 const READY: u64 = 2;
@@ -37,6 +37,11 @@ pub(crate) struct OwnerQueue {
     entries: Box<[OwnerEntry]>,
     head: AtomicU64,
     parked: AtomicBool,
+    /// Commands admitted to the control channel but not yet popped by the
+    /// worker. An inline sealer turn runs only at zero: a control sent before
+    /// the turn's captured owner-order bound is counted, and a control sent
+    /// after it fences entries the turn's drain can never cross.
+    pending_controls: AtomicUsize,
 }
 
 pub(super) struct LockedOwnerOrders<'a> {
@@ -71,6 +76,7 @@ impl OwnerQueue {
                 .collect(),
             head: AtomicU64::new(1),
             parked: AtomicBool::new(false),
+            pending_controls: AtomicUsize::new(0),
         }
     }
 
@@ -252,6 +258,29 @@ impl OwnerQueue {
     pub(crate) fn unpark(&self) {
         // SeqCst preserves the same parking/wakeup order on every wake route.
         self.parked.store(false, Ordering::SeqCst);
+    }
+
+    /// Counts one command admitted to the control channel. The caller runs
+    /// inside the `owner.order` section, so Release pairs with the inline
+    /// turn's Acquire load in its own `capture_order` section: a send that
+    /// precedes the capture is always counted.
+    pub(crate) fn note_control_sent(&self) {
+        self.pending_controls.fetch_add(1, Ordering::Release);
+    }
+
+    /// Counts one command the worker popped for execution. The worker holds
+    /// the sealer token from the pop until the turn ends, so no inline turn
+    /// can observe zero while the command is still queued but unrun.
+    pub(crate) fn note_control_processed(&self) {
+        // Relaxed: a stale-high read only makes an inline turn fall back.
+        self.pending_controls.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// True while any admitted command has not been popped by the worker.
+    pub(crate) fn controls_pending(&self) -> bool {
+        // Acquire pairs with `note_control_sent`'s Release inside the
+        // `owner.order` section.
+        self.pending_controls.load(Ordering::Acquire) != 0
     }
 
     /// Stable test observation while the worker's client mutex prevents drain.

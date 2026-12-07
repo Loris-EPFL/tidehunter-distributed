@@ -60,6 +60,7 @@ pub(super) fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         polled_writes: false,
         inline_reads: true,
         queue_geometry: Default::default(),
+        submit_mode: Default::default(),
     }
 }
 

@@ -217,6 +217,7 @@ impl Fixture {
                 leased_durability: DurabilityTier::Native,
                 inline_reads: true,
                 queue_geometry: Default::default(),
+                submit_mode: Default::default(),
             },
             durable_cut: Default::default(),
             recovery: Default::default(),

@@ -3263,6 +3263,10 @@ struct ClientWorker {
     thread: Mutex<Option<JoinHandle<()>>>,
     queue: Arc<OwnerQueue>,
     accounting: Arc<WorkerAccounting>,
+    /// The sealer token and the caller-run turn state (design §1 of
+    /// local://InlineSubmit-design.md): shared with the push site so a
+    /// caller can run a sealer turn when this worker is idle-parked.
+    inline_submit: Arc<write_core::inline_submit::InlineSubmitState>,
     #[cfg(test)]
     failure: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]

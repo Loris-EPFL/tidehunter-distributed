@@ -33,7 +33,7 @@ fn record_lease_reservations(
 /// The stage a leased write failure belongs to. A resume that refused or
 /// failed names `live_resume`, so an operator can tell a broken link from a
 /// broken frame in the first-failure record.
-fn leased_failure_stage(client: &mut Client, stage: &'static str) -> &'static str {
+pub(super) fn leased_failure_stage(client: &mut Client, stage: &'static str) -> &'static str {
     if client.take_resume_failure() {
         "live_resume"
     } else {
@@ -92,6 +92,20 @@ impl ClientWorker {
         let worker_queue = Arc::clone(&queue);
         let accounting = Arc::new(WorkerAccounting::default());
         let worker_accounting = Arc::clone(&accounting);
+        // The sealer token and the caller-run turn state (design §1 of
+        // local://InlineSubmit-design.md): the worker holds the token across
+        // its turns and releases it only at the idle park; a caller that
+        // pushed READY may take it and run the same turn inline.
+        let policy = Arc::new(policy);
+        let inline_submit = super::inline_submit::InlineSubmitState::new(
+            queue_capacity,
+            Arc::clone(&policy),
+            Arc::clone(&completion),
+            Arc::clone(&accounting),
+            Arc::clone(&failure),
+            Arc::clone(&first_failure),
+        );
+        let sealer = Arc::clone(&inline_submit);
         #[cfg(test)]
         let caller_failure = Arc::clone(&failure);
         #[cfg(test)]
@@ -191,6 +205,10 @@ impl ClientWorker {
                         }
                         true
                     };
+                // The sealer token: held across turns, released only at the
+                // idle park (design §1). While this worker sleeps, a caller
+                // that pushed READY may run its turn inline.
+                let mut sealer_token = sealer.lock_sealer();
                 // Long-lived owner: bounded work each turn, ending on drained
                 // disconnection or the first fail-stop condition.
                 'worker: loop {
@@ -205,6 +223,20 @@ impl ClientWorker {
                         client.record_live_write_error();
                         break;
                     }
+                    // A caller-run turn may have left groups and a deferred
+                    // frame for this worker (design §2). Both are taken
+                    // before the ring drain: the handoff groups are older
+                    // than any entry the ring still holds, and the idle gate
+                    // guarantees `queued` is empty whenever an inline turn
+                    // ran.
+                    let handoff = sealer.take_handoff();
+                    if !handoff.groups.is_empty() {
+                        queued.extend(handoff.groups);
+                    }
+                    // The worker's own deferred frame implies it never
+                    // idle-parked, so an inline handoff cannot arrive while
+                    // one is pending.
+                    deferred = handoff.deferred.or(deferred);
                     // Snapshot allocations and all controls that fit our bounded
                     // local metadata under owner.order. A later successful send
                     // cannot fence any entry below this captured bound.
@@ -227,6 +259,7 @@ impl ClientWorker {
                             let Some(control) = controls.pop_front() else {
                                 unreachable!("observed ordered control");
                             };
+                            worker_queue.note_control_processed();
                             queued.push_back(WorkerItem::Control(control.command));
                             continue;
                         }
@@ -289,6 +322,16 @@ impl ClientWorker {
                             client.record_live_write_error();
                             break;
                         }
+                        // Drain reservations a caller-run turn left in the
+                        // client queue (design §1): the inline caller does
+                        // not touch this thread's extent queue. In worker
+                        // mode the queue is empty here, because submissions
+                        // drain it immediately.
+                        record_lease_reservations(
+                            &mut client,
+                            &mut allocations,
+                            &worker_accounting,
+                        );
                         // Reap completions first: a harvested flight is the slot
                         // the next frame may use, and harvesting publishes
                         // nothing.
@@ -366,7 +409,10 @@ impl ClientWorker {
                                     break;
                                 }
                                 match client.connection_profile(true, false) {
-                                    Ok(_) => profile_enabled = true,
+                                    Ok(_) => {
+                                        profile_enabled = true;
+                                        sealer.set_profile_active(true);
+                                    }
                                     Err(_) => record_write_profile_error(&write_profile, true),
                                 }
                             }
@@ -428,57 +474,6 @@ impl ClientWorker {
                                     }
                                 }
                             }
-                            let budget = client.live_group_budget();
-                            let mut take = 0usize;
-                            let mut count = 0usize;
-                            let mut frame_full = false;
-                            let mut payload =
-                                crate::distributed::tcp::LiveGroupBudget::EMPTY_PAYLOAD;
-                            for command in &queued {
-                                let WorkerItem::Append(batches, _) = command else {
-                                    break;
-                                };
-                                if batches[0].version().epoch != epoch {
-                                    break;
-                                }
-                                match budget.extend(count, payload, batches) {
-                                    Some((next_count, next_payload)) => {
-                                        count = next_count;
-                                        payload = next_payload;
-                                        take += 1;
-                                    }
-                                    // The first group is sent alone even if it
-                                    // exceeds the budget, so the owner reports the
-                                    // real limit error.
-                                    None if take == 0 => {
-                                        take = 1;
-                                        break;
-                                    }
-                                    None => {
-                                        frame_full = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            // A frame at its member cap cannot grow even when
-                            // no further group is queued to prove it.
-                            frame_full |= count >= budget.max_batches();
-                            // S6 adaptive seal (design note §5.5-§5.6).
-                            // `unresolved` counts this owner's READY groups
-                            // plus the members of every frame still in
-                            // flight: the caller occupancy the coalescing
-                            // bound divides by `p_min`. The bound is
-                            // structural, not a timer.
-                            let unresolved = queued
-                                .iter()
-                                .map(|item| match item {
-                                    WorkerItem::Append(batches, _) => batches.len(),
-                                    WorkerItem::Control(_) => 0,
-                                })
-                                .sum::<usize>()
-                                .saturating_add(client.leased_members_in_flight());
-                            let k_target =
-                                policy.seal.k_target(unresolved, client.leased_seal_limit());
                             // `max_wait_us == 0` keeps the default path free
                             // of any clock read.
                             let waited_us = if policy.seal.max_wait_us == 0 {
@@ -488,13 +483,15 @@ impl ClientWorker {
                                     since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
                                 })
                             };
-                            let seal_now = take != 0
-                                && client.leased_seal_now(
-                                    k_target,
-                                    policy.seal.max_wait_us,
-                                    frame_full,
-                                    waited_us,
-                                );
+                            // The shared budget/seal decision: a caller-run
+                            // inline turn makes identical decisions through
+                            // the same function (design §9).
+                            let decision = super::inline_submit::seal_decision(
+                                &client, &policy, &queued, epoch, waited_us,
+                            );
+                            let take = decision.take;
+                            let frame_full = decision.frame_full;
+                            let seal_now = decision.seal_now;
                             if seal_now {
                                 seal_wait_since = None;
                             } else if take != 0 && policy.seal.max_wait_us != 0 {
@@ -795,10 +792,20 @@ impl ClientWorker {
                         && client.leased_flights_in_flight() == 0
                         && deferred.is_none()
                     {
+                        // Flag the park before the queue handshake: a push
+                        // site that finds the token busy with this flag set
+                        // wakes the worker even inside the handshake window
+                        // (design §3). A park that aborts clears the flag.
+                        sealer.note_worker_parked(true);
                         if !worker_queue.park() {
+                            sealer.note_worker_parked(false);
                             continue;
                         }
                         drop(client);
+                        // Release the sealer token only here: a caller that
+                        // pushed READY may run its turn inline while this
+                        // worker sleeps (design §1).
+                        drop(sealer_token);
                         if controls.len() == queue_capacity {
                             receiver.park_full();
                         } else {
@@ -808,6 +815,8 @@ impl ClientWorker {
                                 Err(_) => disconnected = true,
                             }
                         }
+                        sealer_token = sealer.lock_sealer();
+                        sealer.note_worker_parked(false);
                         worker_queue.unpark();
                         continue;
                     }
@@ -1001,6 +1010,7 @@ impl ClientWorker {
                             Err(_) => record_write_profile_error(&write_profile, false),
                         }
                         profile_enabled = false;
+                        sealer.set_profile_active(false);
                         progressed = true;
                     }
 
@@ -1070,6 +1080,7 @@ impl ClientWorker {
                                         record_write_profile_error(&write_profile, true);
                                         profile_enabled = false;
                                     }
+                                    sealer.set_profile_active(profile_enabled);
                                     let _ = reply.send(result);
                                 }
                                 Command::FinishProfile(reply) => {
@@ -1089,6 +1100,7 @@ impl ClientWorker {
                                     } else {
                                         Ok(())
                                     };
+                                    sealer.set_profile_active(profile_enabled);
                                     let _ = reply.send(result);
                                 }
                                 Command::QueueReady => {}
@@ -1142,6 +1154,17 @@ impl ClientWorker {
                             let _ = reply.send(Err(LocalDbError::unknown(version, &message)));
                         }
                     }
+                    // A caller-run turn may have left excess groups and a
+                    // deferred frame in the handoff slot. They never reached
+                    // a ring slot, so take_unresolved_members cannot see
+                    // them; answer them here or their callers hang.
+                    let handoff = sealer.take_handoff();
+                    super::inline_submit::answer_queued_unknown(handoff.groups.into(), &message);
+                    if let Some((_epoch, _batches, members)) = handoff.deferred {
+                        for (version, _, reply) in members {
+                            let _ = reply.send(Err(LocalDbError::unknown(version, &message)));
+                        }
+                    }
                     // Take only ownership under the lock. Terminal DMA drain
                     // stays on this worker, outside the mutex needed by shutdown.
                     let failed_writer = worker_client.lock().take_failed_live_writer();
@@ -1188,6 +1211,7 @@ impl ClientWorker {
             thread: Mutex::new(Some(thread)),
             queue,
             accounting,
+            inline_submit,
             #[cfg(test)]
             failure: caller_failure,
             #[cfg(test)]

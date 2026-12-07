@@ -71,6 +71,7 @@ pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) 
         polled_writes: false,
         inline_reads: false,
         queue_geometry: Default::default(),
+        submit_mode: Default::default(),
     };
 }
 

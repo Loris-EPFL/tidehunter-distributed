@@ -1058,6 +1058,7 @@ fn live_frame_can_fill_one_fragment() {
         leased_durability: super::super::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        submit_mode: Default::default(),
     };
     assert!(config.validate().is_ok());
     assert_eq!(

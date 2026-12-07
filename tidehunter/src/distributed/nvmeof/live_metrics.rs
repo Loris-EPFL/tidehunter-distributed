@@ -304,6 +304,11 @@ counter_fields!(
     leased_frame_batches,
     /// io_uring submit system calls of the write queue (frames per submission).
     write_submit_calls,
+    /// io_uring enter calls on the write path: submit, wait, or a polled reap
+    /// with nothing queued. The caller-run inline turn merges its submit and
+    /// its wait into one enter, so enters per leased frame is where that
+    /// saving is visible.
+    write_enters,
     /// io_uring enter calls on the read path: submit, wait, or a polled reap
     /// with nothing queued. The inline read merges its submit and its wait into
     /// one enter, so enters per completed read falls from two to one.
@@ -587,6 +592,10 @@ impl LiveNvmeCounters {
     pub(crate) fn record_write_submit_calls(&self, calls: u64) {
         // Relaxed: syscall evidence, not SQE ownership publication.
         self.write_submit_calls.fetch_add(calls, Ordering::Relaxed);
+    }
+    pub(crate) fn record_write_enters(&self, enters: u64) {
+        // Relaxed: syscall evidence, not SQE ownership publication.
+        self.write_enters.fetch_add(enters, Ordering::Relaxed);
     }
     pub(crate) fn record_read_enters(&self, enters: u64) {
         // Relaxed: syscall evidence, not SQE ownership publication.

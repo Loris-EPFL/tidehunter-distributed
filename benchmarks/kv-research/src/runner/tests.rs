@@ -3764,6 +3764,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "read_enters",
         "leased_frame_batches",
         "write_submit_calls",
+        "write_enters",
         "owner_drains",
         "owner_drain_batches",
         "owner_drain_stop_empty",

@@ -50,6 +50,24 @@ pub enum LeasedSync {
     GroupFlush,
 }
 
+/// Who runs the sealer turn for a leased frame.
+///
+/// `Worker` keeps the owner worker as the single sealer: a READY hand-off
+/// wakes the worker, which drains, seals, submits, harvests and publishes.
+/// `Caller` lets the caller that pushed READY run the same turn itself when
+/// the worker is idle-parked (sealer token, see
+/// `remote_db/write_core/inline_submit.rs`), falling back to the worker wake
+/// whenever the token is held or a precondition fails. The lease-cursor CAS,
+/// the CQE-as-durability-proof contract and publication order are unchanged
+/// in both modes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmitMode {
+    #[default]
+    Worker,
+    Caller,
+}
+
 /// Stable identity for one storage owner when several owners share a target VM.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +115,10 @@ pub struct LiveClientConfig {
     pub inline_reads: bool,
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
+    /// Who runs the sealer turn: the owner worker (default) or an idle
+    /// caller holding the sealer token. See [`SubmitMode`].
+    #[serde(default)]
+    pub submit_mode: SubmitMode,
 }
 fn default_inline_reads() -> bool {
     true
@@ -224,6 +246,7 @@ impl LiveClientConfig {
             polled_writes: self.polled_writes,
             inline_reads: self.inline_reads,
             queue_geometry: self.queue_geometry,
+            submit_mode: self.submit_mode,
         }))
     }
 
@@ -4043,6 +4066,24 @@ impl super::Client {
     /// (`remote_db.rs:3252-3260,3332`), which the ring poll turns into a
     /// completion.
     pub(crate) fn wait_leased_flights(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
+        // Enter accounting: every io_uring enter this call issues (the packed
+        // flush, the spin or park submit, the wait itself) lands in the delta
+        // recorded here, so `write_enters` covers the whole write path; the
+        // harvest pass adds its own delta in `record_write_io`.
+        let (enters_before, submits_before) = self.live_writer.as_ref().map_or((0, 0), |writer| {
+            let stats = writer.io.stats();
+            (stats.enters, stats.submit_calls)
+        });
+        let result = self.wait_leased_flights_inner(worker_wake);
+        if let (Some(counters), Some(writer)) = (&self.live_counters, self.live_writer.as_ref()) {
+            let stats = writer.io.stats();
+            counters.record_write_enters(stats.enters.saturating_sub(enters_before));
+            counters.record_write_submit_calls(stats.submit_calls.saturating_sub(submits_before));
+        }
+        result
+    }
+
+    fn wait_leased_flights_inner(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
         // A wait is a pause in submission, so it is the flush point for an
         // open packed page: no frame may wait for an I/O that will not start.
         if self.live_leased.packed.can_flush() {

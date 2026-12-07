@@ -834,6 +834,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Write-queue io_uring enter calls that consumed an SQE",
         ),
         (
+            "write_enters_total",
+            c.write_enters,
+            false,
+            "Write-path io_uring enter calls: submit, wait or polled reap",
+        ),
+        (
             "read_enters_total",
             c.read_enters,
             false,

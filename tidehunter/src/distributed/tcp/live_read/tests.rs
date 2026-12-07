@@ -78,6 +78,7 @@ pub(crate) fn configure_local_client(client: &mut Client) {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        submit_mode: Default::default(),
     });
 }
 
@@ -767,6 +768,7 @@ fn lane(slots: usize) -> Lane {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        submit_mode: Default::default(),
     });
     let mut cache = LiveReadCache::with_max_requests(4);
     for (file, (batch, position)) in [(&first, a), (&second, b)].into_iter().enumerate() {

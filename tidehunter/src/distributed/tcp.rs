@@ -58,7 +58,7 @@ pub use super::nvmeof::LiveQueueGeometry;
 #[cfg(test)]
 pub(crate) use live_client::leased_tests;
 pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
-pub use live_client::{LeasedSync, LiveClientConfig, LiveInitiatorIdentity};
+pub use live_client::{LeasedSync, LiveClientConfig, LiveInitiatorIdentity, SubmitMode};
 pub(crate) use reactor::HostClient;
 mod live_control;
 pub(super) mod live_read;

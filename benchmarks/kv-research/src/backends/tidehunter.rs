@@ -138,6 +138,11 @@ struct ExternalLiveNvmeof {
     lease_ahead: bool,
     #[serde(default)]
     polled_writes: bool,
+    /// Who runs the sealer turn: the owner worker (default) or an idle
+    /// caller holding the sealer token. See
+    /// `tidehunter::distributed::tcp::SubmitMode`.
+    #[serde(default)]
+    submit_mode: tidehunter::distributed::tcp::SubmitMode,
 }
 
 #[derive(Debug, Deserialize)]
@@ -459,6 +464,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     let live_client = tidehunter::distributed::tcp::LiveClientConfig {
         lease_ahead: live.lease_ahead,
         polled_writes: live.polled_writes,
+        submit_mode: live.submit_mode,
         host_nqn: host_nqn.clone(),
         host_id: *host_id,
         owner_identities: live_identities
@@ -1105,6 +1111,7 @@ async fn open_with_shape_and_index(
         serde_json::json!(live.max_inflight_requests.min(occupancy));
     effective_configuration["live_lease_ahead"] = serde_json::json!(live.lease_ahead);
     effective_configuration["live_polled_writes"] = serde_json::json!(live.polled_writes);
+    effective_configuration["live_submit_mode"] = serde_json::json!(live.submit_mode);
     let live_write_evidence = serde_json::json!({
         "leased_durability": live.leased_durability,
         "inline_reads": live.inline_reads,

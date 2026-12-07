@@ -92,12 +92,15 @@ impl OwnerSender {
     }
 
     pub fn try_send(&self, command: Command) -> Result<(), mpsc::TrySendError<Command>> {
+        // A wake hint does not fence the queue; only an admitted command is
+        // counted for the inline sealer turn's control fence.
+        let is_hint = matches!(command, Command::QueueReady);
         let result = self.queue.capture_order(|before_owner_seq| {
             let sender = self.sender.lock();
             let Some(sender) = sender.as_ref() else {
                 return Err(mpsc::TrySendError::Disconnected(command));
             };
-            sender
+            let sent = sender
                 .try_send(OrderedCommand {
                     before_owner_seq,
                     command,
@@ -107,7 +110,14 @@ impl OwnerSender {
                     mpsc::TrySendError::Disconnected(ordered) => {
                         mpsc::TrySendError::Disconnected(ordered.command)
                     }
-                })
+                });
+            if sent.is_ok() && !is_hint {
+                // The increment must land inside this owner.order section:
+                // an inline sealer turn reads the counter in its own capture
+                // section, so a send that precedes the capture is counted.
+                self.queue.note_control_sent();
+            }
+            sent
         });
         // Full local control metadata stops channel receives. Consequently a
         // READY hint can find the channel full; it must still wake this token.

@@ -176,6 +176,7 @@ impl Fixture {
                     leased_durability: tier,
                     inline_reads: true,
                     queue_geometry: Default::default(),
+                    submit_mode: Default::default(),
                 },
                 crate::distributed::remote_db::RemoteDatabaseConfig::MAX_OWNER_APPEND_OCCUPANCY,
             )

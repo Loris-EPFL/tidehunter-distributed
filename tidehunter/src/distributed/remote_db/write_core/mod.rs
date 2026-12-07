@@ -24,6 +24,9 @@ mod dependencies;
 mod drop_cells;
 mod floor;
 pub(super) mod inflight;
+pub(super) mod inline_submit;
+#[cfg(test)]
+mod inline_submit_tests;
 pub(super) mod owner_queue;
 pub(super) mod owner_sender;
 pub(in crate::distributed::remote_db) mod publisher_actor;

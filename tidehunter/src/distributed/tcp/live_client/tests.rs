@@ -113,6 +113,7 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        submit_mode: Default::default(),
     };
     assert!(config.validate().is_ok());
     let mut old = serde_json::to_value(&config).unwrap();

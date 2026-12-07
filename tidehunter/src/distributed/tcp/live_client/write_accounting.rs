@@ -111,6 +111,7 @@ pub(super) fn record_write_io(
             .saturating_sub(before.completed_write_bytes),
     );
     counters.record_write_submit_calls(after.submit_calls.saturating_sub(before.submit_calls));
+    counters.record_write_enters(after.enters.saturating_sub(before.enters));
     let submissions = after.submissions.saturating_sub(before.submissions);
     if submissions != 0 {
         counters.record_timing(

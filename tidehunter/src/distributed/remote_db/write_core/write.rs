@@ -5,6 +5,7 @@ use super::super::{
 use super::Dependency;
 use super::core::WriteCore;
 use super::inflight::InFlightEntry;
+use super::inline_submit;
 use super::owner_queue::OwnerQueue;
 use super::publisher_actor::AbortedAllocation;
 use super::sequencer::{Resolution, SlotPublication};
@@ -14,6 +15,7 @@ use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
 use crate::distributed::remote_db::concurrent::{WriteCredit, WriteGrant};
+use crate::distributed::tcp::SubmitMode;
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
 use smallvec::SmallVec;
@@ -1042,16 +1044,19 @@ impl WriteCore {
                     // Enter before READY: the worker's dequeue leave cannot precede it.
                     self.write_timeline
                         .wait_enter(WriteWait::OwnerEnqueueToDequeue, 1);
-                    // One W1 wake attempt per READY handoff. It is coalesced when no
-                    // new hint was sent: the worker was not parked (it rechecks the
-                    // queue before parking) or its bounded hint channel was full.
+                    // One W1 wake attempt per READY handoff. Worker mode:
+                    // the hint is coalesced when no new hint was sent
+                    // because the worker was not parked (it rechecks the
+                    // queue before parking) or its bounded hint channel was
+                    // full. Caller mode: the sealer token decides — an idle
+                    // worker's turn runs inline on this thread (design §3).
                     let coalesced = if self.clients[plan.owner].queue.ready(
                         allocation.owner_sequence,
                         allocation.sequence,
                         batch,
                         sampled,
                     ) {
-                        self.wake_owner(plan.owner)?
+                        self.after_ready(plan.owner)?
                     } else {
                         true
                     };
@@ -1076,6 +1081,41 @@ impl WriteCore {
             );
             return Ok(queued);
         }
+    }
+
+    /// The READY hand-off's wake obligation in the configured submit mode.
+    ///
+    /// Worker mode keeps today's wake. Caller mode lets the sealer token
+    /// decide: when the token is free the worker is idle-parked and this
+    /// thread runs the turn inline; when the token is busy and the worker is
+    /// the parked side, this thread wakes it. An unset parked flag with a
+    /// busy token means the worker itself holds the token and rechecks the
+    /// queue before its next park, so no wake is needed (design §3).
+    fn after_ready(&self, owner: usize) -> Result<bool, LocalDbError> {
+        if self.config.live_nvme.submit_mode != SubmitMode::Caller {
+            return self.wake_owner(owner);
+        }
+        let client_worker = &self.clients[owner];
+        let inline = &client_worker.inline_submit;
+        let Some(token) = inline.try_seal() else {
+            if inline.worker_parked() {
+                return self.wake_owner(owner);
+            }
+            return Ok(true);
+        };
+        let mut client = client_worker.client.lock();
+        let outcome = inline_submit::run_inline_turn(
+            inline,
+            &mut client,
+            &client_worker.queue,
+            &self.write_timeline,
+        );
+        drop(client);
+        drop(token);
+        if outcome.wake {
+            return self.wake_owner(owner);
+        }
+        Ok(true)
     }
 
     fn abort_window(
