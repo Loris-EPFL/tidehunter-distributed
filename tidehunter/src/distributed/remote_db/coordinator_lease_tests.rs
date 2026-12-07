@@ -207,7 +207,7 @@ fn a_shutdown_slower_than_the_lease_keeps_the_owner_leased_until_the_seal() {
     let (checkpointing_tx, checkpointing_rx) = std::sync::mpsc::sync_channel(1);
     let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
     db.core.test_hooks.lock().checkpoint_pause = Some((checkpointing_tx, resume_rx));
-    // Drive the Sui close path: the concurrent facade's shutdown owns it.
+    // Drive the adapter close path: the concurrent facade's shutdown owns it.
     let concurrent = ConcurrentRemoteDatabase::new(db).expect("the concurrent facade opens");
     let shutdown = std::thread::spawn(move || concurrent.shutdown());
     checkpointing_rx

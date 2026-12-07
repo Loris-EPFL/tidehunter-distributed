@@ -470,16 +470,16 @@ fn native_sharding_option_controls_hybrid_promotion_and_reopen() {
         };
         let config = fixture.config.clone().with_native_index(&native);
         let open = || {
-            crate::distributed::sui::Db::open_remote_local_fixture(
+            crate::distributed::db::Db::open_remote_local_fixture(
                 &fixture.authority(),
                 fixture.shape.clone(),
                 config.clone(),
             )
-            .expect("open Sui adapter")
+            .expect("open adapter")
         };
         let db = open();
         let ks = db.ks("root");
-        let shard_count = |db: &crate::distributed::sui::Db| {
+        let shard_count = |db: &crate::distributed::db::Db| {
             let count = std::sync::atomic::AtomicUsize::new(0);
             db.remote_for_test()
                 .write_core()

@@ -564,7 +564,7 @@ fn protected_summary_entries_survive_streaming_warm_and_demand_churn() {
     assert!(cache.protected_retained_bytes > 0);
 }
 #[test]
-fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
+fn db_shape_skip_set_exempts_only_low_reuse_aliases() {
     let mut builder = KeyShapeBuilder::new();
     for name in [
         "checkpoint_content",
@@ -579,7 +579,7 @@ fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
     }
     let shape = builder.build();
     let budget = 32 * 1024;
-    let cache = ReadCache::new_with_policy(budget, ReadCachePolicy::for_sui_shape(&shape));
+    let cache = ReadCache::new_with_policy(budget, ReadCachePolicy::for_shape(&shape));
 
     for (version, keyspace) in shape.iter_ks().enumerate() {
         let (reference, mutation) =
@@ -604,16 +604,14 @@ fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
         );
     }
 
-    // Sui epoch/perpetual shapes lack the protected checkpoint family and
+    // Epoch/perpetual shapes lack the protected checkpoint family and
     // therefore keep ordinary read-after-write warming for alias-like names.
     let mut builder = KeyShapeBuilder::new();
     builder.add_key_space("checkpoint_by_digest", 1, 1, KeyType::uniform(1));
     builder.add_key_space("watermarks", 1, 1, KeyType::uniform(1));
     let non_checkpoint_shape = builder.build();
-    let non_checkpoint = ReadCache::new_with_policy(
-        budget,
-        ReadCachePolicy::for_sui_shape(&non_checkpoint_shape),
-    );
+    let non_checkpoint =
+        ReadCache::new_with_policy(budget, ReadCachePolicy::for_shape(&non_checkpoint_shape));
     let (reference, mutation) = record_for_keyspace(20, b"contents", 0);
     let warmed =
         non_checkpoint.prepare_post_publish(reference.identity, reference.keyspace, &mutation);

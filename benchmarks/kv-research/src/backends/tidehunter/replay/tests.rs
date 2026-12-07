@@ -14,9 +14,9 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tidehunter::distributed::db;
 use tidehunter::distributed::durability::DurabilityTier;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
-use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::{
     LiveTargetPool, OwnerHost, OwnerHostConfig, TcpLimits, TlsFiles, Transport,
 };
@@ -48,7 +48,7 @@ fn tls() -> TlsFiles {
 }
 /// Leased coordinator configuration of node DB `id` with one owner at `address`.
 fn remote_config(id: u16, address: &str) -> RemoteDatabaseConfig {
-    serde_json::from_value(serde_json::json!({
+    let mut config: RemoteDatabaseConfig = serde_json::from_value(serde_json::json!({
         "storage":{"partitions":[0],
             "batch_limits":{"max_operations":519,"max_encoded_bytes":500000},
             "group_limits":{"max_batches":32,"max_encoded_bytes":2097152},
@@ -68,7 +68,10 @@ fn remote_config(id: u16, address: &str) -> RemoteDatabaseConfig {
             "inline_reads":true,"lease_ahead":true,"polled_writes":false
         }
     }))
-    .unwrap()
+    .unwrap();
+    // Pin the Sui production profile: the engine default is neutral now.
+    config.index = crate::sui_profile::sui_profile();
+    config
 }
 /// Valid leased replay options for the three node databases (also used by the
 /// mainnet replay admission test).
@@ -227,7 +230,7 @@ fn fixture_at(
             crate::backends::tidehunter::OpenKind::Create
         };
         let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
-        let db = sui::Db::open_remote_with_local_live_fixture(
+        let db = db::Db::open_remote_with_local_live_fixture(
             &base.join("coordinator"),
             shape,
             config.clone(),

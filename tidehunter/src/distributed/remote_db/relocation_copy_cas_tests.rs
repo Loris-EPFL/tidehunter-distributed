@@ -5,7 +5,7 @@ use super::copy_durable_pass_tests::{
     COPY_WAIT, KIB, VALUE, WAIT, fill, fixture_with_batch_bytes, newest_cut, open, shape,
 };
 use super::*;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use std::sync::atomic::AtomicBool;
 
 /// The indexed physical position of `key`: `(generation, offset)`.

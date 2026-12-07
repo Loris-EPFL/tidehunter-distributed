@@ -241,7 +241,7 @@ fn a_variable_length_blob_keeps_modified_and_removed_rows() {
     );
 }
 
-/// A reduced key (Sui's `key_reduction`): the index holds four bytes of an
+/// A reduced key (the `key_reduction` shape): the index holds four bytes of an
 /// eight-byte key.
 #[test]
 fn a_reduction_keyspace_blob_round_trips() {

@@ -1,5 +1,4 @@
 use super::*;
-use tidehunter::distributed::remote_db::HybridIndexConfig;
 use tidehunter::distributed::tcp::LeasedSync;
 use tidehunter::key_shape::KeyType;
 
@@ -53,7 +52,7 @@ fn benchmark_spec_translates_to_the_leased_per_owner_route() {
 
 #[test]
 fn qualification_index_geometry_reaches_the_coordinator_config() {
-    let production = HybridIndexConfig::default();
+    let production = crate::sui_profile::sui_profile();
     let spec = spec(
         PathBuf::from("/fixture"),
         DurabilityTier::Native,
@@ -62,11 +61,11 @@ fn qualification_index_geometry_reaches_the_coordinator_config() {
     let config = spec.remote_config().unwrap();
     assert_eq!(
         config.index.frag_size, production.frag_size,
-        "absent index row keeps the production fragment"
+        "absent index row keeps the profile fragment"
     );
     assert_eq!(
         config.index.wal_file_size, production.wal_file_size,
-        "absent index row keeps the production WAL file size"
+        "absent index row keeps the profile WAL file size"
     );
     let mut small = spec;
     small.index = Some(FixtureIndexGeometry {
@@ -82,7 +81,7 @@ fn qualification_index_geometry_reaches_the_coordinator_config() {
     );
     assert_eq!(
         config.index.max_index_maps, production.max_index_maps,
-        "unset index rows keep their production values"
+        "unset index rows keep their profile values"
     );
 }
 

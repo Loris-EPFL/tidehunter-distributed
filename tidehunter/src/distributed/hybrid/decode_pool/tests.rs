@@ -12,7 +12,7 @@ use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use std::time::Duration;
 
-/// A one-keyspace shape with the uniform key the Sui crosswalk uses.
+/// A one-keyspace shape with the uniform key the crosswalk uses.
 fn shape() -> KeyShape {
     let mut builder = KeyShapeBuilder::new();
     builder.add_key_space("ordinary_application_data", 1, 1, KeyType::uniform(1));

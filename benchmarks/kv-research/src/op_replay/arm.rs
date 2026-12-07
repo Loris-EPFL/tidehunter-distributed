@@ -1,4 +1,4 @@
-//! The two replay arms behind one adapter: native `sui::Db::open_native`, and
+//! The two replay arms behind one adapter: native `db::Db::open_native`, and
 //! leased on the shared leased fixture route (`crate::leased_fixture`) with
 //! one in-process owner (rootless ordinary-file live I/O). Both arms receive
 //! the recorded key shape with replay relocation filters attached.
@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use tidehunter::config::Config;
 use tidehunter::distributed::codec::BatchLimits;
+use tidehunter::distributed::db;
 use tidehunter::distributed::durability::DurabilityTier;
 use tidehunter::distributed::group::GroupLimits;
-use tidehunter::distributed::sui;
 use tidehunter::key_shape::{
     Compactor, KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType,
 };
@@ -236,7 +236,7 @@ pub(super) fn native_config(yaml: &str) -> BackendResult<Config> {
     serde_yaml::from_str(yaml).map_err(|error| format!("recorded native config: {error}").into())
 }
 
-fn engine<T>(result: sui::Result<T>) -> BackendResult<T> {
+fn engine<T>(result: db::Result<T>) -> BackendResult<T> {
     result.map_err(|error| format!("{error:?}").into())
 }
 
@@ -307,7 +307,7 @@ pub(super) fn leased_owner(
 pub(super) struct Arm {
     pub kind: Kind,
     pub path: PathBuf,
-    pub db: Option<Arc<sui::Db>>,
+    pub db: Option<Arc<db::Db>>,
     pub decisions: Arc<Mutex<Decisions>>,
     pub strategy: RelocationStrategy,
     /// Native metrics with collection on: the relocation terminal-position gauge
@@ -327,7 +327,7 @@ impl Arm {
         }
     }
 
-    pub(super) fn db(&self) -> BackendResult<&Arc<sui::Db>> {
+    pub(super) fn db(&self) -> BackendResult<&Arc<db::Db>> {
         self.db
             .as_ref()
             .ok_or_else(|| format!("{}: database is not open", self.kind.name()).into())
@@ -366,7 +366,7 @@ impl Arm {
                 }
                 let metrics = Metrics::new_in_enabled(&prometheus::Registry::new(), true);
                 self.metrics = Some(Arc::clone(&metrics));
-                let db = engine(sui::Db::open_native(
+                let db = engine(db::Db::open_native(
                     &self.path,
                     shape,
                     Arc::new(config),
@@ -439,7 +439,7 @@ impl Arm {
         result.map(|()| evidence)
     }
 
-    fn native_pass(&self, db: &sui::Db) -> BackendResult<()> {
+    fn native_pass(&self, db: &db::Db) -> BackendResult<()> {
         if self.strategy != RelocationStrategy::WalBased {
             return Err(format!(
                 "TraceRelocationUnsupportedStrategy: the native fence accepts only WalBased, recorded {:?}",
@@ -462,7 +462,7 @@ impl Arm {
     }
 
     /// Typed-store `flush` at the Sui pin (`typed-store/src/rocks/mod.rs:206-222`):
-    /// a no-op on native, `sui::Db::flush` (Exact checkpoint) on the remote backend.
+    /// a no-op on native, `db::Db::flush` (Exact checkpoint) on the remote backend.
     pub(super) fn typed_store_flush(&self) -> BackendResult<()> {
         let db = self.db()?;
         match self.kind {
@@ -475,7 +475,7 @@ impl Arm {
         if self.db.is_some() {
             return Err(format!("{}: drop of an open database", self.kind.name()).into());
         }
-        sui::Db::drop_db(&self.path).map_err(Into::into)
+        db::Db::drop_db(&self.path).map_err(Into::into)
     }
 }
 
@@ -517,7 +517,7 @@ impl ReplayBackend for Arm {
 }
 
 /// Engine handle of a canonical recorded keyspace ID.
-pub(super) fn keyspace(db: &sui::Db, id: u32) -> BackendResult<KeySpace> {
+pub(super) fn keyspace(db: &db::Db, id: u32) -> BackendResult<KeySpace> {
     db.shape()
         .iter_ks()
         .find(|desc| u32::from(desc.id().as_u8()) == id && !desc.destroyed())
@@ -529,7 +529,7 @@ pub(super) type KeySet = BTreeSet<(u32, Vec<u8>)>;
 
 /// Every visible key of every live keyspace, from forward live iterators.
 /// A key returned twice is an engine error, never silently merged.
-pub(super) fn key_set(db: &Arc<sui::Db>) -> BackendResult<KeySet> {
+pub(super) fn key_set(db: &Arc<db::Db>) -> BackendResult<KeySet> {
     let mut keys = KeySet::new();
     for desc in db.shape().iter_ks().filter(|desc| !desc.destroyed()) {
         let id = u32::from(desc.id().as_u8());
@@ -582,7 +582,7 @@ pub(super) fn canonical_digest<K: AsRef<[u8]>, V: AsRef<[u8]>>(
 }
 
 /// Per-keyspace canonical digest of the visible state.
-pub(super) fn digests(db: &Arc<sui::Db>) -> BackendResult<Vec<KeyspaceDigest>> {
+pub(super) fn digests(db: &Arc<db::Db>) -> BackendResult<Vec<KeyspaceDigest>> {
     let mut out = Vec::new();
     for desc in db.shape().iter_ks().filter(|desc| !desc.destroyed()) {
         let (rows, digest) = canonical_digest(db.iterator(desc.id()).map(engine))

@@ -1,9 +1,9 @@
-//! Adapter gates over a native `sui::Db` of the same type.
+//! Adapter gates over a native `Db` of the same type.
 //!
-//! The distributed adapter is a thin layer over `sui::Db`; the owner process
+//! The distributed adapter is a thin layer over `Db`; the owner process
 //! and NVMe-oF route that a real distributed open needs are exercised by
 //! kv-research's leased fixture, not here. These gates open the same
-//! `sui::Db` type natively (no owners, one temp directory) and check the
+//! `Db` type natively (no owners, one temp directory) and check the
 //! adapter's own contribution: key shape handling, the `get_lt` bound and
 //! reversal semantics shared with the native backend, and delete/overwrite.
 
@@ -27,8 +27,8 @@ fn open_fixture() -> (tempdir::TempDir, Arc<DistributedTidehunter>, Registry) {
     let metrics = Metrics::from_config_registry(&registry, &config);
     let shape =
         KeyShape::new_single_config(KEY_BYTES, 4, KeyType::uniform(1), KeySpaceConfig::default());
-    let db = SuiDb::open_native(directory.path(), shape, config, metrics)
-        .expect("open native sui database");
+    let db =
+        Db::open_native(directory.path(), shape, config, metrics).expect("open native database");
     (
         directory,
         Arc::new(DistributedTidehunter::from_native_parts(db)),

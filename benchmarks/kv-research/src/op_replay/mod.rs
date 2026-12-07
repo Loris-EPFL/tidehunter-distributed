@@ -1,8 +1,8 @@
 //! Native-vs-leased replay of recorded Tidehunter operation streams
 //! (`checkpoint-work/golden-sui/OPS-FORMAT.md`, versions 1 and 2).
 //!
-//! Each `ops-NNNN.bin` stream is replayed into a native `sui::Db` and into a
-//! leased `sui::Db` (one in-process owner, rootless ordinary-file live I/O),
+//! Each `ops-NNNN.bin` stream is replayed into a native `db::Db` and into a
+//! leased `db::Db` (one in-process owner, rootless ordinary-file live I/O),
 //! both opened with the recorded key shape and native configuration. Both
 //! arms implement kv-research's [`ReplayBackend`](crate::backends::replay::ReplayBackend):
 //! recorded point reads, put-only batches and the background-health boundary

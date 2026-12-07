@@ -215,11 +215,11 @@ pub(super) fn reservation(
         encoded = mul(encoded, repetitions)?;
         // Coordinator index WAL geometry of this database: an external
         // document owns its index rows; a fixture override fills the rest from
-        // the production default, exactly as `Options::index` is applied.
+        // the Sui production profile, exactly as `Options::index` is applied.
         let index_frag = match &opts.external_remote_config {
             Some(remote) => remote.index.frag_size,
             None => opts.index.map_or_else(
-                || tidehunter::distributed::remote_db::HybridIndexConfig::default().frag_size,
+                || crate::sui_profile::sui_profile().frag_size,
                 |geometry| geometry.frag_size,
             ),
         };

@@ -345,7 +345,7 @@ fn wal_replay_pending_budget_requires_one_whole_group_per_owner() {
         20 * 1024 * 1024
     );
     assert!(config.recovery_page_limit().is_ok());
-    // Sui deployment uses five 12 MiB groups and a 128 MiB pending budget.
+    // A measured deployment uses five 12 MiB groups and a 128 MiB pending budget.
     config.max_pending_bytes = 128 * 1024 * 1024;
     config.storage.group_limits.max_encoded_bytes = 12 * 1024 * 1024;
     assert_eq!(

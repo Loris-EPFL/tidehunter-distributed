@@ -21,8 +21,10 @@ use crate::distributed::tcp::{
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::index::index_format::IndexIterCaches;
 use crate::key_shape::KeyType;
+use crate::relocation::RelocationStrategy;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[path = "native_parity_gates_tests.rs"]
 mod native_parity_gates;
@@ -116,7 +118,41 @@ pub(super) fn coordinator_config(
         recovery: Default::default(),
         visibility: Default::default(),
         frame_packing: Default::default(),
-        index: Default::default(),
+        // Fixtures pin the former production geometry (Sui's rows in the
+        // fork's `tidehunter_util::thdb_config`): the retirement and
+        // relocation tests assert semantics that are only observable with
+        // the production reclaim budget and flush cadence. The engine
+        // default is the neutral native rows.
+        // Known debt: the 24 rows below duplicate `sui_profile()` in
+        // kv-research. The two contracts stay separate on purpose: this pin
+        // is the fixture geometry the assertions were written against, the
+        // profile tracks the fork's production rows.
+        index: HybridIndexConfig {
+            frag_size: 1024 * 1024 * 1024,
+            max_maps: 8,
+            max_index_maps: Some(3),
+            max_dirty_keys: 1024,
+            l0_max_entries: None,
+            snapshot_written_bytes: 8 * 1024 * 1024 * 1024,
+            snapshot_unload_threshold: 15 * 1024 * 1024 * 1024 / 2,
+            unload_jitter_pct: 30,
+            num_flusher_threads: 4,
+            num_pending_promotion_threads: 4,
+            direct_io: false,
+            sync_flush: false,
+            wal_file_size: 10 * 1024 * 1024 * 1024,
+            relocation_strategy: RelocationStrategy::WalBased,
+            relocation_max_reclaim_pct: 100,
+            relocation_batch_max_bytes: None,
+            index_min_occupancy_pct: 15,
+            metrics_enabled: true,
+            open_lock_retry_timeout: Duration::from_secs(5),
+            index_auto_shard_threshold: None,
+            batch_codec: None,
+            compressed_batch_cache_bytes: None,
+            index_blob_cache_bytes: None,
+            index_blob_cache_min_bytes: 64 * 1024 * 1024,
+        },
     }
 }
 
@@ -492,7 +528,7 @@ pub(super) fn newest_cut() -> BatchVersion {
 /// Every row of `ks` visible at the publication cut, as `(full key, value)`:
 /// a native-style index walk whose entries are resolved through the value
 /// path, with tombstones (and entries the owner no longer holds) skipped, as
-/// the Sui iterator's `next_entry` does.
+/// the adapter iterator's `next_entry` does.
 pub(super) fn live_rows(db: &RemoteDatabase, ks: KeySpace) -> Vec<(Bytes, Bytes)> {
     let table = &db.core.table;
     let cut = table.current();
@@ -532,7 +568,7 @@ pub(super) fn live_rows(db: &RemoteDatabase, ks: KeySpace) -> Vec<(Bytes, Bytes)
 }
 
 /// Every index entry of `ks` at `cut` in walk order: `(reduced key, position)`,
-/// the index level of the Sui iterator without any value fetch.
+/// the index level of the adapter iterator without any value fetch.
 pub(super) fn index_entries(
     table: &HybridTable,
     ks: KeySpace,

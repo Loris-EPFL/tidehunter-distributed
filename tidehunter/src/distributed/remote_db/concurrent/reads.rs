@@ -43,7 +43,7 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// Opens a call-level read trace (`None` when tracing is off); the caller
-    /// finishes it. Sui's batch read path owns its own trace lifetime.
+    /// finishes it. The adapter's batch read path owns its own trace lifetime.
     pub(crate) fn begin_read_trace(
         &self,
         caller_id: u64,

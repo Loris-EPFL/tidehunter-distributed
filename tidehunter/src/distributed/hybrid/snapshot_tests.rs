@@ -63,7 +63,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Sui's production index values: the stale-unload window is 7.5 GiB, so a
+    /// The neutral engine default index rows: the stale-unload window is far above a
     /// freshly dirtied cell is never stale and the cadence pass leaves it alone.
     fn new(name: &str) -> Self {
         Self::with_config(name, HybridIndexConfig::default())
@@ -71,7 +71,7 @@ impl Fixture {
 
     /// A zero stale-unload window: every dirty cell is stale, so the ordinary
     /// (non-forced) cadence pass flushes everything and its cut advances. This
-    /// is how the cadence path — the one Sui runs every 8 GiB — is exercised
+    /// is how the cadence path — the one production coordinators run at their snapshot cadence — is exercised
     /// deterministically, without the forced path's flush-everything threshold.
     fn eager(name: &str) -> Self {
         Self::with_config(

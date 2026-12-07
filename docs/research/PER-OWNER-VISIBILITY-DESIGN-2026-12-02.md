@@ -122,7 +122,7 @@ storage.rs:111-119  partition_for_validated(id) = partitions[FNV1a(id.operation)
 
 `write.rs:394-401` binds that owner to the plan, and the plan is written as one
 complete batch frame to that owner. One `put_batch` therefore goes to exactly
-one owner. A Sui commit is one operation id (`wt/distributed/sui.rs:1765-1778`),
+one owner. A Sui commit is one operation id (`wt/distributed/db.rs:1765-1778`),
 so one Sui batch also goes to one owner.
 
 A **window** (`submit_many`, `write` with several inputs) can contain batches for
@@ -169,7 +169,7 @@ Keep the global cut for:
 | Consumer | Evidence |
 |---|---|
 | Snapshot and checkpoint pin | `wt/distributed/hybrid/table.rs:550-568` |
-| Iterators | `wt/distributed/sui/iter.rs:94-108` |
+| Iterators | `wt/distributed/db/iter.rs:94-108` |
 | Relocation scan | `wt/distributed/remote_db/relocation.rs:4-33` (`Q = last_processed()`) |
 | Durable cut and recovery | `wt/distributed/remote_db/durable_cut.rs:24-28`, `:807` |
 | Flush and drain | `wt/distributed/remote_db/write_core/control.rs:23-55` |
@@ -258,8 +258,8 @@ still the key's latest (`wt/large_table.rs:681-693`). With `live_cut` the
 
 ### 4.3 Sui write gate
 
-A remote commit takes the shared write gate (`wt/distributed/sui.rs:2098-2100`,
-`:2116`). Maintenance takes the exclusive gate (`sui.rs:900-907`). The gate is a
+A remote commit takes the shared write gate (`wt/distributed/db.rs:2098-2100`,
+`:2116`). Maintenance takes the exclusive gate (`db.rs:900-907`). The gate is a
 mutual-exclusion device, not a visibility device. No change.
 
 ### 4.4 Sui adapter expectations
@@ -292,10 +292,10 @@ Facts from the Sui fork:
   therefore preserved; the `mod.rs:529` note ("code after the last pipeline
   stage") is after all stages and does not reorder commits.
 * Sui's live `iter()` walks the live index with no cut
-  (`wt/distributed/sui/iter.rs:64-76`). It already sees inserted entries above
+  (`wt/distributed/db/iter.rs:64-76`). It already sees inserted entries above
   the global prefix, so `owner_prefix` does not change it.
 * `Db::checkpoint()` pins the current published cut and does **not** drain
-  (`wt/distributed/sui.rs:1843-1851`; `sui/iter.rs:87-108`). `RemoteDatabase::checkpoint()`
+  (`wt/distributed/db.rs:1843-1851`; `db/iter.rs:87-108`). `RemoteDatabase::checkpoint()`
   does drain first (`wt/distributed/remote_db/checkpoint_read.rs:25-35`).
 
 Conclusion for Sui: crash atomicity and cross-checkpoint order hold under
@@ -384,7 +384,7 @@ the registry, so N+1 can become visible first. A reader sees a dangling index
 entry.
 
 **A3. Missing write in a checkpoint.** Sui's `Db::checkpoint()` does not drain
-(`sui.rs:1843-1851`). Under `owner_prefix`, a returned put can be absent from the
+(`db.rs:1843-1851`). Under `owner_prefix`, a returned put can be absent from the
 next held checkpoint, because the checkpoint cut is the global prefix.
 
 **A4. Partial batch visibility (general form).** Any concurrent read can see one
@@ -517,13 +517,13 @@ read. Do not add it unless the A/B shows the partial-batch window matters.
 | `HybridTable::live_cut()` (Section 3.2) | `wt/distributed/hybrid/table.rs` next to `current()` (`:526-528`) |
 | `get`, `get_profiled`, `exists`, `get_many`, `get_many_live` use `live_cut()` | `wt/distributed/remote_db.rs:2277-2320`, `:2114-2121` |
 | Keep `pin_checkpoint`, `stored_target`, relocation, control on `current()` | `table.rs:507-568` |
-| Sui adapter: no change; it inherits the mode | `wt/distributed/sui.rs` |
+| Sui adapter: no change; it inherits the mode | `wt/distributed/db.rs` |
 
 ### 8.5 Slice S5: opt-in global wait
 
 Add `WriteBatch::commit_global()` (or a `wait_global: bool` on the commit call)
 that runs the existing global wait after the owner wait. Files:
-`wt/distributed/sui.rs:2088-2131`, `concurrent.rs:977-993`. Use it for the Sui
+`wt/distributed/db.rs:2088-2131`, `concurrent.rs:977-993`. Use it for the Sui
 checkpoint batch if the deployment selects `owner_prefix`.
 
 ### 8.6 Tests
@@ -537,7 +537,7 @@ checkpoint batch if the deployment selects `owner_prefix`.
 | Same-key order across owners | `write_core/scenario_tests.rs` | The later version never resolves before the predecessor publishes. |
 | Aborted allocation does not pin the floor | `write_core/scenario_tests.rs` | Abort before READY. The floor advances. |
 | Crash tests unchanged | `remote_db/drop_cells_crash_tests.rs`, `open_tests.rs`, model-check tests | Run both mode values. The recovered prefix is identical. |
-| Sui checkpoint visibility | `wt/distributed/sui_adapter_tests.rs` | Document A3: with `owner_prefix`, a checkpoint taken without drain can miss a returned put; with `commit_global` it cannot. |
+| Sui checkpoint visibility | `wt/distributed/db_adapter_tests.rs` | Document A3: with `owner_prefix`, a checkpoint taken without drain can miss a returned put; with `commit_global` it cannot. |
 
 Tests must not pin the current 48 µs numbers. They pin the ordering, not timing.
 
@@ -592,7 +592,7 @@ Section 10 answers these for the recommended scope.
 | Same key: the higher WAL position wins regardless of apply order | Yes. A lower position inserted after the latest is stored behind it; the latest stays the higher one | `wt/index/index_table/mod.rs:222-312`; paper `papers/parsed/Tidehunter-2026-v2.md:121` |
 | The hybrid `insert_published` follows the same rule | Yes. It goes through `LargeTable::insert` → `IndexTable::checked_insert`; out-of-order same-key insert is safe (stale branch). Only a debug-only flat assertion exists | `wt/distributed/hybrid/table.rs:1144-1164`; `wt/large_table.rs:2396-2412`; `wt/index/index_table/mod.rs:268-312` |
 | The dependency registry is needed for monotonic same-key reads | No for monotonicity (the index gives it). Yes for the current design: it keeps conflicting writes in version order and protects the debug invariant. Keep it | `dependencies.rs:127-147`; `publisher.rs:304-318`; `docs/research/supervisor-report-2026-10-29/main.tex:115`, `:129` |
-| Sui commits checkpoints concurrently or out of order on native TideHunter | No. The stage watch serializes `CommitTransactionOutputs` for every backend, and the stage ends after `db_batch.write()` returns. The native backend commits through the same synchronous path. Sui does accept separate-batch gaps (the post-processing index batch is its own commit) | `sui/.../checkpoint_executor/utils.rs:448-464`; `mod.rs:453-470`; `mod.rs:681`, `:720-738`; `wt/distributed/sui.rs:2090-2096` |
+| Sui commits checkpoints concurrently or out of order on native TideHunter | No. The stage watch serializes `CommitTransactionOutputs` for every backend, and the stage ends after `db_batch.write()` returns. The native backend commits through the same synchronous path. Sui does accept separate-batch gaps (the post-processing index batch is its own commit) | `sui/.../checkpoint_executor/utils.rs:448-464`; `mod.rs:453-470`; `mod.rs:681`, `:720-738`; `wt/distributed/db.rs:2090-2096` |
 
 Consequence for the earlier note: native TideHunter is **batch-atomic for
 readers** (`Transaction`), not per-cell. The global cut gives the same unit in
@@ -730,7 +730,7 @@ stall those reads for its duration. With the sequence guard the read cost is two
 | N2 | `HybridTable::insert_gate: RwLock<()>` and `HybridTable::live_cut()`; in `native` mode, `insert_published` takes `write()` across the member loop only | `wt/distributed/hybrid/table.rs` |
 | N3 | In `native` mode, `get_value` takes `read()` before `get_checkpoint` and drops it on return, before the owner fetch; the retry resolve in `read_value` re-enters `get_value`; route `get`, `get_profiled`, `exists`, `get_many`, `get_many_live` through `live_cut()`; wrap the live iterator's per-cell `prepare_walk` in `read()` | `wt/distributed/hybrid/table.rs`; `wt/distributed/remote_db.rs` |
 | N4 | Skip the floor wait in `native` mode; keep the global wait in `global_prefix`; keep the timing split counters | `act/write_core/core.rs` (`wait_readable`); `act/write_core/write.rs:168-176` |
-| N5 | Tests: pause the insert after a cached put member and after a delete member; a read of that key must return the pre-batch state (sequence guard) or wait and then return the whole batch (RwLock); mixed `get_many`; no owner I/O while the read guard is held; higher-position-wins; no cross-owner ack wait; checkpoint-after-ack with drain; crash tests unchanged | `write_core/scenario_tests.rs`, `remote_db/tests.rs`, `remote_db/open_tests.rs`, `sui_adapter_tests.rs` |
+| N5 | Tests: pause the insert after a cached put member and after a delete member; a read of that key must return the pre-batch state (sequence guard) or wait and then return the whole batch (RwLock); mixed `get_many`; no owner I/O while the read guard is held; higher-position-wins; no cross-owner ack wait; checkpoint-after-ack with drain; crash tests unchanged | `write_core/scenario_tests.rs`, `remote_db/tests.rs`, `remote_db/open_tests.rs`, `db_adapter_tests.rs` |
 | N6 | A/B: `global_prefix` vs `native`, 5 owners, 64 B / 8 KiB / 64 KiB, c = 16 / 36; compare put p50/p99, the `leased_put_readable_*` split, publication rate, Sui replay throughput, and read p99 during large inserts (RwLock stall vs sequence guard) | campaign runner |
 
 Decision rule: adopt `native` when the put p99 improves and the guard tests pass

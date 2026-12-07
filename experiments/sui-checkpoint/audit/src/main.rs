@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, error::Error, fs, path::Path, sync::Arc};
 use tidehunter::{
     db::Db as NativeDb,
-    distributed::{remote_db::RemoteDatabaseConfig, sui::Db},
+    distributed::{remote_db::RemoteDatabaseConfig, Db},
     key_shape::KeyShape,
     metrics::Metrics,
 };

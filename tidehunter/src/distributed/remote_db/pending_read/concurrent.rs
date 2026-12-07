@@ -3,7 +3,7 @@
 //! The scalar, window and record read methods that used exact reference
 //! descriptors, index pins and read cuts are gone: the hybrid resolves a key to
 //! a native index position and fetches it through [`ValueReader`]. What remains
-//! here is the instrumentation the benchmark harness, the Sui adapter and the
+//! here is the instrumentation the benchmark harness, the database adapter and the
 //! write-path tests read without taking a database borrow.
 //!
 //! [`ValueReader`]: crate::distributed::hybrid::read::ValueReader

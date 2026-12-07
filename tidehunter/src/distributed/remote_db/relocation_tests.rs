@@ -1,4 +1,4 @@
-//! R1 logical pruning through the Sui adapter on the leased ordinary-file
+//! R1 logical pruning through the database adapter on the leased ordinary-file
 //! fixture (CAPACITY-R0-R1.md §5 and §7).
 //!
 //! The filter decides from the value's `(sequence, member)`. The tests move
@@ -13,9 +13,9 @@
 use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
 use super::*;
 use crate::distributed::codec::BatchLimits;
+use crate::distributed::db::Db;
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::group::GroupLimits;
-use crate::distributed::sui::Db;
 use crate::distributed::tcp::{LeasedSync, LiveClientConfig, TcpLimits, Transport};
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationObservation, RelocationTestError};
@@ -733,7 +733,7 @@ fn native_config(writes: u64) -> Arc<crate::config::Config> {
 /// Filter decisions below the Stop of the one-owner parity oracle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Decisions {
-    /// Sui's shape: every put before the Stop is `Remove` (Sui filters
+    /// The host's shape: every put before the Stop is `Remove` (the host filters
     /// return only `Remove` or `StopRelocation`).
     RemoveOnly,
     /// The first half before the Stop is `Remove`, the rest `Keep`. Both arms
@@ -837,7 +837,7 @@ fn assert_state(
 /// pruned by the pass; the hybrid mirrors that by applying `Drop` to the
 /// in-memory level alone (`hybrid::RelocationApply::Drop`, covered by
 /// `hybrid::table::tests::a_promoted_cell_is_not_pruned_by_the_drop`). The
-/// hybrid fixture promotes no cell (`l0_max_entries` is Sui's default), so this
+/// hybrid fixture promotes no cell (`l0_max_entries` is left at the default), so this
 /// oracle compares the one state both arms can reach.
 #[test]
 fn one_owner_matches_native_gate_callbacks_frontiers_and_state() {

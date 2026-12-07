@@ -28,8 +28,8 @@ pub(super) struct Options {
     pub(super) coordinator_read_cache_bytes: Option<usize>,
     #[serde(default)]
     pub(super) owner_append_occupancy: Option<usize>,
-    /// Coordinator index geometry of the leased fixture. Production default
-    /// (Sui geometry) when absent; rejected together with an external config.
+    /// Coordinator index geometry of the leased fixture. The Sui production
+    /// profile when absent; rejected together with an external config.
     #[serde(default)]
     pub(super) index: Option<FixtureIndexGeometry>,
     /// Kernel route when present; only Linux test-utils admits a local fixture.
@@ -94,7 +94,7 @@ impl LocalGeometry {
 }
 
 /// Coordinator index WAL geometry of the leased fixture, in native field names.
-/// Every other index row keeps the hybrid's production default.
+/// Every other index row keeps the Sui production profile.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FixtureIndexGeometry {

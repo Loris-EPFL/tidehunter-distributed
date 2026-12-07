@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Explicit Sui adapter. Committed reads do not borrow the write-progress owner.
+//! Native-or-remote database handle. Committed reads do not borrow the write-progress owner.
 //! Ordinary remote writes overlap; only maintenance requires write quiescence.
 //!
 //! Remote pruning runs native `WalBased` relocation semantics asynchronously
@@ -506,7 +506,7 @@ pub struct Db {
     operations: AtomicU64,
     pub read_calls: AtomicU64,
     pub read_keys: AtomicU64,
-    /// Rows returned by remote iterators; read by the Sui metrics sampler.
+    /// Rows returned by remote iterators; read by the host metrics sampler.
     pub scan_records: Arc<AtomicU64>,
 }
 // One adapter is allocated per database, not per read. Keeping remote state
@@ -541,9 +541,9 @@ impl Remote {
 }
 
 /// Engine `Db` operation metrics of the remote backend, resolved once per
-/// keyspace at open: a Sui call never looks up a label pair or allocates.
+/// keyspace at open: a database call never looks up a label pair or allocates.
 ///
-/// The adapter records at the Sui API boundary, where native `Db` records for
+/// The adapter records at the public API boundary, where native `Db` records for
 /// its backend, so each call is observed exactly once and internal work
 /// (relocation, snapshots, retries, audits) is not counted. The label values
 /// are native's: `get` per key of a `multi_get`, `exists` per key of a
@@ -575,7 +575,7 @@ impl EngineOpMetrics {
                 })
                 .collect(),
             // Native's batch op carries the batch tag in the `ks` label; the
-            // Sui adapter has no tags, so it uses native's default empty tag.
+            // the adapter has no tags, so it uses native's default empty tag.
             write_batch: metrics.db_op_mcs.with_label_values(&["write_batch", ""]),
             write_batch_times: metrics.write_batch_times.with_label_values(&["", "write"]),
         }
@@ -623,8 +623,8 @@ impl EngineOpMetrics {
     }
 }
 
-/// The remote batch read of the Sui adapter: one trace, one batched owner
-/// fetch. Shared by `multi_get` and `multi_exists`, so only the Sui entry
+/// The remote batch read of the database adapter: one trace, one batched owner
+/// fetch. Shared by `multi_get` and `multi_exists`, so only the public entry
 /// point records the engine op metric and the internal use is not counted
 /// twice.
 fn remote_multi_get<K: AsRef<[u8]>>(
@@ -728,7 +728,7 @@ impl Db {
         self: Arc<Self>,
     ) -> Result<super::remote_db::LiveFinalShutdownEvidence> {
         let database = Arc::try_unwrap(self)
-            .map_err(|_| error("Sui database still has live owners during final shutdown"))?;
+            .map_err(|_| error("database still has live owners during final shutdown"))?;
         match database.backend {
             Backend::Remote(remote) => remote
                 .into_database()?
@@ -769,7 +769,7 @@ impl Db {
     /// `metrics_enabled` row of the index section decides whether this open
     /// collects, and the handles go to a registry private to this database.
     ///
-    /// Callers that own a registry (Sui registers one per database) use
+    /// Callers that own a registry (the host registers one per database) use
     /// [`Self::open_remote_with_metrics`] instead, so every index, read and
     /// flusher counter lands in their registry.
     pub fn open_remote(
@@ -839,14 +839,14 @@ impl Db {
         }
         let mut db = open(path, &shape, config).map_err(remote_error)?;
         let capture_id = kv_capture::open(path, &shape, Some(&db.database_id())).map_err(error)?;
-        db.configure_sui_read_cache();
+        db.configure_read_cache_policy();
         let epoch = db.epoch();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(error)?);
         let profile = db.read_profile_monitor();
         let relocator =
             relocation::RemoteRelocator::start_worker(Arc::clone(&db)).map_err(error)?;
         // The retained-generation table is at or above 75 % of its bound: ask
-        // relocation for a pass now instead of waiting for Sui's cadence, so old
+        // relocation for a pass now instead of waiting for the snapshot cadence, so old
         // generations retire (and the next open can trim them) long before the
         // hard bound refuses an open. Coalesces with a queued pass. `start` fails
         // only for a worker that already ended (a filter panic in an earlier
@@ -902,13 +902,13 @@ impl Db {
     /// excludes.
     fn write_gate(&self) -> crate::lock_metrics::RwWriteProbe<'_, ()> {
         self.write_gate_wait
-            .measure(|| lock_metrics::rwlock_write(LockClass::SuiWriteGate, &self.writes))
+            .measure(|| lock_metrics::rwlock_write(LockClass::WriteGate, &self.writes))
     }
     fn shared_write_gate(&self) -> crate::lock_metrics::RwReadProbe<'_, ()> {
         // Hold through acknowledgement so maintenance cannot scan a cut while
         // an earlier writer is still unpublished. Independent writers overlap.
         self.write_gate_wait
-            .measure(|| lock_metrics::rwlock_read(LockClass::SuiWriteGate, &self.writes))
+            .measure(|| lock_metrics::rwlock_read(LockClass::WriteGate, &self.writes))
     }
     /// Select the first N native foreground durability barriers; zero adds no clocks.
     /// Configure before serving. Maintenance/audit persistence is not sampled.
@@ -1609,7 +1609,7 @@ impl Db {
         keys: &[K],
         caller_id: Option<u64>,
     ) -> Vec<Result<Option<Bytes>>> {
-        // Sui issues empty `multi_get` pages during catch-up. They are not a
+        // Callers issue empty `multi_get` pages during catch-up. They are not a
         // read: skip the capture, the counters and the vector of results.
         if keys.is_empty() {
             return Vec::new();
@@ -1832,7 +1832,7 @@ impl Db {
     }
     pub fn wait_for_background_threads_to_finish(self: Arc<Self>) -> Result<()> {
         let db = Arc::try_unwrap(self)
-            .map_err(|_| error("Sui database still has live owners during shutdown"))?;
+            .map_err(|_| error("database still has live owners during shutdown"))?;
         match db.backend {
             Backend::Native(db) => {
                 db.wait_for_background_threads_to_finish();

@@ -798,7 +798,7 @@ impl RelocationDriver {
         // 2. Applications that can make decisions based on key only, without needing the value
         //
         // This strategy is most useful for applications that don't need values for decision making.
-        // For applications like Sui that require values (similar to current behavior),
+        // For applications that require values (similar to current behavior),
         // WAL-based relocation remains the better choice.
         //
         // Implementation could involve:

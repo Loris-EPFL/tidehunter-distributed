@@ -464,10 +464,10 @@ pub struct RemoteDatabaseConfig {
     pub frame_packing: FramePacking,
     /// The native index configuration of the coordinator's `LargeTable`,
     /// `IndexFlusher`, control region and relocation policy (including native
-    /// `relocation_max_reclaim_pct`, the one source of that value): Sui's
-    /// resolved native values reach the engine only through this field, built by
-    /// [`RemoteDatabaseConfig::with_native_index`]. Absent means Sui's production
-    /// defaults; an unknown key fails at parse.
+    /// `relocation_max_reclaim_pct`, the one source of that value): the host's
+    /// resolved native values reach the engine through this field, built by
+    /// [`RemoteDatabaseConfig::with_native_index`]. Absent means the native
+    /// `Config::default()` index rows; an unknown key fails at parse.
     #[serde(default)]
     pub index: HybridIndexConfig,
 }
@@ -522,8 +522,8 @@ fn default_owner_append_occupancy() -> usize {
 
 impl RemoteDatabaseConfig {
     /// Takes the index rows of the native [`crate::config::Config`] the caller
-    /// resolved for a native database (Sui's `thdb_config`), so a remote
-    /// database indexes with exactly the values a native one would.
+    /// resolved for a native database, so a remote database indexes with
+    /// exactly the values a native one would.
     #[must_use]
     pub fn with_native_index(mut self, native: &crate::config::Config) -> Self {
         self.index = HybridIndexConfig::from_native(native);
@@ -2470,7 +2470,7 @@ impl RemoteDatabase {
         self.get_many_with(ks, keys, cut, trace, refill, false)
     }
 
-    /// The batch read of the Sui adapter at the live cut: the keys are resolved
+    /// The batch read of the database adapter at the live cut: the keys are resolved
     /// at that one cut, a resident value answers inline, and
     /// every miss is fetched in one batched owner read per owner while one
     /// concurrent wave of members fits the pending-read byte credit; a wave
@@ -2747,9 +2747,10 @@ impl RemoteDatabase {
     ) -> [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT] {
         self.core.read_cache.per_keyspace_stats()
     }
-    /// Enable private Sui checkpoint cache policy using live shape names.
-    pub(super) fn configure_sui_read_cache(&mut self) {
-        let policy = ReadCachePolicy::for_sui_shape(&self.core.shape);
+    /// Enable the private checkpoint cache placement policy resolved from live
+    /// shape names.
+    pub(super) fn configure_read_cache_policy(&mut self) {
+        let policy = ReadCachePolicy::for_shape(&self.core.shape);
         self.core.read_cache.configure_policy(policy);
     }
 
@@ -3461,7 +3462,7 @@ fn receive<T>(pending: Pending<T>) -> Result<T, LocalDbError> {
 }
 
 #[cfg(test)]
-mod sui_adapter_tests;
+mod db_adapter_tests;
 #[cfg(test)]
 mod tests;
 
@@ -3482,9 +3483,9 @@ mod relocation_copy_cas_tests;
 mod relocation_tests;
 
 #[cfg(test)]
-mod pipeline_tests;
+mod db_timing_metrics_tests;
 #[cfg(test)]
-mod sui_timing_metrics_tests;
+mod pipeline_tests;
 
 #[cfg(test)]
 mod drop_cells_tests;

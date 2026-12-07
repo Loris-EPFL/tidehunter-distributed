@@ -1,8 +1,7 @@
 //! `HybridIndexConfig`: the native index configuration, unchanged.
 //!
 //! The coordinator runs the native single-node index stack, so it consumes the
-//! same native [`Config`] fields with the values Sui sets in
-//! `tidehunter_util::thdb_config` (frag size, mapping counts, dirty-key and
+//! same native [`Config`] fields (frag size, mapping counts, dirty-key and
 //! snapshot thresholds, relocation policy, lock timeout). Every field keeps
 //! its native name, type and value and is passed to `LargeTable`,
 //! `IndexFlusher` and the control region unchanged; the only mechanism
@@ -10,7 +9,7 @@
 //! counter instead of a local WAL offset (plan §5, invariant I2b).
 //!
 //! Per-keyspace [`crate::key_shape::KeySpaceConfig`] is honored unchanged:
-//! Sui sets `value_cache_size` on its hot keyspaces (1000 by default), and the
+//! a large deployment may set `value_cache_size` on its hot keyspaces, and the
 //! hybrid runs the native per-cell LRU as it is. The LRU is filled at
 //! publication with the value the batch wrote, refilled by a live read that
 //! fetched the value from its owner (native `Db::get`'s refill), and invalidated
@@ -41,9 +40,10 @@ use std::time::Duration;
 
 /// Index configuration of one hybrid coordinator database.
 ///
-/// Defaults are Sui's production values from `tidehunter_util::thdb_config`
-/// (1 GiB fragments, 8 index maps, 1,024 dirty keys, 8 GiB root cadence,
-/// 7.5 GiB unload threshold, 4 flusher threads, 10 GiB index WAL files).
+/// [`Default`] carries the native [`Config::default()`] index rows. A
+/// deployment whose native geometry differs (for example Sui's production
+/// values resolved in `tidehunter_util::thdb_config`) supplies its rows
+/// explicitly through [`crate::distributed::remote_db::RemoteDatabaseConfig::with_native_index`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HybridIndexConfig {
@@ -65,7 +65,7 @@ pub struct HybridIndexConfig {
     pub wal_file_size: u64,
     /// Accepted for configuration parity only: the hybrid runs the WAL-based
     /// pass, so [`Self::validate`] refuses `IndexBased` instead of silently
-    /// substituting `WalBased`. Sui leaves it at the default.
+    /// substituting `WalBased`. Most deployments leave it at the default.
     pub relocation_strategy: RelocationStrategy,
     pub relocation_max_reclaim_pct: u8,
     pub relocation_batch_max_bytes: Option<usize>,
@@ -91,47 +91,15 @@ pub struct HybridIndexConfig {
 
 impl Default for HybridIndexConfig {
     fn default() -> Self {
-        Self {
-            frag_size: 1024 * 1024 * 1024,
-            max_maps: 8,
-            max_index_maps: Some(3),
-            max_dirty_keys: 1024,
-            l0_max_entries: None,
-            snapshot_written_bytes: 8 * 1024 * 1024 * 1024,
-            snapshot_unload_threshold: 15 * 1024 * 1024 * 1024 / 2,
-            unload_jitter_pct: 30,
-            num_flusher_threads: 4,
-            num_pending_promotion_threads: 4,
-            direct_io: false,
-            sync_flush: false,
-            wal_file_size: 10 * 1024 * 1024 * 1024,
-            relocation_strategy: RelocationStrategy::WalBased,
-            relocation_max_reclaim_pct: 100,
-            relocation_batch_max_bytes: None,
-            index_min_occupancy_pct: 15,
-            metrics_enabled: true,
-            open_lock_retry_timeout: Duration::from_secs(5),
-            index_auto_shard_threshold: None,
-            batch_codec: None,
-            compressed_batch_cache_bytes: None,
-            index_blob_cache_bytes: None,
-            index_blob_cache_min_bytes: 64 * 1024 * 1024,
-        }
+        Self::from_native(&Config::default())
     }
 }
 
 impl HybridIndexConfig {
-    /// The exact native `Config::default()` index rows, not Sui's production
-    /// values ([`Default`]). Tests use it for the native single-node geometry.
-    #[cfg(test)]
-    pub(crate) fn native_default() -> Self {
-        Self::from_native(&Config::default())
-    }
-
     /// Validates the native field ranges before any index artifact is opened.
     ///
     /// Native `Db::open` asserts these; the hybrid reports them as a typed
-    /// error so a bad Sui configuration fails with a named message instead of
+    /// error so a bad configuration fails with a named message instead of
     /// a panic inside a background thread.
     pub(crate) fn validate(&self) -> Result<(), LocalDbError> {
         let invalid = |message: String| -> Result<(), LocalDbError> {
@@ -257,10 +225,10 @@ impl HybridIndexConfig {
         }
     }
 
-    /// Captures the index rows of the native configuration Sui resolved. This is
-    /// the one constructor the Sui adapter calls: it reads
-    /// `tidehunter_util::thdb_config`'s result and hands it to
-    /// `RemoteDatabaseConfig::index`, so no native value is re-derived.
+    /// Captures the index rows of the native configuration the caller
+    /// resolved. `RemoteDatabaseConfig::with_native_index` is the constructor
+    /// remote opens call: it hands the rows to `RemoteDatabaseConfig::index`,
+    /// so no native value is re-derived.
     pub fn from_native(config: &Config) -> Self {
         Self {
             frag_size: config.frag_size,
@@ -290,7 +258,7 @@ impl HybridIndexConfig {
         }
     }
 
-    /// True when Sui asked for native value-batch compression.
+    /// True when the configuration asked for native value-batch compression.
     pub(crate) fn batch_compression_requested(&self) -> bool {
         self.batch_codec.is_some() || self.compressed_batch_cache_bytes.is_some()
     }

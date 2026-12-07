@@ -375,7 +375,7 @@ impl ReplayBackend for TidehunterReplayBackend {
                 row.value.clone(),
             );
         }
-        // sui::WriteBatch::commit -> commit_remote -> ConcurrentRemoteDatabase::write_batch_traced.
+        // db::WriteBatch::commit -> commit_remote -> ConcurrentRemoteDatabase::write_batch_traced.
         // codec::CompleteBatch is one CRC-framed all-or-none recovery record, allocated
         // wholly to one owner. Publication follows the complete owner receipt. This is
         // crash-recovery batch atomicity, not a serializable multi-key read transaction.

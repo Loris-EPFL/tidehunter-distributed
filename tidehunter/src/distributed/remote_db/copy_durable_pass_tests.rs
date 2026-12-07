@@ -1,7 +1,7 @@
 //! P1 at pass level: a relocation pass re-points the index, stores a region and
 //! retires the old file only after its copies are durable-proven.
 //!
-//! The pass runs through the Sui adapter on the leased ordinary-file fixture,
+//! The pass runs through the database adapter on the leased ordinary-file fixture,
 //! Native tier, with a lag that never nudges by itself: nothing but the copy
 //! wait ever asks the owner to sync after the writes were certified. Each test
 //! names its negative control, a mutation run of production code recorded in
@@ -11,8 +11,8 @@ use super::pipeline_tests::Fixture;
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
+use crate::distributed::db::Db;
 use crate::distributed::group::GroupLimits;
-use crate::distributed::sui::Db;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use std::sync::atomic::AtomicBool;
 

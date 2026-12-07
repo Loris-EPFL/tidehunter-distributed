@@ -105,22 +105,22 @@ fn remote_open_off_linux_fails_with_named_error() {
     );
 }
 
-/// The Sui entry point refuses before API capture: with capture enabled, the
+/// The database entry point refuses before API capture: with capture enabled, the
 /// error is still the named one and no capture file is created. Capture state
 /// is process-wide, so the open runs in a child test process.
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn sui_open_remote_off_linux_fails_before_capture() {
-    let root = tempdir::TempDir::new("sui-open-off-linux").unwrap();
+fn db_open_remote_off_linux_fails_before_capture() {
+    let root = tempdir::TempDir::new("open-off-linux").unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "distributed::remote_db::tests::sui_open_remote_off_linux_child",
+            "distributed::remote_db::tests::db_open_remote_off_linux_child",
             "--ignored",
             "--nocapture",
         ])
-        .env("SUI_TH_KV_CAPTURE_DIR", root.path().join("trace"))
-        .env("SUI_CAPTURE_TEST_ROOT", root.path())
+        .env("TH_KV_CAPTURE_DIR", root.path().join("trace"))
+        .env("TH_CAPTURE_TEST_ROOT", root.path())
         .output()
         .unwrap();
     assert!(
@@ -135,13 +135,13 @@ fn sui_open_remote_off_linux_fails_before_capture() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 #[ignore = "subprocess fixture used by sui_open_remote_off_linux_fails_before_capture"]
-fn sui_open_remote_off_linux_child() {
-    let root = std::path::PathBuf::from(std::env::var_os("SUI_CAPTURE_TEST_ROOT").unwrap());
+fn db_open_remote_off_linux_child() {
+    let root = std::path::PathBuf::from(std::env::var_os("TH_CAPTURE_TEST_ROOT").unwrap());
     let (config, shape, expected) = off_linux_open();
     let Err(error) =
-        crate::distributed::sui::Db::open_remote(&root.join("coordinator"), shape, config)
+        crate::distributed::db::Db::open_remote(&root.join("coordinator"), shape, config)
     else {
-        panic!("Sui remote open succeeded off Linux");
+        panic!("remote open succeeded off Linux");
     };
     let error = format!("{error:?}");
     assert!(error.contains(&expected), "{error}");

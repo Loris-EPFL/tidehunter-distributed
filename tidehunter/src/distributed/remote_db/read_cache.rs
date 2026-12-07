@@ -129,8 +129,9 @@ const MIN_SHARD_BYTES: usize = 8 * 1024 * 1024;
 /// one cache line; there is no table behind any stripe.
 const DISABLED_STRIPES: usize = 16;
 
-/// Private per-open cache placement policy. The Sui exceptions are resolved
-/// from the persisted shape's live names once, never from positional guesses.
+/// Private per-open cache placement policy. The checkpoint exceptions are
+/// resolved from the persisted shape's live keyspace names once, never from
+/// positional guesses.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReadCachePolicy {
     protected_keyspace: Option<u8>,
@@ -138,7 +139,7 @@ pub(super) struct ReadCachePolicy {
 }
 
 impl ReadCachePolicy {
-    pub(super) fn for_sui_shape(shape: &crate::key_shape::KeyShape) -> Self {
+    pub(super) fn for_shape(shape: &crate::key_shape::KeyShape) -> Self {
         let mut policy = Self {
             protected_keyspace: shape
                 .iter_ks()

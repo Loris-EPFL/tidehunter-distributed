@@ -17,7 +17,7 @@ use crate::wal::position::IndexPosition;
 use std::io;
 
 /// A one-keyspace shape; `ordinary_application_data` is the uniform keyspace
-/// the Sui crosswalk uses for user data.
+/// the crosswalk uses for user data.
 fn shape() -> KeyShape {
     let mut builder = KeyShapeBuilder::new();
     builder.add_key_space("ordinary_application_data", 1, 1, KeyType::uniform(1));
@@ -451,7 +451,7 @@ fn the_entry_decoder_returns_the_members_full_key_with_its_value() {
 }
 
 /// A keyspace whose index holds only the first four bytes of an eight-byte key
-/// (`Reduction`), the shape Sui's reduced and hash keyspaces take: the index key
+/// (`Reduction`), the shape reduced and hash keyspaces take: the index key
 /// is already reduced, so it differs from the member's full key.
 fn reduced_shape() -> KeyShape {
     let mut builder = KeyShapeBuilder::new();

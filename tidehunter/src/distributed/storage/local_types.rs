@@ -1,5 +1,5 @@
 //! Coordinator configuration, statistics and error types shared by the remote
-//! database and its Sui adapter.
+//! database and its adapter.
 
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::GroupLimits;

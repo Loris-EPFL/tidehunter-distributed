@@ -1,4 +1,4 @@
-//! Coordinator evidence through the Sui adapter: the engine's recovery record
+//! Coordinator evidence through the database adapter: the engine's recovery record
 //! and the process-wide coordinator file counters. The native index snapshots
 //! on its own cadence and reports through its own metrics.
 

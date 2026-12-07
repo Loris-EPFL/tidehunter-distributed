@@ -9,8 +9,8 @@
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tidehunter::distributed::db;
 use tidehunter::distributed::remote_db::{RecoveryStats, diagnostics_clock_ns};
-use tidehunter::distributed::sui;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum OpenKind {
@@ -33,7 +33,7 @@ pub(super) struct OpenRecord {
 impl OpenRecord {
     /// Call right after `open`: the return clock and the recovery evidence are
     /// read here.
-    pub(super) fn new(kind: OpenKind, open_start_ns: u64, db: &sui::Db) -> Self {
+    pub(super) fn new(kind: OpenKind, open_start_ns: u64, db: &db::Db) -> Self {
         Self {
             kind,
             open_start_ns,

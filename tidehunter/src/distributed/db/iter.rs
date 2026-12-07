@@ -55,7 +55,7 @@ struct HybridIterSource {
     /// live view, where a concurrent delete is an ordinary reason to skip.
     latched_skips: Option<Arc<AtomicU64>>,
     /// Rows returned by iterators of this database: the `scan_records` counter
-    /// the Sui metrics sampler reads from the adapter.
+    /// the host metrics sampler reads from the adapter.
     scanned: Arc<AtomicU64>,
     /// Why the view could not be pinned, if the drain before the pin failed.
     /// The view then refuses every step instead of reading a cut that may

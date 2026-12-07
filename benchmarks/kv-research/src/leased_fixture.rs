@@ -2,7 +2,7 @@
 //! `OwnerHost` per partition on loopback trusted TCP with fake configfs
 //! trees (`OwnerHost::open_with_live_fixture`), PerOwner live export,
 //! WAL-replay history, and the coordinator opened with
-//! `sui::Db::open_remote_with_local_live_fixture` (buffered file backing, as
+//! `db::Db::open_remote_with_local_live_fixture` (buffered file backing, as
 //! the kernel target's file backing). The coordinator open provisions the
 //! database (identity, geometry, shape, tier) on every owner host; owner and
 //! coordinator use the provisioned tier.
@@ -31,11 +31,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tidehunter::distributed::codec::BatchLimits;
+use tidehunter::distributed::db;
 use tidehunter::distributed::durability::{DurabilityTier, DurableCutConfig};
 use tidehunter::distributed::group::GroupLimits;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
-use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::host::identity::database_hex;
 use tidehunter::distributed::tcp::{
     LiveTargetPool, OwnerHost, OwnerHostConfig, TcpError, TcpLimits, TlsFiles, Transport,
@@ -111,8 +111,8 @@ pub(crate) struct FixtureSpec {
     pub max_reference_metadata_bytes: usize,
     pub coordinator: CoordinatorSpec,
     pub live: LiveSpec,
-    /// Coordinator index geometry. Absent keeps the hybrid's production
-    /// defaults (Sui's 1 GiB fragment), whose three eagerly pre-faulted writer
+    /// Coordinator index geometry. Absent keeps the Sui production profile
+    /// (1 GiB fragment), whose three eagerly pre-faulted writer
     /// fragments are 3 GiB resident at open; a qualification cell can ask for
     /// the native small geometry instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,12 +287,16 @@ impl FixtureSpec {
             "read_lanes": 2, "max_pending_reads": 64, "max_pending_read_bytes": 16 * MIB,
             "live_nvme": live,
         });
-        // Absent keeps the hybrid's production index defaults, which is the
-        // coordinator behavior every non-qualification fixture had before this
-        // row existed.
-        if let Some(index) = &self.index {
-            document["index"] = serde_json::to_value(index)?;
+        // The engine default is the neutral native rows now; the fixture
+        // pins the Sui production profile as its base and overlays the
+        // qualification geometry when one is given, exactly the rows every
+        // non-qualification fixture ran with before this row existed.
+        let mut index = serde_json::to_value(crate::sui_profile::sui_profile())?;
+        if let Some(geometry) = &self.index {
+            index["frag_size"] = serde_json::to_value(geometry.frag_size)?;
+            index["wal_file_size"] = serde_json::to_value(geometry.wal_file_size)?;
         }
+        document["index"] = index;
         if let Some(cut) = &self.durable_cut {
             document["durable_cut"] = serde_json::to_value(cut)?;
         }
@@ -353,9 +357,9 @@ pub(crate) fn open_coordinator(
     path: &Path,
     shape: KeyShape,
     config: RemoteDatabaseConfig,
-) -> BackendResult<Arc<sui::Db>> {
+) -> BackendResult<Arc<db::Db>> {
     // Buffered ordinary-file backing, as the kernel target's file backing.
-    sui::Db::open_remote_with_local_live_fixture(path, shape, config, true)
+    db::Db::open_remote_with_local_live_fixture(path, shape, config, true)
         .map_err(|error| format!("{error:?}").into())
 }
 
@@ -392,7 +396,7 @@ impl LeasedOwner {
         Ok(owner)
     }
 
-    pub(crate) fn open(&self, path: &Path, shape: KeyShape) -> BackendResult<Arc<sui::Db>> {
+    pub(crate) fn open(&self, path: &Path, shape: KeyShape) -> BackendResult<Arc<db::Db>> {
         open_coordinator(path, shape, self.config.clone())
     }
 
@@ -695,8 +699,8 @@ pub(crate) struct BenchmarkGeometry {
     pub fragment_bytes: u64,
     pub wal_file_bytes: u64,
     pub max_admitted_batches: usize,
-    /// Coordinator index geometry; `None` keeps the hybrid's production
-    /// defaults.
+    /// Coordinator index geometry; `None` keeps the Sui production
+    /// profile.
     pub index: Option<FixtureIndexGeometry>,
     /// Coordinator durable-cut tuning; `None` keeps the engine default.
     pub durable_cut: Option<DurableCutConfig>,

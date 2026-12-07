@@ -372,8 +372,8 @@ fn writer_panic_resolves_all_admitted_acknowledgements_and_fences_reads() {
 }
 
 #[test]
-fn sui_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts() {
-    use crate::distributed::sui::Db;
+fn db_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 64 * 1024;
     fixture.config.max_pending_reads = 1;
@@ -758,8 +758,8 @@ fn timeline_preserves_validation_error_without_inventing_batch() {
 }
 
 #[test]
-fn sui_timeline_finish_deadline_does_not_wait_for_shared_gate() {
-    use crate::distributed::sui::Db;
+fn db_timeline_finish_deadline_does_not_wait_for_shared_gate() {
+    use crate::distributed::db::Db;
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),
@@ -804,8 +804,8 @@ fn large_put(key: u32) -> Mutation {
 }
 
 #[test]
-fn sui_timing_visitors_export_authority_split_counters() {
-    use crate::distributed::sui::Db;
+fn db_timing_visitors_export_authority_split_counters() {
+    use crate::distributed::db::Db;
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),
