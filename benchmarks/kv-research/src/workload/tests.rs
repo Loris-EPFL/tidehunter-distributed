@@ -345,3 +345,110 @@ fn value_fingerprints_detect_bytes_length_and_another_keys_value() {
         "an id above the key count is not tracked"
     );
 }
+
+/// The KV-cache recipe mix (97 batch reads / 3 scalar writes at width 64)
+/// must be reproducible from one seed and keep every key inside the dataset.
+#[test]
+fn kv_cache_batch_mix_is_reproducible_and_key_bounded() {
+    let mix = OperationMix {
+        get_many: 97,
+        put: 3,
+        ..OperationMix::default()
+    };
+    let distribution = KeyDistribution::Zipf { exponent: 0.99 };
+    let mut first = WorkloadGenerator::new(
+        71,
+        1000,
+        mix.clone(),
+        64,
+        distribution.clone(),
+        PutKeyPolicy::Overwrite,
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut second = WorkloadGenerator::new(
+        71,
+        1000,
+        mix,
+        64,
+        distribution,
+        PutKeyPolicy::Overwrite,
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut batches = 0;
+    let mut writes = 0;
+    for _ in 0..500 {
+        let item = first.next_item().unwrap();
+        let twin = second.next_item().unwrap();
+        assert_eq!(
+            item.operation, twin.operation,
+            "seed 71 must reproduce the operation"
+        );
+        assert_eq!(
+            item.keys, twin.keys,
+            "seed 71 must reproduce the key vector"
+        );
+        match item.operation {
+            OperationKind::GetMany => {
+                batches += 1;
+                assert_eq!(
+                    item.keys.len(),
+                    64,
+                    "every batch read must carry the configured width"
+                );
+                for key in &item.keys {
+                    assert!(*key < 1000, "batch key {key} escaped the dataset");
+                }
+            }
+            OperationKind::Put => {
+                writes += 1;
+                assert_eq!(item.keys.len(), 1, "the write tail stays scalar");
+                assert!(item.keys[0] < 1000, "write key escaped the dataset");
+            }
+            other => panic!("the 97/3 mix must not offer {other:?}"),
+        }
+    }
+    assert!(
+        batches > 0 && writes > 0,
+        "500 draws at 97/3 must offer both operations, got batches={batches} writes={writes}"
+    );
+}
+
+/// The read oracle must detect corruption at both admitted KV-cache value
+/// classes, not only at the generic 8 KiB fixture size.
+#[test]
+fn value_fingerprints_detect_corruption_at_kv_cache_class_sizes() {
+    for size in [4096_usize, 65_536] {
+        let namespace = [7_u8; 16];
+        let digests = ValueDigests::new(8).expect("fingerprint table");
+        let value = value_bytes(&namespace, 11, 2, size, 1.0);
+        assert_eq!(
+            value.len(),
+            size,
+            "class {size} must generate its exact width"
+        );
+        digests.record(2, value.as_ref());
+        assert_eq!(
+            digests.matches(2, value.as_ref()),
+            Some(true),
+            "the recorded {size}-byte value must match"
+        );
+        let mut flipped = value.to_vec();
+        flipped[size / 2] ^= 0x01;
+        assert_eq!(
+            digests.matches(2, &flipped),
+            Some(false),
+            "one changed byte of the {size}-byte value must be detected"
+        );
+        assert_eq!(
+            digests.matches(2, &value[..size - 1]),
+            Some(false),
+            "a truncated {size}-byte value must be detected"
+        );
+        let other = value_bytes(&namespace, 11, 3, size, 1.0);
+        assert_eq!(
+            digests.matches(2, other.as_ref()),
+            Some(false),
+            "another key's {size}-byte value must not match"
+        );
+    }
+}

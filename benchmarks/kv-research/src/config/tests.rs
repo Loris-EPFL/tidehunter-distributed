@@ -946,3 +946,65 @@ fn caller_dispatch_is_opt_in_closed_loop_only() {
         "an explicit field decodes as true"
     );
 }
+
+/// The KV-cache recipe (batched scattered reads with a native-tier write
+/// tail, Zipf keys, and a duration-bound window) must validate at both
+/// admitted value classes, and the 1 MiB class must stay outside them.
+#[test]
+fn kv_cache_recipe_validates_at_both_value_classes() {
+    let mut config = config();
+    config.workload.distribution = KeyDistribution::Zipf { exponent: 0.99 };
+    config.workload.mix = OperationMix {
+        get_many: 97,
+        put: 3,
+        ..OperationMix::default()
+    };
+    config.workload.batch_size = 64;
+    config.phases.measurement_seconds = 60;
+    config.limits.deadline_seconds = 600;
+    for size in [4096_usize, 65_536] {
+        config.dataset.value_size = size;
+        config.limits.max_bytes = config.dataset.keys * size as u64;
+        assert!(
+            config.validate().is_ok(),
+            "value class {size} must validate"
+        );
+    }
+    config.dataset.value_size = 1_048_576;
+    config.limits.max_bytes = config.dataset.keys * 1_048_576;
+    assert!(
+        config.validate().is_err(),
+        "the 1 MiB class is outside the admitted value sizes"
+    );
+}
+
+/// The shipped KV-cache example must parse, validate, and carry the recipe's
+/// declared shape.
+#[test]
+fn kv_cache_example_file_is_admissible() {
+    let config: RunConfig =
+        serde_json::from_str(include_str!("../../kv-cache-example.json")).unwrap();
+    config.validate().unwrap();
+    assert_eq!(
+        config.workload.batch_size, 64,
+        "the example batches 64 keys"
+    );
+    assert_eq!(
+        config.workload.mix.get_many, 97,
+        "the example reads in batches"
+    );
+    assert_eq!(config.workload.mix.put, 3, "the example keeps a write tail");
+    assert!(
+        matches!(config.workload.distribution, KeyDistribution::Zipf { .. }),
+        "the example uses Zipf keys"
+    );
+    assert_eq!(
+        config.phases.measurement_seconds, 60,
+        "the example is duration-bound"
+    );
+    assert_eq!(
+        config.execution.mode,
+        ExecutionMode::ClosedLoop,
+        "a duration-bound cell must be closed-loop"
+    );
+}

@@ -850,7 +850,7 @@ pub async fn run<B: KvBackend>(
             "Finite local workload phases are not evidence of sustainable steady-state capacity.".to_owned(),
             "Owner physical-device independence is not inferred from configured topology; see backend topology evidence.".to_owned(),
             "Measured API latency ends when response bytes are materialized; byte verification is outside the API timer. The released_ns column and manifest worker_release aggregate carry the worker-release time that includes oracle cost.".to_owned(),
-            "Batch latency is one complete backend API call; logical key counts are reported separately and no per-key latency is inferred.".to_owned(),
+            "Batch latency is one complete backend API call; logical key counts are reported separately, no per-key latency is inferred, and the api_per_key distribution amortizes each multi-key call's API time over its logical keys.".to_owned(),
             read_oracle_limitation.to_owned(),
             "Synchronous adapters run on fixed dedicated workers, or on a single-flight shard's own dispatch thread when the adapter completes a call on its caller; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
         ],
