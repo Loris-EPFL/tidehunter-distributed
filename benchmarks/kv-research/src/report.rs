@@ -932,6 +932,23 @@ impl Reporter {
                 ))
                 .or_default()
                 .observe(sample.api_ns);
+            // Amortized cost of one block inside a multi-key call: the call's
+            // API time divided by its logical keys, truncated to whole
+            // nanoseconds. A single-key call reports per-op latency in the api
+            // population and creates no amortized population. samples.csv
+            // stays authoritative for exact amortized quantiles.
+            if sample.logical_keys > 1 {
+                distributions
+                    .entry((
+                        sample.phase,
+                        sample.stream.map_or("", Stream::as_str),
+                        sample.operation,
+                        "api_per_key",
+                        sample.outcome,
+                    ))
+                    .or_default()
+                    .observe(sample.api_ns / sample.logical_keys);
+            }
             distributions
                 .entry((
                     sample.phase,

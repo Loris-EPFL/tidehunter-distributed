@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "backend": {
+    "kind": "native",
+    "options": {
+      "path": "./kv-research-data/kv-cache-example"
+    }
+  },
+  "seed": 20261207,
+  "namespace": "kv-cache-example",
+  "dataset": {
+    "keys": 65536,
+    "value_size": 4096,
+    "entropy": 1.0
+  },
+  "workload": {
+    "kind": "synthetic",
+    "distribution": { "zipf": { "exponent": 0.99 } },
+    "mix": {
+      "read": 0,
+      "put": 3,
+      "delete": 0,
+      "missing_read": 0,
+      "get_many": 97,
+      "put_batch": 0
+    },
+    "batch_size": 64
+  },
+  "execution": {
+    "mode": "closed_loop",
+    "concurrency": 16,
+    "queue_capacity": 128,
+    "request_timeout_ms": 10000
+  },
+  "phases": {
+    "preload": true,
+    "warmup_operations": 1024,
+    "aging_operations": 0,
+    "measurement_operations": 4000000,
+    "measurement_seconds": 60
+  },
+  "limits": {
+    "max_keys": 1000000,
+    "max_bytes": 1073741824,
+    "max_operations": 5000000,
+    "deadline_seconds": 600,
+    "shutdown_grace_seconds": 30
+  }
+}

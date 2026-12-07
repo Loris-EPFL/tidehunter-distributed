@@ -319,3 +319,61 @@ fn sample_row_keeps_release_clock_and_empty_replay_identity() {
         "measurement,read,success,0,1,true,5,4,5,1,1,0,,,9,,,,,,,,,\n"
     );
 }
+
+/// Multi-key calls must expose their amortized per-block API cost; single-key
+/// calls must not create an amortized population at all.
+#[tokio::test]
+async fn amortized_api_per_key_covers_multi_key_calls_only() {
+    let guard = tempfile::TempDir::with_prefix("kv-research-amortized-").expect("test tree");
+    let path = guard.path().to_path_buf();
+    let mut reporter = Reporter::create(&path, Registry::new(), "test".into()).unwrap();
+    let WriterMessage::Row(mut batch) = row("success") else {
+        unreachable!()
+    };
+    batch.operation = "get_many";
+    batch.logical_keys = 64;
+    batch.bytes = 64 * 4096;
+    batch.api_ns = 640_000;
+    batch.completed_ns = batch.dispatched_ns + batch.api_ns;
+    batch.response_ns = batch.completed_ns;
+    batch.released_ns = batch.completed_ns;
+    reporter.offered("measurement", "get_many", 64);
+    reporter.record(batch).await.unwrap();
+    let WriterMessage::Row(mut point) = row("success") else {
+        unreachable!()
+    };
+    point.api_ns = 25_000;
+    point.completed_ns = point.dispatched_ns + point.api_ns;
+    point.response_ns = point.completed_ns;
+    point.released_ns = point.completed_ns;
+    reporter.offered("measurement", "read", 1);
+    reporter.record(point).await.unwrap();
+    let summary = reporter.distribution_summaries();
+    assert_eq!(
+        summary["measurement.get_many.api_per_key.success"]["count"], 1,
+        "one batch call must own one amortized sample"
+    );
+    assert_eq!(
+        summary["measurement.get_many.api_per_key.success"]["mean_ns"], 10_000,
+        "640000 ns over 64 logical keys amortizes to 10000 ns per key"
+    );
+    assert_eq!(
+        summary["measurement.get_many.api.success"]["mean_ns"], 640_000,
+        "the whole-call population must stay exact"
+    );
+    assert!(
+        summary
+            .get("measurement.read.api_per_key.success")
+            .is_none(),
+        "a single-key call must not create an amortized population"
+    );
+    // Finish the writer here so no queue or thread outlives the fixture.
+    reporter.samples.take();
+    reporter
+        .sample_writer
+        .take()
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+}
