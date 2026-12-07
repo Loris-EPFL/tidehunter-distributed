@@ -1565,7 +1565,7 @@ fn run(shared: &Shared) {
         // Position proofs and cold record grants establish their own covering
         // data barriers. A grant must not join the flusher: that barrier may
         // self-adopt an unrelated predecessor or wait for durable metadata.
-        // Lifecycle controls still drain the ordered flush queue.
+        // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
         // covered by the durable position root.
         // Live export creation reads file names and inodes and grants no

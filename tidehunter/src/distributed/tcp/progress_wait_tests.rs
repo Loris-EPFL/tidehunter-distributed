@@ -970,3 +970,69 @@ fn wake_fd_coalesces_and_close_notices_classify_the_route() {
     assert!(!TcpError::owner_closed("owner node is shutting down").is_wait_unavailable());
     assert!(!TcpError::new("peer closed the connection").is_wait_unavailable());
 }
+
+/// The client-visible nudge contract over a real lane: the owner caps the wait,
+/// the client gets the current report while the syncer still holds the barrier,
+/// and the next nudge reports the synced target once the barrier publishes.
+#[test]
+fn nudged_barrier_outliving_the_cap_then_reports_the_synced_target() {
+    const CAP: Duration = Duration::from_millis(300);
+    let mut lane = Lane::start("progress-wait-nudge-cap");
+    // Connect before holding the syncer: the handshake `status` runs an
+    // owner-wide flush barrier that would wait on the held syncer and time
+    // out. A DurableProgress nudge skips that barrier, so the nudge below is
+    // sent while the syncer holds.
+    let mut progress = lane.connect();
+    let log = lane.node.stream_log_for_test(1);
+    let (entered, release) =
+        log.pause_live(crate::distributed::storage::LivePausePoint::SyncerBeforePersist);
+    // One appended batch, unsynced: the nudge below has a lag to cover.
+    let sequence = lane.next_sequence;
+    lane.next_sequence += 1;
+    log.append_complete_batch(
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        &batch(&lane.config, 1, sequence),
+    )
+    .unwrap();
+    lane.node.set_durable_progress_cap_for_test(CAP);
+    // The nudge waits on its own thread: the owner holds its barrier while the
+    // client waits for the capped reply.
+    let nudging = thread::spawn(move || {
+        progress
+            .client
+            .durable_progress(1, 1, 0, Duration::from_secs(30), true)
+    });
+    entered
+        .recv_timeout(WATCHDOG)
+        .expect("the nudge barrier reached the syncer");
+    // The capped reply: the held barrier published nothing, so the report still
+    // lags the appended tail. It arrived at the cap, not after the barrier.
+    let capped = nudging.join().unwrap().expect("the capped nudge reply");
+    assert_eq!(
+        capped.synced,
+        Some(crate::distributed::types::BatchVersion {
+            epoch: 1,
+            sequence: 0
+        }),
+        "the cap reply must report the last synced batch"
+    );
+    assert_eq!(
+        capped.appended,
+        Some(crate::distributed::types::BatchVersion { epoch: 1, sequence }),
+        "the cap reply must report the appended batch"
+    );
+    assert_eq!(capped.generation, 1, "the held barrier published nothing");
+    // Release the barrier: its publication advances the generation.
+    release.send(()).unwrap();
+    let synced = lane
+        .connect()
+        .client
+        .durable_progress(1, 1, capped.generation, Duration::from_secs(30), true)
+        .unwrap();
+    assert_eq!(
+        synced.synced,
+        Some(crate::distributed::types::BatchVersion { epoch: 1, sequence }),
+        "the later nudge must report the synced target"
+    );
+    assert!(synced.idle, "the barrier covered everything appended");
+}

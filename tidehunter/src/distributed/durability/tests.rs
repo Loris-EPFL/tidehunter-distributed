@@ -956,3 +956,61 @@ fn seeded_crash_model_checkpoints_reference_only_synced_positions() {
         "the appended-frontier control never violated the invariant"
     );
 }
+
+/// A barrier demand runs one round even with nothing appended above the synced
+/// frontier, that round consumes the demand, and a later flush round is an
+/// ordinary one.
+#[test]
+fn barrier_demand_runs_one_round_and_is_consumed() {
+    let frontier = Frontier::with_config(lazy(1000, 8)).unwrap();
+    let (rounds_tx, rounds) = mpsc::channel();
+    let worker = Arc::clone(&frontier);
+    let syncer = Syncer::spawn("barrier-demand", Arc::clone(&frontier), move |end| {
+        let barrier = worker.take_barrier_demand();
+        let _ = rounds_tx.send((end, barrier));
+        Ok(())
+    })
+    .unwrap();
+    // Nothing is appended: the demand still runs one round, and that round is
+    // the barrier round.
+    assert_eq!(frontier.request_barrier_sync().unwrap(), 1000);
+    let (end, barrier) = rounds.recv_timeout(LIMIT).expect("the barrier round ran");
+    assert_eq!(
+        (end, barrier),
+        (1000, true),
+        "the demand must select the barrier policy"
+    );
+    // The next round is an ordinary one: the demand was consumed, not re-raised.
+    frontier.publish_appended(1050, 1).unwrap();
+    assert_eq!(frontier.request_sync().unwrap(), 1050);
+    let (end, barrier) = rounds.recv_timeout(LIMIT).expect("the flush round ran");
+    assert_eq!(
+        (end, barrier),
+        (1050, false),
+        "one round consumes the demand"
+    );
+    drop(syncer);
+}
+
+/// A failed or ended syncer refuses a barrier demand instead of letting the
+/// caller wait for a round that can never run.
+#[test]
+fn barrier_demand_refuses_a_failed_or_ended_syncer() {
+    let failed = Frontier::with_config(lazy(0, 8)).unwrap();
+    failed.fail("injected");
+    assert_eq!(
+        failed.request_barrier_sync(),
+        Err(FrontierError::Failed),
+        "a failed frontier can never run a barrier round"
+    );
+
+    let ended = Frontier::with_config(lazy(0, 8)).unwrap();
+    let syncer = Syncer::spawn("ended-syncer", Arc::clone(&ended), |_| Ok(())).unwrap();
+    syncer.shutdown().unwrap();
+    assert!(ended.syncer_exited(), "shutdown joins the syncer");
+    assert_eq!(
+        ended.request_barrier_sync(),
+        Err(FrontierError::Stopped),
+        "an ended syncer can never run a barrier round"
+    );
+}

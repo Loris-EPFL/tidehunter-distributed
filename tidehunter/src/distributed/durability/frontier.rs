@@ -50,8 +50,9 @@ use std::time::{Duration, Instant};
 /// trigger (paper §3.1). The default policy is the same: the syncer runs when the appended
 /// frontier crosses a fragment boundary. This is a sync trigger, not a lag bound: a stalled
 /// or slow fsync cannot be interrupted, and writes accumulate meanwhile without backpressure.
-/// Waiters (Synchronous acknowledgements, explicit flush, checkpoint capture) always
-/// trigger an immediate sync in addition.
+/// Waiters (Synchronous acknowledgements, explicit flush, checkpoint capture) and a
+/// queued nudge barrier demand ([`Frontier::request_barrier_sync`]) always trigger
+/// an immediate sync in addition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SyncPolicy {
     /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
@@ -233,6 +234,11 @@ struct State {
     /// Highest position a waiter needs synced. The syncer syncs without waiting for the
     /// cadence while `demand_end > synced_end`.
     demand_end: u64,
+    /// A nudge barrier demand is queued: the syncer's next round runs its barrier
+    /// policy even when nothing is appended above the synced frontier, because the
+    /// round may only install a lagging root. Consumed by
+    /// [`Frontier::take_barrier_demand`] in the round that serves it.
+    barrier_demand: bool,
     /// When the oldest unsynced appended position was appended.
     unsynced_since: Option<Instant>,
     stopping: bool,
@@ -311,6 +317,7 @@ impl Frontier {
                 synced_batches: 0,
                 pending: VecDeque::with_capacity(config.max_pending),
                 demand_end: config.start,
+                barrier_demand: false,
                 unsynced_since: None,
                 stopping: false,
                 syncer_running: false,
@@ -517,6 +524,47 @@ impl Frontier {
             self.syncer_cv.notify_one();
         }
         Ok(target)
+    }
+
+    /// Ask the syncer to run one explicit barrier round: cover everything appended
+    /// now and apply the sync callback's barrier policy (for an owner log, install
+    /// the strict live root, which is what publishes a durable-progress report).
+    /// Never blocks: the demand is raised and the syncer is notified, and the round
+    /// runs on the syncer thread. Returns the position to wait for. Unlike
+    /// [`Frontier::request_sync`], the demand also runs a round when nothing is
+    /// appended above the synced frontier, because the round may still install a
+    /// lagging root.
+    ///
+    /// # Errors
+    /// [`FrontierError::Failed`] if the frontier failed, [`FrontierError::Stopped`]
+    /// if its syncer ended: the condition can never become true in those states.
+    pub fn request_barrier_sync(&self) -> Result<u64, FrontierError> {
+        let mut st = self.state.lock();
+        if st.failure.is_some() {
+            return Err(FrontierError::Failed);
+        }
+        if st.syncer_exited {
+            return Err(FrontierError::Stopped);
+        }
+        st.counters.flush_requests += 1;
+        let target = st.appended_end;
+        if target > st.synced_end && st.demand_end < target {
+            st.demand_end = target;
+        }
+        // The flag alone must wake an idle syncer: a root catch-up round runs
+        // even when the frontier is fully synced.
+        st.barrier_demand = true;
+        self.syncer_cv.notify_one();
+        Ok(target)
+    }
+
+    /// Take the queued barrier demand, if any. The sync callback calls this when
+    /// it selects the policy of its round: a round that takes the demand runs the
+    /// callback's barrier policy. One round consumes the demand; a request that
+    /// arrives while a round runs raises it again for the next round.
+    pub fn take_barrier_demand(&self) -> bool {
+        let mut st = self.state.lock();
+        std::mem::take(&mut st.barrier_demand)
     }
 
     /// Wait for the position returned by [`Frontier::request_sync`] to be synced and
@@ -738,6 +786,14 @@ impl Frontier {
         self.state.lock().stopping
     }
 
+    /// True once the syncer thread ended: the drain completed, the frontier
+    /// stopped or failed, or the thread panicked. A barrier demand raised now can
+    /// never run.
+    #[must_use]
+    pub fn syncer_exited(&self) -> bool {
+        self.state.lock().syncer_exited
+    }
+
     fn wake_all(&self) {
         self.appended_cv.notify_all();
         self.synced_cv.notify_all();
@@ -809,7 +865,7 @@ impl Frontier {
             if st.failure.is_some() {
                 return None;
             }
-            if st.appended_end > st.synced_end {
+            if st.appended_end > st.synced_end || st.barrier_demand {
                 let now = Instant::now();
                 let since = st.unsynced_since.unwrap_or(now);
                 let age = now.saturating_duration_since(since);
@@ -818,6 +874,7 @@ impl Frontier {
                 // a fragment boundary that lies above the synced frontier.
                 let finalized = st.appended_end - st.appended_end % self.policy.fragment_bytes;
                 let due = st.stopping
+                    || st.barrier_demand
                     || st.demand_end > st.synced_end
                     || finalized > st.synced_end
                     || self

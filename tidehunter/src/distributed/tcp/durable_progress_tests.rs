@@ -1,6 +1,8 @@
 use super::super::tests::{batch, certificates, config, metrics};
 use super::*;
+use crate::distributed::durability::frontier::FrontierError;
 use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
+use crate::distributed::storage::LivePausePoint;
 use std::collections::HashMap;
 
 fn submit(
@@ -462,4 +464,166 @@ fn leased_owner_reports_the_adopted_and_synced_prefix() {
     );
     assert!(rooted.generation > synced.generation);
     writer.close_leased_extent(&mut Vec::new(), None).unwrap();
+}
+
+/// A nudge whose barrier outlives its capped wait: the hub answers at the cap
+/// with the current report, while the syncer still holds the barrier. The reply
+/// cannot be the barrier's: the barrier is held until the test releases it.
+#[test]
+fn nudge_whose_barrier_outlives_its_cap_replies_with_the_current_report() {
+    let temp = tempdir::TempDir::new("progress-nudge-cap").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.log_for_test(1);
+    let (completed, completions) = mpsc::sync_channel(4);
+    append(&node, &config, 0);
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    // A short capped wait: the held barrier outlives it by construction.
+    submit(&node, 2, poll(1, 1, 0, 500, true), &completed);
+    entered
+        .recv_timeout(RECEIVE)
+        .expect("the nudge barrier reached the syncer");
+    let capped = report(receive(&completions, 2));
+    // The cap reply: the held barrier published nothing, so the report still
+    // lags the appended tail.
+    assert_eq!(
+        capped.synced, None,
+        "the cap reply must precede the barrier"
+    );
+    assert_eq!(capped.appended, Some(version(0)));
+    assert_eq!(capped.generation, 0);
+    assert!(!capped.idle);
+    release.send(()).unwrap();
+    assert_eq!(node.control.pending_requests_for_test(), 0);
+}
+
+/// The parked poll releases the control slot: a `status` request dequeues and
+/// answers during the held barrier. Its owner-wide flush barrier times out with
+/// the named error, because the flusher waits for the same held syncer; under
+/// the old inline barrier the status waited for the whole barrier in the FIFO.
+/// Releasing the barrier answers the parked poll with the synced target.
+#[test]
+fn parked_nudge_releases_the_control_slot_during_its_barrier() {
+    let temp = tempdir::TempDir::new("progress-nudge-slot").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.log_for_test(1);
+    let (completed, completions) = mpsc::sync_channel(4);
+    append(&node, &config, 0);
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    node.control
+        .set_flush_barrier_cap_for_test(Duration::from_millis(300));
+    submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
+    entered
+        .recv_timeout(RECEIVE)
+        .expect("the nudge barrier reached the syncer");
+    assert!(
+        completions.try_recv().is_err(),
+        "the nudge answered before the status"
+    );
+    submit(
+        &node,
+        3,
+        Request::Status {
+            protocol: PROTOCOL,
+            database: Some(node.database()),
+        },
+        &completed,
+    );
+    let Err(status) = receive(&completions, 3) else {
+        panic!("the status must not wait for the held barrier");
+    };
+    assert_eq!(
+        (status.kind(), status.to_string().contains("flush barrier")),
+        (std::io::ErrorKind::TimedOut, true),
+        "the status must answer with the named flush-barrier timeout: {status}"
+    );
+    release.send(()).unwrap();
+    let nudged = report(receive(&completions, 2));
+    assert_eq!(nudged.synced, Some(version(0)));
+    assert_eq!(nudged.generation, 1);
+    assert_eq!(node.control.pending_requests_for_test(), 0);
+}
+
+/// A barrier failure after the nudge queued it: the syncer's round fails, the
+/// frontier is poisoned, and the parked poll answers with the failed class. The
+/// synced tail never advances, exactly as with the old inline barrier.
+#[test]
+fn queued_barrier_failure_answers_the_parked_poll() {
+    let temp = tempdir::TempDir::new("progress-queued-failure").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.log_for_test(1);
+    let (completed, completions) = mpsc::sync_channel(4);
+    append(&node, &config, 0);
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    log.fail_next_persist();
+    submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
+    entered
+        .recv_timeout(RECEIVE)
+        .expect("the nudge barrier reached the syncer");
+    assert!(
+        completions.try_recv().is_err(),
+        "the nudge answered before its barrier failed"
+    );
+    release.send(()).unwrap();
+    assert!(
+        receive(&completions, 2).is_err(),
+        "the failed barrier must answer the parked poll with an error"
+    );
+    let progress = log.durable_progress();
+    assert_eq!(
+        (progress.synced, progress.generation),
+        (None, 0),
+        "a failed barrier must not advance the synced tail"
+    );
+    assert!(
+        log.frontier()
+            .is_some_and(|frontier| frontier.failure().is_some()),
+        "the failed barrier must poison the frontier"
+    );
+}
+
+/// A poll parked on a barrier the syncer can never run: with the syncer ended,
+/// the hub answers it with the retryable stopped class instead of waiting for a
+/// publication that cannot come.
+#[test]
+fn parked_nudge_on_an_ended_syncer_answers_with_the_stopped_class() {
+    let temp = tempdir::TempDir::new("progress-syncer-ended").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.stream_log_for_test(1);
+    let frontier = log.frontier().unwrap().clone();
+    // End the syncer: the stop drains and the thread exits. A `wait_synced` on
+    // an unreachable target is the handshake: it returns Stopped exactly when
+    // the syncer ended.
+    frontier.stop();
+    let unreachable = frontier.appended() + 1;
+    assert_eq!(
+        frontier.wait_synced(unreachable, None),
+        Err(FrontierError::Stopped),
+        "the syncer must end before the test parks its poll"
+    );
+    let (completed, _completions) = mpsc::sync_channel(1);
+    let waiter = Waiter {
+        id: 1,
+        completed,
+        profile: ConnectionProfile::default(),
+        measured: false,
+        began: None,
+        identity: PollIdentity {
+            database: config.partition.inventory.database,
+            partition: config.partition.partition,
+            authority_epoch: 1,
+            epoch: 1,
+            incarnation: node.inventory.lock().incarnation(),
+        },
+        log: Arc::downgrade(&log),
+        wake: Wake::Synced(unreachable),
+        deadline: std::time::Instant::now() + LONG_CAP,
+        progress: None,
+    };
+    assert!(
+        matches!(
+            waiter.outcome(std::time::Instant::now()),
+            Some(Err(error)) if error.to_string().contains("stopped")
+        ),
+        "the parked poll must answer with the stopped class"
+    );
 }

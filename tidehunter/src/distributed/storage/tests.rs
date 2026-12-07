@@ -653,6 +653,74 @@ fn progress_nudge_roots_the_appended_prefix_once() {
     assert!(!log.persist_live_progress().unwrap());
 }
 
+/// A barrier demand queued while the syncer is stopping must be consumed by
+/// the drain round: otherwise `next_capture` stays due on the demand forever
+/// while the stop never clears, and the syncer spins past its exit — a fence,
+/// seal or shutdown that races a queued nudge would hang its join. The wait
+/// handshake fails with a timeout instead of hanging if the syncer spins, and
+/// the Syncer is never joined.
+#[test]
+fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
+    use crate::distributed::durability::frontier::{FrontierError, Syncer};
+    let temp = tempdir::TempDir::new("progress-stop-spin").unwrap();
+    let mut config = config(vec![3], 3);
+    // A fragment far above any appended data: no fragment-boundary round can
+    // run before the test raises its demand. `wal_file_bytes` must stay a
+    // multiple of it (`validate`), so keep the default two-fragments-per-file
+    // ratio.
+    config.fragment_bytes = 1 << 20;
+    config.wal_file_bytes = 2 << 20;
+    let authority = authority(&config);
+    let appended = batch(&config, 0);
+    let log = Arc::new(
+        PartitionLog::create(&temp.path().join("stream"), config, &shape(), metrics()).unwrap(),
+    );
+    let frontier = log
+        .attach_frontier(
+            &crate::distributed::durability::DurabilityConfig::with_tier(
+                crate::distributed::durability::DurabilityTier::Native,
+            ),
+        )
+        .unwrap();
+    let worker = Arc::clone(&log);
+    let syncer = Syncer::spawn("stop-spin-syncer", Arc::clone(&frontier), move |_| {
+        worker.sync_for_frontier()
+    })
+    .unwrap();
+    // One appended batch: the drain has work, and the report lags until it syncs.
+    log.append_complete_batch(authority, &appended).unwrap();
+    // Hold the syncer's round before its persist, then queue the demand and
+    // stop while the round is parked: the drain round must take the demand.
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    frontier.request_barrier_sync().unwrap();
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the syncer reached its hold");
+    frontier.stop();
+    release.send(()).unwrap();
+    // The syncer must end: `wait_synced` on an unreachable target returns
+    // Stopped exactly when the syncer exited. A spinning syncer keeps the wait
+    // parked until the deadline, so the assertion fails instead of hanging.
+    let outcome = frontier.wait_synced(
+        frontier.appended() + 1,
+        Some(Instant::now() + Duration::from_secs(5)),
+    );
+    // Never join: under the defect the syncer spins and a join would hang the
+    // test instead of failing it. The forgotten Syncer leaks its thread; the
+    // test process exit reaps it.
+    std::mem::forget(syncer);
+    assert_eq!(
+        outcome,
+        Err(FrontierError::Stopped),
+        "a stopping syncer must consume the queued demand and exit"
+    );
+    assert_eq!(
+        frontier.synced(),
+        frontier.appended(),
+        "the drain synced the appended data before exiting"
+    );
+}
+
 /// Adoption requests no per-frame sync. An owner read of the newest batch
 /// returns it in both tiers: Synchronous persists the WAL on demand first
 /// (one fdatasync, no root install); Native serves the page-cache copy without
