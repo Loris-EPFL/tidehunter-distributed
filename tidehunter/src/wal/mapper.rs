@@ -150,6 +150,9 @@ struct WalMapperThread {
     layout: WalLayout,
     syncer: WalSyncer,
     metrics: Arc<Metrics>,
+    /// Whether maps this thread creates pre-fault their pages. See
+    /// `Wal::populate_maps`.
+    populate: bool,
     unlinker: UnlinkWorker,
     #[cfg(feature = "experimental-distributed")]
     external_preparation: Arc<ExternalPreparation>,
@@ -310,6 +313,7 @@ impl WalMapper {
             receiver,
             metrics: wal.metrics.clone(),
             syncer,
+            populate: wal.populate_maps,
             unlinker,
             #[cfg(feature = "experimental-distributed")]
             external_preparation: wal.external_preparation.clone(),
@@ -456,22 +460,18 @@ impl WalMapperThread {
     }
 
     /// Upstream `make_map` panics on a failed file create or extend, so a
-    /// native build has no error to return. The startup prefault is also a
-    /// no-op in a native build: every writable map there is prefaulted at
-    /// creation (`Wal::populate_maps` is true), so
-    /// `prefault_open_path_maps` skips all of them.
+    /// native build has no error to return.
     #[cfg(not(feature = "experimental-distributed"))]
     #[allow(
         clippy::expect_used,
-        reason = "the native loop cannot fail: make_map panics on create or extend, and the startup prefault is a no-op in a native build"
+        reason = "the native loop cannot fail: make_map panics on create or extend"
     )]
     pub fn run(self) {
         self.run_loop()
-            .expect("the native WAL mapper loop cannot fail: make_map panics and the startup prefault is a no-op");
+            .expect("the native WAL mapper loop has no fallible step");
     }
 
     fn run_loop(mut self) -> std::io::Result<()> {
-        self.prefault_open_path_maps();
         let mut map_id = *self
             .maps
             .maps
@@ -771,64 +771,12 @@ impl WalMapperThread {
             &self.layout,
             map_id,
             self.metrics.wal_mmap_bytes.clone(),
-            // The mapper thread is background work: its maps always prefault
-            // (MAP_POPULATE), off the open path, for every WAL kind. The
-            // single-host engine already passed true via `Wal::populate_maps`;
-            // an owner keeps open non-blocking and gets the prefault here.
-            true,
+            self.populate,
         );
 
         self.publish_maps();
         Ok(())
     }
-
-    /// Prefault the writable maps the open path created without
-    /// `MAP_POPULATE` — for a distributed owner, the writer fragment map
-    /// handed over by `into_writer`. The mapper thread is background work:
-    /// this never blocks open, and it holds no lock the write, grant, or
-    /// validation paths need (`self.maps` is this thread's private clone;
-    /// those paths read the published `ArcSwap` maps without a lock the
-    /// prefault touches). Read-only historical maps stay lazily faulted.
-    /// `populated` records the prefault for `Wal::frame_source` and the
-    /// mapper tests.
-    ///
-    /// Crash consistency: prefaulting changes only page residency and page
-    /// tables, never on-disk state. A crash at any point leaves the same
-    /// recoverable on-disk state as without the prefault.
-    #[cfg(target_os = "linux")]
-    fn prefault_open_path_maps(&mut self) {
-        for map in self.maps.maps.values_mut() {
-            if !map.writeable || map.populated {
-                continue;
-            }
-            // SAFETY: `Map` owns the complete, page-aligned `MAP_SHARED`
-            // mapping of its fragment (see `WalMaps::create_map_impl`), and
-            // `&mut self` keeps it mapped for the call. `MADV_POPULATE_READ`
-            // faults the fragment's pages into the page cache and this
-            // process's page tables for read access; file contents are
-            // unchanged, and concurrent writers fault through the same page
-            // cache without interfering.
-            let status = unsafe {
-                libc::madvise(
-                    map.data.as_ptr().cast_mut().cast(),
-                    map.data.len(),
-                    libc::MADV_POPULATE_READ,
-                )
-            };
-            if status != 0 {
-                // The prefault is an optimization: a kernel without
-                // `MADV_POPULATE_READ` (before 5.14) or a transient failure
-                // leaves the pages to fault on first use, as before.
-                let error = std::io::Error::last_os_error();
-                eprintln!("wal mapper: open-path prefault skipped: {error}");
-                return;
-            }
-            map.populated = true;
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn prefault_open_path_maps(&mut self) {}
 
     fn publish_maps(&self) {
         let new_maps = self.maps.clone();
@@ -884,10 +832,8 @@ impl WalMaps {
 
     /// mmap a fragment and insert it into the cache, evicting the oldest map
     /// when the cache exceeds `max_maps`. `populate = true` pre-faults the
-    /// fragment with `MAP_POPULATE`. The mapper thread always passes true
-    /// (background work); iterator-created maps pass `Wal::populate_maps`
-    /// (false for a distributed owner; historical read-only maps never
-    /// populate).
+    /// fragment with `MAP_POPULATE`; the single-host engine passes true, owner
+    /// WALs pass false (see `Wal::populate_maps`).
     pub fn map(
         &mut self,
         file: &File,
@@ -934,8 +880,7 @@ impl WalMaps {
 
     /// mmap a single WAL fragment without inserting it into the cache.
     /// Used by the scan-mode iterator that doesn't need the map handoff
-    /// to a writer. `populate` selects `MAP_POPULATE`; callers pass
-    /// `Wal::populate_maps`.
+    /// to a writer. `populate` selects `MAP_POPULATE`; owner WALs pass false.
     pub fn create_map(
         file: &File,
         layout: &WalLayout,
