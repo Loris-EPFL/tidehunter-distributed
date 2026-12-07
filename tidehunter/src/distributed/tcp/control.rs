@@ -1511,16 +1511,21 @@ fn run(shared: &Shared) {
         // Position proofs and cold record grants establish their own covering
         // data barriers. A grant must not join the flusher: that barrier may
         // self-adopt an unrelated predecessor or wait for durable metadata.
-        // Lifecycle controls still drain the ordered flush queue.
+        // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
         // covered by the durable position root.
         // Live export creation reads file names and inodes and grants no
         // bytes: an owner-wide flush would only delay a read. So despite its
         // name, `read_owned_barrier` means "takes no owner-wide flush".
+        // Releasing a read pin drops in-memory file counters and appends no
+        // data: it needs no durability. File retirement stays gated by the
+        // durable position root, so skipping the owner-wide flush cannot
+        // unlink undurable bytes.
         let read_owned_barrier = match &request {
             Request::CheckpointPosition { .. }
             | Request::ResolveLiveRecords { .. }
-            | Request::OpenLiveExports { .. } => true,
+            | Request::OpenLiveExports { .. }
+            | Request::ReleaseLiveEpochPin { .. } => true,
             request => is_maintenance_request(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {

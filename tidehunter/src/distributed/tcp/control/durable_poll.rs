@@ -14,11 +14,10 @@ pub(super) enum DurablePoll {
 }
 
 /// Validate a poll and answer it now when its condition holds or its wait is zero.
-/// A nudge (`sync`) adopts leased frames. On a live stream it then runs one barrier
-/// here that syncs everything appended and installs the strict live root over it:
-/// the report covers only the root's prefix, and the bounded syncer may defer the
-/// root for a whole fragment. On any other stream it asks the log syncer to cover
-/// everything appended now and never syncs on this worker.
+/// A nudge (`sync`) adopts leased frames and asks the log syncer to run one barrier
+/// that syncs everything appended and installs the strict live root over it. The
+/// nudge never syncs on this worker: it parks, and the hub answers it when the
+/// barrier publishes, or at the deadline with the current report.
 pub(super) fn durable_progress_poll(
     shared: &Shared,
     authority_epoch: u64,
@@ -56,19 +55,22 @@ pub(super) fn durable_progress_poll(
         ));
     };
     let wake = if sync {
+        // The adoption scan is bounded in-memory work; the barrier is not. The
+        // nudge raises a barrier demand on the log's syncer instead of running one
+        // here: a slow fsync must not hold this request's control slot, and the
+        // hub answers the poll when the barrier publishes or at the deadline.
         log.self_adopt_live_extent().map_err(TcpError::component)?;
-        let live = log.persist_live_progress().map_err(TcpError::component)?;
-        if live {
-            // Other parked polls of this log see the barrier's publication.
-            shared.progress.advanced();
-        }
+        // The nudge's test hooks run at the top of every live nudge, before the
+        // lag gate: a nudge that finds the report already current must still
+        // reach them, as the inline barrier's hooks did.
+        #[cfg(test)]
+        log.progress_nudge_hooks().map_err(TcpError::component)?;
         let progress = log.durable_progress();
         // Lag implies an append, which starts the frontier and fixes the tier anyway;
         // an idle log must not start a frontier here.
-        let target = if !live && progress.appended_end > progress.synced_end {
-            shared
-                .frontier_for(&log)?
-                .request_sync()
+        let target = if progress.appended_end > progress.synced_end {
+            let frontier = shared.frontier_for(&log)?;
+            log.request_live_barrier(&frontier)
                 .map_err(TcpError::component)?
         } else {
             progress.synced_end

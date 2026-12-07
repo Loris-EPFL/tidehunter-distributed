@@ -2899,3 +2899,42 @@ fn max_reads_and_live_resolution_bound_are_unchanged() {
 
 #[path = "control_tests/lifetime_export_tests.rs"]
 mod lifetime_export_tests;
+
+/// Releasing a read pin drops in-memory file counters and appends no data, so
+/// it must not join the owner-wide flush barrier. With the syncer parked the
+/// flusher wedges on `wait_flush`, and a barrier timeout there turned the read
+/// lane's idle close into a permanent read-authority poison (the copy_durable
+/// failures this repairs). The barrier counter is the deterministic witness
+/// that this excluded request enqueues no owner-wide flush.
+#[test]
+fn release_live_epoch_pin_takes_no_owner_wide_flush_barrier() {
+    let temp = tempdir::TempDir::new("release-pin-no-flush").unwrap();
+    let (_config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let token = [42; 16];
+    let pin = crate::distributed::nvmeof::live_storage::LiveEpochPin {
+        epoch: 1,
+        session: 0,
+        files: Vec::new(),
+    };
+    node.inventory.lock().live_pins.insert(token, pin);
+    let barriers_before = node.flush_barriers_sent();
+    let (completed, completions) = mpsc::sync_channel(1);
+    let request = Request::ReleaseLiveEpochPin { epoch: 1, token };
+    let admitted = command(&node, 1, request, 1, &completed);
+    assert!(admitted.is_ok(), "the release request was not admitted");
+    let completion = completions.recv_timeout(PROGRESS_CAP).unwrap();
+    assert_eq!(completion.id, 1, "the completion is for the wrong request");
+    let released = matches!(completion.response, Ok(Response::NvmeofEpochReleased));
+    assert!(
+        released,
+        "the pin release did not reply NvmeofEpochReleased"
+    );
+    let barriers_after = node.flush_barriers_sent();
+    assert_eq!(
+        barriers_after, barriers_before,
+        "release enqueued an owner-wide flush barrier"
+    );
+    let held = node.inventory.lock().live_pins.contains_key(&token);
+    assert!(!held, "the released pin is still held");
+    live_fencing::shutdown(&node, 1);
+}
