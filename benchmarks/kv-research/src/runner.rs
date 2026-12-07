@@ -1231,6 +1231,13 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "resume_rewrites",
     "resume_frames",
     "resume_refused",
+    // Failed resume attempts by the step that failed (stall diagnostics).
+    "resume_failed_step_session",
+    "resume_failed_step_probe",
+    "resume_failed_step_declare",
+    "resume_failed_step_reopen",
+    "resume_failed_step_data",
+    "resume_failed_step_bound",
     // Publication actor: hand-off to watermark lag, its busy time, its passes,
     // the caller's floor wait, and the leased frame shape (members per frame,
     // window occupancy). Monotonic `fetch_add` counters in live_metrics.rs.
