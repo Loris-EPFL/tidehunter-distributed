@@ -79,11 +79,13 @@ pub struct Wal {
     /// Whether maps created for this WAL pre-fault their pages
     /// (`MAP_POPULATE`). The single-host engine writes through its writer map
     /// and keeps the lookahead resident, so it populates. A distributed owner
-    /// does not need the pre-fault: live frames are written to the target file
-    /// by the coordinator (the owner writes only skip markers through the
-    /// map), and a non-live append faults the pages it writes anyway. For an
-    /// owner, populating a freshly allocated WAL would read holes at open for
-    /// no benefit.
+    /// does not populate at mmap time: live frames are written to the target
+    /// file by the coordinator (the owner writes only skip markers through the
+    /// map), a non-live append faults the pages it writes anyway, and
+    /// populating a freshly allocated WAL would read holes at open for no
+    /// benefit. A synchronous-tier owner instead queues a deferred prefault
+    /// of its open-path maps once `attach_frontier` freezes the tier; a
+    /// native-tier owner never does, so the native write tier is unchanged.
     populate_maps: bool,
 }
 
@@ -121,11 +123,12 @@ pub(crate) struct Map {
     id: MapId,
     pub data: Bytes,
     writeable: bool,
-    /// Whether the pages were pre-faulted at mmap time (`MAP_POPULATE`).
-    /// False for the read-only historical maps restored by
-    /// `WalIterator::premap_live_fragments` and for every map of a WAL opened
-    /// with `populate_maps` off (a distributed owner). See `Wal::frame_source`
-    /// for how reads treat them.
+    /// Whether the pages were pre-faulted: `MAP_POPULATE` at mmap time, or
+    /// `MADV_POPULATE_READ` from the deferred owner prefault. False for the
+    /// read-only historical maps restored by `WalIterator::premap_live_fragments`,
+    /// for native-tier owner maps (never prefaulted), and for a synchronous
+    /// owner's maps until its deferred `PrefaultOwnerMaps` trigger runs. See
+    /// `Wal::frame_source` for how reads treat them.
     populated: bool,
 }
 
@@ -1005,8 +1008,9 @@ impl Wal {
     /// dimension belongs here, not in a caller.
     ///
     /// `whole_frame` says the caller will copy the entire frame. A map whose
-    /// pages were not pre-faulted (a read-only historical map, or any map of
-    /// an owner WAL; see `Wal::populate_maps`) is then resolved to the file
+    /// pages were not pre-faulted (a read-only historical map, or an owner
+    /// map the deferred prefault has not populated yet; see `Wal::populate_maps`)
+    /// is then resolved to the file
     /// instead: the WAL fd carries `POSIX_FADV_RANDOM`, so copying a cold
     /// frame through such a map would fault it in one page at a time, while a
     /// single `pread` fetches the whole range at once. Partial reads keep
