@@ -966,14 +966,14 @@ fn barrier_demand_runs_one_round_and_is_consumed() {
     let (rounds_tx, rounds) = mpsc::channel();
     let worker = Arc::clone(&frontier);
     let syncer = Syncer::spawn("barrier-demand", Arc::clone(&frontier), move |end| {
-        let barrier = worker.take_barrier_demand();
+        let barrier = worker.take_barrier_demand().is_some();
         let _ = rounds_tx.send((end, barrier));
         Ok(())
     })
     .unwrap();
     // Nothing is appended: the demand still runs one round, and that round is
     // the barrier round.
-    assert_eq!(frontier.request_barrier_sync().unwrap(), 1000);
+    assert_eq!(frontier.request_barrier_sync().unwrap(), (1000, 1));
     let (end, barrier) = rounds.recv_timeout(LIMIT).expect("the barrier round ran");
     assert_eq!(
         (end, barrier),
@@ -990,6 +990,37 @@ fn barrier_demand_runs_one_round_and_is_consumed() {
         "one round consumes the demand"
     );
     drop(syncer);
+}
+
+/// A barrier raise carries an epoch, and the round that consumes the demand
+/// serves every raise up to its take. The served high-water only moves
+/// forward; a parked nudge waits for its own epoch to be served.
+#[test]
+fn barrier_epochs_track_raises_and_served_rounds() {
+    let frontier = Frontier::with_config(lazy(1000, 8)).unwrap();
+    assert_eq!(frontier.barriers_served(), 0);
+    // Two raises before any round: the flag carries one demand, the count
+    // carries both.
+    let (target, first) = frontier.request_barrier_sync().unwrap();
+    let (_, second) = frontier.request_barrier_sync().unwrap();
+    assert_eq!((target, first, second), (1000, 1, 2));
+    // The consuming round serves both raises: its take reads the count at
+    // consume time.
+    let epoch = frontier
+        .take_barrier_demand()
+        .expect("the demand is queued");
+    assert_eq!(epoch, 2);
+    frontier.note_barrier_served(epoch);
+    assert_eq!(frontier.barriers_served(), 2);
+    // A lower epoch never regresses the high-water.
+    frontier.note_barrier_served(1);
+    assert_eq!(frontier.barriers_served(), 2);
+    // A round with no queued demand serves nothing.
+    assert_eq!(frontier.take_barrier_demand(), None);
+    // An unraised epoch stays unserved: a waiter for it keeps waiting.
+    let (_, third) = frontier.request_barrier_sync().unwrap();
+    assert_eq!(third, 3);
+    assert!(frontier.barriers_served() < third);
 }
 
 /// A failed or ended syncer refuses a barrier demand instead of letting the

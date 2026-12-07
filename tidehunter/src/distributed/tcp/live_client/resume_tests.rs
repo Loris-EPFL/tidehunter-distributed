@@ -3546,8 +3546,8 @@ fn the_resume_ceiling_still_expires_with_a_live_lease() {
 }
 
 /// A `SessionProbe` is answered while the owner's flush barrier is parked, and
-/// it returns the same decision state a blocked `Status` later returns. A later
-/// `Status` on that probe-first session still revalidates the certificate.
+/// so is a plain `Status`: neither joins the barrier. The probe returns the
+/// same decision state the `Status` on the parked session returns.
 #[test]
 fn session_probe_bypasses_a_parked_flush_barrier() {
     use crate::distributed::storage::LivePausePoint;
@@ -3587,18 +3587,15 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
             fixture.config.partition.clone(),
             &shape,
         );
-        let status_pending = status_done.try_recv().is_err();
-        sync_resume.send(()).expect("release the syncer");
+        // The Status no longer joins the flush barrier: it answers while the
+        // syncer is parked, long before the barrier could complete.
         let status = status_done
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the Status completes after the barrier")
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the Status answers while the barrier is parked")
             .expect("the Status succeeds");
         status_thread.join().expect("the Status thread joins");
+        sync_resume.send(()).expect("release the syncer");
         let probe = probe.expect("the probe handshake does not take the parked flush barrier");
-        assert!(
-            status_pending,
-            "the Status equivalent is still blocked behind the parked barrier"
-        );
         let probed = probe.connected_status();
         assert_eq!(
             probed.incarnation, status.incarnation,

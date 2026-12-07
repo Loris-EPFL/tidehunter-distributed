@@ -3381,18 +3381,42 @@ impl PartitionLog {
         Ok(())
     }
 
+    /// The durable-progress nudge's work signal, from one state lock and no
+    /// file I/O: the durable progress snapshot, plus whether the open live
+    /// extent still holds leased bytes the owner has not adopted. Unadopted
+    /// bytes are invisible to `appended_end` until the syncer's adoption
+    /// publishes them, so the snapshot alone cannot tell a nudge whether the
+    /// syncer has work. The adoption scan reads the WAL file and belongs to
+    /// the syncer thread: a control worker that ran the scan inline was held
+    /// for minutes behind a stalled disk. The second element over-approximates
+    /// (extent capacity alone sets it): a nudge that raises on it costs the
+    /// syncer one round that adopts nothing new, and the round's scan
+    /// resolves written versus unwritten bytes.
+    pub fn nudge_progress(&self) -> (LogDurableProgress, bool) {
+        let state = self.state.lock();
+        let unadopted = state
+            .open_live_extent
+            .as_ref()
+            .is_some_and(|open| open.adoption.adopted_end < open.extent.end);
+        (state.progress.snapshot(state.appended_end), unadopted)
+    }
+
     /// The worker-side step of a durable-progress nudge: a barrier demand is
     /// raised on the log's syncer. This never syncs on the calling thread: the
     /// nudge parks in the progress hub, and the syncer's barrier round serves
     /// the demand and publishes the report the poll wakes on. The nudge's test
     /// hooks run before this, on every live nudge, in
     /// [`Self::progress_nudge_hooks`]. Returns the frontier position the demand
-    /// covers. A failed or ended syncer is an error, so the poll answers with a
-    /// retryable class instead of waiting for a barrier that can never run.
+    /// covers and the raise epoch: the count of demands raised so far. The
+    /// serving round publishes the epoch through
+    /// [`super::durability::frontier::Frontier::note_barrier_served`], which is
+    /// what a parked nudge waits for. A failed or ended syncer is an error, so
+    /// the poll answers with a retryable class instead of waiting for a
+    /// barrier that can never run.
     pub fn request_live_barrier(
         &self,
         frontier: &super::durability::frontier::Frontier,
-    ) -> Result<u64, StorageError> {
+    ) -> Result<(u64, u64), StorageError> {
         frontier
             .request_barrier_sync()
             .map_err(|error| StorageError::Io(io::Error::other(error.to_string())))
@@ -3437,6 +3461,16 @@ impl PartitionLog {
     /// uses the bounded live-root policy; explicit barriers catch the root up.
     pub fn sync_for_frontier(&self) -> io::Result<()> {
         let mut profile = StorageWriteProfile::default();
+        // The barrier demand is taken before the adoption scan: a round that
+        // serves a nudge's demand must adopt after the demand was raised, so
+        // its scan covers every byte written before that raise. A parked nudge
+        // waits for the served epoch its own raise produced; an adoption that
+        // ran before the raise would answer it with a report missing those
+        // bytes.
+        let barrier_epoch = self
+            .frontier
+            .get()
+            .and_then(|frontier| frontier.take_barrier_demand());
         let adopted = self.self_adopt_live_extent();
         let result = adopted.and_then(|()| {
             // Hold point of the adoption-triggered persist: the copies are
@@ -3461,10 +3495,6 @@ impl PartitionLog {
             // is taken before the `stopping` read: a short-circuit would leave
             // it queued, and `next_capture` would stay due on it forever while
             // the stop never clears, spinning the syncer past its exit.
-            let barrier_demand = self
-                .frontier
-                .get()
-                .is_some_and(|frontier| frontier.take_barrier_demand());
             let stopping = self
                 .frontier
                 .get()
@@ -3472,9 +3502,18 @@ impl PartitionLog {
             self.persist_scope_with(
                 PersistScope::Appended,
                 Some(&mut profile),
-                syncer_root_policy(stopping || barrier_demand),
+                syncer_root_policy(stopping || barrier_epoch.is_some()),
             )
         });
+        if result.is_ok()
+            && let Some(epoch) = barrier_epoch
+            && let Some(frontier) = self.frontier.get()
+        {
+            // The round persisted: publish it as having served every demand
+            // raised up to its take, before the sync callback announces the
+            // advance and the hub re-checks the parked nudges.
+            frontier.note_barrier_served(epoch);
+        }
         let capture = profile.persistence_capture;
         let mut accumulated = self.sync_profile.lock();
         accumulated.add(profile);
