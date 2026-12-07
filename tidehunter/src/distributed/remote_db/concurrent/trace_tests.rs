@@ -1,5 +1,5 @@
 //! Call-level read-trace assertions on the hybrid bulk path
-//! (`ConcurrentRemoteDatabase::traced_get_many`, the entry the Sui adapter
+//! (`ConcurrentRemoteDatabase::traced_get_many`, the entry the database adapter
 //! uses). The trace is best effort: a record that meets a held trace lock is
 //! shed and counted once in `contention_drops` (`read_trace.rs` `update`), so
 //! every record the test asserts is accounted for by counted sheds.

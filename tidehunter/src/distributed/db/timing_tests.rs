@@ -50,7 +50,7 @@ fn native_profile_selection_is_bounded_across_callers_and_clean_at_zero() {
 
 #[test]
 fn native_foreground_profile_excludes_maintenance_and_stops_at_limit() {
-    let temp = tempdir::TempDir::new("sui-native-profile").unwrap();
+    let temp = tempdir::TempDir::new("native-profile").unwrap();
     let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
     let mut config = Config::small();
     config.snapshot_written_bytes = u64::MAX;

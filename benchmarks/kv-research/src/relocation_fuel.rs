@@ -149,7 +149,7 @@ impl RelocationFuel {
                 // ends at the allocator) or a freeze above the cut needs another
                 // pass. Asking again while a pass runs coalesces: the relocator
                 // holds one pending flag, so any number of requests becomes one
-                // follow-up pass and never a queue (`sui/relocation.rs`
+                // follow-up pass and never a queue (`db/relocation.rs`
                 // "Request a pass; coalesces with a queued one").
                 let now = Instant::now();
                 if now >= next_request {

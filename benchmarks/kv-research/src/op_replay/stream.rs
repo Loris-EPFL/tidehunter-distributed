@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::Path;
-use tidehunter::distributed::sui;
+use tidehunter::distributed::db;
 use tidehunter::minibytes::Bytes;
 
 /// Divergences kept per stream; the total is always counted.
@@ -133,7 +133,7 @@ enum Flow {
 }
 
 struct Iter {
-    raw: sui::DbIterator,
+    raw: db::DbIterator,
     keyspace: u32,
     count: u64,
     hasher: RowHasher,
@@ -337,10 +337,7 @@ impl StreamReplay {
     fn per_arm<T>(
         &self,
         keyspace: u32,
-        mut call: impl FnMut(
-            &std::sync::Arc<sui::Db>,
-            tidehunter::key_shape::KeySpace,
-        ) -> sui::Result<T>,
+        mut call: impl FnMut(&std::sync::Arc<db::Db>, tidehunter::key_shape::KeySpace) -> db::Result<T>,
     ) -> BackendResult<[Result<T, String>; 2]> {
         let mut out = Vec::with_capacity(2);
         for arm in &self.arms {
@@ -474,7 +471,7 @@ impl StreamReplay {
                 let actual = self.per_arm(ks, |db, ks| {
                     db.multi_exists(ks, &keys)
                         .into_iter()
-                        .collect::<sui::Result<Vec<_>>>()
+                        .collect::<db::Result<Vec<_>>>()
                 })?;
                 self.check(seq, name, &result, actual);
             }
@@ -803,5 +800,5 @@ impl EachArm for [Arm; 2] {
 
 const LEASED_CHECKPOINT: &str = "typed-store Database::checkpoint returns Err on the sharded-wal backend at the Sui fork (typed-store/src/rocks/mod.rs:584-599); the replay applies the native no-op on both arms; roadmap Phase 3 maps it to Ok";
 const LEASED_CALLBACK_ORDER: &str = "leased scans owner WAL order; the compared callback sequence differs from the recorded native pass";
-const LIVE_ITERATOR: &str = "a recorded live iterator stepped after an interleaved write; leased live iterators read a protected cut taken at creation (distributed/sui.rs:1912-1919) while native ones may observe the write; divergences on such steps carry op `live_iterator_after_write` (Phase 8 iterator semantics in PARITY.md)";
+const LIVE_ITERATOR: &str = "a recorded live iterator stepped after an interleaved write; leased live iterators read a protected cut taken at creation (distributed/db.rs) while native ones may observe the write; divergences on such steps carry op `live_iterator_after_write` (Phase 8 iterator semantics in PARITY.md)";
 const EXACT_R1_EVIDENCE: &str = "trace v2 records native gate, per-stream physical byte positions, copied survivors and completion witness. This replay compares removals and callback order; it reports but does not compare the additional native observations";

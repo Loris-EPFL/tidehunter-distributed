@@ -24,6 +24,7 @@ pub mod config;
 pub mod relocation_fuel;
 pub mod report;
 pub mod runner;
+pub(crate) mod sui_profile;
 pub(crate) mod thread_cpu;
 pub mod workload;
 

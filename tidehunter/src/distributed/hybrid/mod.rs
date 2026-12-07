@@ -16,7 +16,7 @@
 //! * [`region`] — control-region V4 (`ControlRegion<BatchVersion>` plus the
 //!   per-stream replay table and per-cell byte positions) and the pure
 //!   byte-cadence arithmetic.
-//! * [`config`] — the native index configuration with Sui's values.
+//! * [`config`] — the native index configuration with the caller's values.
 //!
 //! `table` and `read` assemble these into the serving path in later slices
 //! and are declared by their slices; `replay` and `snapshot` (S5) are declared

@@ -43,7 +43,7 @@ const HEADER_LEN: usize = 12;
 /// Native sentinel ("this is a versioned control region, not V1 bincode").
 const SENTINEL: u64 = u64::MAX;
 
-/// Upper bound on a V4 control-region file. A native snapshot of Sui's
+/// Upper bound on a V4 control-region file. A native snapshot of a deployment's
 /// keyspaces is kilobytes; the bound only stops a corrupt length from driving a
 /// large allocation before deserialization fails.
 const MAX_CONTROL_REGION_BYTES: u64 = 64 * 1024 * 1024;

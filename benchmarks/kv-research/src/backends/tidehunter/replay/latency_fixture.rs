@@ -3,7 +3,7 @@
 //! One coordinator per replayed node database, one in-process L2 owner host per
 //! partition on loopback trusted TCP, fake configfs trees
 //! (`OwnerHost::open_with_live_fixture`), and the coordinator opened with
-//! `sui::Db::open_remote_with_local_live_fixture`; the live data route is an
+//! `db::Db::open_remote_with_local_live_fixture`; the live data route is an
 //! ordinary file with the kernel target's buffered backing. Nothing here is a
 //! hardware qualification route, and no kernel NVMe/TCP object is created.
 //!
@@ -44,10 +44,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tidehunter::distributed::db;
 use tidehunter::distributed::durability::{DurabilityTier, DurableCutConfig};
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
-use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::{
     LiveTargetPool, OwnerHost, OwnerHostConfig, TcpError, TcpLimits, TlsFiles, Transport,
 };
@@ -293,7 +293,10 @@ fn remote_config(
     if let Some(cut) = durable_cut {
         document["durable_cut"] = serde_json::to_value(cut)?;
     }
-    let config: RemoteDatabaseConfig = serde_json::from_value(document)?;
+    let mut config: RemoteDatabaseConfig = serde_json::from_value(document)?;
+    // The document states no index rows; pin the Sui production profile the
+    // fixture measured with before the engine defaults became neutral.
+    config.index = crate::sui_profile::sui_profile();
     config
         .validate()
         .map_err(|error| format!("leased replay fixture configuration: {error}"))?;
@@ -468,7 +471,7 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
                 OpenKind::Create
             };
         let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
-        let db = sui::Db::open_remote_with_local_live_fixture(
+        let db = db::Db::open_remote_with_local_live_fixture(
             &coordinator,
             shape(&trace.tables, u16::from(*id)),
             configuration.clone(),

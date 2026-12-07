@@ -47,7 +47,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Default host database bound: perpetual, checkpoints, the current and next
-/// epoch databases and their consensus stores at Sui's default retention,
+/// epoch databases and their consensus stores at the host's default retention,
 /// plus margin.
 const DEFAULT_MAX_DATABASES: usize = 16;
 /// Hard ceiling of `max_databases`; keeps slot ranges and the catalogue small.

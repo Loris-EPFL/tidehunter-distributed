@@ -1,4 +1,4 @@
-//! The coordinator value cache end to end: the native per-cell LRU that Sui
+//! The coordinator value cache end to end: the native per-cell LRU that a deployment
 //! enables with `value_cache_size`.
 //!
 //! These tests go through the real read path over fixture owners, so they cover
@@ -15,15 +15,15 @@
 //! The scalar cases use the exclusive [`RemoteDatabase`], whose value reader
 //! counts identity-cache misses: a miss is exactly a read that fetches from an
 //! owner, so it measures what a read costs without asserting anything about
-//! timing. The mixed workload uses the Sui-facing [`Db`], which owns the batch
+//! timing. The mixed workload uses the database-facing [`Db`], which owns the batch
 //! reads, the iterator and the range drop.
 
 use super::pipeline_tests::Fixture;
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::codec::Mutation;
+use crate::distributed::db::Db;
 use crate::distributed::hybrid::table::{RelocationApply, ResolvedValue};
-use crate::distributed::sui::Db;
 use crate::index::index_format::IndexIterCaches;
 use crate::key_shape::{KeyShape, KeySpaceConfig, KeyType};
 use crate::relocation::Decision;

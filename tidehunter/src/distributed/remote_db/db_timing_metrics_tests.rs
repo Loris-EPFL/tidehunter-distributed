@@ -1,12 +1,12 @@
-//! The Sui scrape path may take the fallible timing visitor when a counter
+//! The host scrape path may take the fallible timing visitor when a counter
 //! guard is unavailable. It must still export every counter the infallible
 //! visitor exports, so a scrape never silently loses gauges between attempts.
-//! The same module pins the engine `db_op` observations of the remote Sui
+//! The same module pins the engine `db_op` observations of the remote adapter
 //! adapter to the counts native `Db` records for the same calls.
 
 use super::pipeline_tests::Fixture;
 use crate::config::Config;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpaceConfig, KeyType};
 use crate::metrics::{Metrics, get_histogram_sum_count};
 use std::collections::BTreeMap;
@@ -111,11 +111,11 @@ fn fallible_scrape_exports_every_infallible_counter() {
         .expect("join the fixture background threads");
 }
 
-/// Number of keys the shared Sui call sequence writes and reads.
+/// Number of keys the shared call sequence writes and reads.
 const ENGINE_OPS_KEYS: u32 = 4;
 
 /// Eight-byte keys on a four-byte index reduction: the adapter's `exists` and
-/// `get` take the member-key verification path, as Sui's reduced keyspaces do.
+/// `get` take the member-key verification path, as reduced keyspaces do.
 fn reduced_shape() -> KeyShape {
     KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(8, 0..4),
@@ -215,7 +215,7 @@ fn remote_engine_op_counts_match_native_db() {
     .expect("open the fixture database");
     let native_metrics = Metrics::new();
     let native_dir =
-        tempdir::TempDir::new("sui-engine-op-native").expect("create the native fixture directory");
+        tempdir::TempDir::new("engine-op-native").expect("create the native fixture directory");
     let native = Db::open_native(
         native_dir.path(),
         shape,
@@ -233,7 +233,7 @@ fn remote_engine_op_counts_match_native_db() {
     let native_counts = engine_op_counts(&native_metrics, "root");
     assert_eq!(
         remote_counts, native_counts,
-        "the remote Sui adapter must record the engine ops native Db records: \
+        "the remote database adapter must record the engine ops native Db records: \
          remote={remote_counts:?} native={native_counts:?}"
     );
     assert_eq!(

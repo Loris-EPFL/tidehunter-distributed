@@ -1,4 +1,4 @@
-//! Sui adapter tests over the five-owner leased fixture: paging, bounds,
+//! Database adapter tests over the five-owner leased fixture: paging, bounds,
 //! snapshots, grouped scans, key reduction, cell pruning and reopen. Moved out
 //! of `tests.rs` to keep that file under the length cap; the test names are
 //! unchanged.
@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 /// Every index entry of `ks` at `cut` in walk order: `(reduced key, position)`,
-/// the index level of the Sui iterator without any value fetch.
+/// the index level of the adapter iterator without any value fetch.
 fn index_entries(
     db: &ConcurrentRemoteDatabase,
     ks: KeySpace,
@@ -39,8 +39,8 @@ fn index_entries(
 }
 
 #[test]
-fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
-    use crate::distributed::sui::Db;
+fn db_adapter_pages_reverse_bounds_snapshot_and_reopen() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let path = fixture.temp.path().join("authority");
@@ -134,8 +134,8 @@ fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
 }
 
 #[test]
-fn sui_iterator_rechecks_authority_health_before_yielding_prefetched_rows() {
-    use crate::distributed::sui::Db;
+fn db_iterator_rechecks_authority_health_before_yielding_prefetched_rows() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let db = Db::open_remote_local_fixture(
@@ -158,8 +158,8 @@ fn sui_iterator_rechecks_authority_health_before_yielding_prefetched_rows() {
 }
 
 #[test]
-fn sui_scan_filters_reduced_boundary_candidates_by_verified_full_key() {
-    use crate::distributed::sui::Db;
+fn db_scan_filters_reduced_boundary_candidates_by_verified_full_key() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(4, 0..2),
@@ -193,8 +193,8 @@ fn sui_scan_filters_reduced_boundary_candidates_by_verified_full_key() {
     assert!(reverse.next().is_none());
 }
 #[test]
-fn sui_grouped_scan_keeps_order_while_one_storage_lane_is_stalled() {
-    use crate::distributed::sui::Db;
+fn db_grouped_scan_keeps_order_while_one_storage_lane_is_stalled() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.read_lanes = Some(1);
     let db = Db::open_remote_local_fixture(
@@ -298,8 +298,8 @@ fn sui_grouped_scan_keeps_order_while_one_storage_lane_is_stalled() {
 }
 
 #[test]
-fn sui_adapter_concurrent_reads_with_one_credit_and_atomic_batch_failure() {
-    use crate::distributed::sui::Db;
+fn db_adapter_concurrent_reads_with_one_credit_and_atomic_batch_failure() {
+    use crate::distributed::db::Db;
     let mut fixture = Fixture::new();
     fixture.config.max_pending_reads = 1;
     fixture.config.read_cache_bytes = 0;
@@ -342,8 +342,8 @@ fn sui_adapter_concurrent_reads_with_one_credit_and_atomic_batch_failure() {
 }
 
 #[test]
-fn sui_adapter_hash_enumeration_and_reduced_key_collisions() {
-    use crate::distributed::sui::Db;
+fn db_adapter_hash_enumeration_and_reduced_key_collisions() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     for indexing in [KeyIndexing::Hash, KeyIndexing::key_reduction(4, 0..2)] {
         let shape = KeyShape::new_single_config_indexing(
@@ -381,8 +381,8 @@ fn sui_adapter_hash_enumeration_and_reduced_key_collisions() {
 }
 
 #[test]
-fn sui_adapter_variable_prefix_bounds_and_bulk_order() {
-    use crate::distributed::sui::Db;
+fn db_adapter_variable_prefix_bounds_and_bulk_order() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::VariableLength,
@@ -431,10 +431,10 @@ fn sui_adapter_variable_prefix_bounds_and_bulk_order() {
 }
 
 #[test]
-fn sui_cell_pruning_drops_more_keys_than_one_batch_admits() {
+fn db_cell_pruning_drops_more_keys_than_one_batch_admits() {
     // One DropCells batch replaces the bounded enumerate-and-delete batch, so
     // five keys drop although a batch admits four operations.
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),
@@ -455,8 +455,8 @@ fn sui_cell_pruning_drops_more_keys_than_one_batch_admits() {
 }
 
 #[test]
-fn sui_cell_pruning_uses_reduced_full_cell_range_and_survives_reopen() {
-    use crate::distributed::sui::Db;
+fn db_cell_pruning_uses_reduced_full_cell_range_and_survives_reopen() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(8, 0..4),
@@ -480,9 +480,9 @@ fn sui_cell_pruning_uses_reduced_full_cell_range_and_survives_reopen() {
 }
 
 #[test]
-fn sui_native_cell_pruning_propagates_durability_barrier_failure() {
-    use crate::distributed::sui::Db;
-    let temp = tempdir::TempDir::new("sui-native-drop-barrier").unwrap();
+fn db_native_cell_pruning_propagates_durability_barrier_failure() {
+    use crate::distributed::db::Db;
+    let temp = tempdir::TempDir::new("native-drop-barrier").unwrap();
     let path = temp.path().join("db");
     std::fs::create_dir(&path).unwrap();
     let moved = temp.path().join("moved");
@@ -511,10 +511,10 @@ fn sui_native_cell_pruning_propagates_durability_barrier_failure() {
 }
 
 #[test]
-fn sui_native_cell_pruning_durable_deletion_survives_reopen() {
-    use crate::distributed::sui::Db;
+fn db_native_cell_pruning_durable_deletion_survives_reopen() {
+    use crate::distributed::db::Db;
     use crate::key_shape::{KeyIndexing, KeyType};
-    let temp = tempdir::TempDir::new("sui-native-drop-reopen").unwrap();
+    let temp = tempdir::TempDir::new("native-drop-reopen").unwrap();
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::key_reduction(8, 0..4),
         1,
@@ -543,14 +543,14 @@ fn sui_native_cell_pruning_durable_deletion_survives_reopen() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// The Sui checkpoint drains before it pins. In `native` visibility a write is
+/// The database checkpoint drains before it pins. In `native` visibility a write is
 /// acknowledged by its own insert, so an earlier unresolved batch can hold the
 /// published floor below it; the pinned view must still contain every
 /// acknowledged write, as native `DbCheckpoint` does.
 #[test]
 fn a_checkpoint_drains_before_it_pins_the_floor() {
     use crate::distributed::codec::Mutation;
-    use crate::distributed::sui::Db;
+    use crate::distributed::db::Db;
     const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     let fixture = Fixture::new();
     let path = fixture.temp.path().join("authority");

@@ -306,7 +306,7 @@ The trust model is an isolated network with authorized, non-Byzantine privileged
 | `tidehunter/src/distributed/tcp/{live_control,live_client,live_read,live_recovery}.rs` | Authenticated metadata, final-frame writes, member reads and payload recovery without payload RPC fallback. |
 | `tidehunter/src/distributed/tcp/{control,inventory}.rs` | Owner authority, persistence, target publication and higher-epoch recovery. |
 | `tidehunter/src/distributed/remote_db.rs` and `remote_db/{pending_read,concurrent,transports}.rs` | Live dispatch, grant drainage, open/close/reopen and controller ownership. |
-| `tidehunter/src/distributed/sui.rs` | Existing Sui-facing operations, typed live evidence and separate final shutdown. |
+| `tidehunter/src/distributed/db.rs` | Database-facing operations, typed live evidence and separate final shutdown. |
 | `tidehunter/src/distributed/nvmeof/{live_metrics,live_prometheus}.rs` | Per-client counters, bounded observed-route evidence and pull-based Prometheus collection. |
 | `benchmarks/kv-research/src/backends/tidehunter/live_qualification.rs` | Real-file component qualification and actual-kernel operation/crash-recovery qualification. |
 | `experiments/gcp-rdma/{gcp_live_qualification,gcp_qualify_bootstrap,manual_campaign}.py` | Two-host transport qualification, source/image binding and bounded manual cloud lifecycle. |

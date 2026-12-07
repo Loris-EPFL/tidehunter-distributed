@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Opt-in Sui API diagnostics. `SUI_TH_KV_CAPTURE_DIR` names a fresh output
+//! Opt-in API diagnostics. `TH_KV_CAPTURE_DIR` names a fresh output
 //! directory. It is read once when the first adapter opens. No public storage
 //! configuration, persisted data, or durability rule changes.
 //!
@@ -200,7 +200,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn initialize() -> io::Result<Option<Arc<Recorder>>> {
-    let Some(directory) = std::env::var_os("SUI_TH_KV_CAPTURE_DIR") else {
+    let Some(directory) = std::env::var_os("TH_KV_CAPTURE_DIR") else {
         return Ok(None);
     };
     let directory = PathBuf::from(directory);
@@ -239,7 +239,7 @@ fn initialize() -> io::Result<Option<Arc<Recorder>>> {
     });
     let owner = Arc::clone(&state);
     let handle = thread::Builder::new()
-        .name("sui-kv-capture".into())
+        .name("th-kv-capture".into())
         .spawn(move || {
             let result = writer(&owner, receiver, &mut output);
             if let Err(error) = result {

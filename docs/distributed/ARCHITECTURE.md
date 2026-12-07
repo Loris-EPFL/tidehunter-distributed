@@ -47,7 +47,7 @@ per-cell mode, and the formats 6 to 9 are the Exact index. Formats below 5 and
 above 10 get the generic refusal with the format number. The open never
 rewrites a refused manifest. A database that the archive branch created stays
 on that branch. Open it there. The index settings are the `index` field
-(`HybridIndexConfig`). Sui fills it from its native configuration
+(`HybridIndexConfig`); absent means the native `Config::default()` index rows. Sui fills it from its native configuration
 (`RemoteDatabaseConfig::with_native_index`).
 
 Two native index rows do not apply to the coordinator. `relocation_stripe_bytes`
@@ -189,7 +189,7 @@ published floor covers it, and an acknowledgement return before the floor
 covers it. The durable cut, the stored control region and recovery are
 unchanged: recovery keeps a prefix of the version order, and the set of batches
 that can be visible and then lost is the same set, only visible for longer. A
-live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) keeps its previous
+live iterator (`db/iter.rs` `live_iterator`, `cut: None`) keeps its previous
 behaviour: it walks the live index with no fence and can observe one member of
 an in-progress batch. The `native` fence covers point and batch reads; a held
 checkpoint never covers an in-progress batch, because the published floor
@@ -379,7 +379,7 @@ request's own bookkeeping, is what the owner's lifecycle deadline must cover.
 Relocation uses the native `WalBased` strategy (`RelocationStrategy` in
 `tidehunter/src/relocation/mod.rs`). It walks the WAL in order from the oldest
 position. It runs asynchronously on one background worker per database
-(`sui/relocation.rs` `RemoteRelocator`, `Db::start_relocation` in `sui.rs`).
+(`db/relocation.rs`; `RemoteRelocator`, `Db::start_relocation` in `db.rs`).
 A pass has six steps:
 
 1. Scan each owner stream and stop at the first `StopRelocation` decision.
@@ -397,12 +397,12 @@ takes no exclusive write gate. Foreground writes keep the shared gate.
 
 Range drop is one singleton `DropCells` batch member (native tag 6,
 `WAL_ENTRY_DROP_CELLS`, `tidehunter/src/db.rs`) under the shared gate
-(`codec.rs`, `sui.rs` `drop_cells_in_range`). Crash proofs are in
+(`codec.rs`, `db.rs` `drop_cells_in_range`). Crash proofs are in
 `remote_db/{drop_cells_tests,drop_cells_crash}.rs`. The owner inventory
 (`storage/file_inventory.rs`) reports logical length and allocated bytes per
 file. It never deletes.
 
-Gauges of the capacity path (exported by `sui.rs`, with `snapshot_latch_deferrals`):
+Gauges of the capacity path (exported by `db.rs`, with `snapshot_latch_deferrals`):
 
 - `retained_streams`: the number of owner streams in the table (section 7).
   `retained_stream_pressure`: 0 or 1. It is 1 from 75 % of the 4096-stream bound.
@@ -464,7 +464,7 @@ or `tail_bytes`. Only batches at or above the cut reach the index.
   index fragment. The fragment is the native `frag_size`. Sui sets it through
   its `thdb_config` (`crates/typed-store/src/tidehunter_util.rs`); the native
   `Config::default` uses 128 MiB (`tidehunter/src/config.rs`), and
-  `HybridIndexConfig::default` uses 1 GiB.
+  `HybridIndexConfig::default` mirrors those native rows; Sui's 1 GiB fragment reaches the coordinator only through an explicit `index` section or `with_native_index`.
 - One fragment holds about 13.4 million entries at 32-byte keys, or 19.2
   million at 8-byte keys. The native index holds about 24.4 million or 53.7
   million. The hybrid cell thus holds about 55 % or 36 % of the native count.
@@ -527,8 +527,8 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
 
 ## 11. Test surfaces
 
-- Rootless leased ordinary-file fixture: `sui::Db::open_remote_with_local_live_fixture`
-  (`distributed/sui.rs:689`). Sui side (Sui tree `d2c2245f`): per-namespace
+- Rootless leased ordinary-file fixture: `db::Db::open_remote_with_local_live_fixture`
+  (`distributed/db.rs`). Sui side (Sui tree `d2c2245f`): per-namespace
   `local_live_fixture` flag (`tidehunter_util.rs:154-181`, stripped before
   engine parsing), gated
   on the typed-store `local-live-fixture` feature so the engine `test-utils`
@@ -564,9 +564,9 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
   `authority_lifecycle/` L2 drop, `coordinator_lease.rs` the renewers,
   `relocation.rs` and `dead_wal_files.rs`
   relocation and file retirement, `r1_events.rs`, `read_cache.rs`).
-- Sui adapter: `sui.rs` (open, drop, range drop, relocation entry;
-  `sui/relocation.rs` relocation worker, `sui/drop_cells.rs`,
-  `sui/coordinator_evidence.rs`).
+- Database adapter: `db.rs` (open, drop, range drop, relocation entry;
+  `db/relocation.rs` relocation worker, `db/drop_cells.rs`,
+  `db/coordinator_evidence.rs`).
 - Owners: `storage.rs` + `storage/` (WAL, replay, seal, retirement, file
   inventory), `tcp/` (`control.rs`, `inventory.rs`, `host.rs` L2 host,
   `coordinator_lease.rs` the owner cell and lapse watchdog,

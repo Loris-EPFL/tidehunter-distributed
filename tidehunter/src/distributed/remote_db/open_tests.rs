@@ -3,7 +3,7 @@
 //! only the retained **older** generations (the serving generation is new, its
 //! owner stream is empty and the owner refuses recovery pages for an Active
 //! generation), that the address generation a write is indexed under is the
-//! manifest's fencing generation, and that Sui's native index configuration
+//! manifest's fencing generation, and that the caller's native index configuration
 //! reaches the table.
 
 use super::pipeline_tests::Fixture;
@@ -219,9 +219,9 @@ fn sealed_and_abandoned_older_generations_both_reopen() {
         .expect("the third generation serves writes");
 }
 
-/// Sui's native values reach the table only through
+/// The caller's native values reach the table only through
 /// `RemoteDatabaseConfig::index`, built by `with_native_index`; a default carrier
-/// would silently run Sui with the defaults.
+/// would silently run with the engine defaults.
 #[test]
 fn non_default_native_values_reach_the_table() {
     let fixture = Fixture::new();

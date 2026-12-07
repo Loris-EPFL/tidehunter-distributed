@@ -19,6 +19,8 @@
 )]
 
 pub mod codec;
+pub mod db;
+pub use db::{Db, DbIterator};
 pub mod durability;
 pub mod group;
 pub(crate) mod hybrid;
@@ -33,7 +35,6 @@ pub mod remote_db;
 pub mod sequence;
 pub mod shard_lock;
 pub mod storage;
-pub mod sui;
 pub(crate) mod sys;
 pub mod tcp;
 pub mod types;

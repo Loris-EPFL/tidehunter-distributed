@@ -1,6 +1,6 @@
 //! Bounded retry window of published batches.
 //!
-//! A repeated operation id must return its original version: Sui retries a
+//! A repeated operation id must return its original version: the client retries a
 //! write after an uncertain timeout, and a retry that appended again would
 //! spend owner bytes for no effect. Native single-node TideHunter has no
 //! operation ids at all, so the distributed layer keeps the last

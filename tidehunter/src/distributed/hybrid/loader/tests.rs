@@ -391,9 +391,18 @@ fn stored_target_is_monotone() {
 fn the_max_configuration_queue_holds_one_snapshot_interval() {
     use crate::distributed::hybrid::config::HybridIndexConfig;
 
-    let config = HybridIndexConfig::default();
+    // An explicit interval, so the capacity arithmetic is pinned independently
+    // of whatever the neutral engine default carries.
+    let config = HybridIndexConfig {
+        snapshot_written_bytes: 8 * 1024 * 1024 * 1024,
+        ..HybridIndexConfig::default()
+    };
     let capacity = allocation_capacity(config.snapshot_written_bytes, 20 * 1024, 1_024);
-    assert_eq!(capacity.get(), 419_431 + 1_024);
+    assert_eq!(
+        capacity.get(),
+        419_431 + 1_024,
+        "one 8 GiB interval of 20 KiB rows"
+    );
 }
 
 #[test]

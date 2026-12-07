@@ -1511,7 +1511,7 @@ fn random_fan_in_fan_out_windows_publish_every_batch() {
 
 /// A lane read that completes short on a controller the probe proves deleted
 /// is resumed, not a read-authority verdict: the write core keeps accepting
-/// writes after the healed read. This is the Sui checkpoint executor's cell:
+/// writes after the healed read. This is the checkpoint executor's cell:
 /// read, then acknowledge more writes on the same authority.
 #[test]
 fn a_short_read_of_a_lost_controller_does_not_stop_the_write_core() {

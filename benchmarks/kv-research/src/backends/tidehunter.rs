@@ -38,13 +38,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 // Only the Linux live-route boundary snapshot waits with a timeout.
 use std::time::Duration;
+use tidehunter::distributed::db;
 use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::{RecoveryContract, RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::storage::{
     LocalInventoryConfig, NATIVE_FRAGMENT_BYTES, NATIVE_WAL_FILE_BYTES,
 };
-use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::{FabricSecurity, LiveTargetPool, PollingPolicy, Transport};
 use tidehunter::key_shape::{KeyShape, KeySpaceConfig, KeyType};
 use tidehunter::minibytes::Bytes;
@@ -505,6 +505,11 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     let remote_path = prepared.join("remote.yaml");
     let mut remote: tidehunter::distributed::remote_db::RemoteDatabaseConfig =
         serde_yaml::from_slice(&fs::read(&remote_path)?)?;
+    // The harness writes the index rows from the engine default, which is now
+    // the neutral native rows; the research route pins the Sui production
+    // geometry its prepared cases were measured with. The document never
+    // carries a caller-stated index: `prepare_external_case` builds it fresh.
+    remote.index = crate::sui_profile::sui_profile();
     remote.pin_read_lanes = input.pin_read_lanes;
     remote.read_lanes = input.read_lanes;
     remote.read_cache_bytes = input.coordinator_cache_bytes;
@@ -578,7 +583,7 @@ const COORDINATOR_INTERVAL_COUNTERS: [&str; 18] = [
     "write_dependency_wait_batches",
 ];
 
-fn coordinator_counter_snapshot(db: &sui::Db) -> BTreeMap<&'static str, u64> {
+fn coordinator_counter_snapshot(db: &db::Db) -> BTreeMap<&'static str, u64> {
     let mut counters = BTreeMap::new();
     db.visit_timing_metrics(|name, value| {
         if COORDINATOR_INTERVAL_COUNTERS.contains(&name) {
@@ -632,7 +637,7 @@ impl OwnerSampleGate {
 
 pub struct TidehunterBackend {
     owner_sample_gate: OwnerSampleGate,
-    db: Option<std::sync::Arc<sui::Db>>,
+    db: Option<std::sync::Arc<db::Db>>,
     keyspace: tidehunter::key_shape::KeySpace,
     /// The filtered marker keyspace, present only when the options declare it.
     relocation_marker: Option<tidehunter::key_shape::KeySpace>,
@@ -1139,7 +1144,7 @@ async fn open_with_shape_and_index(
         // those writes private; it is forwarded only once this open succeeds.
         let (metrics, private) = isolated_engine_metrics(metrics_enabled);
         (
-            sui::Db::open_remote_with_metrics(&coordinator_path, shape, remote_config, metrics)
+            db::Db::open_remote_with_metrics(&coordinator_path, shape, remote_config, metrics)
                 .map_err(native_error)?,
             Some(private),
         )
@@ -1325,7 +1330,7 @@ fn open_local_fixture(
 impl TidehunterBackend {
     fn live_boundary_snapshot(
         &self,
-        db: &sui::Db,
+        db: &db::Db,
     ) -> BackendResult<Option<tidehunter::distributed::nvmeof::live_metrics::LiveNvmeStats>> {
         let leased = !self.effective_configuration["live_write"].is_null();
         Ok(live_write_profile::boundary_snapshot(
@@ -2096,7 +2101,7 @@ impl KvBackend for TidehunterBackend {
 
 impl TidehunterBackend {
     /// The distributed database this backend opened, while it is live.
-    pub fn distributed_database(&self) -> Option<&std::sync::Arc<sui::Db>> {
+    pub fn distributed_database(&self) -> Option<&std::sync::Arc<db::Db>> {
         self.db.as_ref()
     }
 

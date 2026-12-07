@@ -2,7 +2,7 @@
 //!
 //! One deterministic phase workload (puts, stale churn, overwrites, deletes,
 //! batches, `drop_cells`, relocation passes, reopen) runs through a native
-//! `sui::Db` and through the hybrid coordinator adapter of the same type, and
+//! `db::Db` and through the hybrid coordinator adapter of the same type, and
 //! every probe key is compared after each phase. A second gate compares ordered
 //! scans (forward, reverse, bounds, prefix) without and with a held checkpoint.
 //! The expected state is the sequential replay of the same plan, so a failure
@@ -36,8 +36,8 @@
 use super::super::pipeline_tests::Fixture;
 use super::super::tests::recovery_metrics;
 use crate::config::Config;
+use crate::distributed::db::{Checkpoint, Db};
 use crate::distributed::hybrid::HybridIndexConfig;
-use crate::distributed::sui::{Checkpoint, Db as SuiDb};
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationGate};
 use minibytes::Bytes;
@@ -190,13 +190,13 @@ pub(super) fn fixture(config: &Arc<Config>, shape: KeyShape) -> Fixture {
     })
 }
 
-pub(super) fn open_native(root: &Path, config: &Arc<Config>, shape: &KeyShape) -> Arc<SuiDb> {
-    SuiDb::open_native(root, shape.clone(), Arc::clone(config), recovery_metrics())
+pub(super) fn open_native(root: &Path, config: &Arc<Config>, shape: &KeyShape) -> Arc<Db> {
+    Db::open_native(root, shape.clone(), Arc::clone(config), recovery_metrics())
         .unwrap_or_else(|error| panic!("native open failed: {error:?}"))
 }
 
-pub(super) fn open_hybrid(fixture: &Fixture) -> Arc<SuiDb> {
-    SuiDb::open_remote_local_fixture(
+pub(super) fn open_hybrid(fixture: &Fixture) -> Arc<Db> {
+    Db::open_remote_local_fixture(
         &fixture.authority(),
         fixture.shape.clone(),
         fixture.config.clone(),
@@ -205,8 +205,8 @@ pub(super) fn open_hybrid(fixture: &Fixture) -> Arc<SuiDb> {
 }
 
 /// Flush values, store the index, then join every background thread. The
-/// stored index keeps the next open's replay bounded, as a clean Sui close.
-pub(super) fn close_arm(db: Arc<SuiDb>, label: &str) {
+/// stored index keeps the next open's replay bounded, as a clean adapter close.
+pub(super) fn close_arm(db: Arc<Db>, label: &str) {
     db.flush()
         .unwrap_or_else(|error| panic!("{label}: flush before close failed: {error:?}"));
     db.force_rebuild_control_region()
@@ -278,7 +278,7 @@ fn describe(value: Option<&[u8]>) -> String {
     }
 }
 
-pub(super) fn read_one(db: &Arc<SuiDb>, ks: KeySpace, key: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn read_one(db: &Arc<Db>, ks: KeySpace, key: &[u8]) -> Option<Vec<u8>> {
     db.get(ks, key)
         .unwrap_or_else(|error| panic!("get key {} failed: {error:?}", hex(key)))
         .map(|value| value.to_vec())
@@ -289,8 +289,8 @@ pub(super) fn assert_same_reads(
     seed: u64,
     phase: &str,
     ks: KeySpace,
-    native: &Arc<SuiDb>,
-    hybrid: &Arc<SuiDb>,
+    native: &Arc<Db>,
+    hybrid: &Arc<Db>,
     probes: &[Vec<u8>],
     expected: &Model,
 ) {
@@ -349,7 +349,7 @@ pub(super) fn sequential_apply(model: &mut Model, phase: &Phase) {
 /// Apply one phase to one arm. Returns the relocation gate of a pass, if the
 /// phase ran one.
 pub(super) fn apply_phase(
-    db: &Arc<SuiDb>,
+    db: &Arc<Db>,
     ks: KeySpace,
     phase: &Phase,
     label: &str,
@@ -413,7 +413,7 @@ impl Edit {
 }
 
 /// Ordered rows of one arm under `bounds`.
-pub(super) fn scan(db: &Arc<SuiDb>, ks: KeySpace, bounds: &Bounds) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(super) fn scan(db: &Arc<Db>, ks: KeySpace, bounds: &Bounds) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut iterator = db.iterator(ks);
     if let Some(lower) = &bounds.lower {
         iterator.set_lower_bound(lower.clone());

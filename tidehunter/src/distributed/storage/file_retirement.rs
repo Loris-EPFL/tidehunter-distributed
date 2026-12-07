@@ -34,7 +34,7 @@
 //! authorizations (`Busy`) before it can grow. `deferred_retirements` lives
 //! in the engine's inventory stats (`FileMaintenanceStats`, read through
 //! `StorageNode::file_maintenance_stats`) and shows the stuck state; it is
-//! not exported to the Sui metrics (an open owner item, no new Sui surface
+//! not exported to host metrics (an open owner item, no new surface
 //! here). A
 //! partial detach (skip only the writable file) would shrink the window to
 //! one file; it needs a change in the native `wal/mapper.rs` and is not made.

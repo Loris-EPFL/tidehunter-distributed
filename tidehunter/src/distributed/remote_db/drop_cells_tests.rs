@@ -1,5 +1,5 @@
 //! Remote `DropCells` end to end over real loopback owners: one batch through
-//! the Sui adapter whatever the key count, validation before any slot, the
+//! the database adapter whatever the key count, validation before any slot, the
 //! shared write gate, native-equivalent digests before and after restart,
 //! cache eviction beside historical reads, reopen in both ACK tiers and both
 //! checkpoint orderings, retry identity, the preflight capacity abort and
@@ -9,7 +9,7 @@ use super::pipeline_tests::Fixture;
 use super::tests::{fail_stop_without_checkpoint, recovery_metrics, reopen_result};
 use super::*;
 use crate::cell::CellId;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeyType};
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -72,7 +72,7 @@ fn within_deadline<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static)
 }
 
 #[test]
-fn sui_drop_writes_one_batch_and_reads_no_value_whatever_the_key_count() {
+fn db_drop_writes_one_batch_and_reads_no_value_whatever_the_key_count() {
     // The fixture admits at most 4 operations per batch: the old
     // enumerate-and-delete path could not drop more than four keys at once.
     for keys in [16u32, 512] {
@@ -201,7 +201,7 @@ fn invalid_drop_requests_fail_before_any_slot() {
 }
 
 #[test]
-fn sui_drop_takes_only_the_shared_write_gate() {
+fn db_drop_takes_only_the_shared_write_gate() {
     let fixture = Fixture::new_with_shape(128, uniform_shape());
     let db = open(&fixture);
     let ks = db.ks("root");

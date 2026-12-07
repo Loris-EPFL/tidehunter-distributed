@@ -3,7 +3,7 @@
 //! `Db::open` takes the caller's `Arc<Metrics>` and every index, read and
 //! flusher counter is registered in the caller's registry. The hybrid open did
 //! the opposite: it built `Metrics::new()` inside the open (a registry private
-//! to that call) and ignored the caller, so Sui's registry never saw the
+//! to that call) and ignored the caller, so the caller's registry never saw the
 //! coordinator's index counters. This test opens a fixture authority with a
 //! registry of its own and observes an index counter in it.
 //!

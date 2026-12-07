@@ -745,7 +745,7 @@ pub(crate) const UNSET_OFFSET: u64 = u64::MAX;
 ///
 /// The queue spans the whole snapshot interval (there is no continuous
 /// drain), so the capacity is `ceil(snapshot_written_bytes /
-/// min_batch_frame_bytes) + margin`: at Sui's 8 GiB root cadence and a ~20 KB
+/// min_batch_frame_bytes) + margin`: at an 8 GiB root cadence and a ~20 KB
 /// batch frame that is ≈4.2×10^5 extents ≈ 9.6 MB per stream, ≈154 MB at 16
 /// owners. If the coordinator memory budget does not allow it, lower the
 /// hybrid's `snapshot_written_bytes`; never shrink the cap below one interval.

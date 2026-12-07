@@ -332,7 +332,7 @@ fn coordinator_provision_recovers_from_a_crash_at_every_boundary() {
     }
 }
 
-/// Sui opens `epoch_N/recovery_log` while `epoch_N` serves, and prunes both.
+/// The host opens `epoch_N/recovery_log` while `epoch_N` serves, and prunes both.
 /// The child provisions its own database on the same owner hosts; both serve
 /// interleaved writes; the serving parent cannot be dropped (no intent is
 /// written); dropping the child leaves the parent serving; dropping the

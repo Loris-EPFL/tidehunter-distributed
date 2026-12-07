@@ -17,9 +17,9 @@
 use super::super::pipeline_tests::{Fixture, newest_cut};
 use super::super::retained_generation_tests::{FILE, FRAGMENT, VALUE, WRITES, key, shape};
 use crate::distributed::codec::BatchLimits;
+use crate::distributed::db::Db;
 use crate::distributed::durability::DurableCutConfig;
 use crate::distributed::group::GroupLimits;
-use crate::distributed::sui::Db;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

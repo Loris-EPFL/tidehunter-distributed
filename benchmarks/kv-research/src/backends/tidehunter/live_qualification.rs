@@ -32,7 +32,7 @@ struct QualificationProgress {
 }
 
 impl QualificationProgress {
-    fn mark(&mut self, phase: &'static str, db: Option<&sui::Db>) {
+    fn mark(&mut self, phase: &'static str, db: Option<&db::Db>) {
         let snapshot = db
             .and_then(|db| db.live_nvmeof_stats())
             .and_then(|stats| serde_json::to_value(stats).ok());
@@ -44,7 +44,7 @@ impl QualificationProgress {
     }
 
     /// An event inside a phase; `detail` locates it, for example a write count.
-    fn mark_detail(&mut self, phase: &'static str, db: &sui::Db, detail: serde_json::Value) {
+    fn mark_detail(&mut self, phase: &'static str, db: &db::Db, detail: serde_json::Value) {
         let snapshot = db
             .live_nvmeof_stats()
             .and_then(|stats| serde_json::to_value(stats).ok());
@@ -109,7 +109,7 @@ fn trace_phase(phase: &str) {
     }
 }
 
-fn stats(db: &sui::Db) -> BackendResult<serde_json::Value> {
+fn stats(db: &db::Db) -> BackendResult<serde_json::Value> {
     let sample = db
         .live_nvmeof_stats()
         .ok_or("live NVMe-oF stats unavailable")?;
@@ -273,7 +273,7 @@ fn controller_churn(window: &AdoptionWindow) -> BackendResult<usize> {
 // Check the observed completion too, so an unexpected frame geometry fails
 // rather than silently weakening the qualification's byte bound.
 fn transition_write(
-    db: &sui::Db,
+    db: &db::Db,
     start: &serde_json::Value,
     last: &mut serde_json::Value,
     deadline: Instant,
@@ -466,7 +466,7 @@ fn shutdown_targets(
 }
 
 fn read_expected(
-    db: &sui::Db,
+    db: &db::Db,
     ks: tidehunter::key_shape::KeySpace,
     key: &Bytes,
     expected: Option<&Bytes>,
@@ -479,7 +479,7 @@ fn read_expected(
 }
 
 fn read_expected_live(
-    db: &sui::Db,
+    db: &db::Db,
     ks: tidehunter::key_shape::KeySpace,
     key: &Bytes,
     expected: &Bytes,
@@ -662,7 +662,7 @@ pub(super) fn run_abrupt_child(input_path: &Path, ready: &Path) -> BackendResult
     };
     progress.mark("child_open", None);
     let shape = KeyShape::new_single(32, 16, KeyType::uniform(64));
-    let db = sui::Db::open_remote(&input.coordinator_path, shape, remote).map_err(native_error)?;
+    let db = db::Db::open_remote(&input.coordinator_path, shape, remote).map_err(native_error)?;
     progress.mark("child_open_complete", Some(&db));
     let ks = db.ks("root");
     let start = stats(&db)?;
@@ -764,7 +764,7 @@ fn qualify_target_reuse(
     let before = writer_routes(dropped_sample)?;
     check(!before.is_empty(), "no writer route before the drop")?;
     progress.mark("target_reuse_drop", None);
-    sui::Db::drop_db(&input.coordinator_path)?;
+    db::Db::drop_db(&input.coordinator_path)?;
     check(
         !input.coordinator_path.exists(),
         "dropped coordinator directory remains",
@@ -773,7 +773,7 @@ fn qualify_target_reuse(
     // Fresh reads must reach the reused namespace, not the coordinator cache.
     let mut fresh_remote = remote.clone();
     fresh_remote.read_cache_bytes = 0;
-    let db = sui::Db::open_remote(&input.coordinator_path, shape.clone(), fresh_remote)
+    let db = db::Db::open_remote(&input.coordinator_path, shape.clone(), fresh_remote)
         .map_err(native_error)?;
     let database = db
         .remote_database_id()
@@ -862,7 +862,7 @@ struct MemberTransition {
 }
 
 fn qualify_member_transition(
-    db: &std::sync::Arc<sui::Db>,
+    db: &std::sync::Arc<db::Db>,
     ks: tidehunter::key_shape::KeySpace,
     remote: &RemoteDatabaseConfig,
     input: &Input,
@@ -1279,7 +1279,7 @@ fn resumed_read_route(
 /// must still work.
 fn qualify_read_controller_loss(
     input: &Input,
-    db: &std::sync::Arc<sui::Db>,
+    db: &std::sync::Arc<db::Db>,
     ks: tidehunter::key_shape::KeySpace,
     output: &Path,
     progress: &mut QualificationProgress,
@@ -1429,7 +1429,7 @@ fn qualify_read_controller_loss(
 /// sysfs inode and no data-plane error.
 fn qualify_controller_loss(
     input: &Input,
-    db: &std::sync::Arc<sui::Db>,
+    db: &std::sync::Arc<db::Db>,
     ks: tidehunter::key_shape::KeySpace,
     output: &Path,
     progress: &mut QualificationProgress,
@@ -1581,7 +1581,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     // boundary sentinels; the original configuration tests cache hits on reopen.
     let mut initial_remote = remote.clone();
     initial_remote.read_cache_bytes = 0;
-    let db = sui::Db::open_remote(&input.coordinator_path, shape.clone(), initial_remote)
+    let db = db::Db::open_remote(&input.coordinator_path, shape.clone(), initial_remote)
         .map_err(native_error)?;
     progress.mark("initial_open_complete", Some(&db));
     let ks = db.ks("root");
@@ -1720,7 +1720,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     db.wait_for_background_threads_to_finish()
         .map_err(native_error)?;
     progress.mark("graceful_reopen", None);
-    let reopened = sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
+    let reopened = db::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
         .map_err(native_error)?;
     let ks = reopened.ks("root");
     let recovery = stats(&reopened)?;
@@ -1787,7 +1787,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let churn_after_child = controller_churn(&window)?;
     progress.mark("abrupt_recovery_open", None);
     let crash_reopened =
-        sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
+        db::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
             .map_err(native_error)?;
     let churn_after_open = controller_churn(&window)?;
     let crash_recovery = stats(&crash_reopened)?;

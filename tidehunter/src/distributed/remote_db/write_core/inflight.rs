@@ -1,7 +1,7 @@
 //! In-flight write identities: operation id → the generation that owns it.
 //!
 //! A caller may retry one operation id while the original is still in flight
-//! (Sui retries after an uncertain timeout). Two live generations for one id
+//! (the client retries after an uncertain timeout). Two live generations for one id
 //! would let an intervening write to the same key be overwritten by the later
 //! duplicate, so exactly one generation may own an id between allocation and
 //! publication. This map is that ownership record and nothing else: no class,

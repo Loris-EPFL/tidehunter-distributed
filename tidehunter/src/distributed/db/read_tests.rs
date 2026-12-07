@@ -1,12 +1,12 @@
 use super::*;
 
-/// Sui issues thousands of empty batch pages per checkpoint during catch-up.
+/// Callers issue thousands of empty batch pages per checkpoint during catch-up.
 /// They are not reads: the adapter must answer them without a kv capture, a
 /// counter increment or an output vector, and a non-empty page must keep its
 /// behaviour and counters.
 #[test]
 fn an_empty_batch_page_is_not_a_read_call() {
-    let temp = tempdir::TempDir::new("sui-empty-batch").expect("scratch directory");
+    let temp = tempdir::TempDir::new("empty-batch").expect("scratch directory");
     let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
     let mut config = Config::small();
     config.snapshot_written_bytes = u64::MAX;

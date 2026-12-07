@@ -1,21 +1,21 @@
-//! A reduced-index keyspace in a batch read: Sui's `transactions`, `effects`
+//! A reduced-index keyspace in a batch read: a deployment's `transactions`, `effects`
 //! and `executed_effects` index a slice of the key, so the index entry alone
 //! cannot bind a value. The batch keeps the scalar read's full-key check and
 //! still costs one owner read per owner per page.
 //!
-//! Every test writes and reads through the Sui adapter over the leased fixture,
-//! so the batch under test is the one Sui calls (`get_many_live`).
+//! Every test writes and reads through the database adapter over the leased fixture,
+//! so the batch under test is the one the host calls (`get_many_live`).
 
 use super::pipeline_tests::Fixture;
 use super::*;
-use crate::distributed::sui::Db;
+use crate::distributed::db::Db;
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpaceConfig, KeyType};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-/// 4-byte keys whose first two bytes are the index key, the shape of a Sui
+/// 4-byte keys whose first two bytes are the index key, the shape of a
 /// digest keyspace (a reduction of the full key), with a native per-cell value
 /// cache of `cache` entries.
 fn reduced_shape(cache: usize) -> KeyShape {

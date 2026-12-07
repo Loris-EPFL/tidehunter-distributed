@@ -27,8 +27,8 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tidehunter::distributed::db;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
-use tidehunter::distributed::sui;
 use tidehunter::key_shape::{KeyShape, KeyType};
 
 const KEYS_PER_OPERATION: u64 = 2;
@@ -100,8 +100,8 @@ fn shape() -> KeyShape {
     KeyShape::new_single(32, 16, KeyType::uniform(64))
 }
 
-fn open(input: &Input) -> BackendResult<std::sync::Arc<sui::Db>> {
-    sui::Db::open_remote(
+fn open(input: &Input) -> BackendResult<std::sync::Arc<db::Db>> {
+    db::Db::open_remote(
         &input.coordinator_path,
         shape(),
         input.remote_config.clone(),

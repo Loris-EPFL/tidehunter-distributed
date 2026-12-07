@@ -24,8 +24,8 @@ use prometheus::Registry;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
+use tidehunter::distributed::Db;
 use tidehunter::distributed::remote_db::{RecoveryContract, VisibilityMode};
-use tidehunter::distributed::sui::Db as SuiDb;
 use tidehunter::key_shape::{KeyShape, KeySpace};
 
 /// The prepared-case document is either the kv-research case `config.json`
@@ -94,13 +94,13 @@ fn prepared_coordinator_path(options: &serde_json::Value) -> Result<&str, String
 }
 
 pub struct DistributedTidehunter {
-    db: Arc<SuiDb>,
+    db: Arc<Db>,
     ks: KeySpace,
     /// Live-visibility mode and recovery contract the prepared case opened
     /// with; the native defaults when the document omitted the keys.
     modes: (&'static str, &'static str),
     /// The research backend owns the open; its `Drop` drains and closes the
-    /// database. `None` appears only in tests that open a native `sui::Db`.
+    /// database. `None` appears only in tests that open a native `Db`.
     _owner: Option<TidehunterBackend>,
 }
 
@@ -174,7 +174,7 @@ impl DistributedTidehunter {
     }
 
     #[cfg(test)]
-    fn from_native_parts(db: Arc<SuiDb>) -> Self {
+    fn from_native_parts(db: Arc<Db>) -> Self {
         let ks = db
             .shape()
             .iter_ks()

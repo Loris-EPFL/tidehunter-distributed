@@ -2,7 +2,7 @@
 //! (CAPACITY-R0-R1.md §5), the leased counterpart of native's relocator.
 //!
 //! One joined thread per database runs passes on the shared
-//! `ConcurrentRemoteDatabase`; it never holds the Sui `Db`, so dropping the
+//! `ConcurrentRemoteDatabase`; it never holds the `Db`, so dropping the
 //! last `Db` handle joins it without a self-join. `start` returns at once:
 //! requests that arrive while a pass is queued or running coalesce into one
 //! successor pass. One non-coalescing test slot carries a named observed pass;

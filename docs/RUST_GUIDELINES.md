@@ -619,7 +619,7 @@ not replace `AGENTS.md` or the `kvstore-concurrency` skill.
   on-disk state are fatal. A startup configuration contract may panic only with a
   named, documented message (for example the `TH_SYNC_WRITES` mismatch).
 - **DEC-11** Default visibility in `distributed/` is private or `pub(crate)`. `pub` is
-  for the Sui adapter boundary (`distributed/sui.rs`) and for the kv-research backend
+  for the database adapter boundary (`distributed/db.rs`) and for the kv-research backend
   API, not for internal storage types. Known debt at `c97de76b`: 19 of the 20 non-test
   modules in `distributed/mod.rs` are `pub mod`. Thirteen have a consumer outside the
   module tree. Six have none: `index_reference`, `native_publication`,

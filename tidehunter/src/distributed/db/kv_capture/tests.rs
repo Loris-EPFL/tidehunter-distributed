@@ -70,16 +70,16 @@ fn stop_drains_and_reports_exact_record_counts() {
 
 #[test]
 fn native_capture_records_calls_batches_and_bounds() {
-    let root = tempdir::TempDir::new("sui-kv-capture-api").unwrap();
+    let root = tempdir::TempDir::new("th-kv-capture-api").unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "distributed::sui::kv_capture::tests::capture_child",
+            "distributed::db::kv_capture::tests::capture_child",
             "--ignored",
             "--nocapture",
         ])
-        .env("SUI_TH_KV_CAPTURE_DIR", root.path().join("trace"))
-        .env("SUI_CAPTURE_TEST_ROOT", root.path())
+        .env("TH_KV_CAPTURE_DIR", root.path().join("trace"))
+        .env("TH_CAPTURE_TEST_ROOT", root.path())
         .output()
         .unwrap();
     assert!(
@@ -108,7 +108,7 @@ fn native_capture_records_calls_batches_and_bounds() {
 #[test]
 #[ignore = "subprocess fixture used by native_capture_records_calls_batches_and_bounds"]
 fn capture_child() {
-    let root = PathBuf::from(std::env::var_os("SUI_CAPTURE_TEST_ROOT").unwrap());
+    let root = PathBuf::from(std::env::var_os("TH_CAPTURE_TEST_ROOT").unwrap());
     fs::create_dir(root.join("db")).unwrap();
     let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
     let mut config = crate::config::Config::small();

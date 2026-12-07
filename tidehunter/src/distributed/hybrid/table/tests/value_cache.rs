@@ -1,6 +1,6 @@
 //! The coordinator's native per-cell value cache (`value_cache_size`).
 //!
-//! Sui sets a value cache on its hot keyspaces, so the hybrid runs the native
+//! A deployment sets a value cache on its hot keyspaces, so the hybrid runs the native
 //! `LargeTable` LRU unchanged: publication fills it with the value the batch
 //! wrote, a live read refills it, and the native invalidation paths must never
 //! leave a stale value servable. These tests pin the index half of that contract

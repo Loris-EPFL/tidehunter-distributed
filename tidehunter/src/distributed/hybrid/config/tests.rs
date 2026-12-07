@@ -3,30 +3,95 @@
 use super::HybridIndexConfig;
 use crate::compressed_batch::BatchCodec;
 use crate::config::Config;
-use std::time::Duration;
 
 #[test]
-fn defaults_are_suis_production_values() {
+fn defaults_are_the_native_config_default_rows() {
+    let native = Config::default();
     let config = HybridIndexConfig::default();
-    assert_eq!(config.frag_size, 1024 * 1024 * 1024);
-    assert_eq!(config.max_maps, 8);
-    assert_eq!(config.max_index_maps, Some(3));
-    assert_eq!(config.max_dirty_keys, 1024);
-    assert_eq!(config.snapshot_written_bytes, 8 * 1024 * 1024 * 1024);
+    assert_eq!(config.frag_size, native.frag_size, "frag_size row");
+    assert_eq!(config.max_maps, native.max_maps, "max_maps row");
     assert_eq!(
-        config.snapshot_unload_threshold,
-        15 * 1024 * 1024 * 1024 / 2
+        config.max_index_maps, native.max_index_maps,
+        "max_index_maps row"
     );
-    assert_eq!(config.unload_jitter_pct, 30);
-    assert_eq!(config.num_flusher_threads, 4);
-    assert_eq!(config.wal_file_size, 10 * 1024 * 1024 * 1024);
-    assert_eq!(config.relocation_max_reclaim_pct, 100);
-    assert_eq!(config.index_min_occupancy_pct, 15);
-    assert_eq!(config.open_lock_retry_timeout, Duration::from_secs(5));
-    assert!(!config.direct_io);
-    assert!(!config.sync_flush);
-    assert!(config.metrics_enabled);
-    assert!(!config.batch_compression_requested());
+    assert_eq!(
+        config.max_dirty_keys, native.max_dirty_keys,
+        "max_dirty_keys row"
+    );
+    assert_eq!(
+        config.l0_max_entries, native.l0_max_entries,
+        "l0_max_entries row"
+    );
+    assert_eq!(
+        config.snapshot_written_bytes, native.snapshot_written_bytes,
+        "snapshot_written_bytes row"
+    );
+    assert_eq!(
+        config.snapshot_unload_threshold, native.snapshot_unload_threshold,
+        "snapshot_unload_threshold row"
+    );
+    assert_eq!(
+        config.unload_jitter_pct, native.unload_jitter_pct,
+        "unload_jitter_pct row"
+    );
+    assert_eq!(
+        config.num_flusher_threads, native.num_flusher_threads,
+        "num_flusher_threads row"
+    );
+    assert_eq!(
+        config.num_pending_promotion_threads, native.num_pending_promotion_threads,
+        "num_pending_promotion_threads row"
+    );
+    assert_eq!(config.direct_io, native.direct_io, "direct_io row");
+    assert_eq!(config.sync_flush, native.sync_flush, "sync_flush row");
+    assert_eq!(
+        config.wal_file_size, native.wal_file_size,
+        "wal_file_size row"
+    );
+    assert_eq!(
+        config.relocation_strategy, native.relocation_strategy,
+        "relocation_strategy row"
+    );
+    assert_eq!(
+        config.relocation_max_reclaim_pct, native.relocation_max_reclaim_pct,
+        "relocation_max_reclaim_pct row"
+    );
+    assert_eq!(
+        config.relocation_batch_max_bytes, native.relocation_batch_max_bytes,
+        "relocation_batch_max_bytes row"
+    );
+    assert_eq!(
+        config.index_min_occupancy_pct, native.index_min_occupancy_pct,
+        "index_min_occupancy_pct row"
+    );
+    assert_eq!(
+        config.metrics_enabled, native.metrics_enabled,
+        "metrics_enabled row"
+    );
+    assert_eq!(
+        config.open_lock_retry_timeout, native.open_lock_retry_timeout,
+        "open_lock_retry_timeout row"
+    );
+    assert_eq!(
+        config.index_auto_shard_threshold, native.index_auto_shard_threshold,
+        "index_auto_shard_threshold row"
+    );
+    assert_eq!(config.batch_codec, native.batch_codec, "batch_codec row");
+    assert_eq!(
+        config.compressed_batch_cache_bytes, native.compressed_batch_cache_bytes,
+        "compressed_batch_cache_bytes row"
+    );
+    assert_eq!(
+        config.index_blob_cache_bytes, native.index_blob_cache_bytes,
+        "index_blob_cache_bytes row"
+    );
+    assert_eq!(
+        config.index_blob_cache_min_bytes, native.index_blob_cache_min_bytes,
+        "index_blob_cache_min_bytes row"
+    );
+    config
+        .validate()
+        .expect("the neutral default configuration is valid");
 }
 
 #[test]
@@ -151,28 +216,6 @@ fn validate_checks_the_auto_shard_fragment_ceiling() {
 fn validate_accepts_native_small_geometry() {
     let config = HybridIndexConfig::from_native(&Config::small());
     config.validate().expect("Config::small is valid");
-}
-
-#[test]
-fn native_default_is_the_native_config_default_not_suis_values() {
-    let native = Config::default();
-    let config = HybridIndexConfig::native_default();
-    assert_eq!(config.frag_size, native.frag_size);
-    assert_eq!(config.max_maps, native.max_maps);
-    assert_eq!(config.max_dirty_keys, native.max_dirty_keys);
-    assert_eq!(config.snapshot_written_bytes, native.snapshot_written_bytes);
-    assert_eq!(
-        config.snapshot_unload_threshold,
-        native.snapshot_unload_threshold
-    );
-    assert_eq!(config.num_flusher_threads, native.num_flusher_threads);
-    assert_eq!(config.wal_file_size, native.wal_file_size);
-    assert_ne!(
-        config.frag_size,
-        HybridIndexConfig::default().frag_size,
-        "Sui's production geometry differs from the native default",
-    );
-    config.validate().expect("native defaults are valid");
 }
 
 #[test]
