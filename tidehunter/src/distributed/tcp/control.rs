@@ -1521,11 +1521,16 @@ fn run(shared: &Shared) {
         // data: it needs no durability. File retirement stays gated by the
         // durable position root, so skipping the owner-wide flush cannot
         // unlink undurable bytes.
+        // Status reports the in-memory inventory and session snapshot; health
+        // is a snapshot either way. An owner-wide flush would only couple the
+        // status reply to the flusher's health: a wedged syncer turned every
+        // status into a 20 s exclusive-control FIFO blockage.
         let read_owned_barrier = match &request {
             Request::CheckpointPosition { .. }
             | Request::ResolveLiveRecords { .. }
             | Request::OpenLiveExports { .. }
-            | Request::ReleaseLiveEpochPin { .. } => true,
+            | Request::ReleaseLiveEpochPin { .. }
+            | Request::Status { .. } => true,
             request => is_maintenance_request(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {
