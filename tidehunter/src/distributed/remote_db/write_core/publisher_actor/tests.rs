@@ -262,3 +262,115 @@ fn publication_work_pops_in_increasing_sequence_order() {
         assert_eq!(popped, expected);
     }
 }
+
+/// `publication_defer_finalize`: five sequential writes at admission capacity
+/// four. Each completion returns its admission credits through the tail
+/// after the lock release; a tail that lost credits would stall the fifth
+/// write. The warm queue ends drained and the authority stays healthy.
+#[test]
+fn deferred_finalize_returns_credits_for_every_write_and_drains_the_warm_queue() {
+    let mut fixture = Fixture::new_with_capacity(4);
+    fixture.config.publication_defer_finalize = true;
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    for seed in 0..5u64 {
+        let writer = spawn_put(&core, fixture.operation(0, seed));
+        writer
+            .recv_timeout(WAIT)
+            .expect("the write answers")
+            .expect("the deferred pass publishes");
+    }
+    wait_for("the warm queue drained", || {
+        core.publisher.shared.warm.lock().is_empty()
+    });
+    assert!(
+        core.ensure_healthy().is_ok(),
+        "the authority stays healthy after the deferred tails"
+    );
+    core.wait_settled().expect("the publication settles");
+    db.shutdown().expect("the database shuts down");
+}
+
+/// A failed pass finalizes inline even in defer mode: the failure path
+/// installs every outcome as unknown under the lock and runs the fail-stop
+/// sequence exactly as today.
+#[test]
+fn a_failed_pass_in_defer_mode_installs_outcomes_inline() {
+    let mut fixture = Fixture::new();
+    fixture.config.publication_defer_finalize = true;
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    wait_for("the actor is idle", || {
+        core.publisher.shared.publication_lock_free()
+    });
+    core.test_hooks.lock().fail_publication = Some(0);
+    let writer = spawn_put(&core, fixture.operation(0, 1));
+    writer
+        .recv_timeout(WAIT)
+        .expect("the write answers")
+        .expect_err("the failed pass installs an unknown outcome");
+    assert!(
+        matches!(
+            &core.sequencer.slot(0).data.lock().outcome,
+            Some(Err(outcome))
+                if outcome.uncertain_version
+                    == Some(BatchVersion { epoch: core.epoch, sequence: 0 })
+        ),
+        "slot 0 carries the failure path's unknown outcome"
+    );
+    assert!(
+        core.first_failure
+            .get()
+            .is_some_and(|failure| failure.contains("injected publication callback failure")),
+        "the failure record names the injected cause"
+    );
+    assert!(
+        core.publisher.shared.publication_order().is_empty(),
+        "the failed pass published nothing"
+    );
+    assert!(
+        core.publisher.shared.warm.lock().is_empty(),
+        "the failed pass deferred no warm entry"
+    );
+    assert!(core.ensure_healthy().is_err(), "the authority is failed");
+    assert!(
+        db.shutdown().is_err(),
+        "a failed authority does not shut down clean"
+    );
+}
+
+/// Composition: the combine budget and defer mode together. The retry
+/// publishes the burst under the lock; the deferred tail completes the write
+/// after the release and drains the warm queue.
+#[test]
+fn combine_and_defer_modes_compose() {
+    let mut fixture = Fixture::new();
+    fixture.config.publication_combine_budget_us = 10_000_000;
+    fixture.config.publication_defer_finalize = true;
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let shared = Arc::clone(&core.publisher.shared);
+    wait_for("the actor is idle", || shared.publication_lock_free());
+    let hold = shared
+        .state
+        .try_lock()
+        .expect("the publication lock is free");
+    let writer = spawn_put(&core, fixture.operation(0, 1));
+    wait_for("the frame fell back behind the held lock", || {
+        shared.actor_offers() == 1
+    });
+    drop(hold);
+    wait_for("the combine retry hit", || shared.combine_hits() >= 1);
+    writer
+        .recv_timeout(WAIT)
+        .expect("the write answers")
+        .expect("the deferred pass publishes");
+    wait_for("the warm queue drained", || shared.warm.lock().is_empty());
+    assert_eq!(
+        shared.publication_order(),
+        vec![0],
+        "the receipt published exactly once"
+    );
+    core.wait_settled().expect("the publication settles");
+    db.shutdown().expect("the database shuts down");
+}

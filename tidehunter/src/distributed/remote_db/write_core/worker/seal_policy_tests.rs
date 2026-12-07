@@ -4,7 +4,7 @@
 //! 4 KiB frame. With `K_target` frames in flight the identity
 //! `batches_per_frame = callers_per_owner / K_target` needs no timing, so the
 //! model counts frames and bytes and reproduces the table exactly.
-use crate::distributed::remote_db::LeasedSealPolicy;
+use crate::distributed::remote_db::{LeasedSealMode, LeasedSealPolicy};
 
 const OWNERS: usize = 5;
 const FRAME_BYTES: usize = 4096;
@@ -88,6 +88,7 @@ fn write_amplification_table_is_reproduced_by_counted_frames_and_bytes() {
         target_inflight: None,
         max_wait_us: 0,
         min_batches_per_frame: 2.0,
+        mode: LeasedSealMode::Adaptive,
     };
     for row in ROWS {
         let mut frames = 0usize;
@@ -150,6 +151,7 @@ fn k_target_is_the_ceiling_of_unresolved_over_p_min_below_the_target() {
         target_inflight: None,
         max_wait_us: 0,
         min_batches_per_frame: 2.0,
+        mode: LeasedSealMode::Adaptive,
     };
     for (unresolved, expected) in [(0, 1), (1, 1), (2, 2), (3, 2), (4, 2), (5, 3), (100, 31)] {
         assert_eq!(
@@ -167,6 +169,7 @@ fn k_target_is_the_ceiling_of_unresolved_over_p_min_below_the_target() {
         target_inflight: Some(2),
         max_wait_us: 0,
         min_batches_per_frame: 2.0,
+        mode: LeasedSealMode::Adaptive,
     };
     assert_eq!(
         targeted.k_target(100, 31),
@@ -178,6 +181,7 @@ fn k_target_is_the_ceiling_of_unresolved_over_p_min_below_the_target() {
         target_inflight: Some(3),
         max_wait_us: 0,
         min_batches_per_frame: 0.0,
+        mode: LeasedSealMode::Adaptive,
     };
     assert_eq!(
         disabled.k_target(1, 31),
@@ -219,5 +223,36 @@ fn default_policy_keeps_low_load_overlap() {
         policy.k_target(2, 1),
         1,
         "a one-frame window cannot overlap"
+    );
+}
+
+/// Work-conserving mode: `K_target` is the transport limit for every
+/// unresolved count, so every assembled frame seals on the turn that found
+/// it and a lone write seals at once. The configured target and the
+/// coalescing bound are ignored; the limit still caps the bound.
+#[test]
+fn work_conserving_mode_targets_the_transport_limit() {
+    let policy = LeasedSealPolicy {
+        target_inflight: Some(2),
+        max_wait_us: 0,
+        min_batches_per_frame: 2.0,
+        mode: LeasedSealMode::WorkConserving,
+    };
+    for unresolved in [0, 1, 2, 5, 100] {
+        assert_eq!(
+            policy.k_target(unresolved, 31),
+            31,
+            "work-conserving ignores unresolved {unresolved} and the target"
+        );
+    }
+    assert_eq!(
+        policy.k_target(100, 2),
+        2,
+        "the transport limit still caps the bound"
+    );
+    assert_eq!(
+        LeasedSealPolicy::default().mode,
+        LeasedSealMode::Adaptive,
+        "the default policy stays today's adaptive rule"
     );
 }

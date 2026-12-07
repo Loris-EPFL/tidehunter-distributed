@@ -368,6 +368,11 @@ counter_fields!(
     /// Receipt messages an inline pass drained from the inboxes in addition
     /// to its own frame message (the combined inline pass).
     inline_drained_messages,
+    /// Flat-combining retries that took the publication lock and ran the
+    /// combined drain, and retries that found the lock still held at their
+    /// budget and left the burst to the actor.
+    publication_combine_hits,
+    publication_combine_gives_up,
     /// Inline attempts refused because a receipt was already queued.
     inline_fallback_queue_nonempty,
     /// Inline attempts refused because the actor held the publication lock for
@@ -957,6 +962,22 @@ impl LiveNvmeCounters {
             .fetch_add(messages, Ordering::Relaxed);
     }
 
+    /// One flat-combining retry that took the publication lock and ran the
+    /// combined drain.
+    pub(crate) fn record_combine_hit(&self) {
+        // Relaxed: evidence only.
+        self.publication_combine_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One flat-combining retry that found the publication lock held at its
+    /// budget and left the burst to the actor.
+    pub(crate) fn record_combine_give_up(&self) {
+        // Relaxed: evidence only.
+        self.publication_combine_gives_up
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// One inline publication attempt refused, by the check that refused it.
     pub(crate) fn record_inline_fallback(&self, reason: InlineFallback) {
         let counter = match reason {
@@ -981,6 +1002,20 @@ impl LiveNvmeCounters {
     pub(crate) fn inline_drained_count(&self) -> u64 {
         // Relaxed: the counter is evidence, not a barrier.
         self.inline_drained_messages.load(Ordering::Relaxed)
+    }
+
+    /// Test observation: flat-combining retries that published the burst.
+    #[cfg(test)]
+    pub(crate) fn combine_hit_count(&self) -> u64 {
+        // Relaxed: the counter is evidence, not a barrier.
+        self.publication_combine_hits.load(Ordering::Relaxed)
+    }
+
+    /// Test observation: flat-combining retries that gave up at their budget.
+    #[cfg(test)]
+    pub(crate) fn combine_give_up_count(&self) -> u64 {
+        // Relaxed: the counter is evidence, not a barrier.
+        self.publication_combine_gives_up.load(Ordering::Relaxed)
     }
 
     /// One submitted leased frame: its member count (the packing evidence) and

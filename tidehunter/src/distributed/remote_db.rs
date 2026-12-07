@@ -264,15 +264,50 @@ impl VisibilityMode {
     }
 }
 
+/// The seal rule an owner worker applies to leased frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeasedSealMode {
+    /// The adaptive §5.5 policy: seal when the frame is full, nothing is in
+    /// flight, in-flight is below the adaptive `K_target`, or the wait
+    /// deadline expires.
+    #[default]
+    Adaptive,
+    /// Work-conserving: seal every assembled frame on the turn that found
+    /// it. `K_target` becomes the transport limit, so a lone write seals at
+    /// once and the frame carries the writes already queued; the flight
+    /// window stays the only bound and no timer is read.
+    WorkConserving,
+}
+
+impl LeasedSealMode {
+    /// The config label, also used by documentation and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::WorkConserving => "work_conserving",
+        }
+    }
+
+    /// Whether this is [`Self::Adaptive`], the value an absent key means.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Adaptive)
+    }
+}
+
 /// The seal policy an owner worker applies (design note §5.5-§5.6, §19). It
-/// holds only the three configured knobs; the worker reads the observed
-/// in-flight count from the transport and computes `K_target` each turn.
+/// holds only the configured knobs; the worker reads the observed in-flight
+/// count from the transport and computes `K_target` each turn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LeasedSealPolicy {
     /// `None` applies only the transport limit (the §5.5 clamp).
     pub(crate) target_inflight: Option<usize>,
     pub(crate) max_wait_us: u64,
     pub(crate) min_batches_per_frame: f64,
+    /// Which seal rule applies; `Adaptive` is the §5.5 policy above.
+    pub(crate) mode: LeasedSealMode,
 }
 
 impl Default for LeasedSealPolicy {
@@ -281,6 +316,7 @@ impl Default for LeasedSealPolicy {
             target_inflight: None,
             max_wait_us: 0,
             min_batches_per_frame: 2.0,
+            mode: LeasedSealMode::default(),
         }
     }
 }
@@ -297,8 +333,16 @@ impl LeasedSealPolicy {
     ///
     /// `p_min <= 0` disables the coalescing bound, so only the configured
     /// target and the transport limit apply. `limit` is never zero.
+    ///
+    /// `LeasedSealMode::WorkConserving` returns `limit` unchanged: every
+    /// assembled frame seals on the turn that found it, so `in_flight <
+    /// k_target` holds for every submittable assembly and the transport
+    /// window stays the only bound.
     pub(crate) fn k_target(&self, unresolved: usize, limit: usize) -> usize {
         let limit = limit.max(1);
+        if matches!(self.mode, LeasedSealMode::WorkConserving) {
+            return limit;
+        }
         let cap = self
             .target_inflight
             .map_or(limit, |target| target.max(1).min(limit));
@@ -372,6 +416,37 @@ pub struct RemoteDatabaseConfig {
         skip_serializing_if = "is_default_leased_min_batches_per_frame"
     )]
     pub leased_min_batches_per_frame: f64,
+    /// Which leased seal rule the owner workers apply. Absent means
+    /// `adaptive`, the §5.5 policy above. `work_conserving` seals every
+    /// assembled frame on the turn that found it: `K_target` becomes the
+    /// transport limit, so a lone write seals at once and the frame carries
+    /// the writes already queued. It ignores `target_inflight` and
+    /// `leased_min_batches_per_frame`; the flight window stays the only
+    /// bound, and the resume-retain budget already covers every frame it
+    /// admits (two write windows).
+    #[serde(default, skip_serializing_if = "LeasedSealMode::is_default")]
+    pub leased_seal_mode: LeasedSealMode,
+    /// Flat-combining retry budget for publication, in microseconds. After
+    /// a hand-off enqueues a frame's receipts, the writer retries the
+    /// publication lock for this long; on acquisition it publishes every
+    /// queued receipt in one pass, so a burst pays one pass instead of the
+    /// actor's next turn. Zero (the default) keeps today's behaviour: the
+    /// actor services the hand-off, and nothing waits. A nonzero budget
+    /// spins for the writer's own publication, but the spin occupies the
+    /// owner worker, so a write arriving during it can wait up to the
+    /// budget for its next turn (its seal). Zero is the non-waiting option.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub publication_combine_budget_us: u64,
+    /// Defer the finalize work that does not order publication: the
+    /// read-cache warm moves to a bounded queue drained outside the
+    /// publication lock, and the caller notify, dependency cleanup and
+    /// FINALIZED move to a tail the publishing thread runs immediately
+    /// after releasing the lock. The index insert, the Durable→Published
+    /// transition, the prefix advance and the outcome install keep their
+    /// order under the lock. False (the default) keeps today's single
+    /// critical section.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub publication_defer_finalize: bool,
     /// Derivative verified-record cache. Zero disables it; never authoritative.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
@@ -661,6 +736,7 @@ impl RemoteDatabaseConfig {
             target_inflight: self.target_inflight,
             max_wait_us: self.max_wait_us,
             min_batches_per_frame: self.leased_min_batches_per_frame,
+            mode: self.leased_seal_mode,
         }
     }
 
@@ -3497,6 +3573,8 @@ mod format_gate_tests;
 mod frame_packing_tests;
 #[cfg(test)]
 mod recovery_contract_tests;
+#[cfg(test)]
+mod seal_mode_config_tests;
 
 #[cfg(test)]
 mod visibility_config_tests;

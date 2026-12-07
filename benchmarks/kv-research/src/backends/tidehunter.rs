@@ -1090,6 +1090,15 @@ async fn open_with_shape_and_index(
             .max(tidehunter::distributed::tcp::LIFECYCLE_TIMEOUT)
             .as_millis()
     );
+    // Recorded outside the configuration macro: its expansion already sits
+    // at serde_json's recursion limit, and one more key inside it exceeds
+    // the limit. The index assignment mirrors the lifecycle timeout above.
+    effective_configuration["client"]["leased_seal_mode"] =
+        serde_json::json!(remote_config.leased_seal_mode.as_str());
+    effective_configuration["client"]["publication_combine_budget_us"] =
+        serde_json::json!(remote_config.publication_combine_budget_us);
+    effective_configuration["client"]["publication_defer_finalize"] =
+        serde_json::json!(remote_config.publication_defer_finalize);
     let live = &remote_config.live_nvme;
     effective_configuration["live_leased_write_window"] =
         serde_json::json!(live.leased_write_window);
