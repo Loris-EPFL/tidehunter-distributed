@@ -226,9 +226,9 @@ pub(crate) fn owner_read(
             "the owner rejects record {}: {error}",
             reference.batch_address.offset
         );
-        // The read's own covering barrier, the same pair a durable-progress
-        // nudge runs on the owner: adopt the leased frames, then publish
-        // everything appended. Both run off the syncer thread.
+        // The covering barrier pair: adopt the leased frames, then publish
+        // everything appended. A durable-progress nudge runs this pair on the
+        // log's syncer; this test runs it inline to serve the record.
         if let Err(error) = log.self_adopt_live_extent() {
             panic!(
                 "the owner cannot adopt record {} before serving it: {error}",

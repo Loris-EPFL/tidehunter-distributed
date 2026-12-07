@@ -4,8 +4,9 @@
 //! holds. Otherwise it parks the poll in the progress hub: one thread per node that owns
 //! the parked polls. The hub answers a poll when the log's synced point satisfies it (each
 //! log syncer notifies the hub after every sync attempt), at its deadline with the
-//! current report, or with an error before a fence or seal and at shutdown. A parked poll
-//! holds no control admission, no stream slot and no strong log handle.
+//! current report, or with an error before a fence or seal, at shutdown, or when the
+//! log's syncer ended before covering the target. A parked poll holds no control
+//! admission, no stream slot and no strong log handle.
 
 use super::super::storage::{LogDurableProgress, PartitionLog};
 use super::*;
@@ -148,11 +149,21 @@ impl Waiter {
         let progress = log.durable_progress();
         if !self.wake.ready(&progress) {
             if let Wake::Synced(_) = self.wake
-                && let Some(reason) = log.frontier().and_then(|frontier| frontier.failure())
+                && let Some(frontier) = log.frontier()
             {
-                return Some(Err(TcpError::new(format!(
-                    "durable progress sync failed: {reason}"
-                ))));
+                if let Some(reason) = frontier.failure() {
+                    return Some(Err(TcpError::new(format!(
+                        "durable progress sync failed: {reason}"
+                    ))));
+                }
+                // The syncer ended before covering the target: the queued barrier
+                // can never run, and a deadline report would claim progress that
+                // cannot come. The coordinator re-nudges.
+                if frontier.syncer_exited() {
+                    return Some(Err(TcpError::new(
+                        "durable progress sync stopped: the log syncer ended",
+                    )));
+                }
             }
             if now < self.deadline {
                 return None;
@@ -329,10 +340,11 @@ impl Client {
     /// [`DurableProgressReport`]). Without `sync`, the reply comes when the owner's
     /// generation exceeds `after`, or after `max_wait` (capped at
     /// [`DURABLE_PROGRESS_MAX_WAIT`]) with the current report. With `sync` (a nudge), the
-    /// owner adopts leased frames and syncs everything appended now; the reply comes when
-    /// that sync completes, or after `max_wait` with the current report. A failed sync, a
-    /// stale or fenced `authority_epoch`, an abandoned epoch, or a fence, seal or shutdown
-    /// during the wait is an error. Use a dedicated connection: the wait occupies it.
+    /// owner adopts leased frames and asks its log syncer to sync everything appended
+    /// now; the reply comes when that sync completes, or after `max_wait` with the
+    /// current report. A failed or stopped sync, a stale or fenced `authority_epoch`, an
+    /// abandoned epoch, or a fence, seal or shutdown during the wait is an error. Use a
+    /// dedicated connection: the wait occupies it.
     pub fn durable_progress(
         &mut self,
         authority_epoch: u64,

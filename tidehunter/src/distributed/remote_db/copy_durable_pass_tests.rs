@@ -572,14 +572,13 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
 /// database is quiescent, so no owner read lies inside the pass's wait. It
 /// does not claim reads after the failure or a later pass.
 ///
-/// The hold is the persistence lock, not the syncer. Two paths persist the
-/// appended copies: the log syncer, and the poll worker that serves the copy
-/// wait's nudge (`persist_live_progress`). Parking only the syncer leaves the
-/// nudge free to sync the copies while the test runs, so the pass would apply
-/// at once. `AppendedPersistenceLocked` parks the first appended persist of
-/// either path inside `persist_scope_inner`, after it took the persistence
-/// lock and before the injected failure is checked. The other path blocks on
-/// that lock, so nothing syncs the copies until the test releases the hold.
+/// The hold is the persistence lock, not the syncer. One path persists the
+/// appended copies: the log syncer. The copy wait's nudge raises a barrier
+/// demand on the syncer and parks (`request_live_barrier`); it never syncs on
+/// its worker. `AppendedPersistenceLocked` parks the first appended persist
+/// inside `persist_scope_inner`, after it took the persistence lock and before
+/// the injected failure is checked, so nothing syncs the copies until the test
+/// releases the hold.
 /// Only the index is read at the hold. The pass's own wait bound (30 s) only
 /// ends the wait; the release follows the hold in microseconds and the pass
 /// ends at that bound, so the failure is consumed before the pass returns.

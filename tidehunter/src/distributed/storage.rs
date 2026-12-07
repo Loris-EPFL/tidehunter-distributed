@@ -3340,25 +3340,14 @@ impl PartitionLog {
         self.persist_scope(PersistScope::Appended, None)
     }
 
-    /// Durable-progress nudge on a live stream: make everything appended durable
-    /// and install the strict live root over it, so the next report covers it (see
+    /// Synchronous live-progress barrier: make everything appended durable and
+    /// install the strict live root over it, so the next report covers it (see
     /// [`Self::durable_progress`]). A no-op when the report already covers the
     /// appended end, as on a recovered handle. Returns false when the stream is not
     /// live: its reports follow every sync, so the syncer serves the nudge.
+    /// The durable-progress nudge does not run this on its worker: it raises the
+    /// barrier demand through [`Self::request_live_barrier`] and parks.
     pub fn persist_live_progress(&self) -> Result<bool, StorageError> {
-        // Test hooks sit before the idle early return, so a nudge that finds
-        // everything already persisted still reaches them. They run with no
-        // lock held and only on a live stream, like the returns below.
-        #[cfg(test)]
-        if self.state.lock().live {
-            self.pause_live_at(LivePausePoint::ProgressBeforePersist);
-            if self.fail_live_progress.swap(false, Ordering::AcqRel) {
-                self.failed_live_progress.store(true, Ordering::Release);
-                return Err(StorageError::Io(io::Error::other(
-                    "injected live progress failure",
-                )));
-            }
-        }
         {
             let state = self.state.lock();
             if !state.live {
@@ -3370,6 +3359,43 @@ impl PartitionLog {
         }
         self.persist_scope(PersistScope::Appended, None)?;
         Ok(true)
+    }
+
+    /// The test hooks of a durable-progress nudge: the progress-persist pause
+    /// and the injected nudge failure. They run at the top of every live nudge,
+    /// before anything is inspected, including a nudge whose report is already
+    /// current, exactly where the inline barrier's hooks used to sit. The
+    /// injected failure errors the nudge when armed.
+    #[cfg(test)]
+    pub(crate) fn progress_nudge_hooks(&self) -> Result<(), StorageError> {
+        // The hooks run with no lock held and only on a live stream.
+        if self.state.lock().live {
+            self.pause_live_at(LivePausePoint::ProgressBeforePersist);
+            if self.fail_live_progress.swap(false, Ordering::AcqRel) {
+                self.failed_live_progress.store(true, Ordering::Release);
+                return Err(StorageError::Io(io::Error::other(
+                    "injected live progress failure",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The worker-side step of a durable-progress nudge: a barrier demand is
+    /// raised on the log's syncer. This never syncs on the calling thread: the
+    /// nudge parks in the progress hub, and the syncer's barrier round serves
+    /// the demand and publishes the report the poll wakes on. The nudge's test
+    /// hooks run before this, on every live nudge, in
+    /// [`Self::progress_nudge_hooks`]. Returns the frontier position the demand
+    /// covers. A failed or ended syncer is an error, so the poll answers with a
+    /// retryable class instead of waiting for a barrier that can never run.
+    pub fn request_live_barrier(
+        &self,
+        frontier: &super::durability::frontier::Frontier,
+    ) -> Result<u64, StorageError> {
+        frontier
+            .request_barrier_sync()
+            .map_err(|error| StorageError::Io(io::Error::other(error.to_string())))
     }
 
     /// The durability layer's frontier, once the node attached it.
@@ -3429,6 +3455,16 @@ impl PartitionLog {
             }
             // The final drain at syncer shutdown (fence, retire, owner stop)
             // is an explicit barrier: it leaves the root covering the prefix.
+            // A queued nudge barrier demand also selects the barrier policy:
+            // the nudge's parked poll wakes only on a published report, and a
+            // live stream publishes its report with a root install. The demand
+            // is taken before the `stopping` read: a short-circuit would leave
+            // it queued, and `next_capture` would stay due on it forever while
+            // the stop never clears, spinning the syncer past its exit.
+            let barrier_demand = self
+                .frontier
+                .get()
+                .is_some_and(|frontier| frontier.take_barrier_demand());
             let stopping = self
                 .frontier
                 .get()
@@ -3436,7 +3472,7 @@ impl PartitionLog {
             self.persist_scope_with(
                 PersistScope::Appended,
                 Some(&mut profile),
-                syncer_root_policy(stopping),
+                syncer_root_policy(stopping || barrier_demand),
             )
         });
         let capture = profile.persistence_capture;
@@ -5078,8 +5114,11 @@ pub(crate) fn baseline_write_path() -> bool {
     false
 }
 
-fn syncer_root_policy(stopping: bool) -> RootPolicy {
-    if stopping || baseline_write_path() {
+/// The live-root policy of one background syncer round: the barrier policy for
+/// the final drain and for the round that took a queued nudge barrier demand,
+/// the bounded policy otherwise.
+fn syncer_root_policy(barrier: bool) -> RootPolicy {
+    if barrier || baseline_write_path() {
         RootPolicy::Barrier
     } else {
         RootPolicy::Bounded
