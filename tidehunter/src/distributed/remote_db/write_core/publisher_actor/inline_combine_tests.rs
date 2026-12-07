@@ -454,3 +454,160 @@ fn a_fail_stop_in_a_combined_pass_installs_every_outcome_and_returns_every_slot(
         "a failed authority does not shut down clean"
     );
 }
+
+/// Flat combining, give-up path: the publication lock is held by another
+/// thread while the budget runs out. The writer's frame falls back to the
+/// inbox exactly as today, the retry counts one give-up, and the woken actor
+/// still publishes the receipt — the fallback loses nothing.
+#[test]
+fn a_combine_retry_that_expires_its_budget_leaves_the_burst_to_the_actor() {
+    let mut fixture = Fixture::new();
+    fixture.config.publication_combine_budget_us = 20_000;
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    wait_for("the actor is idle", || {
+        core.publisher.shared.publication_lock_free()
+    });
+    let hold = core
+        .publisher
+        .shared
+        .state
+        .try_lock()
+        .expect("the publication lock is free");
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    // The worker's `try_lock` fails behind the held lock: the frame is
+    // enqueued and the bounded retry spins.
+    wait_for("the frame fell back behind the held lock", || {
+        core.publisher.shared.actor_offers() == 1
+    });
+    // The budget expires while the lock stays held: one give-up, no hit.
+    wait_for("the combine retry gave up", || {
+        core.publisher.shared.combine_gives_up() >= 1
+    });
+    assert_eq!(
+        core.publisher.shared.combine_hits(),
+        0,
+        "no pass ran while the lock was held"
+    );
+    assert_eq!(
+        core.publisher.shared.inline_installs(),
+        0,
+        "no frame published inline while the lock was busy"
+    );
+    drop(hold);
+    // The enqueue woke the actor: it publishes the fallback receipt.
+    assert_eq!(
+        writer.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0),
+        "the woken actor publishes the fallback receipt"
+    );
+    wait_for("the inbox drained", || {
+        core.publisher.shared.queue_depth() == 0
+    });
+    wait_for("every permit slot returned", || {
+        every_receipt_room_full(&core)
+    });
+    assert_eq!(
+        core.publisher.shared.publication_order(),
+        vec![0],
+        "the fallback receipt published exactly once"
+    );
+    core.wait_settled().expect("the publication settles");
+    db.shutdown().expect("the database shuts down");
+}
+
+/// Flat combining, hit path: the lock is held while the receipt is queued,
+/// then released. The writer's bounded retry acquires the lock and publishes
+/// the queued burst; the woken actor may instead win the lock first — either
+/// way the receipt publishes exactly once and the retry counts its hit when
+/// it acquires.
+#[test]
+fn a_combine_retry_that_takes_the_lock_publishes_the_queued_burst() {
+    let mut fixture = Fixture::new();
+    fixture.config.publication_combine_budget_us = 10_000_000;
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    wait_for("the actor is idle", || {
+        core.publisher.shared.publication_lock_free()
+    });
+    let hold = core
+        .publisher
+        .shared
+        .state
+        .try_lock()
+        .expect("the publication lock is free");
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    wait_for("the frame fell back behind the held lock", || {
+        core.publisher.shared.actor_offers() == 1
+    });
+    drop(hold);
+    wait_for("the combine retry hit", || {
+        core.publisher.shared.combine_hits() >= 1
+    });
+    assert_eq!(
+        writer.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0),
+        "the queued receipt's outcome is installed"
+    );
+    wait_for("the inbox drained", || {
+        core.publisher.shared.queue_depth() == 0
+    });
+    wait_for("every permit slot returned", || {
+        every_receipt_room_full(&core)
+    });
+    assert_eq!(
+        core.publisher.shared.publication_order(),
+        vec![0],
+        "the receipt published exactly once"
+    );
+    core.wait_settled().expect("the publication settles");
+    db.shutdown().expect("the database shuts down");
+}
+
+/// The default budget (0) keeps today's behaviour: a writer that falls back
+/// never retries the lock, the woken actor publishes, and no combine counter
+/// moves.
+#[test]
+fn a_zero_combine_budget_never_retries_the_lock() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    assert_eq!(
+        core.config.publication_combine_budget_us, 0,
+        "the fixture default keeps today's publication behaviour"
+    );
+    wait_for("the actor is idle", || {
+        core.publisher.shared.publication_lock_free()
+    });
+    let hold = core
+        .publisher
+        .shared
+        .state
+        .try_lock()
+        .expect("the publication lock is free");
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    wait_for("the frame fell back behind the held lock", || {
+        core.publisher.shared.actor_offers() == 1
+    });
+    drop(hold);
+    assert_eq!(
+        writer.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0),
+        "the woken actor publishes the fallback receipt"
+    );
+    wait_for("the inbox drained", || {
+        core.publisher.shared.queue_depth() == 0
+    });
+    assert_eq!(
+        core.publisher.shared.combine_hits(),
+        0,
+        "a zero budget never retries"
+    );
+    assert_eq!(
+        core.publisher.shared.combine_gives_up(),
+        0,
+        "a zero budget never retries"
+    );
+    core.wait_settled().expect("the publication settles");
+    db.shutdown().expect("the database shuts down");
+}

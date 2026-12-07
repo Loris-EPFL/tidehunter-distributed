@@ -338,6 +338,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Inline publication attempts refused because the frame was not at the publication frontier",
         ),
         (
+            "publication_combine_hits_total",
+            c.publication_combine_hits,
+            false,
+            "Flat-combining retries that took the publication lock and ran the combined drain",
+        ),
+        (
+            "publication_combine_gives_up_total",
+            c.publication_combine_gives_up,
+            false,
+            "Flat-combining retries that found the publication lock held at their budget and left the burst to the actor",
+        ),
+        (
             "publication_queue_depth_max",
             c.max_publication_queue_depth,
             true,

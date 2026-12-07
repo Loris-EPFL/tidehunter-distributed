@@ -64,7 +64,7 @@ use crate::distributed::nvmeof::live_metrics::{InlineFallback, LiveNvmeCounters}
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -89,6 +89,15 @@ const RECEIPT_INBOX: usize = crate::distributed::tcp::APPEND_COMMAND_WINDOW + 1;
 /// request waits behind a burst; a leftover is drained by the next pass before
 /// the actor blocks.
 const RECEIPT_BURST: usize = 8;
+/// Bound of the deferred read-cache warm queue
+/// (`publication_defer_finalize`). A full queue warms inline, so the bound
+/// costs memory, never correctness: at most this many published batches are
+/// held for a deferred warm.
+const WARM_QUEUE_CAP: usize = 256;
+/// The deferred finalize tail: sequences to notify and resolve, with the
+/// batch version for the reply-queued timeline event. Non-empty only when
+/// `publication_defer_finalize` is on and the pass succeeded.
+type FinalizeTail = SmallVec<[(u64, BatchVersion); 8]>;
 /// Spin budget before the actor blocks on its control channel.
 ///
 /// The actor is busy only 16.0/19.2/19.4 us per pass (21% of one core), yet a
@@ -244,6 +253,12 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// publication lock: a message leaves an inbox exactly once, through that
     /// function.
     receipts: Mutex<Vec<mpsc::Receiver<ReceiptMsg>>>,
+    /// Deferred read-cache warm entries under `publication_defer_finalize`:
+    /// bounded by [`WARM_QUEUE_CAP`]; a full queue warms inline, so warm work
+    /// is never lost, only moved off the publication lock. Entries left at
+    /// shutdown are dropped with the publisher; the cache is derivative and
+    /// starts empty after replay.
+    warm: Mutex<VecDeque<Published>>,
     /// Receipt messages queued but not yet consumed by a pass (gauge).
     queue_depth: AtomicUsize,
     /// `PublisherState.recent` resident bytes, published so the metadata
@@ -312,6 +327,20 @@ impl PublisherShared {
         self.counters
             .as_ref()
             .map_or(0, |counters| counters.inline_drained_count())
+    }
+
+    #[cfg(test)]
+    pub(super) fn combine_hits(&self) -> u64 {
+        self.counters
+            .as_ref()
+            .map_or(0, |counters| counters.combine_hit_count())
+    }
+
+    #[cfg(test)]
+    pub(super) fn combine_gives_up(&self) -> u64 {
+        self.counters
+            .as_ref()
+            .map_or(0, |counters| counters.combine_give_up_count())
     }
 
     #[cfg(test)]
@@ -480,6 +509,7 @@ impl PublisherHandle {
             budgets,
             state: Mutex::new(state),
             receipts: Mutex::new(receivers),
+            warm: Mutex::new(VecDeque::new()),
             queue_depth: AtomicUsize::new(0),
             resident_bytes: AtomicUsize::new(resident_bytes),
             counters,
@@ -731,17 +761,22 @@ impl PublisherHandle {
         // One pass per chunk: a pass pops at most the admitted window, exactly
         // as the actor's turn pops one drain.
         let mut installed = true;
+        let mut tail: FinalizeTail = SmallVec::new();
+        let defer = core.config.publication_defer_finalize;
         while !burst.is_empty() {
             let take = burst.len().min(RECEIPT_BURST);
             let chunk: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = burst.drain(..take).collect();
-            installed = run_publication(
+            let (chunk_installed, chunk_tail) = run_publication(
                 &self.shared,
                 core,
                 &mut state,
                 chunk,
                 SmallVec::new(),
                 PassRunner::Worker(owner),
+                defer,
             );
+            installed = chunk_installed;
+            tail.extend(chunk_tail);
             if !installed {
                 break;
             }
@@ -758,6 +793,12 @@ impl PublisherHandle {
             counters.record_inline_drained(drained as u64);
         }
         drop(state);
+        // The deferred finalize tail runs outside the publication lock, on
+        // this thread, immediately after the release (empty when the mode is
+        // off or the last pass failed).
+        if !tail.is_empty() {
+            run_finalize_tail(core, &self.shared, tail);
+        }
         // Liveness: a message enqueued during the pass is woken by its own
         // enqueue; this recheck keeps the guarantee local — the actor cannot
         // sleep on a queue this pass left non-empty.
@@ -771,6 +812,108 @@ impl PublisherHandle {
             // every caller outcome is installed as unknown.
             Offered::Discarded
         })
+    }
+
+    /// Flat-combining retry: the writer's hand-off is already queued (its
+    /// `offer` returned `Accepted`), so it retries the publication lock for a
+    /// bounded budget. On acquisition it drains every inbox — its own enqueued
+    /// receipts included — and runs the same pass implementation in
+    /// [`RECEIPT_BURST`] chunks under [`PassRunner::Worker`], then releases
+    /// the lock and runs any deferred tail. On budget expiry it returns false
+    /// and the actor services the burst as today.
+    ///
+    /// The retry waits for the writer's own publication, never for a write:
+    /// the writer's frame is already submitted and durable at this point (F1a),
+    /// and the receipts were queued before the first spin. The budget is a
+    /// fixed upper bound on the spin; no timer is read beyond it.
+    ///
+    /// Slot accounting: the hand-off message was enqueued by `offer`; its
+    /// reserved inbox slot is returned by the drain that consumes it, exactly
+    /// as on the actor's path. This method reserves and releases nothing.
+    ///
+    /// Lock order: as [`Self::try_inline`] — the caller holds its `Client`
+    /// mutex, then `PublisherState`, then the receipt receivers. The deferred
+    /// tail runs after the state lock is released and takes only leaf locks.
+    pub(in crate::distributed::remote_db) fn try_combine(
+        &self,
+        core: &WriteCore,
+        owner: u32,
+        budget: Duration,
+    ) -> bool {
+        if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire) {
+            return false;
+        }
+        let defer = core.config.publication_defer_finalize;
+        let started = Instant::now();
+        loop {
+            // Bounded spin: `budget` is the fixed upper bound; expiry hands
+            // the burst back to the actor.
+            let Some(mut state) = self.shared.state.try_lock() else {
+                if started.elapsed() >= budget {
+                    if let Some(counters) = &self.shared.counters {
+                        counters.record_combine_give_up();
+                    }
+                    return false;
+                }
+                std::hint::spin_loop();
+                continue;
+            };
+            // Recheck under the lock, as `try_inline` does: no pass runs while
+            // the actor still owes the database a fail-stop or a shutdown drain.
+            if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire)
+            {
+                return false;
+            }
+            let mut burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = SmallVec::new();
+            let mut drained = 0usize;
+            loop {
+                let more = drain_receipts(&self.shared);
+                if more.is_empty() {
+                    break;
+                }
+                drained += more.len();
+                burst.extend(more);
+            }
+            let mut installed = true;
+            let mut tail: FinalizeTail = SmallVec::new();
+            while !burst.is_empty() {
+                let take = burst.len().min(RECEIPT_BURST);
+                let chunk: SmallVec<[ReceiptMsg; RECEIPT_BURST]> = burst.drain(..take).collect();
+                let (chunk_installed, chunk_tail) = run_publication(
+                    &self.shared,
+                    core,
+                    &mut state,
+                    chunk,
+                    SmallVec::new(),
+                    PassRunner::Worker(owner),
+                    defer,
+                );
+                installed = chunk_installed;
+                tail.extend(chunk_tail);
+                if !installed {
+                    break;
+                }
+            }
+            if installed && let Some(counters) = &self.shared.counters {
+                counters.record_combine_hit();
+            }
+            if drained > 0
+                && let Some(counters) = &self.shared.counters
+            {
+                counters.record_inline_drained(drained as u64);
+            }
+            drop(state);
+            if !tail.is_empty() {
+                run_finalize_tail(core, &self.shared, tail);
+            }
+            // Liveness: a message enqueued during the pass is woken by its own
+            // enqueue; this recheck keeps the guarantee local, as `try_inline`
+            // does.
+            if self.shared.queue_depth() != 0 {
+                self.wake();
+            }
+            return installed;
+        }
     }
 
     /// Counts one fallback of the inline fast path to the actor, by the check
@@ -1120,17 +1263,33 @@ impl PublisherActor {
                 continue;
             }
             let burst = drain_receipts(&self.shared);
+            let mut tail: FinalizeTail = SmallVec::new();
             if (!burst.is_empty() || !aborts.is_empty())
                 && let Some(core) = self.core.upgrade()
             {
-                let _ = run_publication(
+                let defer = core.config.publication_defer_finalize;
+                let (_installed, pass_tail) = run_publication(
                     &self.shared,
                     &core,
                     &mut state,
                     burst,
                     aborts,
                     PassRunner::Actor,
+                    defer,
                 );
+                tail = pass_tail;
+            }
+            // Release the publication lock before the deferred tail: the tail
+            // takes only leaf locks (sequencer slot, dependency shards,
+            // admission budget, cache shards, timeline session). The draining
+            // flag clears with it, so the tail is not counted as another
+            // inline publisher.
+            drop(state);
+            drop(_draining);
+            if !tail.is_empty()
+                && let Some(core) = self.core.upgrade()
+            {
+                run_finalize_tail(&core, &self.shared, tail);
             }
         }
         // The owner is gone or stopped: nothing else can be published.
@@ -1257,6 +1416,8 @@ impl PublisherActor {
             // Without an owner nothing can publish; the outcome installs are
             // moot and the stop reply below still releases the joiner.
             if let Some(core) = self.core.upgrade() {
+                // Shutdown finalizes inline: the stop reply owes a settled
+                // database, and a deferred tail would outlive this turn.
                 let _ = run_publication(
                     &self.shared,
                     &core,
@@ -1264,6 +1425,7 @@ impl PublisherActor {
                     burst,
                     SmallVec::new(),
                     PassRunner::Actor,
+                    false,
                 );
             }
         }
@@ -1306,7 +1468,8 @@ fn run_publication(
     burst: SmallVec<[ReceiptMsg; RECEIPT_BURST]>,
     aborts: SmallVec<[AbortRequest; 2]>,
     runner: PassRunner,
-) -> bool {
+    defer: bool,
+) -> (bool, FinalizeTail) {
     let started = Instant::now();
     let from = state.published_next;
     // `work` is seeded by `validate_receipts` only, after a receipt passes
@@ -1354,10 +1517,14 @@ fn run_publication(
             Err(error)
         }
     };
+    // The deferred tail applies only to a successful pass: a failed pass
+    // finalizes inline, as today (the failure path installs the unknown
+    // outcomes and releases the slots under the lock).
+    let defer_effective = defer && result.is_ok();
     shared
         .resident_bytes
         .store(state.recent.resident_bytes(), Ordering::Relaxed);
-    if core.write_timeline.enabled() {
+    if core.write_timeline.enabled() && !defer_effective {
         for entry in &published {
             core.write_timeline.batch_event(
                 entry.batch.version(),
@@ -1390,6 +1557,7 @@ fn run_publication(
     core.stats
         .published_batches
         .fetch_add(published_count, Ordering::Relaxed);
+    let mut tail: FinalizeTail = SmallVec::new();
     let mut finalize_error = None;
     for entry in published.drain(..) {
         let partition = core
@@ -1400,7 +1568,18 @@ fn run_publication(
             charges.0 += 1;
             charges.1 += entry.batch.mutations().len();
         }
-        match finalize_published(core, entry) {
+        if defer_effective && core.write_timeline.enabled() {
+            // Batched with the finalize walk in defer mode (C1 Change 2
+            // item 2): one pass emits the event instead of the separate
+            // walk above.
+            core.write_timeline.batch_event(
+                entry.batch.version(),
+                WriteTimelineStage::Published,
+                None,
+                None,
+            );
+        }
+        match finalize_published(core, entry, defer_effective, shared, &mut tail) {
             Ok(count) => slots += count,
             Err(error) => {
                 if finalize_error.is_none() {
@@ -1439,7 +1618,7 @@ fn run_publication(
             Err(error) => Err(LocalDbError::new(error.message())),
         });
     }
-    result.is_ok()
+    (result.is_ok(), tail)
 }
 
 fn capture(state: &PublisherState) -> CaptureView {
@@ -1545,6 +1724,9 @@ fn publish_pass(
     published: &mut SmallVec<[Published; 4]>,
     mut work: PublicationWork,
 ) -> Result<u64, LocalDbError> {
+    // C1 Change 2 item 1 (defer mode): cross the contiguous prefix inside the
+    // insert loop, under the slot guard the iteration already holds.
+    let defer = core.config.publication_defer_finalize;
     core.ensure_healthy()?;
     validate_receipts(core, burst, &mut work)?;
     for request in aborts {
@@ -1678,6 +1860,14 @@ fn publish_pass(
                 batch,
                 address: durable.appended().address(),
             });
+            // The insert crosses the contiguous prefix: apply the checkpoint-
+            // visible state now, under the slot guard this iteration already
+            // holds, instead of re-locking the sequence in advance_prefix.
+            // Crossing stays conditional on the contiguous prefix (I3): a
+            // sequence inserted beyond a hole records nothing here.
+            if defer && sequence == state.published_next {
+                apply_crossed_prefix(state, sequence, last_mutation)?;
+            }
             if let Some(dependents) = state.dependents.remove(&sequence) {
                 for dependent in dependents {
                     work.push(dependent);
@@ -1747,31 +1937,46 @@ fn advance_prefix(core: &WriteCore, state: &mut PublisherState) -> Result<(), Lo
                     .last_mutation
                     .ok_or_else(|| LocalDbError::new("published slot lost its last mutation"))?;
                 drop(data);
-                let pending = state
-                    .pending_extents
-                    .remove(&sequence)
-                    .ok_or_else(|| LocalDbError::new("published slot lost its pending extent"))?;
-                let view = state.checkpoint_state();
-                *view.latest = Some(last);
-                *view.live_latest =
-                    Some(view.live_latest.map_or(last, |previous| previous.max(last)));
-                *view.checkpoint_tail_batches += 1;
-                *view.checkpoint_tail_bytes += pending.encoded_len;
-                // The relocation scan and file retirement read these: the
-                // stream's durable end only grows, and only at a crossing.
-                stream_positions::record_extent(
-                    view.positions,
-                    pending.address.partition,
-                    pending.address.segment_generation,
-                    pending.address.offset,
-                    pending.address.len,
-                );
+                apply_crossed_prefix(state, sequence, last)?;
             }
             Some(Resolution::Aborted) => {}
             _ => break,
         }
         state.published_next = sequence + 1;
     }
+    Ok(())
+}
+
+/// Applies one crossed prefix entry: the checkpoint-visible state and the
+/// extent record, then advances `published_next`. The caller holds the
+/// sequence's `last_mutation`, read under the slot guard as before; the entry
+/// leaves the pending-extent map only at the contiguous crossing, so a
+/// `Capture` at any instant names a frontier covering every position it
+/// reports (I3).
+fn apply_crossed_prefix(
+    state: &mut PublisherState,
+    sequence: u64,
+    last: MutationVersion,
+) -> Result<(), LocalDbError> {
+    let pending = state
+        .pending_extents
+        .remove(&sequence)
+        .ok_or_else(|| LocalDbError::new("published slot lost its pending extent"))?;
+    let view = state.checkpoint_state();
+    *view.latest = Some(last);
+    *view.live_latest = Some(view.live_latest.map_or(last, |previous| previous.max(last)));
+    *view.checkpoint_tail_batches += 1;
+    *view.checkpoint_tail_bytes += pending.encoded_len;
+    // The relocation scan and file retirement read these: the stream's durable
+    // end only grows, and only at a crossing.
+    stream_positions::record_extent(
+        view.positions,
+        pending.address.partition,
+        pending.address.segment_generation,
+        pending.address.offset,
+        pending.address.len,
+    );
+    state.published_next = sequence + 1;
     Ok(())
 }
 
@@ -1875,23 +2080,21 @@ fn abort_allocation(
     Ok(())
 }
 
-/// The read-cache warm, the in-flight retirement, the caller outcome and the
-/// slot's return for one published batch.
-fn finalize_published(core: &WriteCore, entry: Published) -> Result<usize, LocalDbError> {
-    let Published {
-        sequence,
-        batch,
-        address,
-    } = entry;
+/// The read-cache warm for one published batch: the DropCells eviction, or
+/// the per-put prepared insertion. It runs inline today; under
+/// `publication_defer_finalize` the entry moves to the bounded warm queue
+/// and this runs from [`drain_warm`], outside the publication lock. The cache
+/// is derivative: the native index is authoritative and resolves reads to
+/// positions, so a deferred warm costs a tier-2 read until drained and never
+/// serves a wrong value. A DropCells eviction deferral extends the residency
+/// of covered rows; a cache hit is never authoritative and [`WARM_QUEUE_CAP`]
+/// bounds the queue.
+fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError> {
+    let Published { batch, address, .. } = entry;
     if core.config.read_cache_bytes != 0 {
         if let Some((keyspace, _, _)) = batch.drop_cells() {
-            // No warming for DropCells: the index drop hides the covered rows,
-            // and the keyspace's older cached values are evicted before the
-            // caller completes (conservative: a hit is never authoritative).
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
-            // A relocated copy is not indexed, so nothing would read it by its
-            // own identity; warming would only evict live entries.
             for (operation, mutation) in batch.mutations().iter().enumerate() {
                 let Mutation::Put {
                     keyspace, value, ..
@@ -1914,18 +2117,72 @@ fn finalize_published(core: &WriteCore, entry: Published) -> Result<usize, Local
             }
         }
     }
+    Ok(())
+}
+
+/// The in-flight retirement, the caller outcome and the caller tail for one
+/// published batch. Under `publication_defer_finalize` on a successful pass
+/// the warm entry moves to the bounded queue and the notify/cleanup/resolve
+/// tail moves to `tail`; [`run_finalize_tail`] runs it after the publication
+/// lock is released and returns the slot credits. The return is the slot
+/// count this call releases now (zero when deferred).
+fn finalize_published(
+    core: &WriteCore,
+    entry: Published,
+    defer: bool,
+    shared: &PublisherShared,
+    tail: &mut FinalizeTail,
+) -> Result<usize, LocalDbError> {
+    let Published {
+        sequence,
+        batch,
+        address,
+    } = entry;
+    // Copies the retirement, the outcome and the event need; the batch itself
+    // moves to the warm queue when the warm is deferred.
+    let operation = batch.id().operation;
+    let version = batch.version();
+    if defer {
+        let mut warm = shared.warm.lock();
+        if warm.len() < WARM_QUEUE_CAP {
+            warm.push_back(Published {
+                sequence,
+                batch,
+                address,
+            });
+        } else {
+            // A full queue warms inline: warm work is never lost, only moved.
+            warm_published(
+                core,
+                Published {
+                    sequence,
+                    batch,
+                    address,
+                },
+            )?;
+        }
+    } else {
+        warm_published(
+            core,
+            Published {
+                sequence,
+                batch,
+                address,
+            },
+        )?;
+    }
     // The receipt is already in the window, so the in-flight entry can go: a
     // retry now answers from the window. The in-flight-first lookup sees one of
     // them at every instant, which is what makes retiring after the push safe.
-    core.in_flight.retire(batch.id().operation, sequence);
+    core.in_flight.retire(operation, sequence);
     let slot = core.sequencer.slot(sequence);
     {
         let mut data = slot.data.lock();
         if data.outcome.is_none() {
             data.outcome = Some(
                 core.ensure_healthy()
-                    .map(|()| batch.version())
-                    .map_err(|error| LocalDbError::unknown(batch.version(), error)),
+                    .map(|()| version)
+                    .map_err(|error| LocalDbError::unknown(version, error)),
             );
             debug_assert!(
                 data.outcome.as_ref().is_some_and(|outcome| outcome.is_ok()
@@ -1936,14 +2193,17 @@ fn finalize_published(core: &WriteCore, entry: Published) -> Result<usize, Local
             );
         }
     }
+    if defer {
+        // The caller tail runs after the publication lock is released; the
+        // reply-queued event travels with it, and the slot credits come from
+        // `run_finalize_tail`.
+        tail.push((sequence, version));
+        return Ok(0);
+    }
     let slots = finalize_slot(core, sequence);
     // finalize_slot notified the caller: the old reply-queued point.
-    core.write_timeline.batch_event(
-        batch.version(),
-        WriteTimelineStage::CallerReplyQueued,
-        None,
-        None,
-    );
+    core.write_timeline
+        .batch_event(version, WriteTimelineStage::CallerReplyQueued, None, None);
     Ok(slots)
 }
 
@@ -1959,6 +2219,49 @@ fn finalize_slot(core: &WriteCore, sequence: u64) -> usize {
     // FINALIZED follows outcome, notification and dependency cleanup. The caller
     // may already have released, but cannot reuse this generation.
     core.sequencer.complete_resolve(sequence)
+}
+
+/// Runs the deferred finalize tail outside the publication lock, on the
+/// publishing thread, immediately after the release: per sequence the notify,
+/// dependency cleanup and FINALIZED of [`finalize_slot`] — the old order
+/// inside one critical section — then the reply-queued events, then the
+/// bounded warm drain, then the slot credits the completions earned. The tail
+/// takes only leaf locks (sequencer slot, dependency shards, admission
+/// budget, cache shards, timeline session); the publication lock is not held.
+/// Publication writes no disk bytes, so the tail moves completion work, never
+/// durability. A credit-release mismatch is a programmer error: fail-stop, as
+/// the in-lock release does.
+fn run_finalize_tail(core: &WriteCore, shared: &PublisherShared, tail: FinalizeTail) {
+    let mut slots = 0usize;
+    for (sequence, version) in tail {
+        slots += finalize_slot(core, sequence);
+        core.write_timeline
+            .batch_event(version, WriteTimelineStage::CallerReplyQueued, None, None);
+    }
+    drain_warm(core, shared);
+    if let Err(error) = core.admission.return_slots(slots) {
+        core.begin_failure(&error);
+        core.finish_failure();
+    }
+}
+
+/// Drains the deferred read-cache warm queue outside the publication lock.
+/// The queue is bounded ([`WARM_QUEUE_CAP`]); entries that could not enter it
+/// were warmed inline, so nothing is lost. A warm failure fail-stops, as the
+/// inline warm's error does in [`finalize_published`].
+fn drain_warm(core: &WriteCore, shared: &PublisherShared) {
+    let entries = std::mem::take(&mut *shared.warm.lock());
+    let mut failed = None;
+    for entry in entries {
+        if let Err(error) = warm_published(core, entry) {
+            failed = Some(error);
+            break;
+        }
+    }
+    if let Some(error) = failed {
+        core.begin_failure(&error);
+        core.finish_failure();
+    }
 }
 
 impl WriteCore {
@@ -1995,7 +2298,26 @@ impl WriteCore {
         }
         match self.publisher.try_inline(self, owner, receipts) {
             Ok(offered) => offered,
-            Err(receipts) => self.publisher.offer(owner, receipts),
+            Err(receipts) => {
+                let offered = self.publisher.offer(owner, receipts);
+                // Flat combining: the hand-off is queued, so this writer may
+                // itself take the lock and publish the combined burst instead
+                // of waiting for the actor's next turn. Bounded by the config
+                // budget; zero keeps today's behaviour and never waits. A
+                // nonzero budget spins here for this writer's own
+                // publication. The spin occupies the owner worker, so a write
+                // that arrives during the spin can wait up to the budget for
+                // its next turn (its seal). Budget 0 is the non-waiting option.
+                if matches!(offered, Offered::Accepted)
+                    && self.config.publication_combine_budget_us > 0
+                {
+                    let budget = Duration::from_micros(self.config.publication_combine_budget_us);
+                    if self.publisher.try_combine(self, owner, budget) {
+                        return Offered::Accepted;
+                    }
+                }
+                offered
+            }
         }
     }
 

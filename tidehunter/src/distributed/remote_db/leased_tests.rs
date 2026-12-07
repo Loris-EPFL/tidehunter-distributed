@@ -1181,6 +1181,7 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
         target_inflight: Some(2),
         max_wait_us: 0,
         min_batches_per_frame: 2.0,
+        ..LeasedSealPolicy::default()
     };
     let (worker, failure) = worker_with_completion(
         &fixture,
