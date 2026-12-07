@@ -1707,3 +1707,80 @@ fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
     );
     assert_eq!(succeeded.errno, None, "a successful frame names no errno");
 }
+
+/// nvmet buffered namespaces can fail a partially cached read with `EIO`
+/// (see `READ_EIO_RETRIES`): one failed CQE is resubmitted and the read
+/// returns the stored bytes.
+#[test]
+fn read_eio_is_resubmitted_and_returns_the_data() {
+    let (_dir, mut io) = fixture();
+    let expected = write_pattern(&mut io, 0, 23);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.override_completion_result(7, -libc::EIO);
+    assert_eq!(
+        io.submit_reads(7, &[(0, 4096)], deadline).unwrap(),
+        LiveSubmitOutcome::Submitted
+    );
+    let done = completion(&mut io);
+    let Ok(LiveIoResult::Reads(records)) = done.result else {
+        panic!("a retried read must succeed: {:?}", done.result);
+    };
+    assert_eq!(records[0].as_ref(), &expected[..], "retried read bytes");
+    let stats = io.stats();
+    assert_eq!(
+        (
+            stats.read_eio_retries,
+            stats.read_eio_exhausted,
+            stats.errors
+        ),
+        (1, 0, 0),
+        "one retry, nothing exhausted, no terminal error"
+    );
+    assert_eq!(io.credit(), io.capacity(), "credit returns after the retry");
+}
+
+/// A read that keeps failing gives up after the bound with the existing error.
+#[test]
+fn persistent_read_eio_fails_after_the_bound() {
+    let (_dir, mut io) = fixture();
+    write_pattern(&mut io, 0, 29);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let allocated = io.allocated_bytes;
+    io.override_read_eio_exhausted(8);
+    io.submit_reads(8, &[(0, 4096)], deadline).unwrap();
+    let done = completion(&mut io);
+    let Err(LiveIoError::Io(error)) = done.result else {
+        panic!("an exhausted read must fail with EIO: {:?}", done.result);
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EIO), "error class");
+    let stats = io.stats();
+    assert_eq!(
+        (stats.read_eio_retries, stats.read_eio_exhausted),
+        (u64::from(READ_EIO_RETRIES), 1),
+        "every retry used, one exhausted read"
+    );
+    assert_eq!(io.credit(), io.capacity(), "credit returns after failure");
+    assert_eq!(
+        io.allocated_bytes, allocated,
+        "the read block returned to the pool"
+    );
+}
+
+/// Writes are never resubmitted: a write's outcome is unknown after a failed CQE.
+#[test]
+fn write_eio_is_not_resubmitted() {
+    let (_dir, mut io) = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.override_completion_result(9, -libc::EIO);
+    io.submit_write(9, 0, &[3; 4096], LiveWriteSync::None, deadline)
+        .unwrap();
+    assert!(matches!(
+        completion(&mut io).result,
+        Err(LiveIoError::UnknownWrite)
+    ));
+    assert_eq!(
+        (io.stats().read_eio_retries, io.stats().failed_write_ops),
+        (0, 1),
+        "the write failed once and was not retried"
+    );
+}

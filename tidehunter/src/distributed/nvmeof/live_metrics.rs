@@ -296,6 +296,10 @@ counter_fields!(
     grant_evictions,
     // Member bytes delivered as slices of the I/O block instead of a copy.
     copy_bytes_avoided,
+    /// Read CQEs that returned `EIO` and were resubmitted.
+    read_eio_retries,
+    /// Read operations that still returned `EIO` after every retry.
+    read_eio_exhausted,
     /// Complete batches carried by released leased frames (batches per frame).
     leased_frame_batches,
     /// io_uring submit system calls of the write queue (frames per submission).
@@ -819,6 +823,12 @@ impl LiveNvmeCounters {
     }
     pub fn record_copy_bytes_avoided(&self, bytes: u64) {
         self.copy_bytes_avoided.fetch_add(bytes, Ordering::Relaxed);
+    }
+    pub fn record_read_eio(&self, retries: u64, exhausted: u64) {
+        // Relaxed: event counts are evidence, not publication.
+        self.read_eio_retries.fetch_add(retries, Ordering::Relaxed);
+        self.read_eio_exhausted
+            .fetch_add(exhausted, Ordering::Relaxed);
     }
     pub fn record_timing(&self, stage: LiveTimingStage, nanoseconds: u64, samples: u64) {
         let (sum, count) = match stage {

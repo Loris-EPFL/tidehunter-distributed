@@ -810,6 +810,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Member bytes delivered as slices of the I/O block instead of a copy",
         ),
         (
+            "read_eio_retries_total",
+            c.read_eio_retries,
+            false,
+            "Read CQEs that returned EIO and were resubmitted",
+        ),
+        (
+            "read_eio_exhausted_total",
+            c.read_eio_exhausted,
+            false,
+            "Read operations that still returned EIO after every retry",
+        ),
+        (
             "leased_frame_batches_total",
             c.leased_frame_batches,
             false,

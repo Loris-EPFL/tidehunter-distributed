@@ -1117,6 +1117,8 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_worker_spin_hits",
     "leased_worker_spin_skips",
     "read_controller_resumes",
+    "read_eio_retries",
+    "read_eio_exhausted",
     "route_evidence_dropped",
     "fence_evidence_dropped",
     "lane_inflight_samples",

@@ -885,9 +885,9 @@ fn subsystem_timeout_cancel_and_decode_errors_do_not_quarantine() {
 fn subsystem_io_errors_quarantine_inline_and_lane_reads() {
     for inline in [false, true] {
         let mut lane = subsystem_lane();
-        lane.cache.grants[0]
-            .io
-            .override_next_completion_result(-libc::EIO);
+        // Both routes number this request with the next flight id.
+        let flight = lane.cache.next_flight;
+        lane.cache.grants[0].io.override_read_eio_exhausted(flight);
         let a = lane.a;
         if inline {
             assert!(
@@ -2020,7 +2020,7 @@ fn a_force_failed_inline_flight_keeps_its_id_until_the_cqe() {
     );
     lane.cache.grants[0]
         .io
-        .override_completion_result(first_id, -libc::EIO);
+        .override_read_eio_exhausted(first_id);
     // The first caller is the leader. Drive its ring until the failing CQE is
     // harvested, which force-completes the second flight.
     let bound = Instant::now() + PROGRESS_CAP;

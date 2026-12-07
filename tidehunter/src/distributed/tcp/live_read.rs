@@ -132,6 +132,8 @@ pub(super) fn record_read_io_stats(
         && after.completions == before.completions
         && after.enters == before.enters
         && after.copy_bytes_avoided == before.copy_bytes_avoided
+        && after.read_eio_retries == before.read_eio_retries
+        && after.read_eio_exhausted == before.read_eio_exhausted
     {
         return;
     }
@@ -150,6 +152,14 @@ pub(super) fn record_read_io_stats(
         after
             .copy_bytes_avoided
             .saturating_sub(before.copy_bytes_avoided),
+    );
+    counters.record_read_eio(
+        after
+            .read_eio_retries
+            .saturating_sub(before.read_eio_retries),
+        after
+            .read_eio_exhausted
+            .saturating_sub(before.read_eio_exhausted),
     );
     counters.record_read_enters(after.enters.saturating_sub(before.enters));
     let ns = |n: u128| n.min(u64::MAX as u128) as u64;
@@ -186,6 +196,7 @@ pub(super) fn record_read_io_delta(
         counters.record_read(delta.operations, delta.bytes);
     }
     counters.record_copy_bytes_avoided(delta.copy_bytes_avoided);
+    counters.record_read_eio(delta.read_eio_retries, delta.read_eio_exhausted);
     counters.record_read_enters(delta.enters);
     counters.record_timing(LiveTimingStage::Queue, delta.queue_ns, delta.submissions);
     counters.record_timing(LiveTimingStage::Submit, delta.submit_ns, delta.submissions);
