@@ -248,6 +248,7 @@ impl Fixture {
             leased_seal_mode: Default::default(),
             publication_combine_budget_us: 0,
             publication_defer_finalize: false,
+            parallel_publication: false,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
             read_lanes: Some(1),

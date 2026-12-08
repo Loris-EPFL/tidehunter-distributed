@@ -102,6 +102,7 @@ pub(super) fn coordinator_config(
         leased_seal_mode: Default::default(),
         publication_combine_budget_us: 0,
         publication_defer_finalize: false,
+        parallel_publication: false,
         read_cache_bytes: 64 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
         read_lanes: Some(2),
@@ -214,6 +215,15 @@ impl Fixture {
     /// a fixture opens in the default `native` mode. Call before `open`.
     pub(super) fn global_prefix(mut self) -> Self {
         self.config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
+        self
+    }
+
+    /// Opt one test into parallel publication: harvesters publish their own
+    /// frames on their threads and the actor is an off-path tracker. Call
+    /// before `open`. Absent, the fixture opens in the default single-writer
+    /// mode.
+    pub(super) fn parallel(mut self) -> Self {
+        self.config.parallel_publication = true;
         self
     }
 
