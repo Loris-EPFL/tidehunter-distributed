@@ -197,6 +197,7 @@ pub fn prepare_external_case(
         endpoints,
         tls: client_tls,
         timeout: Duration::from_secs(10),
+        admission_timeout: None,
         max_admitted_batches,
         max_pending_batches: 128,
         max_pending_bytes: 64 * 1024 * 1024,

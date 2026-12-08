@@ -142,3 +142,99 @@ fn a_single_host_open_runs_no_live_materialization() {
         "single-host writes leave the fragment unwritten, extents: {extents:?}"
     );
 }
+
+/// An owner file created in this run is prepared with fallocate only: a fresh
+/// directory has no stale bytes, and every read inside the file sees zeros. A
+/// crash after fallocate and during first use leaves a stream the recovery
+/// scan reads exactly — the written frames replay, the torn frame fails its
+/// CRC, and the unwritten tail reads as zeros, which the scan treats as "no
+/// valid frame here" (crc.rs: a zero length is unwritten space).
+#[cfg(all(feature = "experimental-distributed", target_os = "linux"))]
+#[test]
+fn a_fresh_owner_file_replays_exactly_the_written_frames_after_a_crash() {
+    const FRAG: u64 = 64 * 1024;
+    let dir = tempdir::TempDir::new("wal-fresh-owner-crash").expect("temp dir");
+    let layout = layout(FRAG);
+    // The owner open with the prewrite knob creates file 0 fallocated-only.
+    let wal = Wal::open_owner(dir.path(), layout.clone(), Metrics::new(), true)
+        .expect("open owner");
+    let file = current_file(&wal);
+    assert_eq!(
+        file.metadata().expect("metadata").len(),
+        layout.wal_file_size,
+        "fallocate extends the fresh file to its span"
+    );
+    assert_eq!(
+        wal.external_prewrite_stats().0,
+        0,
+        "a fresh owner file writes no zero-fill byte"
+    );
+    // The coordinator writes frames straight into the file (raw writes); a
+    // crash then interrupts the third frame: only its header lands, the body
+    // stays zero.
+    let frame1 = CrcFrame::new(&vec![0x11u8; 100]).as_ref().to_vec();
+    let frame2 = CrcFrame::new(&vec![0x22u8; 200]).as_ref().to_vec();
+    let frame3 = CrcFrame::new(&vec![0x33u8; 300]);
+    // The scanner advances each frame by align(payload + header). frame1.len()
+    // and frame2.len() already include the header, so the next frame starts at
+    // align(previous frame's total length).
+    let off2 = layout.align(frame1.len() as u64);
+    let off3 = off2 + layout.align(frame2.len() as u64);
+    file.write_all_at(&frame1, 0).expect("write frame 1");
+    file.write_all_at(&frame2, off2).expect("write frame 2");
+    file.write_all_at(&frame3.as_ref()[..CrcFrame::CRC_HEADER_LENGTH], off3)
+        .expect("torn frame header");
+    // "Crash": drop the stream without syncing; recovery reopens and re-reads.
+    drop(wal);
+    let reopened =
+        Wal::open_retained(dir.path(), layout.clone(), Metrics::new()).expect("reopen");
+    let mut scan = reopened.wal_iterator_for_scan(0).expect("recovery scan");
+    let (pos1, frame1_read) = scan.next().expect("frame 1 replays");
+    assert_eq!(
+        frame1_read.as_ref(),
+        &[0x11u8; 100],
+        "frame 1 payload replays"
+    );
+    let (pos2, frame2_read) = scan.next().expect("frame 2 replays");
+    assert_eq!(
+        frame2_read.as_ref(),
+        &[0x22u8; 200],
+        "frame 2 payload replays"
+    );
+    // The torn frame's zero body fails its CRC: the scan stops exactly here,
+    // so no byte past the written prefix is ever read as a frame.
+    let error = scan.next().expect_err("the torn frame is not a valid frame");
+    assert!(
+        matches!(error, WalError::Crc(CrcReadError::CrcMismatch)),
+        "the torn frame terminates the scan, not a success: {error:?}"
+    );
+    assert_eq!(pos1.payload_len(), 100, "frame 1 position names its payload");
+    assert_eq!(pos2.payload_len(), 200, "frame 2 position names its payload");
+}
+
+/// A crash after fallocate and before first use leaves only zeros: the
+/// recovery scan reads no frame at all.
+#[cfg(all(feature = "experimental-distributed", target_os = "linux"))]
+#[test]
+fn a_fresh_owner_file_with_no_writes_replays_nothing() {
+    const FRAG: u64 = 64 * 1024;
+    let dir = tempdir::TempDir::new("wal-fresh-owner-empty").expect("temp dir");
+    let layout = layout(FRAG);
+    let wal = Wal::open_owner(dir.path(), layout.clone(), Metrics::new(), true)
+        .expect("open owner");
+    assert_eq!(
+        wal.external_prewrite_stats().0,
+        0,
+        "the fallocate-only open writes no byte"
+    );
+    drop(wal);
+    let reopened = Wal::open_retained(dir.path(), layout, Metrics::new()).expect("reopen");
+    let mut scan = reopened.wal_iterator_for_scan(0).expect("scan");
+    let error = scan
+        .next()
+        .expect_err("an unwritten file replays no frame");
+    assert!(
+        matches!(error, WalError::Crc(CrcReadError::CrcMismatch)),
+        "the zero header is unwritten space, not a frame: {error:?}"
+    );
+}

@@ -372,6 +372,13 @@ pub struct RemoteDatabaseConfig {
     pub endpoints: Vec<RemoteEndpoint>,
     pub tls: TlsFiles,
     pub timeout: Duration,
+    /// Admission wait budget: how long a write may park waiting for admission
+    /// credit (the admission queue and the segment retry loop) before it fails.
+    /// Absent means `timeout`, so existing documents keep their behaviour; set
+    /// it longer than `timeout` to park callers behind a slow owner
+    /// (backpressure) instead of failing their outcome wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_timeout: Option<Duration>,
     /// Resident suffix identities and ordering slots, not a lifetime write limit.
     /// Completed identities leave the bounded retry window as newer batches publish.
     pub max_admitted_batches: usize,
@@ -706,6 +713,12 @@ impl RemoteDatabaseConfig {
         )
     }
 
+    /// The admission wait budget: [`Self::admission_timeout`] when configured,
+    /// else the outcome [`Self::timeout`].
+    pub fn effective_admission_timeout(&self) -> Duration {
+        self.admission_timeout.unwrap_or(self.timeout)
+    }
+
     fn validate_read_lane_pinning(&self, read_lanes: usize) -> Result<(), LocalDbError> {
         if self.pin_read_lanes && read_lanes > self.live_nvme.queue_geometry.io_queues as usize {
             return Err(LocalDbError::new(
@@ -983,6 +996,9 @@ impl RemoteDatabaseConfig {
                 .contains(&self.max_pending_read_bytes)
             || self.timeout.is_zero()
             || self.timeout > Duration::from_secs(120)
+            || self
+                .admission_timeout
+                .is_some_and(|timeout| timeout.is_zero() || timeout > Duration::from_secs(120))
         {
             return Err(LocalDbError::new(
                 "invalid static TCP authority configuration",
@@ -3584,6 +3600,8 @@ mod format_gate_tests;
 
 #[cfg(test)]
 mod frame_packing_tests;
+#[cfg(test)]
+mod admission_timeout_tests;
 #[cfg(test)]
 mod recovery_contract_tests;
 #[cfg(test)]

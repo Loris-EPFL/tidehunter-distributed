@@ -113,7 +113,6 @@ impl WriteCore {
     ) -> Result<BatchVersion, LocalDbError> {
         let inputs = [(operation, mutations)];
         let started = Instant::now();
-        let deadline = started + self.config.timeout;
         // Sampled leased put stages: the caller's admission (entry to the
         // window READY) and its wait for the owner append and publication. The
         // token is taken here, once, so exactly `limit` puts are timed and each
@@ -128,9 +127,15 @@ impl WriteCore {
         // aborted before publishing must behave as a fresh write, which is what
         // the original caller asked for either way.
         let mut reapplied = false;
+        // The outcome deadline starts when the frame is submitted (the READY
+        // handoff inside enqueue_window), not at call start: admission time
+        // cannot eat the outcome budget. A re-application re-enqueues and
+        // re-bases it.
+        let mut deadline;
         let result = loop {
             let queued =
                 self.enqueue_window(&inputs, true, sample, WindowKind::Point, staged.is_some())?;
+            deadline = Instant::now() + self.config.timeout;
             if let (Some(started), Some(counters)) = (admission_started.take(), staged) {
                 counters.record_timing(LiveTimingStage::LeasedPutAdmission, elapsed(started), 1);
             }
@@ -612,11 +617,13 @@ impl WriteCore {
         drop_cells: bool,
         sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
-        let deadline = Instant::now() + self.config.timeout;
         // The absolute deadline bounds repeated contention with another fresh
-        // range. No retry race can restart this segment: a receipt that appears
-        // between preflight and grant just turns that plan into a retry, which
-        // re-returns the published version without an owner byte.
+        // range and the admission credit wait, on the admission budget: a slow
+        // owner parks callers here (backpressure) instead of failing their
+        // outcome wait. No retry race can restart this segment: a receipt that
+        // appears between preflight and grant just turns that plan into a
+        // retry, which re-returns the published version without an owner byte.
+        let deadline = Instant::now() + self.config.effective_admission_timeout();
         loop {
             self.ensure_writable()?;
             if Instant::now() >= deadline {

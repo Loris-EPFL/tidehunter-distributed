@@ -98,6 +98,8 @@ pub(super) struct Admission {
     max_bytes: usize,
     partition_batches: usize,
     reference_bytes: usize,
+    /// How long a write may park waiting for admission credit. The configured
+    /// admission budget; absent config means the outcome timeout.
     timeout: Duration,
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
 }
@@ -201,7 +203,7 @@ impl Admission {
             max_bytes: database.config.max_pending_bytes,
             partition_batches: database.config.storage.max_batches_per_partition.min(1024),
             reference_bytes: database.config.storage.max_reference_metadata_bytes,
-            timeout: database.config.timeout,
+            timeout: database.config.effective_admission_timeout(),
             first_failure: Arc::clone(&database.first_failure),
         })
     }

@@ -615,7 +615,7 @@ pub(super) mod live_fencing {
     // FIEMAP is Linux only.
     #[cfg(target_os = "linux")]
     #[test]
-    fn default_owner_grants_prewritten_files_without_unwritten_extents() {
+    fn default_owner_grants_fallocated_files_and_materializes_the_sync_fragment() {
         let temp = tempdir::TempDir::new("default-owner-prewrite").unwrap();
         // An owner launch that omits the key gets the default.
         let mut value = serde_yaml::to_value(config(&temp.path().join("node"))).unwrap();
@@ -623,9 +623,18 @@ pub(super) mod live_fencing {
         let default = serde_yaml::from_value(value).unwrap();
         let (config, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, default);
         assert!(config.wal_prewrite);
-        let (file, bytes) = leased_wal_file(&node);
-        crate::wal::fiemap::assert_written_extents(&file, bytes);
-        assert!(node.wal_prewrite_stats().0 >= bytes);
+        // The fix: the default (knob-on) owner opens a fresh epoch fallocated,
+        // with no whole-file zero fill at open.
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a fresh epoch opens fallocated, no whole-file zero fill"
+        );
+        // The synchronous tier materializes the granted fragment before the
+        // lease exposes it. Later fragments may be filled by the background
+        // preparer, so the granted fragment is the only extent guaranteed here.
+        let (file, _bytes) = leased_wal_file(&node);
+        crate::wal::fiemap::assert_written_extents(&file, config.partition.fragment_bytes);
     }
 
     /// `wal_prewrite: false` moves the zero fill off the owner open, not out
@@ -674,25 +683,48 @@ pub(super) mod live_fencing {
         );
     }
 
+    /// Preparation diagnostics survive fencing: the synchronous tier
+    /// materializes a lease's fragment, and retiring the stream by fence keeps
+    /// that cost in the owner receipt. A fresh epoch itself allocates without
+    /// zero fill.
     #[test]
     fn prewrite_shutdown_diagnostics_include_fenced_streams() {
         let temp = tempdir::TempDir::new("prewrite-shutdown-diagnostics").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
-        assert_eq!(node.wal_prewrite_stats(), (0, 0, 0));
-        node.inventory.lock().config.wal_prewrite = true;
-        fence(&node, 2).unwrap();
-        let first = node.wal_prewrite_stats();
-        assert!(first.0 >= config.partition.wal_file_bytes);
-        assert!(first.1 > 0);
-        assert!(first.2 > 0);
+        let (config, node) = open_live(temp.path(), DurabilityTier::Synchronous);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a fresh epoch allocates without zero fill"
+        );
+        // The first lease materializes its fragment: the only prewrite work a
+        // fallocated fresh epoch pays.
+        let Response::LiveLeased(_) =
+            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected lease")
+        };
+        let leased = node.wal_prewrite_stats();
+        assert!(
+            leased.0 >= config.partition.fragment_bytes,
+            "the first lease materialized its fragment: {leased:?}"
+        );
         // Fencing drops the original log and recovers a new sealed handle.
         // Costs from that original handle must remain in the owner receipt.
+        fence(&node, 2).unwrap();
+        let after_fence = node.wal_prewrite_stats();
+        assert!(
+            after_fence.0 >= leased.0,
+            "the retired stream's fill survives the fence: {after_fence:?} >= {leased:?}"
+        );
+        assert!(after_fence.1 > 0, "the fragment fill timed its data barrier");
+        assert!(after_fence.2 >= 1, "the fragment fill completed once");
         fence(&node, 3).unwrap();
         node.finish_live_target_shutdown().unwrap();
         let final_stats = node.wal_prewrite_stats();
-        assert!(final_stats.0 >= first.0 + config.partition.wal_file_bytes);
-        assert!(final_stats.1 > first.1);
-        assert!(final_stats.2 > first.2);
+        assert!(
+            final_stats.0 >= after_fence.0,
+            "shutdown keeps the fenced totals: {final_stats:?} >= {after_fence:?}"
+        );
         assert_eq!(node.wal_prewrite_stats(), final_stats);
     }
 

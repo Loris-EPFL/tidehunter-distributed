@@ -390,7 +390,9 @@ impl WalMapper {
                 jh: None,
                 sender: Some(sender),
                 #[cfg(feature = "experimental-distributed")]
-                external_preparation: Arc::new(ExternalPreparation::new(false, false)),
+                // Message-loop fixtures never grant or fill: the dummy
+                // geometry only keeps the fragment-to-file division total.
+                external_preparation: Arc::new(ExternalPreparation::new(false, false, 1, 0)),
                 #[cfg(feature = "experimental-distributed")]
                 files: Arc::new(ArcSwap::from_pointee(WalFiles {
                     base_path: PathBuf::new(),

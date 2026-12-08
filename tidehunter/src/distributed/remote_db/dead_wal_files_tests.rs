@@ -236,6 +236,7 @@ impl Fixture {
             }],
             tls,
             timeout: Duration::from_secs(60),
+            admission_timeout: None,
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             max_pending_bytes: 32 * 1024 * KIB as usize,
