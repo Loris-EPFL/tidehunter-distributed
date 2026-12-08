@@ -202,6 +202,8 @@
         "owner_drain_stop_fence",
         "owner_drain_stop_limit",
         "owner_drains",
+        "owner_worker_parks",
+        "owner_worker_spin_hits",
         "publication_lag_ns",
         "publication_lag_samples",
         "publication_ns",
@@ -239,6 +241,7 @@
         "validation_samples",
         "wait_readable_ns",
         "wait_readable_samples",
+        "write_enters",
         "write_submit_calls"
     ],
     "peak": [

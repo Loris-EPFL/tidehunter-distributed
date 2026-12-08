@@ -41,6 +41,58 @@ fn leased_failure_stage(client: &mut Client, stage: &'static str) -> &'static st
     }
 }
 
+/// The outcome of the owner worker's bounded pre-park spin on the command
+/// channel.
+enum SpinWait {
+    /// A command arrived during the spin: a READY wake hint or a cold control.
+    Message(OrderedCommand),
+    /// The control channel disconnected during the spin.
+    Disconnected,
+    /// The spin budget expired with no command; the caller falls back to its
+    /// blocking receive.
+    Expired,
+}
+
+/// A bounded pre-park spin on the control channel, mirroring the publication
+/// actor's `wait_control` spin. A READY wake hint or a cold control that lands
+/// inside the owner-worker spin budget (10 us, `publisher_actor.rs`) is taken
+/// without paying the park-to-wake latency. This holds no client mutex: the
+/// worker drops it before parking, so other threads run while this spins. The
+/// clock is read once per spin chunk. Records a spin hit or a park fallback
+/// into the live counters when present. On budget expiry it returns
+/// [`SpinWait::Expired`] and the caller falls back to its blocking receive
+/// unchanged.
+fn spin_for_command(
+    receiver: &super::owner_sender::OwnerReceiver,
+    counters: Option<&crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
+) -> SpinWait {
+    let started = Instant::now();
+    let mut spins = 0u32;
+    loop {
+        match receiver.try_recv() {
+            Ok(ordered) => {
+                if let Some(counters) = counters {
+                    counters.record_owner_worker_spin_hit();
+                }
+                return SpinWait::Message(ordered);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return SpinWait::Disconnected,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if spins == super::publisher_actor::OWNER_WORKER_SPIN_CHUNK {
+            if started.elapsed() >= super::publisher_actor::OWNER_WORKER_SPIN_BUDGET {
+                if let Some(counters) = counters {
+                    counters.record_owner_worker_park();
+                }
+                return SpinWait::Expired;
+            }
+            spins = 0;
+        }
+        spins += 1;
+        std::hint::spin_loop();
+    }
+}
+
 impl ClientWorker {
     #[allow(
         clippy::too_many_arguments,
@@ -760,6 +812,7 @@ impl ClientWorker {
                             if !worker_queue.park() && !queue_credit_blocked {
                                 continue;
                             }
+                            let counters = client.live_counters().cloned();
                             drop(client);
                             if controls.len() == queue_capacity {
                                 // Receive no more controls while local metadata
@@ -778,11 +831,24 @@ impl ClientWorker {
                                 worker_queue.unpark();
                                 continue;
                             }
-                            match receiver.recv_timeout(Duration::from_millis(1)) {
-                                Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
-                                Ok(ordered) => controls.push_back(ordered),
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                            match spin_for_command(&receiver, counters.as_deref()) {
+                                SpinWait::Message(ordered) => {
+                                    if !matches!(ordered.command, Command::QueueReady) {
+                                        controls.push_back(ordered);
+                                    }
+                                }
+                                SpinWait::Disconnected => disconnected = true,
+                                SpinWait::Expired => {
+                                    match receiver.recv_timeout(Duration::from_millis(1)) {
+                                        Ok(ordered)
+                                            if matches!(ordered.command, Command::QueueReady) => {}
+                                        Ok(ordered) => controls.push_back(ordered),
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                            disconnected = true
+                                        }
+                                    }
+                                }
                             }
                             worker_queue.unpark();
                             continue;
@@ -798,14 +864,24 @@ impl ClientWorker {
                         if !worker_queue.park() {
                             continue;
                         }
+                        let counters = client.live_counters().cloned();
                         drop(client);
                         if controls.len() == queue_capacity {
                             receiver.park_full();
                         } else {
-                            match receiver.recv() {
-                                Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
-                                Ok(ordered) => controls.push_back(ordered),
-                                Err(_) => disconnected = true,
+                            match spin_for_command(&receiver, counters.as_deref()) {
+                                SpinWait::Message(ordered) => {
+                                    if !matches!(ordered.command, Command::QueueReady) {
+                                        controls.push_back(ordered);
+                                    }
+                                }
+                                SpinWait::Disconnected => disconnected = true,
+                                SpinWait::Expired => match receiver.recv() {
+                                    Ok(ordered)
+                                        if matches!(ordered.command, Command::QueueReady) => {}
+                                    Ok(ordered) => controls.push_back(ordered),
+                                    Err(_) => disconnected = true,
+                                },
                             }
                         }
                         worker_queue.unpark();
@@ -1204,3 +1280,6 @@ impl ClientWorker {
 
 #[cfg(test)]
 mod seal_policy_tests;
+
+#[cfg(test)]
+mod spin_tests;

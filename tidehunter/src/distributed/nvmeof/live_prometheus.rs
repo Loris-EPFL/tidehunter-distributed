@@ -308,6 +308,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Pre-park spins that found nothing and fell back to the blocking control receive",
         ),
         (
+            "owner_worker_spin_hits_total",
+            c.owner_worker_spin_hits,
+            false,
+            "Commands the owner worker took during its pre-park spin on the command channel",
+        ),
+        (
+            "owner_worker_parks_total",
+            c.owner_worker_parks,
+            false,
+            "Pre-park spins on the command channel that found nothing and fell back to the blocking receive",
+        ),
+        (
             "inline_installs_total",
             c.inline_installs,
             false,
@@ -832,6 +844,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.write_submit_calls,
             false,
             "Write-queue io_uring enter calls that consumed an SQE",
+        ),
+        (
+            "write_enters_total",
+            c.write_enters,
+            false,
+            "Write-queue io_uring enter calls: submit, wait, or a polled reap with nothing queued",
         ),
         (
             "read_enters_total",

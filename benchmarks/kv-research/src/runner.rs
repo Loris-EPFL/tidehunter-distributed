@@ -1138,6 +1138,9 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "read_enters",
     "leased_frame_batches",
     "write_submit_calls",
+    // Write-queue io_uring enter calls (submit, wait, or polled reap); the
+    // counterpart of `read_enters`, showing whether writes fuse submit+wait.
+    "write_enters",
     "owner_drains",
     "owner_drain_batches",
     "owner_drain_stop_empty",
@@ -1250,6 +1253,11 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     // and inbox drains, and the reason each attempt fell back to the actor.
     "actor_spin_hits",
     "actor_parks",
+    // Owner-worker command-channel pre-park spin (READY hand-off): a command
+    // caught by spinning, and a spin that found nothing. Distinct from the
+    // leased CQE-wait spin counters.
+    "owner_worker_spin_hits",
+    "owner_worker_parks",
     "inline_installs",
     "inline_drained_messages",
     "inline_fallback_queue_nonempty",

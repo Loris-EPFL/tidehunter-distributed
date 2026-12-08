@@ -304,6 +304,10 @@ counter_fields!(
     leased_frame_batches,
     /// io_uring submit system calls of the write queue (frames per submission).
     write_submit_calls,
+    /// io_uring enter calls of the write queue: submit, wait, or a polled reap
+    /// with nothing queued. Mirrors `read_enters`; enters per completed write
+    /// shows whether the write path fuses its submit and wait into one enter.
+    write_enters,
     /// io_uring enter calls on the read path: submit, wait, or a polled reap
     /// with nothing queued. The inline read merges its submit and its wait into
     /// one enter, so enters per completed read falls from two to one.
@@ -362,6 +366,13 @@ counter_fields!(
     /// Pre-park spins that found nothing and fell back to the blocking control
     /// receive.
     actor_parks,
+    /// Commands the owner worker took during its pre-park spin on the command
+    /// channel (a READY wake hint or a cold control). Distinct from
+    /// `leased_worker_spin_hits`, which counts the CQE-wait spin.
+    owner_worker_spin_hits,
+    /// Pre-park spins on the command channel that found nothing and fell back
+    /// to the blocking receive.
+    owner_worker_parks,
     /// Frames the owner worker published inline instead of handing them to
     /// the actor.
     inline_installs,
@@ -587,6 +598,10 @@ impl LiveNvmeCounters {
     pub(crate) fn record_write_submit_calls(&self, calls: u64) {
         // Relaxed: syscall evidence, not SQE ownership publication.
         self.write_submit_calls.fetch_add(calls, Ordering::Relaxed);
+    }
+    pub(crate) fn record_write_enters(&self, enters: u64) {
+        // Relaxed: syscall evidence, not SQE ownership publication.
+        self.write_enters.fetch_add(enters, Ordering::Relaxed);
     }
     pub(crate) fn record_read_enters(&self, enters: u64) {
         // Relaxed: syscall evidence, not SQE ownership publication.
@@ -941,6 +956,20 @@ impl LiveNvmeCounters {
     pub(crate) fn record_actor_park(&self) {
         // Relaxed: evidence only.
         self.actor_parks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One command the owner worker took during its pre-park spin on the
+    /// command channel.
+    pub(crate) fn record_owner_worker_spin_hit(&self) {
+        // Relaxed: evidence only.
+        self.owner_worker_spin_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One pre-park spin on the command channel that found nothing and fell
+    /// back to the blocking receive.
+    pub(crate) fn record_owner_worker_park(&self) {
+        // Relaxed: evidence only.
+        self.owner_worker_parks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// One frame published by the inline fast path instead of the actor.

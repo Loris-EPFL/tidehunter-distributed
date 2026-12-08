@@ -77,6 +77,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Sync-overhead fix (d2c19c4): packing and owner-drain counters. All are monotonic event
     # counts (fetch_add in live_metrics.rs), so they are measurement deltas, not gauges.
     "leased_frame_batches", "write_submit_calls", "owner_drains", "owner_drain_batches",
+    "write_enters",
     "owner_drain_stop_empty", "owner_drain_stop_allocated", "owner_drain_stop_fence",
     "owner_drain_stop_limit", "owner_drain_stop_credit", "leased_submit_ready_left",
     "leased_submit_ready_left_batches", "leased_submit_ready_left_full",
@@ -90,6 +91,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # the readable wait. All are monotonic sums or counts in live_metrics.rs.
     "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
     "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
+    "owner_worker_spin_hits", "owner_worker_parks",
     "inline_installs", "inline_drained_messages", "inline_fallback_queue_nonempty",
     "inline_fallback_actor_draining", "inline_fallback_lock_busy",
     "inline_fallback_not_frontier", "floor_wait_ns", "floor_wait_samples",

@@ -245,6 +245,17 @@ impl OwnerReceiver {
         }
         result
     }
+
+    /// Non-blocking take for the worker's pre-park spin. Mirrors `recv`: a
+    /// successful take frees a control slot and notifies capacity waiters. An
+    /// empty channel returns `Empty` without notifying.
+    pub fn try_recv(&self) -> Result<OrderedCommand, mpsc::TryRecvError> {
+        let result = self.receiver.try_recv();
+        if result.is_ok() {
+            self.notify_capacity();
+        }
+        result
+    }
 }
 
 impl Drop for OwnerReceiver {

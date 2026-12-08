@@ -109,6 +109,19 @@ const PUBLICATION_ACTOR_SPIN_BUDGET: Duration = Duration::from_micros(20);
 /// the park-to-wake latency the spin is there to avoid.
 const PUBLICATION_ACTOR_SPIN_CHUNK: u32 = 64;
 
+/// Owner-worker pre-park spin budget on the command channel. Mirrors
+/// [`PUBLICATION_ACTOR_SPIN_BUDGET`]: a READY wake hint or a cold control that
+/// lands inside this window is cheaper to take by spinning than to pay the
+/// park-to-wake latency. At c1 (64 B native, ~39 us engine-internal) the
+/// inter-write gap is ~10-20 us, so a 10 us spin catches most hand-offs. Under
+/// load the queue stays non-empty, the worker rarely reaches a park, and the
+/// spin almost never fires.
+pub(super) const OWNER_WORKER_SPIN_BUDGET: Duration = Duration::from_micros(10);
+/// Spin iterations between two clock reads of [`OWNER_WORKER_SPIN_BUDGET`],
+/// mirroring [`PUBLICATION_ACTOR_SPIN_CHUNK`]: each iteration calls
+/// `mpsc::try_recv` through [`OwnerReceiver::try_recv`].
+pub(super) const OWNER_WORKER_SPIN_CHUNK: u32 = 64;
+
 /// One harvested frame's receipts. Moved, never copied: `DurableBatch` is a
 /// descriptor set (member address and digest), not the value bytes.
 pub(in crate::distributed::remote_db) struct ReceiptMsg {
