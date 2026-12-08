@@ -528,6 +528,8 @@ fn a_force_unlinked_live_file_cannot_pass_the_logical_state_check() {
         files.len() >= 3,
         "the fixture must seal several files: {files:?}"
     );
+    // Native visibility returns before the watermark advances.
+    db.write_core().wait_settled().unwrap();
     assert_eq!(
         logical_state(&db),
         model(INITIAL_WRITES),
@@ -602,6 +604,8 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         assert_eq!(db.epoch, generation, "no authority restart");
         // A checkpoint adopts the newest writes before reading them back.
         retire(&db).unwrap();
+        // Native visibility returns before the watermark advances.
+        db.write_core().wait_settled().unwrap();
         let state = logical_state(&db);
         assert_eq!(state, model(written), "{tier:?}");
         // Crash equivalence with the no-GC control after the same writes.
@@ -614,6 +618,8 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         // The reopened authority keeps serving after the retirement.
         churn(&db, written, ROUND_WRITES);
         retire(&db).unwrap();
+        // Native visibility returns before the watermark advances.
+        db.write_core().wait_settled().unwrap();
         assert_eq!(logical_state(&db), model(written + ROUND_WRITES));
         db.shutdown().unwrap();
     }
@@ -1500,6 +1506,8 @@ fn writes_roll_into_a_later_file_while_a_retirement_is_parked_before_unlink() {
         }
         assert!(parked, "{tier:?}: no retirement reached the pause");
         retire(&db).unwrap();
+        // Native visibility returns before the watermark advances.
+        db.write_core().wait_settled().unwrap();
         assert_eq!(logical_state(&db), model(written), "{tier:?}");
         db.shutdown().unwrap();
     }
