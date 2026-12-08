@@ -1409,6 +1409,9 @@ impl Drop for ConcurrentRemoteDatabase {
 mod tests;
 
 #[cfg(test)]
+mod get_many_geometry_tests;
+
+#[cfg(test)]
 mod trace_tests;
 
 /// Where one relocation copy landed: the member frame address and the CRC-32 of
