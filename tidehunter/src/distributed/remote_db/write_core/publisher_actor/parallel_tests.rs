@@ -313,7 +313,13 @@ fn parallel_abort_crossing_advances_the_prefix() {
     // The cursor crosses the abort: the prefix advances past it.
     let mut state = core.publisher.shared.state.lock();
     let mut credits = 0usize;
-    advance_cursor(&core, &mut state, &mut credits).expect("the cursor crosses");
+    advance_cursor(
+        &core,
+        &mut state,
+        &mut credits,
+        &core.publisher.shared.cursor_backlog,
+    )
+    .expect("the cursor crosses");
     assert_eq!(
         state.published_next,
         sequence + 1,
@@ -418,4 +424,50 @@ fn parallel_global_prefix_ack_waits_the_floor() {
     let core = Arc::clone(&db.core);
     core.wait_settled().expect("the database settles");
     db.shutdown().expect("the database shuts down");
+}
+
+/// The gating wake (design condition iii): with the backlog wakes suppressed
+/// the tracker sleeps and the capacity-8 ring fills; the write path's
+/// ring-occupancy pre-wake still forces tracker passes, so all twelve writes
+/// acknowledge and the database settles. Without the pre-wake the ninth
+/// write would block on the admission slot budget forever — the tracker
+/// never wakes, the cursor never crosses, and no slot credit returns.
+#[test]
+fn parallel_gating_wake_prevents_slot_reuse_deadlock() {
+    let fixture = Fixture::new_with_capacity(8).parallel();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.test_hooks.lock().suppress_backlog_wakes = true;
+    let operations: Vec<[u8; 16]> = (0..12usize)
+        .map(|seed| fixture.operation((seed % 2) as u32, (seed + 1) as u64))
+        .collect();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let writer = Arc::clone(&core);
+    std::thread::spawn(move || {
+        let mut outcome: Result<(), String> = Ok(());
+        for (seed, operation) in operations.iter().enumerate() {
+            if let Err(error) =
+                writer.write(*operation, vec![put((50 + seed) as u32, (seed + 1) as u8)], None)
+            {
+                outcome = Err(error.message().to_owned());
+                break;
+            }
+        }
+        let _ = sender.send(outcome);
+    });
+    let result = receiver.recv_timeout(WAIT).expect(
+        "the writes acknowledge: without the gating wake the ninth write blocks forever on the admission budget",
+    );
+    assert!(result.is_ok(), "the writes failed: {result:?}");
+    core.wait_settled()
+        .expect("the database settles after the gated writes");
+    for seed in 0..12usize {
+        assert_eq!(
+            value(&mut db, (50 + seed) as u32),
+            Some(vec![(seed + 1) as u8; 32]),
+            "key {} reads back its value",
+            50 + seed
+        );
+    }
+    db.shutdown().expect("the shutdown drains");
 }

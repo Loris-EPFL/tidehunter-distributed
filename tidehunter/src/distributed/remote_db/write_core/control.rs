@@ -386,11 +386,41 @@ impl WriteCore {
             return self.shutdown_result();
         };
         let started = Instant::now();
-        let mut result = self.admission.wait_until(
-            Instant::now() + self.config.timeout,
-            || self.sequencer.reuse_next() == next,
-            || self.ensure_healthy(),
-        );
+        let deadline = Instant::now() + self.config.timeout;
+        let mut result;
+        if self.config.parallel_publication {
+            // Parallel publication: retirement advances only on tracker
+            // passes (the cursor crossings finalize the slots), and those
+            // wakes are batched behind the cursor backlog. This drain is a
+            // cold consumer of the cursor: wake the tracker and re-check in
+            // short slices, so in-flight publications keep draining and a
+            // single wake can never strand the wait. `healthy` is
+            // pre-checked, so an Err from the wait is always the deadline.
+            // Every break below assigns `result` first, so it is initialized
+            // on every path that reaches the post-loop use.
+            loop {
+                if let Err(error) = self.ensure_healthy() {
+                    result = Err(error);
+                    break;
+                }
+                self.publisher.wake();
+                let now = Instant::now();
+                result = self.admission.wait_until(
+                    deadline.min(now + std::time::Duration::from_millis(50)),
+                    || self.sequencer.reuse_next() == next,
+                    || Ok(()),
+                );
+                if result.is_ok() || Instant::now() >= deadline {
+                    break;
+                }
+            }
+        } else {
+            result = self.admission.wait_until(
+                deadline,
+                || self.sequencer.reuse_next() == next,
+                || self.ensure_healthy(),
+            );
+        }
         self.stats
             .shutdown_drain_ns
             .store(elapsed(started), Ordering::Relaxed);
