@@ -152,11 +152,7 @@ fn aborted_floor_slot_is_crossed_and_its_dependent_publishes() {
         core.publication_settled(1)
     });
     assert_eq!(core.sequencer.resolution(1), Some(Resolution::Durable));
-    assert_eq!(
-        core.with_publisher(|state| state.dependents.get(&0).cloned())
-            .unwrap(),
-        Some(vec![1u64])
-    );
+    assert_eq!(core.dependents_of(0), Some(vec![1u64]));
     // Sequence 2 is independent and publishes beyond the unresolved floor. Its
     // writer is acknowledged only once the published prefix covers it (Ok means
     // readable), so the call parks in the prefix wait until the aborted head
@@ -1389,11 +1385,7 @@ fn fan_in_dependent_publishes_once_within_three_slot_window() {
     assert_eq!(core.sequencer.resolution(0), Some(Resolution::Ready));
     assert_eq!(core.sequencer.resolution(1), Some(Resolution::Durable));
     assert_eq!(core.sequencer.resolution(2), Some(Resolution::Durable));
-    assert_eq!(
-        core.with_publisher(|state| state.dependents.get(&0).cloned())
-            .unwrap(),
-        Some(vec![1u64, 2])
-    );
+    assert_eq!(core.dependents_of(0), Some(vec![1u64, 2]));
 
     drop(held);
     db.drain().unwrap();
