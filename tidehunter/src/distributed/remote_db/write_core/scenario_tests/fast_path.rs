@@ -6,6 +6,7 @@
 //! write timeline's recorded instants, never from elapsed-time bounds.
 
 use super::*;
+use crate::distributed::remote_db::pipeline_tests::test_parallel_publication;
 use crate::distributed::write_timeline::{WriteTimelineExport, WriteTimelineStage};
 
 /// A fixture whose leased writer admits one frame at a time, so the next
@@ -58,6 +59,10 @@ fn event_ns(
 /// only because this thread published after submitting.
 #[test]
 fn the_next_frame_is_submitted_before_the_harvested_receipts_publish() {
+    // Single-writer publication timeline observation: parallel publication records no run_publication timeline stages; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = single_flight_fixture();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -274,6 +279,10 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
 /// publication pass returns, so a covered caller can trust it.
 #[test]
 fn the_published_floor_mirror_never_regresses() {
+    // Single-writer synchronous floor guarantee: the parallel floor advances on tracker passes, so an ack does not imply floor coverage yet; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);

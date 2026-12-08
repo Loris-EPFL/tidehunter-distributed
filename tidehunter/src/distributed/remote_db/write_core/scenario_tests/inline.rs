@@ -8,9 +8,14 @@
 //! inserted sequences.
 
 use super::*;
+use crate::distributed::remote_db::pipeline_tests::test_parallel_publication;
 
 #[test]
 fn a_single_caller_installs_its_outcome_inline_and_the_actor_finds_no_work() {
+    // Single-writer inline fast-path mechanism: parallel publication bypasses inline install and the actor inbox; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -70,6 +75,10 @@ fn a_single_caller_installs_its_outcome_inline_and_the_actor_finds_no_work() {
 /// publishes them in version order, not arrival order.
 #[test]
 fn queued_receipts_publish_through_the_actor_in_version_order() {
+    // Single-writer inline fast-path mechanism: parallel publication bypasses inline install and the actor inbox; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -133,6 +142,10 @@ fn queued_receipts_publish_through_the_actor_in_version_order() {
 /// publication order stays the version order.
 #[test]
 fn an_inline_install_never_overtakes_a_queued_receipt() {
+    // Single-writer inline fast-path mechanism: parallel publication bypasses inline install and the actor inbox; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -199,6 +212,10 @@ fn an_inline_install_never_overtakes_a_queued_receipt() {
 /// unknown outcome for its own version, and later callers fail.
 #[test]
 fn an_inline_failure_is_the_actor_fail_stop() {
+    // Single-writer inline fast-path mechanism: parallel publication bypasses inline install and the actor inbox; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -255,6 +272,10 @@ fn an_inline_failure_is_the_actor_fail_stop() {
 /// last, and publishes its frame inline.
 #[test]
 fn a_receipt_enqueued_before_the_inline_lock_is_drained_by_the_inline_pass() {
+    // Single-writer inline fast-path mechanism: parallel publication bypasses inline install and the actor inbox; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     use crate::distributed::remote_db::write_core::publisher_actor::Offered;
     let fixture = Fixture::new();
     let db = fixture.open();
@@ -341,6 +362,10 @@ fn every_receipt_room_full(core: &WriteCore) -> bool {
 /// duplicates a receipt, and the floor crosses every batch.
 #[test]
 fn seeded_concurrent_frames_publish_each_sequence_exactly_once() {
+    // Single-writer inline fast-path mechanism: parallel publication bypasses inline install and the actor inbox; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(54);
