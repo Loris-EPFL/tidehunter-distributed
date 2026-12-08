@@ -6,6 +6,7 @@
 //! a named failure.
 
 use super::*;
+use crate::distributed::remote_db::pipeline_tests::test_parallel_publication;
 use crate::distributed::remote_db::write_core::publisher_actor::Offered;
 
 /// Waits until the sample that `take_snapshot` would store covers every stream.
@@ -22,6 +23,10 @@ fn the_watermark_is_a_published_prefix_never_a_resolved_set() {
     // The watermark itself is mode independent; the live read below stops at
     // it only under the global-prefix contract, so this pins that mode. The
     // native live cut is covered in `visibility.rs`.
+    // Single-writer publication counter observation: shared.published() is populated only by the single-writer pass; the hole/prefix contract is covered by the dedicated parallel tests; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
@@ -125,6 +130,10 @@ fn a_covered_caller_takes_no_lock_on_the_publish_path() {
 /// the actor resumes.
 #[test]
 fn a_full_actor_inbox_backpressures_the_worker_before_the_hand_off() {
+    // Single-writer actor-inbox backpressure mechanism: parallel publication performs no inbox hand-off; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         // One frame in flight, so each harvested frame hands over its messages
         // before the next one is sealed and the inbox fills at a known count.
