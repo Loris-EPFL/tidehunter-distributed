@@ -3028,6 +3028,12 @@ fn tracker_pass(
         }
         for _pass in 0..3 {
             advance_cursor(core, state, &mut credits, &shared.cursor_backlog)?;
+            // Publishing the range does not cross it: the cursor must advance
+            // past the range on one more pass to release the deferred suffix,
+            // and the worklist can be empty when the range has no dependents.
+            // Force that pass so a suffix cannot strand behind the armed range
+            // with no wake source left.
+            let mut range_published = false;
             match shared.range.sequence() {
                 // The range published: release it and requeue its suffix.
                 Some(range) if state.published_next > range => {
@@ -3043,10 +3049,11 @@ fn tracker_pass(
                 {
                     core.publisher
                         .publish_sequence(core, range, &mut work, &mut partitions, true)?;
+                    range_published = true;
                 }
                 _ => {}
             }
-            if work.is_empty() {
+            if work.is_empty() && !range_published {
                 break;
             }
             core.publisher.drain_work(core, &mut work, &mut partitions)?;
