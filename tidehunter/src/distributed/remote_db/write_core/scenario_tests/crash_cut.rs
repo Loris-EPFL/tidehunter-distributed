@@ -208,6 +208,8 @@ fn an_allocated_but_unpublished_batch_stays_in_the_recorded_replay_window() {
     // Counter-control: publication makes the same two reads answer the new values.
     assert_eq!(value(&mut db, 2), Some(vec![22; 32]));
     assert_eq!(value(&mut db, 3), Some(vec![33; 32]));
+    // Native visibility lets the write return before the publication watermark advances.
+    core.wait_settled().unwrap();
     // The replay start recorded while the batch was unpublished lies at or
     // below the member frames the index now names: a store taken then would
     // have replayed them. (Negative control: the end of the frame, which is
