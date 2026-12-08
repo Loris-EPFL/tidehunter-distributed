@@ -2953,6 +2953,16 @@ fn advance_cursor(
     backlog: &AtomicUsize,
 ) -> Result<(), LocalDbError> {
     for _ in 0..core.sequencer.capacity() {
+        // Fail-stop freeze: once a failure has begun the tracker stops
+        // crossing here, so the floor, the durable cut and the checkpoint
+        // freeze at the failure point exactly as the single-writer actor's
+        // failed publication call returns before advancing the floor; a
+        // sequence published inside a failing call is not installed into the
+        // floor. Checked before every crossing so a failure observed
+        // mid-pass halts the next one.
+        if core.concurrent_failure.load(Ordering::Acquire) {
+            break;
+        }
         let sequence = state.published_next;
         match core.sequencer.resolution(sequence) {
             Some(Resolution::Published) => {
