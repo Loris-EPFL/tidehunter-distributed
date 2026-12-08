@@ -408,7 +408,6 @@ impl WriteCore {
         let admission = concurrent::Admission::for_open(&open);
         let hash = RandomState::new();
         let in_flight = InFlight::new(parallelism, hash.clone());
-        let receipts = open.publisher.recent.probe();
         // The actor re-stores this on every advance; a reopen starts from the
         // recovered frontier (an empty epoch 0 before any publication).
         let published_next = open.publisher.published_next;
@@ -438,13 +437,16 @@ impl WriteCore {
         let publisher_state = open.publisher;
         let publisher = PublisherHandle::new(
             open.clients.len(),
-            open.config.timeout,
+            &open.config,
             publication_counters.clone(),
             Arc::clone(&floor),
             Arc::clone(&range),
             &open.partition_indexes,
             publisher_state,
         );
+        // The retry window's probe index: parallel publication probes the
+        // window moved into the publisher, default mode the one in the state.
+        let receipts = publisher.receipt_probe();
         let core = Arc::new(Self {
             config: open.config,
             shape: open.shape,
@@ -902,7 +904,17 @@ impl WriteCore {
             }
             if matches!(
                 resolution,
-                Resolution::Allocated | Resolution::Ready | Resolution::Durable
+                Resolution::Allocated
+                | Resolution::Ready
+                | Resolution::Durable
+                // Parallel publication: a generation that won the claim but
+                // whose harvester then failed must be sweepable, so it cannot
+                // stay Inserting and block the tracker cursor and slot reuse.
+                // A live mid-insert harvester races this CAS; the winner and
+                // the outcome `is_none` guard decide, and both paths end
+                // unknown. The record below is a no-op once the first failure
+                // is already set.
+                | Resolution::Inserting
             ) && let Err(error) =
                 self.sequencer
                     .transition(sequence, resolution, Resolution::Unknown)
@@ -1036,6 +1048,9 @@ impl WriteCore {
 
     /// Canonical encoded length of a READY or DURABLE generation whose
     /// publication payload has not yet been consumed by the publisher.
+    /// Parallel publication consumes `publication` at the claim and carries
+    /// the length in the slot's `pending` extent until the tracker's
+    /// crossing consumes it, so both holders answer here.
     pub(in crate::distributed::remote_db) fn pending_encoded_len(
         &self,
         sequence: u64,
@@ -1047,23 +1062,43 @@ impl WriteCore {
         data.publication
             .as_ref()
             .map(|publication| publication.batch.encoded().len())
+            .or_else(|| data.pending.as_ref().map(|pending| pending.encoded_len))
     }
 
     /// True once the owner worker has fully processed this generation under
     /// writer→publisher: PUBLISHED or ABORTED, or DURABLE and parked behind an
     /// unresolved predecessor. The actor answers one control request, which is
-    /// ordered after the view install of the pass it reports.
+    /// ordered after the view install of the pass it reports. Parallel
+    /// publication parks dependents on their predecessor's slot, so the
+    /// parked check reads those lists instead (each predecessor guard is a
+    /// leaf lock, taken one at a time).
     pub(in crate::distributed::remote_db) fn publication_settled(&self, sequence: u64) -> bool {
-        self.sequencer.resolved(sequence)
-            || (self.sequencer.resolution(sequence) == Some(Resolution::Durable)
-                && self
-                    .with_publisher(move |state| {
-                        state
-                            .dependents
-                            .values()
-                            .any(|dependents| dependents.contains(&sequence))
-                    })
-                    .unwrap_or(false))
+        if self.sequencer.resolved(sequence) {
+            return true;
+        }
+        if self.sequencer.resolution(sequence) != Some(Resolution::Durable) {
+            return false;
+        }
+        if self.config.parallel_publication {
+            let predecessors = self.sequencer.slot(sequence).data.lock().predecessors.to_vec();
+            return predecessors.iter().any(|&predecessor| {
+                !self.sequencer.resolved(predecessor)
+                    && self
+                        .sequencer
+                        .slot(predecessor)
+                        .data
+                        .lock()
+                        .dependents
+                        .contains(&sequence)
+            });
+        }
+        self.with_publisher(move |state| {
+            state
+                .dependents
+                .values()
+                .any(|dependents| dependents.contains(&sequence))
+        })
+        .unwrap_or(false)
     }
 
     /// Wait until every allocated generation has returned its slot and every

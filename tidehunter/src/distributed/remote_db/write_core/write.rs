@@ -1163,7 +1163,16 @@ impl WriteCore {
                 return Ok(None);
             }
             match self.sequencer.resolution(entry.seq) {
-                Some(Resolution::Ready | Resolution::Durable | Resolution::Published) => {
+                Some(
+                    Resolution::Ready
+                    | Resolution::Durable
+                    | Resolution::Published
+                    // Parallel publication: a claimed generation being inserted
+                    // already carries its digest, so a retry compares against
+                    // it exactly as for a published one. Never reached in
+                    // default mode, which never claims.
+                    | Resolution::Inserting,
+                ) => {
                     return Ok(data.digest);
                 }
                 Some(Resolution::Aborted) => return Ok(None),

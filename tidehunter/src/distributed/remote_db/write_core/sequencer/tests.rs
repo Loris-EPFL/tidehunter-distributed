@@ -314,3 +314,74 @@ fn empty_slot_is_not_an_allocated_zero_generation() {
     assert_eq!(sequencer.reuse_next(), 1);
     assert_eq!(*credits.available.lock(), 1);
 }
+
+#[test]
+fn claim_has_one_winner_and_a_loser_does_nothing() {
+    let sequencer = Sequencer::new(2);
+    let id = BatchId {
+        database: [1; 16],
+        operation: [2; 16],
+    };
+    let seq = sequencer.allocate(id);
+    assert_eq!(seq, 0, "the first allocation is sequence 0");
+    sequencer
+        .transition(seq, Resolution::Allocated, Resolution::Ready)
+        .unwrap();
+    sequencer
+        .transition(seq, Resolution::Ready, Resolution::Durable)
+        .unwrap();
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Durable),
+        "the generation is durable before the claim"
+    );
+    // (4) The first claim wins: Durable -> Inserting.
+    assert!(
+        sequencer.claim(seq).unwrap(),
+        "the first claim of a durable generation must win"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Inserting),
+        "a won claim leaves the generation Inserting"
+    );
+    // A second claim loses quietly: the generation is Inserting, not Durable.
+    assert!(
+        !sequencer.claim(seq).unwrap(),
+        "a second claim must lose, not error, so a double-pushed dependent does nothing"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Inserting),
+        "a lost claim must not change the resolution"
+    );
+    // The winner publishes: Inserting -> Published.
+    sequencer
+        .transition(seq, Resolution::Inserting, Resolution::Published)
+        .unwrap();
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Published),
+        "the winner releases Inserting to Published"
+    );
+}
+
+#[test]
+fn claim_loses_quietly_on_a_non_durable_generation() {
+    let sequencer = Sequencer::new(2);
+    let id = BatchId {
+        database: [3; 16],
+        operation: [4; 16],
+    };
+    let seq = sequencer.allocate(id);
+    // Allocated, not Durable: the claim loses and changes nothing.
+    assert!(
+        !sequencer.claim(seq).unwrap(),
+        "claim on a non-durable generation must lose, not error"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Allocated),
+        "a lost claim must not change an allocated generation"
+    );
+}

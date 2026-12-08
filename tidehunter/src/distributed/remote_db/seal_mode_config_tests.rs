@@ -38,11 +38,13 @@ fn absent_seal_and_publication_keys_mean_today_and_are_not_serialized() {
     assert_eq!(config.leased_seal_mode, LeasedSealMode::Adaptive);
     assert_eq!(config.publication_combine_budget_us, 0);
     assert!(!config.publication_defer_finalize);
+    assert!(!config.parallel_publication);
     let yaml = serde_yaml::to_string(&config).expect("serialize a default config");
     for key in [
         "leased_seal_mode:",
         "publication_combine_budget_us:",
         "publication_defer_finalize:",
+        "parallel_publication:",
     ] {
         assert!(
             !yaml.lines().any(|line| line.starts_with(key)),
@@ -54,6 +56,7 @@ fn absent_seal_and_publication_keys_mean_today_and_are_not_serialized() {
         "leased_seal_mode",
         "publication_combine_budget_us",
         "publication_defer_finalize",
+        "parallel_publication",
     ] {
         value
             .as_mapping_mut()
@@ -64,6 +67,7 @@ fn absent_seal_and_publication_keys_mean_today_and_are_not_serialized() {
     assert_eq!(parsed.leased_seal_mode, LeasedSealMode::Adaptive);
     assert_eq!(parsed.publication_combine_budget_us, 0);
     assert!(!parsed.publication_defer_finalize);
+    assert!(!parsed.parallel_publication);
 }
 
 #[test]
@@ -82,10 +86,15 @@ fn the_work_conserving_mode_and_publication_knobs_round_trip_by_name() {
         "publication_defer_finalize".into(),
         serde_yaml::Value::from(true),
     );
+    mapping.insert(
+        "parallel_publication".into(),
+        serde_yaml::Value::from(true),
+    );
     let parsed: RemoteDatabaseConfig = serde_yaml::from_value(value).expect("the values parse");
     assert_eq!(parsed.leased_seal_mode, LeasedSealMode::WorkConserving);
     assert_eq!(parsed.publication_combine_budget_us, 20);
     assert!(parsed.publication_defer_finalize);
+    assert!(parsed.parallel_publication);
     let yaml = serde_yaml::to_string(&parsed).expect("serialize the selected knobs");
     assert!(
         yaml.contains("leased_seal_mode: work_conserving"),
@@ -100,6 +109,10 @@ fn the_work_conserving_mode_and_publication_knobs_round_trip_by_name() {
         "a selected finalize mode must name itself:\n{yaml}"
     );
     assert!(
+        yaml.contains("parallel_publication: true"),
+        "a selected parallel mode must name itself:\n{yaml}"
+    );
+    assert!(
         serde_yaml::from_str::<RemoteDatabaseConfig>(&yaml.replace(
             "leased_seal_mode: work_conserving",
             "leased_seal_mode: hold"
@@ -107,4 +120,13 @@ fn the_work_conserving_mode_and_publication_knobs_round_trip_by_name() {
         .is_err(),
         "an unknown mode value must fail at parse"
     );
+}
+
+#[test]
+fn parallel_publication_validates_with_the_tracker_landed() {
+    let mut config = document();
+    config.parallel_publication = true;
+    config
+        .validate()
+        .expect("the off-path tracker is implemented; the flag must validate");
 }
