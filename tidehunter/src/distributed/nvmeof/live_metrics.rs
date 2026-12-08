@@ -440,7 +440,18 @@ counter_fields!(
     native_insert_park_samples,
     /// Native visibility: acknowledged writes that skipped the published-floor
     /// wait (the slot outcome is the acknowledgement).
-    native_ack_waits_avoided;
+    native_ack_waits_avoided,
+    /// Parallel publication: bounded claim CAS losses — a harvester found
+    /// the generation already claimed or resolved and did nothing.
+    parallel_claim_contentions,
+    /// One harvested frame's `publish_one` wall time (sum and sample count;
+    /// the ratio is the mean per-frame publication cost on the harvester).
+    parallel_publish_one_ns,
+    parallel_publish_one_samples,
+    /// One tracker pass's lag: the sequencer window above the cursor at the
+    /// pass (sum and sample count; the cursor trails the harvester by this).
+    parallel_tracker_lag,
+    parallel_tracker_lag_samples;
     max:
     // Peak over each producer's lifetime; aggregation keeps the largest peak.
     max_leased_in_flight,
@@ -448,6 +459,9 @@ counter_fields!(
     max_leased_flush_covered_frames,
     lane_inflight_request_max,
     lane_inflight_op_max,
+    // Deepest per-slot dependent mailbox observed at a gate registration
+    // (parallel publication), peak.
+    max_parallel_dependents,
 );
 
 /// A zero event count is a real count. A timing with zero samples is unavailable,
@@ -917,6 +931,35 @@ impl LiveNvmeCounters {
         // Relaxed: evidence only.
         self.publication_lag_ns.fetch_add(lag_ns, Ordering::Relaxed);
         self.publication_lag_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One parallel-publication bounded claim the CAS lost: another
+    /// publisher already claimed or resolved the generation.
+    pub(crate) fn record_claim_contention(&self) {
+        // Relaxed: evidence only, nothing orders against it.
+        self.parallel_claim_contentions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One harvested frame's `publish_one` wall time.
+    pub(crate) fn record_publish_one(&self, elapsed_ns: u64) {
+        // Relaxed: evidence only.
+        self.parallel_publish_one_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.parallel_publish_one_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One tracker pass's lag: the sequencer window above the cursor.
+    pub(crate) fn record_tracker_lag(&self, lag: u64) {
+        // Relaxed: evidence only.
+        self.parallel_tracker_lag.fetch_add(lag, Ordering::Relaxed);
+        self.parallel_tracker_lag_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One dependent-mailbox depth: the per-slot dependent list a gate
+    /// registration grew (gauge peak; a delta is the largest depth in the
+    /// window, not a sum).
+    pub(crate) fn record_dependent_mailbox(&self, depth: u64) {
+        // Relaxed: a gauge peak, not an event sum.
+        self.max_parallel_dependents.fetch_max(depth, Ordering::Relaxed);
     }
 
     /// The per-owner receipt backlog at a hand-off: a gauge peak.

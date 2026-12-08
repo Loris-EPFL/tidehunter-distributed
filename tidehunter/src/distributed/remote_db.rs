@@ -448,6 +448,17 @@ pub struct RemoteDatabaseConfig {
     /// critical section.
     #[serde(default, skip_serializing_if = "is_false")]
     pub publication_defer_finalize: bool,
+    /// Parallel publication: the thread that harvests a frame publishes its
+    /// own batches (bounded claim CAS on the sequencer slot), and the
+    /// publication actor becomes an off-path tracker that scans resolved slot
+    /// states and advances the global prefix, floor, cut and retry window.
+    /// This removes the single publication lock from the write acknowledgement
+    /// path. False (the default, and absent) keeps today's single-writer
+    /// publication: the actor and the inline fast path run the one pass under
+    /// the one lock. Fixed at open; independent of the durability tier and
+    /// the read-visibility contract, and compatible with `global_prefix`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parallel_publication: bool,
     /// Derivative verified-record cache. Zero disables it; never authoritative.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
