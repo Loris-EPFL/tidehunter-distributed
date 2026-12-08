@@ -2038,8 +2038,15 @@ fn large_groups_bypass_small_tail_window_but_respect_admission_cap() {
 
 #[test]
 fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
+    // The `visible_prefix` checks below read the published floor (the checkpoint
+    // cut via `pin_checkpoint`) and require it to cover every batch after
+    // `complete_owner`. That is a `global_prefix`-mode property: in `native` mode
+    // an acknowledgement does not wait for the floor, and a parallel tracker
+    // advances the floor in batches, so floor coverage at ack is not guaranteed.
+    // Owner coalescing itself is mode-independent.
     let fixture =
-        Fixture::new_with_shape_and_group(128, KeyShape::new_single(4, 1, KeyType::uniform(1)), 4);
+        Fixture::new_with_shape_and_group(128, KeyShape::new_single(4, 1, KeyType::uniform(1)), 4)
+            .global_prefix();
     let mut db = fixture.open();
     let connection = Arc::clone(&db.core.clients[0].client);
     let held = connection.lock();
