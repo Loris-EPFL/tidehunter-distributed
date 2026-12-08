@@ -49,7 +49,9 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
     // A transport read that finished before the failure: the owner read is
     // submitted for the member the index names, with the cache emptied so
     // the bytes come from the owner, and waited until its flight is ready.
-    let cut = core.table.current();
+    // Live cut, not the published floor: a parallel tracker advances the floor
+    // in batches, so it can lag an acknowledged write that is already inserted.
+    let cut = core.table.live_cut();
     let position = core
         .table
         .get(KeySpace(0), &key, cut)

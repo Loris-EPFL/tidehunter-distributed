@@ -322,8 +322,11 @@ struct BatchAddress {
 /// The owner address of the batch that holds member 0 of `sequence`.
 fn address(db: &Db, keyspace: KeySpace, sequence: u64) -> BatchAddress {
     let table = db.remote_for_test().hybrid_table();
+    // Live cut, not the published floor: a parallel tracker advances the floor
+    // in batches, so the floor can lag an acknowledged write whose member is
+    // already inserted; `live_cut` sees every inserted member in both modes.
     let member = table
-        .get(keyspace, &key(sequence, 0), table.current())
+        .get(keyspace, &key(sequence, 0), table.live_cut())
         .unwrap()
         .expect("the written batch is indexed");
     assert_eq!(member.operation_index, 0, "member 0 was requested");
