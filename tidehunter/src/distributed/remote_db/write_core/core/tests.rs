@@ -1,5 +1,5 @@
 use super::*;
-use crate::distributed::remote_db::pipeline_tests::Fixture;
+use crate::distributed::remote_db::pipeline_tests::{Fixture, test_parallel_publication};
 
 /// Observable-progress guard. No test waits on a clock premise: the condition
 /// is a counter or flag another thread sets, and this bound only turns a hang
@@ -343,6 +343,11 @@ fn sparse_view_excludes_exactly_unpublished_and_floor_passes_resolved() {
 fn publication_actor_evidence_is_recorded_on_the_publishing_pass() {
     use crate::distributed::codec::Mutation;
     use crate::key_shape::KeySpace;
+    // Single-writer actor-pass evidence: record_actor_busy counts only
+    // PassRunner::Actor turns; parallel harvesters run PassRunner::Worker.
+    if test_parallel_publication() {
+        return;
+    }
 
     // The floor-wait evidence exists only in `global_prefix` visibility: the
     // native acknowledgement skips the floor and records
