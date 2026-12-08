@@ -134,6 +134,10 @@ fn the_pressure_gauge_fires_at_75_percent_of_the_bound_and_not_below() {
     // The publisher's position table is filled by the first publication.
     db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
         .expect("write");
+    // The position table is filled by the tracker's crossings, which parallel
+    // publication runs after the acknowledgement: settle so the first batch is
+    // crossed before the closure below reads the table.
+    db.core.wait_settled().unwrap();
     let soft = MAX_REGION_STREAMS * super::stream_positions::SOFT_PRESSURE_PERCENT / 100;
     let mut generation = 1_000_000u64;
     let mut grow_to = |target: usize| {
