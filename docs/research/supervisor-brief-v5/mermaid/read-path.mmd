@@ -1,0 +1,18 @@
+flowchart LR
+  A["Caller<br/>Get key"] --> B["Coordinator<br/>Value Cache"]
+  B -->|"Hit"| HIT["Return Cached Value<br/>(no network hop)"]
+  B -->|"Miss"| C["Large-Table Index &amp; Lane<br/>Resolve 48 B position,<br/>coalesce reads &amp; pin"]
+  C -->|"One NVMe-oF read"| D["Storage Owner<br/>Fetch exact value bytes"]
+  C -.->|"File retired"| RET["Re-resolve Once<br/>(or report eviction)"]
+  D --> E["Verify CRC-32<br/>Decode &amp; cache"]
+  E -->|"Valid"| OK["Return Value"]
+  E -.->|"Mismatch"| ERR["Integrity Error"]
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef ok fill:#eaf4ee,stroke:#4f7d60,color:#183322
+  classDef err fill:#f9ecec,stroke:#a35b5b,color:#3d1a1a
+  class A,B,C,E,RET co
+  class D own
+  class HIT,OK ok
+  class ERR err

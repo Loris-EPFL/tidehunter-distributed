@@ -1,0 +1,1644 @@
+    Checking tidehunter v0.1.0 (/home/hybr1d/th/src/fi14/tidehunter)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 19.30s
+== rc=0 : fi14 clippy -p tidehunter --all-targets --features experimental-distributed,test-utils -- -D warnings
+   Compiling tidehunter v0.1.0 (/home/hybr1d/th/src/fi14/tidehunter)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.02s
+     Running unittests src/lib.rs (/home/hybr1d/th/target/fi14/debug/deps/tidehunter-4fbae3ce74d695f2)
+
+running 508 tests
+test distributed::tcp::connection_tests::the_blocking_stage_carries_the_absolute_deadline ... ok
+test distributed::tcp::connection_tests::a_setup_at_its_deadline_returns_timed_out_before_connecting ... ok
+test distributed::tcp::connection_tests::the_control_cap_bounds_the_status_handshake ... ok
+test distributed::tcp::connection_tests::a_replacement_at_the_read_deadline_is_a_typed_timeout ... ok
+test distributed::tcp::control::tests::a_live_pin_release_takes_no_owner_flush_barrier ... ok
+test distributed::tcp::connection_tests::a_parked_exchange_refuses_the_replacement_until_it_clears ... ok
+test distributed::tcp::control::tests::a_live_pin_release_does_not_wait_for_active_stream_work ... ok
+test distributed::tcp::control::tests::durability_cannot_change_after_the_first_stream_frontier ... ok
+test distributed::tcp::control::preparation_tests::preparation_triggers_coalesce_when_the_worker_is_busy ... ok
+test distributed::tcp::connection_tests::a_stalled_tls_handshake_ends_at_the_replacement_deadline ... ok
+test distributed::tcp::connection_tests::a_read_control_after_a_forced_failure_runs_on_the_new_session ... ok
+test distributed::tcp::control::tests::live_fencing::final_target_shutdown_drains_preparers_after_a_join_error ... ok
+test distributed::tcp::control::tests::live_fencing::fence_time_preparation_skips_a_terminal_or_poison_pending_owner ... ok
+test distributed::tcp::control::tests::live_fencing::default_owner_grants_prewritten_files_without_unwritten_extents ... ok
+test distributed::tcp::control::tests::live_fencing::explicit_false_owner_materializes_the_granted_fragment ... ok
+test distributed::tcp::control::tests::live_fencing::final_target_shutdown_joins_a_preparer_parked_on_the_lifecycle_gate ... ok
+test distributed::tcp::control::tests::live_fencing::foreground_work_proceeds_while_a_target_export_is_paused ... ok
+test distributed::tcp::control::tests::lifetime_export_tests::seal_keeps_writable_bindings_read_only ... ok
+test distributed::tcp::control::tests::live_fencing::native_tier_grants_the_fragment_unwritten ... ok
+test distributed::tcp::control::tests::live_fencing::leased_concurrent_requests_grant_one_extent_and_keep_its_writer_valid ... ok
+test distributed::tcp::control::tests::live_fencing::leased_pregrant_persistence_does_not_hold_inventory_ownership ... ok
+test distributed::tcp::control::tests::live_fencing::live_fence_keeps_the_external_handle_guard_after_joining_the_syncer ... ok
+test distributed::tcp::control::tests::live_fencing::leased_native_adoptions_defer_explicit_sync_until_extent_close ... ok
+test distributed::tcp::control::tests::live_fencing::leased_reply_freezes_policy_after_a_prelease_tier_change ... ok
+test distributed::tcp::control::tests::live_fencing::open_live_exports_are_permanent_and_idempotent ... ok
+test distributed::tcp::control::tests::protocol_rejects_the_previous_version ... ok
+test distributed::tcp::control::tests::live_fencing::preparer_export_failure_poison_fences ... ok
+test distributed::tcp::control::tests::live_fencing::permanent_export_survives_read_pin_release_and_idle_reaping ... ok
+test distributed::tcp::control::tests::live_resolution_rejects_foreign_address_and_stale_authority ... ok
+test distributed::tcp::control::tests::live_fencing::permanent_owner_resolves_active_record_resolution ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::a_stale_seal_leaves_the_newer_epoch_lease_alone ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::a_stopped_watchdog_returns_at_once ... ok
+test distributed::tcp::control::tests::lifetime_export_tests::sealed_member_resolution_reuses_the_binding_without_an_export ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::granted_duration_is_clamped ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::lapsed_cell_refuses_writes_and_renewals ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::second_holder_is_granted_after_the_owner_margin ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::second_holder_is_refused_while_the_lease_is_valid ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::stale_authority_epoch_is_refused ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::stop_between_the_check_and_the_park_still_wakes_the_watchdog ... ok
+test distributed::tcp::deadline_io::tests::prepare_never_arms_a_zero_socket_timeout ... ok
+test distributed::tcp::control::tests::live_fencing::prepared_namespace_is_not_advertised_as_a_granted_file ... ok
+test distributed::tcp::control::tests::live_fencing::leased_lost_reply_recovery_fences_an_unreported_written_prefix ... ok
+test distributed::tcp::control::tests::live_fencing::prepared_permanent_export_is_reused_and_identity_checked ... ok
+test distributed::tcp::control::tests::active_commands_retain_both_queue_bounds ... ok
+test distributed::tcp::control::tests::live_fencing::leased_fence_recovers_only_after_revocation_and_never_regrants_old_generation ... ok
+test distributed::tcp::control::tests::unknown_live_pin_release_is_not_acknowledged ... ok
+test distributed::tcp::durable_progress::tests::barrier_wake_waits_for_the_served_round_not_the_report ... ok
+test distributed::tcp::control::tests::live_fencing::leased_control_publishes_writable_binding_and_never_waits_for_adoption_sync ... ok
+test distributed::tcp::control::forced_pause_tests::prepared_grants_and_rollover_complete_while_maintenance_holds_the_gate ... ok
+test distributed::tcp::control::tests::release_live_epoch_pin_takes_no_owner_wide_flush_barrier ... ok
+test distributed::tcp::durable_progress::tests::every_owner_open_is_a_new_incarnation ... ok
+test distributed::tcp::control::tests::live_fencing::live_exports_are_served_while_an_adoption_is_parked ... ok
+test distributed::tcp::durable_progress::tests::idle_owner_reports_at_once_without_fixing_its_tier ... ok
+test distributed::tcp::durable_progress::tests::failed_sync_is_unclean_until_the_owner_restarts ... ok
+test distributed::tcp::coordinator_lease::coordinator_lease_tests::an_expired_lease_refuses_the_closing_skip_frame ... ok
+test distributed::tcp::control::tests::live_fencing::history_pages_reuse_retained_readonly_exports ... ok
+test distributed::tcp::host::tests::catalogue_slots_and_pool_bounds ... ok
+test distributed::tcp::control::tests::live_fencing::recoverable_live_fence_releases_used_wal_after_an_incomplete_leased_frame ... ok
+test distributed::tcp::control::tests::lifetime_export_tests::owner_restart_creates_one_readonly_export_on_the_first_resolve ... ok
+test distributed::tcp::host::tests::effective_identities_are_scoped_deterministic_and_bounded ... ok
+test distributed::tcp::control::tests::retirement_controls_require_current_authority_and_an_older_sealed_stream ... ok
+test distributed::tcp::control::tests::live_fencing::prewrite_shutdown_diagnostics_include_fenced_streams ... ok
+test distributed::tcp::durable_progress::tests::parked_nudge_on_an_ended_syncer_answers_with_the_stopped_class ... ok
+test distributed::tcp::host::tests::drop_before_provision_blocks_a_delayed_provision ... ok
+test distributed::tcp::durable_progress::tests::nudge_reports_the_captured_tail_only_after_its_sync ... ok
+test distributed::tcp::durable_progress::tests::parked_nudge_releases_the_control_slot_during_its_barrier ... ok
+test distributed::tcp::durable_progress::tests::hub_answers_polls_beyond_its_waiter_bound_at_once ... ok
+test distributed::tcp::durable_progress::tests::queued_barrier_failure_answers_the_parked_poll ... ok
+test distributed::tcp::control::retired_syncer_tests::retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence ... ok
+test distributed::tcp::host::tests::tombstones_are_append_only_and_checked ... ok
+test distributed::tcp::host::tests::lifecycle_queue_full_is_would_block ... ok
+test distributed::tcp::control::tests::live_fencing::preparer_retirement_joins_while_the_lifecycle_gate_is_held ... ok
+test distributed::tcp::durable_progress::tests::leased_owner_reports_the_adopted_and_synced_prefix ... ok
+test distributed::tcp::durable_progress::tests::failed_sync_never_advances_the_synced_tail ... ok
+test distributed::tcp::control::tests::max_reads_and_live_resolution_bound_are_unchanged ... ok
+test distributed::tcp::control::tests::live_fencing::prepared_never_granted_exports_survive_fence_and_seal ... ok
+test distributed::tcp::host::tests::first_provision_creates_target_only_after_inventory_is_durable ... ok
+test distributed::tcp::durable_progress::tests::status_and_fence_report_the_owner_durability_tier ... ok
+test distributed::tcp::durable_progress::tests::parked_poll_wakes_on_a_sync_and_a_fence_answers_parked_polls ... ok
+test distributed::tcp::control::tests::reply_follows_admission_release_on_every_completion_path ... ok
+test distributed::tcp::durable_progress::tests::stale_authority_and_unknown_epoch_fail_and_a_sealed_stream_reports_its_seal ... ok
+test distributed::tcp::inventory::generations::tests::previous_owner_inventory_format_is_rejected_without_rewrite ... ok
+test distributed::tcp::inventory::generations::tests::generation_with_accepted_data_is_blocked ... ok
+test distributed::tcp::control::tests::position_root_does_not_replace_read_barriers ... ok
+test distributed::tcp::control::tests::live_fencing::higher_live_fence_joins_only_the_old_syncer_and_keeps_noop_fences_safe ... ok
+test distributed::tcp::inventory::generations::tests::trim_blocks_file_below_sealed_end ... ok
+test distributed::tcp::host::tests::owner_events_are_separate_at_provision_restart_drop_and_shutdown ... ok
+test distributed::tcp::inventory::generations::tests::trim_blocks_missing_seal_with_wal_files ... ok
+test distributed::tcp::host::tests::queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_water ... ok
+test distributed::tcp::control::tests::native_tier_controls_flush_the_appended_frontier_first ... ok
+test distributed::tcp::inventory::generations::tests::detached_generation_is_unavailable_to_new_reader_snapshots ... ok
+test distributed::tcp::control::tests::live_fencing::queued_live_fence_waits_for_unlocked_adoption_then_rejects_old_authority ... ok
+test distributed::tcp::host::tests::provision_is_idempotent_bounded_and_a_drop_frees_the_slot ... ok
+test distributed::tcp::inventory::tests::empty_sealed_export_registry_is_ignored ... ok
+test distributed::tcp::inventory::generations::tests::trim_never_activated_generation_with_preallocated_files ... ok
+test distributed::tcp::inventory::generations::tests::trim_blocks_recovered_gap ... ok
+test distributed::tcp::live_client::commit::commit_tests::a_commit_record_round_trips_through_its_encoding ... ok
+test distributed::tcp::live_client::commit::commit_tests::a_contiguous_record_is_never_a_witness_cut ... ok
+test distributed::tcp::inventory::generations::tests::unregistered_generation_directory_without_intent_is_corruption ... ok
+test distributed::tcp::live_client::commit::commit_tests::a_lower_record_for_an_epoch_is_refused ... ok
+test distributed::tcp::live_client::commit::commit_tests::a_corrupt_record_is_ignored_and_the_prefix_never_regresses ... ok
+test distributed::tcp::live_client::commit::commit_tests::an_interrupted_compaction_leaves_the_previous_ledger ... ok
+test distributed::tcp::host::tests::ready_owner_refuses_missing_inventory_or_target_marker ... ok
+test distributed::tcp::live_client::commit::commit_tests::compaction_keeps_one_record_per_epoch_and_recovery_agrees ... ok
+test distributed::tcp::live_client::commit::commit_tests::a_torn_tail_is_ignored_and_the_next_append_is_read_back ... ok
+test distributed::tcp::live_client::commit::commit_tests::epochs_do_not_share_a_committed_prefix ... ok
+test distributed::tcp::inventory::generations::tests::trim_retired_generation_with_unwritten_lookahead ... ok
+test distributed::tcp::inventory::tests::spdk_live_target_marker_fails_open_before_mutation ... ok
+test distributed::tcp::inventory::generations::tests::empty_generation_trim_is_durable_idempotent_and_never_refenced ... ok
+test distributed::tcp::live_client::leased_lanes::tests::a_resumed_submission_seals_the_same_blocks_twice ... ok
+test distributed::tcp::live_client::leased_lanes::tests::an_unsealed_assembly_does_not_poison_the_next_frame ... ok
+test distributed::tcp::live_client::leased_lanes::tests::a_full_lane_queue_copies_inline_and_stays_bounded ... ok
+test distributed::tcp::inventory::generations::tests::trim_discards_valid_frame_after_bad_checksum_in_same_fragment ... ok
+test distributed::tcp::inventory::generations::tests::trim_refuses_an_outstanding_generation_snapshot ... ok
+test distributed::tcp::live_client::leased_lanes::tests::leased_copy_seal_cost ... ignored, explicit in-process copy measurement; run with --release --nocapture
+test distributed::tcp::live_client::leased_lanes::tests::lane_staging_follows_the_frame_byte_threshold ... ok
+test distributed::tcp::live_client::leased_lanes::tests::shutdown_joins_the_lanes_and_the_next_frame_copies_inline ... ok
+test distributed::tcp::live_client::commit::commit_tests::the_highest_valid_record_wins_regardless_of_append_order ... ok
+test distributed::tcp::live_client::leased_lanes::tests::lane_sealed_exact_frames_match_the_inline_encoder ... ok
+test distributed::tcp::live_client::commit::commit_tests::retaining_from_an_epoch_forgets_older_epochs ... ok
+test distributed::tcp::live_client::commit::commit_tests::reopening_compacts_the_growth_of_a_previous_run ... ok
+test distributed::tcp::live_client::leased_lanes::tests::lane_encoded_frames_are_byte_identical_to_the_inline_encoder ... ok
+test distributed::tcp::inventory::generations::tests::trim_recovers_after_abandoned_zero_end_seal ... ok
+test distributed::tcp::inventory::tests::on_demand_and_per_file_live_target_markers_fail_open_before_mutation ... ok
+test distributed::tcp::inventory::tests::surviving_log_retains_node_root_lock ... ok
+test distributed::tcp::inventory::tests::pre_refactor_per_owner_live_target_marker_fails_open_before_mutation ... ok
+test distributed::tcp::inventory::tests::benchmark_eviction_includes_sealed_source_epochs ... ok
+test distributed::tcp::inventory::tests::sealed_export_admission_fails_open_before_mutation ... ok
+test distributed::tcp::inventory::tests::interrupted_preparing_epoch_is_retained_and_never_activated ... ok
+test distributed::tcp::control::tests::live_fencing::a_serving_retirement_waits_for_an_in_flight_live_export ... ok
+test distributed::tcp::inventory::generations::trim_scheduling_tests::gated_deletion_retires_sealed_files_and_the_marker_above_the_present_set ... ok
+test distributed::tcp::control::tests::live_fencing::trim_finishes_retired_tombstones_after_owner_restart ... ok
+test distributed::tcp::control::tests::live_fencing::a_slow_stream_request_names_its_head_of_line_blocker ... ok
+test distributed::tcp::live_client::leased_tests::configured_client_installs_its_partition_identity ... ok
+test distributed::tcp::live_client::leased_tests::an_unsealed_frame_reserves_no_wal_position_and_writes_no_byte ... ok
+test distributed::tcp::inventory::generations::trim_scheduling_tests::grant_completes_between_two_file_steps_of_an_online_trim ... ok
+test distributed::tcp::live_client::leased_rollover_tests::per_owner_rebind_route_names_the_opened_member ... ok
+test distributed::tcp::live_client::leased_tests::adoption_queued_behind_an_in_flight_round_records_its_wait ... ok
+test distributed::tcp::live_client::leased_tests::control_timeline_captures_leased_requests_and_owner_position_phases ... ok
+test distributed::tcp::live_client::leased_tests::group_flush_captures_only_the_completed_prefix_and_drain_covers_later_writes ... ok
+test distributed::tcp::live_client::leased_tests::group_flush_polled_writes_use_fua_with_queued_work ... ok
+test distributed::tcp::live_client::leased_tests::group_flush_lone_frame_uses_fua_without_namespace_flush ... ok
+test distributed::tcp::inventory::generations::tests::inventory_pages_are_sorted_bounded_and_frozen_at_one_revision ... ok
+test distributed::tcp::live_client::leased_rollover_tests::leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding ... ok
+test distributed::tcp::live_client::leased_tests::group_flush_sequence_stays_monotone_across_queue_rebind ... ok
+test distributed::tcp::live_client::leased_tests::group_flush_window_of_one_uses_fua_with_queued_work ... ok
+test distributed::tcp::live_client::leased_tests::lease_ahead_off_keeps_the_combined_close_and_lease ... ok
+test distributed::tcp::live_client::leased_tests::lease_ahead_close_releases_unused_preleased_extent ... ok
+test distributed::tcp::durable_progress::tests::nudge_whose_barrier_outlives_its_cap_replies_with_the_current_report ... ok
+test distributed::tcp::live_client::leased_tests::lease_ahead_switch_waits_when_prelease_is_late ... ok
+test distributed::tcp::live_client::leased_tests::lease_ahead_switch_sends_no_synchronous_owner_request ... ok
+test distributed::tcp::live_client::leased_rollover_tests::leased_receipts_use_new_epoch_generation_after_clean_close_and_fence ... ok
+test distributed::tcp::live_client::leased_tests::leased_checks_epoch_before_write ... ok
+test distributed::tcp::live_client::leased_tests::leased_async_adoption_accepts_self_adopted_later_prefix ... ok
+test distributed::tcp::live_client::leased_tests::leased_duplicate_group_is_rejected_before_lease_or_submission ... ok
+test distributed::tcp::live_client::leased_tests::leased_async_timing_counts_only_validated_completion ... ok
+test distributed::tcp::live_client::leased_tests::group_flush_failure_and_timeout_poison_all_unreleased_flights ... ok
+test distributed::tcp::live_client::leased_tests::leased_bad_digest_poison_prevents_later_write_or_control ... ok
+test distributed::tcp::live_client::leased_tests::leased_eventfd_registration_failure_keeps_bounded_io_wait ... ok
+test distributed::tcp::control::tests::live_fencing::retained_history_stays_readonly_and_lifecycle_revocation_allows_retirement ... ok
+test distributed::tcp::live_client::leased_tests::leased_client_drop_publishes_late_terminal_counts_without_latency ... ok
+test distributed::tcp::live_client::leased_tests::leased_control_flushes_the_prefix_before_a_checkpoint_proof_starts ... ok
+test distributed::tcp::live_client::leased_tests::leased_control_close_flushes_the_prefix_without_waiting_for_a_coalesced_request ... ok
+test distributed::tcp::live_client::leased_tests::group_flush_defaults_use_fua_for_small_frames_and_flush_large_frames ... ok
+test distributed::tcp::live_client::leased_tests::leased_failed_rollover_adoption_does_not_sample_extent_switch ... ok
+test distributed::tcp::live_client::leased_rollover_tests::lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue ... ok
+test distributed::tcp::live_client::leased_tests::leased_extent_switch_writes_skip_and_continues_at_fragment_start ... ok
+test distributed::tcp::live_client::leased_tests::leased_frame_bytes_equal_the_descriptor_path ... ok
+test distributed::tcp::live_client::leased_tests::leased_coordinator_crash_recovers_acknowledged_prefix_and_drops_torn_tail ... ok
+test distributed::tcp::live_client::leased_tests::leased_full_admission_has_no_latency_sample_and_retains_dma ... ok
+test distributed::tcp::inventory::generations::tests::interrupted_trim_resumes_from_the_durable_intent_at_open ... ok
+test distributed::tcp::live_client::leased_tests::leased_group_limit_is_rejected_before_lease_or_buffer ... ok
+test distributed::tcp::live_client::leased_tests::leased_lower_through_retry_uses_retired_proof ... ok
+test distributed::tcp::live_client::leased_tests::leased_noncontiguous_next_extent_poison_stops_writes ... ok
+test distributed::tcp::live_client::leased_tests::leased_retention_pressure_flushes_a_prefix_below_the_coalescing_trigger ... ok
+test distributed::tcp::live_client::leased_tests::leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wait ... ok
+test distributed::tcp::live_client::leased_tests::leased_refused_async_submission_records_no_timing ... ok
+test distributed::tcp::live_client::leased_tests::omitted_optional_keys_default_and_removed_write_mode_is_rejected ... ok
+test distributed::tcp::inventory::generations::trim_scheduling_tests::online_trim_recovers_from_each_crash_point_and_repeats ... ok
+test distributed::tcp::live_client::leased_tests::polled_writes_require_a_poll_queue ... ok
+test distributed::tcp::live_client::leased_tests::leased_both_tiers_acknowledge_cqe_and_match_owner_receipts ... ok
+test distributed::tcp::live_client::leased_wait_bench_tests::leased_wait_no_wake_reaction ... ignored, explicit in-process acknowledgement-wait measurement; run with --release --nocapture
+test distributed::tcp::live_client::leased_tests::leased_slot_ring_releases_only_the_contiguous_prefix ... ok
+test distributed::tcp::live_client::leased_tests::leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty ... ok
+test distributed::tcp::live_client::leased_tests::leased_switch_harvests_delayed_adoption_before_replacing_extent ... ok
+test distributed::tcp::host::tests::provision_recovers_at_every_owner_crash_boundary ... ok
+test distributed::tcp::live_client::leased_tests::leased_adoption_rejects_shortfall_nonboundary_and_future_offsets ... ok
+test distributed::tcp::live_client::leased_tests::leased_switch_with_slots_in_flight_releases_per_token ... ok
+test distributed::tcp::live_client::leased_tests::leased_switch_preserves_a_multi_block_zero_suffix ... ok
+test distributed::tcp::live_client::leased_tests::leased_lone_batch_seals_at_once_and_the_window_stops_the_next ... ok
+test distributed::tcp::live_client::leased_tests::leased_rotation_exports_owner_profiles_and_timeline_stages ... ok
+test distributed::tcp::live_client::leased_tests::polled_leased_frame_and_skip_complete_or_report_unsupported ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_deadline_expiry_returns_without_a_poll ... ok
+test distributed::tcp::live_client::leased_tests::mapped_residency_probe_accepts_closed_leased_extent ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wake_read_requires_poll_to_report_readable ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_write_span_ewma_moves_an_eighth_toward_the_sample ... ok
+test distributed::tcp::control::tests::live_fencing::a_fence_or_seal_waits_for_an_in_flight_live_export ... ok
+test distributed::tcp::live_client::leased_tests::leased_policy_change_after_connect_uses_frozen_lease_tier ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_first_wait_without_history_does_not_spin ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_clamp_bounds_one_flight_call ... ok
+test distributed::tcp::live_client::leased_tests::leased_first_and_next_tier_mismatch_fail_before_another_write ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_kernel_completion_ends_the_authoritative_wait ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_ring_harvests_a_synced_completion_without_polls ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_ring_check_ends_the_wait_before_any_poll ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_spin_harvests_a_posted_completion_without_park_or_drain ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_spins_when_the_oldest_flight_is_near_its_completion ... ok
+test distributed::tcp::live_client::leased_tests::leased_traced_failed_and_short_completions_keep_unknown_write_contract ... ok
+test distributed::tcp::live_client::packed_tests::one_packed_page_write_in_flight_blocks_the_next_flush ... ok
+test distributed::tcp::live_client::leased_tests::leased_coordinator_crash_recovers_all_acknowledged_frames_in_both_tiers ... ok
+test distributed::tcp::live_client::leased_tests::leased_failed_rollover_skip_does_not_sample_any_latency_stage ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_submits_a_pending_sqe_before_the_spin ... ok
+test distributed::tcp::live_client::leased_tests::leased_rejects_wrong_geometry_without_submitting_a_write ... ok
+test distributed::tcp::live_client::leased_tests::leased_window_deferred_attempts_do_not_consume_timeline_groups ... ok
+test distributed::tcp::control::tests::live_fencing::fence_prepares_the_first_live_file_in_the_background ... ok
+test distributed::tcp::live_client::resume_tests::a_probe_first_session_keeps_certificate_revalidation ... ok
+test distributed::tcp::live_client::leased_tests::leased_history_full_settles_before_another_submission ... ok
+test distributed::tcp::live_client::packed_tests::off_mode_keeps_every_frame_block_aligned ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_wake_poll_wakes_a_held_flight ... ok
+test distributed::tcp::live_client::leased_wait_tests::leased_wait_work_wait_falls_back_to_the_wake_poll ... ok
+test distributed::tcp::live_client::packed_tests::pack_mode_lays_frames_back_to_back_and_adopts_them ... ok
+test distributed::tcp::live_client::leased_tests::synchronous_leased_ack_follows_its_fua_completion_and_never_a_failed_one ... ok
+test distributed::tcp::live_client::packed_tests::pack_mode_rejects_the_synchronous_tier ... ok
+test distributed::tcp::live_client::packed_tests::pack_mode_measures_file_and_device_write_amplification ... ok
+test distributed::tcp::live_client::packed_tests::pack_resume_rewrites_buffered_pages_after_a_data_break ... ok
+test distributed::tcp::live_client::resume_tests::a_lease_renewed_mid_episode_admits_a_step_the_frozen_copy_refuses ... ok
+test distributed::tcp::live_client::recovery_contract_tests::the_default_contract_acknowledges_without_writing_a_ledger_or_a_cut ... ok
+test distributed::tcp::live_client::recovery_contract_tests::the_opt_in_contract_writes_the_record_and_publishes_the_cut ... ok
+test distributed::tcp::live_client::leased_tests::leased_window_extent_switch_drains_before_skip_marker ... ok
+test distributed::tcp::live_client::resume_tests::a_fast_first_attempt_with_budget_left_retries_once ... ok
+test distributed::tcp::live_client::resume_tests::a_failed_resume_after_a_transient_break_names_the_original_break ... ok
+test distributed::tcp::live_client::resume_tests::a_lost_acquire_resumes_the_write ... ok
+test distributed::tcp::live_client::resume_tests::a_second_attempt_error_is_joined_to_the_first ... ok
+test distributed::tcp::live_client::resume_tests::a_sampled_group_resumes_a_lost_controller_on_submit ... ok
+test distributed::tcp::live_client::resume_tests::close_resume_with_a_lapsed_lease_reports_the_lapse ... ok
+test distributed::tcp::live_client::resume_tests::a_verify_report_of_a_dead_controller_resumes_before_any_eio ... ok
+test distributed::tcp::live_client::leased_tests::group_flush_threshold_selects_fua_or_covering_flush_with_queued_work ... ok
+test distributed::tcp::live_client::resume_tests::close_resumes_a_session_break_while_it_holds_the_writer ... ok
+test distributed::tcp::live_client::resume_tests::close_in_progress_at_the_owner_is_awaited_then_resumed ... ok
+test distributed::tcp::live_client::resume_tests::closed_current_this_coordinator_did_not_close_stays_a_mismatch ... ok
+test distributed::tcp::live_client::resume_tests::closed_reply_with_a_different_adopted_end_fail_stops ... ok
+test distributed::tcp::live_client::resume_tests::current_close_in_progress_is_reissued_then_reconciled ... ok
+test distributed::tcp::live_client::resume_tests::closing_extent_is_resumed_then_current ... ok
+test distributed::tcp::live_client::resume_tests::closing_extent_with_a_lost_close_reply_is_resumed_then_current ... ok
+test distributed::tcp::live_client::resume_tests::data_break_settles_owner_adopted_flights_without_their_cqes ... ok
+test distributed::tcp::live_client::resume_tests::data_break_evicts_the_cached_controller_before_the_reopen ... ok
+test distributed::tcp::live_client::resume_tests::closing_resume_reharvests_a_dropped_prelease ... ok
+test distributed::tcp::live_client::resume_tests::data_break_rewrites_only_the_unadopted_suffix ... ok
+test distributed::tcp::live_client::leased_tests::leased_window_crash_recovers_only_contiguous_prefix ... ok
+test distributed::tcp::live_client::resume_tests::eio_resume_fails_stop_when_the_lease_lapses_mid_episode ... ok
+test distributed::tcp::live_client::leased_tests::leased_window_releases_receipts_in_frame_order_when_completions_reorder ... ok
+test distributed::tcp::live_client::resume_tests::eio_with_a_live_controller_fail_stops ... ok
+test distributed::tcp::live_client::resume_tests::eio_from_a_deleting_controller_resumes_with_identical_bytes ... ok
+test distributed::tcp::live_client::resume_tests::enospc_with_a_live_controller_fail_stops ... ok
+test distributed::tcp::live_client::resume_tests::eremoteio_fail_stops_even_when_the_controller_is_gone ... ok
+test distributed::tcp::live_client::resume_tests::lapsed_lease_is_refused ... ok
+test distributed::tcp::live_client::resume_tests::enospc_from_a_deleting_controller_resumes ... ok
+test distributed::tcp::live_client::resume_tests::failed_flush_eio_is_not_resumed ... ok
+test distributed::tcp::live_client::seal_policy_tests::seal_predicate_keeps_the_latency_floor_and_never_waits_without_a_deadline ... ok
+test distributed::tcp::live_client::seal_policy_tests::seal_predicate_uses_room_below_k_target_and_a_configured_deadline ... ok
+test distributed::tcp::live_client::seal_policy_tests::work_conserving_predicate_seals_every_assembly_below_the_limit ... ok
+test distributed::tcp::live_client::resume_tests::final_close_with_a_lost_reply_is_reconciled ... ok
+test distributed::tcp::live_client::resume_tests::lapsed_lease_refuses_before_a_resume_episode ... ok
+test distributed::tcp::live_client::resume_tests::fua_frame_stays_fua_on_resend ... ok
+test distributed::tcp::live_client::tests::io_timings_use_retired_cq_and_submission_counts ... ok
+test distributed::tcp::live_client::tests::local_file_reuses_write_queue_with_per_group_stats ... ok
+test distributed::tcp::live_client::tests::rejects_invalid_initiator_identity_and_queue_limits ... ok
+test distributed::tcp::live_client::leased_tests::leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried ... ok
+test distributed::tcp::live_client::resume_tests::lost_adoption_reply_is_idempotent ... ok
+test distributed::tcp::live_client::resume_tests::lapsed_lease_stops_the_rewrite_between_frames ... ok
+test distributed::tcp::live_client::resume_tests::new_incarnation_is_refused ... ok
+test distributed::tcp::live_client::resume_tests::lost_prelease_reply_is_answered_with_the_same_reservation ... ok
+test distributed::tcp::live_client::resume_tests::pending_flush_survives_a_session_break ... ok
+test distributed::tcp::live_client::resume_tests::second_break_exhausts_the_budget ... ok
+test distributed::tcp::live_client::resume_tests::reaper_full_is_refused_without_a_retry ... ok
+test distributed::tcp::live_client::resume_tests::resume_budget_bounds_every_step_and_is_restored ... ok
+test distributed::tcp::live_client::resume_tests::poisoned_owner_is_refused_without_retry ... ok
+test distributed::tcp::live_client::resume_tests::spent_budget_skips_the_retry_and_keeps_the_first_cause ... ok
+test distributed::tcp::live_client::resume_tests::probe_of_a_preleased_extent_past_its_start_is_refused ... ok
+test distributed::tcp::live_client::resume_tests::the_resume_ceiling_still_expires_with_a_live_lease ... ok
+test distributed::tcp::live_client::resume_tests::resume_after_a_finished_close_is_refused ... ok
+test distributed::tcp::live_client::resume_tests::retention_is_pruned_by_the_owner_frontier ... ok
+test distributed::tcp::live_read::connect::tests::a_connect_timeout_keeps_its_class ... ok
+test distributed::tcp::live_read::connect::tests::a_spent_pool_budget_is_a_timeout ... ok
+test distributed::tcp::live_read::connect::tests::connect_budget_counts_from_the_first_attempt ... ok
+test distributed::tcp::live_read::connect::tests::connect_budget_takes_the_earlier_deadline ... ok
+test distributed::tcp::live_read::inline::tests::a_busy_signal_lock_records_a_contended_wake ... ok
+test distributed::tcp::live_client::resume_tests::retention_backpressure_defers_instead_of_growing ... ok
+test distributed::tcp::live_client::resume_tests::resumed_shutdown_close_closes_the_harvested_successor ... ok
+test distributed::tcp::live_client::resume_tests::session_probe_bypasses_a_parked_flush_barrier ... ok
+test distributed::tcp::live_client::resume_tests::resumed_control_close_closes_the_harvested_successor_and_admits ... ok
+test distributed::tcp::live_client::resume_tests::session_reset_mid_flight_resumes_without_a_rewrite ... ok
+test distributed::tcp::live_client::resume_tests::rewrite_ids_do_not_reuse_group_ids ... ok
+test distributed::tcp::live_client::sync_tier_tests::synchronous_flush_capture_excludes_a_frame_that_completes_later ... ok
+test distributed::tcp::live_client::resume_tests::timeout_probe_escalates_to_the_data_path_when_the_queue_stalls ... ok
+test distributed::tcp::live_read::tests::bench_lane_wait_enter_versus_poll ... ignored
+test distributed::tcp::live_read::tests::bench_wait_spin_hit_rate ... ignored
+test distributed::tcp::live_read::tests::a_wake_writes_the_eventfd_only_for_a_registered_sleeper ... ok
+test distributed::tcp::live_client::witness_tests::a_crash_before_the_first_commit_leaves_a_witnessed_empty_epoch ... ok
+test distributed::tcp::live_read::tests::a_dedicated_inline_ring_reaps_every_concurrent_flight ... ok
+test distributed::tcp::live_client::witness_tests::a_frame_above_the_committed_prefix_is_not_released ... ok
+test distributed::tcp::live_read::tests::a_polled_inline_ring_reaps_every_concurrent_flight ... ok
+test distributed::tcp::live_read::tests::a_force_failed_inline_flight_keeps_its_id_until_the_cqe ... ok
+test distributed::tcp::live_read::tests::a_wake_before_the_sleeper_registers_is_seen_by_its_final_check ... ok
+test distributed::tcp::live_client::witness_tests::a_contiguous_epoch_falls_back_to_the_legacy_bound_after_ledger_loss ... ok
+test distributed::tcp::live_read::tests::abandoned_inline_flight_keeps_its_credit_until_the_cqe ... ok
+test distributed::tcp::live_client::witness_tests::a_hung_committer_tears_down_within_the_bounded_wait_and_reports_failed ... ok
+test distributed::tcp::live_read::tests::abandoned_inline_residue_is_reaped_beside_a_live_flight ... ok
+test distributed::tcp::live_read::tests::cached_scalar_expired_deadline_does_not_submit_or_drop_pin ... ok
+test distributed::tcp::live_read::tests::cached_scalar_corruption_returns_credit_and_the_hybrid_decode_refuses ... ok
+test distributed::tcp::live_read::tests::cached_scalar_matches_lane_and_preserves_grant_credit ... ok
+test distributed::tcp::live_read::tests::drain_cancels_in_flight_requests_and_waits_for_every_cqe ... ok
+test distributed::tcp::live_read::tests::failed_grant_drains_error_cqe_before_releasing_flights ... ok
+test distributed::tcp::live_read::tests::inline_wait_ready_drains_only_a_reported_waker ... ok
+test distributed::tcp::live_read::tests::io_counter_deltas_do_not_recount_prior_completions ... ok
+test distributed::tcp::live_read::tests::cached_scalar_inline_read_uses_a_single_ring_enter ... ok
+test distributed::tcp::live_read::tests::drain_and_close_refuse_while_an_inline_flight_is_registered ... ok
+test distributed::tcp::live_client::witness_tests::a_rejected_frame_fails_stop_and_stays_out_of_the_witness ... ok
+test distributed::tcp::live_read::tests::failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures ... ok
+test distributed::tcp::live_read::tests::cached_scalar_uses_separate_inline_queue_and_folds_stats ... ok
+test distributed::tcp::live_client::witness_tests::a_file_backed_successor_extent_keeps_using_the_committer ... ok
+test distributed::tcp::live_read::tests::least_recently_used_idle_grant_is_the_victim ... ok
+test distributed::tcp::live_read::tests::local_file_reads_decode_order_duplicates_and_corruption ... ok
+test distributed::tcp::live_read::tests::cached_scalar_late_success_holds_credit_until_terminal_cqe ... ok
+test distributed::tcp::live_read::tests::grant_retirement_waits_for_the_inline_refcount ... ok
+test distributed::tcp::live_client::witness_tests::a_sync_failure_fail_stops_without_acking ... ok
+test distributed::tcp::live_client::witness_tests::a_record_sent_during_the_prepark_spin_avoids_the_park ... ok
+test distributed::tcp::live_read::tests::healthy_subsystem_retirement_does_not_block_later_use ... ok
+test distributed::tcp::live_client::witness_tests::a_released_receipt_has_a_durable_commit_record ... ok
+test distributed::tcp::live_client::witness_tests::a_window_one_synchronous_epoch_is_contiguous_without_per_frame_ledger_io ... ok
+test distributed::tcp::live_read::tests::idle_sibling_grant_of_the_victim_subsystem_does_not_defer_retirement ... ok
+test distributed::tcp::live_client::witness_tests::an_unwritable_witness_blocks_the_acknowledgement ... ok
+test distributed::tcp::live_client::witness_tests::a_new_extent_never_starts_below_the_committed_witness ... ok
+test distributed::tcp::live_client::sync_tier_tests::synchronous_k_frames_share_one_flush_and_are_acked_only_after_it ... ok
+test distributed::tcp::live_read::tests::lane_rejects_when_full ... ok
+test distributed::tcp::live_read::tests::inline_submission_records_the_grant_hit_and_lane_occupancy ... ok
+test distributed::tcp::live_read::tests::in_flight_victim_read_still_defers_retirement ... ok
+test distributed::tcp::live_read::tests::failed_release_retains_token_for_later_cleanup ... ok
+test distributed::tcp::live_read::tests::lane_runs_requests_for_different_files_in_flight_together ... ok
+test distributed::tcp::live_read::tests::lane_keeps_serving_after_a_corrupt_member_and_the_reader_rejects_it ... ok
+test distributed::tcp::live_read::tests::lane_admits_a_request_larger_than_the_grant_credit_in_waves ... ok
+test distributed::tcp::live_read::tests::lane_rejects_invalid_cached_member_geometry_before_io ... ok
+test distributed::tcp::live_read::tests::lane_merged_members_fit_one_block_budget ... ok
+test distributed::tcp::live_client::witness_tests::shutdown_drains_the_pending_commit ... ok
+test distributed::tcp::live_read::tests::namespace_device_is_owned_before_the_cached_grant_is_retired ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::a_failed_eviction_hands_the_fresh_token_back ... ok
+test distributed::tcp::live_read::tests::owner_release_control_retires_real_file_pin_and_rejects_wrong_epoch ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::a_failed_idle_release_is_dropped_when_the_session_advances ... ok
+test distributed::tcp::host::tests::drop_completes_at_every_owner_crash_boundary ... ok
+test distributed::tcp::live_client::witness_tests::group_commit_coalesces_two_releases_into_one_sync ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::pin_table_lru_bound_releases_the_victim ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::a_subsystem_grant_serves_only_attached_slots ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::a_read_after_session_advance_and_retirement_fails_closed ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::retirement_still_blocks_on_a_retained_lane_pin ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_short_read_inline_declines_without_quarantining ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::shutdown_releases_retained_lane_pins ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_live_controller_read_eio_stays_fatal ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_lost_controller_read_reconnects_and_returns_the_same_member ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_lost_acquire_requeues_the_read ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_lost_controller_inline_read_declines_without_quarantining ... ok
+test distributed::tcp::live_read::tests::the_inline_io_stage_is_exported_beside_read_io ... ok
+test distributed::tcp::live_recovery::tests::recovery_rejects_corrupt_or_nonexact_inner_frames ... ok
+test distributed::tcp::live_recovery::tests::recovery_retries_a_lost_controller_but_never_a_live_read_verdict ... ok
+test distributed::tcp::probe::profile_tcp_primitives ... ignored, isolated release microprobe; run explicitly without concurrent builds/workloads
+test distributed::tcp::live_read::tests::reconnect_tests::a_dead_stale_grant_is_dropped_before_the_connect ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_short_read_on_a_lost_controller_reconnects_and_returns_the_same_member ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_read_after_a_forced_connection_failure_replaces_the_session ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_short_read_on_a_live_controller_stays_fatal ... ok
+test distributed::tcp::progress_wait_tests::failed_cq_arm_is_a_named_wait_error ... ok
+test distributed::tcp::progress_wait_tests::failed_wake_allocation_is_a_named_wait_error ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::release_pins_empties_the_table_and_the_next_read_resolves ... ok
+test distributed::tcp::progress_wait_tests::invalid_wait_descriptor_fails_the_wait_at_once ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::lane_pin_table_is_cleared_on_session_advance ... ok
+test distributed::tcp::live_read::tests::pin_table_tests::cold_grant_reuses_the_lane_pin_across_grant_close ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_refused_replacement_keeps_its_kind_and_the_next_read_recovers ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_spent_read_deadline_stops_the_replacement_and_caches_nothing ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_second_loss_in_one_request_is_not_retried ... ok
+test distributed::tcp::progress_wait_tests::deadline_ends_one_wait_and_peer_close_is_transport_readiness ... ok
+test distributed::tcp::progress_wait_tests::scripted_cq_local_wakes_and_stop_priority ... ok
+test distributed::tcp::progress_wait_tests::scripted_cq_with_queued_work_returns_to_progress ... ok
+test distributed::tcp::progress_wait_tests::scripted_cqe_after_arm_before_poll_is_not_lost ... ok
+test distributed::tcp::live_read::tests::shared_grant_route_names_the_opened_member ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::a_verify_report_of_a_dead_controller_requeues_the_read ... ok
+test distributed::tcp::progress_wait_tests::wake_fd_coalesces_and_close_notices_classify_the_route ... ok
+test distributed::tcp::reactor::host_session::tests::a_bound_status_or_probe_binds_the_first_host_request ... ok
+test distributed::tcp::reactor::host_session::tests::a_host_scoped_or_wrong_protocol_probe_is_refused ... ok
+test distributed::tcp::live_read::tests::reconnect_tests::one_controller_loss_requeues_every_flight_of_the_request ... ok
+test distributed::tcp::reactor::output_tests::busy_polling_never_requests_scheduler_yield_for_either_transport ... ok
+test distributed::tcp::live_read::tests::subsystem_grant_reads_two_files_as_two_flights_and_checks_generation ... ok
+test distributed::tcp::reactor::output_tests::abort_cancels_delivery_without_pretending_send_fences_completed ... ok
+test distributed::tcp::live_read::tests::subsystem_tests::a_namespace_attach_deadline_keeps_the_grant ... ok
+test distributed::tcp::reactor::output_tests::dropped_tls_session_ends_with_close_notify ... ok
+test distributed::tcp::reactor::output_tests::close_notice_reaches_the_peer_before_tls_close_notify ... ok
+test distributed::tcp::reactor::output_tests::idle_readiness_wait_respects_deadline_and_shutdown_cap ... ok
+test distributed::tcp::live_read::tests::wait_ready_returns_woken_for_a_pending_lane_wake ... ok
+test distributed::tcp::live_read::tests::subsystem_timeout_cancel_and_decode_errors_do_not_quarantine ... ok
+test distributed::tcp::live_read::tests::wait_ready_returns_ready_for_a_posted_completion ... ok
+test distributed::tcp::reactor::output_tests::only_fabric_spins_and_each_empty_burst_is_bounded ... ok
+test distributed::tcp::live_read::tests::subsystem_tests::a_spent_connect_budget_does_not_quarantine_the_subsystem ... ok
+test distributed::tcp::live_client::witness_tests::a_committer_release_wakes_the_wait_behind_an_outstanding_flight ... ok
+test distributed::tcp::live_read::tests::wait_ready_times_out_when_nothing_completes ... ok
+test distributed::tcp::live_read::tests::subsystem_tests::an_open_live_exports_deadline_does_not_quarantine_the_subsystem ... ok
+test distributed::tcp::reactor::output_tests::owner_timeline_maximal_record_fits_minimum_wire_frame ... ok
+test distributed::tcp::live_read::tests::parked_member_has_no_flight_deadline_until_submission ... ok
+test distributed::tcp::live_read::tests::idle_wait_blocks_without_spinning_and_a_waker_ends_it ... ok
+test distributed::tcp::reactor::output_tests::fabric_control_health_is_separate_and_detects_death_at_its_bound ... ok
+test distributed::tcp::reactor::output_tests::fabric_control_health_rejects_unexpected_bytes_and_force_bypasses_gate ... ok
+test distributed::tcp::live_read::tests::subsystem_io_errors_quarantine_inline_and_lane_reads ... ok
+test distributed::tcp::reactor::output_tests::idle_socket_wait_wakes_on_data_without_consuming_it ... ok
+test distributed::tcp::reactor::output_tests::idle_socket_wait_observes_peer_close ... ok
+test distributed::tcp::reactor::output_tests::later_tls_frame_submits_before_earlier_fence_and_preserves_stream_order ... ok
+test distributed::tcp::reactor::output_tests::only_drained_adaptive_tcp_can_wait_for_socket_readiness ... ok
+test distributed::tcp::reactor::output_tests::output_budget_is_shared_across_the_two_turns_of_one_sweep ... ok
+test distributed::tcp::reactor::output_tests::previous_wire_protocol_is_rejected_before_request_dispatch ... ok
+test distributed::tcp::reactor::plain_tests::output_admission_rule_compares_allocation_capacity_with_the_remaining_budget ... ok
+test distributed::tcp::reactor::plain_tests::output_budget_is_never_exceeded_and_rejection_enqueues_nothing ... ok
+test distributed::tcp::reactor::replay_page::tests::describe_names_each_page_stage ... ok
+test distributed::tcp::reactor::session_tests::adoption_lane_offers_controls_first_and_never_starves_an_adoption ... ok
+test distributed::tcp::reactor::plain_tests::plain_session_reassembles_a_frame_split_across_reads ... ok
+test distributed::tcp::reactor::session_tests::deadline_close_slots_cover_every_request_kind ... ok
+test distributed::tcp::reactor::output_tests::output_only_turn_preserves_buffered_unread_tls_plaintext ... ok
+test distributed::tcp::reactor::output_tests::recycled_plaintext_buffer_decodes_frames_without_stale_trailing_bytes ... ok
+test distributed::tcp::reactor::output_tests::ready_output_turn_does_not_poll_receive_or_cq ... ok
+test distributed::tcp::progress_wait_tests::active_loop_control_reaches_the_spin_limit ... ok
+test distributed::tcp::reactor::wait::tests::partial_frame_waits_but_plaintext_or_peer_close_does_not ... ok
+test distributed::tcp::reactor::wait::tests::unretired_output_keeps_the_lane_out_of_a_wait ... ok
+test distributed::tcp::reactor::output_tests::queued_response_never_parks_on_socket_readability ... ok
+test distributed::tcp::tests::correlated_envelopes_roundtrip_and_reject_the_uncorrelated_v1_schema ... ok
+test distributed::tcp::tests::default_owner_limits_admit_an_automatic_coordinator_and_its_reopen ... ok
+test distributed::tcp::reactor::plain_tests::plain_session_writes_the_codec_frame_bytes_unencrypted ... ok
+test distributed::tcp::tests::frame_header_and_payload_use_one_application_write ... ok
+test distributed::tcp::reactor::output_tests::reset_drops_timing_not_live_output_ownership ... ok
+test distributed::tcp::progress_wait_tests::parked_lane_waits_once_per_side_without_repeated_empty_sweeps ... ok
+test distributed::tcp::reactor::output_tests::tcp_output_retires_at_ciphertext_acceptance_without_fabric_cq ... ok
+test distributed::tcp::reactor::output_tests::reused_server_authentication_rejects_expired_client_credentials ... ok
+test distributed::tcp::reactor::output_tests::stalled_fences_bound_output_and_keep_actual_reply_leases ... ok
+test distributed::tcp::reactor::output_tests::work_profiles_disable_reset_and_preserve_live_frames ... ok
+test distributed::tcp::reactor::output_tests::peer_close_is_clean_only_at_a_frame_boundary ... ok
+test distributed::tcp::reactor::session_tests::position_and_control_admission_keep_the_existing_session_bound ... ok
+test distributed::tcp::reactor::output_tests::ready_reply_deadline_and_retirement_follow_transport_fences ... ok
+test distributed::tcp::progress_wait_tests::owner_deadline_replies_with_the_unchanged_generation ... ok
+test distributed::tcp::tests::multiplexed::correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall ... ok
+test distributed::tcp::tests::multiplexed::invalid_status_bounds_and_wrong_variants_name_the_failure ... ok
+test distributed::tcp::live_client::resume_tests::a_slow_owner_probe_past_the_lease_window_heals ... ok
+test distributed::tcp::tests::multiplexed::status_shape_mismatch_names_request_and_both_sha256_values ... ok
+test distributed::tcp::progress_wait_tests::fence_answers_a_parked_lane_through_the_completion_wake ... ok
+test distributed::tcp::progress_wait_tests::lost_owner_wait_fails_closed_and_the_client_classifies_the_close ... ok
+test distributed::tcp::tests::absent_registered_stream_and_missing_inventory_fail_closed ... ok
+test distributed::tcp::tests::node_wal_prewrite_defaults_on_and_is_always_serialized ... ok
+test distributed::tcp::tests::node_yaml_rejects_removed_cache_and_resident_settings ... ok
+test distributed::tcp::tests::owner_launch_target_rejects_removed_export_keys ... ok
+test distributed::tcp::progress_wait_tests::lost_client_wait_fails_closed_with_the_named_error ... ok
+test distributed::tcp::tests::native_node_has_no_live_target_shutdown_evidence ... ok
+test distributed::tcp::tests::multiplexed::correlated_position_proof_keeps_data_deadline_under_stall ... ok
+test distributed::tcp::tests::removed_efa_backends_are_rejected_and_their_mode_ids_stay_retired ... ok
+test distributed::tcp::tests::static_node_validation_opens_no_runtime_resources ... ok
+test distributed::tcp::tests::structured_transport_identity_ignores_local_selectors_only ... ok
+test distributed::tcp::progress_wait_tests::owner_shutdown_wakes_the_session_and_the_client_sees_the_close ... ok
+test distributed::tcp::progress_wait_tests::completion_before_owner_poll_is_not_lost ... ok
+test distributed::tcp::progress_wait_tests::coordinator_stop_wake_ends_a_parked_client ... ok
+test distributed::tcp::progress_wait_tests::socket_data_before_client_poll_is_not_lost ... ok
+test distributed::tcp::tests::multiplexed::stale_v2_reply_fails_connection ... ok
+test distributed::tcp::tests::multiplexed::truncated_reply_fails_connection ... ok
+test distributed::tcp::tests::multiplexed::tls_records_and_frame_header_can_arrive_one_byte_at_a_time ... ok
+test distributed::tcp::tests::multiplexed::expired_inflight_deadline_fails_connection ... ok
+test distributed::tcp::tests::frame_deadline_is_not_renewed_by_trickling_bytes ... ok
+test distributed::tcp::tests::multiplexed::unknown_reply_id_fails_connection ... ok
+test distributed::tcp::tests::wire_frame_rejects_oversize_truncation_and_trailing_bytes ... ok
+test distributed::tcp::transport_security_tests::trusted_tcp_is_explicit_recorded_and_never_a_default ... ok
+test distributed::tcp::transport_security_tests::trusted_tcp_requires_empty_credentials_and_mtls_never_degrades ... ok
+test distributed::tcp::progress_wait_tests::sixteen_parked_lanes_and_one_immediate_reply ... ok
+test distributed::tcp::wire_tag_tests::bincode_tag_is_the_declaration_index ... ok
+test distributed::tcp::wire_tag_tests::owner_failed_error_class_round_trips_and_unknown_codes_stay_other ... ok
+test distributed::tcp::wire_tag_tests::protocol_39_request_tags_are_frozen ... ok
+test distributed::tcp::wire_tag_tests::protocol_39_response_tags_are_frozen ... ok
+test distributed::tcp::wire_tag_tests::resolve_live_records_carries_member_addresses ... ok
+test distributed::tcp::wire_tag_tests::session_probe_tag_round_trips ... ok
+test distributed::tcp::tests::multiplexed::lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot ... ok
+test distributed::tcp::tests::multiplexed::adaptive_idle_tcp_wakes_for_control_request_and_shutdown ... ok
+test distributed::tcp::tests::node_restart_seals_and_never_reactivates_old_epoch ... ok
+test distributed::tcp::tests::position_tests::prepared_prelease_completes_during_serialized_root_install ... ok
+test distributed::tcp::tests::wal_replay::checkpoint_position_syncs_and_advances_owner_root ... ok
+test distributed::tcp::progress_wait_tests::nudged_barrier_outliving_the_cap_then_reports_the_synced_target ... ok
+test distributed::tcp::tests::mtls_roundtrip_authentication_and_fencing ... ok
+test distributed::tcp::transport_security_tests::trusted_tcp_serves_status_and_is_not_interchangeable_with_mtls ... ok
+test distributed::tcp::tests::wal_replay::replay_live_wal_page_reads_frames_through_namespace_fixture ... ok
+test distributed::tcp::reactor::session_tests::owner_deadline_close_names_the_expired_request_to_the_client ... ok
+test distributed::tcp::tests::wal_replay::a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering ... ok
+test distributed::tcp::tests::position_tests::position_deadline_poison_clears_the_slot ... ok
+test distributed::tcp::tests::position_tests::independent_position_slots_merge_roots_in_reverse_completion_order ... ok
+test distributed::tcp::tests::wal_replay::replay_page_completes_while_a_stream_request_is_active ... ok
+test distributed::tcp::tests::wal_replay::replay_page_stops_after_two_lost_controllers ... ok
+test distributed::tcp::inventory::generations::tests::trim_lookahead_marker_survives_each_crash_boundary ... ok
+test distributed::tcp::tests::wal_replay::replay_page_reconnects_after_one_lost_controller ... ok
+test distributed::tcp::tests::wal_replay::a_shutdown_barrier_does_not_hold_the_queue_lock ... ok
+test distributed::tcp::reactor::session_tests::lease_triggers_file_preparation_and_fence_joins_its_worker ... ok
+test distributed::tcp::tests::multiplexed::owner_session_deadlines_extend_fence ... ok
+test distributed::tcp::tests::wal_replay::replay_retry_retires_the_failed_lease_that_reads_live_again ... ok
+test distributed::tcp::durable_progress::tests::client_polls_over_a_dedicated_connection ... ok
+test distributed::tcp::tests::multiplexed::established_tcp_connection_survives_idle_timeout ... ok
+test distributed::tcp::tests::position_tests::paused_position_allows_adoption_prelease_and_two_extent_switches ... ok
+test distributed::tcp::live_client::sync_tier_tests::synchronous_crash_recovers_the_written_prefix_or_committed_end ... ok
+test distributed::tcp::reactor::session_tests::session_and_node_use_the_same_stream_class_for_every_wal_request ... ok
+test distributed::tcp::inventory::generations::trim_scheduling_tests::online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files ... ok
+test distributed::tcp::reactor::session_tests::seal_fence_and_retirement_wait_for_active_position_proofs ... ok
+test distributed::tcp::tests::wal_replay::replay_page_barrier_names_the_flush_barrier_timeout ... ok
+test distributed::tcp::live_client::resume_tests::a_dead_owner_probe_fails_at_the_ceiling ... ok
+test distributed::tcp::tests::wal_replay::replay_page_waits_behind_a_running_exclusive_control ... ok
+
+test result: ok. 503 passed; 0 failed; 5 ignored; 0 measured; 1944 filtered out; finished in 8.37s
+
+== rc=0 : fi14 test --locked -p tidehunter --features experimental-distributed,test-utils,test_methods --lib distributed::tcp -- --skip k_inline_reads_share_one_lane_without_the_worker
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (/home/hybr1d/th/target/fi14/debug/deps/tidehunter-4fbae3ce74d695f2)
+
+running 33 tests
+test distributed::durability::tests::barrier_epochs_track_raises_and_served_rounds ... ok
+test distributed::durability::tests::barrier_demand_refuses_a_failed_or_ended_syncer ... ok
+test distributed::durability::tests::checkpoint_capture_requests_a_sync_and_cuts_at_the_synced_frontier ... ok
+test distributed::durability::tests::config_defaults_to_native_and_parses_from_yaml ... ok
+test distributed::durability::tests::barrier_demand_runs_one_round_and_is_consumed ... ok
+test distributed::durability::tests::a_frontier_accepts_one_syncer ... ok
+test distributed::durability::tests::durable_cut_config_defaults_and_rejects_removed_recovery_modes ... ok
+test distributed::durability::tests::dropping_the_syncer_drains_too ... ok
+test distributed::durability::tests::full_completion_buffer_blocks_non_head_writers_only ... ok
+test distributed::durability::tests::failed_fsync_fails_every_waiter_and_never_advances_synced ... ok
+test distributed::durability::tests::flush_of_a_synced_owner_returns_without_waiting ... ok
+test distributed::durability::tests::flush_all_starts_every_owner_before_waiting_for_any ... ok
+test distributed::durability::tests::invalid_ranges_are_rejected_without_changing_the_frontier ... ok
+test distributed::durability::tests::only_waits_that_park_are_counted ... ok
+test distributed::durability::tests::native_ack_does_not_wait_for_fsync ... ok
+test distributed::durability::tests::native_cadence_syncs_when_a_fragment_is_finalized_and_has_no_age_bound ... ok
+test distributed::durability::tests::invalid_frontier_config_is_rejected ... ok
+test distributed::durability::tests::out_of_order_completions_advance_only_contiguously ... ok
+test distributed::durability::tests::flush_all_reports_each_owner_and_waits_for_the_healthy_ones ... ok
+test distributed::durability::tests::publish_appended_covers_the_range_from_the_frontier ... ok
+test distributed::durability::tests::lag_counters_report_unsynced_bytes_batches_and_age ... ok
+test distributed::durability::tests::flush_waits_for_everything_appended_before_it ... ok
+test distributed::durability::tests::one_fsync_covers_everything_completed_meanwhile ... ok
+test distributed::durability::tests::shutdown_drains_with_one_final_fsync ... ok
+test distributed::durability::tests::tier_labels_cohorts_and_parsing_are_stable ... ok
+test distributed::durability::tests::stop_and_failure_release_blocked_writers ... ok
+test distributed::durability::tests::syncer_panic_fails_the_frontier ... ok
+test distributed::durability::tests::synced_wait_times_out_while_the_fsync_is_stalled ... ok
+test distributed::durability::tests::synchronous_ack_never_precedes_the_covering_fsync ... ok
+test distributed::durability::tests::synchronous_ack_waits_for_earlier_batches_to_complete ... ok
+test distributed::durability::tests::concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device ... ok
+test distributed::durability::tests::seeded_crash_model_checkpoints_reference_only_synced_positions ... ok
+test distributed::durability::tests::opt_in_age_bound_syncs_an_open_fragment ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 2419 filtered out; finished in 0.02s
+
+== rc=0 : fi14 test --locked -p tidehunter --features experimental-distributed,test-utils,test_methods --lib distributed::durability -- --skip k_inline_reads_share_one_lane_without_the_worker
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (/home/hybr1d/th/target/fi14/debug/deps/tidehunter-4fbae3ce74d695f2)
+
+running 228 tests
+test distributed::storage::busy_events_tests::busy_events_drop_oldest ... ok
+test distributed::storage::durable_progress::tests::recovered_tail_reports_its_end_without_versions ... ok
+test distributed::storage::durable_progress::tests::synced_tail_moves_only_on_publication_and_never_backwards ... ok
+test distributed::storage::native_layout_tests::native_layout_matches_the_original_engine_defaults ... ok
+test distributed::storage::tests::append_validation_timing_closes_on_unwind_and_aggregates ... ok
+test distributed::storage::tests::close_scan_words_report_a_nonzero_byte_at_every_offset_class ... ok
+test distributed::storage::tests::concurrent_duplicate_requests_share_one_authority_frame ... ok
+test distributed::storage::tests::conflict_index::pending_conflicts_are_exact_and_cost_is_independent_of_pending_length ... ok
+test distributed::storage::tests::direct_append_panic_after_native_allocation_requires_recovery ... ok
+test distributed::storage::tests::bulk_receipts_are_not_returned_before_the_shared_barrier ... ok
+test distributed::storage::tests::failed_seal_cannot_be_acknowledged_by_a_retry ... ok
+test distributed::storage::crash_tests::reported_synced_prefix_survives_loss_of_the_unsynced_suffix ... ok
+test distributed::storage::crash_tests::torn_sibling_discards_whole_unpersisted_group_and_retains_prior_durable_group ... ok
+test distributed::storage::tests::conflict_index::conflict_index_stays_exact_under_concurrent_appends_and_lookups ... ok
+test distributed::storage::crash_tests::complete_unpersisted_prefix_recovers_without_skipping_group_boundaries ... ok
+test distributed::storage::tests::bulk_persistence_validates_every_receipt_before_io_and_keeps_exact_order ... ok
+test distributed::storage::tests::file_retirement::whole_file::noncanonical_retired_ranges_are_rejected ... ok
+test distributed::storage::tests::file_retirement::whole_file::retired_ranges_stay_constant_under_turnover_and_keep_a_live_hole ... ok
+test distributed::storage::crash_tests::truncated_final_frame_never_replays_a_subset_of_its_mutations ... ok
+test distributed::storage::crash_tests::complete_next_fragment_survives_lost_skip_marker ... ok
+test distributed::storage::tests::complete_unacknowledged_batch_recovers_but_torn_batch_is_never_partial ... ok
+test distributed::storage::crash_tests::surviving_group_recovers_all_members_but_inner_frames_cannot_authorize_replay ... ok
+test distributed::storage::tests::failed_new_file_namespace_sync_never_acknowledges_or_advances_proof ... ok
+test distributed::storage::tests::conflict_index::conflicts_stay_exact_after_pending_entries_move_to_history ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_put_completes_while_a_seal_sync_is_blocked ... ok
+test distributed::storage::tests::file_retirement::whole_file::prepared_grant_completes_while_maintenance_holds_persistence ... ok
+test distributed::storage::tests::file_retirement::a_retired_file_that_is_still_present_is_not_synced_by_the_appended_persist ... ok
+test distributed::storage::tests::file_retirement::replay_page_serves_every_acknowledged_frame_from_any_boundary_of_the_control_stream ... ok
+test distributed::storage::crash_tests::recovery_reports_a_hole_only_below_a_later_valid_frame ... ok
+test distributed::storage::tests::file_retirement::a_front_inside_a_retired_interval_resumes_at_its_end ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops ... ok
+test distributed::storage::tests::file_retirement::a_gracefully_sealed_stream_retired_through_the_sealed_path_reopens_at_the_control_end ... ok
+test distributed::storage::tests::file_retirement::a_front_at_a_retired_sealed_end_replays_nothing ... ok
+test distributed::storage::tests::file_retirement::a_retirement_requested_while_the_appended_persist_is_parked_waits_for_it ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_seal_installed_without_a_prior_position_proof_reopens ... ok
+test distributed::storage::tests::file_retirement::replay_page_over_a_fully_retired_stream_returns_nothing_and_never_errors ... ok
+test distributed::storage::tests::foreign_schema_identity_and_address_do_not_cross_partition_boundaries ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_seal_sync_failure_after_progress_keeps_the_earlier_seal_and_the_old_epoch_retires ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_read_in_flight_pins_before_pending_retirement_can_close ... ok
+test distributed::storage::tests::live_adoption_decode_keeps_members_inside_the_read_owner ... ok
+test distributed::storage::tests::file_retirement::a_graceful_seal_with_a_synced_end_above_the_data_end_and_a_live_tail_reopens ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_seal_sync_failure_poisons_and_is_never_retried ... ok
+test distributed::storage::tests::live_corrupt_frontier_is_not_treated_as_empty ... ok
+test distributed::storage::tests::group_members_share_one_persisted_boundary_and_retry_without_reappend ... ok
+test distributed::storage::tests::live_adoption_rejects_member_corruption_behind_a_valid_outer_crc ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_sealed_reservation_is_atomic_and_rolls_back_before_the_root ... ok
+test distributed::storage::tests::live_extent::cold_grant_fills_exactly_the_granted_fragment ... ok
+test distributed::storage::tests::file_retirement::whole_file::retiring_the_file_that_ends_at_the_allocator_is_deferred_until_the_next_lease ... ok
+test distributed::storage::tests::file_retirement::whole_file::retirement_rejects_wrong_inode_seal_and_uncovered_witness ... ok
+test distributed::storage::tests::file_retirement::the_persist_past_retired_files_recreates_a_missing_witness ... ok
+test distributed::storage::tests::live_extent::a_granted_fragment_is_never_refilled ... ok
+test distributed::storage::tests::live_extent::first_live_file_is_prepared_before_any_grant ... ok
+test distributed::storage::tests::live_extent::concurrent_preleases_share_validation_and_never_overlap ... ok
+test distributed::storage::tests::live_extent::fragment_lookahead_materializes_exactly_the_next_fragment ... ok
+test distributed::storage::tests::file_retirement::whole_file::seal_is_lease_logical_and_denies_any_stale_grant ... ok
+test distributed::storage::tests::live_extent::late_file_preparation_does_not_republish_after_a_grant ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_close_in_progress_is_typed_and_retryable ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_close_rejects_a_valid_unadopted_frame_at_the_marker_cursor ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_metadata_pressure_finishes_declared_range ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_mode_excludes_rpc_append ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_crash_after_reference_publication_recovers_the_same_complete_prefix ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_namespace_and_witness_are_durable_before_export_authority ... ok
+test distributed::storage::tests::file_retirement::whole_file::seal_requires_strictly_ascending_batch_sequences ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_failed_detach_keeps_retired_files_closed_through_retry_and_reopen ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_namespace_or_witness_failure_never_grants_an_extent ... ok
+test distributed::storage::tests::durable_progress_covers_only_the_rooted_prefix_and_recovery_enforces_it ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_close_rejects_missing_marker_and_nonzero_suffix ... ok
+test distributed::storage::tests::lagging_live_root_recovery_stops_at_first_invalid_frame ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_close_validates_skip_and_suffix_and_releases_tracker ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_namespace_persistence_exposes_no_transient_poison_and_preserves_terminal_poison ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_repeated_prelease_answers_only_the_same_reservation ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_recovery_refuses_uncertain_revocation_before_opening_wal ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_recovery_scan_header_io_error_at_a_skip_marker_fails ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_header_probe_changes_never_publish_a_different_tail_crc ... ok
+test distributed::storage::tests::file_retirement::a_graceful_shutdown_after_every_sealed_frame_file_retired_writes_the_seal_and_reopens ... ok
+test distributed::storage::tests::live_extent::leased_prefix_round_cases::adopted_prefix_probe_answers_above_a_held_round_gate ... ok
+test distributed::storage::tests::live_extent::leased_prefix_round_cases::leased_adoption_during_an_unlocked_close_is_refused_and_publishes_nothing ... ok
+test distributed::storage::tests::live_extent::leased_prefix_round_cases::leased_partial_round_stops_at_a_torn_frame_and_stays_retryable ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_recovery_crosses_skip_and_retains_fatal_root_corruption ... ok
+test distributed::storage::tests::live_extent::leased_prefix_round_cases::leased_crc_failure_mid_round_keeps_only_the_validated_prefix ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_seal_adopts_and_persists_complete_frames_after_revocation ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_seal_refuses_an_unlocked_close_without_poisoning_it ... ok
+test distributed::storage::tests::live_extent::leased_prefix_round_cases::leased_round_publishes_the_contiguous_prefix_under_one_state_acquisition ... ok
+test distributed::storage::tests::live_extent::leased_prefix_round_cases::leased_position_proof_completes_while_an_adoption_round_validates ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_recovery_reports_a_hole_only_below_a_later_valid_frame ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::close_promotes_preleased_extent ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_close_during_validation_discards_the_stale_round ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_floored_end_in_a_live_file_is_never_taken_and_every_open_matches_the_control ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_whole_batch_reads_keep_the_synchronous_owner_barrier ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_concurrent_declared_adopters_share_one_round_and_publish_once ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_prelease_completes_and_opportunistic_scan_waits_during_validation ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_seal_and_flush_scan_past_a_concurrent_adopter ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts ... ok
+test distributed::storage::tests::file_retirement::whole_file::a_tail_file_retired_behind_a_live_hole_recovers_the_floored_end_on_every_open ... ok
+test distributed::storage::tests::file_retirement::whole_file::seal_sync_and_root_crash_cuts_reopen_with_or_without_the_seal ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_recovery_probe_io_error_fails_instead_of_reading_as_clean ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_recovery_with_empty_preleased_extent_keeps_all_frames ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_seal_during_validation_discards_the_stale_round ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::prelease_requires_open_extent_and_is_single ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_parallel_publication_matches_frame_by_frame_authority ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::seal_rejects_live_frames_beyond_a_torn_extent_tail ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::seal_fails_when_its_persist_cannot_cover_an_adopted_frame ... ok
+test distributed::storage::tests::file_retirement::whole_file::an_ambiguous_sealed_root_failure_poison_closes_until_recovery ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::owner_read_of_preleased_extent_frame_while_old_extent_closes ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::seal_after_a_retired_syncer_adopts_a_written_unadopted_frame ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::cold_grant_rejects_foreign_exact_membership_and_torn_native_frames ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_recovery_after_crash_between_skip_marker_and_first_frame_of_next_extent ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::position_root_does_not_authorize_an_above_cut_read ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::seal_with_open_and_preleased_extents_adopts_across_the_skip_marker ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_declared_invalid_frames_poison_only_the_unvalidated_suffix ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::cold_grant_sync_failure_is_fail_stop_without_frontier_or_pin_publication ... ok
+test distributed::storage::tests::file_retirement::whole_file::seal_root_crash_cuts_leave_every_file_and_recover ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::default_live_preparation_materializes_the_granted_fragment ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::cold_grant_rechecks_promotion_and_retains_pin_through_retirement ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_sealed_recovery_accepts_gap_free_frames_and_stops_at_first_torn_frame ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::leased_8k_frames_reach_the_parallel_validation_split ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_concurrent_reader_and_control_match_independent_canonical_receipt_digest ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_split_block_reads_reject_short_declarations_and_corrupt_suffixes ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::leased_validation_keeps_abandoned_reservation_recovery_exclusive ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::prewritten_live_files_are_ready_before_inline_and_background_grants ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_parallel_validation_publishes_only_the_prefix_before_corruption ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::cold_grant_reloads_normal_authority_after_healthy_extent_close ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::leased_read_waits_for_validated_prefix_publication ... ok
+test distributed::storage::tests::live_extent::live_file_preparation_is_idempotent ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::leased_many_small_frames_respect_the_round_frame_budget ... ok
+test distributed::storage::tests::live_extent::live_file_preparation_namespace_failure_poison_fences_leases ... ok
+test distributed::storage::tests::live_extent::live_file_preparation_waits_until_near_file_end ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::leased_seal_self_adoption_adopts_and_syncs_every_frame ... ok
+test distributed::storage::tests::live_extent::live_witness::a_witness_digest_mismatch_is_refused_rather_than_truncated ... ok
+test distributed::storage::tests::live_extent::live_file_preparation_starts_at_unpublished_file_boundary ... ok
+test distributed::storage::tests::live_extent::live_witness::an_adoption_past_the_committed_witness_is_refused ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::cold_grant_rejects_completed_seal_instead_of_reloading_authority ... ok
+test distributed::storage::tests::live_extent::live_witness::a_replay_from_a_batch_end_starts_at_the_group_that_contains_it ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::leased_crash_after_validation_before_publication_recovers_acknowledged_bytes ... ok
+test distributed::storage::tests::live_extent::native_tier_grant_leaves_the_fragment_unwritten ... ok
+test distributed::storage::tests::live_extent::owner_events_close_proof_and_lease_spans_on_failure ... ok
+test distributed::storage::tests::live_extent::live_witness::a_sealed_replay_stops_at_the_witness ... ok
+test distributed::storage::tests::live_extent::live_witness::an_empty_witness_excludes_a_crc_valid_frame_from_before_the_first_commit ... ok
+test distributed::storage::tests::live_extent::prepared_fast_validation_rejects_stale_terminal_and_wrong_epoch_requests ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_large_close_releases_state_and_excludes_other_extent_mutations ... ok
+test distributed::storage::tests::live_extent::leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules ... ok
+test distributed::storage::tests::live_extent::prepared_live_file_grant_does_no_namespace_work ... ok
+test distributed::storage::tests::live_extent::same_file_prelease_completes_during_file_preparation ... ok
+test distributed::storage::tests::live_extent::prepared_prelease_bypasses_position_root_install_without_changing_cut ... ok
+test distributed::storage::tests::live_extent::live_witness::the_default_contract_recovers_the_contiguous_prefix_and_stops_at_a_hole ... ok
+test distributed::storage::tests::live_extent::seal_during_file_preparation_prevents_publication ... ok
+test distributed::storage::tests::live_native::fatal_poison_during_an_incomplete_prefix_sync_blocks_durable_publication ... ok
+test distributed::storage::tests::live_extent::owner_events_trace_preparation_and_position_proof_in_order ... ok
+test distributed::storage::tests::live_native::a_defect_below_the_synced_root_stays_fatal ... ok
+test distributed::storage::tests::live_native::persistence_failure_after_an_incomplete_frame_stays_fatal ... ok
+test distributed::storage::tests::live_native::an_abandoned_reservation_with_a_torn_frame_ends_replay_before_it ... ok
+test distributed::storage::tests::live_frontier_commit_uses_capture_not_later_completed_append ... ok
+test distributed::storage::tests::live_extent::first_file_preparation_crash_cuts_recover_and_grant_the_next_epoch ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::cold_grant_uses_existing_owner_coverage_and_native_never_syncs ... ok
+test distributed::storage::tests::live_native::an_abandoned_reservation_with_a_complete_frame_is_adopted_but_never_acknowledged ... ok
+test distributed::storage::tests::live_native::completed_frames_publish_into_the_contiguous_appended_frontier ... ok
+test distributed::storage::tests::live_extent::unprepared_prelease_waits_for_persistence_and_namespace_witness ... ok
+test distributed::storage::tests::partition_geometry_requires_fragment_and_group_to_hold_their_members ... ok
+test distributed::storage::tests::live_extent::prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture ... ok
+test distributed::storage::tests::live_native::adopted_suffix_is_covered_by_the_frontier_root_and_recovers_again ... ok
+test distributed::storage::tests::live_native::process_crash_with_no_root_progress_recovers_all_frames ... ok
+test distributed::storage::tests::live_native::conflict_lookups_stay_exact_after_recovery ... ok
+test distributed::storage::tests::live_native::syncer_shutdown_drains_only_the_validated_prefix_after_an_incomplete_live_frame ... ok
+test distributed::storage::tests::profiled_pre_io_failure_never_counts_a_barrier_or_durable_receipt ... ok
+test distributed::storage::tests::live_native::replay_continues_across_a_fragment_skip_marker_beyond_the_root ... ok
+test distributed::storage::tests::one_captured_cohort_syncs_every_touched_wal_file ... ok
+test distributed::storage::tests::live_synced_end_includes_the_durable_frontier ... ok
+test distributed::storage::tests::missing_live_registration_cannot_downgrade_frontier_recovery ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::position_proof_covers_completed_leased_bytes_before_owner_adoption ... ok
+test distributed::storage::tests::persistence_io_does_not_block_value_reads_or_already_durable_retries ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix ... ok
+test distributed::storage::tests::live_native::process_crash_recovers_every_acknowledged_frame_above_the_root ... ok
+test distributed::storage::tests::file_retirement::retiring_the_file_that_ends_at_the_allocator_never_moves_the_recovered_allocator_back ... ok
+test distributed::storage::tests::retries_are_idempotent_and_conflicts_reject_before_authority ... ok
+test distributed::storage::tests::queued_barrier_demand_during_a_stop_does_not_spin_the_syncer ... ok
+test distributed::storage::tests::relocation_scan::relocation_page_reads_whole_groups_and_names_batches_below_the_end ... ok
+test distributed::storage::tests::single_host_create_runs_no_live_materialization ... ok
+test distributed::storage::tests::packed_tail::packed_extent_tail_is_sealed_and_replayed_across_a_rollover ... ok
+test distributed::storage::tests::live_native::replay_stops_at_the_first_invalid_frame_even_if_a_later_one_is_valid ... ok
+test distributed::storage::tests::registered_value_reads_do_not_acquire_the_partition_metadata_mutex ... ok
+test distributed::storage::tests::profiled_writes_preserve_retries_admission_and_durability_frontiers ... ok
+test distributed::storage::tests::namespace_sync_is_amortized_only_for_the_exact_wal_file ... ok
+test distributed::storage::tests::wal_replay::position_proof_rejects_allocated_but_uncompleted_owner_rpc_bytes ... ok
+test distributed::storage::tests::sealed_history_missing_files_and_competing_open_fail_closed ... ok
+test distributed::storage::tests::wal_replay::fatal_poison_refuses_position_persist_and_keeps_root_bytes ... ok
+test distributed::storage::tests::native_wal_values_survive_multiple_files_and_sealed_reopen ... ok
+test distributed::storage::tests::live_recovery_fails_on_acknowledged_corruption_even_skip_header ... ok
+test distributed::storage::tests::wal_replay::position_recheck_rejects_a_direct_lifecycle_change_during_data_sync ... ok
+test distributed::storage::tests::syncer_installs_live_root_on_fragment_crossing ... ok
+test distributed::storage::tests::wal_replay::replay_page_rejects_mid_frame_position_and_short_sealed_end ... ok
+test distributed::storage::tests::scalar_read_checks_membership_and_reads_only_the_selected_record ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::cold_grant_failure_cuts_discard_authority_and_pins ... ok
+test distributed::storage::tests::owner_read_of_newest_batch_persists_on_demand_only_in_synchronous_tier ... ok
+test distributed::storage::wal_replay::recovered_suffix::tests::measure_restart_rewrite ... ignored, measurement only
+test distributed::storage::tests::wal_replay::wal_replay_rejects_failed_publication_without_window_authority ... ok
+test distributed::storage::tests::wal_replay::position_root_can_advance_without_another_file_barrier ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_native_geometry_adopts_several_64k_batch_frames_in_one_extent ... ok
+test distributed::storage::tests::wal_replay::wal_replay_missing_nonretired_file_below_scan_position_fails ... ok
+test distributed::storage::tests::wal_replay::replay_page_byte_budget_keeps_large_batch_paging_linear ... ok
+test distributed::storage::tests::wal_replay::wal_replay_persists_synced_end_without_advancing_scan_fragment ... ok
+test distributed::storage::tests::live_frontier_commit_failures_preserve_prior_ack_and_return_unknown ... ok
+test distributed::storage::tests::live_native::kernel_crash_drops_only_the_unsynced_suffix_without_error ... ok
+test distributed::storage::tests::wal_replay::wal_replay_restart_rebuilds_window_and_end_from_root_position ... ok
+test distributed::storage::tests::wal_replay::wal_replay_live_scan_stops_before_a_later_valid_fragment ... ok
+test distributed::storage::wal_replay::recovered_suffix::tests::a_synced_stream_rewrites_nothing ... ok
+test distributed::storage::wal_replay::recovered_suffix::tests::a_page_evicted_after_validation_still_becomes_durable ... ok
+test distributed::storage::tests::recovered_live_log_serves_recovery_barriers_after_abrupt_crash ... ok
+test distributed::storage::tests::file_retirement::whole_file::retirement_completes_while_the_stream_serves_and_the_root_stays_bounded ... ok
+test distributed::storage::tests::wal_replay::wal_replay_restart_stops_at_torn_tail_beyond_position_and_fails_below_it ... ok
+test distributed::storage::tests::progress_nudge_roots_the_appended_prefix_once ... ok
+test distributed::storage::tests::syncer_defers_live_root_and_recovers_by_scan ... ok
+test distributed::storage::tests::wal_replay::retire_wal_files_records_root_before_unlink_and_survives_restart ... ok
+test distributed::storage::wal_replay::recovered_suffix::tests::a_rewrite_or_sync_error_fails_recovery ... ok
+test distributed::storage::wal_replay::recovered_suffix::tests::restart_makes_the_recovered_unsynced_suffix_durable ... ok
+test distributed::storage::tests::wal_replay::wal_replay_window_evicts_oldest_and_keeps_recent_retries ... ok
+test distributed::storage::tests::wal_replay::wal_replay_read_authority_decodes_member_from_wal_after_eviction ... ok
+test distributed::storage::tests::wal_replay::wal_root_barrier_and_rename_crash_cuts_recover_the_synced_suffix ... ok
+test distributed::storage::tests::wal_replay::replay_page_walks_groups_skip_markers_and_fragments_in_order ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_native_geometry_close_rejects_a_crash_style_tail ... ok
+test distributed::storage::tests::live_extent::leased_declared_invalid_frames_cases::leased_large_fragment_skip_does_not_charge_an_unadoptable_gap_as_metadata_pressure ... ok
+test distributed::storage::tests::live_extent::leased_validation_and_cold_grant_cases::leased_round_byte_cap_and_oversized_frame_bound_validation_work ... ok
+test distributed::storage::tests::reference_metadata_budget_rejects_before_any_authority_bytes ... ok
+test distributed::storage::tests::live_root_catch_up_crash_cuts_recover_every_synced_frame ... ok
+test distributed::storage::tests::live_extent::leased_split_block_cases::position_crash_cuts_with_interleaved_adoption_recover_in_both_tiers ... ok
+test distributed::storage::tests::file_retirement::whole_file::retirement_crash_cuts_match_the_no_gc_control ... ok
+test distributed::storage::tests::live_extent::prepared_file_crash_cuts_recover_acknowledged_state_in_both_tiers ... ok
+
+test result: ok. 227 passed; 0 failed; 1 ignored; 0 measured; 2224 filtered out; finished in 1.44s
+
+== rc=0 : fi14 test --locked -p tidehunter --features experimental-distributed,test-utils,test_methods --lib distributed::storage -- --skip k_inline_reads_share_one_lane_without_the_worker
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (/home/hybr1d/th/target/fi14/debug/deps/tidehunter-4fbae3ce74d695f2)
+
+running 635 tests
+test distributed::remote_db::authority_lifecycle::namespace::tests::held_locks_release_a_partially_built_set_while_a_copy_lives ... ok
+test distributed::remote_db::callback_starts::tests::a_start_of_a_trimmed_generation_is_dropped_not_adopted ... ok
+test distributed::remote_db::callback_starts::tests::a_start_of_an_unknown_owner_is_dropped ... ok
+test distributed::remote_db::authority_lifecycle::tests::storage_geometry_never_carries_the_database ... ok
+test distributed::remote_db::callback_starts::tests::a_stored_list_round_trips_through_the_manifest_form ... ok
+test distributed::remote_db::callback_starts::tests::the_serving_generation_may_carry_a_start ... ok
+test distributed::remote_db::authority_lifecycle::tests::drop_of_a_missing_path_is_not_found ... ok
+test distributed::remote_db::callback_starts::tests::an_unaligned_start_is_refused ... ok
+test distributed::remote_db::callback_starts::tests::an_unsorted_or_duplicated_list_is_refused ... ok
+test distributed::remote_db::concurrent::tests::fifo_admission_cancelled_head_does_not_strand_eligible_waiter ... ok
+test distributed::remote_db::concurrent::tests::fifo_admission_cancelled_grant_hands_exact_credit_to_successor ... ok
+test distributed::remote_db::concurrent::tests::fifo_admission_heterogeneous_head_blocks_smaller_reservations ... ok
+test distributed::remote_db::concurrent::tests::first_failure_is_utf8_bounded_and_not_overwritten ... ok
+test distributed::remote_db::concurrent::tests::fifo_admission_failed_claim_returns_grant_and_wakes_successor ... ok
+test distributed::remote_db::concurrent::tests::publication_release_validates_all_dimensions_before_returning_any_credit ... ok
+test distributed::remote_db::concurrent::tests::fifo_admission_serves_blocked_callers_in_order ... ok
+test distributed::remote_db::concurrent::tests::fifo_admission_close_wakes_every_blocked_caller ... ok
+test distributed::remote_db::authority_lifecycle::tests::parent_drop_lock_excludes_a_first_child_provision ... ok
+test distributed::remote_db::authority_lifecycle::namespace::tests::guard_drop_releases_every_lock_while_descriptor_copies_live ... ok
+test distributed::remote_db::authority_lifecycle::tests::the_configured_open_lock_retry_timeout_bounds_the_authority_lock_wait ... ok
+test distributed::remote_db::concurrent::tests::fifo_admission_concurrent_reserve_release_has_no_lost_wakeup ... ok
+test distributed::remote_db::authority_lifecycle::tests::open_under_a_dropping_ancestor_is_refused_before_any_state ... ok
+test distributed::remote_db::authority_lifecycle::tests::public_drop_refuses_an_unmarked_parent_with_remote_descendants ... ok
+test distributed::remote_db::authority_lifecycle::tests::child_provision_in_progress_excludes_the_parent_drop ... ok
+test distributed::remote_db::authority_lifecycle::tests::public_drop_never_classifies_while_an_open_holds_the_namespace ... ok
+test distributed::remote_db::authority_lifecycle::tests::a_serving_parent_does_not_block_a_nested_open ... ok
+test distributed::remote_db::authority_lifecycle::tests::quarantines_are_reaped_only_when_they_hold_the_matching_drop ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_failed_owner_persist_of_the_copies_never_re_points_the_index ... ok
+test distributed::remote_db::coordinator_lease::coordinator_lease_tests::a_shutdown_slower_than_the_lease_keeps_the_owner_leased_until_the_seal ... ok
+test distributed::remote_db::coordinator_lease::coordinator_lease_tests::lease_lapse_fail_stops_the_database_and_write_protects_the_owner ... ok
+test distributed::remote_db::concurrent::tests::a_read_failure_fences_reads_writes_and_shutdown ... ok
+test distributed::remote_db::concurrent::tests::competing_grouped_readers_share_one_credit_without_losing_members ... ok
+test distributed::remote_db::concurrent::tests::all_invalid_writes_release_budget_and_keep_owner_healthy ... ok
+test distributed::remote_db::concurrent::tests::failed_later_segment_reports_uncertain_prefix_and_whole_window_retries ... ok
+test distributed::remote_db::concurrent::tests::write_profile_is_sampled_only_on_owning_append_connections ... ok
+test distributed::remote_db::concurrent::tests::submit_many_window_keeps_admission_order ... ok
+test distributed::remote_db::concurrent::tests::duplicate_identity_admits_once ... ok
+test distributed::remote_db::concurrent::tests::wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit ... ok
+test distributed::remote_db::concurrent::trace_tests::traced_bulk_call_preserves_caller_and_member_identity ... ok
+test distributed::remote_db::dead_wal_files::tests::a_sealed_stream_file_is_dead_at_the_exact_coverage_boundaries ... ok
+test distributed::remote_db::concurrent::tests::sui_timeline_finish_deadline_does_not_wait_for_shared_gate ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_native_tier_pass_syncs_its_copies_before_it_re_points ... ok
+test distributed::remote_db::concurrent::tests::timeline_preserves_validation_error_without_inventing_batch ... ok
+test distributed::remote_db::concurrent::trace_tests::traced_bulk_call_failure_marks_the_call_as_error ... ok
+test distributed::remote_db::authority_lifecycle::e2e_tests::nested_recovery_log_serves_and_drops_beside_its_parent ... ok
+test distributed::remote_db::concurrent::tests::ordinary_reads_never_fail_on_load_and_explicit_deadlines_expire ... ok
+test distributed::remote_db::concurrent::tests::acknowledged_writes_prime_bounded_cache_for_immutable_cuts ... ok
+test distributed::remote_db::concurrent::tests::sui_timing_visitors_export_authority_split_counters ... ok
+test distributed::remote_db::authority_lifecycle::e2e_tests::parked_provision_does_not_stop_writes_of_another_database ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_nudge_wakes_an_idle_poller_out_of_its_lag_park ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_pass_accepts_a_stable_cut_at_the_published_floor_and_refuses_one_above_it ... ok
+test distributed::remote_db::copy_durable_pass_tests::consecutive_passes_complete_without_failure ... ok
+test distributed::remote_db::copy_durable_pass_tests::shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline ... ok
+test distributed::remote_db::concurrent::tests::caller_middle_failure_allocates_nothing_or_leaves_only_an_aborted_slot ... ok
+test distributed::remote_db::dead_wal_files::tests::a_stream_without_a_position_gets_no_watermark ... ok
+test distributed::remote_db::dead_wal_files_tests::a_held_checkpoint_does_not_keep_a_retired_file ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_busy_sealed_retirement_reply_is_counted_but_completion_is_not ... ok
+test distributed::remote_db::dead_wal_files_tests::a_closed_counter_makes_the_value_path_retry_to_the_relocated_value ... ok
+test distributed::remote_db::dead_wal_files_tests::fence_waits_for_a_parked_serving_retirement ... ok
+test distributed::remote_db::dead_wal_files_tests::r1_events::r1_events_skip_target_steps_for_a_victim_without_a_binding ... ok
+test distributed::remote_db::dead_wal_files::tests::a_file_is_withheld_iff_its_last_batch_is_at_or_above_the_persisted_cut ... ok
+test distributed::remote_db::concurrent::tests::authority_split_counters_cover_single_and_multiple_batch_windows ... ok
+test distributed::remote_db::dead_wal_files::tests::a_stream_with_proof_gets_a_watermark ... ok
+test distributed::remote_db::dead_wal_files_tests::a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin ... ok
+test distributed::remote_db::durable_cut::tests::a_discontinuous_owner_bounds_the_skip_at_its_recorded_sync ... ok
+test distributed::remote_db::durable_cut::tests::checkpoint_raises_the_start_of_the_run ... ok
+test distributed::remote_db::durable_cut::tests::continuous_owners_skip_a_never_written_version ... ok
+test distributed::remote_db::durable_cut::tests::cut_advances_within_the_lag_after_the_lagging_peer_catches_up ... ok
+test distributed::remote_db::durable_cut::tests::cut_is_the_minimum_over_pinning_owners_and_the_floor ... ok
+test distributed::remote_db::durable_cut::tests::cut_never_moves_back_and_certification_raises_it ... ok
+test distributed::remote_db::durable_cut::tests::extend_from_nothing_requires_sequence_zero ... ok
+test distributed::remote_db::durable_cut::tests::extend_stops_at_the_first_missing_version ... ok
+test distributed::remote_db::durable_cut::tests::finish_marks_every_fenced_owner_of_a_tracked_epoch ... ok
+test distributed::remote_db::durable_cut::tests::format_1_record_fails_to_load ... ok
+test distributed::remote_db::durable_cut::tests::full_sample_queue_keeps_the_oldest_age ... ok
+test distributed::remote_db::durable_cut::tests::idle_owner_does_not_pin_the_cut ... ok
+test distributed::remote_db::durable_cut::tests::lagging_owners_are_nudged_after_the_age_bound ... ok
+test distributed::remote_db::durable_cut::tests::lagging_owners_are_nudged_after_the_byte_bound ... ok
+test distributed::remote_db::durable_cut::tests::missing_continuity_evidence_stops_at_the_first_gap ... ok
+test distributed::remote_db::durable_cut::tests::no_record_and_no_tracking_writes_nothing ... ok
+test distributed::remote_db::durable_cut::tests::nudges_to_a_pinned_owner_are_bounded_by_the_lag ... ok
+test distributed::remote_db::dead_wal_files_tests::live_exports_skip_a_file_with_a_pending_retirement ... ok
+test distributed::remote_db::durable_cut::tests::record_round_trips_and_rejects_foreign_or_future_state ... ok
+test distributed::remote_db::dead_wal_files_tests::a_held_read_cut_naming_later_files_does_not_block_retirement ... ok
+test distributed::remote_db::durable_cut::tests::recorded_truncations_are_always_honoured ... ok
+test distributed::remote_db::durable_cut::tests::the_skip_bound_is_inclusive_at_the_sequence_after_the_gap ... ok
+test distributed::remote_db::durable_cut::tests::unreadable_record_fails_instead_of_reading_as_absent ... ok
+test distributed::remote_db::durable_cut::tests::saturated_inbox_handles_every_report_and_certification ... ok
+test distributed::remote_db::dead_wal_files_tests::a_force_unlinked_live_file_cannot_pass_the_logical_state_check ... ok
+test distributed::remote_db::drop_cells_tests::drop_evicts_cached_values_and_a_pinned_cut_sees_only_surviving_rows ... ok
+test distributed::remote_db::drop_cells_tests::concurrent_point_writers_order_around_the_range_barrier ... ok
+test distributed::remote_db::durable_cut::tests::poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait ... ok
+test distributed::remote_db::drop_cells_tests::invalid_drop_requests_fail_before_any_slot ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_failed_progress_poll_defers_the_pass_without_re_pointing ... ok
+test distributed::remote_db::drop_cells_tests::sui_drop_takes_only_the_shared_write_gate ... ok
+test distributed::remote_db::fencing_generations::tests::a_control_region_front_below_the_stream_end_blocks ... ok
+test distributed::remote_db::fencing_generations::tests::a_generation_whose_streams_are_covered_is_unused ... ok
+test distributed::remote_db::fencing_generations::tests::a_generation_with_no_position_entry_is_not_unused ... ok
+test distributed::remote_db::fencing_generations::tests::a_position_for_only_some_owner_partitions_is_not_unused ... ok
+test distributed::remote_db::fencing_generations::tests::a_relocation_start_below_the_stream_end_blocks ... ok
+test distributed::remote_db::dead_wal_files_tests::a_pinned_serving_file_is_retired_only_after_its_session_closes ... ok
+test distributed::remote_db::dead_wal_files_tests::live_exports_wait_for_a_retirement_parked_after_its_revoke ... ok
+test distributed::remote_db::fencing_generations::tests::an_empty_stream_needs_no_control_region_front ... ok
+test distributed::remote_db::fencing_generations::tests::an_incomplete_position_blocks ... ok
+test distributed::remote_db::fencing_generations::tests::another_generations_state_never_blocks_or_proves ... ok
+test distributed::remote_db::concurrent::tests::unknown_append_fences_cached_absent_reads_until_reopen ... ok
+test distributed::remote_db::authority_lifecycle::e2e_tests::provision_write_reopen_drop_reprovision_gets_a_new_identity ... ok
+test distributed::remote_db::concurrent::tests::writer_panic_resolves_all_admitted_acknowledgements_and_fences_reads ... ok
+test distributed::remote_db::concurrent::tests::sui_bulk_reads_group_shards_preserve_absent_keys_and_cache_cuts ... ok
+test distributed::remote_db::concurrent::tests::bulk_read_windows_preserve_mixed_duplicate_results_across_cache_chunks_and_cuts ... ok
+test distributed::remote_db::fencing_generations::tests::five_thousand_cycles_and_one_hundred_failed_opens_keep_retained_state_bounded ... ignored, L1 acceptance: 5,000 open/close cycles and 100 failed opens; run explicitly
+test distributed::remote_db::dead_wal_files::tests::a_file_is_a_victim_iff_its_end_is_at_or_below_the_watermark ... ok
+test distributed::remote_db::concurrent::tests::blocked_appends_allow_committed_reads_and_overlap_distinct_nodes ... ok
+test distributed::remote_db::fencing_generations::tests::aborted_generation_with_accepted_data_fails_closed ... ok
+test distributed::remote_db::dead_wal_files_tests::writes_roll_into_a_later_file_while_a_retirement_is_parked_before_unlink ... ok
+test distributed::remote_db::drop_cells_tests::remote_drops_match_native_digests_before_and_after_restart ... ok
+test distributed::remote_db::durable_cut_tests::lagging_owner_is_nudged_and_idle_owner_does_not_pin_the_cut ... ok
+test distributed::remote_db::format_gate_tests::exact_era_format_9_manifest_with_a_checkpoint_is_refused_by_name_and_unchanged ... ok
+test distributed::remote_db::format_gate_tests::exact_era_formats_6_7_and_8_are_refused_by_name_and_unchanged ... ok
+test distributed::remote_db::authority_lifecycle::e2e_tests::coordinator_drop_recovers_from_a_crash_at_every_boundary has been running for over 60 seconds
+test distributed::remote_db::authority_lifecycle::e2e_tests::coordinator_provision_recovers_from_a_crash_at_every_boundary has been running for over 60 seconds
+test distributed::remote_db::copy_durable_pass_tests::a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_completes ... ok
+test distributed::remote_db::format_gate_tests::format_5_is_per_cell_and_formats_below_5_and_above_10_stay_generic ... ok
+test distributed::remote_db::format_gate_tests::pre_generation_manifest_format_4_is_rejected_unchanged ... ok
+test distributed::remote_db::frame_packing_tests::an_absent_frame_packing_key_means_off_and_is_not_serialized ... ok
+test distributed::remote_db::frame_packing_tests::packed_pages_are_refused_at_the_synchronous_tier ... ok
+test distributed::remote_db::frame_packing_tests::the_pack_layout_round_trips_by_name ... ok
+test distributed::remote_db::leased_tests::failed_merged_frame::leased_worker_failed_merged_frame_marks_every_command_unknown ... ok
+test distributed::remote_db::leased_tests::full_local_controls_keep_driving_pending_adoption ... ok
+test distributed::remote_db::leased_tests::full_local_controls_wake_on_ready_and_keep_each_owner_fence ... ok
+test distributed::remote_db::fencing_generations::tests::a_trim_is_one_manifest_replacement_with_no_index_root ... ok
+test distributed::remote_db::leased_tests::leased_measurement_gate_observations_keep_warm_extent ... ok
+test distributed::remote_db::leased_tests::leased_rotation_profile_native_geometry ... ignored, allocates a 10 GiB WAL file; requires at least 11 GiB free
+test distributed::remote_db::leased_tests::leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group ... ok
+test distributed::remote_db::durable_cut_tests::native_sharding_option_controls_hybrid_promotion_and_reopen ... ok
+test distributed::remote_db::leased_tests::leased_window_failed_middle_write_marks_every_flight_unknown ... ok
+test distributed::remote_db::leased_tests::leased_window_submits_ahead_of_a_held_front_and_releases_in_prefix_order ... ok
+test distributed::remote_db::leased_tests::leased_worker_caps_frames_in_flight_at_the_adaptive_target ... ok
+test distributed::remote_db::leased_tests::leased_worker_clean_shutdown_closes_owner_allocation_guard ... ok
+test distributed::remote_db::leased_tests::leased_worker_closes_old_extent_and_preleases_while_appends_continue ... ok
+test distributed::remote_db::leased_tests::leased_worker_completes_flight_while_adoption_pending_without_timer_wait ... ok
+test distributed::remote_db::leased_tests::leased_worker_control_closes_extent_but_stats_does_not ... ok
+test distributed::remote_db::drop_cells_tests::sui_drop_writes_one_batch_and_reads_no_value_whatever_the_key_count ... ok
+test distributed::remote_db::leased_tests::leased_worker_flushes_a_retained_prefix_to_admit_a_legal_large_frame ... ok
+test distributed::remote_db::leased_tests::leased_worker_failed_adoption_and_digest_mismatch_poison_while_idle ... ok
+test distributed::remote_db::leased_tests::leased_worker_group_flush_replies_and_closed_extent_checkpoint_cover_the_durable_prefix ... ok
+test distributed::remote_db::leased_tests::leased_worker_harvests_last_adoption_while_idle ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_native_tier_crash_after_a_deferred_pass_loses_no_value has been running for over 60 seconds
+test distributed::remote_db::dead_wal_files::tests::after_the_first_store_every_retained_generation_has_a_watermark ... ok
+test distributed::remote_db::leased_tests::leased_worker_queued_stats_then_control_closes_at_dispatch ... ok
+test distributed::remote_db::leased_tests::leased_worker_merges_ready_appends_and_splits_receipts_in_order ... ok
+test distributed::remote_db::leased_tests::leased_worker_keeps_window_full_and_replies_in_admission_order ... ok
+test distributed::remote_db::leased_tests::leased_worker_queued_stats_then_seal_closes_at_dispatch ... ok
+test distributed::remote_db::leased_tests::leased_worker_timeout_detaches_dma_before_blocking_drain ... ok
+test distributed::remote_db::dead_wal_files::tests::a_generation_closed_before_any_region_store_gets_no_watermark_and_raises_no_alarm ... ok
+test distributed::remote_db::leased_tests::leased_worker_reports_two_slot_window_and_seal_shape ... ok
+test distributed::remote_db::leased_tests::leased_worker_without_window_reaches_credit_bound_and_preserves_admission_order ... ok
+test distributed::remote_db::lifecycle_tests::completed_owner_metadata_plateaus_once_the_retry_window_is_full ... ignored, writes past the 4,096-batch retry window; run by the gate's ignored-test stage
+test distributed::remote_db::leased_tests::sync_tier::synchronous_flush_failure_fail_stops_and_reports_every_member_unknown ... ok
+test distributed::remote_db::durable_cut_tests::synchronous_recovery_is_unchanged ... ok
+test distributed::remote_db::copy_durable_pass_tests::an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_every_key has been running for over 60 seconds
+test distributed::remote_db::dead_wal_files_tests::r1_events::r1_events_order_a_retirement_across_a_crash_before_unlink ... ok
+test distributed::remote_db::leased_tests::leased_worker_unknown_write_poison_stops_queued_commands ... ok
+test distributed::remote_db::copy_durable_pass_tests::an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_every_key ... ok
+test distributed::remote_db::dead_wal_files_tests::coordinator_pass_crash_cuts_match_the_no_gc_control has been running for over 60 seconds
+test distributed::remote_db::dead_wal_files_tests::dead_sealed_serving_file_is_unlinked_while_writes_continue has been running for over 60 seconds
+test distributed::remote_db::durable_cut_tests::extend_keeps_the_surviving_run_after_a_coordinator_crash ... ok
+test distributed::remote_db::live_bench_tests::leased_submit_redrain_defaults_on_and_round_trips_off ... ok
+test distributed::remote_db::live_bench_tests::live_bench_closed_loop ... ignored, explicit release-only workstation closed-loop measurement
+test distributed::remote_db::fencing_generations::tests::reservation_folds_the_previous_reservation_and_never_reuses_a_generation ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_native_tier_crash_after_a_deferred_pass_loses_no_value ... ok
+test distributed::remote_db::live_bench_tests::pin_read_lanes_defaults_off_and_validates_queue_count ... ok
+test distributed::remote_db::live_bench_tests::small_put_multiowner_workstation ... ignored, explicit four-owner small-put contention diagnosis; not hardware evidence
+test distributed::remote_db::live_bench_tests::write_overhead_attribution ... ignored, explicit release-only workstation write-overhead attribution; shared filesystem
+test distributed::remote_db::fencing_generations::tests::exhausted_generation_counter_mutates_nothing ... ok
+test distributed::remote_db::lifecycle_tests::concurrent_eviction_waits_for_pending_control ... ok
+test distributed::remote_db::durable_cut_tests::truncation_survives_every_later_crash ... ok
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_concurrent_every_leased_boundary ... ignored, exhaustive leased crash cuts in Native, GroupFlush and FUA
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_concurrent_leased_thousand_schedules ... ignored, 1000 seeded schedules per leased owner count/distribution/durability policy
+test distributed::remote_db::drop_cells_tests::reopen_recovers_drops_in_both_tiers_and_checkpoint_orderings has been running for over 60 seconds
+test distributed::remote_db::metrics_tests::the_coordinator_index_metrics_go_to_the_callers_registry ... ok
+test distributed::remote_db::durable_cut_tests::continuous_owners_keep_acknowledged_writes_above_an_aborted_version has been running for over 60 seconds
+test distributed::remote_db::durable_cut_tests::continuous_owners_keep_acknowledged_writes_above_an_aborted_version ... ok
+test distributed::remote_db::durable_cut_tests::restarted_owner_bounds_the_skip_at_its_recorded_sync has been running for over 60 seconds
+test distributed::remote_db::durable_cut_tests::restarted_owner_process_stops_extend_at_its_lost_version has been running for over 60 seconds
+test distributed::remote_db::durable_cut_tests::restarted_owner_process_stops_extend_at_its_lost_version ... ok
+test distributed::remote_db::model_check_tests::drop_cells_crash::drop_cells_crash_child ... ignored, subprocess entry point; invoked by the drop_cells crash tests
+test distributed::remote_db::model_check_tests::drop_cells_crash::drop_cells_crash_table ... ignored, full drop crash table; run in the 1,000-schedule sweep window
+test distributed::remote_db::format_gate_tests::exact_era_manifest_with_a_committed_checkpoint_is_refused_and_format_10_reopens ... ok
+test distributed::remote_db::model_check_tests::leased::write_model_leased_reopen_rejects_missing_target_identity ... ok
+test distributed::remote_db::fencing_generations::tests::coordinator_crash_cuts_before_and_during_reservation_and_fencing has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::coordinator_crash_cuts_inside_the_trim_transaction has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::empty_generation_without_data_is_trimmed has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::open_close_cycles_and_failed_opens_keep_retained_state_bounded_native has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::open_close_cycles_and_failed_opens_keep_retained_state_bounded_synchronous has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::owner_crash_inside_trim_resumes_at_owner_restart has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::retained_generation_unknown_to_the_authority_fails_closed ... ok
+test distributed::remote_db::model_check_tests::write_model_child ... ignored, subprocess entry point; invoked by write_model_seeded_crashes
+test distributed::remote_db::model_check_tests::write_model_crash_soak ... ignored, long seeded crash sweep; TH_MODEL_SEED=23063 TH_MODEL_ITERATIONS=32
+test distributed::remote_db::model_check_tests::write_model_oracle_rejects_lost_ack_partial_batch_and_reordered_real_time ... ok
+test distributed::remote_db::fencing_generations::tests::repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::unreferenced_generation_with_data_stays_retained_until_its_files_retire has been running for over 60 seconds
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close ... ok
+test distributed::remote_db::leased_tests::leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker ... ok
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_cold_live_read_returns_acknowledged_unadopted_value ... ok
+test distributed::remote_db::lifecycle_tests::public_diagnostic_controls_wait_for_pending_control ... ok
+test distributed::remote_db::live_bench_tests::lone_batch_with_empty_queue_is_submitted_without_waiting ... ok
+test distributed::remote_db::lifecycle_tests::cancelled_control_reply_drains_before_worker_shutdown has been running for over 60 seconds
+test distributed::remote_db::lifecycle_tests::completed_owner_metadata_is_bounded_across_lifetime_capacity_and_reopens has been running for over 60 seconds
+test distributed::remote_db::lifecycle_tests::cancelled_control_reply_drains_before_worker_shutdown ... ok
+test distributed::remote_db::lifecycle_tests::publication_failure_fences_and_recovers_dispatched_successor_group has been running for over 60 seconds
+test distributed::remote_db::open_tests::cpu_dma_latency_is_opt_in_and_serializes_only_when_enabled ... ok
+test distributed::remote_db::lifecycle_tests::skewed_submit_window_spills_one_partition_without_lifetime_rejection has been running for over 60 seconds
+test distributed::remote_db::lifecycle_tests::completed_owner_metadata_is_bounded_across_lifetime_capacity_and_reopens ... ok
+test distributed::remote_db::lifecycle_tests::sparse_ack_survives_crash_when_earlier_disjoint_batch_never_reached_wal has been running for over 60 seconds
+test distributed::remote_db::live_bench_tests::leased_settled_dataset_matches_inline_and_worker_lanes_in_both_tiers ... ok
+test distributed::remote_db::open_tests::non_default_native_values_reach_the_table ... ok
+test distributed::remote_db::lifecycle_tests::publication_failure_fences_and_recovers_dispatched_successor_group ... ok
+test distributed::remote_db::live_bench_tests::owner_initiator_map_is_pinned_across_authority_reopen has been running for over 60 seconds
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_retry_during_flight_after_publication_and_flush_in_flight ... ok
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_concurrent_bounded has been running for over 60 seconds
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_uncertain_append_fail_stops_and_recovers_identity has been running for over 60 seconds
+test distributed::remote_db::lifecycle_tests::skewed_submit_window_spills_one_partition_without_lifetime_rejection ... ok
+test distributed::remote_db::open_tests::the_carrier_parses_from_config_and_rejects_unknown_keys ... ok
+test distributed::remote_db::pending_read::admission_tests::a_charge_wider_than_the_packed_field_is_refused ... ok
+test distributed::remote_db::pending_read::admission_tests::a_release_before_registration_is_not_lost ... ok
+test distributed::remote_db::pending_read::admission_tests::a_stale_owner_handle_fails_after_close ... ok
+test distributed::remote_db::pending_read::admission_tests::an_empty_owner_may_exceed_its_share_once ... ok
+test distributed::remote_db::pending_read::admission_tests::an_owner_is_admitted_up_to_its_share_under_one_budget ... ok
+test distributed::remote_db::pending_read::admission_tests::byte_budget_is_never_over_reserved_under_contention ... ok
+test distributed::remote_db::pending_read::admission_tests::coalescing_is_exact_per_owner ... ok
+test distributed::remote_db::pending_read::admission_tests::each_packed_field_refuses_on_its_own ... ok
+test distributed::remote_db::pending_read::admission_tests::one_progress_wake_reaches_sixty_four_waiters ... ok
+test distributed::remote_db::pending_read::admission_tests::poison_wakes_every_waiter ... ok
+test distributed::remote_db::pending_read::admission_tests::reserve_and_release_races_keep_one_budget ... ok
+test distributed::remote_db::pending_read::admission_tests::the_fingerprint_index_hashes_deterministically_and_spreads ... ok
+test distributed::remote_db::pending_read::admission_tests::two_owners_never_exceed_the_cap_or_their_share ... ok
+test distributed::remote_db::pending_read::admission_tests::waiters_and_progress_race_without_stranding_a_reader ... ok
+test distributed::remote_db::pending_read::diagnostics::tests::a_refused_admission_is_not_an_nvme_completion ... ok
+test distributed::remote_db::pending_read::diagnostics::tests::completion_exports_match_the_pre_collapse_accounting ... ok
+test distributed::remote_db::pending_read::diagnostics::tests::lane_shards_export_one_sum ... ok
+test distributed::remote_db::pending_read::diagnostics::tests::read_completion_rmw_cost ... ignored, measurement: run with --ignored --nocapture
+test distributed::remote_db::pending_read::diagnostics::tests::the_timing_gate_closes_with_the_sample_budget ... ok
+test distributed::remote_db::pending_read::diagnostics::tests::unrelated_counters_keep_their_exports ... ok
+test distributed::remote_db::pending_read::flight_wait_tests::a_batch_notify_racing_the_park_is_never_lost ... ok
+test distributed::remote_db::pending_read::flight_wait_tests::a_busy_subscription_lock_records_a_contended_acquisition ... ok
+test distributed::remote_db::pending_read::flight_wait_tests::a_completion_published_before_the_wait_does_not_park_the_waiter ... ok
+test distributed::remote_db::pending_read::flight_wait_tests::a_completion_that_lands_after_the_park_wakes_the_waiter ... ok
+test distributed::remote_db::pending_read::flight_wait_tests::a_deadline_before_the_anchor_stays_expired ... ok
+test distributed::remote_db::pending_read::flight_wait_tests::bench_io_deadline_versus_mutex ... ignored
+test distributed::remote_db::pending_read::flight_wait_tests::io_deadline_round_trips_and_clears ... ok
+test distributed::remote_db::pending_read::flight_wait_tests::wait_until_reports_deadline_expiry_without_a_completion ... ok
+test distributed::remote_db::pending_read::flight_wait_tests::wait_until_with_an_expired_deadline_returns_immediately ... ok
+test distributed::remote_db::pending_read::lane_offer_tests::a_closed_lane_fails_the_offer_in_place ... ok
+test distributed::remote_db::pending_read::lane_offer_tests::a_full_lane_returns_the_newest_request_for_the_reactor ... ok
+test distributed::remote_db::pending_read::lane_offer_tests::a_lane_lost_after_the_count_releases_it_and_fails_the_request ... ok
+test distributed::remote_db::pending_read::lane_offer_tests::an_empty_lane_takes_the_request_in_one_hand_off ... ok
+test distributed::remote_db::pending_read::lane_tests::a_batch_read_i_o_deadline_must_stay_typed_and_retryable ... ok
+test distributed::remote_db::model_check_tests::drop_cells_crash::drop_cells_leased_crash_cuts has been running for over 60 seconds
+test distributed::remote_db::open_tests::a_crash_with_an_active_generation_replays_it_on_the_synchronous_tier ... ok
+test distributed::remote_db::lifecycle_tests::sparse_ack_survives_crash_when_earlier_disjoint_batch_never_reached_wal ... ok
+test distributed::remote_db::pending_read::lane_tests::a_copied_flight_result_keeps_its_error_kind ... ok
+test distributed::remote_db::pending_read::lane_tests::a_declined_inline_probe_and_its_fallback_share_one_lane ... ok
+test distributed::remote_db::pending_read::lane_tests::a_coalesced_page_does_not_join_an_inline_controller_decline ... ok
+test distributed::remote_db::pending_read::lane_tests::a_coalesced_reader_does_not_join_an_inline_controller_decline ... ok
+test distributed::remote_db::pending_read::lane_tests::a_duplicate_heavy_page_coalesces_to_one_member_per_position ... ok
+test distributed::remote_db::pending_read::lane_tests::a_lane_inline_retirement_wakes_the_admission_waiter ... ok
+test distributed::remote_db::pending_read::lane_tests::a_lane_read_does_not_need_the_owner_reactor ... ok
+test distributed::remote_db::model_check_tests::leased::write_model_leased_seeded_crashes has been running for over 60 seconds
+test distributed::remote_db::pending_read::lane_tests::a_follower_handoff_wake_is_not_missed ... ok
+test distributed::remote_db::pending_read::lane_tests::a_lane_start_waits_for_the_lent_cache_instead_of_building_one ... ok
+test distributed::remote_db::pending_read::lane_tests::a_page_wave_refused_by_an_inline_lane_retries_when_the_lane_retires ... ok
+test distributed::remote_db::pending_read::lane_tests::a_held_control_turn_does_not_stall_the_owners_other_lane ... ok
+test distributed::remote_db::pending_read::lane_tests::a_point_read_never_uses_the_decode_pool ... ok
+test distributed::remote_db::pending_read::lane_tests::a_published_completion_outlives_the_call_deadline ... ok
+test distributed::remote_db::pending_read::lane_tests::a_large_page_decodes_on_the_pool_in_slot_order ... ok
+test distributed::remote_db::open_tests::a_crash_with_an_active_generation_replays_it_on_the_native_tier has been running for over 60 seconds
+test distributed::remote_db::pending_read::lane_tests::a_ring_declined_read_retries_when_the_lane_retires ... ok
+test distributed::remote_db::pending_read::lane_tests::a_sequential_caller_reads_inline_once_both_lanes_are_warm ... ok
+test distributed::remote_db::pending_read::lane_tests::a_read_declines_a_held_control_turn_before_the_registry ... ok
+test distributed::remote_db::pending_read::lane_tests::a_pooled_page_names_the_member_that_fails ... ok
+test distributed::remote_db::pending_read::lane_tests::a_small_page_decodes_inline_on_the_caller ... ok
+test distributed::remote_db::pending_read::lane_tests::a_submission_time_timeout_is_retried_within_the_call_deadline ... ok
+test distributed::remote_db::pending_read::lane_tests::a_short_duplicate_page_coalesces_by_scanning_its_distinct_prefix ... ok
+test distributed::remote_db::pending_read::lane_tests::a_short_read_on_a_lost_controller_does_not_poison_the_authority ... ok
+test distributed::remote_db::pending_read::lane_tests::an_inline_caller_bounded_waits_for_a_peer_ring_token ... ok
+test distributed::remote_db::pending_read::lane_tests::admission_park_is_bounded_by_the_read_deadline ... ok
+test distributed::remote_db::pending_read::lane_tests::an_idle_lane_releases_its_unserved_pins_after_the_bound ... ok
+test distributed::remote_db::pending_read::lane_tests::an_inline_decline_without_a_grant_serves_the_exact_bytes_and_warms_the_lane ... ok
+test distributed::remote_db::pending_read::lane_tests::an_inline_read_i_o_deadline_must_stay_typed_and_retryable ... ok
+test distributed::remote_db::pending_read::lane_tests::an_unexplained_short_read_still_poisons_the_authority ... ok
+test distributed::remote_db::live_bench_tests::owner_initiator_map_is_pinned_across_authority_reopen ... ok
+test distributed::remote_db::pending_read::lane_tests::byte_limited_dispatch_splits_waves_and_preserves_order ... ok
+test distributed::remote_db::open_tests::a_crash_with_an_active_generation_replays_it_under_global_prefix_visibility has been running for over 60 seconds
+test distributed::remote_db::pending_read::lane_tests::coalesced_submissions_share_one_flight ... ok
+test distributed::remote_db::pending_read::lane_tests::inline_read_serves_a_cached_grant_and_skips_the_actor ... ok
+test distributed::remote_db::pending_read::lane_tests::inline_fallback_serves_through_the_lane_worker ... ok
+test distributed::remote_db::open_tests::a_crash_with_an_active_generation_replays_it_under_parallel_publication has been running for over 60 seconds
+test distributed::remote_db::pending_read::lane_tests::one_inline_flight_at_a_time_is_the_exclusive_limit ... ok
+test distributed::remote_db::pending_read::lane_tests::retirement_pause_refuses_outstanding_reads_and_blocks_admission ... ok
+test distributed::remote_db::pending_read::lane_tests::inline_reap_hands_off_to_a_pending_flight ... ok
+test distributed::remote_db::pending_read::lane_tests::the_ring_token_never_parks_an_inline_caller ... ok
+test distributed::remote_db::pending_read::lane_tests::stop_wakes_an_idle_lane_without_the_grant_release_timeout ... ok
+test distributed::remote_db::pending_read::live_lane::tests::a_queued_command_is_received_by_the_spin_without_parking ... ok
+test distributed::remote_db::pending_read::read_trace::tests::a_spent_sample_touches_no_mutex ... ok
+test distributed::remote_db::pending_read::read_trace::tests::bounded_groups_status_and_generations ... ok
+test distributed::remote_db::pending_read::live_lane::tests::an_empty_wait_still_parks_after_the_spin ... ok
+test distributed::remote_db::pending_read::read_trace::tests::byte_budget_drops_calls_and_children ... ok
+test distributed::remote_db::pending_read::read_trace::tests::contended_group_creation_is_shed_and_counted_once ... ok
+test distributed::remote_db::pending_read::read_trace::tests::tokens_overflow_and_contention_are_explicit ... ok
+test distributed::remote_db::pending_read::tests::live_read_lane_pin_failure_is_counted_without_failing_the_read ... ok
+test distributed::remote_db::pending_read::lane_tests::poison_wakes_an_inline_waiter ... ok
+test distributed::remote_db::pending_read::lane_tests::shutdown_keeps_the_cache_until_an_inline_call_retires_its_flight ... ok
+test distributed::remote_db::open_tests::clean_restart_replays_only_the_tail_and_creates_no_export has been running for over 60 seconds
+test distributed::remote_db::durable_cut_tests::restarted_owner_bounds_the_skip_at_its_recorded_sync ... ok
+test distributed::remote_db::open_tests::a_crash_with_an_active_generation_replays_it_on_the_native_tier ... ok
+test distributed::remote_db::open_tests::sealed_and_abandoned_older_generations_both_reopen ... ok
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_concurrent_bounded ... ok
+test distributed::remote_db::pipeline_tests::distinct_keys_with_same_native_reduction_cannot_publish_out_of_order ... ok
+test distributed::remote_db::open_tests::open_write_reopen_read_on_the_native_tier has been running for over 60 seconds
+test distributed::remote_db::open_tests::a_crash_with_an_active_generation_replays_it_under_global_prefix_visibility ... ok
+test distributed::remote_db::open_tests::open_write_reopen_read_on_the_synchronous_tier has been running for over 60 seconds
+test distributed::remote_db::model_check_tests::concurrent_model::write_model_uncertain_append_fail_stops_and_recovers_identity ... ok
+test distributed::remote_db::open_tests::open_write_reopen_read_under_global_prefix_visibility has been running for over 60 seconds
+test distributed::remote_db::open_tests::open_write_reopen_read_under_parallel_publication has been running for over 60 seconds
+test distributed::remote_db::open_tests::recovery_stats_report_the_control_region_load has been running for over 60 seconds
+test distributed::remote_db::pipeline_tests::drain_refills_a_ready_node_while_the_first_logical_group_is_stalled ... ok
+test distributed::remote_db::open_tests::open_write_reopen_read_on_the_native_tier ... ok
+test distributed::remote_db::open_tests::a_crash_with_an_active_generation_replays_it_under_parallel_publication ... ok
+test distributed::remote_db::pipeline_tests::native_parity_gates::ordered_scans_match_native_and_the_model_without_and_with_a_held_checkpoint ... ok
+test distributed::remote_db::open_tests::recovery_stats_report_the_control_region_load ... ok
+test distributed::remote_db::open_tests::open_write_reopen_read_on_the_synchronous_tier ... ok
+test distributed::remote_db::open_tests::open_write_reopen_read_under_parallel_publication ... ok
+test distributed::remote_db::open_tests::open_write_reopen_read_under_global_prefix_visibility ... ok
+test distributed::remote_db::pipeline_tests::nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit ... ok
+test distributed::remote_db::pipeline_tests::native_parity_gates::golden_phases_keep_native_and_hybrid_equal_to_the_sequential_model ... ok
+test distributed::remote_db::fencing_generations::tests::open_close_cycles_and_failed_opens_keep_retained_state_bounded_synchronous ... ok
+test distributed::remote_db::pipeline_tests::same_shard_window_appends_successor_before_prefix_is_durable ... ok
+test distributed::remote_db::pipeline_tests::sparse_publication_retains_bounded_window_until_earlier_prefix_publishes ... ok
+test distributed::remote_db::read_cache::entry_charge_tests::a_small_value_working_set_at_a_quarter_of_the_slots_hits_after_one_fill ... ok
+test distributed::remote_db::read_cache::entry_charge_tests::the_charge_floor_keeps_fixed_slot_metadata_within_the_8_percent_budget ... ok
+test distributed::remote_db::read_cache::entry_charge_tests::the_charge_floor_leaves_the_replay_shape_byte_limited ... ok
+test distributed::remote_db::read_cache::entry_charge_tests::the_charge_model_sizes_are_pinned_to_literals ... ok
+test distributed::remote_db::read_cache::tests::admission_preflight_skips_detachment_without_double_counting_cold_writes ... ok
+test distributed::remote_db::read_cache::tests::block_backed_fills_never_pin_their_block_and_budget_bounds_retained_memory ... ok
+test distributed::remote_db::read_cache::tests::cached_fill_does_not_retain_a_custom_large_byte_owner ... ok
+test distributed::remote_db::read_cache::tests::clear_resets_entries_and_counters_but_keeps_the_policy ... ok
+test distributed::remote_db::read_cache::tests::disabled_and_too_small_budgets_allocate_nothing ... ok
+test distributed::remote_db::read_cache::tests::disabled_cache_takes_no_lock_and_records_no_counter ... ok
+test distributed::remote_db::read_cache::tests::duplicate_fill_does_not_reallocate_or_change_accounting ... ok
+test distributed::remote_db::read_cache::tests::empty_value_is_retained_and_absence_is_never_filled ... ok
+test distributed::remote_db::read_cache::tests::every_fill_is_detached_from_large_allocations ... ok
+test distributed::remote_db::read_cache::tests::exact_reference_separates_current_and_checkpoint_versions ... ok
+test distributed::remote_db::read_cache::tests::hits_clone_only_the_value_and_a_different_identity_misses ... ok
+test distributed::remote_db::read_cache::tests::insertion_bypasses_after_bounded_clock_work ... ok
+test distributed::remote_db::read_cache::tests::large_budget_metadata_is_predictable_without_allocating ... ok
+test distributed::remote_db::read_cache::tests::local_clock_protects_reused_entries_before_single_use_collisions ... ok
+test distributed::remote_db::read_cache::tests::lookup_checks_full_identity_after_fingerprint_collision ... ok
+test distributed::remote_db::read_cache::tests::oversized_fills_leave_existing_data_untouched ... ok
+test distributed::remote_db::read_cache::tests::per_keyspace_counters_follow_lookup_and_evicted_entry_ownership ... ok
+test distributed::remote_db::read_cache::tests::policy_oversized_demand_preserves_resident_entries ... ok
+test distributed::remote_db::read_cache::tests::protected_summary_entries_survive_streaming_warm_and_demand_churn ... ok
+test distributed::remote_db::read_cache::tests::regular_demand_can_fill_before_protected_writes ... ok
+test distributed::remote_db::read_cache::tests::regular_demand_reclaims_only_protected_capacity_above_the_floor ... ok
+test distributed::remote_db::read_cache::tests::repeated_miss_earns_admission_but_one_touch_cannot_replace_a_hot_set ... ok
+test distributed::remote_db::read_cache::tests::shard_count_follows_budget_and_small_budgets_stay_single_table ... ok
+test distributed::remote_db::read_cache::tests::shards_are_independent_and_statistics_sum_across_them ... ok
+test distributed::remote_db::read_cache::tests::sui_shape_skip_set_exempts_only_low_reuse_aliases ... ok
+test distributed::remote_db::read_cache::tests::sustained_pressure_bounds_payload_plus_all_reserved_metadata ... ok
+test distributed::remote_db::read_cache::tests::write_churn_reuses_probation_without_displacing_read_hot_values ... ok
+test distributed::remote_db::recovery_contract_tests::an_absent_recovery_key_means_native_and_is_not_serialized ... ok
+test distributed::remote_db::recovery_contract_tests::an_unknown_recovery_contract_is_refused_at_parse ... ok
+test distributed::remote_db::recovery_contract_tests::both_contracts_have_a_distinct_label ... ok
+test distributed::remote_db::recovery_contract_tests::the_committed_witness_contract_round_trips_by_name ... ok
+test distributed::remote_db::pipeline_tests::acknowledged_writes_are_visible_to_reads ... ok
+test distributed::remote_db::pipeline_tests::busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses has been running for over 60 seconds
+test distributed::remote_db::pipeline_tests::conflicting_and_transitive_batches_wait_for_their_whole_predecessors has been running for over 60 seconds
+test distributed::remote_db::reduced_key_batch_tests::a_corrupt_member_frame_fails_the_whole_reduced_batch ... FAILED
+test distributed::remote_db::pipeline_tests::observed_stale_epoch_read_stops_authority_before_any_later_cache_hit ... ok
+test distributed::remote_db::pipeline_tests::full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state has been running for over 60 seconds
+test distributed::remote_db::pipeline_tests::write_profile_limit_stops_dispatch_after_one_selected_append ... ok
+test distributed::remote_db::pipeline_tests::large_groups_bypass_small_tail_window_but_respect_admission_cap has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::empty_generation_without_data_is_trimmed ... ok
+test distributed::remote_db::reduced_key_batch_tests::a_reduced_multi_get_across_a_page_boundary_keeps_every_slot ... ok
+test distributed::remote_db::open_tests::clean_restart_replays_only_the_tail_and_creates_no_export ... ok
+test distributed::remote_db::reduced_key_batch_tests::a_reduced_multi_get_fetches_each_owner_once_for_unloaded_cells ... ok
+test distributed::remote_db::relocation::unit_tests::a_forced_store_is_bounded_by_its_flush_frontier_not_its_cut ... ok
+test distributed::remote_db::relocation::unit_tests::a_partial_file_never_becomes_a_target ... ok
+test distributed::remote_db::relocation::unit_tests::a_sealed_clean_tail_rounds_up_to_the_end_of_its_last_file ... ok
+test distributed::remote_db::relocation::unit_tests::a_sealed_stream_the_scan_did_not_finish_rounds_down ... ok
+test distributed::remote_db::relocation::unit_tests::a_sealed_stream_with_a_stop_or_a_budget_cut_rounds_down ... ok
+test distributed::remote_db::relocation::unit_tests::a_serving_stream_tail_is_never_rounded_up ... ok
+test distributed::remote_db::relocation::unit_tests::a_stop_ends_the_stop_stream_and_bounds_the_others ... ok
+test distributed::remote_db::relocation::unit_tests::a_store_that_did_not_store_is_never_usable ... ok
+test distributed::remote_db::relocation::unit_tests::a_two_generation_cell_classifies_by_its_own_stream ... ok
+test distributed::remote_db::relocation::unit_tests::an_unforced_store_must_cover_the_scan_cut_itself ... ok
+test distributed::remote_db::relocation::unit_tests::callback_starts_only_move_up ... ok
+test distributed::remote_db::relocation::unit_tests::callback_starts_reject_a_misaligned_or_unretained_stream ... ok
+test distributed::remote_db::relocation::unit_tests::no_stop_and_nothing_above_the_cut_has_no_terminal ... ok
+test distributed::remote_db::relocation::unit_tests::one_unprocessed_batch_at_the_cut_gives_the_pass_a_terminal ... ok
+test distributed::remote_db::relocation::unit_tests::span_budget_consumes_the_oldest_generation_first ... ok
+test distributed::remote_db::relocation::unit_tests::span_budget_never_passes_a_stream_end ... ok
+test distributed::remote_db::relocation::unit_tests::span_budget_takes_at_least_one_whole_file ... ok
+test distributed::remote_db::pipeline_tests::conflicting_and_transitive_batches_wait_for_their_whole_predecessors ... ok
+test distributed::remote_db::pipeline_tests::submit_many_rejects_late_conflicts_without_admitting_a_prefix ... ok
+test distributed::remote_db::pipeline_tests::tail_flush_respects_bounded_leased_frame_window ... ok
+test distributed::remote_db::pipeline_tests::lone_worker_append_keeps_durability_and_unknown_response_recovery_rules has been running for over 60 seconds
+test distributed::remote_db::pipeline_tests::paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk ... ok
+test distributed::remote_db::reduced_key_batch_tests::a_reduced_multi_get_binds_a_shared_reduction_to_the_members_own_key ... ok
+test distributed::remote_db::pipeline_tests::lost_append_response_blocks_cached_reads_and_reopen_recovers_uncertain_group has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims ... ok
+test distributed::remote_db::relocation_copy_cas_tests::a_rewrite_between_the_copy_and_the_re_point_keeps_the_newer_position ... ok
+test distributed::remote_db::dead_wal_files_tests::dead_sealed_serving_file_is_unlinked_while_writes_continue ... ok
+test distributed::remote_db::pipeline_tests::busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses ... ok
+test distributed::remote_db::pipeline_tests::lost_append_response_blocks_cached_reads_and_reopen_recovers_uncertain_group ... ok
+test distributed::remote_db::pipeline_tests::large_groups_bypass_small_tail_window_but_respect_admission_cap ... ok
+test distributed::remote_db::fencing_generations::tests::unreferenced_generation_with_data_stays_retained_until_its_files_retire ... ok
+test distributed::remote_db::pipeline_tests::lone_worker_append_keeps_durability_and_unknown_response_recovery_rules ... ok
+test distributed::remote_db::pipeline_tests::tail_flush_dispatches_third_group_before_prior_durability ... ok
+test distributed::remote_db::pipeline_tests::preparation_budget_and_lost_reply_keep_the_existing_failure_contract has been running for over 60 seconds
+test distributed::remote_db::pipeline_tests::submit_many_preserves_order_retries_and_complete_recovery ... ok
+test distributed::remote_db::pipeline_tests::full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state ... ok
+test distributed::remote_db::relocation_tests::observed_pass_slot_is_busy_while_occupied ... ok
+test distributed::remote_db::relocation_tests::a_rewrite_after_the_scan_cut_survives_the_unread_drop ... ok
+test distributed::remote_db::pipeline_tests::preparation_budget_and_lost_reply_keep_the_existing_failure_contract ... ok
+test distributed::remote_db::pipeline_tests::schedule_sweep::concurrent_schedule_sweep_matches_the_sequential_model has been running for over 60 seconds
+test distributed::remote_db::relocation::promoted_l1_tests::a_promoted_l1_entry_is_repointed_before_its_file_is_retired ... ok
+test distributed::remote_db::relocation_tests::callbacks_follow_global_version_order_across_owners_and_end_at_first_stop ... ok
+test distributed::remote_db::reduced_key_batch_tests::a_reduced_multi_get_answers_every_key_like_a_scalar_get ... ok
+test distributed::remote_db::retained_generation_tests::an_older_row_does_not_advance_while_the_cut_has_not_crossed_its_generation ... ok
+test distributed::remote_db::recovery_contract_tests::the_open_wires_the_ledger_only_for_the_opt_in_contract has been running for over 60 seconds
+test distributed::remote_db::recovery_contract_tests::the_open_wires_the_ledger_only_for_the_opt_in_contract ... ok
+test distributed::remote_db::seal_mode_config_tests::absent_seal_and_publication_keys_mean_today_and_are_not_serialized ... ok
+test distributed::remote_db::seal_mode_config_tests::parallel_publication_validates_with_the_tracker_landed ... ok
+test distributed::remote_db::seal_mode_config_tests::the_work_conserving_mode_and_publication_knobs_round_trip_by_name ... ok
+test distributed::remote_db::authority_lifecycle::e2e_tests::coordinator_drop_recovers_from_a_crash_at_every_boundary ... ok
+test distributed::remote_db::reduced_key_batch_tests::a_reduced_multi_get_repairs_a_retired_member_and_fails_other_kinds has been running for over 60 seconds
+test distributed::remote_db::reduced_key_batch_tests::a_reduced_multi_get_repairs_a_retired_member_and_fails_other_kinds ... ok
+test distributed::remote_db::relocation_tests::stop_semantics_follow_the_native_whole_file_gate ... ok
+test distributed::remote_db::relocation_tests::restart_after_completed_pass_is_idempotent ... ok
+test distributed::remote_db::relocation_tests::no_stop_matches_native_and_leaves_every_key ... ok
+test distributed::remote_db::relocation_tests::crash_after_start_persist_before_prune_keeps_removals_and_start ... ok
+test distributed::remote_db::stream_positions::tests::a_reservation_at_the_bound_is_accepted_and_one_past_it_is_refused ... ok
+test distributed::remote_db::stream_positions::tests::a_seeded_aborted_generation_is_retirable_and_an_unseeded_one_is_not ... ok
+test distributed::remote_db::stream_positions::tests::a_served_generation_an_owner_did_not_report_fails_the_open ... ok
+test distributed::remote_db::stream_positions::tests::admission_fails_closed_at_the_stream_bound ... ok
+test distributed::remote_db::stream_positions::tests::admission_refuses_a_stream_that_is_not_a_retained_fencing_generation ... ok
+test distributed::remote_db::stream_positions::tests::recorded_extents_only_grow ... ok
+test distributed::remote_db::stream_positions::tests::seeding_gives_every_owner_and_retained_generation_an_entry ... ok
+test distributed::remote_db::stream_positions::tests::soft_pressure_starts_at_75_percent_of_the_bound_and_not_before ... ok
+test distributed::remote_db::stream_positions::tests::the_seed_never_exceeds_the_stream_bound ... ok
+test distributed::remote_db::stream_positions::tests::the_seed_path_reports_the_short_invariant_and_the_reservation_the_operator_message ... ok
+test distributed::remote_db::relocation_tests::one_owner_matches_native_gate_callbacks_frontiers_and_state has been running for over 60 seconds
+test distributed::remote_db::retained_generation_counter_tests::a_retained_generation_without_a_stored_row_is_replayed_from_zero_and_counted_once has been running for over 60 seconds
+test distributed::remote_db::retained_generation_counter_tests::an_older_row_without_a_known_end_is_carried_counted_and_never_dropped has been running for over 60 seconds
+test distributed::remote_db::retained_generation_tests::a_front_stored_for_generation_one_survives_the_first_store_of_generation_two ... ok
+test distributed::remote_db::retained_generation_counter_tests::the_ordinary_retained_generation_path_leaves_every_alarm_counter_at_zero has been running for over 60 seconds
+test distributed::remote_db::retained_generation_counter_tests::an_older_row_without_a_known_end_is_carried_counted_and_never_dropped ... ok
+test distributed::remote_db::retained_generation_counter_tests::the_stale_row_of_a_trimmed_generation_is_skipped_and_counted_once has been running for over 60 seconds
+test distributed::remote_db::retained_generation_tests::a_covered_retained_generation_retires_its_files_and_is_trimmed_at_the_next_open has been running for over 60 seconds
+test distributed::remote_db::retained_generation_counter_tests::a_retained_generation_without_a_stored_row_is_replayed_from_zero_and_counted_once ... ok
+test distributed::remote_db::stream_bound_tests::the_pressure_gauge_fires_at_75_percent_of_the_bound_and_not_below ... ok
+test distributed::remote_db::authority_lifecycle::e2e_tests::coordinator_provision_recovers_from_a_crash_at_every_boundary ... ok
+test distributed::remote_db::retained_generation_tests::a_crash_at_every_snapshot_boundary_never_leaves_an_older_row_above_its_end has been running for over 60 seconds
+test distributed::remote_db::retained_generation_tests::a_region_stored_by_a_later_generation_names_every_retained_generation ... ok
+test distributed::remote_db::retained_generation_tests::a_sealed_stream_ending_mid_file_gets_its_callback_start_adopted has been running for over 60 seconds
+test distributed::remote_db::retained_generation_tests::a_stale_relocation_update_does_not_replace_an_overwrite has been running for over 60 seconds
+test distributed::remote_db::sui_adapter_tests::sui_cell_pruning_drops_more_keys_than_one_batch_admits ... ok
+test distributed::remote_db::retained_generation_counter_tests::the_ordinary_retained_generation_path_leaves_every_alarm_counter_at_zero ... ok
+test distributed::remote_db::retained_generation_tests::a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim has been running for over 60 seconds
+test distributed::remote_db::sealed_read_pin_tests::a_sealed_generation_read_after_a_reopen_holds_an_owner_pin ... ok
+test distributed::remote_db::sui_adapter_tests::sui_native_cell_pruning_durable_deletion_survives_reopen ... ok
+test distributed::remote_db::sui_adapter_tests::sui_native_cell_pruning_propagates_durability_barrier_failure ... ok
+test distributed::remote_db::retained_generation_tests::a_covered_retained_generation_retires_its_files_and_is_trimmed_at_the_next_open ... ok
+test distributed::remote_db::sealed_read_pin_tests::close_releases_retained_lane_pins_before_seal ... ok
+test distributed::remote_db::sui_adapter_tests::sui_iterator_rechecks_authority_health_before_yielding_prefetched_rows ... ok
+test distributed::remote_db::sui_adapter_tests::a_checkpoint_drains_before_it_pins_the_floor ... ok
+test distributed::remote_db::retained_generation_tests::a_trimmed_generation_is_dropped_from_the_next_stored_region has been running for over 60 seconds
+test distributed::remote_db::retained_generation_tests::an_older_generation_adds_at_most_its_last_fragment_to_the_replay has been running for over 60 seconds
+test distributed::remote_db::sealed_read_pin_tests::a_serving_generation_read_holds_an_owner_pin ... ok
+test distributed::remote_db::retained_generation_tests::a_sealed_stream_ending_mid_file_gets_its_callback_start_adopted ... ok
+test distributed::remote_db::tests::auto_read_lanes_take_half_the_host_cpus_for_every_owner ... ok
+test distributed::remote_db::sui_adapter_tests::sui_grouped_scan_keeps_order_while_one_storage_lane_is_stalled ... ok
+test distributed::remote_db::sui_adapter_tests::sui_scan_filters_reduced_boundary_candidates_by_verified_full_key ... ok
+test distributed::remote_db::retained_generation_tests::a_trimmed_generation_is_dropped_from_the_next_stored_region ... ok
+test distributed::remote_db::retained_generation_tests::an_older_generation_adds_at_most_its_last_fragment_to_the_replay ... ok
+test distributed::remote_db::sui_timing_metrics_tests::fallible_scrape_exports_every_infallible_counter ... ok
+test distributed::remote_db::tests::endpoint_fanout_is_bounded_ordered_and_joins_even_failed_waves ... ok
+test distributed::remote_db::model_check_tests::drop_cells_crash::drop_cells_leased_crash_cuts ... ok
+test distributed::remote_db::sui_adapter_tests::sui_adapter_concurrent_reads_with_one_credit_and_atomic_batch_failure ... ok
+test distributed::remote_db::sui_adapter_tests::sui_adapter_variable_prefix_bounds_and_bulk_order ... ok
+test distributed::remote_db::sui_timing_metrics_tests::remote_engine_op_counts_match_native_db ... ok
+test distributed::remote_db::retained_generation_tests::a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim ... ok
+test distributed::remote_db::tests::campaign_lanes8_five_owner_cell_fits_its_planned_allowance ... ok
+test distributed::remote_db::sui_adapter_tests::sui_adapter_hash_enumeration_and_reduced_key_collisions ... ok
+test distributed::remote_db::retained_generation_tests::an_overwrite_during_a_durable_relocation_copy_survives_reopen ... ok
+test distributed::remote_db::tests::leased_seal_policy_defaults_parse_and_validate ... ok
+test distributed::remote_db::tests::inline_reads_per_lane_default_to_eight_and_validate_bounds ... ok
+test distributed::remote_db::tests::explicit_cache_host_slice_accepts_large_budgets_and_rejects_overflow ... ok
+test distributed::remote_db::tests::failed_parallel_connect_does_not_reserve_or_escape_an_authority ... ok
+test distributed::remote_db::tests::live_frame_can_fill_one_fragment ... ok
+test distributed::remote_db::tests::owner_connection_budget_covers_the_automatic_lane_cap ... ok
+test distributed::remote_db::tests::open_refuses_an_oversized_lane_count_before_authority_mutation ... ok
+test distributed::remote_db::retained_generation_tests::a_stale_relocation_update_does_not_replace_an_overwrite ... ok
+test distributed::remote_db::tests::a_damaged_referenced_value_is_never_served_as_absence ... ok
+test distributed::remote_db::tests::a_failed_read_setup_leaves_the_registry_lock_free ... ok
+test distributed::remote_db::tests::read_lanes_default_to_parallelism_and_validate_bounds ... ok
+test distributed::remote_db::tests::read_lane_memory_charge_refuses_an_oversized_lane_count ... ok
+test distributed::remote_db::retained_generation_counter_tests::the_stale_row_of_a_trimmed_generation_is_skipped_and_counted_once ... ok
+test distributed::remote_db::stream_bound_tests::a_database_one_generation_below_the_bound_opens_reserves_and_trims has been running for over 60 seconds
+test distributed::remote_db::stream_bound_tests::a_reservation_at_the_bound_is_refused_with_nothing_persisted_or_fenced has been running for over 60 seconds
+test distributed::remote_db::tests::pre_generation_authority_manifest_is_rejected_without_rewrite ... ok
+test distributed::remote_db::stream_bound_tests::a_reservation_at_the_bound_is_refused_with_nothing_persisted_or_fenced ... ok
+test distributed::remote_db::tests::submit_many_answers_retries_and_deduplicates_the_window ... ok
+test distributed::remote_db::tests::benchmark_owner_lookup_uses_authoritative_reference_and_reports_absence ... ok
+test distributed::remote_db::tests::empty_owner_identity_map_preserves_manifest_bytes ... ok
+test distributed::remote_db::tests::unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained ... ok
+test distributed::remote_db::value_cache_tests::a_checkpoint_read_serves_the_as_of_value_without_refilling ... ok
+test distributed::remote_db::value_cache_tests::a_concurrent_overwrite_and_remove_never_rewinds_a_batch_slot ... ok
+test distributed::remote_db::value_cache_tests::a_filtered_keyspace_batch_stays_index_first ... ok
+test distributed::remote_db::tests::native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled ... ok
+test distributed::remote_db::value_cache_tests::a_published_value_is_resident_and_costs_no_owner_read ... ok
+test distributed::remote_db::tests::recorded_live_identity_cannot_reopen_as_tcp ... ok
+test distributed::remote_db::visibility_config_tests::an_absent_visibility_key_means_native_and_is_not_serialized ... ok
+test distributed::remote_db::visibility_config_tests::an_unknown_visibility_mode_is_refused_at_parse ... ok
+test distributed::remote_db::visibility_config_tests::both_visibility_modes_round_trip_by_name ... ok
+test distributed::remote_db::visibility_config_tests::the_modes_have_distinct_labels_and_the_default_is_native ... ok
+test distributed::remote_db::value_cache_tests::a_mixed_batch_fetches_each_owner_once_for_the_misses_only ... ok
+test distributed::remote_db::value_cache_tests::a_refused_write_leaves_no_resident_value ... ok
+test distributed::remote_db::value_cache_tests::a_batch_of_unloaded_cells_fetches_each_owner_once ... ok
+test distributed::remote_db::sui_adapter_tests::sui_adapter_pages_reverse_bounds_snapshot_and_reopen has been running for over 60 seconds
+test distributed::remote_db::wal_replay_tests::removed_mode_keys_fail_config_parse ... ok
+test distributed::remote_db::sui_adapter_tests::sui_cell_pruning_uses_reduced_full_cell_range_and_survives_reopen has been running for over 60 seconds
+test distributed::remote_db::sui_adapter_tests::sui_cell_pruning_uses_reduced_full_cell_range_and_survives_reopen ... ok
+test distributed::remote_db::tests::checkpoint_is_not_adopted_until_every_required_shard_is_fenced ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_pending_budget_requires_one_whole_group_per_owner ... ok
+test distributed::remote_db::sui_adapter_tests::sui_adapter_pages_reverse_bounds_snapshot_and_reopen ... ok
+test distributed::remote_db::tests::a_read_checkpoint_from_an_earlier_open_is_refused has been running for over 60 seconds
+test distributed::remote_db::tests::a_read_checkpoint_from_an_earlier_open_is_refused ... ok
+test distributed::remote_db::fencing_generations::tests::open_close_cycles_and_failed_opens_keep_retained_state_bounded_native ... ok
+test distributed::remote_db::tests::checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts has been running for over 60 seconds
+test distributed::remote_db::tests::failed_setup_joins_owned_workers_and_next_open_reserves_a_new_epoch has been running for over 60 seconds
+test distributed::remote_db::value_cache_tests::a_batch_matches_native_multi_get_with_the_cache_on_and_off ... ok
+test distributed::remote_db::tests::legacy_manifest_modes_fail_open_before_any_mutation has been running for over 60 seconds
+test distributed::remote_db::wal_replay_tests::a_corrupted_durable_value_is_refused_and_counted ... ok
+test distributed::remote_db::write_core::allocation::tests::a_cap_hit_pins_the_floor_until_the_target_passes_it ... ok
+test distributed::remote_db::write_core::allocation::tests::a_no_op_drain_does_not_move_the_start ... ok
+test distributed::remote_db::write_core::allocation::tests::an_empty_stream_replays_from_the_tail ... ok
+test distributed::remote_db::write_core::allocation::tests::an_unpublished_reservation_after_a_store_stays_in_the_replay_window ... ok
+test distributed::remote_db::write_core::allocation::tests::drain_pops_only_below_the_stored_target ... ok
+test distributed::remote_db::write_core::allocation::tests::releasing_the_floor_restores_the_start_above_the_new_head ... ok
+test distributed::remote_db::write_core::allocation::tests::reserve_keeps_the_oldest_outstanding_start ... ok
+test distributed::remote_db::write_core::completion::tests::a_permit_returns_only_the_slots_its_frame_did_not_spend ... ok
+test distributed::remote_db::write_core::completion::tests::a_publication_budget_is_all_or_nothing_at_its_bound ... ok
+test distributed::remote_db::tests::parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries ... ok
+test distributed::remote_db::visibility_config_tests::the_selected_mode_reaches_the_live_read_cut ... ok
+test distributed::remote_db::value_cache_tests::a_reopen_refills_the_cache_from_the_owner ... ok
+test distributed::remote_db::tests::open_keeps_the_callers_relocation_filters_and_compactors has been running for over 60 seconds
+test distributed::remote_db::tests::unusable_read_capacity_is_rejected_before_authority_mutation has been running for over 60 seconds
+test distributed::remote_db::transports::tests::clean_reopen_treats_a_retry_as_a_new_write_in_the_new_epoch has been running for over 60 seconds
+test distributed::remote_db::transports::tests::failed_checkpoint_shutdown_recovers_durable_tail has been running for over 60 seconds
+test distributed::remote_db::wal_replay_tests::wal_replay_durable_owner_loss_above_the_checkpoint_fails_closed ... ok
+test distributed::remote_db::tests::failed_setup_joins_owned_workers_and_next_open_reserves_a_new_epoch ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_reopen_fails_when_owner_wal_ends_below_checkpoint_position ... ok
+test distributed::remote_db::write_core::dependencies::tests::dependency_registry_orders_same_key ... ok
+test distributed::remote_db::write_core::inflight::tests::locked_window_freezes_and_updates_every_operation ... ok
+test distributed::remote_db::write_core::inflight::tests::one_generation_owns_an_operation_until_retirement ... ok
+test distributed::remote_db::write_core::owner_queue::tests::allocated_head_and_group_budget_block_later_entries ... ok
+test distributed::remote_db::write_core::owner_queue::tests::ordered_control_fence_stops_ready_and_aborted_entries ... ok
+test distributed::remote_db::write_core::owner_queue::tests::owner_queue_wake_never_lost ... ok
+test distributed::remote_db::write_core::owner_queue::tests::the_stage_token_rides_each_ready_batch ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_reopen_fails_when_owner_wal_is_short_below_its_durable_end ... ok
+test distributed::remote_db::write_core::owner_sender::tests::expired_full_control_has_no_effect_and_receiver_drop_wakes_waiters ... ok
+test distributed::remote_db::write_core::owner_sender::tests::explicit_close_wakes_full_sender_and_retains_only_admitted_commands ... ok
+test distributed::remote_db::write_core::owner_sender::tests::full_control_wait_releases_order_and_recaptures_its_fence ... ok
+test distributed::remote_db::write_core::core::tests::finish_failure_releases_every_waiter_without_reusing_unknowns ... ok
+test distributed::remote_db::tests::legacy_manifest_modes_fail_open_before_any_mutation ... ok
+test distributed::remote_db::write_core::completion::tests::uncertain_append_fails_every_slot_without_reclaiming_a_generation ... ok
+test distributed::remote_db::value_cache_tests::an_unloaded_cell_reads_from_its_owner ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_second_crash_repeats_suffix_before_committing_completion ... ok
+test distributed::remote_db::write_core::core::tests::begin_failure_fences_cached_and_completed_values_before_notifications ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position ... ok
+test distributed::remote_db::write_core::core::tests::readable_wait_split_charges_the_earlier_prefix ... ok
+test distributed::remote_db::tests::open_keeps_the_callers_relocation_filters_and_compactors ... ok
+test distributed::remote_db::value_cache_tests::a_retired_batch_member_falls_back_and_other_kinds_fail ... ok
+test distributed::remote_db::write_core::core::tests::publication_actor_evidence_is_recorded_on_the_publishing_pass ... ok
+test distributed::remote_db::value_cache_tests::a_cached_and_an_uncached_database_answer_identically has been running for over 60 seconds
+test distributed::remote_db::write_core::core::tests::sparse_view_excludes_exactly_unpublished_and_floor_passes_resolved ... ok
+test distributed::remote_db::write_core::owner_sender::tests::control_handles_preserve_closed_and_deadline_admission_errors ... ok
+test distributed::remote_db::write_core::publisher_actor::inline_combine_tests::a_frame_queued_behind_the_actor_holding_the_lock_is_drained_when_it_resumes ... ok
+test distributed::remote_db::wal_replay_tests::empty_unallocated_successor_wal_file_reopens ... ok
+test distributed::remote_db::transports::tests::failed_checkpoint_shutdown_recovers_durable_tail ... ok
+test distributed::remote_db::relocation_tests::one_owner_matches_native_gate_callbacks_frontiers_and_state ... ok
+test distributed::remote_db::write_core::publisher_actor::inline_combine_tests::a_frame_falling_back_on_a_busy_lock_is_drained_by_the_woken_actor ... ok
+test distributed::remote_db::write_core::publisher_actor::inline_combine_tests::a_fail_stop_in_a_combined_pass_installs_every_outcome_and_returns_every_slot ... ok
+test distributed::remote_db::write_core::publisher_actor::inline_combine_tests::a_combine_retry_that_expires_its_budget_leaves_the_burst_to_the_actor ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_pinned_tracker_gates_slot_reuse ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_same_key_chain_orders_writes ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_shutdown_drains_after_acked_writes ... ok
+test distributed::remote_db::write_core::publisher_actor::inline_combine_tests::a_combine_retry_that_takes_the_lock_publishes_the_queued_burst ... ok
+test distributed::remote_db::write_core::publisher_actor::tests::publication_work_pops_in_increasing_sequence_order ... ok
+test distributed::remote_db::tests::unusable_read_capacity_is_rejected_before_authority_mutation ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_writes_publish_settle_and_drain ... ok
+test distributed::remote_db::tests::checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts ... ok
+test distributed::remote_db::write_core::publisher_actor::tests::a_failed_pass_in_defer_mode_installs_outcomes_inline ... ok
+test distributed::remote_db::write_core::publisher_actor::tests::a_message_after_the_spin_budget_wakes_the_parked_actor ... ok
+test distributed::remote_db::write_core::range::tests::a_barrier_defers_only_above_itself_and_releases_in_order ... ok
+test distributed::remote_db::write_core::range::tests::release_if_requires_the_owning_sequence ... ok
+test distributed::remote_db::write_core::range::tests::the_defer_set_is_bounded ... ok
+test distributed::remote_db::write_core::range::tests::wait_cleared_returns_on_release_stop_and_deadline ... ok
+test distributed::remote_db::write_core::receipts::tests::a_short_window_reapplies_instead_of_aborting ... ok
+test distributed::remote_db::write_core::receipts::tests::reapplied_operation_keeps_only_its_newer_version ... ok
+test distributed::remote_db::write_core::receipts::tests::replace_rebuilds_the_index_and_honours_the_cap ... ok
+test distributed::remote_db::write_core::receipts::tests::resident_bound_covers_the_fixed_window ... ok
+test distributed::remote_db::write_core::receipts::tests::the_probe_index_is_power_of_two_sharded ... ok
+test distributed::remote_db::write_core::receipts::tests::window_keeps_the_newest_receipts_and_evicts_the_oldest ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_gating_wake_prevents_slot_reuse_deadlock ... ok
+test distributed::remote_db::write_core::publisher_actor::inline_combine_tests::a_non_frontier_frame_above_a_hole_publishes_with_the_hole_frame_in_order ... ok
+test distributed::remote_db::transports::tests::clean_reopen_treats_a_retry_as_a_new_write_in_the_new_epoch ... ok
+test distributed::remote_db::write_core::publisher_actor::tests::a_receipt_offered_during_the_spin_publishes_without_a_park ... ok
+test distributed::remote_db::write_core::publisher_actor::tests::a_shutdown_during_the_spin_exits_the_actor ... ok
+test distributed::remote_db::write_core::publisher_actor::inline_combine_tests::a_zero_combine_budget_never_retries_the_lock ... ok
+test distributed::remote_db::write_core::publisher_actor::tests::combine_and_defer_modes_compose ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_global_prefix_ack_waits_the_floor ... ok
+test distributed::remote_db::write_core::put_stage_tests::a_concurrent_budget_of_one_samples_exactly_one_put ... ok
+test distributed::remote_db::write_core::put_stage_tests::a_disarmed_budget_records_no_stage ... ok
+test distributed::remote_db::write_core::publisher_actor::tests::deferred_finalize_returns_credits_for_every_write_and_drains_the_warm_queue ... ok
+test distributed::remote_db::write_core::put_stage_tests::a_sampled_put_records_each_stage_once ... ok
+test distributed::remote_db::write_core::put_stage_tests::a_spent_budget_stops_sampling ... ok
+test distributed::remote_db::write_core::put_stage_tests::finishing_the_write_profile_disarms_the_stage_timers ... ok
+test distributed::remote_db::write_core::resume_tests::write_survives_one_owner_connection_break ... ok
+test distributed::remote_db::write_core::scenario_tests::a_retry_for_another_epoch_is_answered_as_published ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_checkpointed_dataset_owner_restart_reads_all_keys has been running for over 60 seconds
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_concurrent_harvesters_across_owners ... ok
+test distributed::remote_db::write_core::publisher_actor::inline_combine_tests::an_inline_pass_publishes_queued_receipts_of_other_owners_in_sequence_order ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_fail_stop_mid_insert_answers_the_write ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::a_stopped_actor_never_blocks_the_hand_off ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::the_stop_drain_publishes_every_handed_over_batch ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::the_watermark_is_a_published_prefix_never_a_resolved_set ... ok
+test distributed::remote_db::write_core::scenario_tests::caller_timeout_then_late_resolution_reuses_only_after_both ... ok
+test distributed::remote_db::write_core::scenario_tests::caller_granted_before_shutdown_gets_closed_error_and_returns_its_grant ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_retry_older_than_window_is_written_again_and_newest_wins has been running for over 60 seconds
+test distributed::remote_db::fencing_generations::tests::owner_crash_inside_trim_resumes_at_owner_restart ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_retry_older_than_window_is_written_again_and_newest_wins ... ok
+test distributed::remote_db::write_core::scenario_tests::a_short_read_of_a_lost_controller_does_not_stop_the_write_core ... ok
+test distributed::remote_db::write_core::scenario_tests::a_retry_waiting_on_an_aborted_original_reapplies_as_a_fresh_write ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_mixed_batch_dependents_publish_once ... ok
+test distributed::remote_db::write_core::scenario_tests::a_reused_slot_answers_from_the_window_or_reapplies ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::a_capture_is_self_consistent_under_a_burst ... ok
+test distributed::remote_db::write_core::scenario_tests::crash_cut::a_receipt_the_window_pushed_out_reapplies ... ok
+test distributed::remote_db::write_core::resume_tests::an_owner_storage_stall_heals_unless_the_lease_really_lapses ... ok
+test distributed::remote_db::write_core::scenario_tests::concurrent_first_writes_of_one_id_allocate_once ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::a_publication_failure_is_serialised_on_the_actor ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::a_floor_waiter_is_woken_by_a_failure_with_its_own_version ... ok
+test distributed::remote_db::write_core::scenario_tests::fast_path::the_published_floor_mirror_never_regresses ... ok
+test distributed::remote_db::wal_replay_tests::wal_replay_checkpointed_dataset_owner_restart_reads_all_keys ... ok
+test distributed::remote_db::write_core::scenario_tests::identical_retry_during_flight_and_after_publication_returns_original ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::a_covered_caller_takes_no_lock_on_the_publish_path ... ok
+test distributed::remote_db::value_cache_tests::a_cached_and_an_uncached_database_answer_identically ... ok
+test distributed::remote_db::write_core::scenario_tests::flush_waits_only_for_writes_allocated_before_it ... ok
+test distributed::remote_db::write_core::scenario_tests::fan_in_dependent_publishes_once_within_three_slot_window ... ok
+test distributed::remote_db::write_core::scenario_tests::inline::a_single_caller_installs_its_outcome_inline_and_the_actor_finds_no_work ... ok
+test distributed::remote_db::write_core::scenario_tests::inline::a_receipt_enqueued_before_the_inline_lock_is_drained_by_the_inline_pass ... ok
+test distributed::remote_db::write_core::scenario_tests::inline::an_inline_failure_is_the_actor_fail_stop ... ok
+test distributed::remote_db::write_core::scenario_tests::inline::an_inline_install_never_overtakes_a_queued_receipt ... ok
+test distributed::remote_db::write_core::sequencer::tests::claim_loses_quietly_on_a_non_durable_generation ... ok
+test distributed::remote_db::write_core::sequencer::tests::claim_has_one_winner_and_a_loser_does_nothing ... ok
+test distributed::remote_db::write_core::sequencer::tests::concurrent_prefix_completion ... ok
+test distributed::remote_db::write_core::sequencer::tests::credit_cancellation_and_unknown_never_reclaim ... ok
+test distributed::remote_db::write_core::sequencer::tests::empty_slot_is_not_an_allocated_zero_generation ... ok
+test distributed::remote_db::write_core::sequencer::tests::concurrent_slot_reuse ... ok
+test distributed::remote_db::write_core::sequencer::tests::released_early_slots_wait_for_concurrent_publishers_outcomes ... ok
+test distributed::remote_db::write_core::transport_budget::tests::byte_budget_counts_queued_groups_and_keeps_control_headroom ... ok
+test distributed::remote_db::write_core::transport_budget::tests::control_slot_is_reserved_for_every_valid_setting ... ok
+test distributed::remote_db::write_core::worker::seal_policy_tests::default_policy_keeps_low_load_overlap ... ok
+test distributed::remote_db::write_core::worker::seal_policy_tests::k_target_is_the_ceiling_of_unresolved_over_p_min_below_the_target ... ok
+test distributed::remote_db::write_core::worker::seal_policy_tests::work_conserving_mode_targets_the_transport_limit ... ok
+test distributed::remote_db::write_core::worker::seal_policy_tests::write_amplification_table_is_reproduced_by_counted_frames_and_bytes ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::a_full_actor_inbox_backpressures_the_worker_before_the_hand_off ... ok
+test distributed::remote_db::write_core::sequencer::tests::prefix_stress ... ok
+test distributed::remote_db::write_core::scenario_tests::fast_path::the_next_frame_is_submitted_before_the_harvested_receipts_publish ... ok
+test distributed::remote_db::write_core::scenario_tests::inline::queued_receipts_publish_through_the_actor_in_version_order ... ok
+test distributed::remote_db::write_core::scenario_tests::inline::seeded_concurrent_frames_publish_each_sequence_exactly_once ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_abort_crossing_advances_the_prefix has been running for over 60 seconds
+test distributed::remote_db::write_core::scenario_tests::aborted_floor_slot_is_crossed_and_its_dependent_publishes ... ok
+test distributed::remote_db::write_core::scenario_tests::actor::a_position_advances_only_when_the_prefix_crosses_its_batch ... ok
+test distributed::remote_db::write_core::scenario_tests::crash_cut::an_allocated_but_unpublished_batch_stays_in_the_recorded_replay_window ... ok
+test distributed::remote_db::write_core::scenario_tests::readable::an_acknowledged_write_waits_for_the_earlier_batch_and_then_reads ... ok
+test distributed::remote_db::write_core::scenario_tests::random_fan_in_fan_out_windows_publish_every_batch ... ok
+test distributed::remote_db::write_core::scenario_tests::fast_path::a_publication_failure_after_the_next_submit_reports_it_unknown ... ok
+test distributed::remote_db::retained_generation_tests::a_crash_at_every_snapshot_boundary_never_leaves_an_older_row_above_its_end ... ok
+test distributed::remote_db::write_core::resume_tests::lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix ... ok
+test distributed::remote_db::write_core::scenario_tests::visibility::the_visibility_mode_decides_what_a_batch_beyond_a_hole_shows ... ok
+test distributed::remote_db::write_core::scenario_tests::ring_wrap_under_full_slot_credits_waits_for_release_and_resolution ... ok
+test distributed::remote_db::write_core::scenario_tests::retry_of_an_unpublished_id_returns_its_version_without_allocating ... ok
+test distributed::remote_db::write_core::scenario_tests::uncertain_append_fail_stops_with_unknown_everywhere ... ok
+test distributed::remote_db::write_core::scenario_tests::visibility::a_checkpoint_pinned_mid_insert_excludes_the_whole_batch ... ok
+test distributed::remote_db::write_core::scenario_tests::sequence_zero_flush_checkpoint_and_publication_wait ... ok
+test distributed::remote_db::write_core::scenario_tests::publication_failure_with_appended_successor_group_recovers_it_once ... ok
+test distributed::remote_db::write_core::scenario_tests::visibility::a_live_read_never_returns_half_of_an_inserted_batch ... ok
+test distributed::remote_db::write_core::scenario_tests::stale_miss_revalidates_against_the_retry_window ... ok
+test distributed::remote_db::write_core::scenario_tests::visibility::a_same_key_write_does_not_become_visible_before_its_predecessor ... ok
+test distributed::remote_db::drop_cells_tests::reopen_recovers_drops_in_both_tiers_and_checkpoint_orderings ... ok
+test distributed::remote_db::fencing_generations::tests::coordinator_crash_cuts_before_and_during_reservation_and_fencing ... ok
+test distributed::remote_db::write_core::publisher_actor::parallel_tests::parallel_abort_crossing_advances_the_prefix ... ok
+test distributed::remote_db::dead_wal_files_tests::coordinator_pass_crash_cuts_match_the_no_gc_control ... ok
+test distributed::remote_db::stream_bound_tests::a_database_one_generation_below_the_bound_opens_reserves_and_trims ... ok
+test distributed::remote_db::pipeline_tests::schedule_sweep::concurrent_schedule_sweep_matches_the_sequential_model ... ok
+test distributed::remote_db::fencing_generations::tests::coordinator_crash_cuts_inside_the_trim_transaction ... ok
+test distributed::remote_db::model_check_tests::leased::write_model_leased_seeded_crashes ... ok
+
+failures:
+
+---- distributed::remote_db::reduced_key_batch_tests::a_corrupt_member_frame_fails_the_whole_reduced_batch stdout ----
+
+thread 'distributed::remote_db::reduced_key_batch_tests::a_corrupt_member_frame_fails_the_whole_reduced_batch' panicked at tidehunter/src/distributed/remote_db/reduced_key_batch_tests.rs:493:52:
+called `Result::unwrap()` on an `Err` value: Io(Custom { kind: Other, error: "log control authority is poisoned; reopen required" })
+
+
+failures:
+    distributed::remote_db::reduced_key_batch_tests::a_corrupt_member_frame_fails_the_whole_reduced_batch
+
+test result: FAILED. 620 passed; 1 failed; 14 ignored; 0 measured; 1817 filtered out; finished in 641.27s
+
+error: test failed, to rerun pass `-p tidehunter --lib`
+== rc=101 : fi14 test --locked -p tidehunter --features experimental-distributed,test-utils,test_methods --lib distributed::remote_db -- --skip k_inline_reads_share_one_lane_without_the_worker
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.25s
+     Running unittests src/lib.rs (/home/hybr1d/th/target/fi14/debug/deps/tidehunter-4fbae3ce74d695f2)
+
+running 53 tests
+test wal::allocator::tests::test_basic_allocation ... ok
+test wal::allocator::tests::test_fragment_boundary ... ok
+test wal::allocator::tests::test_need_skip_marker ... ok
+test wal::external::tests::disabled_prewrite_preserves_existing_file_bytes ... ok
+test wal::external::tests::live_owner_preparation_leaves_fragments_unwritten ... ok
+test wal::external::tests::native_tier_fragments_never_materialize ... ok
+test wal::layout::test_first_in_frag ... ok
+test wal::layout::test_wal_file_range ... ok
+test wal::position::tests::test_position ... ok
+test wal::allocator::tests::test_concurrent_allocation ... ok
+test wal::external::tests::single_host_preparation_leaves_fallocation_unwritten ... ok
+test wal::external::tests::a_granted_fragment_is_never_refilled ... ok
+test wal::tests::test_position ... ok
+test wal::tests::writer_initialization_extension_crash_child ... ignored, subprocess entry point for writer_initialization_recovers_extension_before_first_write
+test wal::external::tests::fragment_materialization_writes_and_publishes_one_fragment ... ok
+test wal::tests::retained_scan_never_extends_a_short_file_or_admits_a_writer ... ok
+test wal::mapper::tests::a_single_host_wal_populates_its_writer_and_lookahead_maps ... ok
+test wal::mapper::tests::an_owner_prefaults_its_maps_only_after_the_deferred_tier_message ... ok
+test wal::fresh_stream_tests::a_single_host_open_runs_no_live_materialization ... ok
+test wal::tracker::tests::test_latch_pins_external_last_processed ... ok
+test wal::tracker::tests::test_tracker_state ... ok
+test wal::tracker::tests::test_multiple_latches ... ok
+test wal::tracker::tests::test_no_latch_external_tracks_internal ... ok
+test wal::tests::test_wal_resize ... ok
+test wal::tests::test_writer_after ... ok
+test wal::fresh_stream_tests::a_created_stream_writer_leaves_its_first_fragment_unwritten ... ok
+test wal::fresh_stream_tests::a_reopened_stream_writer_clears_the_bytes_above_its_start ... ok
+test wal::external::tests::crash_before_ready_repeats_prewrite_on_restart ... ok
+test wal::tracker::tests::test_wait_processed_waits_for_prior_positions ... ok
+test wal::tests::writer_initialization_clears_the_whole_fragment_suffix ... ok
+test wal::fresh_stream_tests::a_second_writer_on_a_created_stream_still_clears_above_its_start ... ok
+test wal::tests::retained_file_unlink_preserves_inflight_read_owners_and_empty_reopen ... ok
+test wal::tests::test_writer_after_premapped_no_budget ... ok
+test wal::tests::external_unmapped_reservation_survives_watermark_at_its_file_start ... ok
+test wal::tests::test_into_writer_rejects_start_in_premapped_fragment - should panic ... ok
+test wal::tests::test_wal ... ok
+test wal::tests::writer_initialization_recovers_extension_before_first_write ... ok
+test wal::external::tests::prewrite_zeroes_and_initializes_every_extent ... ok
+test wal::tests::writer_initialization_clears_stale_frames_after_recovered_position ... ok
+test wal::tests::test_delete_files_drops_premapped_maps ... ok
+test wal::tests::test_writer_after_premapped_at_fragment_boundary ... ok
+test wal::tests::test_writer_after_premapped_skips_short_files ... ok
+test wal::tests::test_writer_after_premapped_skips_deleted_files ... ok
+test wal::tests::test_writer_after_premapped ... ok
+test wal::tests::external_preparer_creates_only_the_next_file_and_preserves_writes ... ok
+test wal::tests::writer_initialization_clears_stale_next_fragment_after_iterator_advances ... ok
+test wal::tests::test_multi_file_wal ... ok
+test wal::tracker::tests::test_multiple_guards_ordering ... ok
+test wal::tests::test_wal_tracker_integration ... ok
+test wal::tests::test_concurrent_wal_write ... ok
+test wal::tests::test_wal_random_reader_at ... ok
+test wal::tracker::tests::test_latch_waits_for_prior_positions ... ok
+test wal::tests::external_reservation_reads_without_map_and_resumes_native_writes ... ok
+
+test result: ok. 52 passed; 0 failed; 1 ignored; 0 measured; 2399 filtered out; finished in 0.07s
+
+== rc=0 : fi14 test --locked -p tidehunter --features experimental-distributed,test-utils,test_methods --lib wal:: -- --skip k_inline_reads_share_one_lane_without_the_worker
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (/home/hybr1d/th/target/fi14/debug/deps/tidehunter-4fbae3ce74d695f2)
+
+running 11 tests
+test distributed::remote_db::copy_durable_pass_tests::a_failed_owner_persist_of_the_copies_never_re_points_the_index ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_nudge_wakes_an_idle_poller_out_of_its_lag_park ... ok
+test distributed::remote_db::copy_durable_pass_tests::shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_pass_accepts_a_stable_cut_at_the_published_floor_and_refuses_one_above_it ... ok
+test distributed::remote_db::copy_durable_pass_tests::consecutive_passes_complete_without_failure ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_native_tier_pass_syncs_its_copies_before_it_re_points ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_busy_sealed_retirement_reply_is_counted_but_completion_is_not ... ok
+test distributed::remote_db::copy_durable_pass_tests::an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_every_key ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_completes ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_failed_progress_poll_defers_the_pass_without_re_pointing ... ok
+test distributed::remote_db::copy_durable_pass_tests::a_native_tier_crash_after_a_deferred_pass_loses_no_value ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 2441 filtered out; finished in 35.70s
+
+== rc=0 : fi14 test --locked -p tidehunter --features experimental-distributed,test-utils,test_methods --lib copy_durable -- --skip k_inline_reads_share_one_lane_without_the_worker
+    Checking tidehunter v0.1.0 (/home/hybr1d/th/src/fi14/tidehunter)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.37s
+== rc=0 : fi14 clippy -p tidehunter --all-targets --features test-utils -- -D warnings
+    Checking tidehunter v0.1.0 (/home/hybr1d/th/src/fi14/tidehunter)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.10s
+== rc=0 : fi14 clippy -p tidehunter --all-targets -- -D warnings
+    Checking bitflags v2.9.1
+   Compiling syn v3.0.9
+    Checking either v1.15.0
+    Checking mio v1.2.4
+    Checking signal-hook-registry v1.4.5
+    Checking socket2 v0.6.5
+    Checking tidehunter-sync-core v0.1.0 (/home/hybr1d/th/src/fi14/tidehunter-sync-core)
+   Compiling kv-research v0.1.0 (/home/hybr1d/th/src/fi14/benchmarks/kv-research)
+   Compiling rustix v1.0.7
+    Checking linux-raw-sys v0.9.4
+    Checking fastrand v2.3.0
+    Checking io-uring v0.7.14
+    Checking rayon v1.11.0
+    Checking tempfile v3.20.0
+   Compiling serde_derive v1.0.229
+   Compiling tokio-macros v2.7.2
+    Checking tokio v1.54.1
+    Checking serde v1.0.229
+    Checking smallvec v1.15.0
+    Checking bytes v1.10.1
+    Checking tidehunter-fabric v0.1.0 (/home/hybr1d/th/src/fi14/tidehunter-fabric)
+    Checking bincode v1.3.3
+    Checking serde_yaml v0.9.34+deprecated
+    Checking parking_lot_core v0.9.12
+    Checking parking_lot v0.12.3
+    Checking prometheus v0.14.0
+    Checking minibytes v0.1.0 (/home/hybr1d/th/src/fi14/third-party/minibytes)
+    Checking tidehunter v0.1.0 (/home/hybr1d/th/src/fi14/tidehunter)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.54s
+== rc=0 : fi14 clippy -p kv-research --all-targets --features test-utils -- -D warnings
+fi14b-DONE 2026-12-08T11:50:10+01:00

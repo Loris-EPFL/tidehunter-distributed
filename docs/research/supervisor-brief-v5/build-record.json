@@ -1,0 +1,115 @@
+{
+  "date": "2026-12-08",
+  "brief_date": "2026-12-07",
+  "revision": "2026-12-08 in-place update: sections 14-19 revised with the 8 December 2026 results (lock removal benchmark ship rule holds with an open flag-on unit-suite stall defect, write-grouping wg-ab2 final, prefault PR #256 final, InlineSubmit not shipped, fi14 composition and checks, plan postponed items). Every edit is recorded in the README change log.",
+  "pdf": "/home/hybr1d/Desktop/PDM/TideHunter/tidehunter-sharded-wal/docs/research/supervisor-brief-v5/main.pdf",
+  "pdf_sha256": "578432f19ac132056c3d2ae0576395a73a48b365ae12e741d413ffc425c2c219",
+  "source_sha256": "b52b4e65221d123cd97a734d79a2dc28815ccdb515a5209d0ba32ff860eb1c3e",
+  "pages": 30,
+  "engine": "pdflatex via latexmk -pdf -interaction=nonstopmode -halt-on-error (same engine as v4)",
+  "latex_errors": [],
+  "overfull_boxes": 0,
+  "underfull_boxes": 7,
+  "underfull_note": "Seven cosmetic loose lines (badness 1077-10000) at main.tex lines ~788-803 (sequencer paragraph, pre-existing), ~930-944 and ~957-963 (14.3 monospace-citation bullets), ~1063-1064 (the two fixed-width fig:slotstate TikZ note nodes, pre-existing), ~1184 twice (host-box last line, pre-existing pattern). The monospace-heavy bullets and the host box cannot reflow around unbreakable \\texttt tokens.",
+  "figure_count": 14,
+  "figure_note": "12 inlinefig PDF figures carried over unchanged from v4, plus 2 inline TikZ diagrams in section 14 (fig:paths, fig:slotstate). The 8 December update relabelled fig:paths' bottom lane 'Parallel (fi14)' and fig:slotstate's node 'Inserting (fi14)' with updated captions; geometry unchanged.",
+  "table_count": 4,
+  "table_note": "v4 table (section 12 contract), the fi8 concurrency ladder (16.3), the published-systems comparison (17), and the new confirmation A/B ratio table (16.11).",
+  "listing_count": 6,
+  "listing_note": "Six lstlisting blocks in section 14: allocator CAS loop, WAL guard/tracker, sequencer transition, publisher actor constants, OwnerQueue Dekker halves, and the claim CAS listing. The 8 December update replaced the ParallelPublish design sketch (labelled not-in-tree) with the verbatim fi14 sequencer.rs:262-286 claim() code (comments condensed). The claim listing splits across pages (standard lstlisting page-break behaviour, both fragments framed).",
+  "v4_verification": {
+    "copied_from": "../supervisor-brief-v4",
+    "v4_pdf_sha256_after_copy": "39258d27052ab75519099bd87571cb58a730f7492b466fa71dd9c783b8418ae8",
+    "v4_tex_sha256_after_copy": "21a561ec914f0f5324e24cabf20c185f97b4d2ccdce6c6de9a2f9def2324ad71",
+    "v4_unchanged": true,
+    "sections_1_12_changes": [
+      "Section 4 'Return' bullet: replaced with the 2026-12-02 native-visibility contract (the call returns once its own batch's index insert and slot outcome are installed; the published prefix still serves snapshots, checkpoints, drain, durable cut, recovery; global_prefix is an explicit opt-in).",
+      "Section 4 'total order' paragraph: version-order visibility for every caller is now stated as the global_prefix opt-in; under the default native contract same-key order is kept by the dependency gate and cross-key order between concurrent batches is batch-insert order (PER-OWNER-VISIBILITY-DESIGN-2026-12-02.md S0/S1.2)."
+    ]
+  },
+  "new_sections": [
+    "13. Single-host versus distributed write path",
+    "14. Data structures and synchronization primitives (14.1/14.2/14.3, six listings, fig:paths, fig:slotstate; 14.3 updated 8 December to mark the parallel-publication structures implemented at fi14 with file:line, qualified by the open flag-on defect)",
+    "15. Removing the publication lock: design and status (updated 8 December: measured effect, slot-reuse race fix, status 8 December qualified by the open flag-on defect)",
+    "16. Measurements since v4 (16.1-16.12 plus the concurrency ladder and confirmation A/B tables; 16.6/16.8/16.10 finalized, 16.11/16.12 new)",
+    "17. Comparison with published systems (table plus honest verdict; unchanged 8 December)",
+    "18. Plan and status (updated 8 December: queue drained, fi14 gate running with results pending and the flag-on defect open, KV comparison and GCP campaign postponed after the OS switch)",
+    "19. Sources (fi14 citations and 8 December sources added)"
+  ],
+  "code_citation_base": {
+    "tree": "scratch/Wave3/fi13",
+    "branch": "wave3/fixes-integration13",
+    "commit": "0ca3a5d8",
+    "fi14_tree": {
+      "tree": "scratch/Wave3/fi14",
+      "branch": "wave3/fixes-integration14",
+      "commit": "0f1fe79d",
+      "branch_state_2026_12_08_later": "wave3/fixes-integration14 advanced docs-only to 9d083c72 (lock inventory / lock-free survey refresh); wave3/79-parallel-suites carries f6e48dcb (test-only env switch, PR #266) rebased on 9d083c72. Every fi14 line citation in this brief was re-derived with git grep / git show pinned to 0f1fe79d, so the citations are exact regardless of branch movement.",
+      "verified_2026_12_08": "sequencer.rs:30 (Inserting = 7), :262-286 (claim, bounded SeqCst CAS, generation check); publisher_actor.rs:144-145 (FencingSnapshot.retained_epochs), :295 (recent: Option<Mutex<ReceiptWindow>>), :299 (epochs: ArcSwap<FencingSnapshot>), :335 (harvesters_in_flight), :344/:346 (cursor_backlog, cursor_wake_k), :510-520 (HarvestGuard), :604 (wake_k = max_pending_batches/4), :616-625 (retry-window move at open), :700-728 (publish_one doc + Relaxed in-flight inc), :853 (publish_sequence), :921 (epochs.load admission), :956-958 (Inserting->Published Release CAS), :968/:973 (batched backlog wake), :1060-1063 (mailbox-depth evidence), :1781-1789 (TrimCommit ArcSwap store), :2060-2085 (drain_and_stop bounded quiescence), :2791 (abort_allocation_parallel), :2840-2913 (advance_cursor doc + fn), :2887 (backlog decrement at crossing), :2915 (tracker_pass); remote_db.rs:461 (parallel_publication knob)"
+    },
+    "parallel_publish_branch": "wave3/78-parallel-publish (931c6c5d tracker + e207fc590e batched wakes; pushed 8 December 2026; non-draft PR #262 against wave3/77-write-grouping)",
+    "pr_heads_verified_2026_12_08": {
+      "256": "1e6139ff (tier-gated deferred prefault, final; fi13-based commit 3b8be6fb; flake-evidence comment pull/256#issuecomment-7496831547)",
+      "259": "49d9bd4f (nudge barrier on syncer)",
+      "260": "1f6b0836 (adoption scans and flush barriers off the control worker)",
+      "261": "ccc9b290 (WriteGrouping; ships with defaults unchanged; comment pull/261#issuecomment-7501491325)",
+      "262": "wave3/78-parallel-publish 931c6c5d + e207fc590e (parallel publication; cited in sections 14.3, 15, 16.11)",
+      "266": "f6e48dcb on wave3/79-parallel-suites, base 9d083c72 (test-only TH_TEST_PARALLEL_PUBLICATION switch; flagged the open flag-on stall defect)"
+    },
+    "figure_code_verification": "fig:slotstate edges checked against fi13: Aborted set only by explicit abort of an Allocated slot with no write effects (publisher_actor.rs:1845-1854); Unknown set by the fail-stop sweep for any Allocated/Ready/Durable slot (core.rs:891-915, finish_failure). Constants Allocated=1..Unknown=6, SHIFT=5, RESOLUTION=7, RELEASED=8, FINALIZED=16 verified at sequencer.rs:10-23. The Inserting node was relabelled (fi14) after verifying sequencer.rs:30 and claim() at sequencer.rs:262-286 at commit 0f1fe79d."
+  },
+  "measurement_host": {
+    "name": "LOCAL-DESKTOP",
+    "os": "CachyOS",
+    "kernel": "6.18.38-2-cachyos-lts (uname -r on the desktop, verified 2026-12-08)",
+    "transport": "loopback NVMe-oF over TCP",
+    "storage": "ext4 on a loop device on btrfs (QLC backing), vm.dirty_bytes=256 MiB, loop dio=0",
+    "specificity": "Host-specific; every campaign records OS, kernel, vm.dirty_*, storage stack. Numbers will not carry across the planned OS change or to GCP."
+  },
+  "number_check": {
+    "script": "data/check_numbers.py",
+    "command": "/home/hybr1d/Desktop/PDM/TideHunter/.venv/bin/python -B data/check_numbers.py",
+    "v4_checks": 681,
+    "v5_checks_added": 153,
+    "dec8_update_checks_added": 151,
+    "total_checks": 985,
+    "failures": 0,
+    "v5_sources_directory": "data/v5-sources/ (42 files: the original 33 copies from 2026-12-08, plus ParallelTracker-report.md, WriteGrouping-report-final.md, InlineSubmit-report-final.md, PrefaultFix-report.md, PreGcpGate-report.md (re-copied late on 8 December after Main's known-bug notice was added to it), ParallelFlagSuites-report.md (partial; triage TBD), fi14b-latest.log (= desktop ~/th/logs/fi14b-20261208T113720.log, read-only scp), rep-corrupt.log, rep-corrupt.sh; morning-report.md refreshed in place after verifying it is a strict superset of the previous copy)",
+    "relabeled_checks": "Four checks that pinned superseded pending statements were relabeled '(7 Dec snapshot)' and still pass against the kept snapshots: 16.8 UNRESOLVED, 16.10 MEASURE-PRIORITY 18:01, 16.10 verdict pending, 18 MEASURE-PRIORITY 18:01. None were deleted."
+  },
+  "pending_or_unsourced": [
+    "<0.01% disk reads at c16: session-context assertion only; marked pending in 16.3; no cited artifact contains a disk-read count",
+    "dirty-page mechanism for the owner-memory result: [INFERENCE] in the overnight report; ownermem-pw0-pw0 per-arm REPORT.md copies are in data/v5-sources/ but hold raw cell data, not an attribution summary; 16.7 says only partially supported",
+    "Pre-GCP gate results: PreGcpGate-report.md exists (trees, arms, arm sha256s, Sui engine builds recorded); Gate A holds one partial pair with its verdict pending and every other measurement section reads PENDING as of 8 December 2026; Main's known-bug notice (~14:3x) is recorded in the report and directs the gate to log fi14 stall failures as the known batched-wake bug, retry at most once, with Gate A needing a rerun on a fixed binary; 18 marks them pending and their numbers enter the brief only when the report holds final values",
+    "Flag-on unit suites: ParallelFlagSuites-report.md is partial -- ON arm 514/107 remote_db and 3/8 copy_durable failures (OFF arm 620/1 and 11/0; sets disjoint); root cause per the report a lost tracker wake in 0f1fe79d; 10-iteration batched triage tallies TBD and the fix not implemented; recorded as an open defect in 16.12 and 18",
+    "InlineSubmit GCP-conditional follow-up decision ('implement only if the GCP campaign shows the 1-caller hand-off is a big bottleneck'): decision text from the 8 December 2026 assignment (Main), not from a report artifact; recorded in 16.10 as Main's decision; the checks assert only the verifiable report content (DO NOT SHIP, unpushed no PR)",
+    "InlineSubmit wrong-value mechanism: not fully diagnosed (candidates frame merge / member attach under concurrency, or a consequence of the stall); 16.10 states both candidates",
+    "wg-ab2 c8 spin p999 regression mechanism: unexplained in the source report; 16.8 says so",
+    "Scalio: abstract-level only, no numbers used",
+    "i10 189/206 us: low-load point (not QD1), stated as such in the table",
+    "blk-switch 118 us p99 and 26 Gbps/core: isolated (unloaded) stack results from the fetched OSDI'21 PDF section 2.2; excerpt copy in data/v5-sources/blk-switch-osdi21-excerpt.txt; table labels the cell isolated and the baseline i10-based",
+    "LEED: parsed throughput table garbled; only prose-stated latencies used",
+    "KVCompare session-context 'our' numbers: not used; gate REPORT.md numbers used instead; ld-2 read-c16 coordinator CPU 635.5 us anomalous and not used"
+  ],
+  "resolved_since_7_december": [
+    "fi14 cut: wave3/fixes-integration14 @ 0f1fe79d (16.12, 18); branch since advanced docs-only to 9d083c72",
+    "WriteGrouping budget-0 attribution: resolved by the wg-ab2 same-session three-arm re-run; PR #261 ships with defaults unchanged, spin not recommended (16.8)",
+    "InlineSubmit A/B: ran, failed the ship gate, not shipped, unpushed, no PR, out of fi14 (16.10)",
+    "ParallelPublish part A: implemented; benchmark A/B ship rule holds after the batched-wake fix e207fc590e; PR #262 (15, 16.11); the flag-on unit-suite stall defect is open (16.12)",
+    "PR #256: final, head 1e6139ff (16.6)"
+  ],
+  "visual_findings": "Pages re-rendered at 100 dpi after the final compile (30 pages). Page 19 (14.3 bullets + claim listing start): no text past the margins; loose justified lines are the documented cosmetic underfulls; the claim listing splits across pages (standard lstlisting page-break behaviour, both fragments framed). Page 20: listing frame clean, fig:paths three lanes legible with the bottom lane relabelled 'Parallel (fi14)'. Page 21: fig:slotstate shows the dashed 'Inserting (fi14)' node between Durable and Published; nodes separated, no clipping. Page 23: host box (extended source list) fits its frame; last line normal. Page 26: 16.11 text and the confirmation A/B table fit within margins, no clipped cells. Page 27: 16.12 composition/checks paragraph and the flag-on defect paragraph fit within margins. Pages 29-30 (sections 18-19): no overflow. Title page date remains 7 December 2026 (the README change log records the 8 December update). After the late rendering fixes the pages were re-rendered and pages 17, 19, 27, 29 spot-checked: the three >> tokens print with two angle brackets, no stray backslashes, no margin overflow.",
+  "inspection_images": "rendered/page-01.png through rendered/page-30.png at 100 dpi",
+  "no_new_measurements": false,
+  "new_measurements": "None run for this brief update. The 8 December 2026 content reports measurements made by sibling agents and gates on the desktop (parallel-publication A/B sessions pp-ab2/pp-ab3, wg-ab2, fi14 flag-off check runs, the partial flag-on suite runs, PrefaultFix A/B) and copies every number from a cited artifact in data/v5-sources/ (reports refreshed/added 8 December; fi14b-latest.log, rep-corrupt.log, rep-corrupt.sh scp'd read-only from the desktop). No cloud call was made.",
+  "cloud_operations_performed": false,
+  "production_code_changed": false,
+  "checkpoint_work_modified": false,
+  "committed": false,
+  "process_notes": "v4 copied with cp -a; v4 files verified unchanged by sha256 after the build. Overfull-box fixes converted long verbatim tokens to \\path and \\url and rebuilt the section 17 table as six raggedright p-columns. Paper excerpts (ReFlex, ntprof, LEED, blk-switch) captured into data/v5-sources/ on 2026-12-08 from papers/parsed/ and the fetched osdi21-hwang.pdf; the blk-switch excerpt was regenerated to include the isolated/shared scenario wording. The four ownermem-pw0-pw0 per-arm REPORT.md files were scp'd from the desktop gate dir on 2026-12-08 (directory spelling verified: ownermem, not ownemem). check_numbers.py extended in place; the 681 v4 checks are unchanged and still pass. Sections 1-12 diffed against v4: only the preamble additions, the date line, and the two Section 4 items changed. 8 December update: sections 14-19 edited in place (README change log itemised); the 7 December report copies kept as snapshots and the final reports added as new files after verifying the final WriteGrouping copy drops the old 'UNRESOLVED'/'c4 +3.4%' text and the final InlineSubmit copy drops the pending text; morning-report.md refreshed in place only after a sorted diff proved it a strict superset (0 lines removed) and every existing needle still present; fi14 line citations re-derived with git grep pinned to 0f1fe79d because the fi14 worktree branch moved under a sibling agent (wave3/79-parallel-suites, then wave3/fixes-integration14 docs-only to 9d083c72); the InlineSubmit GCP-conditional decision is recorded as Main's decision from the assignment because no report artifact carries that text; two overfull boxes introduced by long monospace tokens in 14.3 were fixed by rephrasing (final build 0 overfull); the partial ParallelFlagSuites report arrived mid-update and qualified every unqualified 'confirmed' claim (14.3, 15, 16.11 Outcome, 18 items 1-2) and added the open flag-on stall defect to 16.12 and 18 with its numbers, report-attributed root cause, and unimplemented fix direction. Late on 8 December, pdftotext-found rendering defects were fixed: three >> tokens had rendered as the guillemet ligature (14.1 Arc<Mutex<()>>, 14.2 ShardedMutex<Row<P>>, 14.3 the retry-window field) by isolating the final > of each monospace argument; thirteen path arguments containing escaped underscores had printed literal backslashes (xurl is verbatim) and were unescaped inside path arguments only; the 16.12 triage wording now matches the report batched protocol; section 18 item 2 was corrected (Gate A partial pair, known-bug notice, flag-off checks qualification); PreGcpGate-report.md was re-copied after Main known-bug notice landed; ParallelFlagSuites-report.md was added to the section 19 source list; five checks added (985 total, 0 failures). Rebuild: 30 pages, 0 overfull, 7 underfull.",
+  "inherited_v4_provenance": {
+    "measured_revision_sections_1_12": "391fb103902a7b793318ca7aaa9a94a1cbe8d558 (unchanged from v3/v4)",
+    "cross_store_campaigns": "see ../supervisor-brief-v4/build-record.json (five-owner and native-twin campaigns of 2026-11-30)",
+    "figures_unchanged": "the 12 inlinefig PDFs in figures/ were not regenerated"
+  }
+}

@@ -1,0 +1,1031 @@
+{
+  "pairing_rule": "Exact pair on profile, value size, 16 callers, cohort primary_rf1, coordinator cache 0 and repeat set. Durability map: distributed Native <-> native page_cache; distributed Synchronous <-> native value_wal_group_barrier.",
+  "metric_definitions": {
+    "rate": "metrics.success_calls_per_second, total over all callers",
+    "p50": "success population api_ns.p50 / 1000",
+    "p99": "success population api_ns.p99 / 1000",
+    "mean_inflight": "measurement_timeline.api_time_sum_ns / 1e9 / elapsed_seconds"
+  },
+  "contract": {
+    "client_shards": 1,
+    "callers": 16,
+    "coordinator_cache_bytes": 0,
+    "cohort": "primary_rf1",
+    "distributed_owners": 5,
+    "single_owners": 1,
+    "source": "exported job.client_shards = 1; ANALYSIS-2026-11-30.md line 380"
+  },
+  "client_loop_ceiling": {
+    "calls_per_second": [
+      220000,
+      230000
+    ],
+    "source": "checkpoint-work/cluster-campaign-2026-11-25/results/ANALYSIS-2026-11-30.md",
+    "line": 134,
+    "statement": "single client shard; about 4.4 us of client-side work per call; native rows at or above ~200k calls/s are lower bounds",
+    "inference": true
+  },
+  "campaigns": [
+    {
+      "label": "five-owner",
+      "fleet_id": "bench-75fce0a4830d4a5e",
+      "run_id": "bench-0963c110e1cd45d3",
+      "storage_machines": 5,
+      "backend": "tidehunter_nvme_rdma",
+      "controller_tar": "checkpoint-work/cluster-campaign-2026-11-25/final-2026-11-30e/five-owner-driver/results/controller.tar.gz",
+      "controller_tar_sha256": "5f7579a263bf594bbcf3ddc2afbbee4affb6577ae8f85523484bff4533381283",
+      "comparison_member_sha256": "ba2066033613e64080e3d11c3975a2821b4d525542b7a07ff00dcf0050a64273",
+      "revision": "188840a0f15fcb3cab0e467a210bc3717008ced6",
+      "cases_in_export": 70
+    },
+    {
+      "label": "native-twin",
+      "fleet_id": "bench-64c50a2044ae4b8c",
+      "run_id": "bench-64c50a2044ae4b8c",
+      "storage_machines": 1,
+      "backend": "native",
+      "controller_tar": "checkpoint-work/cluster-campaign-2026-11-25/final-2026-11-30d/native-twin-driver/results/controller.tar.gz",
+      "controller_tar_sha256": "39b462110d0af286b9541c4cce5dadc6866eec27c0141a19b6a8cf214e6a0994",
+      "comparison_member_sha256": "a5adaaae8918841d999cff5669cb8fec5cafc8d95edc95fb61754c5ecc901a90",
+      "revision": "57bcabf0f22bcc8c9050ce7e41b63254d664b87a",
+      "cases_in_export": 68
+    }
+  ],
+  "inputs": {
+    "new-campaign-cells.json": "7924ad1f7d1451d29efef9c7a16d153e5b5e1b3b990f273ab8997207e69a808b"
+  },
+  "pairs": [
+    {
+      "profile": "read",
+      "size": 64,
+      "tier": "Native",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 225602.72582730962,
+        "rate_runs": [
+          225602.72582730962
+        ],
+        "p50": 1.232,
+        "p50_runs": [
+          1.232
+        ],
+        "p99": 1.896,
+        "p99_runs": [
+          1.896
+        ],
+        "mean_inflight": 0.29000825575990585,
+        "case_ids": [
+          "5n-0334-native-64-read-concurrent-primary_rf1-page_cache-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 197027.0844897932,
+        "rate_runs": [
+          197027.0844897932
+        ],
+        "p50": 40.855,
+        "p50_runs": [
+          40.855
+        ],
+        "p99": 80.625,
+        "p99_runs": [
+          80.625
+        ],
+        "mean_inflight": 9.028088505374473,
+        "case_ids": [
+          "5o-0334-tidehunter_nvme_rdma-64-read-concurrent-primary_rf1-native-r0"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 64,
+      "tier": "Synchronous",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 227002.8855026209,
+        "rate_runs": [
+          227002.8855026209
+        ],
+        "p50": 1.276,
+        "p50_runs": [
+          1.276
+        ],
+        "p99": 1.966,
+        "p99_runs": [
+          1.966
+        ],
+        "mean_inflight": 0.29717443201547605,
+        "case_ids": [
+          "5n-0334-native-64-read-concurrent-primary_rf1-group_barrier-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 189010.19247614843,
+        "rate_runs": [
+          189010.19247614843
+        ],
+        "p50": 39.624,
+        "p50_runs": [
+          39.624
+        ],
+        "p99": 76.014,
+        "p99_runs": [
+          76.014
+        ],
+        "mean_inflight": 8.300112538588236,
+        "case_ids": [
+          "5o-0334-tidehunter_nvme_rdma-64-read-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 256,
+      "tier": "Native",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 226570.18921542494,
+        "rate_runs": [
+          226570.18921542494
+        ],
+        "p50": 1.2,
+        "p50_runs": [
+          1.2
+        ],
+        "p99": 1.808,
+        "p99_runs": [
+          1.808
+        ],
+        "mean_inflight": 0.278087581658059,
+        "case_ids": [
+          "5n-0306-native-256-read-concurrent-primary_rf1-page_cache-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 197927.1767157232,
+        "rate_runs": [
+          197927.1767157232
+        ],
+        "p50": 39.934,
+        "p50_runs": [
+          39.934
+        ],
+        "p99": 78.808,
+        "p99_runs": [
+          78.808
+        ],
+        "mean_inflight": 8.83070611100158,
+        "case_ids": [
+          "5o-0306-tidehunter_nvme_rdma-256-read-concurrent-primary_rf1-native-r0"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 256,
+      "tier": "Synchronous",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 223124.8841579562,
+        "rate_runs": [
+          223124.8841579562
+        ],
+        "p50": 1.199,
+        "p50_runs": [
+          1.199
+        ],
+        "p99": 1.87,
+        "p99_runs": [
+          1.87
+        ],
+        "mean_inflight": 0.27528618176861064,
+        "case_ids": [
+          "5n-0306-native-256-read-concurrent-primary_rf1-group_barrier-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 178364.58487558895,
+        "rate_runs": [
+          178364.58487558895
+        ],
+        "p50": 39.581,
+        "p50_runs": [
+          39.581
+        ],
+        "p99": 71.088,
+        "p99_runs": [
+          71.088
+        ],
+        "mean_inflight": 7.755502847911097,
+        "case_ids": [
+          "5o-0306-tidehunter_nvme_rdma-256-read-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 1024,
+      "tier": "Native",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 230011.36776153144,
+        "rate_runs": [
+          230011.36776153144
+        ],
+        "p50": 1.393,
+        "p50_runs": [
+          1.393
+        ],
+        "p99": 2.112,
+        "p99_runs": [
+          2.112
+        ],
+        "mean_inflight": 0.33228924120423414,
+        "case_ids": [
+          "5n-0328-native-1024-read-concurrent-primary_rf1-page_cache-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 159032.88129065122,
+        "rate_runs": [
+          159032.88129065122
+        ],
+        "p50": 40.022,
+        "p50_runs": [
+          40.022
+        ],
+        "p99": 72.143,
+        "p99_runs": [
+          72.143
+        ],
+        "mean_inflight": 7.003598643095426,
+        "case_ids": [
+          "5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-native-r0"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 1024,
+      "tier": "Synchronous",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 221077.80395040562,
+        "rate_runs": [
+          221077.80395040562
+        ],
+        "p50": 1.317,
+        "p50_runs": [
+          1.317
+        ],
+        "p99": 2.03,
+        "p99_runs": [
+          2.03
+        ],
+        "mean_inflight": 0.30060609106052255,
+        "case_ids": [
+          "5n-0328-native-1024-read-concurrent-primary_rf1-group_barrier-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 157623.9209846985,
+        "rate_runs": [
+          157623.9209846985
+        ],
+        "p50": 39.736,
+        "p50_runs": [
+          39.736
+        ],
+        "p99": 71.187,
+        "p99_runs": [
+          71.187
+        ],
+        "mean_inflight": 6.904781163371902,
+        "case_ids": [
+          "5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 8192,
+      "tier": "Native",
+      "repeats": [
+        0,
+        1,
+        2
+      ],
+      "runs": 3,
+      "single": {
+        "rate": 221422.80041248657,
+        "rate_runs": [
+          219326.95646633,
+          221767.28766289793,
+          223174.15710823177
+        ],
+        "p50": 2.4356666666666666,
+        "p50_runs": [
+          2.369,
+          2.545,
+          2.393
+        ],
+        "p99": 3.7736666666666667,
+        "p99_runs": [
+          3.725,
+          3.884,
+          3.712
+        ],
+        "mean_inflight": 0.5400123787662731,
+        "case_ids": [
+          "5n-0320-native-8192-read-concurrent-primary_rf1-page_cache-r0",
+          "5n-0320-native-8192-read-concurrent-primary_rf1-page_cache-r1",
+          "5n-0320-native-8192-read-concurrent-primary_rf1-page_cache-r2"
+        ]
+      },
+      "distributed": {
+        "rate": 181374.1430532935,
+        "rate_runs": [
+          182944.98912066885,
+          181013.3521653214,
+          180164.08787389024
+        ],
+        "p50": 45.504333333333335,
+        "p50_runs": [
+          45.94,
+          45.05,
+          45.523
+        ],
+        "p99": 86.63,
+        "p99_runs": [
+          85.412,
+          85.867,
+          88.611
+        ],
+        "mean_inflight": 9.125230415484802,
+        "case_ids": [
+          "5o-0320-tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-native-r0",
+          "5o-0320-tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-native-r1",
+          "5o-0320-tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-native-r2"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 8192,
+      "tier": "Synchronous",
+      "repeats": [
+        0,
+        1,
+        2
+      ],
+      "runs": 3,
+      "single": {
+        "rate": 220881.1263907099,
+        "rate_runs": [
+          214733.11926251758,
+          225547.45642930845,
+          222362.8034803036
+        ],
+        "p50": 1.8973333333333333,
+        "p50_runs": [
+          1.932,
+          1.888,
+          1.872
+        ],
+        "p99": 2.856666666666667,
+        "p99_runs": [
+          2.976,
+          2.793,
+          2.801
+        ],
+        "mean_inflight": 0.4342082164687599,
+        "case_ids": [
+          "5n-0320-native-8192-read-concurrent-primary_rf1-group_barrier-r0",
+          "5n-0320-native-8192-read-concurrent-primary_rf1-group_barrier-r1",
+          "5n-0320-native-8192-read-concurrent-primary_rf1-group_barrier-r2"
+        ]
+      },
+      "distributed": {
+        "rate": 182976.05395744284,
+        "rate_runs": [
+          188149.03176399847,
+          174891.0320204088,
+          185888.09808792127
+        ],
+        "p50": 44.785000000000004,
+        "p50_runs": [
+          44.755,
+          45.586,
+          44.014
+        ],
+        "p99": 84.75033333333333,
+        "p99_runs": [
+          85.074,
+          84.285,
+          84.892
+        ],
+        "mean_inflight": 9.004637867360858,
+        "case_ids": [
+          "5o-0320-tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-synchronous-r0",
+          "5o-0320-tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-synchronous-r1",
+          "5o-0320-tidehunter_nvme_rdma-8192-read-concurrent-primary_rf1-synchronous-r2"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 65536,
+      "tier": "Native",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 202329.16133994563,
+        "rate_runs": [
+          202329.16133994563
+        ],
+        "p50": 14.784,
+        "p50_runs": [
+          14.784
+        ],
+        "p99": 24.894,
+        "p99_runs": [
+          24.894
+        ],
+        "mean_inflight": 2.9227103097649088,
+        "case_ids": [
+          "5n-0284-native-65536-read-concurrent-primary_rf1-page_cache-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 113806.01273340912,
+        "rate_runs": [
+          113806.01273340912
+        ],
+        "p50": 71.254,
+        "p50_runs": [
+          71.254
+        ],
+        "p99": 126.007,
+        "p99_runs": [
+          126.007
+        ],
+        "mean_inflight": 8.597941806034461,
+        "case_ids": [
+          "5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-native-r0"
+        ]
+      }
+    },
+    {
+      "profile": "read",
+      "size": 65536,
+      "tier": "Synchronous",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 184867.61114036778,
+        "rate_runs": [
+          184867.61114036778
+        ],
+        "p50": 14.272,
+        "p50_runs": [
+          14.272
+        ],
+        "p99": 23.742,
+        "p99_runs": [
+          23.742
+        ],
+        "mean_inflight": 2.545502571808159,
+        "case_ids": [
+          "5n-0284-native-65536-read-concurrent-primary_rf1-group_barrier-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 116274.71263454198,
+        "rate_runs": [
+          116274.71263454198
+        ],
+        "p50": 69.507,
+        "p50_runs": [
+          69.507
+        ],
+        "p99": 122.34,
+        "p99_runs": [
+          122.34
+        ],
+        "mean_inflight": 8.6189130500197,
+        "case_ids": [
+          "5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 64,
+      "tier": "Native",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 222349.05479395093,
+        "rate_runs": [
+          222349.05479395093
+        ],
+        "p50": 2.752,
+        "p50_runs": [
+          2.752
+        ],
+        "p99": 4.796,
+        "p99_runs": [
+          4.796
+        ],
+        "mean_inflight": 0.6349367255171487,
+        "case_ids": [
+          "5n-0314-native-64-write-concurrent-primary_rf1-page_cache-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 98979.426898969,
+        "rate_runs": [
+          98979.426898969
+        ],
+        "p50": 130.551,
+        "p50_runs": [
+          130.551
+        ],
+        "p99": 293.6,
+        "p99_runs": [
+          293.6
+        ],
+        "mean_inflight": 13.684196931652265,
+        "case_ids": [
+          "5o-0314-tidehunter_nvme_rdma-64-write-concurrent-primary_rf1-native-r0"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 64,
+      "tier": "Synchronous",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 146299.43508273314,
+        "rate_runs": [
+          146299.43508273314
+        ],
+        "p50": 75.614,
+        "p50_runs": [
+          75.614
+        ],
+        "p99": 260.463,
+        "p99_runs": [
+          260.463
+        ],
+        "mean_inflight": 12.497673031763622,
+        "case_ids": [
+          "5n-0314-native-64-write-concurrent-primary_rf1-group_barrier-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 75264.40619259217,
+        "rate_runs": [
+          75264.40619259217
+        ],
+        "p50": 185.083,
+        "p50_runs": [
+          185.083
+        ],
+        "p99": 451.441,
+        "p99_runs": [
+          451.441
+        ],
+        "mean_inflight": 14.43836748268951,
+        "case_ids": [
+          "5o-0314-tidehunter_nvme_rdma-64-write-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 256,
+      "tier": "Native",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 225367.16525850704,
+        "rate_runs": [
+          225367.16525850704
+        ],
+        "p50": 2.713,
+        "p50_runs": [
+          2.713
+        ],
+        "p99": 5.031,
+        "p99_runs": [
+          5.031
+        ],
+        "mean_inflight": 0.6366313749168767,
+        "case_ids": [
+          "5n-0316-native-256-write-concurrent-primary_rf1-page_cache-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 100098.91610664876,
+        "rate_runs": [
+          100098.91610664876
+        ],
+        "p50": 126.94,
+        "p50_runs": [
+          126.94
+        ],
+        "p99": 293.078,
+        "p99_runs": [
+          293.078
+        ],
+        "mean_inflight": 13.45210418381211,
+        "case_ids": [
+          "5o-0316-tidehunter_nvme_rdma-256-write-concurrent-primary_rf1-native-r0"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 256,
+      "tier": "Synchronous",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 136205.690544728,
+        "rate_runs": [
+          136205.690544728
+        ],
+        "p50": 79.923,
+        "p50_runs": [
+          79.923
+        ],
+        "p99": 329.104,
+        "p99_runs": [
+          329.104
+        ],
+        "mean_inflight": 12.6026045680449,
+        "case_ids": [
+          "5n-0316-native-256-write-concurrent-primary_rf1-group_barrier-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 77079.63769935723,
+        "rate_runs": [
+          77079.63769935723
+        ],
+        "p50": 177.115,
+        "p50_runs": [
+          177.115
+        ],
+        "p99": 478.374,
+        "p99_runs": [
+          478.374
+        ],
+        "mean_inflight": 14.460998145553493,
+        "case_ids": [
+          "5o-0316-tidehunter_nvme_rdma-256-write-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 1024,
+      "tier": "Native",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 221818.46736219607,
+        "rate_runs": [
+          221818.46736219607
+        ],
+        "p50": 3.066,
+        "p50_runs": [
+          3.066
+        ],
+        "p99": 6.011,
+        "p99_runs": [
+          6.011
+        ],
+        "mean_inflight": 0.706754144880602,
+        "case_ids": [
+          "5n-0340-native-1024-write-concurrent-primary_rf1-page_cache-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 94865.71290494702,
+        "rate_runs": [
+          94865.71290494702
+        ],
+        "p50": 138.146,
+        "p50_runs": [
+          138.146
+        ],
+        "p99": 323.749,
+        "p99_runs": [
+          323.749
+        ],
+        "mean_inflight": 13.796117254762288,
+        "case_ids": [
+          "5o-0340-tidehunter_nvme_rdma-1024-write-concurrent-primary_rf1-native-r0"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 1024,
+      "tier": "Synchronous",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 115217.99957192688,
+        "rate_runs": [
+          115217.99957192688
+        ],
+        "p50": 98.822,
+        "p50_runs": [
+          98.822
+        ],
+        "p99": 298.673,
+        "p99_runs": [
+          298.673
+        ],
+        "mean_inflight": 12.503057454203729,
+        "case_ids": [
+          "5n-0340-native-1024-write-concurrent-primary_rf1-group_barrier-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 71926.5168079328,
+        "rate_runs": [
+          71926.5168079328
+        ],
+        "p50": 185.571,
+        "p50_runs": [
+          185.571
+        ],
+        "p99": 472.991,
+        "p99_runs": [
+          472.991
+        ],
+        "mean_inflight": 14.4535248374502,
+        "case_ids": [
+          "5o-0340-tidehunter_nvme_rdma-1024-write-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 8192,
+      "tier": "Native",
+      "repeats": [
+        0,
+        1,
+        2
+      ],
+      "runs": 3,
+      "single": {
+        "rate": 221714.70404524961,
+        "rate_runs": [
+          218197.04780885897,
+          228810.1981420344,
+          218136.86618485543
+        ],
+        "p50": 3.779,
+        "p50_runs": [
+          3.849,
+          3.716,
+          3.772
+        ],
+        "p99": 7.878333333333334,
+        "p99_runs": [
+          8.301,
+          8.079,
+          7.255
+        ],
+        "mean_inflight": 0.862855364769216,
+        "case_ids": [
+          "5n-0298-native-8192-write-concurrent-primary_rf1-page_cache-r0",
+          "5n-0298-native-8192-write-concurrent-primary_rf1-page_cache-r1",
+          "5n-0298-native-8192-write-concurrent-primary_rf1-page_cache-r2"
+        ]
+      },
+      "distributed": {
+        "rate": 80886.32064961387,
+        "rate_runs": [
+          76571.02535575851,
+          81703.88342387784,
+          84384.05316920526
+        ],
+        "p50": 160.42466666666667,
+        "p50_runs": [
+          163.533,
+          161.213,
+          156.528
+        ],
+        "p99": 406.79833333333335,
+        "p99_runs": [
+          542.731,
+          325.928,
+          351.736
+        ],
+        "mean_inflight": 13.79323378863831,
+        "case_ids": [
+          "5o-0298-tidehunter_nvme_rdma-8192-write-concurrent-primary_rf1-native-r0",
+          "5o-0298-tidehunter_nvme_rdma-8192-write-concurrent-primary_rf1-native-r1",
+          "5o-0298-tidehunter_nvme_rdma-8192-write-concurrent-primary_rf1-native-r2"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 8192,
+      "tier": "Synchronous",
+      "repeats": [
+        0,
+        1,
+        2
+      ],
+      "runs": 3,
+      "single": {
+        "rate": 70098.78927859124,
+        "rate_runs": [
+          70815.3500639093,
+          69765.93070366078,
+          69715.08706820368
+        ],
+        "p50": 175.1353333333333,
+        "p50_runs": [
+          173.353,
+          175.594,
+          176.459
+        ],
+        "p99": 411.32933333333335,
+        "p99_runs": [
+          455.134,
+          391.894,
+          386.96
+        ],
+        "mean_inflight": 12.916598205836015,
+        "case_ids": [
+          "5n-0298-native-8192-write-concurrent-primary_rf1-group_barrier-r0",
+          "5n-0298-native-8192-write-concurrent-primary_rf1-group_barrier-r1",
+          "5n-0298-native-8192-write-concurrent-primary_rf1-group_barrier-r2"
+        ]
+      },
+      "distributed": {
+        "rate": 53159.39975655298,
+        "rate_runs": [
+          53825.71810682965,
+          51763.81601335132,
+          53888.66514947796
+        ],
+        "p50": 249.47833333333332,
+        "p50_runs": [
+          246.548,
+          253.465,
+          248.422
+        ],
+        "p99": 722.7796666666667,
+        "p99_runs": [
+          686.023,
+          759.449,
+          722.867
+        ],
+        "mean_inflight": 14.718494460860086,
+        "case_ids": [
+          "5o-0298-tidehunter_nvme_rdma-8192-write-concurrent-primary_rf1-synchronous-r0",
+          "5o-0298-tidehunter_nvme_rdma-8192-write-concurrent-primary_rf1-synchronous-r1",
+          "5o-0298-tidehunter_nvme_rdma-8192-write-concurrent-primary_rf1-synchronous-r2"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 65536,
+      "tier": "Native",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 55206.93448697137,
+        "rate_runs": [
+          55206.93448697137
+        ],
+        "p50": 161.043,
+        "p50_runs": [
+          161.043
+        ],
+        "p99": 254.914,
+        "p99_runs": [
+          254.914
+        ],
+        "mean_inflight": 8.847748291637856,
+        "case_ids": [
+          "5n-0292-native-65536-write-concurrent-primary_rf1-page_cache-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 35728.61136469034,
+        "rate_runs": [
+          35728.61136469034
+        ],
+        "p50": 344.694,
+        "p50_runs": [
+          344.694
+        ],
+        "p99": 1201.542,
+        "p99_runs": [
+          1201.542
+        ],
+        "mean_inflight": 13.648723096850661,
+        "case_ids": [
+          "5o-0292-tidehunter_nvme_rdma-65536-write-concurrent-primary_rf1-native-r0"
+        ]
+      }
+    },
+    {
+      "profile": "write",
+      "size": 65536,
+      "tier": "Synchronous",
+      "repeats": [
+        0
+      ],
+      "runs": 1,
+      "single": {
+        "rate": 13170.530358254151,
+        "rate_runs": [
+          13170.530358254151
+        ],
+        "p50": 1116.992,
+        "p50_runs": [
+          1116.992
+        ],
+        "p99": 1443.332,
+        "p99_runs": [
+          1443.332
+        ],
+        "mean_inflight": 14.988607433361803,
+        "case_ids": [
+          "5n-0292-native-65536-write-concurrent-primary_rf1-group_barrier-r0"
+        ]
+      },
+      "distributed": {
+        "rate": 22719.022105841468,
+        "rate_runs": [
+          22719.022105841468
+        ],
+        "p50": 598.117,
+        "p50_runs": [
+          598.117
+        ],
+        "p99": 1347.025,
+        "p99_runs": [
+          1347.025
+        ],
+        "mean_inflight": 14.687176653986132,
+        "case_ids": [
+          "5o-0292-tidehunter_nvme_rdma-65536-write-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    }
+  ]
+}

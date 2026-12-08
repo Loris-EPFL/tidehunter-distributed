@@ -1,0 +1,34 @@
+Excerpt from Hwang et al., 'blk-switch: OS Support for Commodity Storage Networking', OSDI 2021
+Source: https://www.usenix.org/system/files/osdi21-hwang.pdf (fetched 2026-12-08, pdftotext). Section 2.2 isolated-stack results.
+
+system (see discussion in §5.1 for more details, including
+information about network and storage hardware).
+We measure average and P99 tail latency for L-apps and
+throughput-per-core for T-apps for both isolated (where each
+application has host resources to itself) and shared scenarios
+(where all applications share host resources). An ideal system
+would maintain the isolated-latency for L-apps, with minimal
+impact on isolated throughput for T-apps.
+
+USENIX Association
+
+2.2
+
+Existing Storage Stacks: Low latency or
+high throughput, but not both
+
+We start by discussing the isolated performance for each of the
+systems (shown in Figure 2 in the leftmost bars). Here, Linux
+achieves P99 tail latency of 118µs and throughput-per-core of
+26Gbps; when compared to Linux, SPDK achieves 5× lower
+latency, and 1.5× higher throughput. While these results are
+not surprising in comparison, some interesting numbers stand
+out in an absolute sense. In particular, the absolute numbers
+for Linux—118µs P99 tail latency (comparable to our NVMe
+SSD access latency) and > 25Gbps throughput-per-core—
+may be surprising. We attribute these to several relatively
+recent optimizations in the Linux storage stack (e.g., blkmq [19] and CPU-efficient remote storage stacks [29]).
+High tail latencies due to lack of prioritization: head-ofline (HoL) blocking. In early incarnations of Linux storage
+stacks, requests submitted at all cores were processed at a
+single queue, resulting in contention across cores as well as
+HoL blocking due to requests submitted across cores. Today’s Linux alleviates these issues using per-core block layer

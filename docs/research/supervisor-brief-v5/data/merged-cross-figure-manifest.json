@@ -1,0 +1,712 @@
+{
+  "aggregation": "Networked curves: arithmetic mean of available runs, separately for each metric; min-max whiskers for two runs. Run percentiles are averaged, never pooled.",
+  "new_cell_rule": "Exact match on backend, profile, value size, 16 callers, cohort primary_rf1, coordinator cache 0 and durability tier (page cache -> native; synced/FUA -> synchronous); new rates are divided by the five owners.",
+  "plot_rule": "TideHunter is plotted only at 1 KiB and 64 KiB, where the 2026-11-30 five-owner campaign measured it. The old F2b 512 B and 4 KiB TideHunter points are removed, not interpolated and not drawn.",
+  "new_campaign": {
+    "label": "five-owner",
+    "fleet_id": "bench-75fce0a4830d4a5e",
+    "run_id": "bench-0963c110e1cd45d3",
+    "storage_machines": 5,
+    "backend": "tidehunter_nvme_rdma",
+    "controller_tar": "checkpoint-work/cluster-campaign-2026-11-25/final-2026-11-30e/five-owner-driver/results/controller.tar.gz",
+    "controller_tar_sha256": "5f7579a263bf594bbcf3ddc2afbbee4affb6577ae8f85523484bff4533381283",
+    "comparison_member_sha256": "ba2066033613e64080e3d11c3975a2821b4d525542b7a07ff00dcf0050a64273",
+    "revision": "188840a0f15fcb3cab0e467a210bc3717008ced6",
+    "cases_in_export": 70
+  },
+  "inputs": {
+    "cross-figure-manifest-v3.json": "8c96923d0fc1ca6be8d1ffb431f5c982e41b290bcf2aa1b3e763c09cd17bad15",
+    "new-campaign-cells.json": "7924ad1f7d1451d29efef9c7a16d153e5b5e1b3b990f273ab8997207e69a808b"
+  },
+  "figures": {
+    "cross-writes": [
+      [
+        "5o-0340-tidehunter_nvme_rdma-1024-write-concurrent-primary_rf1-native-r0"
+      ],
+      [
+        "5o-0292-tidehunter_nvme_rdma-65536-write-concurrent-primary_rf1-native-r0"
+      ],
+      [
+        "0044-kvrocks-512-write-concurrent-primary_rf1-r0-page_cache"
+      ],
+      [
+        "0007-kvrocks-1024-write-concurrent-primary_rf1-r0-page_cache"
+      ],
+      [
+        "0040-kvrocks-4096-write-concurrent-primary_rf1-r0-page_cache"
+      ],
+      [
+        "0003-kvrocks-65536-write-concurrent-primary_rf1-r0-page_cache"
+      ],
+      [
+        "0060-valkey_rdma-512-write-concurrent-primary_rf1-r0-os_buffered"
+      ],
+      [
+        "0051-valkey_rdma-1024-write-concurrent-primary_rf1-r0-os_buffered"
+      ],
+      [
+        "0054-valkey_rdma-4096-write-concurrent-primary_rf1-r0-os_buffered",
+        "0127-valkey_rdma-4096-write-concurrent-primary_rf1-r1-os_buffered"
+      ],
+      [
+        "0045-valkey_rdma-65536-write-concurrent-primary_rf1-r0-os_buffered"
+      ],
+      [
+        "5o-0340-tidehunter_nvme_rdma-1024-write-concurrent-primary_rf1-synchronous-r0"
+      ],
+      [
+        "5o-0292-tidehunter_nvme_rdma-65536-write-concurrent-primary_rf1-synchronous-r0"
+      ],
+      [
+        "0043-kvrocks-512-write-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0006-kvrocks-1024-write-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0039-kvrocks-4096-write-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0002-kvrocks-65536-write-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0059-valkey_rdma-512-write-concurrent-primary_rf1-r0-synced",
+        "0132-valkey_rdma-512-write-concurrent-primary_rf1-r1-synced"
+      ],
+      [
+        "0050-valkey_rdma-1024-write-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0053-valkey_rdma-4096-write-concurrent-primary_rf1-r0-synced",
+        "0126-valkey_rdma-4096-write-concurrent-primary_rf1-r1-synced"
+      ],
+      [
+        "0044-valkey_rdma-65536-write-concurrent-primary_rf1-r0-synced"
+      ]
+    ],
+    "cross-reads": [
+      [
+        "0049-kvrocks-512-read-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0012-kvrocks-1024-read-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0037-kvrocks-4096-read-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0000-kvrocks-65536-read-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0068-valkey_rdma-512-read-concurrent-primary_rf1-r0-synced",
+        "0124-valkey_rdma-512-read-concurrent-primary_rf1-r1-synced"
+      ],
+      [
+        "0059-valkey_rdma-1024-read-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "0051-valkey_rdma-4096-read-concurrent-primary_rf1-r0-synced",
+        "0122-valkey_rdma-4096-read-concurrent-primary_rf1-r1-synced"
+      ],
+      [
+        "0042-valkey_rdma-65536-read-concurrent-primary_rf1-r0-synced"
+      ],
+      [
+        "5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-native-r0"
+      ],
+      [
+        "5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-native-r0"
+      ],
+      [
+        "5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-synchronous-r0"
+      ],
+      [
+        "5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0"
+      ]
+    ]
+  },
+  "points": {
+    "cross-writes": [
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "put",
+        "tier": "native",
+        "size": 1024,
+        "rate_dev": 18973.142580989406,
+        "p50": 138.146,
+        "p99": 323.749,
+        "new": true,
+        "runs": 1,
+        "case_ids": [
+          "5o-0340-tidehunter_nvme_rdma-1024-write-concurrent-primary_rf1-native-r0"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "put",
+        "tier": "native",
+        "size": 65536,
+        "rate_dev": 7145.722272938068,
+        "p50": 344.694,
+        "p99": 1201.542,
+        "new": true,
+        "runs": 1,
+        "case_ids": [
+          "5o-0292-tidehunter_nvme_rdma-65536-write-concurrent-primary_rf1-native-r0"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "put",
+        "tier": "page cache",
+        "size": 512,
+        "rate_dev": 27076.342660370974,
+        "p50": 99.75,
+        "p99": 150.353,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0044-kvrocks-512-write-concurrent-primary_rf1-r0-page_cache"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "put",
+        "tier": "page cache",
+        "size": 1024,
+        "rate_dev": 27951.79121267611,
+        "p50": 97.137,
+        "p99": 147.213,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0007-kvrocks-1024-write-concurrent-primary_rf1-r0-page_cache"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "put",
+        "tier": "page cache",
+        "size": 4096,
+        "rate_dev": 22804.346722276015,
+        "p50": 113.171,
+        "p99": 336.148,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0040-kvrocks-4096-write-concurrent-primary_rf1-r0-page_cache"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "put",
+        "tier": "page cache",
+        "size": 65536,
+        "rate_dev": 6118.600130614785,
+        "p50": 380.482,
+        "p99": 1497.856,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0003-kvrocks-65536-write-concurrent-primary_rf1-r0-page_cache"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "put",
+        "tier": "OS-buffered",
+        "size": 512,
+        "rate_dev": 39504.806860218036,
+        "p50": 52.378,
+        "p99": 146.319,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0060-valkey_rdma-512-write-concurrent-primary_rf1-r0-os_buffered"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "put",
+        "tier": "OS-buffered",
+        "size": 1024,
+        "rate_dev": 43637.16866154544,
+        "p50": 48.645,
+        "p99": 103.328,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0051-valkey_rdma-1024-write-concurrent-primary_rf1-r0-os_buffered"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "put",
+        "tier": "OS-buffered",
+        "size": 4096,
+        "rate_dev": 37158.09630811616,
+        "p50": 56.1395,
+        "p99": 156.59050000000002,
+        "new": false,
+        "runs": 2,
+        "case_ids": [
+          "0054-valkey_rdma-4096-write-concurrent-primary_rf1-r0-os_buffered",
+          "0127-valkey_rdma-4096-write-concurrent-primary_rf1-r1-os_buffered"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "put",
+        "tier": "OS-buffered",
+        "size": 65536,
+        "rate_dev": 9391.073809564177,
+        "p50": 184.405,
+        "p99": 1078.843,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0045-valkey_rdma-65536-write-concurrent-primary_rf1-r0-os_buffered"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "put",
+        "tier": "synchronous",
+        "size": 1024,
+        "rate_dev": 14385.30336158656,
+        "p50": 185.571,
+        "p99": 472.991,
+        "new": true,
+        "runs": 1,
+        "case_ids": [
+          "5o-0340-tidehunter_nvme_rdma-1024-write-concurrent-primary_rf1-synchronous-r0"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "put",
+        "tier": "synchronous",
+        "size": 65536,
+        "rate_dev": 4543.804421168294,
+        "p50": 598.117,
+        "p99": 1347.025,
+        "new": true,
+        "runs": 1,
+        "case_ids": [
+          "5o-0292-tidehunter_nvme_rdma-65536-write-concurrent-primary_rf1-synchronous-r0"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 512,
+        "rate_dev": 9895.343455751085,
+        "p50": 271.31,
+        "p99": 759.139,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0043-kvrocks-512-write-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 1024,
+        "rate_dev": 10030.300273543628,
+        "p50": 255.664,
+        "p99": 811.365,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0006-kvrocks-1024-write-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 4096,
+        "rate_dev": 8718.866359202457,
+        "p50": 283.99,
+        "p99": 932.343,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0039-kvrocks-4096-write-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 65536,
+        "rate_dev": 3581.188565534199,
+        "p50": 647.38,
+        "p99": 2468.532,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0002-kvrocks-65536-write-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 512,
+        "rate_dev": 17038.727981941323,
+        "p50": 158.9425,
+        "p99": 346.94100000000003,
+        "new": false,
+        "runs": 2,
+        "case_ids": [
+          "0059-valkey_rdma-512-write-concurrent-primary_rf1-r0-synced",
+          "0132-valkey_rdma-512-write-concurrent-primary_rf1-r1-synced"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 1024,
+        "rate_dev": 16733.245934533094,
+        "p50": 160.588,
+        "p99": 365.845,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0050-valkey_rdma-1024-write-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 4096,
+        "rate_dev": 14279.469786887836,
+        "p50": 188.1325,
+        "p99": 465.289,
+        "new": false,
+        "runs": 2,
+        "case_ids": [
+          "0053-valkey_rdma-4096-write-concurrent-primary_rf1-r0-synced",
+          "0126-valkey_rdma-4096-write-concurrent-primary_rf1-r1-synced"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 65536,
+        "rate_dev": 6766.654225340257,
+        "p50": 384.459,
+        "p99": 950.409,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0044-valkey_rdma-65536-write-concurrent-primary_rf1-r0-synced"
+        ]
+      }
+    ],
+    "cross-reads": [
+      {
+        "backend": "kvrocks",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 512,
+        "rate_dev": 27114.686551476254,
+        "p50": 99.858,
+        "p99": 145.096,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0049-kvrocks-512-read-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 1024,
+        "rate_dev": 29408.52270260231,
+        "p50": 92.034,
+        "p99": 139.066,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0012-kvrocks-1024-read-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 4096,
+        "rate_dev": 25382.21346968258,
+        "p50": 104.119,
+        "p99": 162.067,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0037-kvrocks-4096-read-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "kvrocks",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 65536,
+        "rate_dev": 12105.44570242861,
+        "p50": 181.456,
+        "p99": 582.954,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0000-kvrocks-65536-read-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 512,
+        "rate_dev": 39072.182526542325,
+        "p50": 52.8875,
+        "p99": 145.49849999999998,
+        "new": false,
+        "runs": 2,
+        "case_ids": [
+          "0068-valkey_rdma-512-read-concurrent-primary_rf1-r0-synced",
+          "0124-valkey_rdma-512-read-concurrent-primary_rf1-r1-synced"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 1024,
+        "rate_dev": 43187.188124198066,
+        "p50": 47.114,
+        "p99": 131.212,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0059-valkey_rdma-1024-read-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 4096,
+        "rate_dev": 38501.62100481569,
+        "p50": 52.9785,
+        "p99": 114.179,
+        "new": false,
+        "runs": 2,
+        "case_ids": [
+          "0051-valkey_rdma-4096-read-concurrent-primary_rf1-r0-synced",
+          "0122-valkey_rdma-4096-read-concurrent-primary_rf1-r1-synced"
+        ]
+      },
+      {
+        "backend": "valkey_rdma",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 65536,
+        "rate_dev": 18684.603886397606,
+        "p50": 104.316,
+        "p99": 239.357,
+        "new": false,
+        "runs": 1,
+        "case_ids": [
+          "0042-valkey_rdma-65536-read-concurrent-primary_rf1-r0-synced"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "read",
+        "tier": "native",
+        "size": 1024,
+        "rate_dev": 31806.576258130244,
+        "p50": 40.022,
+        "p99": 72.143,
+        "new": true,
+        "runs": 1,
+        "case_ids": [
+          "5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-native-r0"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "read",
+        "tier": "native",
+        "size": 65536,
+        "rate_dev": 22761.202546681823,
+        "p50": 71.254,
+        "p99": 126.007,
+        "new": true,
+        "runs": 1,
+        "case_ids": [
+          "5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-native-r0"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "read",
+        "tier": "synchronous",
+        "size": 1024,
+        "rate_dev": 31524.784196939698,
+        "p50": 39.736,
+        "p99": 71.187,
+        "new": true,
+        "runs": 1,
+        "case_ids": [
+          "5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-synchronous-r0"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "read",
+        "tier": "synchronous",
+        "size": 65536,
+        "rate_dev": 23254.942526908395,
+        "p50": 69.507,
+        "p99": 122.34,
+        "new": true,
+        "runs": 1,
+        "case_ids": [
+          "5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0"
+        ]
+      }
+    ]
+  },
+  "removed_old_points": [
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "operation": "put",
+      "tier": "page cache",
+      "size": 512,
+      "rate_dev": 19569.94438021894,
+      "p50": 116.66399999999999,
+      "p99": 965.0260000000001,
+      "case_ids": [
+        "0093-tidehunter_nvme_rdma-512-write-concurrent-primary_rf1-r0-native-live-nvmeof",
+        "0099-tidehunter_nvme_rdma-512-write-concurrent-primary_rf1-r1-native-live-nvmeof"
+      ]
+    },
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "operation": "put",
+      "tier": "page cache",
+      "size": 4096,
+      "rate_dev": 17066.6369221823,
+      "p50": 135.90449999999998,
+      "p99": 1000.0615,
+      "case_ids": [
+        "0087-tidehunter_nvme_rdma-4096-write-concurrent-primary_rf1-r0-native-live-nvmeof",
+        "0103-tidehunter_nvme_rdma-4096-write-concurrent-primary_rf1-r1-native-live-nvmeof"
+      ]
+    },
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "operation": "put",
+      "tier": "synced/FUA",
+      "size": 512,
+      "rate_dev": 13507.435669801584,
+      "p50": 186.875,
+      "p99": 1037.7115000000001,
+      "case_ids": [
+        "0092-tidehunter_nvme_rdma-512-write-concurrent-primary_rf1-r0-synchronous-live-nvmeof",
+        "0098-tidehunter_nvme_rdma-512-write-concurrent-primary_rf1-r1-synchronous-live-nvmeof"
+      ]
+    },
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "operation": "put",
+      "tier": "synced/FUA",
+      "size": 4096,
+      "rate_dev": 11644.442114207675,
+      "p50": 217.37900000000002,
+      "p99": 1084.4325,
+      "case_ids": [
+        "0086-tidehunter_nvme_rdma-4096-write-concurrent-primary_rf1-r0-synchronous-live-nvmeof",
+        "0102-tidehunter_nvme_rdma-4096-write-concurrent-primary_rf1-r1-synchronous-live-nvmeof"
+      ]
+    },
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "operation": "read",
+      "tier": "synced/FUA",
+      "size": 512,
+      "rate_dev": 28096.7285866874,
+      "p50": 82.155,
+      "p99": 268.0865,
+      "case_ids": [
+        "0090-tidehunter_nvme_rdma-512-read-concurrent-primary_rf1-r0-synchronous-live-nvmeof",
+        "0106-tidehunter_nvme_rdma-512-read-concurrent-primary_rf1-r1-synchronous-live-nvmeof"
+      ]
+    },
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "operation": "read",
+      "tier": "synced/FUA",
+      "size": 4096,
+      "rate_dev": 26308.993482436876,
+      "p50": 86.4825,
+      "p99": 274.716,
+      "case_ids": [
+        "0084-tidehunter_nvme_rdma-4096-read-concurrent-primary_rf1-r0-synchronous-live-nvmeof",
+        "0108-tidehunter_nvme_rdma-4096-read-concurrent-primary_rf1-r1-synchronous-live-nvmeof"
+      ]
+    }
+  ],
+  "removed_incomplete_series": [
+    {
+      "figure": "cross-writes",
+      "panel": "both",
+      "operation": "put",
+      "series": "Local, earlier (5 writers/machine)",
+      "tier": "local reference",
+      "observed_sizes": [
+        1024,
+        65536
+      ]
+    },
+    {
+      "figure": "cross-writes",
+      "panel": "Synchronous (disk ack)",
+      "operation": "put",
+      "series": "Valkey TCP",
+      "tier": "synced/FUA",
+      "observed_sizes": [
+        512,
+        4096
+      ]
+    },
+    {
+      "figure": "cross-reads",
+      "panel": "both",
+      "operation": "read",
+      "series": "Local, earlier (4 readers/machine)",
+      "tier": "local reference",
+      "observed_sizes": [
+        1024
+      ]
+    },
+    {
+      "figure": "cross-reads",
+      "panel": "reads",
+      "operation": "read",
+      "series": "Valkey TCP",
+      "tier": "synced/FUA",
+      "observed_sizes": [
+        512,
+        4096
+      ]
+    }
+  ]
+}
