@@ -129,6 +129,14 @@ pub(super) fn coordinator_config(
     }
 }
 
+/// Test-only switch: when `TH_TEST_PARALLEL_PUBLICATION` is set in the
+/// environment, every fixture-built coordinator config turns parallel
+/// publication on. The production default is untouched, and this function
+/// is compiled only under `cfg(test)` with the rest of the module.
+pub(super) fn test_parallel_publication() -> bool {
+    std::env::var_os("TH_TEST_PARALLEL_PUBLICATION").is_some()
+}
+
 /// Owner host whose databases use the ordinary-file live target fixture; the
 /// host derives each database's target (registry under the database root,
 /// effective initiator NQN, per-owner exports) from its slot pool.
@@ -299,6 +307,9 @@ impl Fixture {
             },
         );
         configure(&mut config);
+        if test_parallel_publication() {
+            config.parallel_publication = true;
+        }
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut hosts = Vec::new();
         let mut host_configs = Vec::new();
