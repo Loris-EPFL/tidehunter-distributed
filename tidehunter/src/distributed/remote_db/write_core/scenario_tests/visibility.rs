@@ -94,6 +94,10 @@ fn the_visibility_mode_decides_what_a_batch_beyond_a_hole_shows() {
                 version(&core, 1)
             );
         }
+        // Settle first: `published_next` is the tracker's cursor, which a
+        // parallel mode advances in batches, so it can lag the acknowledged
+        // writes this assert samples.
+        core.wait_settled().unwrap();
         assert_eq!(core.published_next(), 2);
         assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
         assert_eq!(value(&mut db, 2), Some(vec![2; 32]));

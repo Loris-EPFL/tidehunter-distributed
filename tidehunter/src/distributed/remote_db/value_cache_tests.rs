@@ -702,7 +702,7 @@ fn a_filtered_keyspace_batch_stays_index_first() {
                 &None,
                 false,
                 &mut caches,
-                Some(table.current()),
+                Some(table.live_cut()),
             )
             .expect("index walk")
             .expect("the published key has an index entry");
