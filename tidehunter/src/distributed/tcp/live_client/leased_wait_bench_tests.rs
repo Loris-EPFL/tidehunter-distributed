@@ -1,19 +1,20 @@
-//! In-process measurement of the acknowledgement wait when the completion is
-//! not readable through the wake descriptor.
+//! In-process measurement of the acknowledgement wait while the work wake is
+//! silent.
 //!
-//! Three arms: the old single clamp poll and the new ring-checking poll loop on
-//! a completion that is already in the ring with its wake drained (the spin is
-//! skipped, since it is the one step that would harvest it), and the new wait
-//! on a healthy wake, which must not pay a short-poll loop. The
-//! delayed-completion-with-missed-wake workload is exercised by
-//! `leased_wait_ring_check_harvests_a_completion_posted_during_the_polls` in
-//! `leased_wait_tests`: one synchronous frame whose kernel signal goes to a
-//! descriptor the wait never polls. Repeated synced frames cannot be staged in
-//! one released fixture without tripping its owner-side frame bookkeeping.
+//! Two arms: the old single clamp poll on the drained wake, and the
+//! authoritative ring wait on a frame completion that is already posted. The
+//! spin normally claims a posted CQE; the test skips it so the enter itself
+//! must. A flight wait must spend no poll slice: the ring covers frame CQEs,
+//! and the ring wake poll covers producer and committer writes. The
+//! delayed-completion workload is exercised by
+//! `leased_wait_ring_harvests_a_synced_completion_without_polls` in
+//! `leased_wait_tests`: one synchronous frame whose CQE cannot be ready
+//! before the enter. Repeated synced frames cannot be staged in one released
+//! fixture without tripping its owner-side frame bookkeeping.
 //!
 //! Limits: one host. This is not an injected 1-2 ms device delay, proves no
 //! production p99 gain and carries no cache claim. The field counter for the
-//! missed-wake state is `leased_worker_wait_timeouts_total`.
+//! no-wake state is `leased_worker_wait_timeouts_total`.
 
 use super::leased_tests::Fixture;
 use super::leased_wait_tests::WakeFd;
@@ -120,9 +121,12 @@ fn leased_wait_no_wake_reaction() {
             );
             std::hint::spin_loop();
         }
-        assert!(
-            wake.take().is_some(),
-            "frame {sequence} did not signal the registered wake"
+        // The wake is silent: the kernel no longer signals it for a CQE, so
+        // the poll below would block and only the ring enter can end the wait.
+        assert_eq!(
+            wake.take(),
+            None,
+            "frame {sequence} signalled the registered wake"
         );
         old.push(old_clamp_poll(wake.registration()));
         let started = Instant::now();
@@ -142,13 +146,13 @@ fn leased_wait_no_wake_reaction() {
         );
     }
     let (old_p50, _) = report("old clamp poll (spin excluded)", &mut old);
-    let (_, new_p99) = report("ring-checking poll loop", &mut new);
+    let (_, new_p99) = report("authoritative ring wait", &mut new);
     assert!(
         old_p50 > new_p99,
         "the mechanism did not shorten the no-wake wait: old p50 {old_p50:?} vs new p99 {new_p99:?}"
     );
-    // A healthy wake must not pay a short-poll loop: the frame's completion
-    // arrives in microseconds and either the spin or the first slice claims it.
+    // A flight wait must spend no poll slice: the frame's completion arrives
+    // in microseconds and either the spin or the ring enter claims it.
     let polls_before = fixture.metrics.snapshot().counts.leased_worker_wait_polls;
     let waits_before = fixture.metrics.snapshot().counts.leased_worker_waits;
     let mut natural = Vec::with_capacity(SAMPLES);
@@ -206,8 +210,8 @@ fn leased_wait_no_wake_reaction() {
     report("healthy wake", &mut natural);
     println!("healthy wake: waits={waits} polls={polls} for {SAMPLES} frames");
     assert!(
-        polls <= 2 * SAMPLES as u64,
-        "a healthy wake spent {polls} poll slices for {SAMPLES} frames; a short-poll loop would spend up to {SAMPLES} * 20"
+        polls == 0,
+        "the authoritative wait spent {polls} poll slices for {SAMPLES} frames"
     );
     client.clear_worker_wake();
 }

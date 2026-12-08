@@ -251,6 +251,10 @@ impl Ring {
                             .build(),
                         fixed_file,
                     ),
+                    Sqe::PollAdd { fd } => {
+                        opcode::PollAdd::new(types::Fd(fd), libc::POLLIN as u32).build()
+                    }
+                    Sqe::PollRemove { target } => opcode::PollRemove::new(target).build(),
                 }
                 .user_data(user_data)
             })

@@ -203,6 +203,25 @@ impl Fixture {
         )
         .unwrap()
     }
+
+    /// A batch with one 7 KiB value: the fixture's 8192 B batch cap and
+    /// 16,376 B group cap admit it, and a two-member frame still clears
+    /// `LANE_MIN_BYTES` (its block-rounded length is exactly 16,384 B).
+    pub(crate) fn wide_batch(&self, sequence: u64) -> tcp::CompleteBatch {
+        let original = self.batch(sequence);
+        crate::distributed::codec::CompleteBatch::new(
+            &crate::key_shape::KeyShape::from_yaml(&self.config.shape_yaml).unwrap(),
+            original.id(),
+            original.version(),
+            vec![crate::distributed::codec::Mutation::Put {
+                keyspace: crate::key_shape::KeySpace(0),
+                key: b"key1"[..].into(),
+                value: vec![sequence as u8; 7000].into(),
+            }],
+            self.config.partition.batch_limits,
+        )
+        .unwrap()
+    }
 }
 
 /// Owner-side read of `reference` at the owner's serving boundary, the
@@ -3283,12 +3302,14 @@ fn an_unsealed_frame_reserves_no_wal_position_and_writes_no_byte() {
     let before = fixture.metrics.snapshot().counts;
     // Dispatch a two-member frame's copies to the lane, then stop before the
     // seal: the lane holds the member blocks and the frame has no WAL position
-    // and no submission (design test 3).
+    // and no submission (design test 3). Two 7 KiB members round to exactly
+    // 16,384 B, and two jobs fit one lane's `LANE_JOB_DEPTH`, so neither copy
+    // falls back inline on a host with few cores.
     client.live_leased.hold_dispatch = true;
     let LeasedSubmit::Deferred(returned) = client
         .submit_leased_group(
             1,
-            vec![fixture.batch(1), fixture.batch(2)],
+            vec![fixture.wide_batch(1), fixture.wide_batch(2)],
             &timeline,
             2,
             true,
