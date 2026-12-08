@@ -103,6 +103,7 @@ pub(super) fn coordinator_config(
         publication_combine_budget_us: 0,
         publication_defer_finalize: false,
         parallel_publication: false,
+        tracker_linger_us: 200,
         read_cache_bytes: 64 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
         read_lanes: Some(2),
@@ -224,6 +225,16 @@ impl Fixture {
     /// mode.
     pub(super) fn parallel(mut self) -> Self {
         self.config.parallel_publication = true;
+        self
+    }
+
+    /// Opt out of the parallel tracker's timed linger park: zero the linger
+    /// window so the tracker commits to an indefinite park right after a pass.
+    /// A gating-wake test pins the tracker sleeping to isolate the wake source
+    /// under test; the linger timeout would otherwise wake the tracker every
+    /// window and mask it. Call before `open`.
+    pub(super) fn no_linger(mut self) -> Self {
+        self.config.tracker_linger_us = 0;
         self
     }
 

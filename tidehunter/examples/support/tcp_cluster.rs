@@ -211,6 +211,7 @@ pub fn prepare_external_case(
         publication_combine_budget_us: 0,
         publication_defer_finalize: false,
         parallel_publication: false,
+        tracker_linger_us: 200,
         read_cache_bytes: 8 * 1024 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
         read_lanes,

@@ -67,9 +67,7 @@ use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -119,6 +117,14 @@ const PUBLICATION_ACTOR_SPIN_BUDGET: Duration = Duration::from_micros(20);
 /// per 64 iterations keeps it to a few microseconds and spends far less than
 /// the park-to-wake latency the spin is there to avoid.
 const PUBLICATION_ACTOR_SPIN_CHUNK: u32 = 64;
+
+/// The tracker's park state, published in an atomic so a harvester can wake a
+/// tracker that is parked indefinitely exactly once. `LINGERING`: the tracker
+/// is spinning or in a timed linger park, where a publish is caught by the
+/// linger timeout or the backlog/cold wakes. `PARKED_INDEFINITELY`: the tracker
+/// blocked on `recv()` after a linger window with no new publication.
+const PARK_STATE_LINGERING: usize = 0;
+const PARK_STATE_INDEFINITELY: usize = 1;
 
 /// One harvested frame's receipts. Moved, never copied: `DurableBatch` is a
 /// descriptor set (member address and digest), not the value bytes.
@@ -344,6 +350,34 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     cursor_backlog: AtomicUsize,
     /// The backlog that wakes the tracker: capacity/4, at least 1.
     cursor_wake_k: usize,
+    /// Parallel publication only: the tracker's park state
+    /// (`PARK_STATE_LINGERING` / `PARK_STATE_INDEFINITELY`). A harvester CAS-es
+    /// it from INDEFINITELY to LINGERING to wake a parked tracker once. SeqCst:
+    /// the tracker stores PARKED_INDEFINITELY before its final published_seq
+    /// load and the harvester increments published_seq before its CAS load, so a publish
+    /// landing after the tracker decided to park always observes
+    /// PARKED_INDEFINITELY (Dekker store-then-load under one total order;
+    /// Rustonomicon, happens-before).
+    park_state: AtomicUsize,
+    /// Parallel publication only: the linger window. After a pass that left the
+    /// backlog empty the tracker parks with this timeout before committing to
+    /// an indefinite park, bounding floor/cut/checkpoint staleness on an idle
+    /// database. Zero parks immediately (the pre-linger behaviour).
+    linger: Duration,
+    /// Parallel publication only: a monotonically increasing count of the
+    /// batches the harvesters have published. Each harvester bumps it with
+    /// SeqCst next to its backlog increment, so it never decreases when a pass
+    /// crosses the batches.
+    published_seq: AtomicU64,
+    /// Parallel publication only: the `published_seq` value the tracker read
+    /// just before its last pass started. The linger park wakes only while
+    /// `published_seq` differs from this. A monotonic counter cannot absorb a
+    /// publish that lands mid-pass the way a backlog snapshot can, and a hole
+    /// no pass can cross stops the spinning once a pass re-baselines this to
+    /// the current value. Written by the tracker thread before each pass;
+    /// SeqCst pairs with the harvesters' increments (Rustonomicon,
+    /// happens-before).
+    seq_at_pass_start: AtomicU64,
     /// Parallel publication only: the number of cold consumers currently
     /// waiting on publication state (published floor, settled charges,
     /// durable cut, checkpoint capture, shutdown drain). A harvester that
@@ -730,6 +764,10 @@ impl PublisherHandle {
             harvesters_in_flight: AtomicUsize::new(0),
             cursor_backlog: AtomicUsize::new(0),
             cursor_wake_k: wake_k,
+            park_state: AtomicUsize::new(PARK_STATE_LINGERING),
+            linger: Duration::from_micros(config.tracker_linger_us),
+            published_seq: AtomicU64::new(0),
+            seq_at_pass_start: AtomicU64::new(0),
             cold_waiters: AtomicUsize::new(0),
             control_wake: control.clone(),
             actor_draining: AtomicBool::new(false),
@@ -1039,13 +1077,24 @@ impl PublisherHandle {
         // concurrency does not pay a tracker pass per frame. It fires
         // immediately while a cold consumer is registered: the Acquire load
         // pairs with the guard's SeqCst increment, so a publish completing
-        // after a consumer registered can never miss its wake. The ack never
-        // waits for the tracker (the outcome installs below on this thread);
-        // progress without this wake comes from the write path's
-        // ring-occupancy pre-wake, the cold-consumer wakes (control
-        // messages) and the drain/Stop crossings. The test hook suppresses
-        // both sources; the gating-wake tests pin the tracker sleeping.
-        let backlog = self.shared.cursor_backlog.fetch_add(1, Ordering::AcqRel) + 1;
+        // after a consumer registered can never miss its wake. A tracker
+        // parked indefinitely (an idle DB past its linger window) is woken by
+        // the CAS below: the backlog increment is SeqCst and precedes the CAS
+        // load, and the tracker stores PARKED_INDEFINITELY before its final
+        // backlog load, so a publish landing after the tracker decided to park
+        // always observes the parked state and wakes it exactly once (Dekker
+        // store-then-load under one SeqCst total order; Rustonomicon,
+        // happens-before). The ack never waits for the tracker (the outcome
+        // installs below on this thread); progress without this wake comes
+        // from the write path's ring-occupancy pre-wake, the cold-consumer
+        // wakes (control messages), the linger timeout and the drain/Stop
+        // crossings. The test hook suppresses all sources; the gating-wake
+        // tests pin the tracker sleeping.
+        let backlog = self.shared.cursor_backlog.fetch_add(1, Ordering::SeqCst) + 1;
+        // Monotonic publication counter: the linger park compares it against
+        // the value baselined before the last pass, so a publish that lands
+        // while a pass runs is never absorbed into a backlog snapshot.
+        self.shared.published_seq.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         let suppress_wakes = core.test_hooks.lock().suppress_backlog_wakes;
         #[cfg(not(test))]
@@ -1053,6 +1102,28 @@ impl PublisherHandle {
         if !suppress_wakes
             && (backlog >= self.shared.cursor_wake_k
                 || self.shared.cold_waiters.load(Ordering::Acquire) > 0)
+        {
+            self.wake();
+        }
+        // Parked-indefinitely wake: a plain SeqCst load first (a plain mov on
+        // x86) so the common LINGERING case never takes the cache line
+        // exclusive with a failed lock cmpxchg; only a hit attempts the CAS,
+        // keeping at most one harvester waking the tracker per park. The
+        // backlog RMW above is a full barrier, so it orders this load and the
+        // CAS for the Dekker pairing with the tracker's park decision
+        // (Rustonomicon, happens-before).
+        if !suppress_wakes
+            && self.shared.park_state.load(Ordering::SeqCst) == PARK_STATE_INDEFINITELY
+            && self
+                .shared
+                .park_state
+                .compare_exchange(
+                    PARK_STATE_INDEFINITELY,
+                    PARK_STATE_LINGERING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
         {
             self.wake();
         }
@@ -1941,6 +2012,15 @@ impl PublisherActor {
                 // receipt drain: parallel mode has no inboxes.
                 if let Some(core) = self.core.upgrade() {
                     let from = state.published_next;
+                    // Baseline the publication counter for the linger park
+                    // before the pass scans: any publish landing during or
+                    // after the pass leaves published_seq above this, so the
+                    // park wakes for it instead of a backlog snapshot
+                    // absorbing it.
+                    self.shared.seq_at_pass_start.store(
+                        self.shared.published_seq.load(Ordering::SeqCst),
+                        Ordering::SeqCst,
+                    );
                     let TrackerOutcome {
                         result,
                         credits,
@@ -2073,14 +2153,68 @@ impl PublisherActor {
         }
     }
 
-    /// The pre-spin behaviour: block until a message arrives or every sender
-    /// drops. Counted as a park fallback because the spin found nothing.
+    /// The pre-spin behaviour: in parallel mode a timed linger park first, then
+    /// a blocking park. After a pass that left the backlog empty the tracker
+    /// parks with the linger timeout rather than blocking immediately, so a
+    /// lone write on an idle database is crossed within about the window with
+    /// no waiter registered. Only a linger window with no new publication
+    /// commits to the indefinite park, which the harvester's CAS then wakes
+    /// exactly once. Default mode and a zero linger keep the single blocking
+    /// receive. Counted as a park fallback because the spin found nothing.
     fn block_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
+        // Parallel linger: a timed park bounds floor/cut/checkpoint staleness
+        // without a per-write wake. The park-state stores and loads below and
+        // the harvester's published_seq-increment/CAS form a Dekker pair under one
+        // SeqCst total order (see the `park_state` field comment).
+        if self.shared.parallel && !self.shared.linger.is_zero() {
+            self.shared
+                .park_state
+                .store(PARK_STATE_LINGERING, Ordering::SeqCst);
+            match control.recv_timeout(self.shared.linger) {
+                Ok(message) => return ControlWait::Message(message),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return ControlWait::Closed,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Publish the park decision (SeqCst store) before the
+                    // published_seq load: a harvester that publishes after
+                    // this store always observes PARKED_INDEFINITELY and wakes
+                    // the tracker (Rustonomicon, happens-before). Compare the
+                    // monotonic publication counter against the value
+                    // baselined before the last pass: any publish since then
+                    // differs, so it is never absorbed. A hole no pass can
+                    // cross stops the spinning once the re-baselined pass sets
+                    // seq_at_pass_start to the current value; the CAS wake
+                    // still fires on the next publish after an indefinite park.
+                    self.shared
+                        .park_state
+                        .store(PARK_STATE_INDEFINITELY, Ordering::SeqCst);
+                    if self.shared.published_seq.load(Ordering::SeqCst)
+                        != self.shared.seq_at_pass_start.load(Ordering::SeqCst)
+                    {
+                        // New work since the last pass: process it instead of
+                        // parking. The synthetic Wake is a no-op in the drain
+                        // loop but drives the tracker pass below.
+                        self.shared
+                            .park_state
+                            .store(PARK_STATE_LINGERING, Ordering::SeqCst);
+                        return ControlWait::Message(ControlMsg::Wake);
+                    }
+                }
+            }
+        }
         if let Some(counters) = &self.shared.counters {
             counters.record_actor_park();
         }
         match control.recv() {
-            Ok(message) => ControlWait::Message(message),
+            Ok(message) => {
+                // Woken from the indefinite park by anything: reset the state
+                // so the "wake at most once per park" invariant holds and a
+                // publish during the following pass does not needlessly
+                // CAS-wake an already-running tracker.
+                self.shared
+                    .park_state
+                    .store(PARK_STATE_LINGERING, Ordering::SeqCst);
+                ControlWait::Message(message)
+            }
             Err(_) => ControlWait::Closed,
         }
     }

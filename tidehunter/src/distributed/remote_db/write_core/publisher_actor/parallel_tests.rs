@@ -434,7 +434,9 @@ fn parallel_global_prefix_ack_waits_the_floor() {
 /// never wakes, the cursor never crosses, and no slot credit returns.
 #[test]
 fn parallel_gating_wake_prevents_slot_reuse_deadlock() {
-    let fixture = Fixture::new_with_capacity(8).parallel();
+    // Zero the linger window: the timed park would otherwise also drive tracker
+    // passes and mask the ring-occupancy pre-wake this test isolates.
+    let fixture = Fixture::new_with_capacity(8).parallel().no_linger();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().suppress_backlog_wakes = true;
@@ -470,4 +472,88 @@ fn parallel_gating_wake_prevents_slot_reuse_deadlock() {
         );
     }
     db.shutdown().expect("the shutdown drains");
+}
+
+/// M4 bounded staleness: a lone write on an idle parallel database advances
+/// the published floor within a bounded time with no cold waiter registered.
+/// Capacity 8 puts the backlog wake threshold at 2, so the single write never
+/// reaches it: the floor advances through the tracker's linger park (or, once
+/// parked, the harvester's CAS wake), not the batch wake.
+#[test]
+fn parallel_lone_write_advances_floor_without_waiter() {
+    let fixture = Fixture::new_with_capacity(8).parallel();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.write(fixture.operation(0, 1), vec![put(1, 1)], None)
+        .expect("the lone write acknowledges");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while core.published_next() < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the lone write did not advance the floor within the bound"
+        );
+        thread::yield_now();
+    }
+    core.wait_settled().expect("the database settles");
+    db.shutdown().expect("the database shuts down");
+}
+
+/// M4: an idle database with a hole does no periodic wakes. A held predecessor
+/// keeps its batch Allocated (a hole the cursor cannot cross) while a batch
+/// above it publishes, so the backlog stays nonzero. The linger park must still
+/// commit to an indefinite park once the backlog stops growing: comparing
+/// against the backlog the last pass ended with (not `> 0`) stops the
+/// pass-every-linger-window busy loop. The pass count stays flat after the
+/// tracker parks.
+#[test]
+fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
+    let fixture = Fixture::new_with_capacity(8).parallel();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    // Hold owner 0 so its batch stays Allocated: the hole.
+    let held_client = Arc::clone(&db.core.clients[0].client);
+    let held = held_client.lock();
+    let hole_core = Arc::clone(&core);
+    let hole_op = fixture.operation(0, 1);
+    let hole = std::thread::spawn(move || {
+        let _ = hole_core.write(hole_op, vec![put(1, 1)], None);
+    });
+    // Wait for the hole to exist (the held batch is allocated, sequence 0).
+    let deadline = Instant::now() + WAIT;
+    while core.sequencer.resolution(0) != Some(Resolution::Allocated) {
+        assert!(Instant::now() < deadline, "the held batch never allocated");
+        thread::yield_now();
+    }
+    // A batch above the hole publishes (owner 1 is free): acknowledged under
+    // native visibility, but the cursor cannot cross it past the Allocated hole.
+    core.write(fixture.operation(1, 2), vec![put(2, 2)], None)
+        .expect("the write above the hole acknowledges");
+    // Wait for the tracker to park indefinitely: the linger elapsed with the
+    // backlog stable, so no new work arrived to justify another pass.
+    let deadline = Instant::now() + WAIT;
+    while core.publisher.shared.park_state.load(Ordering::SeqCst) != PARK_STATE_INDEFINITELY {
+        assert!(Instant::now() < deadline, "the tracker never parked");
+        thread::yield_now();
+    }
+    // The pass count must stay flat across several linger windows: a busy loop
+    // would synthesize a wake and run a pass every ~200us behind the hole.
+    let before = db
+        .live_nvmeof_stats()
+        .expect("the live counters")
+        .counts
+        .parallel_tracker_lag_samples;
+    thread::sleep(Duration::from_millis(50));
+    let after = db
+        .live_nvmeof_stats()
+        .expect("the live counters")
+        .counts
+        .parallel_tracker_lag_samples;
+    assert_eq!(
+        after, before,
+        "the idle database with a hole woke periodically"
+    );
+    // Release the hole and clean up.
+    drop(held);
+    let _ = hole.join();
+    db.shutdown().expect("the database shuts down");
 }
