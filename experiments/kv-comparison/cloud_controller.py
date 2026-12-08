@@ -2304,10 +2304,14 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if "owner_wal_file_bytes" in job:
         prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
     limits = job.get("batch_limits")
-    if limits is None and type(job.get("batch_size")) is int and job["batch_size"] > 32:
+    if (limits is None and job.get("profile") == "write-batch"
+            and type(job.get("batch_size")) is int and job["batch_size"] > 32):
         # The owner's complete-batch admission defaults to 32 operations. Any
         # wider put_batch must raise it in the prepared owner and coordinator
-        # documents, or the coordinator rejects the case at admission.
+        # documents, or the coordinator rejects the case at admission. A read
+        # cell (read-many) writes no complete batch and keeps the stock limits:
+        # a derived wide write bound can exceed one group member, and the
+        # engine then rejects the prepared layout before measurement.
         encoded = (job["value_size"] + 32 + 32) * job["batch_size"] + 96
         limits = {"max_operations": job["batch_size"],
                   "max_encoded_bytes": max(3 * 1024**2, encoded + 4096)}
