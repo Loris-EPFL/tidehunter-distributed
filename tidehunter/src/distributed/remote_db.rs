@@ -458,6 +458,21 @@ pub struct RemoteDatabaseConfig {
     /// the read-visibility contract, and compatible with `global_prefix`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub parallel_publication: bool,
+    /// Parallel tracker linger window, in microseconds. After a tracker pass
+    /// that left the cursor backlog empty, the off-path tracker parks with this
+    /// timeout instead of blocking immediately, so a lone write on an idle
+    /// database is crossed within about this window with no waiter registered.
+    /// Only after a linger window with no new publication does the tracker park
+    /// indefinitely; a harvester that then publishes wakes it once (CAS on the
+    /// park state). The capacity/4 backlog wake and the cold-waiter wakes are
+    /// unaffected. Zero disables the linger (the tracker parks immediately);
+    /// absent means 200, so documents are unchanged. Bounded staleness for the
+    /// floor, durable cut and checkpoint follows the window.
+    #[serde(
+        default = "default_tracker_linger_us",
+        skip_serializing_if = "is_default_tracker_linger_us"
+    )]
+    pub tracker_linger_us: u64,
     /// Derivative verified-record cache. Zero disables it; never authoritative.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
@@ -585,6 +600,12 @@ fn is_default_leased_min_batches_per_frame(value: &f64) -> bool {
 }
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+fn default_tracker_linger_us() -> u64 {
+    200
+}
+fn is_default_tracker_linger_us(value: &u64) -> bool {
+    *value == default_tracker_linger_us()
 }
 fn is_true(value: &bool) -> bool {
     *value
@@ -982,6 +1003,9 @@ impl RemoteDatabaseConfig {
                 .contains(&self.max_pending_read_bytes)
             || self.timeout.is_zero()
             || self.timeout > Duration::from_secs(120)
+            // The linger window bounds staleness; a value above one second is
+            // a misconfiguration, not a tuning choice. Zero disables it.
+            || self.tracker_linger_us > 1_000_000
         {
             return Err(LocalDbError::new(
                 "invalid static TCP authority configuration",
