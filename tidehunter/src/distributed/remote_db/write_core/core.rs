@@ -11,7 +11,7 @@ use super::super::{
 use super::dependencies::DependencyRegistry;
 use super::floor::{FloorWait, PublishedFloor};
 use super::inflight::InFlight;
-use super::publisher_actor::PublisherHandle;
+use super::publisher_actor::{ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, Sequencer};
@@ -748,17 +748,22 @@ impl WriteCore {
             return Ok(());
         }
         // Parallel publication: the floor advances only on a tracker pass,
-        // and the pass wakes are batched behind the cursor backlog. A cold
-        // consumer of the durable cut — this readable/global_prefix wait —
-        // wakes the tracker before it parks, so the ack never waits on a
-        // sleeping tracker. Covered callers return above and never reach
-        // this.
-        if self.config.parallel_publication {
-            self.publisher.wake();
-        }
+        // and the pass wakes are batched behind the cursor backlog. This
+        // readable/global_prefix wait is a cold consumer of those passes:
+        // register as a waiter (harvesters then wake the tracker on every
+        // publish until the guard drops), wake on entry, and re-wake on
+        // each short park slice, so neither a wake whose pass ran before the
+        // caller's own frame published nor a coalesced-away wake can strand
+        // the wait. Covered callers return above and never reach this.
+        let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         loop {
             let started = std::time::Instant::now();
-            let (outcome, parked) = self.floor.wait_until(next, deadline, || {
+            let slice_end = if self.config.parallel_publication {
+                deadline.min(started + std::time::Duration::from_millis(50))
+            } else {
+                deadline
+            };
+            let (outcome, parked) = self.floor.wait_until(next, slice_end, || {
                 self.concurrent_failure.load(Ordering::Acquire)
                     || self.reads.failed()
                     || self.stopped.load(Ordering::Acquire)
@@ -783,6 +788,13 @@ impl WriteCore {
                     // still names the interval that consumed the wait.
                     if let Some(own) = own.as_deref_mut() {
                         own.observe(&self.sequencer);
+                    }
+                    if self.config.parallel_publication && std::time::Instant::now() < deadline {
+                        // A slice ended, not the deadline: re-wake the tracker
+                        // and keep waiting; the guard's registration keeps
+                        // harvesters waking it on every publish meanwhile.
+                        self.publisher.wake();
+                        continue;
                     }
                     return Err(LocalDbError::new("published prefix wait deadline expired"));
                 }
@@ -1123,29 +1135,35 @@ impl WriteCore {
         // Parallel publication: the slot credits settle only through the
         // tracker's cursor crossings, and the pass wakes are batched behind
         // the cursor backlog. A settle wait is a cold consumer of those
-        // credits: wake the tracker before parking. One pass crosses every
-        // published generation; a generation published after the pass wakes
-        // again through the backlog or the ring-occupancy pre-wake.
-        if self.config.parallel_publication {
-            self.publisher.wake();
-        }
-        let settled = self.admission.wait_charges(
-            std::time::Instant::now() + self.config.timeout,
-            |charges| {
+        // credits: register as a waiter (harvesters wake the tracker on
+        // every publish until the guard drops), wake on entry, and re-wake
+        // on each short park slice, so a single wake can never strand the
+        // wait. Default mode keeps one full-deadline wait.
+        let _cold = ColdWaiterGuard::new(&self.publisher.shared);
+        let deadline = std::time::Instant::now() + self.config.timeout;
+        loop {
+            let slice_end = if self.config.parallel_publication {
+                deadline.min(std::time::Instant::now() + std::time::Duration::from_millis(50))
+            } else {
+                deadline
+            };
+            let settled = self.admission.wait_charges(slice_end, |charges| {
                 self.sequencer.reuse_next() == self.sequencer.next()
                     && charges.requests == 0
                     && charges.bytes == 0
                     && charges.slots == 0
                     && charges.partition_batches == 0
                     && charges.partition_records == 0
-            },
-        );
-        if settled {
-            Ok(())
-        } else {
-            Err(LocalDbError::new(
-                "write core did not settle before deadline",
-            ))
+            });
+            if settled {
+                return Ok(());
+            }
+            if !self.config.parallel_publication || std::time::Instant::now() >= deadline {
+                return Err(LocalDbError::new(
+                    "write core did not settle before deadline",
+                ));
+            }
+            self.publisher.wake();
         }
     }
 }

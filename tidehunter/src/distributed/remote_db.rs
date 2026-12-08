@@ -2291,6 +2291,7 @@ impl RemoteDatabase {
                 record,
                 targets,
                 database.core.table.cuts().clone(),
+                Some(Arc::clone(&database.core.publisher.shared)),
             )?;
             database
                 .core

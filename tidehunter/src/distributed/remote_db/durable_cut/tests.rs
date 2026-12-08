@@ -554,6 +554,7 @@ fn saturated_inbox_handles_every_report_and_certification() {
         advanced: Mutex::new(()),
         advanced_cv: Condvar::new(),
         counters: Counters::default(),
+        publisher: None,
         persisted_events: Mutex::new(None),
         park_samples: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
         failure: Mutex::new(None),
@@ -705,6 +706,7 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
         record(Some(EpochCut { epoch: 1, next: 0 }), Vec::new()),
         vec![target],
         CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
+        None,
     )
     .unwrap();
     assert_eq!(attempts.recv_timeout(WATCHDOG), Ok(0));
