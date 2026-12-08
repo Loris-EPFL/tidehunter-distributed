@@ -1127,6 +1127,27 @@ impl WriteCore {
         .unwrap_or(false)
     }
 
+    /// The dependents registered on `sequence`, or `None` when it has none.
+    /// Default publication keeps them in `PublisherState.dependents`;
+    /// parallel publication parks dependents on their predecessor's slot, so
+    /// the state map stays empty and the slot list is the source of truth.
+    pub(in crate::distributed::remote_db) fn dependents_of(
+        &self,
+        sequence: u64,
+    ) -> Option<Vec<u64>> {
+        if self.config.parallel_publication {
+            let dependents = self.sequencer.slot(sequence).data.lock().dependents.clone();
+            if dependents.is_empty() {
+                None
+            } else {
+                Some(dependents)
+            }
+        } else {
+            self.with_publisher(move |state| state.dependents.get(&sequence).cloned())
+                .unwrap_or_default()
+        }
+    }
+
     /// Wait until every allocated generation has returned its slot and every
     /// per-window and per-publication Admission charge has been released.
     /// Publication finalization runs after the published floor is notified, so

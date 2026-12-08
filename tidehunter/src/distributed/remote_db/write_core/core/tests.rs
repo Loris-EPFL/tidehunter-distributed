@@ -274,20 +274,13 @@ fn sparse_view_excludes_exactly_unpublished_and_floor_passes_resolved() {
     assert_eq!(core.sequencer.resolution(3), Some(Resolution::Aborted));
     assert_eq!(core.sequencer.resolution(4), Some(Resolution::Published));
     {
-        let (next, dependents) = core
-            .with_publisher(|state| {
-                (
-                    state.published_next,
-                    (
-                        state.dependents.get(&0).cloned(),
-                        state.dependents.get(&1).cloned(),
-                    ),
-                )
-            })
-            .unwrap();
+        // Parallel publication parks dependents on their predecessor's slot,
+        // so the state map stays empty; the helper reads the store the mode
+        // fills.
+        let next = core.with_publisher(|state| state.published_next).unwrap();
         assert_eq!(next, 0);
-        assert_eq!(dependents.0, Some(vec![1]));
-        assert_eq!(dependents.1, Some(vec![2]));
+        assert_eq!(core.dependents_of(0), Some(vec![1]));
+        assert_eq!(core.dependents_of(1), Some(vec![2]));
     }
     assert_eq!(
         core.sequencer.reuse_next(),
