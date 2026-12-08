@@ -5,7 +5,7 @@
 use super::*;
 use crate::distributed::codec::Mutation;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounts;
-use crate::distributed::remote_db::pipeline_tests::Fixture;
+use crate::distributed::remote_db::pipeline_tests::{Fixture, test_parallel_publication};
 use crate::key_shape::KeySpace;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -75,6 +75,10 @@ fn counts(shared: &PublisherShared) -> LiveNvmeCounts {
 /// spin takes the wake, the frame publishes and the actor does not park first.
 #[test]
 fn a_receipt_offered_during_the_spin_publishes_without_a_park() {
+    // Single-writer inbox-receipt mechanism: the actor spin serves inbox hand-offs parallel publication never makes; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -344,6 +348,10 @@ fn a_failed_pass_in_defer_mode_installs_outcomes_inline() {
 /// after the release and drains the warm queue.
 #[test]
 fn combine_and_defer_modes_compose() {
+    // Single-writer combine mechanism: parallel publication has no inline-combine path; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let mut fixture = Fixture::new();
     fixture.config.publication_combine_budget_us = 10_000_000;
     fixture.config.publication_defer_finalize = true;
