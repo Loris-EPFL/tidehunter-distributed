@@ -10,7 +10,9 @@
 //! kernel job's to prove.
 #![cfg(feature = "test_methods")]
 
-use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
+use super::pipeline_tests::{
+    open_live_fixture_host, test_parallel_publication, trusted_owner_host_config,
+};
 use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::durability::DurabilityTier;
@@ -193,7 +195,7 @@ impl Fixture {
             leased_seal_mode: Default::default(),
             publication_combine_budget_us: 0,
             publication_defer_finalize: false,
-            parallel_publication: false,
+            parallel_publication: test_parallel_publication(),
             tracker_linger_us: 200,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
