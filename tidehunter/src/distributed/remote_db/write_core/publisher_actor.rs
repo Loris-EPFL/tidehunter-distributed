@@ -333,6 +333,17 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// bounded quiescence wait observes zero before it fails the floor.
     /// Unused in default mode.
     harvesters_in_flight: AtomicUsize,
+    /// Parallel publication only: published generations the tracker's cursor
+    /// has not crossed yet. Harvesters increment after the Release CAS;
+    /// `advance_cursor` decrements at each Published crossing. The
+    /// coalescing wake fires only when the backlog reaches `cursor_wake_k`,
+    /// so a single harvester at low concurrency does not pay a tracker pass
+    /// per frame. Advisory only — liveness comes from the write path's
+    /// ring-occupancy pre-wake, the cold-consumer wakes (control messages)
+    /// and the drain/Stop crossings.
+    cursor_backlog: AtomicUsize,
+    /// The backlog that wakes the tracker: capacity/4, at least 1.
+    cursor_wake_k: usize,
     /// The actor holds the publication lock for its service turn (the drain
     /// plus the pass). Evidence only: `try_inline` reads it to name the reason
     /// its `try_lock` failed, so a drain is not counted as another inline
@@ -587,6 +598,10 @@ impl PublisherHandle {
     ) -> Self {
         let timeout = config.timeout;
         let parallel = config.parallel_publication;
+        // The tracker wakes on backlog, not per frame: capacity/4 published
+        // generations uncrossed, at least one. (concurrent.rs pins the
+        // sequencer capacity to max_pending_batches.)
+        let wake_k = (config.max_pending_batches / 4).max(1);
         let mut senders = Vec::with_capacity(owners);
         let mut receivers = Vec::with_capacity(owners);
         for _ in 0..owners {
@@ -639,6 +654,8 @@ impl PublisherHandle {
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             harvesters_in_flight: AtomicUsize::new(0),
+            cursor_backlog: AtomicUsize::new(0),
+            cursor_wake_k: wake_k,
             actor_draining: AtomicBool::new(false),
             #[cfg(test)]
             spin_pause: Mutex::new(None),
@@ -940,10 +957,22 @@ impl PublisherHandle {
         core.sequencer
             .transition(sequence, Resolution::Inserting, Resolution::Published)?;
         core.stats.published_batches.fetch_add(1, Ordering::Relaxed);
-        // (6b) Coalescing wake: the tracker scans the slot word, so one
-        // pending `Wake` guarantees a pass after this publication; `Full`
-        // means a pass is already queued.
-        self.wake();
+        // (6b) Batched tracker wake: the backlog counts published
+        // generations the cursor has not crossed; the coalescing wake fires
+        // only when it reaches `cursor_wake_k`, so one harvester at low
+        // concurrency does not pay a tracker pass per frame. The ack never
+        // waits for the tracker (the outcome installs below on this thread);
+        // progress without this wake comes from the write path's
+        // ring-occupancy pre-wake, the cold-consumer wakes (control
+        // messages) and the drain/Stop crossings.
+        let backlog = self.shared.cursor_backlog.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(test)]
+        let suppress_wakes = core.test_hooks.lock().suppress_backlog_wakes;
+        #[cfg(not(test))]
+        let suppress_wakes = false;
+        if !suppress_wakes && backlog >= self.shared.cursor_wake_k {
+            self.wake();
+        }
         // (7) Outcome install and wake under the slot guard, exactly once.
         let version = batch.version();
         if data.outcome.is_none() {
@@ -1492,10 +1521,17 @@ impl PublisherHandle {
         }
     }
 
-    fn wake(&self) {
+    pub(in crate::distributed::remote_db) fn wake(&self) {
         // Coalescing: `Full` means a request is already pending, and the actor
         // drains every inbox after it receives one.
         let _ = self.control.try_send(ControlMsg::Wake);
+    }
+
+    /// The backlog threshold that wakes the tracker (parallel publication):
+    /// the write path's ring-occupancy pre-wake forces a pass before an
+    /// admission reserve can block on cursor-gated slot credits.
+    pub(super) fn cursor_wake_k(&self) -> usize {
+        self.shared.cursor_wake_k
     }
 
     pub(in crate::distributed::remote_db) fn stopped(&self) -> bool {
@@ -1705,11 +1741,19 @@ impl PublisherActor {
             let mut stop = None;
             let mut failed = None;
             let mut aborts: SmallVec<[AbortRequest; 2]> = SmallVec::new();
+            let mut capture_replies = Vec::new();
             for message in drained {
                 match message {
                     ControlMsg::Wake => {}
                     ControlMsg::Capture { reply } => {
-                        let _ = reply.send(capture(&state));
+                        if self.shared.parallel {
+                            // Parallel: answered after this turn's tracker
+                            // pass (see capture_replies below), so the
+                            // checkpoint sees the cut it advanced.
+                            capture_replies.push(reply);
+                        } else {
+                            let _ = reply.send(capture(&state));
+                        }
                     }
                     ControlMsg::Frontier { reply } => {
                         let _ = reply.send(state.latest);
@@ -1860,6 +1904,12 @@ impl PublisherActor {
                             Ordering::Relaxed,
                         );
                     }
+                }
+                // Parallel: the Capture replies deferred in the drain loop
+                // are answered here, after this turn's tracker pass, so a
+                // checkpoint records the cut the pass advanced.
+                for reply in capture_replies {
+                    let _ = reply.send(capture(&state));
                 }
                 drop(state);
                 drop(_draining);
@@ -2026,7 +2076,7 @@ impl PublisherActor {
                 let mut credits = 0usize;
                 // Best-effort, as the default drain ignores publication
                 // errors: the floor below releases any leftover waiter.
-                let _ = advance_cursor(&core, state, &mut credits);
+                let _ = advance_cursor(&core, state, &mut credits, &self.shared.cursor_backlog);
                 let _ = core.admission.return_slots(credits);
             }
             if self.shared.fail_requested.swap(false, Ordering::AcqRel) {
@@ -2812,6 +2862,7 @@ fn advance_cursor(
     core: &WriteCore,
     state: &mut PublisherState,
     credits: &mut usize,
+    backlog: &AtomicUsize,
 ) -> Result<(), LocalDbError> {
     for _ in 0..core.sequencer.capacity() {
         let sequence = state.published_next;
@@ -2831,6 +2882,9 @@ fn advance_cursor(
                 state.upper = Some(state.upper.map_or(last, |upper| upper.max(last)));
                 apply_crossed_extent(state, sequence, last, pending)?;
                 *credits += core.sequencer.complete_resolve(sequence);
+                // The crossing retired this published generation: one fewer
+                // backlog entry. The Aborted branch never incremented it.
+                backlog.fetch_sub(1, Ordering::AcqRel);
             }
             Some(Resolution::Aborted) => {
                 state.published_next = sequence + 1;
@@ -2875,7 +2929,7 @@ fn tracker_pass(
             abort_allocation_parallel(shared, core, request, &mut work, &mut partitions)?;
         }
         for _pass in 0..3 {
-            advance_cursor(core, state, &mut credits)?;
+            advance_cursor(core, state, &mut credits, &shared.cursor_backlog)?;
             match shared.range.sequence() {
                 // The range published: release it and requeue its suffix.
                 Some(range) if state.published_next > range => {

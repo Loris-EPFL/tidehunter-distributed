@@ -294,6 +294,11 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub before_inline_lock: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_release: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub fail_publication: Option<u64>,
+    /// Parallel publication: suppress the backlog wakes in `publish_sequence`
+    /// so the tracker sleeps. The write path's ring-occupancy pre-wake and
+    /// the cold-consumer wakes still fire — this proves slot reuse never
+    /// deadlocks on a sleeping tracker.
+    pub suppress_backlog_wakes: bool,
     /// Replaces the configuration-derived bound of `await_copies_durable`.
     pub copy_durable_timeout: Option<std::time::Duration>,
     /// Sends the keyspace and first reduced key, then parks before re-point.
@@ -742,6 +747,15 @@ impl WriteCore {
         if self.floor.covers(next) {
             return Ok(());
         }
+        // Parallel publication: the floor advances only on a tracker pass,
+        // and the pass wakes are batched behind the cursor backlog. A cold
+        // consumer of the durable cut — this readable/global_prefix wait —
+        // wakes the tracker before it parks, so the ack never waits on a
+        // sleeping tracker. Covered callers return above and never reach
+        // this.
+        if self.config.parallel_publication {
+            self.publisher.wake();
+        }
         loop {
             let started = std::time::Instant::now();
             let (outcome, parked) = self.floor.wait_until(next, deadline, || {
@@ -1106,6 +1120,15 @@ impl WriteCore {
     /// Publication finalization runs after the published floor is notified, so
     /// a drain alone does not order these releases.
     pub(in crate::distributed::remote_db) fn wait_settled(&self) -> Result<(), LocalDbError> {
+        // Parallel publication: the slot credits settle only through the
+        // tracker's cursor crossings, and the pass wakes are batched behind
+        // the cursor backlog. A settle wait is a cold consumer of those
+        // credits: wake the tracker before parking. One pass crosses every
+        // published generation; a generation published after the pass wakes
+        // again through the backlog or the ring-occupancy pre-wake.
+        if self.config.parallel_publication {
+            self.publisher.wake();
+        }
         let settled = self.admission.wait_charges(
             std::time::Instant::now() + self.config.timeout,
             |charges| {
