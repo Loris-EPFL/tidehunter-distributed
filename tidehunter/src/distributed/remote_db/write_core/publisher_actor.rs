@@ -1980,11 +1980,8 @@ impl PublisherActor {
                         // pushes, and no path takes the state lock under the
                         // window lock, so there is no cycle. Default mode keeps
                         // the window in `state.recent` and swaps nothing.
-                        let mut window = self
-                            .shared
-                            .recent
-                            .as_ref()
-                            .map(|w| w.lock().unwrap_or_else(|e| e.into_inner()));
+                        let mut window =
+                            self.shared.recent.as_ref().map(|w| w.lock());
                         if let Some(w) = window.as_mut() {
                             std::mem::swap(&mut state.recent, w);
                         }
