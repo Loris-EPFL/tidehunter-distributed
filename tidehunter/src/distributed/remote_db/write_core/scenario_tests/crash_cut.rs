@@ -137,6 +137,10 @@ fn an_allocated_but_unpublished_batch_stays_in_the_recorded_replay_window() {
         .control_handle()
         .drain_to(version(&core, 1))
         .unwrap();
+    // Parallel publication crosses the published floor on tracker passes after
+    // the acknowledgement: settle so the drained batch is crossed before the
+    // paused write below freezes the frontier.
+    core.wait_settled().unwrap();
     let stored = replay_start(&core, owner, partition);
     assert!(
         stored > 0,
