@@ -2038,15 +2038,8 @@ fn large_groups_bypass_small_tail_window_but_respect_admission_cap() {
 
 #[test]
 fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
-    // The `visible_prefix` checks below read the published floor (the checkpoint
-    // cut via `pin_checkpoint`) and require it to cover every batch after
-    // `complete_owner`. That is a `global_prefix`-mode property: in `native` mode
-    // an acknowledgement does not wait for the floor, and a parallel tracker
-    // advances the floor in batches, so floor coverage at ack is not guaranteed.
-    // Owner coalescing itself is mode-independent.
     let fixture =
-        Fixture::new_with_shape_and_group(128, KeyShape::new_single(4, 1, KeyType::uniform(1)), 4)
-            .global_prefix();
+        Fixture::new_with_shape_and_group(128, KeyShape::new_single(4, 1, KeyType::uniform(1)), 4);
     let mut db = fixture.open();
     let connection = Arc::clone(&db.core.clients[0].client);
     let held = connection.lock();
@@ -2147,6 +2140,11 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
         complete_owner(&db, 0, &(0..11).collect::<Vec<_>>()),
         vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10]]
     );
+    // `visible_prefix` samples the published floor (the checkpoint cut), which
+    // a parallel tracker advances in batches. Settle so the floor has crossed
+    // the batches `complete_owner` just published before asserting full
+    // coverage; in single-writer mode the actor has already crossed them.
+    db.core.wait_settled().unwrap();
     assert_eq!(visible_prefix(&db), 11);
     assert_eq!(db.core.clients[0].queue.snapshot(), (12, 12, vec![]));
     assert_eq!(
