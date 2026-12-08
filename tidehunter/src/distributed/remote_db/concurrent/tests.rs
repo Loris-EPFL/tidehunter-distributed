@@ -149,6 +149,11 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
             .unwrap()
             .is_some()
     );
+    // The cut sample below is the published floor, which a parallel tracker
+    // advances after the acknowledgement: settle so the baseline batch is
+    // covered before capturing it. The held appends stay unpublished, so the
+    // reader equality below still tests that the cut does not advance.
+    original.core.wait_settled().unwrap();
     let old_cut = original.core.table.current();
     let connections: Vec<_> = original
         .core
