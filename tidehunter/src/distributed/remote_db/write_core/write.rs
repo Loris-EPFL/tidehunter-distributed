@@ -649,6 +649,21 @@ impl WriteCore {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::AdmissionWaitStarted);
             }
+            // Parallel publication: the admission slot budget returns only
+            // through the tracker's cursor crossings (return_slots). When
+            // the ring nears capacity, wake the tracker before the reserve
+            // can block: a writer at the gating cursor forces the pass that
+            // frees the slots instead of waiting on a sleeping tracker. Two
+            // atomic loads; it fires only in the last `cursor_wake_k` slots
+            // of the ring, never per write at low concurrency.
+            if self.config.parallel_publication {
+                let live = self.sequencer.next() - self.sequencer.reuse_next();
+                if live + self.publisher.cursor_wake_k() as u64
+                    >= self.sequencer.capacity() as u64
+                {
+                    self.publisher.wake();
+                }
+            }
             let block_started = self.write_timeline.block_started();
             let credit = self
                 .admission
