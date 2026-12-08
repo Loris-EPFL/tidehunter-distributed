@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::distributed::codec::Mutation;
-use crate::distributed::remote_db::pipeline_tests::Fixture;
+use crate::distributed::remote_db::pipeline_tests::{Fixture, test_parallel_publication};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::KeySpace;
@@ -96,6 +96,10 @@ fn every_receipt_room_full(core: &WriteCore) -> bool {
 /// show the drain.
 #[test]
 fn an_inline_pass_publishes_queued_receipts_of_other_owners_in_sequence_order() {
+    // Single-writer inline-combine lock mechanism: parallel publication bypasses it; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -188,6 +192,10 @@ fn an_inline_pass_publishes_queued_receipts_of_other_owners_in_sequence_order() 
 /// sequence order, and the frontier crosses them together.
 #[test]
 fn a_non_frontier_frame_above_a_hole_publishes_with_the_hole_frame_in_order() {
+    // Single-writer inline-combine lock mechanism: parallel publication bypasses it; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -266,6 +274,10 @@ fn a_non_frontier_frame_above_a_hole_publishes_with_the_hole_frame_in_order() {
 /// enqueue, and the actor's resumed turn drains it — no wake is lost.
 #[test]
 fn a_frame_queued_behind_the_actor_holding_the_lock_is_drained_when_it_resumes() {
+    // Single-writer inline-combine lock mechanism: parallel publication bypasses it; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -313,6 +325,10 @@ fn a_frame_queued_behind_the_actor_holding_the_lock_is_drained_when_it_resumes()
 /// path loses no message.
 #[test]
 fn a_frame_falling_back_on_a_busy_lock_is_drained_by_the_woken_actor() {
+    // Single-writer inline-combine lock mechanism: parallel publication bypasses it; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -364,6 +380,10 @@ fn a_frame_falling_back_on_a_busy_lock_is_drained_by_the_woken_actor() {
 /// on the failure path.
 #[test]
 fn a_fail_stop_in_a_combined_pass_installs_every_outcome_and_returns_every_slot() {
+    // Single-writer inline-combine lock mechanism: parallel publication bypasses it; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -461,6 +481,10 @@ fn a_fail_stop_in_a_combined_pass_installs_every_outcome_and_returns_every_slot(
 /// still publishes the receipt — the fallback loses nothing.
 #[test]
 fn a_combine_retry_that_expires_its_budget_leaves_the_burst_to_the_actor() {
+    // Single-writer inline-combine lock mechanism: parallel publication bypasses it; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let mut fixture = Fixture::new();
     fixture.config.publication_combine_budget_us = 20_000;
     let db = fixture.open();
@@ -523,6 +547,10 @@ fn a_combine_retry_that_expires_its_budget_leaves_the_burst_to_the_actor() {
 /// it acquires.
 #[test]
 fn a_combine_retry_that_takes_the_lock_publishes_the_queued_burst() {
+    // Single-writer inline-combine lock mechanism: parallel publication bypasses it; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let mut fixture = Fixture::new();
     fixture.config.publication_combine_budget_us = 10_000_000;
     let db = fixture.open();
@@ -569,6 +597,10 @@ fn a_combine_retry_that_takes_the_lock_publishes_the_queued_burst() {
 /// moves.
 #[test]
 fn a_zero_combine_budget_never_retries_the_lock() {
+    // Single-writer inline-combine lock mechanism: parallel publication bypasses it; default mode only.
+    if test_parallel_publication() {
+        return;
+    }
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
