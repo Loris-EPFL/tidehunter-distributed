@@ -431,7 +431,8 @@ pub struct RemoteDatabaseConfig {
     /// publication lock for this long; on acquisition it publishes every
     /// queued receipt in one pass, so a burst pays one pass instead of the
     /// actor's next turn. Zero (the default) keeps today's behaviour: the
-    /// actor services the hand-off, and nothing waits. A nonzero budget
+    /// actor services the hand-off and the writer does not spin; the
+    /// receipt still waits for the actor's next turn. A nonzero budget
     /// spins for the writer's own publication, but the spin occupies the
     /// owner worker, so a write arriving during it can wait up to the
     /// budget for its next turn (its seal). Zero is the non-waiting option.

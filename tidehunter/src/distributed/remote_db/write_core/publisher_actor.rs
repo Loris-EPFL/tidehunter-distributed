@@ -2303,7 +2303,8 @@ impl WriteCore {
                 // Flat combining: the hand-off is queued, so this writer may
                 // itself take the lock and publish the combined burst instead
                 // of waiting for the actor's next turn. Bounded by the config
-                // budget; zero keeps today's behaviour and never waits. A
+                // budget; zero keeps today's behaviour: no spin, and the
+                // receipt waits for the actor's next turn as before. A
                 // nonzero budget spins here for this writer's own
                 // publication. The spin occupies the owner worker, so a write
                 // that arrives during the spin can wait up to the budget for
