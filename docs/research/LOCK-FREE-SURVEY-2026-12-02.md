@@ -2,6 +2,14 @@
 
 **Scope:** research report for problems 1–4 of `docs/research/LOCK-INVENTORY-2026-12-01.md` (worktree `scratch/Wave3/wt`). Read-only: no repository file was modified. Line anchors below were re-verified in the current tree; they are a few lines off the inventory (e.g. registry 865 vs 859, driver 1319 vs 1312) because that doc predates the latest merge.
 
+## fi13 refresh (2026-12-07)
+
+Anchors re-verified against `scratch/Wave3/fi13`. Three notes bind the write path (see `local://ParallelPublish-design.md`):
+
+1. The slot-CAS shape of §2.1/§5 already exists on the write path: `Sequencer` packs generation + resolution + RELEASED + FINALIZED into one per-slot `AtomicU64` (`write_core/sequencer.rs:10-13,57-64`), with a bounded CAS transition (`:191-222`) and a SeqCst Dekker retirement protocol (`:243-270`). Parallel publication reuses this word as the lock-free per-sequence cursor (claim + off-path tracker scan); no new crate is needed.
+2. The kernel-queue facts of §0(c) and §3.1-3.2 bind the sealer analysis: one sealer thread submits to one CPU-mapped io queue (nvme-tcp per-queue llist; blk-mq hctx per CPU), so `nr_io_queues`/`nr_poll_queues` (`distributed/nvmeof/live_connect.rs:109-121`) buy parallelism only across several submitting CPUs. Several sealers per owner need CAS-allocated offsets and are gated on the sealer-busy measurement (design §6).
+3. `arc-swap` is already a direct dependency (§5 dependency review); the design uses it for the retained-epoch admission snapshot that harvesters read.
+
 ---
 
 ## 0. Verdict on the three explicit questions

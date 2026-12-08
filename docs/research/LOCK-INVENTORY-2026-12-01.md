@@ -7,6 +7,51 @@ binary `arm-lockprof-lab` (integration snapshot `364c29e7`, sha256 `f0da9500…`
 are the median of the two repetitions unless the row names one cell. LOCAL numbers rank the
 locks; they are not fleet numbers.
 
+## fi13 refresh (2026-12-07)
+
+Refreshed for `scratch/Wave3/fi13` (branch wave3/fixes-integration13) and the write-ack design `local://ParallelPublish-design.md`. Deltas since the 2026-12-01 audit:
+
+- The publisher state moved from `write_core/core.rs:226` to `write_core/publisher_actor.rs:241` (`Mutex<PublisherState>`); the publication actor and the inline fast path (F1c, `try_inline`) are merged (module doc `publisher_actor.rs:1-51`).
+- Row 2 resolved: the `floor_changed` condvar is now `PublishedFloor` (`tidehunter-sync-core`, 16 shard gates, Release store; `write_core/floor.rs:1-8`) with a lock-free fast path (F1b).
+- Row 10 partly resolved: the `CoreStats` mutex is now `CoreCounters` atomics (`write_core/core.rs:354`). `OwnerQueue.order` (`owner_queue.rs:33`) and `Admission.budget` (`concurrent.rs:93`) remain `ProbedMutex`.
+- Row 3 (owner worker cycle): F1a merged (submit before publish); the remaining cost is the publication lock (row 8 below), addressed by `local://ParallelPublish-design.md` part (A).
+- In flight on sibling branches: wave3/77-write-grouping adds `try_combine` + `publication_defer_finalize` to `publisher_actor.rs`; wave3/76-inline-submit adds the sealer token (caller-run owner turn, `inline_submit.rs`).
+
+### Write path put() -> ack and publication tracker (fi13 audit)
+
+Classes: (a) reused from single-host TideHunter code; (b) strictly justified (reason stated; design order per `kvstore-concurrency`: share nothing > actor with bounded channel > lock-free > sharded > single lock); (c) remove/replace in the target design. The target keeps only (a) and (b).
+
+| # | Lock / channel (fi13 file:line) | Protects | Hold / contention evidence | Class | Decision |
+|---|---|---|---|---|---|
+| 1 | `Admission.budget: ProbedMutex<WriteBudget>` (`concurrent.rs:93`) | global request/byte/slot ledger at admission | lockprof write-c16-64: 3.7 acq/put, 4.6% contended, 0.3 us/put (0.2% of latency) | (b) one short ledger section; per-owner sharding is a listed fix but measured contention is under the 5% gate | keep; re-measure after (A) |
+| 2 | `OwnerQueue.order: ProbedMutex<u64>` (`owner_queue.rs:33`) | one owner's increasing version at allocation | 3.7 acq/put, 3.5% contended, 0.4 us (0.3%) | (c) a single writer per owner already exists (SURVEY §5.5: one atomic per owner) | replace with a single-writer atomic (low priority, same semantics) |
+| 3 | `Slot.data: ProbedMutex<SlotData>` (`sequencer.rs:62`) | per-generation payload + caller outcome hand-off; condvar predicate | 10 acq/put, 8.9% contended, 3.4 us/put (2%) | (b) multi-field hand-off + lost-wake guard; already sharded per slot (design order 4); a lock-free variant would be a large atomic struct | keep; (A) removes its queue waits on the ack chain |
+| 4 | `slot.done: Condvar` (`sequencer.rs:63`) | caller park for its own outcome | per-slot; one waiter per caller, no herd | (b) park/wake primitive; no lock-free equivalent in the tree without futex words | keep |
+| 5 | `slot.state: AtomicU64` (`sequencer.rs:58`) | generation + resolution + RELEASED + FINALIZED | not a lock: bounded CAS (`transition`, `sequencer.rs:191-222`) + SeqCst Dekker retirement (`advance`, `:243-270`) | (a)-equivalent: the same CAS shape as `wal/allocator.rs` | keep; (A) uses it as the lock-free per-sequence cursor (claim + tracker scan) |
+| 6 | caller ack waits: `sequencer.wait` (`write.rs:143`), `wait_readable` (`core.rs:789`) | own-batch outcome; native visibility adds no wait | `wait_readable` 48.3 us/put before F1b (row 2 above); after F1b the native ack is the own slot only | (b) own-slot park | keep |
+| 7 | `PublishedFloor` 16 shard gates (`tidehunter-sync-core`; wait `core.rs:712-775`) | global_prefix visibility predicate | lock-free fast path; park only in the opt-in mode | (b) opt-in mode; one advancer | keep; the tracker stays the only advancer |
+| 8 | `state: Mutex<PublisherState>` (`publisher_actor.rs:241`) | publication order, receipt ring, floor advance, hybrid insert, notify_all | 2 Dec lockprof: hold 5.6 us, wait 10.7 us/acq, 48.8% contended, 10-11% of put latency; 7 Dec desktop c4-c16 64 B: receipt wait 0.8 -> 40.9 us mean, 77-87% of inline attempts find it held, actor ~21% busy (~3.7 us/frame) | (c) the measured bottleneck; single-host has no counterpart (native inserts on the caller thread, `DURABILITY_TIERS.md:22`) | remove from the ack path: `local://ParallelPublish-design.md` (A); default mode keeps it |
+| 9 | receipt inboxes + `receivers: Mutex<Vec<Receiver>>` (`publisher_actor.rs:243`, drain `:360`) | actor hand-off of harvested receipts | the 77-87% inline fallback rate (7 Dec) | (c) exists only to serialize under row 8 | removed in parallel mode (the harvester consumes its own frame); default mode keeps it |
+| 10 | control `mpsc`, capacity 64 (`publisher_actor.rs:78`, `send_control:810`) | cold control requests (capture, frontier, trim, abort, fail, stop) | cold | (b) actor + bounded channel; producers wait with their deadline | keep |
+| 11 | `DependencyRegistry` shards (`dependencies.rs:6`, `with_shards:38`) | per-key predecessor gate (same-key order) | leaf; ascending lock order documented | (b) sharded (design order 4); cross-shard paths send messages | keep |
+| 12 | `InFlight` shards (`inflight.rs:36`) | operation-id probe/retire | not instrumented; sharded `parallelism*8` | (b) sharded | keep |
+| 13 | retry window `PublisherState.recent` (push `publisher_actor.rs:1654`) | repeated-operation-id receipts | not a bottleneck (`receipts.rs`: "fine") | (c) placement: shares row 8's lock today | dedicated short lock; harvester pushes, tracker evicts in sequence order |
+| 14 | `rows: ShardedMutex<Row>` (`large_table.rs:166`; publish insert via `distributed/hybrid/table.rs`) | per-cell index | writes c16-64: 2.0 acq/put, 1.0% contended (row 7 above) | (a) native parity lock | keep |
+| 15 | hybrid table cut (`advance_applied`) | checkpoint-visible cut | tracker thread only; cold callers | (a) native mechanism | keep; one writer = the tracker |
+| 16 | `Frontier` mutex + condvars per owner (`durability/frontier.rs:277-288`) | owner WAL appended/synced frontiers | not instrumented; not on the live native ack path (durability tier only); critical sections are a few loads/stores, no I/O | (b) sharded per owner WAL; no lock-free alternative for the out-of-order completion buffer | keep |
+| 17 | `Client` mutex (`tcp/live_client.rs`) | owner transport session state | cold/control; the ordering thread owns it | (b) one sealer owns it per owner (share nothing) | keep |
+| 18 | leased write window: `LEASED_SLOT_COUNT = APPEND_COMMAND_WINDOW = 31` (`live_client.rs:471`, `tcp.rs:157`) + writer park | in-flight leased frames per owner | `leased_worker_wait`: 14.1% of parks hit the 1 ms clamp (64 KiB, 30 Nov); `max_leased_in_flight` 7-8 at 64 B | (b) bounded window; more parallelism per owner is a design change (skill: ask first) | keep; (B) is research-gated on the sealer-busy measurement (design §6) |
+| 19 | owner worker command queue + park (`worker.rs`, `owner_queue.rs`) | per-owner bounded command hand-off | bounded FIFO | (b) actor + bounded channel | keep |
+| 20 | leased lane `jobs`/`ready` channels (`leased_lanes.rs:24-27`) | member byte-copy hand-off | `try_send`; full -> inline copy, counted | (b) bounded channels with a stated policy; inactive at 64 B (`LANE_MIN_BYTES` 16 KiB) | keep |
+| 21 | `RangeGate` (`write_core/range.rs`) | DropCells publication barrier | cold | (b) cold path | keep; the deferred set moves to the tracker under (A) |
+| 22 | durable-cut actor inbox (`durable_cut.rs`) | reports / certifications / stop | capacity owners+8 | (b) bounded actor | keep |
+| 23 | `PublicationBudget` permit (`completion.rs:146-160` reserve) | inbox slot accounting | - | (c) meaningful only with the inbox | parallel mode: unmetered permit (no inbox) |
+| 24 | write timeline, failpoints, test hooks | diagnostics / test ordering | cold | (b) | keep |
+
+Tracker (publication/prefix) under (A): no locks beyond the leaf set above - a lock-free `slot.state` cursor scan (the WalTracker shape, `wal/tracker.rs:34-48`), tracker-owned `checkpoint_state`/`positions` (share nothing, one writer), floor advance (Release, one writer), the control channel (b), and a new per-owner recheck mailbox (bounded channel, (b)). The single-host analogue of the guard mutex (`wal/tracker.rs:168` `Arc<Mutex<()>>`) has no counterpart on the distributed ack path.
+
+Lock order after (A): `Client -> {slot.data, row shards, dependency shards, window lock}` - all leaves; the tracker takes leaves and the control channel only. The `Client -> PublisherState -> receivers` chain (`publisher_actor.rs:213-224`) disappears in parallel mode.
+
 **Metric used for decisions: wait ns per operation** (total wait on the lock / operations),
 compared with the mean operation latency (mean in-flight / rate). Hold share (corrected
 report: hold sum estimated as mean sampled hold x acquisitions, divided by the window and by
