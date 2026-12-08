@@ -214,8 +214,11 @@ fn leased_8k_frames_reach_the_parallel_validation_split() {
     );
 }
 
+/// Files created in this run are fallocated only: they read as zeros without
+/// a zero fill, stay ready before every grant, and a later grant never zeroes
+/// an earlier write. The prewrite knob adds no whole-file fill for them.
 #[test]
-fn prewritten_live_files_are_ready_before_inline_and_background_grants() {
+fn fresh_live_files_are_ready_before_inline_and_background_grants() {
     let temp = tempdir::TempDir::new("live-prewritten-files").unwrap();
     let mut config = live_config();
     config.fragment_bytes = 16 * 1024;
@@ -252,8 +255,14 @@ fn prewritten_live_files_are_ready_before_inline_and_background_grants() {
         .unwrap();
     assert!(bytes.iter().all(|byte| *byte == 0));
     let stats = log.live_file_preparation_stats();
-    assert!(stats.live_file_prewrite_bytes >= 2 * config.wal_file_bytes);
-    assert!(stats.live_file_prewrite_ns > 0);
+    assert_eq!(
+        stats.live_file_prewrite_bytes, 0,
+        "files created in this run are fallocated only: no whole-file zero fill"
+    );
+    assert_eq!(
+        stats.live_file_prewrite_ns, 0,
+        "no zero fill ran, so none is timed"
+    );
 }
 
 /// An opted-out owner (`wal_prewrite: false`) still fills on the synchronous

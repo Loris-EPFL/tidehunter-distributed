@@ -90,6 +90,7 @@ pub(super) fn coordinator_config(
         endpoints: Vec::new(),
         tls,
         timeout: PROGRESS_CAP,
+        admission_timeout: None,
         max_admitted_batches: max_batches,
         max_pending_batches: 64,
         max_pending_bytes: 1024 * 1024,

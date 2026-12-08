@@ -16,6 +16,17 @@ pub(super) struct ExternalPreparation {
     /// Set only by [`super::Wal::open_owner`]: this stream may grant fragments
     /// to a remote writer. A single-host open leaves this false.
     live_owner: bool,
+    /// The stream's file span, fixed at construction. Converts a fragment
+    /// start to its file id for the per-file materialization decision.
+    wal_file_size: u64,
+    /// Exclusive end of the file ids whole-file zero-filled at open. Only a
+    /// file that existed on disk when this stream opened can hold stale bytes;
+    /// the prewrite knob zeroes those at open and they need no fragment fill.
+    /// A file created in this run is a hole or a fallocated extent (reads see
+    /// zeros), so it is prepared with fallocate only and, on the synchronous
+    /// tier, materializes one lease fragment at a time. Immutable after
+    /// construction: the open publishes it before the mapper can read it.
+    prewritten_through: u64,
     /// Set when the owner's durability tier is synchronous. A leased fragment
     /// must then hold written extents before a grant exposes it: every DSYNC or
     /// FUA frame that lands in a fallocated extent pays an extent conversion
@@ -39,10 +50,17 @@ pub(super) struct ExternalPreparation {
 }
 
 impl ExternalPreparation {
-    pub(super) fn new(prewrite: bool, live_owner: bool) -> Self {
+    pub(super) fn new(
+        prewrite: bool,
+        live_owner: bool,
+        wal_file_size: u64,
+        prewritten_through: u64,
+    ) -> Self {
         Self {
             prewrite,
             live_owner,
+            wal_file_size,
+            prewritten_through,
             materialize_sync: AtomicBool::new(false),
             ready: AtomicU64::new(0),
             materialized: Mutex::new(BTreeSet::new()),
@@ -62,17 +80,24 @@ impl ExternalPreparation {
         self.materialize_sync.store(synchronous, Ordering::Release);
     }
 
-    /// Prewrite already zeroed every file at open; a fragment fill would rewrite
-    /// bytes the owner may have written since, so it is never scheduled.
-    fn materializes_live(&self) -> bool {
-        self.live_owner && !self.prewrite && self.materialize_sync.load(Ordering::Acquire)
+    /// A file whole-zero-filled at open needs no fragment fill: its bytes are
+    /// written zeros and a fill would rewrite them. A file created in this run
+    /// (fallocated only) needs one on the synchronous tier, because a DSYNC or
+    /// FUA frame that lands in an unwritten extent pays an extent conversion
+    /// and a metadata journal commit on the acknowledgement path. The native
+    /// tier acknowledges at the page cache and converts during writeback, so
+    /// it never pays that and must not pay a fill.
+    fn materializes_live(&self, file: u64) -> bool {
+        self.live_owner
+            && self.materialize_sync.load(Ordering::Acquire)
+            && file >= self.prewritten_through
     }
 
-    /// True when a grant may expose this fragment without a fill: the tier does
-    /// not need one, the fragment is already filled, or it lies below the grant
-    /// watermark and can never be filled again.
+    /// True when a grant may expose this fragment without a fill: the tier or
+    /// the file needs none, the fragment is already filled, or it lies below
+    /// the grant watermark and can never be filled again.
     pub(super) fn fragment_ready(&self, fragment: u64) -> bool {
-        !self.materializes_live()
+        !self.materializes_live(fragment / self.wal_file_size)
             || fragment < self.granted_through.load(Ordering::Acquire)
             || self.materialized.lock().contains(&fragment)
     }
@@ -113,11 +138,16 @@ impl ExternalPreparation {
             ));
         }
         crate::distributed::sys::allocate(file, len)?;
-        // Opt-in prewrite zeroes the whole file at open. A live owner leaves
-        // the allocation unwritten here and materializes one lease fragment at
-        // a time on the preparation path, because the file can be orders of
-        // magnitude larger than the fragment a grant needs.
-        if self.prewrite {
+        // A file created in this run is a hole or a fallocated extent: every
+        // read inside it sees zeros, the recovery scan stops at the first one,
+        // and a writer starting in it has nothing to clear (files.rs). Only a
+        // file that existed on disk at open can hold stale bytes; the opt-in
+        // prewrite zeroes those at open, one whole file at a time. A live
+        // owner leaves every other allocation unwritten here and materializes
+        // one lease fragment at a time on the preparation path, because the
+        // file can be orders of magnitude larger than the fragment a grant
+        // needs.
+        if self.prewrite && id.0 < self.prewritten_through {
             self.zero_and_sync_at(file, 0, len, scratch)?;
         }
         #[cfg(test)]
@@ -150,7 +180,7 @@ impl ExternalPreparation {
         len: u64,
         scratch: &mut Vec<u8>,
     ) -> io::Result<()> {
-        if !self.materializes_live() {
+        if !self.materializes_live(fragment / self.wal_file_size) {
             return Ok(());
         }
         let granted = self.granted_through.load(Ordering::Acquire);

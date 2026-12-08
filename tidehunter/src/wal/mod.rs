@@ -516,9 +516,25 @@ impl Wal {
         )?;
         #[cfg(feature = "experimental-distributed")]
         let external_preparation = {
-            let preparation = Arc::new(external::ExternalPreparation::new(prewrite, live_owner));
+            let registry = files.load();
+            // Only files that existed on disk at open can hold stale bytes: a
+            // load that created the directory fresh has none (its file 0 is a
+            // hole or a fallocated extent, and every read inside it sees
+            // zeros). The prewrite knob zeroes reopened files at open; fresh
+            // files are allocated only, and the synchronous tier materializes
+            // their lease fragments one at a time.
+            let prewritten_through = if prewrite && !registry.created {
+                registry.files.keys().next_back().map_or(0, |&id| id.0 + 1)
+            } else {
+                0
+            };
+            let preparation = Arc::new(external::ExternalPreparation::new(
+                prewrite,
+                live_owner,
+                layout.wal_file_size,
+                prewritten_through,
+            ));
             if prewrite {
-                let registry = files.load();
                 for (&id, file) in &registry.files {
                     preparation.prepare(file, id, layout.wal_file_size, &mut Vec::new())?;
                 }
@@ -556,6 +572,7 @@ impl Wal {
         metrics: Arc<Metrics>,
     ) -> io::Result<Arc<Self>> {
         layout.assert_layout();
+        let wal_file_size = layout.wal_file_size;
         let files = WalFiles::load_retained(base_path, &layout)?;
         Ok(Arc::new(Self {
             files: Arc::new(ArcSwap::from_pointee(files)),
@@ -566,7 +583,12 @@ impl Wal {
             background_health: Arc::default(),
             retained: true,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: Arc::new(external::ExternalPreparation::new(false, false)),
+            external_preparation: Arc::new(external::ExternalPreparation::new(
+                false,
+                false,
+                wal_file_size,
+                0,
+            )),
             synced_below: AtomicU64::new(0),
             first_file_created: std::sync::atomic::AtomicBool::new(false),
             // A retained stream is sealed and never gets a writer; its maps
