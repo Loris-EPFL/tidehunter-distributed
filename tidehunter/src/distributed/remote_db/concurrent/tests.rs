@@ -558,6 +558,11 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
 
     db.write_batch(fixture.operation(0, 90), vec![put(7, 1)])
         .unwrap();
+    // Settle first: a parallel tracker advances the published floor in batches,
+    // so the acknowledged write below may not be covered by the floor yet. The
+    // pinned checkpoint must see it, exactly as in the single-writer mode where
+    // the actor has already crossed.
+    db.database.core.wait_settled().unwrap();
     let (old_cut, old_pin) = db.hybrid_table().pin_checkpoint();
     let old_position = db
         .hybrid_table()
