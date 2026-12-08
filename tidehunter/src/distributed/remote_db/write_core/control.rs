@@ -4,7 +4,7 @@ use super::super::{
 };
 use super::completion::DrainStop;
 use super::core::WriteCore;
-use super::publisher_actor::{CaptureView, ControlMsg};
+use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
 use crate::distributed::tcp::DURABLE_PROGRESS_MAX_WAIT;
@@ -105,6 +105,10 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn capture_publisher(
         &self,
     ) -> Result<CaptureView, LocalDbError> {
+        // Parallel publication: register as a cold waiter, so harvesters
+        // publishing during the round trip wake the tracker; the guard is a
+        // no-op in default mode.
+        let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         self.publisher
             .request(|reply| ControlMsg::Capture { reply })
     }
@@ -397,7 +401,9 @@ impl WriteCore {
             // single wake can never strand the wait. `healthy` is
             // pre-checked, so an Err from the wait is always the deadline.
             // Every break below assigns `result` first, so it is initialized
-            // on every path that reaches the post-loop use.
+            // on every path that reaches the post-loop use. The guard keeps
+            // harvesters waking the tracker on every publish meanwhile.
+            let _cold = ColdWaiterGuard::new(&self.publisher.shared);
             loop {
                 if let Err(error) = self.ensure_healthy() {
                     result = Err(error);
