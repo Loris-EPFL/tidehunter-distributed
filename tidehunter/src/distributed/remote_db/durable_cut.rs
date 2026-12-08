@@ -41,6 +41,7 @@ use super::super::tcp::{
     Client, DURABLE_PROGRESS_MAX_WAIT, DurableProgressReport, TcpError, WakeFd,
 };
 use super::super::types::BatchVersion;
+use super::write_core::publisher_actor::{ColdWaiterGuard, PublisherShared};
 use crate::distributed::hybrid::loader::CutSources;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
@@ -599,6 +600,11 @@ struct Shared {
     /// checked and parked cannot miss the wake.
     failure: Mutex<Option<String>>,
     counters: Counters,
+    /// Parallel publication only: the publisher's shared state, so
+    /// `wait_through` registers a cold waiter and re-wakes the tracker on
+    /// each nudge tick. `None` when the cut was started without a publisher
+    /// (tests); the guard and wake are no-ops then.
+    publisher: Option<Arc<PublisherShared>>,
     /// Test hook: every persisted cut, sent with `try_send` (capacity 4096).
     #[cfg(test)]
     persisted_events: Mutex<Option<mpsc::SyncSender<u64>>>,
@@ -708,6 +714,10 @@ pub(super) struct PollTarget {
 impl DurableCut {
     /// Start the pollers and the actor of `epoch`. `record` is the record that
     /// open persisted; the actor rewrites only its `live` cut.
+    // Eight arguments, each a distinct input of the open step; `publisher`
+    // serves only `wait_through`'s cold-waiter registration and is `None`
+    // when the cut starts without a publisher (tests).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         path: PathBuf,
         epoch: u64,
@@ -716,6 +726,7 @@ impl DurableCut {
         record: CutRecord,
         targets: Vec<PollTarget>,
         cuts: CutSources,
+        publisher: Option<Arc<PublisherShared>>,
     ) -> Result<Self, LocalDbError> {
         // Open every first session now, before open returns: the owner's Status
         // handshake flushes its logs, and here they hold nothing of this epoch,
@@ -752,6 +763,7 @@ impl DurableCut {
             advanced_cv: Condvar::new(),
             failure: Mutex::new(None),
             counters: Counters::default(),
+            publisher,
             #[cfg(test)]
             persisted_events: Mutex::new(None),
             #[cfg(test)]
@@ -886,6 +898,13 @@ impl DurableCut {
         renudge: Duration,
     ) -> Result<(), LocalDbError> {
         let shared = &self.shared;
+        // Parallel publication: the consistent cut advances only on tracker
+        // passes, and those wakes are batched behind the cursor backlog.
+        // Register as a cold waiter (harvesters wake the tracker on every
+        // publish meanwhile), wake on entry, and re-wake on each nudge tick:
+        // the nudge park is this waiter's slice, so a missed or coalesced-
+        // away wake can never strand the wait until the timeout.
+        let _cold = ColdWaiterGuard::option(shared.publisher.as_deref());
         let deadline = Instant::now() + timeout;
         let mut guard = shared.advanced.lock();
         let mut nudge_at = Instant::now();
@@ -915,6 +934,11 @@ impl DurableCut {
                     shared.wake_poller(owner);
                 }
                 Shared::bump(&shared.counters.targeted_syncs);
+                // Re-wake the tracker on this slice tick; parallel-publication
+                // only, no-op in default mode.
+                if let Some(publisher) = &shared.publisher {
+                    publisher.wake_tracker();
+                }
                 nudge_at = now + renudge;
             }
             let wake = deadline.min(nudge_at);

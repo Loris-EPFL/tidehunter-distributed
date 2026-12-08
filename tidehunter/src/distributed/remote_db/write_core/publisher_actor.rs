@@ -344,6 +344,21 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     cursor_backlog: AtomicUsize,
     /// The backlog that wakes the tracker: capacity/4, at least 1.
     cursor_wake_k: usize,
+    /// Parallel publication only: the number of cold consumers currently
+    /// waiting on publication state (published floor, settled charges,
+    /// durable cut, checkpoint capture, shutdown drain). A harvester that
+    /// publishes while this is nonzero wakes the tracker immediately instead
+    /// of waiting for the backlog threshold. [`ColdWaiterGuard`] increments
+    /// it SeqCst before the consumer's first check and decrements it on
+    /// exit; the SeqCst increment pairs with the harvester's Acquire load so
+    /// a publish that completes after the increment always observes the
+    /// waiter (Rustonomicon, happens-before), and the guard's entry wake
+    /// covers the mirror-image ordering.
+    cold_waiters: AtomicUsize,
+    /// Clone of the handle's control sender, so consumers outside
+    /// `PublisherHandle` (durable-cut waits) can wake the tracker. The wake
+    /// is coalescing: `Full` means a request is already pending.
+    control_wake: mpsc::SyncSender<ControlMsg>,
     /// The actor holds the publication lock for its service turn (the drain
     /// plus the pass). Evidence only: `try_inline` reads it to name the reason
     /// its `try_lock` failed, so a drain is not counted as another inline
@@ -372,6 +387,55 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     retained: AtomicU64,
 }
 
+/// RAII registration of a cold waiter of publication state (parallel
+/// publication only; a no-op in default mode). The consumer creates the
+/// guard before its first check: the increment makes every harvester that
+/// publishes afterwards wake the tracker immediately, and the entry wake
+/// covers consumers whose target published before they registered. Dropping
+/// the guard deregisters. Waiting consumers that park in slices should also
+/// re-wake the tracker on each slice timeout: a coalescing wake can be
+/// dropped (the control channel is already full) and its pass can run before
+/// the consumer's own frame reaches `Published`.
+pub(in crate::distributed::remote_db) struct ColdWaiterGuard<'a> {
+    shared: Option<&'a PublisherShared>,
+}
+
+impl<'a> ColdWaiterGuard<'a> {
+    /// Registers the cold waiter when `shared` runs parallel publication.
+    pub(in crate::distributed::remote_db) fn new(shared: &'a PublisherShared) -> Self {
+        if shared.parallel {
+            // SeqCst pairs with the harvester's Acquire load of
+            // `cold_waiters`: a publish that completes after this increment
+            // always observes the waiter (Rustonomicon, happens-before).
+            shared.cold_waiters.fetch_add(1, Ordering::SeqCst);
+            shared.wake_tracker();
+        }
+        Self {
+            shared: Some(shared),
+        }
+    }
+
+    /// Registers when the publisher is attached (`Some`); a no-op otherwise.
+    pub(in crate::distributed::remote_db) fn option(shared: Option<&'a PublisherShared>) -> Self {
+        match shared {
+            Some(publisher) => Self::new(publisher),
+            None => Self { shared: None },
+        }
+    }
+}
+
+impl Drop for ColdWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared
+            && shared.parallel
+        {
+            // Release pairs with the harvester's Acquire load; a stale
+            // nonzero read only costs one extra coalesced wake.
+            shared.cold_waiters.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 impl PublisherShared {
     pub(in crate::distributed::remote_db) fn queue_depth(&self) -> usize {
         self.queue_depth.load(Ordering::Relaxed)
@@ -379,6 +443,16 @@ impl PublisherShared {
 
     pub(in crate::distributed::remote_db) fn resident_bytes(&self) -> usize {
         self.resident_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Wakes the tracker for a cold consumer outside `PublisherHandle`
+    /// (durable-cut waits). Parallel publication only: in default mode the
+    /// actor is the publisher and its inline path already advances the
+    /// state, so the wake is a no-op there.
+    pub(in crate::distributed::remote_db) fn wake_tracker(&self) {
+        if self.parallel {
+            let _ = self.control_wake.try_send(ControlMsg::Wake);
+        }
     }
 
     #[cfg(test)]
@@ -656,6 +730,8 @@ impl PublisherHandle {
             harvesters_in_flight: AtomicUsize::new(0),
             cursor_backlog: AtomicUsize::new(0),
             cursor_wake_k: wake_k,
+            cold_waiters: AtomicUsize::new(0),
+            control_wake: control.clone(),
             actor_draining: AtomicBool::new(false),
             #[cfg(test)]
             spin_pause: Mutex::new(None),
@@ -959,18 +1035,25 @@ impl PublisherHandle {
         core.stats.published_batches.fetch_add(1, Ordering::Relaxed);
         // (6b) Batched tracker wake: the backlog counts published
         // generations the cursor has not crossed; the coalescing wake fires
-        // only when it reaches `cursor_wake_k`, so one harvester at low
-        // concurrency does not pay a tracker pass per frame. The ack never
+        // when it reaches `cursor_wake_k`, so one harvester at low
+        // concurrency does not pay a tracker pass per frame. It fires
+        // immediately while a cold consumer is registered: the Acquire load
+        // pairs with the guard's SeqCst increment, so a publish completing
+        // after a consumer registered can never miss its wake. The ack never
         // waits for the tracker (the outcome installs below on this thread);
         // progress without this wake comes from the write path's
         // ring-occupancy pre-wake, the cold-consumer wakes (control
-        // messages) and the drain/Stop crossings.
+        // messages) and the drain/Stop crossings. The test hook suppresses
+        // both sources; the gating-wake tests pin the tracker sleeping.
         let backlog = self.shared.cursor_backlog.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(test)]
         let suppress_wakes = core.test_hooks.lock().suppress_backlog_wakes;
         #[cfg(not(test))]
         let suppress_wakes = false;
-        if !suppress_wakes && backlog >= self.shared.cursor_wake_k {
+        if !suppress_wakes
+            && (backlog >= self.shared.cursor_wake_k
+                || self.shared.cold_waiters.load(Ordering::Acquire) > 0)
+        {
             self.wake();
         }
         // (7) Outcome install and wake under the slot guard, exactly once.
@@ -1575,6 +1658,11 @@ impl PublisherHandle {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Stop is a cold consumer of the tracker's progress: register while
+        // waiting for the actor's reply, so a harvester still publishing
+        // wakes the tracker between the drain and the join. No-op in
+        // default mode.
+        let _cold = ColdWaiterGuard::new(&self.shared);
         // The flag makes the join independent of the stop message: the actor
         // checks it at the top of every turn, and the coalescing wake below
         // ends a blocking receive.
