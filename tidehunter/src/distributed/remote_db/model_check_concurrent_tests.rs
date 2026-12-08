@@ -471,8 +471,10 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
         let paused = entered.recv_timeout(Duration::from_secs(5));
         let acknowledged = result.recv_timeout(Duration::from_secs(5));
         let read = if acknowledged.as_ref().is_ok_and(|result| result.is_ok()) {
-            // The watermark sampled here covers the acknowledged frame.
-            let cut = db.hybrid_table().current();
+            // Read at the live cut: a parallel tracker advances the published
+            // floor in batches, so the floor can lag an acknowledged frame that
+            // is already inserted; the live cut sees every inserted member.
+            let cut = db.hybrid_table().live_cut();
             let reference = db
                 .hybrid_table()
                 .get(KeySpace(0), &key_bytes(32), cut)
