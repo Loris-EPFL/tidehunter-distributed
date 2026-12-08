@@ -1,0 +1,14 @@
+flowchart LR
+  A[Application] -->|batch| C["Coordinator<br/>Callers order + encode in parallel<br/>Per-owner queues; index"]
+  C -->|reply| A
+  C -->|batch over NVMe-oF RDMA| O1["Owner 1<br/>NVMe-oF target<br/>WAL file + SSD"]
+  C -->|batch over NVMe-oF RDMA| O2["Owner 2<br/>NVMe-oF target<br/>WAL file + SSD"]
+  C -->|batch over NVMe-oF RDMA| ON["Owner N<br/>NVMe-oF target<br/>WAL file + SSD"]
+  O1 -->|durable completion| C
+  O2 -->|durable completion| C
+  ON -->|durable completion| C
+  C -.->|lease grant / fence control| O1
+  C -.->|lease grant / fence control| O2
+  C -.->|lease grant / fence control| ON
+  classDef node fill:#f0f3f5,stroke:#8b989e,color:#17262d
+  class A,C,O1,O2,ON node

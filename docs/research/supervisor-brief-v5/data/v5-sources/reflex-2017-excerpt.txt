@@ -1,0 +1,22 @@
+Excerpts from Klimovic et al., 'ReFlex: Remote Access to Flash with Stackelberg-Enabled Dataplane OS', ASPLOS 2017 (doi:10.1145/3037697.3037732). Source: papers/parsed/ReFlex-2017.md, fetched and read for supervisor-brief-v5 Section 17.
+
+== Table 2: unloaded 4KB random read/write latency, avg / p95 (us), QD1 ==
+|  | Read Avg | s (µs) p95 | Writ Avg | es (µs) p95 |
+| --- | --- | --- | --- | --- |
+| Local (SPDK) | 78 | 90 | 11 | 17 |
+| iSCSI | 211 | 251 | 155 | 215 |
+| Libaio (Linux Client) | 183 | 205 | 180 | 205 |
+| Libaio (IX Client) | 121 | 139 | 117 | 144 |
+| ReFlex (Linux Client) | 117 | 135 | 58 | 64 |
+| ReFlex (IX Client) | 99 | 113 | 31 | 34 |
+
+
+== headline overhead (abstract, line 11) ==
+Remote access to NVMe Flash enables flexible scaling and high utilization of Flash capacity and IOPS within a datacenter. However, existing systems for remote Flash access either introduce significant performance overheads or fail to isolate the multiple remote clients sharing each Flash device. We present ReFlex, a software-based system for remote Flash access, that provides nearly identical performance to accessing local Flash. ReFlex uses a dataplane kernel to closely integrate networking and storage processing to achieve low latency and high throughput at low resource requirements. Specifically, ReFlex can serve up to 850K IOPS per core over TCP/IP networking, while adding 21µs over direct access to local Flash. ReFlex uses a QoS scheduler that can enforce tail latency and throughput service-level objectives (SLOs) for thousands of remote clients. We show that Re-Flex allows applications to use remote Flash while maintaining their original performance with local Flash.
+
+
+Remote access to NVMe Flash enables flexible scaling and high utilization of Flash capacity and IOPS within a datacenter. However, existing systems for remote Flash access either introduce significant performance overheads or fail to isolate the multiple remote clients sharing each Flash device. We present ReFlex, a software-based system for remote Flash access, that provides nearly identical performance to accessing local Flash. ReFlex uses a dataplane kernel to closely integrate networking and
+
+== Fig 6a: 12 cores, 2ms SLO, 90% read ==
+Figure 6: Scalability experiments. In Fig 6a, ReFlex scales to 12 cores, enforcing a 2ms latency SLO for 90% read (LC) and 80% read (BE) tenants while maintaining high Flash utilization (570K tokens/s). Fig 6b shows a single ReFlex core can support up to 2,500 tenants. Fig 6c shows a single ReFlex core can serve thousands of TCP connections.
+Cores: We run ReFlex with up to 12 cores (6 cores per socket) to test the scheduler’s multi-core scalability. Each thread manages a single LC tenant with an SLO of 20K IOPS (90% read, 4KB requests) at up to 2ms tail read latency (95<sup>th</sup> percentile). The 2ms latency SLO allows our Flash device to serve up to 12 such tenants before the SLO is no longer admissible due to too much write int

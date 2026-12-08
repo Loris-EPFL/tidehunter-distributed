@@ -1,0 +1,617 @@
+{
+  "brief": "supervisor-brief-v4",
+  "date": "2026-12-01",
+  "scope": "Sections 1-10 are byte-identical to supervisor-brief-v3 except the date line. Section 11 plots TideHunter at 1 KiB and 64 KiB from the 2026-11-30 five-owner campaign, with both Native (RAM ack) and Synchronous (disk ack) contracts. Section 12 replaces the obsolete equal-load chart with a matched single-vs-distributed comparison. The historical chart has four TideHunter series (local page cache, local group barrier, distributed Native, distributed Synchronous) and the unchanged competing stores.",
+  "measured_revision": {
+    "commit": "391fb103902a7b793318ca7aaa9a94a1cbe8d558",
+    "fleet": "bench-2820745b7b02483d",
+    "child": "bench-0c83d7226dd14d3c",
+    "arm": "prewritten",
+    "coordinator_index": "Exact (pre-hybrid); the hybrid index is described in sections 2-6 and has no fleet run in this brief",
+    "coordinator_cache_bytes": 0,
+    "owner_count": 2,
+    "machines": "three z4m-highmem-16 (one coordinator, two owners)",
+    "write_route": "whole frames over NVMe-oF/RDMA into pre-written owner WAL files",
+    "tiers": {
+      "native": "page cache; owner appended frontier",
+      "synchronous": "FUA / covering flush; owner synced frontier"
+    },
+    "repetitions": "one run per cell"
+  },
+  "architecture_anchors": {
+    "tree": "scratch/HybridRebase/wt",
+    "head": "2d0986dc",
+    "documents": [
+      "docs/distributed/ARCHITECTURE.md",
+      "checkpoint-work/research/PR-REVIEW-2026-11-22/ARCHITECTURE.md",
+      "checkpoint-work/coordination/BOARD.md",
+      "checkpoint-work/handoff-2026-11-22/OWNER-REPORT-2026-11-23.md"
+    ],
+    "paper": "arXiv:2602.01873v2, sections 3.1-3.4 and 4.1-4.4"
+  },
+  "sources": {
+    "figure_directory": "checkpoint-work/research/p13-analysis/figures/",
+    "csv_directory": "checkpoint-work/research/p13-analysis/final/",
+    "note": "The four PNG files are byte-identical to the v2 figure copies; the five CSV files are byte-identical copies of the retained analysis CSVs."
+  },
+  "figures": [
+    {
+      "file": "figures/puts.png",
+      "sha256": "0539e48d9e100b254b5fdb24cb91587f58c385e1f5b3e89dc6b8385fcf107897",
+      "source": "p13-analysis/figures/puts.png",
+      "csv": "data/puts.csv",
+      "caption": "Figure 5: 512 B puts, 8-64 callers, both tiers"
+    },
+    {
+      "file": "figures/replay-n.png",
+      "sha256": "1f030d46f61c247da8f36894b4e40fc6d5e270d020af7eba552961010ff8f794",
+      "source": "p13-analysis/figures/replay-n.png",
+      "csv": "data/replay-n.csv",
+      "caption": "Figure 6: replay rate by read caller limit N at K=1"
+    },
+    {
+      "file": "figures/replay-k.png",
+      "sha256": "542fbca55aedbfb3b5b925d61d5ad47280ccd503a49bf790637f621d95bba642",
+      "source": "p13-analysis/figures/replay-k.png",
+      "csv": "data/replay-k.csv",
+      "caption": "Figure 7: replay rate by pipeline depth K at 16 read callers"
+    },
+    {
+      "file": "figures/amplification.png",
+      "sha256": "565f63c611c9e961e7f0beb7b012ad0d433370ce963c09dba00e8f5a7b519970",
+      "source": "p13-analysis/figures/amplification.png",
+      "csv": "data/amplification.csv",
+      "caption": "Figure 8: bytes per value byte, 512 B puts and replay N=16/K=1"
+    }
+  ],
+  "diagrams": [
+    {
+      "source": "mermaid/write-path.mmd",
+      "sha256": "9d879e5417bd58d19717b6f0614eea390ce87359255bb9fa5b202d7cef87c9ab",
+      "output": "figures/write-path.pdf",
+      "output_sha256": "1912d8ef4419cf93443735ad84df3ad1f6d754c83319d73fd5889e640fb2b4fd",
+      "label": "Figure 1: write path"
+    },
+    {
+      "source": "mermaid/read-path.mmd",
+      "sha256": "83b2e633cb1ab5efb3c0f687253ca524bd50b312e13fd2593b62fb112b0353ad",
+      "output": "figures/read-path.pdf",
+      "output_sha256": "86d78aec2441fd0037d0945b0e47c01f6ed1e32a6b1a41eb46bf2853cc0e2b63",
+      "label": "Figure 2: read path"
+    },
+    {
+      "source": "mermaid/recovery.mmd",
+      "sha256": "0eb79a2521f7a985d9d78421866dc318ee2bdaf0414b90b86fd3b684521be219",
+      "output": "figures/recovery.pdf",
+      "output_sha256": "2b466ef86156ebdb6a6c1d5c6f30241cc0b3dbee3e96e0b1a6b51ee733d4cae1",
+      "label": "Figure 3: recovery and snapshot"
+    },
+    {
+      "source": "mermaid/relocation.mmd",
+      "sha256": "5416ad7de990b48a0d9a1883ebb79ba2102fbc622b761125264085472ff0e022",
+      "output": "figures/relocation.pdf",
+      "output_sha256": "35a2dd38d94db38fca96c4a6f6fb6708c956a24ffa6626b59b1c4ecc2b78a91f",
+      "label": "Figure 4: relocation and retirement"
+    }
+  ],
+  "csv": [
+    {
+      "file": "data/puts.csv",
+      "sha256": "9fb995aa7256c5ed7ce428c70a294df0770f303797394118f43e9c00fd9545a9",
+      "selection": "512 B scalar puts, c=8,16,32,64, both tiers; columns used: ops_per_s, p50_us, p99_us, p999_us, mean_inflight, wal_bytes_per_payload_byte, device_bytes_per_payload_byte"
+    },
+    {
+      "file": "data/put-knee.csv",
+      "sha256": "63a804e3e07e79ab7be086788ffc2bb6808e2769e9e83e1423325445c940683a",
+      "selection": "adjacent-limit comparison used for the knee statement; not plotted separately"
+    },
+    {
+      "file": "data/replay-n.csv",
+      "sha256": "232dc6194a5ca7e8388ce36ab70e7bb2175df96f3f4a8bf42eace6f2cf23745b",
+      "selection": "K=1 rows, N=4,16,64; columns: trace_repetitions_per_s, get_p99_us"
+    },
+    {
+      "file": "data/replay-k.csv",
+      "sha256": "eed95722b5108171bb356f5deb0b16ba010ddd9d2c69c0bd7f3d7ed84b4ca515",
+      "selection": "N=16 rows, K=1,2,4,8; columns: trace_repetitions_per_s, get_p99_us"
+    },
+    {
+      "file": "data/amplification.csv",
+      "sha256": "616640df00242406ff316e94120f498a610b06531f14155c3dd8ccbd0f14a583",
+      "selection": "put c8,c16,c32,c64 and replay N16/K1; columns: wal_bytes_per_payload_byte, device_bytes_per_payload_byte"
+    }
+  ],
+  "table_values_checked": {
+    "puts_c64": {
+      "native_ops_per_s": 152018.4,
+      "synchronous_ops_per_s": 150016.9,
+      "native_p99_us": 1730.799,
+      "synchronous_p99_us": 1755.398,
+      "native_mean_inflight": 61.25,
+      "synchronous_mean_inflight": 61.46
+    },
+    "replay": {
+      "N4K1": [
+        94.41,
+        95.45
+      ],
+      "N16K1": [
+        91.49,
+        91.17
+      ],
+      "N64K1": [
+        92.35,
+        91.55
+      ],
+      "K2": [
+        131.93,
+        131.69
+      ],
+      "K4": [
+        160.7,
+        160.94
+      ],
+      "K8": [
+        182.58,
+        182.98
+      ]
+    },
+    "read_p99_us": {
+      "N4K1": [
+        45.5,
+        44.0
+      ],
+      "N64K1": [
+        171.7,
+        163.5
+      ],
+      "K8": [
+        263.9,
+        252.7
+      ]
+    },
+    "amplification": {
+      "replay_wal": 1.072489,
+      "replay_device": [
+        1.075985,
+        1.076325
+      ],
+      "puts_c16_wal": [
+        3.194031,
+        3.506851
+      ],
+      "puts_c16_device": [
+        3.229568,
+        3.545044
+      ]
+    },
+    "method": "values read from the copied CSV files with column indices; prose rounds, tables keep measurement precision"
+  },
+  "cross_store_update": {
+    "campaigns": [
+      {
+        "label": "five-owner",
+        "fleet_id": "bench-75fce0a4830d4a5e",
+        "run_id": "bench-0963c110e1cd45d3",
+        "storage_machines": 5,
+        "backend": "tidehunter_nvme_rdma",
+        "controller_tar": "checkpoint-work/cluster-campaign-2026-11-25/final-2026-11-30e/five-owner-driver/results/controller.tar.gz",
+        "controller_tar_sha256": "5f7579a263bf594bbcf3ddc2afbbee4affb6577ae8f85523484bff4533381283",
+        "comparison_member_sha256": "ba2066033613e64080e3d11c3975a2821b4d525542b7a07ff00dcf0050a64273",
+        "revision": "188840a0f15fcb3cab0e467a210bc3717008ced6",
+        "cases_in_export": 70
+      },
+      {
+        "label": "native-twin",
+        "fleet_id": "bench-64c50a2044ae4b8c",
+        "run_id": "bench-64c50a2044ae4b8c",
+        "storage_machines": 1,
+        "backend": "native",
+        "controller_tar": "checkpoint-work/cluster-campaign-2026-11-25/final-2026-11-30d/native-twin-driver/results/controller.tar.gz",
+        "controller_tar_sha256": "39b462110d0af286b9541c4cce5dadc6866eec27c0141a19b6a8cf214e6a0994",
+        "comparison_member_sha256": "a5adaaae8918841d999cff5669cb8fec5cafc8d95edc95fb61754c5ecc901a90",
+        "revision": "57bcabf0f22bcc8c9050ce7e41b63254d664b87a",
+        "cases_in_export": 68
+      }
+    ],
+    "selection": "exported comparison.json cells with cohort primary_rf1, profile write-concurrent or read-concurrent, 16 callers, coordinator cache 0, completed status, base case id (no -q8/-q16 variants)",
+    "metric_definitions": {
+      "rate": "metrics.success_calls_per_second (successful scalar calls / original measurement span)",
+      "p50_us": "success population api_ns.p50 / 1000",
+      "p99_us": "success population api_ns.p99 / 1000",
+      "mean_inflight": "measurement_timeline.api_time_sum_ns / 1e9 / elapsed_seconds"
+    },
+    "normalisation": "Cross-store rates are divided by the five owners; historical rates are totals. Latency is never divided. Runs are averaged per metric; percentiles are never pooled.",
+    "tier_mapping": {
+      "cross-writes native tier": "page cache (RAM ack)",
+      "cross-writes synchronous tier": "synced/FUA (disk ack)",
+      "cross-reads": "synchronous run (reads do not sync)",
+      "historical NVMe-oF": "synchronous (old matrix cells were synchronous)",
+      "historical native": "group_barrier (old native cells used value_wal_barrier)"
+    },
+    "old_sources": [
+      {
+        "figure": "cross-writes, cross-reads",
+        "file": "data/cross-figure-manifest-v3.json",
+        "derived_from": "supervisor-brief-v2/data/f2-merged/evidence.json",
+        "fleets": [
+          {
+            "cohort": "F2",
+            "fleet": "bench-1512fbf6447e4754",
+            "revision": "726e822",
+            "sizes": [
+              1024,
+              65536
+            ],
+            "runs_per_cell": 1
+          },
+          {
+            "cohort": "F2b",
+            "fleet": "bench-72fb92c7238e413a",
+            "revision": "db1cd37",
+            "sizes": [
+              512,
+              4096
+            ],
+            "runs_per_cell": 2
+          }
+        ]
+      },
+      {
+        "figure": "historical-all-stores",
+        "file": "data/historical-all-stores-evidence-v3.json",
+        "source": "checkpoint-work/spdk-matched-storage-20261105T004442Z/gcp-full-matrix-campaign-20261106T213227Z-direct/extract/comparison.json",
+        "revision": "82c40918",
+        "run": "bench-0d99e8256fff4891",
+        "storage_nodes": 5,
+        "runs_per_cell": 1
+      }
+    ],
+    "inputs": {
+      "data/new-campaign-cells.json": "7924ad1f7d1451d29efef9c7a16d153e5b5e1b3b990f273ab8997207e69a808b",
+      "data/cross-figure-manifest-v3.json": "8c96923d0fc1ca6be8d1ffb431f5c982e41b290bcf2aa1b3e763c09cd17bad15",
+      "data/historical-all-stores-evidence-v3.json": "256371e007197fbd96245c18c7d49d5590bfad98cbff482e601c6cd4ccf1c5df",
+      "data/merged-cross-figure-manifest.json": "9dd8f08c03644cc601f618b5f43978fa8ceadcf50266f570bcc74f2fbec99497",
+      "data/historical-all-stores-evidence.json": "0fa92c4363ad70603758a2507315cd6ccf94aa509922650b6112577e5f422e94",
+      "data/point-mapping.csv": "315fc1b2ef9cad62bd581d394b6478b9016efb4c6c4cfe014ad4e5d5af2cb858",
+      "main.tex": "21a561ec914f0f5324e24cabf20c185f97b4d2ccdce6c6de9a2f9def2324ad71"
+    },
+    "figures": {
+      "figures/cross-writes.pdf": "1c74b85ae2b548b0c1dcca3a4c9b49b1ebc3345a8ebcdb2ca84115c360f31440",
+      "figures/cross-writes.png": "f8dc411f3eeb31344fde647b941b6c5765bb9607d49511acc1353030e6ba7c72",
+      "figures/cross-reads.pdf": "182346a77474e537819342108d7376a477ce4c5d3b93c0296667f5d2ac48cf62",
+      "figures/cross-reads.png": "17d2dcc41ffa885da778e7fa372e9d441f7c9083b80d494c8affc28af9f2f704",
+      "figures/historical-all-stores.pdf": "1f44828c0301676f82c5395cd92d9cbc000468d567184d3259096c721237edb1",
+      "figures/historical-all-stores.png": "3f6a8e7b927247402e32b51df27f476de4497fbf4522adefbf7e9dbcdc716933"
+    },
+    "point_mapping": {
+      "file": "data/point-mapping.csv",
+      "sha256": "315fc1b2ef9cad62bd581d394b6478b9016efb4c6c4cfe014ad4e5d5af2cb858",
+      "rows": 216,
+      "tidehunter_points_new": 88,
+      "tidehunter_points_old_hollow": 0,
+      "removed_old_points": 6,
+      "pair_rows": 120,
+      "flagged_rows": 31
+    },
+    "flagged_ratios": [
+      {
+        "scope": "cross-writes 1 KiB p99, native and synchronous",
+        "ratio": "0.350 and 0.448",
+        "cause": "Tail latency fell by 2.2-2.9x while the rate changed by 0.89-1.05x. The new five-owner campaign (revision 188840a0) runs a later engine on fleet bench-75fce0a4830d4a5e than F2 (revision 726e822, fleet bench-1512fbf6447e4754); this is a tail-distribution change, not a cell mismatch."
+      },
+      {
+        "scope": "historical NVMe-oF writes, all five sizes",
+        "ratio": "2.99-3.23 for rate; 0.27-0.33 for p50",
+        "cause": "The v3 series is the earlier serial coordinator with ordinary log files (revision 82c40918, 2026-11-07). The new series is the parallel write engine with a leased window (revision 188840a0, five owners). Rate and p50 move in opposite directions by the same factor at every size, so the difference is the engine revision, not a mismatched cell."
+      },
+      {
+        "scope": "historical local TideHunter 64 KiB write",
+        "ratio": "2.158 for rate; 0.412 for p50",
+        "cause": "The v3 native cell used value_wal_barrier; the native twin uses value_wal_group_barrier (revision 57bcabf0). At 64 KiB the per-call barrier cost dominated. At 64 B-8 KiB the same-series ratios stay within 0.68-1.04, so only the largest value crosses the band."
+      }
+    ],
+    "plot_rule": "TideHunter is plotted only at 1 KiB and 64 KiB, where the 2026-11-30 five-owner campaign measured it. The old F2b 512 B and 4 KiB TideHunter points are removed, not interpolated and not drawn.",
+    "removed_old_points": [
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "put",
+        "tier": "page cache",
+        "size": 512,
+        "rate_dev": 19569.94438021894,
+        "p50": 116.66399999999999,
+        "p99": 965.0260000000001,
+        "case_ids": [
+          "0093-tidehunter_nvme_rdma-512-write-concurrent-primary_rf1-r0-native-live-nvmeof",
+          "0099-tidehunter_nvme_rdma-512-write-concurrent-primary_rf1-r1-native-live-nvmeof"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "put",
+        "tier": "page cache",
+        "size": 4096,
+        "rate_dev": 17066.6369221823,
+        "p50": 135.90449999999998,
+        "p99": 1000.0615,
+        "case_ids": [
+          "0087-tidehunter_nvme_rdma-4096-write-concurrent-primary_rf1-r0-native-live-nvmeof",
+          "0103-tidehunter_nvme_rdma-4096-write-concurrent-primary_rf1-r1-native-live-nvmeof"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 512,
+        "rate_dev": 13507.435669801584,
+        "p50": 186.875,
+        "p99": 1037.7115000000001,
+        "case_ids": [
+          "0092-tidehunter_nvme_rdma-512-write-concurrent-primary_rf1-r0-synchronous-live-nvmeof",
+          "0098-tidehunter_nvme_rdma-512-write-concurrent-primary_rf1-r1-synchronous-live-nvmeof"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "put",
+        "tier": "synced/FUA",
+        "size": 4096,
+        "rate_dev": 11644.442114207675,
+        "p50": 217.37900000000002,
+        "p99": 1084.4325,
+        "case_ids": [
+          "0086-tidehunter_nvme_rdma-4096-write-concurrent-primary_rf1-r0-synchronous-live-nvmeof",
+          "0102-tidehunter_nvme_rdma-4096-write-concurrent-primary_rf1-r1-synchronous-live-nvmeof"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 512,
+        "rate_dev": 28096.7285866874,
+        "p50": 82.155,
+        "p99": 268.0865,
+        "case_ids": [
+          "0090-tidehunter_nvme_rdma-512-read-concurrent-primary_rf1-r0-synchronous-live-nvmeof",
+          "0106-tidehunter_nvme_rdma-512-read-concurrent-primary_rf1-r1-synchronous-live-nvmeof"
+        ]
+      },
+      {
+        "backend": "tidehunter_nvme_rdma",
+        "operation": "read",
+        "tier": "synced/FUA",
+        "size": 4096,
+        "rate_dev": 26308.993482436876,
+        "p50": 86.4825,
+        "p99": 274.716,
+        "case_ids": [
+          "0084-tidehunter_nvme_rdma-4096-read-concurrent-primary_rf1-r0-synchronous-live-nvmeof",
+          "0108-tidehunter_nvme_rdma-4096-read-concurrent-primary_rf1-r1-synchronous-live-nvmeof"
+        ]
+      }
+    ]
+  },
+  "number_check": {
+    "script": "data/check_numbers.py",
+    "script_sha256": "d0ad418f406cf9aff493ce29847d13cc3111e142520855ddb3319e933e5cb183",
+    "output": "data/number-check-output.txt",
+    "output_sha256": "ea21d9d21e2afb578de46bfc3b633d18c6517244187458062d078a899eeae35d",
+    "result": "681 checks, 0 failures; ALL VALUES MATCH THE COPIED INPUTS",
+    "covers": "all v3 table/section 8 values, plus every Section 11-12 prose and table value, every plotted cross-store, historical and pair point, the campaign revisions/fleets, the caption provenance strings, and the 216 point-mapping rows"
+  },
+  "pair_update": {
+    "pairing_rule": "Exact pair on profile, value size, 16 callers, cohort primary_rf1, coordinator cache 0 and repeat set. Durability map: distributed Native <-> native page_cache; distributed Synchronous <-> native value_wal_group_barrier.",
+    "metric_definitions": {
+      "rate": "metrics.success_calls_per_second, total over all callers",
+      "p50": "success population api_ns.p50 / 1000",
+      "p99": "success population api_ns.p99 / 1000",
+      "mean_inflight": "measurement_timeline.api_time_sum_ns / 1e9 / elapsed_seconds"
+    },
+    "client_loop_ceiling": {
+      "calls_per_second": [
+        220000,
+        230000
+      ],
+      "source": "checkpoint-work/cluster-campaign-2026-11-25/results/ANALYSIS-2026-11-30.md",
+      "line": 134,
+      "statement": "single client shard; about 4.4 us of client-side work per call; native rows at or above ~200k calls/s are lower bounds",
+      "inference": true
+    },
+    "campaigns": [
+      {
+        "label": "five-owner",
+        "fleet_id": "bench-75fce0a4830d4a5e",
+        "run_id": "bench-0963c110e1cd45d3",
+        "storage_machines": 5,
+        "backend": "tidehunter_nvme_rdma",
+        "controller_tar": "checkpoint-work/cluster-campaign-2026-11-25/final-2026-11-30e/five-owner-driver/results/controller.tar.gz",
+        "controller_tar_sha256": "5f7579a263bf594bbcf3ddc2afbbee4affb6577ae8f85523484bff4533381283",
+        "comparison_member_sha256": "ba2066033613e64080e3d11c3975a2821b4d525542b7a07ff00dcf0050a64273",
+        "revision": "188840a0f15fcb3cab0e467a210bc3717008ced6",
+        "cases_in_export": 70
+      },
+      {
+        "label": "native-twin",
+        "fleet_id": "bench-64c50a2044ae4b8c",
+        "run_id": "bench-64c50a2044ae4b8c",
+        "storage_machines": 1,
+        "backend": "native",
+        "controller_tar": "checkpoint-work/cluster-campaign-2026-11-25/final-2026-11-30d/native-twin-driver/results/controller.tar.gz",
+        "controller_tar_sha256": "39b462110d0af286b9541c4cce5dadc6866eec27c0141a19b6a8cf214e6a0994",
+        "comparison_member_sha256": "a5adaaae8918841d999cff5669cb8fec5cafc8d95edc95fb61754c5ecc901a90",
+        "revision": "57bcabf0f22bcc8c9050ce7e41b63254d664b87a",
+        "cases_in_export": 68
+      }
+    ],
+    "pairs": 20,
+    "sizes": [
+      64,
+      256,
+      1024,
+      8192,
+      65536
+    ],
+    "runs": "one run at 64 B/256 B/1 KiB/64 KiB; three runs at 8 KiB",
+    "planned_replacement_revision": "93796870",
+    "inputs": {
+      "data/pair-evidence.json": "312f3ca431cae0518dc76ad05df8459b21a7c4ac3fe29de486da59dcba184245",
+      "data/new-campaign-cells.json": "7924ad1f7d1451d29efef9c7a16d153e5b5e1b3b990f273ab8997207e69a808b"
+    },
+    "figures": {
+      "figures/pair.pdf": "65071a30cb6f2984bdb0220ae1a99f7607735e8124d6d34fdd7e9ea37e82a237",
+      "figures/pair.png": "dad4807527b71f39d1c0673b5987a3bbfcb7968ba50dcc0b45fe0b3fa1f03941"
+    },
+    "removed_chart": "figures/equal-load.pdf/png and data/equal-load-evidence.json were removed; the chart measured the obsolete serial coordinator with one owner."
+  },
+  "historical_update": {
+    "series": [
+      {
+        "key": "local_page_cache",
+        "label": "Local TideHunter, page cache (RAM ack)",
+        "campaign": "native-twin",
+        "tier": "page_cache",
+        "color": "#237b9f",
+        "linestyle": "-",
+        "marker": "o"
+      },
+      {
+        "key": "local_group_barrier",
+        "label": "Local TideHunter, group barrier (disk ack)",
+        "campaign": "native-twin",
+        "tier": "group_barrier",
+        "color": "#237b9f",
+        "linestyle": "--",
+        "marker": "o"
+      },
+      {
+        "key": "distributed_native",
+        "label": "Distributed TideHunter, Native (RAM ack)",
+        "campaign": "five-owner",
+        "tier": "native",
+        "color": "#df8b32",
+        "linestyle": "-",
+        "marker": "s"
+      },
+      {
+        "key": "distributed_synchronous",
+        "label": "Distributed TideHunter, Synchronous (disk ack)",
+        "campaign": "five-owner",
+        "tier": "synchronous",
+        "color": "#df8b32",
+        "linestyle": "--",
+        "marker": "s"
+      }
+    ],
+    "points": 40,
+    "competitor_contracts": {
+      "kvrocks": "RocksDB WAL, write_options.sync=yes",
+      "valkey_rdma": "appendfsync=always",
+      "valkey_tcp": "appendfsync=always",
+      "garnet": "AOF commit-wait",
+      "cassandra": "Quorum, durable_writes=true; commitlog fsync not recorded",
+      "tikv": "server-defined acknowledgement; device fsync not recorded",
+      "foundationdb": "transaction commit; device fsync not recorded"
+    },
+    "input": {
+      "data/historical-all-stores-evidence.json": "0fa92c4363ad70603758a2507315cd6ccf94aa509922650b6112577e5f422e94"
+    },
+    "figures": {
+      "figures/historical-all-stores.pdf": "1f44828c0301676f82c5395cd92d9cbc000468d567184d3259096c721237edb1",
+      "figures/historical-all-stores.png": "3f6a8e7b927247402e32b51df27f476de4497fbf4522adefbf7e9dbcdc716933"
+    },
+    "note": "Four TideHunter series, each one campaign and one tier; 8 KiB is the mean of three runs. Competing stores are unchanged 7 November survey points."
+  },
+  "flagged_ratios": [
+    {
+      "scope": "cross-writes 1 KiB p99, native and synchronous",
+      "ratios": [
+        "0.3499",
+        "0.4476"
+      ],
+      "cause": "Tail latency is 2.2-2.9x lower while the rate changed by only 0.89-1.05x; the new five-owner campaign (revision 188840a0, fleet bench-75fce0a4830d4a5e) runs a later engine than F2 (revision 726e822, fleet bench-1512fbf6447e4754)."
+    },
+    {
+      "scope": "historical local page cache p50 at 64 B, 256 B and 1 KiB",
+      "ratios": [
+        "0.0370",
+        "0.0375",
+        "0.0481"
+      ],
+      "cause": "The old local series used the per-call value_wal_barrier; the page-cache series acknowledges from RAM. Rate at these sizes is 1.32-1.45x (inside the band), so the flag is latency only."
+    },
+    {
+      "scope": "historical local page cache at 8 KiB and 64 KiB",
+      "ratios": [
+        "3.2844",
+        "0.0182",
+        "9.0471",
+        "0.0593"
+      ],
+      "cause": "Same contract change: page-cache acknowledgement removes the per-call barrier, so rate rises and p50 falls. The old 64 KiB cell was barrier-bound (2.71 ms p50)."
+    },
+    {
+      "scope": "historical local group barrier 64 KiB",
+      "ratios": [
+        "2.1583",
+        "0.4116"
+      ],
+      "cause": "The old native cell used value_wal_barrier; the native twin uses value_wal_group_barrier. The shared barrier dominates only at 64 KiB."
+    },
+    {
+      "scope": "historical distributed Native (RAM ack), all sizes",
+      "ratios": [
+        "4.0792",
+        "4.1901",
+        "3.9791",
+        "4.6770",
+        "4.7087"
+      ],
+      "p50_ratios": [
+        "0.2021",
+        "0.1962",
+        "0.2103",
+        "0.1806",
+        "0.1912"
+      ],
+      "cause": "The v3 series is the earlier serial coordinator with ordinary log files (revision 82c40918); the new series is the parallel page-cache-ack engine (revision 188840a0). Rate and p50 move inversely by the same factor at every size."
+    },
+    {
+      "scope": "historical distributed Synchronous (disk ack), all sizes",
+      "ratios": [
+        "3.1018",
+        "3.2265",
+        "3.0169",
+        "3.0738",
+        "2.9942"
+      ],
+      "p50_ratios": [
+        "0.2866",
+        "0.2737",
+        "0.2825",
+        "0.2809",
+        "0.3318"
+      ],
+      "cause": "The v3 series is the earlier serial coordinator (revision 82c40918); the new series is the parallel leased-window engine with a covering sync (revision 188840a0). Rate and p50 move inversely at every size."
+    }
+  ],
+  "retained_figure_update": {
+    "figures": {
+      "figures/small-values.pdf": "6843899fabeae83a66ebb8bd13391bdeb7d51848f506f07a5bd0ac015e45ba99",
+      "figures/small-values.png": "f2b78bfd5546d1b7bdc994f22d28e074461f2ae5c9f262ca26d85ce441af3d7f",
+      "figures/write-engine.pdf": "1248bb03f6d16c196627962da077719d6efca2d7b35cd552bc4a977b0480c038",
+      "figures/write-engine.png": "d140f85aa4de71e163c29f1090426d7d20ccca47b7abe677b57f17885476af8f",
+      "figures/replay.pdf": "bb7e6b8c1d23c4604e4de90d87b1338bd27b8ff4b367d2c322030cdcfa9fafee",
+      "figures/replay.png": "85ac85c9576a97308cc618023e1af8fcf2d97d5d02498c3a40b3af52eaccb65f"
+    },
+    "values": "unchanged; only the higher/lower-is-better cue was added to the panel titles",
+    "unused_v3_pngs": [
+      "figures/puts.png",
+      "figures/replay-n.png",
+      "figures/replay-k.png",
+      "figures/amplification.png"
+    ],
+    "unused_note": "Not referenced by main.tex and no v4 plot script; left untouched."
+  }
+}

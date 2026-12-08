@@ -1,0 +1,235 @@
+{
+  "figures": {
+    "write-engine": [
+      {
+        "cohort": "Baseline",
+        "case": "G35W-r0-9f7534f1f7dc4f571753",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "Baseline",
+        "case": "G35W-r0-caa4b66483ae4c28e86b",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "Baseline",
+        "case": "G35W-r0-7cb654f9fe722e01bf47",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D file",
+        "case": "G35W-r0-9f7534f1f7dc4f571753",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D file",
+        "case": "G35W-r0-caa4b66483ae4c28e86b",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D file",
+        "case": "G35W-r0-7cb654f9fe722e01bf47",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D prewritten",
+        "case": "G35W-r0-e62f712a97b3a17335b6",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D prewritten",
+        "case": "G35W-r0-ad0e2e18f6250636746e",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D prewritten",
+        "case": "G35W-r0-469b65c83d60806a0d40",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "F1",
+        "case": "G35W-r0-e62f712a97b3a17335b6",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "F1",
+        "case": "G35W-r0-ad0e2e18f6250636746e",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "F1",
+        "case": "G35W-r0-469b65c83d60806a0d40",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "Baseline",
+        "case": "G35W-r0-f02412d53d487623fba3",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "Baseline",
+        "case": "G35W-r0-a7fc4ac72d45440fea8d",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "Baseline",
+        "case": "G35W-r0-0c46baa39879e1a4d26a",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D file",
+        "case": "G35W-r0-f02412d53d487623fba3",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D file",
+        "case": "G35W-r0-a7fc4ac72d45440fea8d",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D file",
+        "case": "G35W-r0-0c46baa39879e1a4d26a",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D prewritten",
+        "case": "G35W-r0-0073604606dd3f7f9756",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D prewritten",
+        "case": "G35W-r0-3de92e3af16a4a5d10ea",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "D prewritten",
+        "case": "G35W-r0-a9618255a826e1d60718",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "F1",
+        "case": "G35W-r0-0073604606dd3f7f9756",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "F1",
+        "case": "G35W-r0-3de92e3af16a4a5d10ea",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      },
+      {
+        "cohort": "F1",
+        "case": "G35W-r0-a9618255a826e1d60718",
+        "metric": [
+          "rate",
+          "p999"
+        ]
+      }
+    ],
+    "small-values": [
+      {
+        "case": "G35W-r0-f02412d53d487623fba3",
+        "cohort": "Baseline",
+        "metric": "device_write_payload_ratio"
+      },
+      {
+        "case": "G35W-r0-f02412d53d487623fba3",
+        "cohort": "D file",
+        "metric": "device_write_payload_ratio"
+      },
+      {
+        "case": "G35W-r0-0073604606dd3f7f9756",
+        "cohort": "D prewritten",
+        "metric": "device_write_payload_ratio"
+      },
+      {
+        "case": "G35W-r0-e62f712a97b3a17335b6",
+        "cohort": "D prewritten",
+        "metric": "device_write_payload_ratio"
+      }
+    ],
+    "replay": [
+      "f1-evidence.json: cases.profile.checkpoints_per_second; commit/get points, tiers separate"
+    ]
+  },
+  "inputs": {
+    "f2-cross-rates.csv": "6e97ed1af97af1470491335a58d93f9d0acc9c0c0684f14d09985105cb9b8d9c",
+    "f2-evidence.json": "db842ec375278e0fb70412aa24470b7db12a2305e0a7fd45684763a3d1b3f628",
+    "f2-missing-cells.csv": "53ed85adcbc86e80a9b036e81e875161b7d4ad404c76bc4969f5eaf12e837e69",
+    "f1-evidence.json": "762d6868f4cb1abc7d9f6d658839a20b0ead5721f390997f71e6eddeec0a3579",
+    "validation.json": "a677a4eb262fbcd58d71d39fc964f0641b5a73e12ef70658f5321987e765189d",
+    "evidence.json": "1944ab39c7d79053fa191180c9012a108bef2d3328438102a55a11601445e3fb",
+    "historical-all-stores-evidence.json": "0c2e68a2bf886d27bb12bf03718bb5c4b1aadfa6e46cdbcf283579b16f698ce6",
+    "checkpoint-work/focused-launch-20261107-r9/analysis/report-root/comparison.csv": "e45d77d486646d0841a71d46af73bfdec03b89866a5dea48395e6b48a81626e5",
+    "checkpoint-work/focused-launch-20261110-rwcompact2/export/comparison.csv": "7472827eb51c33b41488cd80f1cb7edc6553f0a5bdf61bb6efb9415fe9aaace2"
+  },
+  "removed_incomplete_series": []
+}

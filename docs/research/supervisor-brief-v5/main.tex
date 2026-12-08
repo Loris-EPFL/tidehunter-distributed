@@ -1,0 +1,1701 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=0.72in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,microtype,graphicx,amsmath,xcolor}
+\usepackage{booktabs,tabularx,array}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\lstset{language=C++,basicstyle=\ttfamily\scriptsize,commentstyle=\itshape,
+  keywordstyle=\bfseries,stringstyle=\ttfamily,breaklines=true,columns=fullflexible,
+  keepspaces=true,frame=single,framesep=3pt,xleftmargin=6pt,xrightmargin=2pt,
+  aboveskip=6pt,belowskip=4pt,showstringspaces=false,numbers=none}
+\usepackage{float,placeins}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+\hypersetup{pdftitle={Distributed TideHunter: Architecture and Performance Overview}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\setlength{\emergencystretch}{3em}
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.85}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{3}
+\newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
+\newcommand{\prop}[1]{\textcolor{teal!65!black}{\textbf{#1}}}
+\newcommand{\inlinefig}[4]{%
+  \begin{figure}[H]
+    \centering
+    \includegraphics[width=#2\linewidth,height=.55\textheight,keepaspectratio]{figures/#1.pdf}
+    \caption{#3}\label{#4}
+  \end{figure}}
+\begin{document}
+\begin{center}
+{\LARGE\bfseries Distributed TideHunter}\par\vspace{4pt}
+{\large Architecture and Performance Overview}\par\vspace{3pt}
+7 December 2026
+\end{center}
+
+\section*{1. Background: the TideHunter storage engine}
+Most persistent key-value stores are built on Log-Structured Merge-Trees (LSM-trees) such as
+RocksDB. An LSM-tree buffers writes in memory and flushes them as sorted files, then periodically
+merges those files across levels through compaction. For small values this trade-off works well,
+but for kilobyte-scale values with uniformly distributed keys (as in content-addressable storage,
+deduplication, feature stores, and blockchain validators), compaction repeatedly rewrites
+unchanged data. Write amplification commonly reaches 10 to 30$\times$, consuming SSD bandwidth,
+accelerating flash wear, and causing foreground write stalls. Key-value separation systems such
+as WiscKey and BlobDB move large values into a separate log, but they still keep an LSM-tree for
+keys and therefore retain compaction cost, multi-level read amplification, and value-log garbage
+collection overhead.
+
+TideHunter (Chursin et al., \emph{Tidehunter: Large-Value Storage With Minimal Data Relocation})
+avoids value compaction by treating the Write-Ahead Log (WAL) as the permanent store for values
+rather than a temporary crash-recovery buffer. Values are appended once and never overwritten in
+place, which keeps write amplification close to 1$\times$. Four mechanisms make this design
+practical on a single machine:
+\begin{itemize}
+\item \textbf{Lock-free parallel writes.} An atomic counter allocates contiguous WAL positions so
+  concurrent writers can copy entries into memory-mapped WAL segments in parallel and update the
+  index without waiting for \texttt{fsync}. Dedicated background threads flush completed segments
+  and reclaim obsolete files.
+\item \textbf{Sharded, lazily-flushed Large Table.} Keys are partitioned into independently
+  locked cells that load on demand and flush asynchronously to a separate append-only index log.
+  This allows datasets larger than RAM without a single global index lock.
+\item \textbf{Optimistic on-disk lookup.} When keys are uniformly distributed (for example,
+  cryptographic hashes), a key's value predicts its position in a sorted index file. For an
+  unloaded cell, TideHunter estimates the byte offset directly and reads a small window
+  ($\approx$32~KiB) instead of loading the entire cell or traversing a multi-level tree.
+\item \textbf{Non-blocking relocation and lightweight snapshots.} Because a read always performs
+  one index lookup followed by one direct WAL read regardless of log fragmentation, background
+  relocation serves solely to reclaim disk space. It copies live entries forward using
+  compare-and-set (or drops expired epoch segments) without blocking writes. Periodic snapshots
+  record only cell index positions and a global WAL replay offset in an atomic control region for
+  fast restart.
+\end{itemize}
+
+On a 1~TB dataset with 1~KiB values, single-node TideHunter sustains 830k writes/s (8.4$\times$
+RocksDB and 2.9$\times$ BlobDB), improves point reads by 1.7$\times$, and speeds up existence
+checks by 15.6$\times$, with LSM-trees regaining an edge only below roughly 128~bytes. Integrated
+into Sui blockchain validators, it maintains stable latency and low disk I/O under sustained
+loads where RocksDB degrades. Our project extends this WAL-as-values architecture across multiple
+machines.
+
+\clearpage
+\section*{2. System overview: Distributed TideHunter}
+Single-node TideHunter acknowledges a write as soon as it enters the operating system's page
+cache (RAM) and syncs completed 128~MiB log segments to disk in the background. A sudden machine
+crash can therefore lose the most recent unsynced writes. Synchronous mode (disk ack) instead waits
+until the data is forced to disk before replying. Distributed TideHunter preserves both durability
+modes and defaults to the same \textbf{Native} (RAM ack) contract.
+
+To scale storage capacity and SSD bandwidth beyond one host, Distributed TideHunter separates
+indexing and ordering from value storage across two roles:
+\begin{itemize}
+\item The \textbf{coordinator} serves reads and writes from application threads (called
+  \textbf{callers}). It orders writes, assigns each batch a logical version, and maintains the
+  index mapping every key to its value's physical location.
+\item \textbf{Storage owners} hold the values. Each owner maintains an append-only WAL on its
+  local SSD to store values and support recovery after a restart. Each write batch is placed on a
+  single owner rather than replicated across multiple copies.
+\end{itemize}
+A single coordinator orders every write, and each batch has exactly one home. Machines are assumed
+to fail by crashing. Distributed TideHunter deliberately offers the same guarantees as single-node
+TideHunter, including \prop{termination} (liveness): every read and write completes while the
+coordinator and all owners are reachable, and a failure ends the operation with an error rather
+than blocking it. An owner failure stops the database just as a disk failure stops a single
+machine, and the application reopens it.
+
+The coordinator accesses owner storage over \textbf{NVMe-over-Fabrics (NVMe-oF)}. Each owner
+exposes its log files through a kernel NVMe-oF target, and the cluster uses \textbf{Remote Direct
+Memory Access (RDMA)} so network cards transfer value frames directly without a user-space
+storage server handling each object. Both paths run over reliable connections, which give
+\prop{perfect-link} guarantees (\prop{reliable delivery}, \prop{no duplication} and
+\prop{no creation}) for as long as a connection lives; a write whose connection is lost stops the
+database. A separate control path manages \textbf{lease grants}, which authorize the
+coordinator to append to a WAL extent, and \textbf{fences}, which revoke that permission so a stale
+coordinator cannot overwrite active storage. The coordinator also renews a time-bounded
+\textbf{coordinator lease} on every owner, which acts as a failure detector with
+\prop{strong completeness}: if the coordinator crashes, every owner suspects it once the lease
+lapses and write-protects its files at the device. Safety holds even when a live coordinator is
+suspected: its own view of the lease always expires before the owners' view, and it checks the
+lease before every write, so it stops writing before any owner revokes it. This relies only on
+bounded clock drift. Together with the fences, the lease guarantees a \prop{single writer} per
+database across machines.
+
+Figure~\ref{fig:arch} shows this topology together with the current \textbf{parallel write
+engine}. Callers order and encode their writes concurrently and place them into per-owner queues,
+where one sender per owner packs all ready writes into a single network transfer. Under Native (RAM
+ack), the owner replies from its page cache; under Synchronous (disk ack), it replies only after the
+data reaches disk. Sections~3 to~7 detail the coordinator's hybrid index, the write and read paths, crash
+recovery, and background relocation. Sections~8 to~12 then evaluate write amplification,
+throughput scaling, Sui trace replay, and performance relative to existing key-value stores.
+
+\inlinefig{architecture}{.78}{System architecture of Distributed TideHunter with the parallel
+write engine. Solid arrows carry data and completion notices over NVMe-oF/RDMA; dashed arrows
+carry lease grants and fencing commands on the control path.}{fig:arch}
+
+\clearpage
+\section*{3. The coordinator index}
+Separating indexing from storage raises an immediate memory constraint: the coordinator should
+keep lookups fast without requiring the entire keyspace to fit in RAM. Distributed TideHunter
+solves this by extending TideHunter's native \textbf{large table} (a hybrid memory and disk
+index) with distributed version and location metadata.
+
+\textbf{Cells and two-level layout.} The keyspace is divided into contiguous ranges called cells,
+each protected by its own lock. A cell is always in one of five states: empty, loaded in memory,
+unloaded (on disk only), or dirty (either loaded or unloaded) with unpersisted updates. For
+uniform keys, the cell array is pre-allocated. Recent writes accumulate in a small in-memory
+overlay (L0) above the cell's sorted on-disk index blob (L1). When a read misses in memory and
+hits an unloaded cell, it performs an optimistic on-disk search: it estimates the key's byte
+offset from its value, reads a small window from disk, and binary-searches that window without
+loading the entire cell.
+
+\textbf{Versioned positions.} Single-node TideHunter stores a 12-byte local WAL pointer per key.
+In the distributed engine, each index entry pairs the key with a 48-byte versioned position:
+\[
+\underbrace{[\text{kind}+\text{op}]}_{4}\;
+\underbrace{[\text{epoch}]}_{8}\;
+\underbrace{[\text{sequence}]}_{8}\;
+\underbrace{[\text{crc}]}_{4}\;
+\underbrace{[\text{partition}]}_{4}\;
+\underbrace{[\text{generation}]}_{8}\;
+\underbrace{[\text{offset}]}_{8}\;
+\underbrace{[\text{length}]}_{4}
+\;=\;48\ \text{B}.
+\]
+Separating logical identity from physical location simplifies concurrency control. Ordering and
+equality checks inspect only the logical fields (epoch, sequence, and operation index), while
+compare-and-set updates during background relocation match on the physical fields (partition,
+fencing generation, offset, and length). Moving a live value to a new WAL file therefore updates
+its physical pointer without changing which logical write won. The 4-byte CRC-32 covers the value
+payload and is verified on every read.
+
+\textbf{Non-blocking flushing and snapshots.} A background flusher persists dirty cells to the
+coordinator's local index log without blocking concurrent readers or writers. It captures a cell's
+dirty overlay, writes a new sorted L1 blob, atomically swaps the cell's pointer, and drops only
+the entries covered by that flush's cut. Readers continue using the previous blob until the swap
+completes. Because each L1 blob fits inside one index log fragment of size $F_{\text{frag}}$, a
+fragment holds
+\[
+n_{\text{cell}}=\left\lfloor \frac{F_{\text{frag}}}{k+48}\right\rfloor
+\]
+entries for keys of length $k$. With a 1~GiB fragment, this yields 13.4~million entries for
+32-byte keys and 19.2~million for 8-byte keys (compared to 24.4 and 53.7~million in single-node
+TideHunter). Periodically, a snapshot records each cell's latest flushed index position together
+with each owner stream's WAL replay offset and writes them atomically to a control region. The
+minimum cut across all cells defines the global starting point for recovery.
+
+\clearpage
+\section*{4. Write path}
+A write request carries either a single key-value pair or an atomic batch of updates. Every write
+passes through seven stages (Figure~\ref{fig:wpath}):
+\begin{enumerate}
+\item \textbf{Admission and grouping.} The coordinator bounds pending batches and bytes to apply
+  backpressure, grouping whole batches together as an atomic completeness boundary.
+\item \textbf{Ordering.} A sequencer assigns each batch a unique logical version (epoch and
+  sequence number) while callers enter concurrently.
+\item \textbf{Leasing.} The coordinator obtains a lease for a WAL extent on the target owner,
+  tagged with the active fencing generation.
+\item \textbf{Network write.} Callers encode complete frames (header, members, and per-member
+  CRCs), and a per-owner sender transmits each ready group in a single NVMe-oF write.
+\item \textbf{Acknowledgement.} The owner signals completion once its progress frontier $F_\tau$
+  covers the batch's version $v_b$:
+  \[
+  \operatorname{ack}(b)=\bigl[\,v_b \le F_\tau(o(b))\,\bigr],
+  \qquad
+  F_{\text{native}}=\text{appended frontier},\quad
+  F_{\text{synchronous}}=\text{synced frontier},
+  \]
+  where $o(b)$ is the batch's owner and $\tau$ is the configured durability tier.
+\item \textbf{Publishing.} The coordinator installs the new entries into the large table and
+  advances the published prefix, defined as the highest version below which every batch is
+  visible.
+\item \textbf{Return.} Under the native visibility contract decided on 2 December 2026
+  (\path{docs/research/PER-OWNER-VISIBILITY-DESIGN-2026-12-02.md}), the call returns once its
+  own batch's index insert and slot outcome are installed. The contiguous published prefix still
+  advances and serves snapshots, held checkpoints, drain, the durable cut, and recovery; the
+  global-prefix wait remains an explicit opt-in (\texttt{global\_prefix}). Read-your-own-writes
+  holds because the batch's own insert precedes the return, as in a single-node store.
+\end{enumerate}
+
+Deletes are written as tombstones in the same batch format, with higher logical versions
+superseding lower ones. Off the critical path, each owner periodically flushes and seals
+completed WAL files and records the sealed frontier in a durable root record for restart.
+
+Under the \texttt{global\_prefix} opt-in these stages give writes a \prop{total order}: every
+caller observes batches becoming visible in version order, and no batch becomes visible before
+all lower versions. The default native visibility contract (decided 2026-12-02) matches
+single-host TideHunter at batch granularity: a batch becomes visible at its own insert and
+outcome, same-key order is kept by the dependency gate, and cross-key order between concurrent
+batches is batch-insert order (\path{docs/research/PER-OWNER-VISIBILITY-DESIGN-2026-12-02.md}
+\S0, \S1.2). \prop{FIFO order} and \prop{causal order} follow from real-time version issuance:
+the sequencer issues versions in real-time order, so a write issued after a caller has observed
+another write always receives a higher version. Each
+batch is also \prop{atomic}: it is stored on one owner as whole frames and becomes visible all at
+once or not at all. Every batch carries a unique version, so delivering or replaying its frames
+twice has no additional effect (\prop{no duplication}).
+
+\inlinefig{write-path}{1.0}{Write path through the coordinator and storage owner. The control path
+grants leased WAL extents tagged with the current fencing generation; data frames travel over
+NVMe-oF. Native (RAM ack) replies once the write enters the owner page cache, while Synchronous
+(disk ack) waits for the forced disk write.}{fig:wpath}
+
+\FloatBarrier
+\section*{5. Read path}
+Reads follow a short lookup hierarchy designed to avoid network hops when data is cached and to
+require at most one remote read on a cache miss (Figure~\ref{fig:rpath}):
+\begin{enumerate}
+\item \textbf{Coordinator cache.} If the value is present in the coordinator's local cache, it is
+  returned immediately with no owner traffic.
+\item \textbf{Index lookup.} On a cache miss, the large table resolves the key to its 48-byte
+  position, either directly from memory for a loaded cell or via an optimistic window read for an
+  unloaded cell.
+\item \textbf{Read lane and coalescing.} The request enters a bounded read lane that merges
+  concurrent lookups for the same physical record into a single remote fetch.
+\item \textbf{Grant and pin.} The lane verifies a read grant and pins the target extent so
+  background reclamation cannot delete the underlying file while the read is in flight.
+\item \textbf{Single remote fetch.} The coordinator reads only the exact byte range of the value
+  with one NVMe-oF read.
+\item \textbf{Verification.} The reader checks the CRC-32 stored in the index position against the
+  fetched bytes, decodes the value, inserts it into the cache, and returns.
+\end{enumerate}
+
+If a WAL file is retired between the index lookup and the remote fetch, the reader re-resolves the
+key once through the index to follow any relocation; a second miss returns an eviction error. When
+a scalar read finds its lane idle with a valid grant, it executes inline on the caller thread to
+avoid scheduling overhead. Range scans iterate directly over the index.
+
+The CRC check provides \prop{no creation}: a read never returns bytes that no write produced. Reads
+are idempotent, so after a connection failure a read lane reopens its session and retries, which
+gives reads the persistence of a \prop{stubborn link}.
+
+Read latency decomposes into four terms:
+\[
+T_{\text{get}} = T_{\text{resolve}} + T_{\text{lane}} + T_{\text{fetch}} + T_{\text{verify}},
+\]
+covering cache and index lookup, queueing and coalescing, the NVMe-oF fetch, and CRC verification.
+A coordinator cache hit removes the last three terms entirely.
+
+\inlinefig{read-path}{1.0}{Read path. After checking the coordinator value cache and resolving the
+key in the large table, a miss performs a single exact-range NVMe-oF read and verifies its CRC-32.
+A retired file triggers one automatic re-lookup.}{fig:rpath}
+
+\FloatBarrier
+\section*{6. Crash recovery and snapshots}
+Because values and index state live on separate machines, recovery must bring both the storage
+owners and the coordinator back to a consistent state after abrupt failures
+(Figure~\ref{fig:recov}).
+
+\textbf{Owner restart.} On restart, each owner reads its persisted root record and validates the
+frames inside it. It adopts any complete valid frames written beyond the root and discards any
+torn tail after the first invalid frame. Completed WAL files are sealed only after both the file
+data and its directory metadata are synced to disk, and the sealed frontier is installed
+atomically in the root record. If a stream fails to seal cleanly, it is marked poisoned and a new
+fencing generation is reserved on reopen.
+
+\textbf{Coordinator restart.} The coordinator reads its atomic control region, which stores the
+latest flushed index position for every cell, the WAL replay starting offset for every owner
+stream (including any retained older generations), and the exclusive global cut (the minimum
+flushed cut across all cells). Recovery then proceeds in five steps:
+\begin{enumerate}
+\item open the index store and load the last durable index snapshot;
+\item read each owner's verified WAL stream forward from its recorded replay offset;
+\item merge the streams in global batch-version order;
+\item apply every complete batch at or above the global cut to the index, skipping batches
+  strictly below the cut;
+\item start background flushing, relocation, and log sealing.
+\end{enumerate}
+Because index updates are version-ordered and idempotent, replaying a batch that a given cell
+already flushed leaves the index unchanged. The global cut is exclusive so that the batch sitting
+exactly on the cut is always replayed, and the snapshot interval bounds the length of the WAL
+suffix scanned on restart. Both single-owner crash recovery (in both durability tiers) and
+multi-owner reopen are verified under abrupt failure tests.
+
+Recovery guarantees a \prop{consistent prefix}. Under Native (RAM ack), each owner can lose a different
+unsynced suffix after a power loss, so a naive replay could keep a later batch while losing an
+earlier one. The coordinator therefore persists a durable cut and checks whether each owner ran
+without interruption; recovery keeps the longest run of versions that is certainly complete and
+discards everything after it. The recovered state is always a prefix of the order callers
+observed, exactly as with one local WAL. Under Synchronous (disk ack), every acknowledged batch
+survives a crash (\prop{durability}).
+
+\inlinefig{recovery}{1.0}{Owner and coordinator recovery. Each owner validates its local WAL
+frames and discards any incomplete tail. The coordinator then loads its last atomic control-region
+snapshot and replays the verified owner WAL suffixes in global version order from the exclusive
+cut.}{fig:recov}
+
+\FloatBarrier
+\section*{7. Relocation, file retirement, and fencing}
+Since values are appended to immutable WAL segments, overwritten and deleted entries must
+eventually be reclaimed to bound disk usage. A single background worker per database performs
+relocation without taking an exclusive write lock, allowing foreground writes to continue
+uninterrupted (Figure~\ref{fig:reloc}):
+\begin{enumerate}
+\item scan the index and apply any application-level retention filters;
+\item copy each surviving live value into the current WAL generation;
+\item wait (with a bounded timeout) until the owners make those copies durable at the pass cut, a
+  step that is unnecessary under Synchronous (disk ack) because every batch is already durable;
+\item re-point each moved key in the index using a compare-and-set on its exact old physical
+  position;
+\item persist an updated control region at the pass cut;
+\item retire the now-dead sealed WAL files.
+\end{enumerate}
+
+The physical compare-and-set preserves safety under concurrent writes: if a foreground writer
+updates a key while relocation is copying it, the physical position no longer matches, the
+relocation update is rejected, and the newer write remains intact (\prop{no lost update}).
+Similarly, if a pass fails to persist its control region, no old files are retired and the unused
+copies are reclaimed on a later pass. \prop{Eventual reclamation} is a liveness property: every
+dead file is eventually retired, even if a single pass has to leave it behind.
+
+\textbf{Safe file retirement.} A sealed WAL file can be deleted only when no live index entry,
+in-flight read, or unpublished overwrite can still reference it. For each owner stream $s$, the
+coordinator computes a safe retirement watermark
+\[
+W_s = \min\bigl(W_{\text{gc}},\; w_s\bigr),
+\]
+where $W_{\text{gc}}$ is the garbage-collection watermark and $w_s$ is an in-memory witness
+recording the lowest offset still reachable by an active read view or pending overwrite. Any file
+extending past $W_s$ waits for a later pass. Because active read views disappear on restart, the
+witness resets cleanly when the coordinator reopens.
+
+\textbf{Fencing generations.} Each time a coordinator opens the database, it reserves a fresh,
+single-use fencing generation from the authority manifest. Generations only increase
+(\prop{local monotonicity}), and owners reject requests from a generation they have sealed, as in
+CORFU. Every write lease and physical position carries this generation, ensuring that a
+partitioned or stale coordinator can never write into extents owned by its successor; its sealed
+files remain readable but are write-protected. Once all files of an older generation are retired and
+unpinned, that generation is removed from the manifest.
+
+\inlinefig{relocation}{1.0}{Background relocation and file retirement. Live values are copied to
+the current generation, made durable, and atomically re-pointed via compare-and-set before dead
+files behind the safe watermark are retired.}{fig:reloc}
+
+\clearpage
+\section*{8. Small-value packing and write amplification}
+The remainder of this report evaluates Distributed TideHunter on a multi-machine cluster. We begin
+by examining small-value write amplification, then evaluate write scaling under concurrency,
+realistic Sui database replay, and comparisons against existing key-value stores.
+
+\begin{center}\fbox{\begin{minipage}{.95\linewidth}\small
+\textbf{Experimental methodology.}
+Unless noted otherwise, all distributed runs use NVMe-oF/RDMA with the \textbf{coordinator cache
+disabled}, so every read traverses the network to a storage owner (whose OS page cache may still
+serve hot data). The cluster benchmarks measure the parallel write engine using the earlier
+in-memory coordinator index; the hybrid large-table index described in Sections~3 to~7 replaces
+that index to bound coordinator memory and has not yet been re-benchmarked on the cluster. Most
+settings use one or two runs per point. Where two runs exist, curves show means and whiskers show
+the observed minimum and maximum rather than confidence intervals. Median latency is denoted p50,
+and tail latencies p99 and p99.9. ``k'' denotes thousands, and logarithmic axes highlight ratios.
+\end{minipage}}\end{center}
+
+Small values create a fundamental mismatch with block-oriented remote storage. Because NVMe-oF
+submits I/O in 4~KiB (4,096-byte) blocks, every frame carrying encoded payload $E$ (key, value,
+version, and checksums) plus framing overhead $H$ is rounded up to a whole block:
+\[
+W = 4\,\mathrm{KiB}\left\lceil\frac{E+H}{4\,\mathrm{KiB}}\right\rceil.
+\]
+Submitting a single 512~B value on its own therefore writes at least 4~KiB over the network and to
+storage, an immediate 8$\times$ amplification before filesystem metadata is even counted.
+
+Three design changes reduce this overhead:
+\begin{itemize}
+\item \textbf{Parallel write engine.} In the earlier \emph{serial engine}, one coordinator thread
+  ordered, encoded, and transmitted every write in turn, serializing callers. In the current
+  \emph{parallel engine}, callers order and encode concurrently, and one sender per owner packs
+  all ready writes into a single network transfer without artificially delaying to wait for future
+  writes.
+\item \textbf{Pre-written WAL files.} Empty log files force the filesystem to write allocation
+  metadata on the first write to each block. Filling and syncing WAL files with zeros ahead of
+  time converts runtime appends into pure overwrites, removing that metadata amplification.
+\item \textbf{Native durability tier (RAM ack).} Acknowledging writes from the owner's page cache allows the
+  OS to flush large sequential chunks in the background instead of syncing on every reply.
+\end{itemize}
+
+Figure~\ref{fig:smallvals} reports device bytes written per value byte (where 1.0 represents zero
+overhead) for 512~B writes across 16 callers and two storage owners. Moving from serial writes to
+parallel packing and then to pre-written logs lowers Synchronous (disk ack) write amplification from
+\textbf{28.7} to \textbf{27.1} and down to \textbf{14.7}; switching to the default Native (RAM ack)
+tier reduces it further to roughly \textbf{4.0}. Block-device counters include ambient filesystem and
+background traffic and do not measure internal SSD flash translation overhead.
+
+\inlinefig{small-values}{.94}{Device bytes written per value byte for 512~B writes across 16
+callers and two storage owners (coordinator cache off). Moving from serial writes to parallel
+packing, pre-written logs, and Native (RAM ack) replies drops device write amplification from 28.7
+to about 4.0.}{fig:smallvals}
+
+\clearpage
+\section*{9. Parallel write throughput under load}
+To measure how the parallel write engine scales with concurrency, we drove two storage owners with
+single 512~B values at 16, 64, and 256 callers, preserving per-key ordering across concurrent
+writers. Figure~\ref{fig:writeeng} compares the earlier serial engine, the parallel engine with
+ordinary files, the parallel engine with pre-written files, and a later follow-up measurement of
+the same parallel pre-written configuration.
+
+\inlinefig{write-engine}{1.0}{Aggregate write throughput across two storage owners for single 512~B
+values (coordinator cache off). Top row: Native (RAM ack). Bottom row: Synchronous
+(disk ack). Parallel ordering and per-owner packing raise throughput across all
+concurrency levels, though tail latency does not always decrease.}{fig:writeeng}
+
+Across 16, 64, and 256 callers, the parallel pre-written engine reached roughly \textbf{132k, 180k,
+and 149k Native (RAM ack) writes/s}, compared to 109k, 115k, and 98k for the earlier serial engine (a
+\textbf{1.21$\times$ to 1.56$\times$} improvement). Under Synchronous (disk ack), it sustained
+\textbf{113k, 160k, and 144k writes/s}.
+
+Tail latency remains an important trade-off. At 16 callers, Native (RAM ack) p99.9 rose from about 1.8~ms to
+2.3~ms, and at 256 callers it reached 5.7~ms (versus 4.9~ms in an earlier parallel run). In
+addition, while the 16- and 64-caller tests ran roughly 524k writes each, the 256-caller tests
+executed about 131k writes in under one second, measuring a short burst rather than long-running
+saturation.
+
+\clearpage
+\section*{10. Real-world workload: Sui database replay and caching}
+To evaluate realistic batched traffic beyond single-key microbenchmarks, we replayed a recorded
+trace from Sui's perpetual database on the two-owner cluster. Each trace repetition replays three
+recorded commits of 90 values (129,997~B), 45 values (720~B), and 519 values (369,607~B),
+totalling 654 values and roughly 489~KiB of written data, along with 507 store reads and 116
+replay-local requests. Each configuration ran approximately 4,100 repetitions.
+
+\inlinefig{replay}{1.0}{Sui perpetual-database trace replay on two owners using the parallel engine
+and pre-written logs (coordinator cache off). Native (RAM ack) reaches 93.2 trace repetitions/s and
+Synchronous (disk ack) 90.5, with median commit latency around 584~\us{} and median read latency around
+32~\us.}{fig:replay}
+
+As shown in Figure~\ref{fig:replay}, Native (RAM ack) and Synchronous (disk ack) achieve nearly the
+same throughput on this batched trace: \textbf{93.2} versus \textbf{90.5 trace repetitions/s}. Native
+(RAM ack) recorded a
+median commit latency of about \textbf{584~\us} across the three batch sizes and a median read
+latency of \textbf{32~\us}. Because this benchmark replays a database trace rather than full
+blockchain checkpoint execution, dependencies between operations limit concurrency: on average,
+only about 0.3 commits and two reads were active inside the store simultaneously.
+
+\subsection*{Effect of coordinator caching}
+Every read checks the coordinator's local value cache before contacting an owner (whose OS page
+cache may still avoid a disk read). With the coordinator cache disabled, a two-owner 1~KiB read
+workload sustained about \textbf{161k reads/s} at a median latency of \textbf{72~\us}. In a
+separate five-owner test, enabling an 8~MiB coordinator cache served \textbf{99.7\%} of reads
+locally, reducing median read latency from \textbf{38~\us} to \textbf{1.4~\us}. We keep the
+coordinator cache off in all comparative benchmarks so that measurements reflect the distributed
+storage path rather than local RAM hits.
+
+\clearpage
+\section*{11. Cross-store comparison}
+We compared a five-owner Distributed TideHunter cluster (16 callers total, or 3.2 callers per
+storage machine) against two widely used open-source stores: \textbf{Kvrocks} (an SSD-backed store
+built on RocksDB) and \textbf{Valkey} (an in-memory store with append-only logging, evaluated over
+RDMA). Each call writes or reads a single 512~B, 1~KiB, 4~KiB, or 64~KiB value.
+
+\subsection*{Writes across stores}
+Figure~\ref{fig:xwrites} separates \textbf{RAM-ack} durability (TideHunter Native (RAM ack), Kvrocks
+without per-write \texttt{fsync}, and Valkey's OS-buffered log) from \textbf{disk-ack}
+durability (where every store waits for disk, including TideHunter Synchronous (disk ack)).
+
+\inlinefig{cross-writes}{1.0}{Cross-store write throughput (per storage machine) and p99 latency
+for single values from 512~B to 64~KiB across five storage machines and 16 callers (coordinator
+cache off). TideHunter was measured only at 1~KiB and 64~KiB in the 30 November 2026 five-owner
+campaign (revision 188840a0, fleet bench-75fce0a4830d4a5e, five owners, 16 callers, one run per
+cell), so its line joins only those two points. The Native (RAM ack) row acknowledges at the
+owner page cache; the Synchronous (disk ack) row waits for the forced disk write. Kvrocks uses
+\texttt{write\_options.sync=no} in the Native row and \texttt{sync=yes} in the Synchronous row;
+Valkey uses OS-buffered logging and \texttt{appendfsync=always}, respectively. Their points are
+the earlier F2/F2b cells, unchanged.}{fig:xwrites}
+
+At small sizes, per-operation network and framing costs give Kvrocks an advantage in RAM-ack
+mode: at 1~KiB, TideHunter reached \textbf{19.0k writes/s per machine} versus \textbf{28.0k} for
+Kvrocks. As value sizes increase, TideHunter's minimal-relocation log architecture pulls ahead:
+at 64~KiB, TideHunter sustained \textbf{7.1k writes/s per machine} versus \textbf{6.1k} for
+Kvrocks.
+
+Under disk-ack writes, where TideHunter runs Synchronous (disk ack), TideHunter outperformed
+Kvrocks at 1~KiB and 64~KiB and reached 67\% to 86\% of RAM-backed Valkey over RDMA:
+\begin{itemize}
+\item At 1~KiB: \textbf{14.4k} writes/s per machine for TideHunter, \textbf{10.0k} for Kvrocks,
+  and \textbf{16.7k} for Valkey RDMA.
+\item At 64~KiB: \textbf{4.5k} for TideHunter, \textbf{3.6k} for Kvrocks, and \textbf{6.8k} for
+  Valkey RDMA.
+\end{itemize}
+TideHunter's Synchronous (disk ack) p99 write latency was \textbf{0.47~ms} at 1~KiB and
+\textbf{1.35~ms} at 64~KiB.
+
+\clearpage
+\subsection*{Reads across stores}
+Read measurements compare both TideHunter contracts, Native (RAM ack) and Synchronous (disk ack);
+Kvrocks and Valkey points are from their disk-ack write setup. Reads themselves do not sync to disk. Figure~\ref{fig:xreads} reports
+per-machine read throughput and median latency.
+
+\inlinefig{cross-reads}{1.0}{Cross-store read throughput (per storage machine) and median latency
+across five storage machines and 16 callers (coordinator cache off). TideHunter is shown for both
+contracts, Native (RAM ack; owner page-cache ack) and Synchronous (disk ack), at 1~KiB and 64~KiB
+from the 30 November 2026 five-owner campaign (revision 188840a0, fleet bench-75fce0a4830d4a5e,
+five owners, 16 callers, one run per cell), so each line joins only those two points. Kvrocks and
+Valkey points are the earlier F2/F2b cells from their disk-ack write setup, unchanged: Kvrocks
+uses RocksDB WAL with \texttt{sync=yes}; Valkey uses \texttt{appendfsync=always}.}{fig:xreads}
+
+At 1~KiB, TideHunter Native reached \textbf{31.8k reads/s per machine} (median \textbf{40~\us})
+and Synchronous \textbf{31.5k} (40~\us), versus Kvrocks's \textbf{29.4k} (92~\us), while
+in-memory Valkey RDMA led at \textbf{43.2k} (47~\us).
+
+At 64~KiB, TideHunter Native reached \textbf{22.8k reads/s per machine} (median \textbf{71~\us},
+p99 \textbf{126~\us}) and Synchronous \textbf{23.3k} (70~\us, p99 122~\us), ahead of both
+in-memory Valkey RDMA (\textbf{18.7k}) and Kvrocks (\textbf{12.1k}). Direct single-hop NVMe-oF/RDMA transfers avoid the
+per-byte CPU copy overhead that slows conventional user-space servers on large values.
+
+\section*{12. Single-vs-distributed comparison and earlier multi-store baseline}
+\subsection*{What is benchmarked}
+Table~\ref{tab:pair} states the single-vs-distributed contract; a pair is plotted only when both
+sides have the same profile, value size, 16 callers, cohort and repeat set.
+
+\begin{table}[H]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.0}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.17\linewidth}X@{}}
+\toprule
+Item & Setting \\
+\midrule
+Single & One \texttt{z4m-highmem-16} host; in-process client; one local SSD; native TideHunter,
+revision 57bcabf0, fleet bench-64c50a2044ae4b8c. \\
+Distributed & One coordinator plus five owner \texttt{z4m-highmem-16} machines; five SSDs over
+NVMe-oF/RDMA; revision 188840a0, fleet bench-75fce0a4830d4a5e, run bench-0963c110e1cd45d3. \\
+Callers & 16 total; 16 per machine single, 3.2 per storage machine distributed. \\
+Durability & Distributed Native = native \texttt{page\_cache}; distributed Synchronous = native
+\texttt{value\_wal\_group\_barrier}; coordinator cache off. \\
+Client shards & Native \texttt{client\_shards} = 1; native rates are lower bounds near the
+220--230k calls/s loop ceiling [INFERENCE; \texttt{ANALYSIS-2026-11-30.md}, line 134]. \\
+Runs & One run at 64~B, 256~B, 1~KiB and 64~KiB; three runs at 8~KiB (mean plotted, min--max
+whiskers); total calls/s (not per machine), raw-sample p50/p99, mean in-flight quoted with each
+rate. \\
+\bottomrule
+\end{tabularx}
+\caption{Single-vs-distributed benchmark contract for the 30 November 2026 pair.}
+\label{tab:pair}
+\end{table}
+
+\inlinefig{pair}{1.0}{Single-vs-distributed TideHunter for the 30 November 2026 pair: one host
+with an in-process client and one local SSD (native twin, revision 57bcabf0, fleet
+bench-64c50a2044ae4b8c) versus one coordinator and five owner machines with five SSDs over
+NVMe-oF/RDMA (revision 188840a0, fleet bench-75fce0a4830d4a5e, run bench-0963c110e1cd45d3). Both
+sides use 16 callers; 8~KiB values have three runs (mean, min--max whiskers), other sizes one run.
+Solid lines are RAM/page-cache acknowledgement; dashed lines are disk acknowledgement; each
+series has its own colour and marker. Rates are total calls/s, not per machine; p50 and p99 are
+raw-sample. Only matched cells are plotted. Read cells do not depend on the write durability
+contract, so the Native and Synchronous read series of one topology measure the same work and
+overlap; they act as a second sample of the same read workload. The windows are short (8,192 reads or 4,096 writes, 18--311~ms; reads
+36--72~ms), so rate varies with mean in-flight but not monotonically: the 1~KiB dip coincides
+with 7.00 in flight (159.0k calls/s versus 197.9k at 8.83 at 256~B), and the 8~KiB r0 run reaches
+182.9k at 9.33, below 256~B despite higher in-flight; p50 stays at 39.6--45.9~\us{}, while single
+reads run at 0.28--0.56 in flight of 16 (client-loop bound).}{fig:pair}
+
+The two sides use different revisions; a same-revision pair (revision 93796870) is being measured
+now and will replace this one.
+
+Reads: the single host was faster at every size, but its mean in-flight was only 0.28--0.54 of 16
+up to 8~KiB, so those rates are harness-ceiling lower bounds [INFERENCE]. At 8~KiB, single reached
+\textbf{221k calls/s} at 0.54 in flight against \textbf{181k} at 9.1 for distributed Native, and
+\textbf{221k} at 0.43 against \textbf{183k} at 9.0 for Synchronous. At 64~KiB, single reached
+\textbf{202k} at 2.9 in flight (page cache) and \textbf{185k} at 2.5 (group barrier), against
+\textbf{114k} at 8.6 and \textbf{116k} at 8.6 distributed.
+
+Writes: single page-cache writes reached \textbf{222k calls/s} at 0.71 in flight at 1~KiB against
+\textbf{95k} at 13.8 for distributed Native; that single rate is also a ceiling lower bound
+[INFERENCE]. Under Synchronous at 1~KiB, single reached \textbf{115k} at 12.5 against \textbf{72k}
+at 14.5 distributed. At 64~KiB, distributed reached \textbf{22.7k} at 14.7 against \textbf{13.2k}
+at 15.0 single, \textbf{1.72x} higher.
+
+Median and p99 read latency at 8~KiB were 2.4/3.7~\us{} for single page cache and 1.9/3.0~\us{} for
+single group barrier, against 45.5/86.6~\us{} and 44.8/84.8~\us{} distributed. At 64~KiB
+Synchronous writes, distributed p50/p99 were 598/1347~\us{} against 1117/1443~\us{} single.
+
+These rates vary with mean in-flight, not monotonically with size: the windows are short (8,192
+reads or 4,096 writes, 18--311~ms; reads 36--72~ms). At the 1~KiB distributed read dip, mean
+latency is unchanged: in-flight/rate gives about 44~\us{} at 256~B and at 1~KiB, while the rate
+falls because fewer calls are in flight (7.00 at Native and 6.90 at Synchronous, versus 8.83 at
+256~B). The dip appears in both tier cells (\textbf{159.0k} and \textbf{157.6k} calls/s), so it is
+reproducible inside this campaign; its root cause is not established. The 8~KiB r0 run reaches
+\textbf{182.9k} at 9.33, below 256~B despite higher in-flight; p50 stays at 39.6--45.9~\us{}. The
+single-host reads stay at 0.28--0.56 in flight of 16, so they show the client-loop limit.
+
+\subsection*{Earlier multi-store baseline}
+For broader context, Figure~\ref{fig:hist} compares four TideHunter durability series with
+Kvrocks, Garnet (in-memory with write logging), Valkey (RDMA and TCP), Cassandra (distributed
+wide-column store), TiKV (distributed Raft-backed key-value store), and FoundationDB (transactional
+distributed store) from 64~B to 64~KiB. The TideHunter series are local page cache (RAM ack) and group
+barrier (disk ack), and distributed Native (RAM ack; page-cache ack on the owners) and
+Synchronous (disk ack), all from the 30 November campaigns; the competing stores are from the earlier survey.
+Their durability as recorded: Kvrocks RocksDB WAL \texttt{sync=yes}; Valkey RDMA and TCP
+\texttt{appendfsync=always}; Garnet AOF commit-wait; Cassandra Quorum with \texttt{durable\_writes}
+but commitlog fsync not recorded; TiKV and FoundationDB server acknowledgement with device fsync
+not recorded. Because local
+TideHunter carried all 16 callers on a single machine while the networked stores spread them
+across five machines (3.2 callers per machine), the comparison motivated the single-vs-distributed
+experiment above.
+
+\inlinefig{historical-all-stores}{.93}{Broad comparison across four TideHunter durability series and
+seven competing stores from 64~B to 64~KiB (16 callers total; coordinator cache off). TideHunter
+series are from the 30 November 2026 campaigns: local native twin \texttt{page\_cache} (RAM ack;
+solid) and group barrier (disk ack; dashed), revision 57bcabf0, fleet bench-64c50a2044ae4b8c,
+one machine; distributed five-owner Native (RAM ack, page-cache ack on owners; solid) and
+Synchronous (disk ack; dashed), revision 188840a0, fleet bench-75fce0a4830d4a5e, five owners.
+All use 16 callers; 8~KiB is the mean of three runs, other sizes one run. The seven competing
+stores are single runs from the 7 November 2026 survey (revision 82c40918, five machines,
+16 callers, one run per cell). Their points have short windows (33--527~ms) and mean in-flight
+of 6.9--15.8 of 16, so their rate lines can follow in-flight and zigzag in the same way. Local
+TideHunter carried five times the per-machine caller load of the five-node networked stores.}{fig:hist}
+
+\clearpage
+\section*{13. Single-host versus distributed write path}
+
+This section answers the design question posed for this brief: what a single-host TideHunter
+write does on the acknowledgement path, and how the distributed engine differs today.
+
+\textbf{Single-host.} A write does three things on the caller thread, then returns
+(Figure~\ref{fig:paths}, top lane):
+\begin{enumerate}
+\item \textbf{Allocate} a WAL position with a compare-and-swap on one atomic word
+  (\texttt{wal/allocator.rs:32--62} at fi13, \texttt{wave3/fixes-integration13} @
+  \texttt{0ca3a5d8}, \texttt{scratch/Wave3/fi13}; the same file is cited throughout this
+  section). The loop loads the position with \texttt{Acquire}, computes the next position from
+  the layout, and CASes with \texttt{AcqRel}/\texttt{Acquire}; a failed CAS retries. Fragment
+  boundaries are handled by the layout: an allocation that starts a new fragment records a skip
+  marker in the previous fragment (\texttt{need\_skip\_marker}).
+\item \textbf{Copy} the entry into the memory-mapped WAL (page cache).
+\item \textbf{Insert} the key into the sharded large table under the cell's own lock
+  (\texttt{large\_table.rs:166}: \texttt{rows: ShardedMutex<Row>}) and \textbf{return}. The
+  write waits for no contiguous prefix, no fsync, and no other writer.
+\end{enumerate}
+Off the write path, a \textbf{WalTracker} thread computes the contiguous processed frontier
+from guard hand-offs (\texttt{wal/tracker.rs:34--48}), and a \textbf{syncer} thread fsyncs
+completed fragments (\texttt{wal/syncer.rs}). The native durability contract acknowledges at
+the page cache; the background syncer fsyncs at fragment-completion cadence
+(\texttt{docs/distributed/DURABILITY\_TIERS.md}, mirroring paper \S3.1/\S5).
+
+\textbf{Distributed (fi13).} The write crosses machines. The owner acknowledges at its page
+cache (native durability tier), and the coordinator-side acknowledgement waits for the
+batch's \emph{own} index insert and slot outcome, executed inside a single-writer publication
+pass under one lock: the actor and the inline fast path both run the one pass implementation
+under the publication lock (\texttt{publisher\_actor.rs} module doc, lines 1--21; lock at
+\texttt{publisher\_actor.rs:241}; native-visibility wait at \texttt{core.rs:789--814} and
+\texttt{write.rs:143}). The contract is:
+\begin{itemize}
+\item \textbf{Native durability}: page-cache ack on the owner; the crash-loss set is everything
+  above the owner synced frontier (\texttt{DURABILITY\_TIERS.md}).
+\item \textbf{Native visibility}: decided 2026-12-02
+  (\path{docs/research/PER-OWNER-VISIBILITY-DESIGN-2026-12-02.md}); the ack waits only for
+  the batch's own insert and outcome. The contiguous published prefix serves snapshots, held
+  checkpoints, drain, the durable cut, and recovery. \texttt{global\_prefix} remains an
+  explicit opt-in.
+\end{itemize}
+
+\textbf{The cost of the single-writer pass (measured, desktop).} The publication pass is the
+one distributed step that single-host writes do not have, and it is serialised:
+\begin{itemize}
+\item Receipt hand-off-to-pass wait grows 0.8\,$\to$\,40.9\,\us{} mean from c2 to c16
+  (64\,B native writes; \path{ParallelPublish-design.md} \S1;
+  \path{WriteGrouping-report.md} \S2, ld-2 windowed counters).
+\item 77--87\% of worker inline publication attempts find the lock held and fall back
+  (\path{ParallelPublish-design.md} \S1; \path{LOCK-INVENTORY-2026-12-01.md}
+  \S fi13-refresh, row 8).
+\item The actor thread is only $\approx$21\% busy ($\approx$3.7\,\us{} per frame); the cost is
+  the lock-hold turn cycle, not CPU saturation (same sources).
+\item An earlier lockprof capture (2026-12-02) measured hold 5.6\,\us, wait 10.7\,\us{} per
+  acquisition, 48.8\% contended, 10--11\% of put latency
+  (\path{LOCK-INVENTORY-2026-12-01.md} row 8).
+\end{itemize}
+Section~15 describes the design that removes this lock from the acknowledgement path.
+
+\clearpage
+\section*{14. Data structures and synchronization primitives}
+
+All code citations are at fi13 (\texttt{scratch/Wave3/fi13},
+\texttt{wave3/fixes-integration13} @ \texttt{0ca3a5d8}) unless marked \textbf{design} or
+\textbf{fi14} (\texttt{scratch/Wave3/fi14}, \texttt{wave3/fixes-integration14} @
+\texttt{0f1fe79d}; the parallel-publication structures of \S14.3, line numbers re-derived
+with \texttt{git grep} pinned to that commit). Lock
+classes follow the audit in \texttt{docs/research/LOCK-INVENTORY-2026-12-01.md}
+\S fi13-refresh: \textbf{(a)} reused from single-host code, \textbf{(b)} strictly justified,
+\textbf{(c)} removed or replaced in the target design. Listings are verbatim from the tree
+with comments condensed; the \S14.3 listing is tree code at fi14.
+
+\subsection*{14.1 Single-host TideHunter}
+
+\textbf{WAL allocator (class (a)).} Purpose: lock-free WAL space allocation. Layout: one
+\texttt{AtomicU64} position word padded onto its own cache line (56 bytes of padding), plus
+the immutable \texttt{WalLayout}. Writers: every writer thread (CAS). Readers:
+\texttt{position()} (\texttt{Acquire}). Primitive: CAS loop, \texttt{Acquire} load,
+\texttt{AcqRel}/\texttt{Acquire} CAS. Bounds: the layout maps positions to fragments; a
+cross-fragment allocation records a skip marker.
+
+\begin{lstlisting}
+loop {
+    let current_pos = self.position.load(Ordering::Acquire);
+    let allocated_pos = self.layout.next_position(current_pos, len_aligned);
+    let next_pos = allocated_pos + len_aligned;
+    match self.position.compare_exchange(current_pos, next_pos,
+            Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => return AllocationResult { allocated_position: allocated_pos,
+            previous_position: current_pos, len_aligned },
+        Err(_) => continue, // contention: retry
+    }
+}
+\end{lstlisting}
+
+\textbf{WAL guard and tracker (class (a)).} Purpose: report the contiguous
+\texttt{last\_processed} frontier so the asynchronous flusher and snapshots never race an
+index update. Layout: per allocation, an \texttt{Arc<Mutex<()>{>}} locked by
+\texttt{allocated()} and held in a \texttt{WalGuard} until the Db records the position in the
+in-memory index; the tracker thread keeps a \texttt{BTreeMap<u64, AllocationResult>} of
+out-of-order pending allocations plus a \texttt{highest\_seen} watermark. Writers/readers:
+writer threads send the allocation and drop the guard; the single \texttt{wal-tracker} thread
+blocks on the guard mutex, advances the contiguous frontier (\texttt{add\_processed}), and
+publishes into an \texttt{AtomicU64} (\texttt{SeqCst} store). Latches
+(\texttt{BTreeSet<(LastProcessed, u64)>}) cap the externally observed value;
+\texttt{wait\_processed} (\texttt{tracker.rs:349}) blocks until every position allocated
+before the call is indexed. Primitive: mutex hand-off plus an unbounded mpsc channel; the
+guard mutex is the only lock on the write path.
+
+\begin{lstlisting}
+pub fn allocated(&self, allocation_result: AllocationResult) -> WalGuardMaker {
+    let mutex = Arc::new(Mutex::new(()));
+    let guard = mutex.lock_arc(); // held until the Db indexes the position
+    let message = WalTrackerMessage::AllocationMessage {
+        mutex, result: allocation_result,
+    };
+    self.sender.as_ref().expect("WalTracker already dropped")
+        .send(message).ok();
+    WalGuardMaker { shared_guard: Rc::new(guard) }
+}
+// tracker thread run loop (tracker.rs:371-377): blocks until every
+// WalGuard for this allocation is dropped, then advances:
+let _ = mutex.lock();
+let advanced = self.state.add_processed(result, ...);
+\end{lstlisting}
+
+\textbf{Large table (class (a)).} Keys are partitioned into cells;
+\texttt{rows: ShardedMutex<Row<P>{>}} (\texttt{large\_table.rs:166}) gives each cell its own
+mutex. The writing thread inserts under the cell lock and returns; there is no global index
+lock.
+
+\textbf{Syncer.} A background thread (\texttt{wal/syncer.rs}) receives
+\texttt{SyncRequest\{map, end\_position\}} over an mpsc channel and fsyncs completed
+fragments. It is off the write path; the native ack does not wait for it.
+
+\subsection*{14.2 Distributed TideHunter today (fi13)}
+
+\textbf{Sequencer slot state (class (a)-equivalent).} Purpose: order every batch and carry
+its lifecycle without a lock on the hot path. Layout: one \texttt{AtomicU64} per slot packs,
+in the low bits, the resolution (\texttt{Allocated=1, Ready=2, Durable=3, Published=4,
+Aborted=5, Unknown=6}; mask 7), the \texttt{RELEASED} bit (8), and the \texttt{FINALIZED}
+bit (16); the generation (sequence) occupies the bits above \texttt{SHIFT=5}
+(\texttt{sequencer.rs:10--13,57--64}). Writers: the admitting caller (Allocated$\to$Ready),
+the receipt validator (Ready$\to$Durable), the publishing thread (Durable$\to$Published), the
+fail-stop path (Aborted/Unknown), the caller (\texttt{fetch\_or(RELEASED, SeqCst)}), and the
+resolver (\texttt{fetch\_or(FINALIZED, SeqCst)}, \texttt{sequencer.rs:239}). Readers: every
+waiter (\texttt{Acquire} load in \texttt{resolved()}). Primitive: bounded CAS, three attempts,
+\texttt{SeqCst} (\texttt{transition()}, \texttt{sequencer.rs:191--222}); slot-credit reclaim
+is a \texttt{SeqCst} Dekker pair between caller RELEASED and resolver FINALIZED
+(\texttt{sequencer.rs:235--255}). This is the same CAS shape as the single-host allocator,
+which is why the audit classes it (a)-equivalent. Figure~\ref{fig:slotstate} shows the state
+machine.
+
+\begin{lstlisting}
+pub(super) fn transition(&self, sequence: u64, expected: Resolution,
+        resolution: Resolution) -> Result<(), LocalDbError> {
+    let slot = self.slot(sequence);
+    for _ in 0..3 { // bounded; SeqCst Dekker with the caller release
+        let state = slot.state.load(Ordering::SeqCst);
+        if state >> SHIFT != sequence || state & RESOLUTION != expected as u64 {
+            return Err(LocalDbError::new("unexpected write slot resolution"));
+        }
+        if slot.state.compare_exchange(state,
+                (state & !RESOLUTION) | resolution as u64,
+                Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(LocalDbError::new("write slot resolution changed repeatedly"))
+}
+\end{lstlisting}
+
+\textbf{Slot payload and outcome (class (b)).} \texttt{Slot.data:
+ProbedMutex<SlotData>} carries the batch payload, predecessors, keys, receipt, and the
+caller-visible outcome (installed exactly once; T8 shape invariant); \texttt{slot.done:
+Condvar} parks the caller. Measured: 10 acquisitions per put, 8.9\% contended,
+3.4\,\us{} per put (2\% of latency) (\texttt{LOCK-INVENTORY} row 3). Justification:
+multi-field hand-off plus a lost-wake guard, already sharded per slot.
+
+\textbf{Frontier (class (b)).} Purpose: owner-side durability frontiers. Layout: one
+\texttt{parking\_lot::Mutex<State>} per owner WAL; the appended and synced frontiers are
+published as \texttt{Release} atomics read with \texttt{Acquire}; the out-of-order completion
+buffer is a preallocated \texttt{VecDeque} of at most \texttt{max\_pending} (default 4096)
+entries of 24 bytes; the full-queue policy is \emph{wait}
+(\texttt{durability/frontier.rs:16--37,95}). Writers: completing writers (appended) and the
+single syncer (synced). Readers: lock-free. A failed fsync is sticky. Justification: no
+lock-free equivalent exists for the out-of-order buffer; the lock is sharded per owner.
+
+\textbf{Publication lock and PublisherState (class (c) in the target design).}
+\texttt{state: Mutex<PublisherState>} (\texttt{publisher\_actor.rs:241}) is the single-writer
+publication state machine: the actor and the inline fast path run the one pass implementation
+under this lock (module doc lines 1--21). It is the measured bottleneck of Section~13 and the
+one lock the ParallelPublish design removes from the acknowledgement path; the default mode
+keeps it.
+
+\textbf{PublishedFloor (class (b)).} The published watermark with 16 shard gates and a
+\texttt{Release} store, in \path{tidehunter-sync-core}; lock-free fast path; parking only in
+the opt-in \texttt{global\_prefix} mode (\path{write_core/floor.rs:1--8}). One advancer:
+the tracker under the design.
+
+\textbf{Receipt inboxes and control channel (inboxes class (c); control class (b)).} Bounds:
+\texttt{RECEIPT\_INBOX = APPEND\_COMMAND\_WINDOW + 1 = 32} messages per owner
+(\texttt{publisher\_actor.rs:87}), \texttt{RECEIPT\_BURST = 8} messages per pass
+(\texttt{:91}), \texttt{CONTROL\_CAPACITY = 64} (\texttt{:78}), actor spin budget
+\texttt{20\,\us{}} before blocking (\texttt{:101}). Permits are reserved before the seal, so a
+reserved hand-off is never refused. The inboxes exist only to serialise under the publication
+lock and are removed in parallel mode (the harvester consumes its own frame); the control
+channel stays (actor with a bounded channel).
+
+\begin{lstlisting}
+const CONTROL_CAPACITY: usize = 64;
+const RECEIPT_INBOX: usize =
+    crate::distributed::tcp::APPEND_COMMAND_WINDOW + 1; // = 32
+const RECEIPT_BURST: usize = 8;
+const PUBLICATION_ACTOR_SPIN_BUDGET: Duration = Duration::from_micros(20);
+\end{lstlisting}
+
+\textbf{OwnerQueue ready/wake (class (b)).} A Dekker pair: the producer orders the payload
+under the batch mutex, then a \texttt{SeqCst} READY store, then loads \texttt{parked}; the
+worker stores \texttt{parked=true} (\texttt{SeqCst}), then reloads the head state
+(\texttt{SeqCst}); at least one side observes the other, so a wake cannot be lost
+(\texttt{owner\_queue.rs:132--161,240--243}).
+
+\begin{lstlisting}
+// producer half (ready): the batch mutex orders the payload; then:
+entry.state.store((owner_sequence << 2) | READY, Ordering::SeqCst);
+self.take_wake()
+// take_wake pairs with the worker's parked store + head reload:
+fn take_wake(&self) -> bool {
+    self.parked.load(Ordering::SeqCst)
+        && self.parked.swap(false, Ordering::SeqCst)
+}
+// worker half (park): SeqCst parked store, then head state reload
+self.parked.store(true, Ordering::SeqCst);
+let state = self.entry(head).state.load(Ordering::SeqCst);
+\end{lstlisting}
+
+\textbf{Leased write window and lease cursor (class (b)).}
+\texttt{APPEND\_COMMAND\_WINDOW = SESSION\_REQUESTS - 1 = 31} in-flight frames per owner
+(\texttt{tcp.rs:157}; \texttt{reactor.rs:54}: \texttt{SESSION\_REQUESTS = 32});
+\texttt{LEASED\_SLOT\_COUNT = APPEND\_COMMAND\_WINDOW}
+(\texttt{live\_client.rs:471}). The lease cursor CAS is the single-sealer authority: a
+reservation that does not match the cursor fail-stops with ``leased reservation moved under a
+single sealer'' (\texttt{live\_client.rs:4927--4935}).
+
+\textbf{Dependency gate (class (b)).} \texttt{DependencyRegistry} shards
+(\texttt{dependencies.rs:6}) gate each batch on its per-key predecessors, preserving same-key
+order exactly as \texttt{PER-OWNER-VISIBILITY} \S3.3; leaf lock, ascending order documented.
+
+\textbf{Leased copy lanes (class (b)).} The per-owner ordering thread
+(\texttt{value-wal-tcp}) owns every frame decision; only member byte copies leave it, through
+bounded channels whose hand-over is the happens-before edge; no lock guards a copy
+(\texttt{leased\_lanes.rs:1--12}). Lanes are inactive below \texttt{LANE\_MIN\_BYTES =
+16\,KiB} (\texttt{:64}), so 64\,B frames never use them.
+
+\subsection*{14.3 Parallel publication (implemented at fi14 @ \texttt{0f1fe79d})}
+
+Status: implemented; the benchmark A/B ship rule holds (Section~16.11), but the flag-on
+unit suites show an open stall defect in the batched-wake design (Section~16.12; triage
+tallies pending as of 8 December 2026). Branch \path{wave3/78-parallel-publish}
+(\texttt{931c6c5d} tracker + \texttt{e207fc590e} batched wakes), cherry-picked into fi14 as
+\texttt{5f1192d5} + \texttt{0f1fe79d}; PR \#262. Config knob
+\texttt{parallel\_publication} (\texttt{remote\_db.rs:461}), default off, fixed at open.
+The structures below replace the publication lock on the acknowledgement path; each is
+marked implemented with its fi14 citation (design: \path{ParallelPublish-design.md}):
+
+\begin{itemize}
+\item \textbf{\texttt{Resolution::Inserting} and the claim CAS --- implemented (fi14).}
+  The resolution \texttt{Inserting = 7} is declared at \texttt{sequencer.rs:25--30};
+  \texttt{Sequencer::claim} is a bounded three-attempt \texttt{SeqCst} CAS
+  \texttt{Durable $\to$ Inserting} that first checks the generation tag
+  (\texttt{state $\gg$ SHIFT $\neq$ sequence} $\Rightarrow$ the loser does nothing), so
+  each sequence publishes exactly once (\texttt{sequencer.rs:251--286}); the
+  \texttt{Inserting $\to$ Published} Release CAS lands after the sharded row insert
+  (\texttt{publisher\_actor.rs:956--958}). The harvester writes the pending extent under
+  the slot guard before the Release CAS (\texttt{SlotData::pending},
+  \texttt{sequencer.rs:52--60}) and takes the per-slot dependent mailbox
+  (\texttt{SlotData::dependents}, \texttt{sequencer.rs:44--51}) under the same guard hold
+  (design \S2 steps 4--6).
+\item \textbf{Tracker cursor scan and batched backlog wake --- implemented (fi14).}
+  \texttt{advance\_cursor} (\texttt{publisher\_actor.rs:2861--2913}) is the capacity-bounded
+  scan over \texttt{Published}/\texttt{Aborted}; in parallel mode it is the only caller of
+  \texttt{complete\_resolve}, and \texttt{tracker\_pass}
+  (\texttt{publisher\_actor.rs:2915}) wraps it in the three-pass loop (crossing, range
+  release/re-arm via \texttt{publish\_sequence} at the barrier, \texttt{drain\_work}); the
+  abort path is \texttt{abort\_allocation\_parallel}
+  (\texttt{publisher\_actor.rs:2791}). Wakes are batched: \texttt{cursor\_backlog} counts
+  published generations the cursor has not crossed and fires only at
+  \texttt{cursor\_wake\_k} = \texttt{max\_pending\_batches/4} (32 at capacity 128;
+  \texttt{publisher\_actor.rs:344--346,604}), decremented at each Published crossing
+  (\texttt{publisher\_actor.rs:2887}); the harvester entry point is \texttt{publish\_one}
+  (\texttt{publisher\_actor.rs:700--728}; \texttt{publish\_sequence} at
+  \texttt{publisher\_actor.rs:853}).
+\item \textbf{ArcSwap retained-epoch snapshot --- implemented (fi14).}
+  \texttt{epochs: ArcSwap<FencingSnapshot>} (\texttt{publisher\_actor.rs:299}) carries
+  \texttt{retained\_epochs} (\texttt{publisher\_actor.rs:144--145}); harvesters admit against
+  the snapshot lock-free (\texttt{publisher\_actor.rs:921}) and the tracker swaps it on the
+  cold \texttt{TrimCommit} control message (\texttt{publisher\_actor.rs:1781--1789}); stale
+  only between cold changes (design \S2 step 3; \texttt{arc-swap 1.7.1} is already a direct
+  dependency, \texttt{LOCK-FREE-SURVEY-2026-12-02.md}).
+\item \textbf{Per-owner recheck mailboxes --- not implemented as designed.} The DropCells
+  deferred set stays a barrier check inside \texttt{publish\_sequence} (defer while
+  \texttt{sequence > range}; the tracker re-arms the range gate in its pass loop,
+  \texttt{publisher\_actor.rs:861,2911}); the bounded per-owner recheck mailboxes of design
+  \S2 are not in the fi14 tree. The per-slot dependent mailbox above carries the mailbox-depth
+  evidence (\texttt{publisher\_actor.rs:1060--1063}).
+\item \textbf{Retry-window short lock --- implemented (fi14).} The window moves out of
+  \texttt{PublisherState.recent} at open behind its own short lock --- the field
+  \texttt{recent: Option<Mutex<ReceiptWindow>{>}} at
+  \texttt{publisher\_actor.rs:291--295,616--625}: the harvester pushes, the tracker
+  evicts in sequence order, without the publication lock (design \S5 item 8;
+  \texttt{LOCK-INVENTORY} row 13).
+\item \textbf{Harvester in-flight counter --- implemented (fi14).}
+  \texttt{harvesters\_in\_flight: AtomicUsize} (\texttt{publisher\_actor.rs:335}) with the
+  RAII \texttt{HarvestGuard} (\texttt{publisher\_actor.rs:510--520}): Relaxed increment at
+  \texttt{publish\_one} entry (\texttt{publisher\_actor.rs:727--728}), Release decrement on
+  every exit path, and the bounded quiescence wait in \texttt{drain\_and\_stop}
+  (\texttt{publisher\_actor.rs:2060--2085}).
+\end{itemize}
+
+\begin{lstlisting}
+// fi14 write_core/sequencer.rs:262--286 (comments condensed).
+// The harvesting thread claims its own sequence, then publishes it:
+pub(super) fn claim(&self, sequence: u64) -> Result<bool, LocalDbError> {
+    let slot = self.slot(sequence);
+    for _ in 0..3 { // bounded; SeqCst like transition()
+        let state = slot.state.load(Ordering::SeqCst);
+        if state >> SHIFT != sequence // generation check: the loser does nothing
+            || state & RESOLUTION != Resolution::Durable as u64 {
+            return Ok(false);
+        }
+        if slot.state.compare_exchange(state,
+                (state & !RESOLUTION) | Resolution::Inserting as u64,
+                Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return Ok(true);
+        }
+    }
+    Err(LocalDbError::new("write slot claim changed repeatedly"))
+}
+\end{lstlisting}
+
+Lock order as implemented (\texttt{publish\_one} doc, \texttt{publisher\_actor.rs:713--716}):
+the caller may hold its \texttt{Client} mutex and the sealer token; publication takes only
+leaf locks --- the sequencer slot guard, the dependency shards, the retry-window short lock
+and the row shards --- and never the publication lock or the owner \texttt{Client}
+(\texttt{LOCK-INVENTORY} \S fi13-refresh).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  on/.style={draw,rounded corners=1pt,align=center,inner sep=2.5pt,minimum height=7mm,text width=25mm},
+  off/.style={on,dashed},
+  hot/.style={on,draw=red!70!black,fill=red!8},
+  ar/.style={-{Stealth[length=1.8mm]},thick},
+  lbl/.style={font=\bfseries\scriptsize,align=left,text width=17mm}]
+\node[lbl] at (0,0) {Single-host};
+\node[on] (a1) at (3.1,0) {CAS WAL\\position};
+\node[on] (a2) at (6.2,0) {copy into\\mmap WAL};
+\node[on] (a3) at (9.3,0) {insert in sharded\\large table};
+\node[on] (a4) at (12.4,0) {return};
+\node[off] (a5) at (6.2,-1.7) {WalTracker:\\contiguous\\processed frontier};
+\node[off] (a6) at (9.3,-1.7) {syncer:\\fsync fragments};
+\draw[ar] (a1)--(a2); \draw[ar] (a2)--(a3); \draw[ar] (a3)--(a4);
+\draw[ar,dashed] (a3)--(a5); \draw[ar,dashed] (a5)--(a6);
+\node[lbl] at (0,-3.9) {Distributed today};
+\node[on] (b1) at (3.1,-3.9) {sequencer slot\\CAS};
+\node[on] (b2) at (6.2,-3.9) {owner queue\\(Dekker wake)};
+\node[on] (b3) at (9.3,-3.9) {sealer worker:\\NVMe-oF write};
+\node[on] (b4) at (12.4,-3.9) {owner page-cache\\ack};
+\node[hot] (b5) at (3.1,-5.6) {publication pass\\under one lock};
+\node[on] (b6) at (6.2,-5.6) {insert + outcome\\+ wake caller};
+\node[off] (b7) at (9.3,-5.6) {actor: prefix,\\floor, durable cut};
+\draw[ar] (b1)--(b2); \draw[ar] (b2)--(b3); \draw[ar] (b3)--(b4);
+\draw[ar] (b4.south) -- (12.4,-6.7) -- (3.1,-6.7) -- (b5.south);
+\draw[ar] (b5)--(b6); \draw[ar,dashed] (b5)--(b7);
+\node[lbl] at (0,-7.8) {Parallel (fi14)};
+\node[on] (c1) at (3.1,-7.8) {harvester claims\\slot (CAS)};
+\node[on] (c2) at (6.2,-7.8) {sharded row\\insert};
+\node[on] (c3) at (9.3,-7.8) {install outcome\\+ wake caller};
+\node[off] (c4) at (6.2,-9.5) {tracker scans slot\\states: floor, cut};
+\draw[ar] (c1)--(c2); \draw[ar] (c2)--(c3); \draw[ar,dashed] (c2)--(c4);
+\end{tikzpicture}
+\caption{Single-host versus distributed write paths. Top: the single-host caller thread
+allocates, copies, inserts under a cell lock, and returns; the tracker and syncer run off the
+write path. Middle: the distributed acknowledgement chain today; the red box is the
+single-writer publication pass under one lock (the measured bottleneck, Section~13). Bottom:
+the parallel-publication path, implemented at fi14 (\S14.3) --- the harvester claims its own
+slot and publishes it; the global state machine moves to an off-path tracker. Dashed arrows
+are off-path work.}
+\label{fig:paths}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  st/.style={draw,circle,minimum size=11mm,align=center,inner sep=1pt},
+  stp/.style={st,dashed},
+  ar/.style={-{Stealth[length=1.8mm]},thick},
+  note/.style={font=\scriptsize\itshape,align=center,text width=52mm}]
+\node[st] (al) at (0,0) {Alloc\\1};
+\node[st] (rd) at (2.7,0) {Ready\\2};
+\node[st] (du) at (5.4,0) {Durable\\3};
+\node[st] (pb) at (10.8,0) {Published\\4};
+\node[stp] (ins) at (8.1,-1.6) {Inserting\\(fi14)};
+\node[st] (ab) at (0,-2.4) {Aborted\\5};
+\node[st] (uk) at (5.4,-2.4) {Unknown\\6};
+\draw[ar] (al)--(rd) node[midway,above]{admit};
+\draw[ar] (rd)--(du) node[midway,above]{receipt};
+\draw[ar] (du)--(pb) node[midway,above]{pass under lock};
+\draw[ar,dashed] (du)--(ins); \draw[ar,dashed] (ins)--(pb);
+\draw[ar] (al.south) -- (ab.north);
+\draw[ar] (rd.south) -- (uk.north west); \draw[ar] (du.south) -- (uk.north);
+\node[note,align=left] at (5.4,2.1) {bits: \texttt{RELEASED} (8, caller, \texttt{fetch\_or}~\mbox{SeqCst}),\\
+\texttt{FINALIZED} (16, resolver, \texttt{fetch\_or}~\mbox{SeqCst});\\
+slot credit reclaims when both are set (Dekker, \texttt{sequencer.rs:235--255}).\\
+generation = \texttt{state $\gg$ 5}; resolution mask 7 (\texttt{sequencer.rs:10--13}).};
+\end{tikzpicture}
+\caption{Sequencer slot state machine (fi13 \texttt{write\_core/sequencer.rs}; the
+\texttt{Inserting} resolution added at fi14, \texttt{sequencer.rs:30,251--286}). Solid:
+today's transitions under the bounded \texttt{SeqCst} CAS (\texttt{transition()},
+\texttt{sequencer.rs:191--222}). Dashed: the \texttt{Inserting} resolution of parallel
+publication, implemented at fi14 (claim CAS \texttt{sequencer.rs:262--286}; Release CAS
+\texttt{publisher\_actor.rs:956--958}). Aborted: an explicit abort of an allocated slot with
+no write effects (\texttt{publisher\_actor.rs:1845--1854}). Unknown: the fail-stop sweep
+transitions any Allocated, Ready or Durable slot (\texttt{core.rs:891--915}); the figure shows
+the Ready and Durable edges. Under the design, a harvester that dies mid-insert installs
+Unknown via \texttt{ensure\_healthy} (design \S2).}
+\label{fig:slotstate}
+\end{figure}
+\clearpage
+\section*{15. Removing the publication lock: design and status}
+
+\textbf{Part A --- parallel publication (approved design).} The thread that harvests a frame
+publishes its own batches: validate receipts, gate on predecessors (\texttt{Acquire} loads of
+\texttt{slot.state}), admit against an \texttt{ArcSwap} fencing snapshot, claim the slot with
+a bounded CAS (\texttt{Durable $\to$ Inserting $\to$ Published}), insert into the sharded row
+shards, install the outcome, and wake the caller. The global state machine becomes an off-path
+tracker fed by the lock-free per-sequence slot states --- the WalTracker shape applied to
+publication (design \S2; \texttt{kvstore-concurrency} design order 1/3: share nothing;
+lock-free word at a proven hot spot).
+
+\textbf{Lock classes kept or removed} (\texttt{LOCK-INVENTORY-2026-12-01.md} \S
+fi13-refresh, 24-row audit). \textbf{(a)} kept, reused from single-host code: row shards
+(\texttt{large\_table.rs:166}), allocator CAS, table cut, slot-state CAS shape. \textbf{(b)}
+kept, justified: \texttt{Slot.data} + \texttt{slot.done} (multi-field hand-off, sharded per
+slot), \texttt{PublishedFloor} 16 shard gates, dependency shards, actor channels (control mpsc
+64, worker queue, lane jobs/ready, durable-cut inbox), \texttt{Admission.budget} (0.2\%
+of latency measured), per-owner \texttt{Frontier}/\texttt{Client}/leased window 31,
+\texttt{RangeGate} (cold), \texttt{InFlight} shards. \textbf{(c)} removed or replaced: the
+publication lock (\texttt{publisher\_actor.rs:241}, the measured bottleneck), the receipt
+inboxes (the harvester consumes its own frame), the retry window's shared placement (own short
+lock), \texttt{OwnerQueue.order} (single-writer atomic, same semantics), the
+\texttt{PublicationBudget} permit (unmetered in parallel mode).
+
+\textbf{Invariants and guarantees.} The design maps thirteen invariants kept-or-replaced
+(design \S3). Guarantees that do not change (design \S9): durability tiers and crash-loss
+sets; the native ack condition (own batch's insert + slot outcome); \texttt{global\_prefix}
+opt-in semantics; same-key version order; batch atomicity; snapshot, checkpoint, drain,
+durable-cut and recovery prefixes; fail-stop; read-your-writes; publication writes no disk
+bytes; recovery; all formats and defaults. Only internal timing changes: the global state
+machine advances on the tracker's cadence --- still single-writer, prefix-over-resolved,
+monotonic.
+
+\textbf{Expected effect [INFERENCE] --- measured 8 December 2026.} Design estimates: c4
+$\approx$1.2--1.6$\times$, c8 $\approx$1.5--2.5$\times$, c16 $\approx$2--4$\times$ writes/s;
+p50 drops by the lock-wait share (design \S7). Measured (confirmation A/B vs the budget-0
+default, Section~16.11): c4 1.065$\times$, c16 1.218$\times$ throughput, c16 p50 ratio
+0.744; the first A/B reached 1.297$\times$ at c16 vs stock. The measured gains are below the
+design estimates.
+
+\textbf{Part B --- several sealers per owner: research only.} Decision: design only; implement
+only if measurements show the single sealer is the bottleneck (design \S6). Evidence so far:
+one sealer cannot effectively use several NVMe-oF queues --- one thread lands on one
+CPU-mapped hardware queue, and blk-mq maps a submission to the submitting CPU's context
+(\texttt{LOCK-FREE-SURVEY-2026-12-02.md} \S3.1); copy lanes are inactive at 64\,B
+(\texttt{LANE\_MIN\_BYTES} 16\,KiB). The measurement gate is a sealer-busy profile before any
+implementation.
+
+\textbf{Slot-reuse race and its lock-free fix.} Advisory blocker: a released caller could
+retire a slot while a publisher still touched it. Resolution (Option 1, no new mutexes): the
+harvester's last slot touch is the dependents take under the guard hold that covered the
+Release CAS; \texttt{complete\_resolve} --- which sets FINALIZED and retires the slot --- is
+called ONLY by the tracker's \texttt{advance\_cursor} after it takes \texttt{pending} and
+\texttt{last\_mutation} at each crossing
+(\texttt{publisher\_actor.rs:2840--2913}). FINALIZED gates slot reuse behind the cursor, so
+a reused slot can never be touched by a stale publisher; credits are never stranded because
+the \texttt{complete\_resolve} that sets FINALIZED is the call that retires and returns the
+credit. The claim CAS is generation-checked
+(\texttt{sequencer.rs:262--286}). Option 2 (cursor-gated \texttt{advance()}) was rejected:
+it strands credits and needs an unpinned recovery cursor value
+(\path{ParallelTracker-report.md}).
+
+\textbf{Status (8 December 2026).} Implemented; the benchmark ship rule holds, the flag-on
+unit suites do not. Both A/B sessions are complete (Section~16.11): the first A/B failed
+the c1 ship rule on coordinator CPU ($+$47\%); the batched-wake fix
+(\texttt{e207fc590e}) flipped c1 CPU to $-$4.8\% and the confirmation A/B holds the ship
+rule. The flag-on unit suites, however, show 107 \path{distributed::remote_db} and 8
+\path{copy_durable} stalls attributed by their report to a lost tracker wake in the
+batched-wake commit (Section~16.12; triage tallies pending). Pushed
+\path{wave3/78-parallel-publish} (\texttt{931c6c5d} + \texttt{e207fc590e}) and opened
+non-draft PR \#262 against \path{wave3/77-write-grouping}. Main's decision (2026-12-08):
+the publication lock comes off the ack path; fi14 carries both commits
+(\texttt{5f1192d5} + \texttt{0f1fe79d}); the config knob \path{parallel_publication} is
+default off (\texttt{remote\_db.rs:461}), fixed at open, independent of tier and visibility
+(design \S5 item 9); the fi14 gate runs with it on, its results pending (Section~18). The
+flag-on unit-suite defect (Section~16.12) is open as of this writing. InlineSubmit's
+caller-run turn reaches publication through the unchanged \texttt{on\_durable} entry, so
+\texttt{publish\_one} covers it --- but InlineSubmit itself did not ship (Section~16.10);
+the sealer token stays first in the lock order (design \S8). Figure~\ref{fig:paths},
+bottom lane, contrasts the implemented path with today's default mode.
+
+\clearpage
+\section*{16. Measurements since v4 (desktop, 7--8 December 2026)}
+
+\begin{center}\fbox{\begin{minipage}{.95\linewidth}\small
+\textbf{Host and method.} All numbers in this section are LOCAL-DESKTOP: CachyOS, kernel 6.18,
+loopback NVMe-oF over TCP, ext4 on a loop device on btrfs (\texttt{vm.dirty\_bytes=256\,MiB},
+loop \texttt{dio=0}, QLC backing). They are host-specific: every campaign records OS, kernel,
+\texttt{vm.dirty\_*}, and the storage stack, and arms compare only within one host
+configuration (overnight report, 2026-12-07). The desktop OS will change before the GCP run;
+these numbers will not be comparable across that change. Five storage owners, one coordinator,
+coordinator value cache off, native tier (page-cache ack) unless stated. Sources:
+\texttt{morning-report.md}, \texttt{NvmetReadErr-report.md}, \texttt{ReadTail-report.md},
+\texttt{C1WritePath-design.md}, \texttt{AdoptStall-report.md},
+\texttt{DurableProgressStall-report.md}, \texttt{status-OwnerPopulate.md},
+\texttt{WriteGrouping-report.md}, \texttt{InlineSubmit-report.md},
+\texttt{handoff-ReadTail.md}, \texttt{ParallelTracker-report.md},
+\texttt{WriteGrouping-report-final.md}, \texttt{InlineSubmit-report-final.md},
+\texttt{PrefaultFix-report.md}, \texttt{fi14b-latest.log}, \texttt{rep-corrupt.log}, and the
+desktop gate directories
+\texttt{scratch/Wave3/gate/desktop-2026-12-07-postreboot/} (\texttt{transport3},
+\texttt{ladder/ld-1,ld-2}, \texttt{regpoll}, \texttt{regpoll2}, \texttt{wg-ab},
+\texttt{ladder-native-native}); copies of the cited reports are in \texttt{data/v5-sources/}.
+\end{minipage}}\end{center}
+
+\subsection*{16.1 NVMe-oF read failures: kernel bug and bounded retry (PR \#255)}
+
+The desktop kernel's nvmet file backend has a defect: a buffered \texttt{IOCB\_NOWAIT} read
+of a partly cached range returns a short positive count, which the target maps to
+\texttt{NVME\_SC\_INTERNAL} (sc 0x6) with DNR, so the host does not retry and the reader sees
+EIO (user-space repro: \texttt{preadv2(8192, RWF\_NOWAIT)} returns 4096; upstream master still
+has it). The engine fix re-reads a range that failed with EIO one 4\,KiB page per command,
+which cannot complete partial. Result: Sui catch-up A/B 8/8 runs pass, up to 49 retries per
+run, 0 exhausted (PR \#255). This unblocked the Sui and read campaigns that the failures had
+killed.
+
+\subsection*{16.2 Polled transport}
+
+A poll queue plus polled writes (native tier only) moved the c1 read from 19.5 to
+16.4\,\us{} (page-cache floor 15.4\,\us{}), the c16 read from 113K to 162K calls/s with p99
+from 740 to 243\,\us{}, the c1 write from 39.7 to 35.2\,\us{}, and the c16 write from 145 to
+136\,\us{} (lab baseline \texttt{TH\_LAB\_POLL=1}; gate \texttt{transport3}).
+
+\subsection*{16.3 Concurrency ladder (fi8, polled, 2 repeats)}
+
+\begin{table}[H]
+\centering\scriptsize
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{3}{c}{Writes, 64\,B native} & \multicolumn{3}{c}{Reads, 1\,KiB} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Callers & calls/s & p50 \us & p99 \us & calls/s & p50 \us & p99 \us \\
+\midrule
+1  & 20.9K & 38.4 & 60.9   & 39.3K & 16.4 & 24.8 \\
+2  & 33.5K & 40.1 & 81     & 72.4K & 18.0 & 36 \\
+4  & 51.8K & 50   & 197--222 & 117K & 22.5 & 61 \\
+8  & 76.7K & 75.3 & 206--213 & 150K & 33.1 & 122 \\
+16 & 70--77K & 136.5 & 319--376 & 170K & 52.7 & 275 \\
+\bottomrule
+\end{tabular}
+\caption{Concurrency ladder (overnight report 2026-12-07; raw gate
+\texttt{ladder/ld-1,ld-2}). Knee at c4--c8: writes reach $\approx$76K by c8 and stay flat to
+c16; reads keep growing to 170K at c16. Read cells c8 (ld-1) and c16 (ld-2) failed
+post-workload qualification on fi8 (that arm had no \#255 read retry); their rates are
+provisional.}
+\end{table}
+
+The read p99 growth with concurrency (24.8$\to$275\,\us{} from c1 to c16, while p50 grows
+16.4$\to$52.7\,\us) is queueing, not service time: the gate's own qualification rule classes
+a point as waiting/saturated when p50 leaves the c1 band, and the ReadTail code audit ranks
+the queueing layers (shared blk-mq queues on the one kernel controller per owner, target nvmet
+worker slots, device and target page cache; \texttt{ReadTail-report.md} \S1.4). A disk-read
+fraction below 0.01\% at c16 was asserted in session context but is \textbf{pending}: no
+cited artifact contains a disk-read count. The owner residency captures show the WAL files
+largely page-cache resident, which is consistent but does not quantify device reads.
+
+\subsection*{16.4 One-caller write breakdown; rejected pre-park spin}
+
+At 1 caller a 64\,B native write costs 39\,\us: wire 16.3\,\us{} plus $\approx$23\,\us{}
+software (hand-off 2.9, submit 3.4, publication 3.6+3.1, front 3.1) (overnight report; stage
+map in \texttt{C1WritePath-design.md}: engine-internal p50 39.1\,\us, wire
+submit-to-complete 16.27\,\us{} against the 18.8\,\us{} NVMe-oF 4\,KiB QD1 floor). The
+proposed 10\,\us{} owner-worker pre-park spin was \textbf{rejected} by measurement: c1--64
+ABBA $\times$2, n=4 per arm, no overlap: p50 38.44$\to$40.19\,\us, p99 60.9$\to$64.1\,\us,
+calls/s $-$5.7\%, coordinator CPU $+$26\%; the spin catches only 12.7\% of commands at
+$\approx$50\,\us{} inter-arrival. Branch \texttt{wave3/74} was not opened as a PR.
+
+\subsection*{16.5 Owner stalls: diagnosis and fixes (PRs \#259, \#260)}
+
+A DurableProgress nudge held the owner control worker for 113.7\,s inside its inline adoption
+scan while the lab disk stalled (\texttt{jbd2/loop0} blocked 122\,s); every subsequent
+\texttt{status} then paid the 20\,s flush-barrier timeout as an exclusive control, and queue
+waits grew 79.8$\to$133.4\,s (\texttt{AdoptStall-report.md};
+\texttt{DurableProgressStall-report.md}: healthy barriers 0.43--1.68\,s vs.\ 23--79\,s under
+stall, a 14--79$\times$ amplification). Fixes: \#259 runs the nudge barrier on the syncer and
+releases the control slot while it waits (pin release takes no owner-wide flush, per the
+overnight report); \#260 keeps adoption scans and flush barriers off the control worker.
+Stall capture after the fixes: FI12 8/8 PASS, FIXED8 3/4 (1 FAIL) (overnight report).
+Independent validation: ReadTail run6 cell 1 on fi12 passed both repeats with 1,465,536
+succeeded operations and 0 errors, owner logs healthy (\texttt{handoff-ReadTail.md}).
+
+\subsection*{16.6 Prefault regression and the tier-gated fix (PR \#256)}
+
+Bisect found that the mapper-thread prefault of owner WAL maps (the first \#256 approach)
+caused a native c16 regression: noprefault arms reached 72.6K/72.0K calls/s with p99
+362/364\,\us, while fi12 failed 2/2. fi13 reverted that approach (\texttt{6716fa39}). The
+deferred tier-gated prefault (populate on the mapper thread, off the open path) A/B on fi13:
+native c16--64 74.3K/76.2K vs.\ 74.4K/75.2K calls/s with p99 338--371 vs.\ 331--345\,\us{}
+(no regression); synchronous p50 1.691/1.705\,ms vs.\ 2.472/2.463\,ms, $\approx$5.5K vs.\
+$\approx$4.0K calls/s. The original prefault result stands: c16 synchronous p50
+2.49$\to$1.69\,ms, $+$40\% calls/s (OwnerPopulate ABAB: arm 1703.4/1667.2\,\us{} vs.\ control
+2503.3/2475.7\,\us, n=140,000 per cell, calls/s $+$40.5\%, target $\le$1800\,\us{} met;
+\texttt{status-OwnerPopulate.md}). \textbf{PR \#256 is final (8 December 2026,
+\path{PrefaultFix-report.md}).} Root cause of the original regression: \#256 eagerly
+prefaulted every owner fragment map with \texttt{MAP\_POPULATE} on the single mapper thread;
+under 4\,KiB-aligned grants a 20\,s cell crosses dozens of 128\,MiB fragments, each crossing
+runs \texttt{make\_map} with \texttt{MAP\_POPULATE} on that one thread and the grant path
+waits on it, collapsing the native write tier from 75K to 13--43K calls/s with p99
+335\,\us{} $\to$ 4.3--5.0\,ms (the synchronous-tier gain, p50 2.49$\to$1.69\,ms, was kept).
+The deferred tier-gated fix: a native-tier owner never receives
+\texttt{PrefaultOwnerMaps}, so its native path is identical to noprefault by construction; a
+synchronous-tier owner fires the prefault from \texttt{attach\_frontier} as a fire-and-forget
+mapper message; the mapper sets \texttt{populate}, runs \texttt{MADV\_POPULATE\_READ} over
+existing writable unpopulated maps, then publishes them. The port was amended and
+force-pushed to head \texttt{1e6139ff}, subject ``Prefault owner WAL maps only for
+synchronous owners, after the tier is known''; the flake-evidence comment is posted
+(pull/256\#issuecomment-7496831547); the fi13-based commit is \texttt{3b8be6fb}
+(\path{wave3/67-owner-populate-fi13}) and fi14 carries \texttt{24ee66ba}.
+
+\subsection*{16.7 Owner memory A/B}
+
+On the noprefault arm (ABBA $\times$2), 4\,GiB owners made native writes much worse than
+900\,MiB: c8 calls/s 1.4--67K vs.\ 74--77K with p99 0.56--14\,ms vs.\ 213\,\us; c16 p99
+2.8--4.9\,ms vs.\ 332--355\,\us. Reads unchanged. Decision: keep 900\,MiB on the desktop. The
+dirty-page explanation (larger cgroup budget $\to$ bursty writeback on the loop-backed disk)
+is an [INFERENCE] in the overnight report; the prewrite-off attribution run exists as gate
+directory \texttt{ownermem-pw0-pw0} on the desktop (per-arm REPORT.md copies in
+\path{data/v5-sources/}); those reports hold raw cell data, not an attribution summary, so
+the explanation remains only partially supported. GCP risk note: large owner RAM
+there means watching dirty writeback (\texttt{vm.dirty\_*} is allowed on GCP).
+
+\subsection*{16.8 Write grouping and publication combining A/B}
+
+Three config-gated changes, default = today: work-conserving seal mode
+(\texttt{leased\_seal\_mode}); flat publication combining
+(\texttt{publication\_combine\_budget\_us}, default 0); deferred finalize
+(\texttt{publication\_defer\_finalize}, default false) (\texttt{WriteGrouping-report.md}).
+
+\textbf{Final same-session result (pre-reboot), candidate (b1+b2 median) vs default (a1):}
+c4 +3.4\%, c8 +5.0\%, c16 +10.9\%, c1 flat; the two candidate rounds agree within
+$\approx$2\%. Iteration-1 per-cell (a1 vs b1, one round each): c1 20,878$\to$20,886
+(+0.0\%), c2 33,171$\to$33,842 (+2.0\%), c4 50,102$\to$51,998 (+3.8\%), c8
+75,701$\to$78,864 (+4.2\%), c16 76,135$\to$83,672 (+9.9\%); p50 $-$24.2\% and p99 $-$4.3\%
+at c16; coordinator CPU +5.0\% (c8) and +2.8\% (c16) --- per-call CPU rose slightly; this is
+not a free win on that metric.
+
+\textbf{Mechanism} (windowed counters): receipt-lag mean falls c4 3.7$\to$1.0\,\us{}
+($-$73\%), c8 12.8$\to$3.0 ($-$77\%), c16 41.9$\to$5.4 ($-$87\%); actor passes fall
+85--95\%; members/frame stays flat (grouping is arrival-limited: $\approx$1.0--1.2
+members/frame in every seal policy). The win is the removed queue wait, not more members per
+frame.
+
+\textbf{Budget-0 (no-spin) attribution: resolved by the wg-ab2 clean re-run (8 December
+2026, \path{WriteGrouping-report-final.md}).} The post-reboot rounds were degraded and
+cross-session --- kept here as the record of why a clean re-run was needed: a2r c4 35,370
+and c8 53,953 ($\approx-$29\% vs a1's 50,102 / 75,701), b0b c8 56,648 ($-$22\% vs b0a's
+72,828), and c1 budget-0 19,394 $\approx$ a2r c1 19,729 vs a1 20,878 although combining is
+inert at c1 --- a $-$7\% restart effect, not code. wg-ab2 then ran a same-session three-arm
+A/B (default / budget-0 / cand20 spin control; rotated, 2 rounds per arm; 6 invocations,
+fail=0, all rc=0, all dmesg checks 0; the biased d1 round at load1=11.73 excluded, d2 clean
+at settle load1=1.39). Final calls/s --- default(d2) | budget0 | cand20: c1
+19,670|20,311|20,022; c2 31,957|32,239|32,238; c4 46,366|44,708|47,776; c8
+68,083|72,426|58,597; c16 76,670|72,610|82,397; mixed 24,435|23,140|23,963; d2's c16 76,670
+$\approx$ the pre-reboot stock a1 76,135. budget0-vs-cand20 isolates the spin: the spin wins
+c4 (budget0 $-$6.4\% throughput, budget0 p99 $+$26.7\%) and c16 (budget0 $-$11.9\%, budget0
+p999 4,630 vs cand20 1,934\,\us); budget0 wins c8 ($+$23.6\% throughput, p999 $-$82.7\%);
+c1/c2/mixed neutral ($\pm$3\%). \textbf{Finding: the c8 spin tail regression is real and
+reproducible} --- cand20 c8 p999 = 9,730 and 10,181\,\us{} (two rounds an hour apart under
+different loads) vs budget0 1,742/1,700\,\us; cand20 c4/c16 p999 are $\approx$1.9\,ms;
+mechanism unexplained. \textbf{Decision (Main, 8 December 2026): PR \#261 ships with
+defaults unchanged} (all three knobs off: adaptive seal, budget 0, defer false); budget0 is
+recorded as the non-waiting option; the spin is not recommended; budget0-vs-default is
+roughly neutral (c8 $+$6.4\%, c4/c16 $-$3.6\% to $-$5.3\%; c16 p999 $+$128\% but the default
+arm is single-round so its p999 is noisy). PR comment posted
+(pull/261\#issuecomment-7501491325); fi14 carries the code with defaults off.
+
+\textbf{Baseline context (wg-base):} c16 native 76,300 calls/s, p50 136.1\,\us, p99
+333.2\,\us, p999 1994.3\,\us; the existing frame-packing knob alone gave 84,949 calls/s
+(+11.4\%), p99 $-$18\% (272.9\,\us), p999 $-$51\% (978.9\,\us).
+
+\subsection*{16.9 Generic core and KV-cache benchmark (PRs \#258, \#257)}
+
+\#258 renames \texttt{distributed::sui} to \texttt{distributed::db}
+(\texttt{distributed::Db}), makes core defaults neutral (native \texttt{Config::default()}
+values instead of Sui production values), and moves the Sui production values into an
+explicit benchmark-side \texttt{sui\_profile()}; the external metric label
+\texttt{sui\_write\_gate} is kept (\texttt{handoff-GenericDb.md}). \#257 adds a generic LLM
+KV-cache workload to kv-research: 4\,KiB and 64\,KiB value classes, batches of 2--1024
+scattered keys, uniform and Zipf distributions, 97--99\% reads, per-op and per-batch latency
+with per-block amortized latency, checksum-validated reads
+(\texttt{handoff-KvCacheBench.md}).
+
+\subsection*{16.10 InlineSubmit: caller-run sealer turns --- not shipped}
+
+The caller-run sealer turn (run-to-completion under a sealer token;
+\texttt{submit\_mode: Worker | Caller}) was implemented on
+\path{wave3/76-inline-submit} @ \texttt{dde27a8ea5} and A/B'd (fi13 control / worker /
+caller; rotated order, 2 rounds). \textbf{Verdict: DO NOT SHIP} (8 December 2026,
+\path{InlineSubmit-report-final.md}): the caller arm failed on correctness and liveness.
+\begin{itemize}
+\item \textbf{960 wrong-value outcomes} in the caller c16 cell
+(\texttt{errors\_or\_wrong\_values = 960} with \texttt{errors\_total = 0} and
+\texttt{failed\_writes\_total = 0}: verification mismatches, i.e.\ potential data corruption,
+plus 1 timeout/unknown).
+\item \textbf{Livelock at c16 caller mode}: both caller runs rc=1 after $\approx$10.5~min
+(``dataset preparation failed: global deadline expired''); 274,178 write enters produced
+only 4,169 leased frames --- 65.8 enters per frame --- against fi13's $\approx$1.25M
+completed frames ($\approx$300$\times$ fewer).
+\item \textbf{Mechanism}: the caller holds the sealer token (\path{write.rs:1100}) and the
+owner Client mutex (\path{write.rs:1106}) for the whole \path{run_inline_turn}; its
+run-to-completion own-CQE wait loop (\path{inline_submit.rs:495--514}) spins under benchmark
+load --- the 65.8 enters/frame is that spin burning \texttt{io\_uring\_enter} --- blocking
+the owner worker (\path{worker.rs:211} blocks on the token) and every other caller for the
+owner. The wrong values are not fully diagnosed; candidates are frame merge / member attach
+under concurrency (\path{inline_submit.rs:431--444,475}) or a consequence of the stall.
+\item \textbf{Unit tests missed it}: the chk run was green (4 clippy configs;
+\path{distributed::remote_db} 602 passed; \path{inline_submit} 5 passed) --- liveness and
+concurrency tests, not benchmark-load CQE timing.
+\end{itemize}
+The branch is committed locally, unpushed, no PR; it is out of fi14. The pre-fix ship rule
+(caller faster at c1 and c2, not slower at c4--c16, worker within noise of fi13) was never
+reached. \textbf{Decision (Main, 8 December 2026):} implement the bounded-wait fix (release
+the token and mutex at the bound, fall back to the worker) only if the GCP campaign shows
+the 1-caller hand-off is a big bottleneck.
+
+\subsection*{16.11 Parallel publication A/B (lock removal, 8 December 2026)}
+
+Two A/B sessions on one arm binary (arms via environment only); the first session ran three
+arms: stock (no write-grouping env), budget-0 (work-conserving seal + defer finalize +
+combine budget 0), and parallel (\texttt{TH\_LAB\_PARALLEL\_PUBLICATION=true}); the
+confirmation session compared budget-0 vs parallel. Rotated ABBA schedule with
+per-invocation retry and dmesg check (\path{ParallelTracker-report.md}).
+
+\textbf{First A/B} (10 invocations, 7 cells, all cells ok, 10/10 dmesg checks 0):
+parallel/budget-0 throughput c1 0.987 (within run-to-run noise: budget-0 spread
+19,539--20,468, $\pm$2.3\%, parallel 19,386--19,914), c2 1.027, c4 1.069, c8 1.093, c16
+1.167; c16 p50 0.770 ($-$23\%); parallel/stock c16 1.297 ($\approx$1.30). But the ship rule
+(not slower at c1) \textbf{failed}: coordinator CPU at c1 was $+$47\% consistently across
+all four runs (74.6--75.1 vs 50.5--51.5\,\us/call) --- not noise. Cause: the per-publish
+tracker wake ran the pass once per frame at a single harvester and the pass cycles went
+unamortized. Latency was a tie (c1 p50 0.997, p99 0.994). Decision (Main): fix the c1
+overhead before any merge.
+
+\textbf{The excluded 64\,KiB c16 cell.} \texttt{abba-write-c16-65536-native} failed its
+results gate in both attempts: 1.4M measurement puts completed, then 100 error/wrong-value
+outcomes rejected the cell (writes hitting the 10\,s ``write outcome not resolved before
+deadline'' $\to$ ``outcome requires recovery''). These are sporadic owner-side stalls on the
+IO-heaviest cell (64\,KiB $\times$ 1.4M ops $\approx$ 89\,GB written). The stock arm runs
+default-mode code identical to base, so this is \textbf{not} a parallel-publish regression;
+a December precedent exists (gate evidence
+\path{desktop-2026-12-03-2a2a8b78/lockprof/evidence-write-c16-65536-fail-20261204} plus an
+inconclusive 2g rerun). The cell was dropped from the relaunched session (7 cells) and
+recorded as a separate issue.
+
+\textbf{The batched-wake fix} (\texttt{e207fc590e}, Main's decision): \texttt{cursor\_backlog}
+counts published generations the cursor has not crossed; the tracker wake fires only when
+the backlog reaches $K$ = \texttt{max\_pending\_batches}/4 (32 at capacity 128). The ack
+never waits for the tracker; cold consumers (deferred control replies, drain/Stop crossings,
+readable/global\_prefix floor waits, \texttt{wait\_settled}, and the write path's
+ring-occupancy pre-wake) wake the tracker directly. Lock-free, no new mutexes. Verified from
+the confirmation A/B c1 evidence counters: \texttt{parallel\_publish\_one\_samples} =
+1,400,000 vs \texttt{parallel\_tracker\_lag\_samples} = 43,752 --- exactly 32 publishes per
+tracker pass ($K$); with per-frame wakes the ratio would be 1:1.
+
+\textbf{Confirmation A/B} (budget-0 vs parallel; 4 invocations, rotated ABBA, all 32 runs
+ok, 4/4 rc=0 first attempt, 4/4 dmesg checks 0). Median ratios (parallel/budget-0):
+
+\begin{table}[H]
+\centering\scriptsize
+\begin{tabular}{lccccc}
+\toprule
+Cell & throughput & p50 & p99 & coordinator CPU & verdict \\
+\midrule
+write-c1-64    & 0.996 & 0.952 & 0.961 & 0.952 & within noise \\
+write-c4-64    & 1.065 & 0.907 & 0.843 & 0.887 & faster \\
+write-c16-64   & 1.218 & 0.744 & 0.900 & 0.864 & faster \\
+point-mixed-c1 & 1.016 & 0.961 & 0.969 & 0.978 & report-only \\
+\bottomrule
+\end{tabular}
+\caption{Confirmation A/B, median ratios parallel/budget-0 (4 invocations, 32 runs). The
+wake fix flipped c1: coordinator CPU $+$47\% $\to$ $-$4.8\%; c16 throughput $+$21.8\%
+(parallel min 89,985 > default max 83,692), p50 $-$25.6\%, CPU $-$13.6\%. Ship rule (Main):
+c1 throughput and latency within noise AND CPU within $+$10\% of budget-0; c4--c16 faster
+--- holds.}
+\end{table}
+
+\textbf{Ack independence.} The write ack waits on \texttt{slot.done} for the outcome the
+harvester installs on its own thread --- no tracker involvement before the ack (code
+trace); empirically, the pinned-tracker test acks 8 writes while the tracker is paused, and
+c1 p50 was identical across arms (38.66 vs 38.55\,\us). The \texttt{global\_prefix}/readable
+visibility wait does tie the ack to the floor (the visibility contract) and now wakes the
+tracker before parking, so it never waits on a sleeping tracker.
+
+\textbf{Isolation evidence.} Every parallel write cell shows parallel counters (publish\_one
+3.95--12.2\,\us, tracker lag 0.01--19.4 sequences, scaling with concurrency); zeros in
+budget-0; no isolation WARNs. Arm caveat: arm-pp-78c was built from the tree immediately
+before the clippy-only dead-assignment removal that is part of \texttt{e207fc590e}; the
+difference has no runtime effect (dead code the optimizer removes).
+
+\textbf{Outcome.} On the win: pushed \path{wave3/78-parallel-publish} (\texttt{931c6c5d} +
+\texttt{e207fc590e}) and opened non-draft PR \#262 against
+\path{wave3/77-write-grouping}. fi14 carries both commits (\texttt{5f1192d5} +
+\texttt{0f1fe79d}); the fi14 gate runs with \texttt{parallel\_publication=true}. Main's
+decision (2026-12-08): the publication lock comes off the ack path. Scope of the
+confirmation: the ship rule was verified on the benchmark cells; the flag-on unit suites
+expose an open stall defect in the batched-wake design (Section~16.12), so ``confirmed''
+applies to the A/B, not to the flag-on suites.
+
+\subsection*{16.12 fi14 integration tree: composition and checks}
+
+fi14 is cut: \path{scratch/Wave3/fi14}, \path{wave3/fixes-integration14} @
+\texttt{0f1fe79d} = fi13 (\texttt{0ca3a5d8}) + write grouping \texttt{ccc9b290} (defaults
+off) + deferred prefault fix \texttt{24ee66ba} + comment fix \texttt{265a504d} + parallel
+publication \texttt{5f1192d5}, \texttt{0f1fe79d} (\path{PreGcpGate-report.md}). The branch
+tip has since advanced docs-only to \texttt{9d083c72}; the code citations and the checks
+below are pinned to \texttt{0f1fe79d}. InlineSubmit is not in fi14 (16.10). Checks on the
+desktop, flag off (production default; \path{fi14b-latest.log}, read-only capture 8
+December 2026): clippy 4/4 configs rc=0; test filters, each with
+\texttt{--skip k\_inline\_reads\_share\_one\_lane\_without\_the\_worker}:
+\path{distributed::tcp} 503 passed; \path{distributed::durability} 33;
+\path{distributed::storage} 227; \path{wal::} 52; \path{copy_durable} 11 --- all 0 failed.
+\path{distributed::remote_db}: 620 passed / 1 failed of 621 run (14 ignored); the single
+failure \texttt{a\_corrupt\_member\_frame\_fails\_the\_whole\_reduced\_batch} (``log control
+authority is poisoned; reopen required'',
+\path{reduced_key_batch_tests.rs:493}) then passed \textbf{10/10 isolated on fi14 and
+10/10 on fi13} (\path{rep-corrupt.log}; \path{rep-corrupt.sh} pins the same test name,
+interleaved fi14/fi13, all rc=0).
+
+\textbf{Flag-on unit suites: open stall defect (partial data, 8 December 2026).} A
+test-only environment switch (\texttt{TH\_TEST\_PARALLEL\_PUBLICATION}, commit
+\texttt{f6e48dcb} on \path{wave3/79-parallel-suites}, PR \#266) forces the flag in
+fixture-built configs; production defaults are untouched. With the flag on, the ON arm
+fails where the OFF arm passes: \path{distributed::remote_db} 514 passed / 107 failed
+(OFF: 620 / 1) and \path{copy_durable} 3 passed / 8 failed (OFF: 11 / 0);
+\path{distributed::durability} (33/0), \path{distributed::tcp} (503/0) and \path{wal::}
+(52/0) pass in both arms; clippy is 4/4 in both. The failure sets are disjoint, and the
+report classifies every ON-only failure as a parallel-publication bug. Root cause per the
+report (stated before any fix; fix not implemented): the batched-wake commit
+\texttt{0f1fe79d} replaces the per-publish coalescing wake with a backlog-threshold wake
+and the cold-consumer wakes fire exactly once before parking --- if the tracker's pass runs
+before the caller's frame reaches \texttt{Published}, no wake source remains (backlog
+$<$ K, ring below the occupancy pre-wake threshold), and \texttt{DurableCut::wait\_through}
+never wakes the tracker, so waiters stall until the 60\,s/120\,s deadlines. Dominant
+signatures: ``published prefix wait deadline expired'' and ``durable cut did not cover
+sequence N within 120\,s''. The dedicated parallel tests pass because they drive enough
+publication activity to reach backlog wakes. The 10-iteration batched triage (ON and OFF;
+batched invocations of the failure set per iteration, not isolated single-test reruns) was
+still running: per-test determinism tallies TBD. Main's known-bug notice (8 December 2026
+~14:3x, recorded in \path{PreGcpGate-report.md}) acknowledges the defect, directs the
+pre-GCP gate to log fi14 failures carrying these signatures as this bug, and notes a fix is
+in progress and Gate A needs a rerun on the fixed binary. Fix direction stated but not
+implemented: re-fire the cold-consumer wake on each park iteration (and add a tracker
+wake to \texttt{wait\_through}), or restore per-publish coalescing wakes; the mechanism
+tests also need parallel-mode gating (\path{ParallelFlagSuites-report.md}).
+
+\clearpage
+\section*{17. Comparison with published systems}
+
+Conditions differ in every row; the table is a class comparison, not a matched benchmark.
+``Overhead over floor'' is the published remote latency minus the same system's local floor
+where the paper reports one; \textbf{[derived]} marks arithmetic on published values.
+\textbf{The absolute desktop latencies in this brief are page-cache hits over loopback TCP on
+a consumer NVMe behind loop-on-btrfs, not flash media access} (the 15.4\,\us{} read floor is
+an owner page-cache hit; device O\_DIRECT floors are far higher).
+
+\begin{table}[H]
+\centering\scriptsize
+\setlength\tabcolsep{3pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.168\linewidth}>{\raggedright\arraybackslash}p{0.15\linewidth}>{\raggedright\arraybackslash}p{0.142\linewidth}>{\raggedright\arraybackslash}p{0.15\linewidth}>{\raggedright\arraybackslash}p{0.142\linewidth}>{\raggedright\arraybackslash}p{0.142\linewidth}@{}}
+\toprule
+System and conditions & Remote read latency & Overhead over floor & p99 under load & Throughput & CPU per op \\
+\midrule
+TideHunter distributed (this brief): loopback NVMe-oF TCP, 5 owners, 1 host, cache off & c1 p50 16.4\,\us; c16 p50 52.7\,\us (1\,KiB) & +1.0\,\us over 15.4\,\us page-cache floor (c1) & c16 read p99 275.4\,\us; write p99 319.0\,\us & c16: 170K reads/s; 77K writes/s & $\approx$59--61\,\us coordinator CPU per write call \\
+ReFlex (ASPLOS'17): 10\,GbE TCP, IX client, polled dataplane, 4\,KiB QD1 & remote 99 mean / 113 p95; local 78 / 90 & +21\,\us mean read; +20\,\us write (31 vs 11) & 2\,ms SLO at 90\% reads, 12 cores & 850K IOPS/core (1\,KiB read) & $\approx$1.2\,\us core-time per op [derived] \\
+i10 (NSDI'20): 100G, kernel TCP, low-load point (not QD1) & SSD read 189 mean / 206 p99 (RDMA: 105 / 119) & +84\,\us mean over RDMA [derived] & --- & read SSD saturated with 4 cores (RDMA); nvme-tcp needs 2.5$\times$ & --- \\
+blk-switch (OSDI'21): 100G, Linux baseline (i10-based) & Linux isolated p99 118\,\us (4\,KiB QD1) & --- & cuts p99 10--25$\times$ vs Linux/i10, mixed load (RAM, 6 cores) & 5--10\% throughput sacrifice for the p99 cut & --- \\
+ntprof (NSDI'25): NVMe/TCP profiler, 4\,KiB read & network queue stage 14.3 to 127.0\,\us (iodepth 1 to 32) & +112.7\,\us queue growth at QD32, 92.2\% of total [derived] & 238.7 to 431.0\,\us past iodepth 16 & 252.4 to 284.9\,MB/s past iodepth 16 (marginal) & --- \\
+Scalio (OSDI'25): DPU JBOF, NVMe-oF target offload & abstract only & --- & --- & --- & --- \\
+LEED (SIGCOMM'23): SmartNIC JBOF, YCSB & read 116.5 / 133.1\,\us; write 83.9 / 84.0\,\us (256\,B / 1\,KiB) & --- & --- & 4.2$\times$/3.8$\times$ KVell, 17.5$\times$/19.1$\times$ FAWN per Joule & --- \\
+MFlashKV (MiniMax 2026): RoCEv2, 4 nodes, GPU-initiated, raw-controller doorbells & remote single 65.6 / 82.4\,\us p50/p99; local 32.3 / 37.1 & +33.3\,\us mean [derived] & 64-read batch 137.0 / 155.7\,\us; 2.14\,\us/block amortized & 28.2 MIOPS GPU-driven local & no remote CPU on the data path \\
+\bottomrule
+\end{tabular}
+\caption{Published systems versus the desktop measurement, as reported by their authors.
+Sources: ReFlex Table 2 and \S5.3; i10 and blk-switch via the p11 paper survey and the
+fetched blk-switch PDF; ntprof and LEED via the parsed papers; Scalio abstract-level
+only; MFlashKV \texttt{KVCompare-report.md} \S1.2 (repo and PDF read in full). All file
+paths are listed in Section~19. ``---'' = not reported in the inspected source.}
+\end{table}
+
+\textbf{Honest verdict.} (i) \emph{Read overhead: better.} Our c1 read sits 1.0\,\us{} above
+the same-machine page-cache floor, while ReFlex adds 21\,\us{} over local flash, MFlashKV
+33.3\,\us{} over local fio, and i10's TCP path adds 84\,\us{} over its RDMA path at low load.
+(ii) \emph{Write overhead: ReFlex-class.} Our c1 write carries $\approx$20--23\,\us{} of
+software over a 16.3\,\us{} wire (39\,\us{} total against an 18.8\,\us{} NVMe-oF QD1 floor),
+the same order as ReFlex's +20\,\us{} write overhead. (iii) \emph{Throughput and CPU per op:
+clearly worse.} One desktop host with interrupt-driven kernel TCP reaches 76--170K calls/s at
+$\approx$60\,\us{} coordinator CPU per write call; ReFlex reaches 850K IOPS per core with a
+polled dataplane ($\approx$1.2\,\us{} core-time per op), and MFlashKV removes the remote CPU
+entirely. The gap is the transport and device class, not the WAL architecture. ntprof
+independently shows that TCP NVMe queueing dominates past iodepth 16, which bounds what the
+desktop path can reach under load.
+
+\clearpage
+\section*{18. Plan and status}
+
+\begin{enumerate}
+\item \textbf{Desktop measurement priority --- complete (8 December 2026).} The
+  MEASURE-PRIORITY queue (since 2026-12-07 18:01) is drained: the InlineSubmit three-arm A/B
+  ran and \textbf{failed the ship gate} (not shipped, unpushed, no PR; Section~16.10);
+  WriteGrouping budget-0 was resolved by the same-session wg-ab2 re-run (PR \#261 ships with
+  defaults off, the spin is not recommended; Section~16.8); ParallelPublish part A is
+  implemented; the benchmark ship rule is confirmed (PR \#262; Section~16.11) but the
+  flag-on unit suites show an open stall defect (Section~16.12). No A/B remains in the
+  desktop queue.
+\item \textbf{Pre-GCP gate on fi14 --- running, results pending.} fi14 is cut:
+  \path{wave3/fixes-integration14} @ \texttt{0f1fe79d} = fi13 + write grouping
+  \texttt{ccc9b290} (defaults off) + deferred prefault fix \texttt{24ee66ba} + comment fix
+  \texttt{265a504d} + parallel publication \texttt{5f1192d5}, \texttt{0f1fe79d}
+  (Section~16.12). The gate compares fi13 (control) against fi14 on the desktop: Gate A
+  (11 cells, ABBA $\times$2; pass rule: fi14 not slower than fi13 beyond noise --- $>$5\%
+  throughput or $>$10\% p99 --- except where an expected change explains it), owner scaling
+  (2 vs 5 owners), stall capture (interrupt transport), KV-cache cells (PR \#257 recipe), and
+  a Sui replay A/B (4 runs, ABBA; both engine builds FOLD\_OK BINDING\_OK). Arm builds are
+  complete and sha256-recorded (arm-fi14 \texttt{b1e643a6...}, arm-fi13 \texttt{7f1baf75...}
+  in \path{PreGcpGate-report.md}). As of 8 December 2026 Gate A holds one partial pair;
+  its verdict waits for the 4-run ABBA means, the remaining invocations and every other
+  measurement section read PENDING, and the gate's numbers enter this brief only when the
+  report holds final values. Main's known-bug notice (8 December 2026 ~14:3x, recorded in
+  the report) tells the gate to record fi14 failures carrying the stall signatures of
+  Section~16.12 as this known bug and to retry at most once; Gate A needs a rerun on a
+  fixed binary, and the fi14 gate arm runs with the flag on. fi14's own flag-off checks
+  passed, apart from one remote\_db test that then passed 10/10 isolated on fi14 and fi13
+  (Section~16.12). The flag-on unit suites show an open stall defect: 107 remote\_db and 8
+  copy\_durable ON-only failures (OFF arm clean; failure sets disjoint), root cause per
+  the report a lost tracker wake in the batched-wake commit \texttt{0f1fe79d}; the
+  10-iteration batched triage tallies are TBD and the fix is not implemented, so flag-on
+  validation is blocked on that defect (Section~16.12, \path{ParallelFlagSuites-report.md}).
+\item \textbf{KV-store comparison --- postponed.} Postponed until after the OS switch
+  (item 4). Arms and protocol unchanged: distributed TideHunter, single-host TideHunter,
+  RocksDB, BlobDB, TiKV, FoundationDB; all TideHunter arms run the same fi14 commit. Protocol
+  per \texttt{docs/distributed/KV\_COMPARISON\_PROTOCOL.md}: local execution establishes API,
+  lifecycle, accounting, and artifact behaviour --- it does not establish independent-NVMe,
+  EFA, scaling, or high-availability performance.
+\item \textbf{OS change.} The desktop OS changes before the GCP run. Every campaign records
+  OS, kernel, \texttt{vm.dirty\_*}, and the storage stack; arms compare only within one host
+  configuration (overnight report host note). Section~16 numbers are host-specific and will
+  not carry across the change. The pre-GCP gate (item 2) runs on the current OS before the
+  switch.
+\item \textbf{GCP RDMA campaign --- postponed, approval pending.} Postponed until after the
+  OS switch (item 4). Must show what the desktop cannot establish: independent NVMe per
+  owner, the EFA transport, scaling across machines, and owner-RAM / dirty-writeback
+  behaviour with production-sized owner memory (overnight report GCP risk note: large owner
+  RAM means watching dirty writeback; \texttt{vm.dirty\_*} is allowed on GCP). The
+  InlineSubmit follow-up decision depends on this campaign's evidence (Section~16.10).
+\end{enumerate}
+
+\clearpage
+\section*{19. Sources}
+
+\textbf{Code} (fi13 = \path{scratch/Wave3/fi13},
+\path{wave3/fixes-integration13} @ \texttt{0ca3a5d8}):
+\path{tidehunter/src/wal/allocator.rs:32--62};
+\path{wal/tracker.rs:34--48,246--262,349,371--377}; \path{wal/syncer.rs};
+\path{large_table.rs:166};
+\path{distributed/remote_db/write_core/sequencer.rs:10--13,57--64,191--222,235--255};
+\path{publisher_actor.rs:1--21,78--101,241}; \path{core.rs:712--775,789--814};
+\path{write.rs:143}; \path{floor.rs:1--8};
+\path{owner_queue.rs:132--161,240--243}; \path{dependencies.rs:6};
+\path{distributed/durability/frontier.rs:16--37,95}; \path{distributed/tcp.rs:157};
+\path{tcp/reactor.rs:54}; \path{tcp/live_client.rs:471,4927--4935};
+\path{tcp/live_client/leased_lanes.rs:1--12,64}.
+
+\textbf{Code} (fi14 = \path{scratch/Wave3/fi14},
+\path{wave3/fixes-integration14} @ \texttt{0f1fe79d}; line numbers re-derived with
+\texttt{git grep} pinned to that commit):
+\path{distributed/remote_db/write_core/sequencer.rs:25--30,44--51,52--60,251--286};
+\path{publisher_actor.rs:144--145,291--299,335,344--346,510--520,604,616--625,700--728,853,
+861,921,956--958,968,973,1060--1063,1781--1789,2060--2085,2791,2840--2913,2887,2911,2915};
+\path{remote_db.rs:461}.
+
+\textbf{Design and audit documents:}
+\path{ParallelPublish-design.md} (session artifact; copy in \path{data/v5-sources/});
+\path{scratch/Wave3/fi13/docs/research/LOCK-INVENTORY-2026-12-01.md} \S fi13-refresh;
+\path{LOCK-FREE-SURVEY-2026-12-02.md};
+\path{PER-OWNER-VISIBILITY-DESIGN-2026-12-02.md};
+\path{tidehunter-sharded-wal/docs/distributed/DURABILITY_TIERS.md};
+\path{KV_COMPARISON_PROTOCOL.md};
+\path{PARALLEL_LEASED_WRITES_RESEARCH_2026-11-14.md}.
+
+\textbf{Measurement reports} (copies in \path{data/v5-sources/}):
+\path{morning-report.md}; \path{NvmetReadErr-report.md}; \path{ReadTail-report.md};
+\path{C1WritePath-design.md}; \path{AdoptStall-report.md};
+\path{DurableProgressStall-report.md}; \path{handoff-ReadTail.md};
+\path{handoff-GenericDb.md}; \path{handoff-KvCacheBench.md};
+\path{KVCompare-report.md}; \path{status-OwnerPopulate.md};
+\path{WriteGrouping-report.md}; \path{WriteGrouping-design.md};
+\path{InlineSubmit-report.md}; \path{InlineSubmit-design.md};
+\path{p11-papers-nvmeof-speed.md};
+\path{ParallelTracker-report.md}; \path{WriteGrouping-report-final.md} (from
+\path{checkpoint-work/handoff-2026-11-17/local-reports/WriteGrouping-report.md}, 8 December
+2026 02:12); \path{InlineSubmit-report-final.md}; \path{PrefaultFix-report.md};
+\path{PreGcpGate-report.md}; \path{ParallelFlagSuites-report.md}; \path{fi14b-latest.log} (desktop
+\path{~/th/logs/fi14b-20261208T113720.log}); \path{rep-corrupt.log}; \path{rep-corrupt.sh}.
+The 7 December copies of \path{WriteGrouping-report.md} and \path{InlineSubmit-report.md}
+are kept as snapshots; the claims they supported are superseded in Sections~16.8 and 16.10
+and labelled in \path{check_numbers.py}.
+
+\textbf{Gate evidence} (desktop,
+\path{scratch/Wave3/gate/desktop-2026-12-07-postreboot/}): \path{transport3};
+\path{ladder/ld-1}, \path{ladder/ld-2} (REPORT.md copies in
+\path{data/v5-sources/}); \path{regpoll}, \texttt{regpoll2}; \path{wg-ab}
+(a1, a2r, b0a, b0b, b1, b2) and \path{wg-ab2} (tags wg-ab2-d1, d2, b0-1, b0-2, c20-1,
+c20-2); \path{ladder-native-native}; \path{ownermem} and
+\path{ownermem-pw0-pw0} (per-arm REPORT.md copies in \path{data/v5-sources/}).
+Parallel-publication A/B out dirs (desktop):
+\path{scratch/Wave3/gate/desktop-2026-12-08-pp/pp-ab2} (first session, pp2-* tags) and
+\path{pp-ab3} (confirmation session, pp3-* tags); fi14 check logs
+\path{~/th/logs/fi14b-latest.log}, \path{~/th/logs/rep-corrupt.log}.
+
+\textbf{Published systems:} ReFlex, ASPLOS'17, \url{doi:10.1145/3037697.3037732}
+(\path{papers/parsed/ReFlex-2017.md}); i10, NSDI'20,
+\url{https://files.usenix.org/s3fs-public/cdn/nsdi20-paper-hwang.pdf}; blk-switch, OSDI'21,
+\url{https://www.usenix.org/system/files/osdi21-hwang.pdf}; ntprof, NSDI'25,
+\url{https://www.usenix.org/conference/nsdi25/presentation/kang}
+(\path{papers/parsed/ntprof-NVMe-over-TCP-2025.md}); Scalio, OSDI'25,
+\url{https://www.usenix.org/system/files/osdi25-sun.pdf} (abstract only); LEED, SIGCOMM'23,
+\url{doi:10.1145/3603269.3604880} (\path{papers/parsed/LEED-2023.md}); MFlashKV, MiniMax 2026,
+\url{https://github.com/MiniMax-AI/MFlashKV} and
+\url{https://github.com/MiniMax-AI/MFlashKV/blob/main/docs/MFlashKV-MiniMax.pdf}.
+\end{document}

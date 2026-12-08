@@ -1,0 +1,691 @@
+== Table 2 and section 8.1: 512 B puts ==
+PASS puts c8 native ops/s: 95763.97998037896 ~ 95763.98 (tol 0.6)
+PASS puts c8 synchronous ops/s: 78021.78756542699 ~ 78021.79 (tol 0.6)
+PASS puts c8 native p99 us: 111.25 ~ 111.25 (tol 0.01)
+PASS puts c8 synchronous p99 us: 130.982 ~ 130.982 (tol 0.01)
+PASS puts c16 native ops/s: 121511.57265704665 ~ 121511.6 (tol 0.6)
+PASS puts c16 synchronous ops/s: 111634.36350044986 ~ 111634.4 (tol 0.6)
+PASS puts c16 native p99 us: 206.947 ~ 206.947 (tol 0.01)
+PASS puts c16 synchronous p99 us: 215.211 ~ 215.211 (tol 0.01)
+PASS puts c32 native ops/s: 134974.0452884936 ~ 134974.0 (tol 0.6)
+PASS puts c32 synchronous ops/s: 128741.8959197815 ~ 128741.9 (tol 0.6)
+PASS puts c32 native p99 us: 511.935 ~ 511.935 (tol 0.01)
+PASS puts c32 synchronous p99 us: 556.974 ~ 556.974 (tol 0.01)
+PASS puts c64 native ops/s: 152018.3533676807 ~ 152018.4 (tol 0.6)
+PASS puts c64 synchronous ops/s: 150016.893653712 ~ 150016.9 (tol 0.6)
+PASS puts c64 native p99 us: 1730.799 ~ 1730.799 (tol 0.01)
+PASS puts c64 synchronous p99 us: 1755.398 ~ 1755.398 (tol 0.01)
+PASS puts c64 native mean inflight: 61.252453044938505 ~ 61.25 (tol 0.01)
+PASS puts c64 synchronous mean inflight: 61.4585840085707 ~ 61.46 (tol 0.01)
+== Section 8.1 knee rule: every doubling >= 11% rate and >= 64% p99 ==
+PASS native rate gain c8->c16: 26.9%
+PASS native p99 gain c8->c16: 86.0%
+PASS native rate gain c16->c32: 11.1%
+PASS native p99 gain c16->c32: 147.4%
+PASS native rate gain c32->c64: 12.6%
+PASS native p99 gain c32->c64: 238.1%
+PASS synchronous rate gain c8->c16: 43.1%
+PASS synchronous p99 gain c8->c16: 64.3%
+PASS synchronous rate gain c16->c32: 15.3%
+PASS synchronous p99 gain c16->c32: 158.8%
+PASS synchronous rate gain c32->c64: 16.5%
+PASS synchronous p99 gain c32->c64: 215.2%
+== Table 3 and sections 8.2/8.3: replay ==
+PASS replay N4K1 native rep/s: 94.41437701461236 ~ 94.414 (tol 0.01)
+PASS replay N4K1 native get p99 us: 45.52 ~ 45.52 (tol 0.01)
+PASS replay N4K1 synchronous rep/s: 95.44716483580551 ~ 95.447 (tol 0.01)
+PASS replay N4K1 synchronous get p99 us: 44.02 ~ 44.02 (tol 0.01)
+PASS replay N16K1 native rep/s: 91.48909890507075 ~ 91.489 (tol 0.01)
+PASS replay N16K1 native get p99 us: 172.386 ~ 172.386 (tol 0.01)
+PASS replay N16K1 synchronous rep/s: 91.16929534427076 ~ 91.169 (tol 0.01)
+PASS replay N16K1 synchronous get p99 us: 169.251 ~ 169.251 (tol 0.01)
+PASS replay N64K1 native rep/s: 92.34513846042948 ~ 92.345 (tol 0.01)
+PASS replay N64K1 native get p99 us: 171.697 ~ 171.697 (tol 0.01)
+PASS replay N64K1 synchronous rep/s: 91.54757782980843 ~ 91.548 (tol 0.01)
+PASS replay N64K1 synchronous get p99 us: 163.541 ~ 163.541 (tol 0.01)
+PASS replay K2 N16 native rep/s: 131.92890313403245 ~ 131.929 (tol 0.01)
+PASS replay K2 N16 native get p99 us: 203.266 ~ 203.266 (tol 0.01)
+PASS replay K2 N16 synchronous rep/s: 131.69074979279532 ~ 131.691 (tol 0.01)
+PASS replay K2 N16 synchronous get p99 us: 183.644 ~ 183.644 (tol 0.01)
+PASS replay K4 N16 native rep/s: 160.69638612539947 ~ 160.696 (tol 0.01)
+PASS replay K4 N16 native get p99 us: 232.103 ~ 232.103 (tol 0.01)
+PASS replay K4 N16 synchronous rep/s: 160.93607227988224 ~ 160.936 (tol 0.01)
+PASS replay K4 N16 synchronous get p99 us: 215.463 ~ 215.463 (tol 0.01)
+PASS replay K8 N16 native rep/s: 182.5765747612645 ~ 182.577 (tol 0.01)
+PASS replay K8 N16 native get p99 us: 263.898 ~ 263.898 (tol 0.01)
+PASS replay K8 N16 synchronous rep/s: 182.9808711812009 ~ 182.981 (tol 0.01)
+PASS replay K8 N16 synchronous get p99 us: 252.701 ~ 252.701 (tol 0.01)
+== Table 4 and section 8.4: bytes per value byte ==
+PASS amplification put c8 native WAL: 5.6362762451171875 ~ 5.636276 (tol 0.0006)
+PASS amplification put c8 native device: 5.677825927734375 ~ 5.678 (tol 0.0006)
+PASS amplification put c8 synchronous WAL: 5.715576171875 ~ 5.715576 (tol 0.0006)
+PASS amplification put c8 synchronous device: 5.7689971923828125 ~ 5.769 (tol 0.0006)
+PASS amplification put c16 native WAL: 3.19403076171875 ~ 3.194031 (tol 0.0006)
+PASS amplification put c16 native device: 3.2295684814453125 ~ 3.229568 (tol 0.0006)
+PASS amplification put c16 synchronous WAL: 3.5068511962890625 ~ 3.506851 (tol 0.0006)
+PASS amplification put c16 synchronous device: 3.5450439453125 ~ 3.545044 (tol 0.0006)
+PASS amplification put c32 native WAL: 2.3788299560546875 ~ 2.37883 (tol 0.0006)
+PASS amplification put c32 native device: 2.4160003662109375 ~ 2.416 (tol 0.0006)
+PASS amplification put c32 synchronous WAL: 2.533843994140625 ~ 2.533844 (tol 0.0006)
+PASS amplification put c32 synchronous device: 2.5735321044921875 ~ 2.574 (tol 0.0006)
+PASS amplification put c64 native WAL: 1.8190460205078125 ~ 1.819046 (tol 0.0006)
+PASS amplification put c64 native device: 1.85174560546875 ~ 1.852 (tol 0.0006)
+PASS amplification put c64 synchronous WAL: 1.9525604248046875 ~ 1.95256 (tol 0.0006)
+PASS amplification put c64 synchronous device: 1.986175537109375 ~ 1.986 (tol 0.0006)
+PASS amplification replay native WAL: 1.0724890271104324 ~ 1.072489 (tol 1e-06)
+PASS amplification replay native device: 1.0759847618743055 ~ 1.075985 (tol 1e-06)
+PASS amplification replay synchronous WAL: 1.0724890271104324 ~ 1.072489 (tol 1e-06)
+PASS amplification replay synchronous device: 1.0763245416969804 ~ 1.076325 (tol 1e-06)
+== Section 8.4: padding share of the encoded size ==
+PASS padding share %: 0.8048214138104649 ~ 0.8 (tol 0.005)
+== Section 2: entries per 1 GiB index fragment ==
+PASS entries per cell at 32 B keys (millions): 13.421772800000001 ~ 13.4 (tol 0.05)
+PASS entries per cell at 8 B keys (millions): 19.17396114285714 ~ 19.2 (tol 0.05)
+PASS native entries at 32 B keys (millions): 24.403223272727274 ~ 24.4 (tol 0.05)
+PASS native entries at 8 B keys (millions): 53.687091200000005 ~ 53.7 (tol 0.05)
+== Sections 11-12: cross-store prose and figure data ==
+PASS xwrites 1 KiB TideHunter k/s/machine: 18.973142580989407 ~ 19.0 (tol 0.05)
+PASS xwrites 1 KiB Kvrocks k/s/machine: 27.95179121267611 ~ 28.0 (tol 0.05)
+PASS xwrites 64 KiB TideHunter k/s/machine: 7.145722272938068 ~ 7.1 (tol 0.05)
+PASS xwrites 64 KiB Kvrocks k/s/machine: 6.118600130614785 ~ 6.1 (tol 0.05)
+PASS xwrites 1 KiB TideHunter sync k/s/machine: 14.38530336158656 ~ 14.4 (tol 0.05)
+PASS xwrites 1 KiB Kvrocks sync k/s/machine: 10.030300273543627 ~ 10.0 (tol 0.05)
+PASS xwrites 1 KiB Valkey sync k/s/machine: 16.733245934533095 ~ 16.7 (tol 0.05)
+PASS xwrites 64 KiB TideHunter sync k/s/machine: 4.543804421168294 ~ 4.5 (tol 0.05)
+PASS xwrites 64 KiB Kvrocks sync k/s/machine: 3.581188565534199 ~ 3.6 (tol 0.05)
+PASS xwrites 64 KiB Valkey sync k/s/machine: 6.766654225340257 ~ 6.8 (tol 0.05)
+PASS xwrites 1 KiB TideHunter sync p99 ms: 0.472991 ~ 0.47 (tol 0.005)
+PASS xwrites 64 KiB TideHunter sync p99 ms: 1.3470250000000001 ~ 1.35 (tol 0.005)
+PASS xwrites TideHunter share of Valkey min %: 67.14994249524862 ~ 67.0 (tol 0.5)
+PASS xwrites TideHunter share of Valkey max %: 85.96839739203864 ~ 86.0 (tol 0.5)
+PASS xreads 1 KiB TideHunter k/s/machine: 31.5247841969397 ~ 31.5 (tol 0.05)
+PASS xreads 1 KiB TideHunter native k/s/machine: 31.806576258130246 ~ 31.8 (tol 0.05)
+PASS xreads 1 KiB TideHunter p50 us: 39.736 ~ 40.0 (tol 0.5)
+PASS xreads 1 KiB TideHunter native p50 us: 40.022 ~ 40.0 (tol 0.5)
+PASS xreads 1 KiB Kvrocks k/s/machine: 29.40852270260231 ~ 29.4 (tol 0.05)
+PASS xreads 1 KiB Kvrocks p50 us: 92.034 ~ 92.0 (tol 0.5)
+PASS xreads 1 KiB Valkey k/s/machine: 43.187188124198066 ~ 43.2 (tol 0.05)
+PASS xreads 1 KiB Valkey p50 us: 47.114 ~ 47.0 (tol 0.5)
+PASS xreads 64 KiB TideHunter k/s/machine: 23.254942526908394 ~ 23.3 (tol 0.05)
+PASS xreads 64 KiB TideHunter native k/s/machine: 22.761202546681822 ~ 22.8 (tol 0.05)
+PASS xreads 64 KiB TideHunter p50 us: 69.507 ~ 70.0 (tol 0.5)
+PASS xreads 64 KiB TideHunter p99 us: 122.34 ~ 122.0 (tol 0.5)
+PASS xreads 64 KiB TideHunter native p50 us: 71.254 ~ 71.0 (tol 0.5)
+PASS xreads 64 KiB TideHunter native p99 us: 126.007 ~ 126.0 (tol 0.5)
+PASS xreads 64 KiB Valkey k/s/machine: 18.684603886397607 ~ 18.7 (tol 0.05)
+PASS xreads 64 KiB Kvrocks k/s/machine: 12.105445702428609 ~ 12.1 (tol 0.05)
+PASS callers per storage machine: 3.2 ~ 3.2 (tol 0.01)
+PASS cross figure cross-writes rate_dev 1024
+PASS cross figure cross-writes p50 1024
+PASS cross figure cross-writes p99 1024
+PASS cross figure cross-writes rate_dev 65536
+PASS cross figure cross-writes p50 65536
+PASS cross figure cross-writes p99 65536
+PASS cross old figure cross-writes rate_dev 512
+PASS cross old figure cross-writes p50 512
+PASS cross old figure cross-writes p99 512
+PASS cross old figure cross-writes rate_dev 1024
+PASS cross old figure cross-writes p50 1024
+PASS cross old figure cross-writes p99 1024
+PASS cross old figure cross-writes rate_dev 4096
+PASS cross old figure cross-writes p50 4096
+PASS cross old figure cross-writes p99 4096
+PASS cross old figure cross-writes rate_dev 65536
+PASS cross old figure cross-writes p50 65536
+PASS cross old figure cross-writes p99 65536
+PASS cross old figure cross-writes rate_dev 512
+PASS cross old figure cross-writes p50 512
+PASS cross old figure cross-writes p99 512
+PASS cross old figure cross-writes rate_dev 1024
+PASS cross old figure cross-writes p50 1024
+PASS cross old figure cross-writes p99 1024
+PASS cross old figure cross-writes rate_dev 4096
+PASS cross old figure cross-writes p50 4096
+PASS cross old figure cross-writes p99 4096
+PASS cross old figure cross-writes rate_dev 65536
+PASS cross old figure cross-writes p50 65536
+PASS cross old figure cross-writes p99 65536
+PASS cross figure cross-writes rate_dev 1024
+PASS cross figure cross-writes p50 1024
+PASS cross figure cross-writes p99 1024
+PASS cross figure cross-writes rate_dev 65536
+PASS cross figure cross-writes p50 65536
+PASS cross figure cross-writes p99 65536
+PASS cross old figure cross-writes rate_dev 512
+PASS cross old figure cross-writes p50 512
+PASS cross old figure cross-writes p99 512
+PASS cross old figure cross-writes rate_dev 1024
+PASS cross old figure cross-writes p50 1024
+PASS cross old figure cross-writes p99 1024
+PASS cross old figure cross-writes rate_dev 4096
+PASS cross old figure cross-writes p50 4096
+PASS cross old figure cross-writes p99 4096
+PASS cross old figure cross-writes rate_dev 65536
+PASS cross old figure cross-writes p50 65536
+PASS cross old figure cross-writes p99 65536
+PASS cross old figure cross-writes rate_dev 512
+PASS cross old figure cross-writes p50 512
+PASS cross old figure cross-writes p99 512
+PASS cross old figure cross-writes rate_dev 1024
+PASS cross old figure cross-writes p50 1024
+PASS cross old figure cross-writes p99 1024
+PASS cross old figure cross-writes rate_dev 4096
+PASS cross old figure cross-writes p50 4096
+PASS cross old figure cross-writes p99 4096
+PASS cross old figure cross-writes rate_dev 65536
+PASS cross old figure cross-writes p50 65536
+PASS cross old figure cross-writes p99 65536
+PASS cross old figure cross-reads rate_dev 512
+PASS cross old figure cross-reads p50 512
+PASS cross old figure cross-reads p99 512
+PASS cross old figure cross-reads rate_dev 1024
+PASS cross old figure cross-reads p50 1024
+PASS cross old figure cross-reads p99 1024
+PASS cross old figure cross-reads rate_dev 4096
+PASS cross old figure cross-reads p50 4096
+PASS cross old figure cross-reads p99 4096
+PASS cross old figure cross-reads rate_dev 65536
+PASS cross old figure cross-reads p50 65536
+PASS cross old figure cross-reads p99 65536
+PASS cross old figure cross-reads rate_dev 512
+PASS cross old figure cross-reads p50 512
+PASS cross old figure cross-reads p99 512
+PASS cross old figure cross-reads rate_dev 1024
+PASS cross old figure cross-reads p50 1024
+PASS cross old figure cross-reads p99 1024
+PASS cross old figure cross-reads rate_dev 4096
+PASS cross old figure cross-reads p50 4096
+PASS cross old figure cross-reads p99 4096
+PASS cross old figure cross-reads rate_dev 65536
+PASS cross old figure cross-reads p50 65536
+PASS cross old figure cross-reads p99 65536
+PASS cross figure cross-reads rate_dev 1024
+PASS cross figure cross-reads p50 1024
+PASS cross figure cross-reads p99 1024
+PASS cross figure cross-reads rate_dev 65536
+PASS cross figure cross-reads p50 65536
+PASS cross figure cross-reads p99 65536
+PASS cross figure cross-reads rate_dev 1024
+PASS cross figure cross-reads p50 1024
+PASS cross figure cross-reads p99 1024
+PASS cross figure cross-reads rate_dev 65536
+PASS cross figure cross-reads p50 65536
+PASS cross figure cross-reads p99 65536
+PASS six old TideHunter points removed
+PASS pair contract client_shards
+PASS pair contract callers
+PASS pair contract coordinator_cache_bytes
+PASS pair contract distributed_owners
+PASS pair contract single_owners
+PASS pair read 64 Native single rate
+PASS pair read 64 Native single p50
+PASS pair read 64 Native single p99
+PASS pair read 64 Native single mean_inflight
+PASS pair read 64 Native distributed rate
+PASS pair read 64 Native distributed p50
+PASS pair read 64 Native distributed p99
+PASS pair read 64 Native distributed mean_inflight
+PASS pair read 64 Synchronous single rate
+PASS pair read 64 Synchronous single p50
+PASS pair read 64 Synchronous single p99
+PASS pair read 64 Synchronous single mean_inflight
+PASS pair read 64 Synchronous distributed rate
+PASS pair read 64 Synchronous distributed p50
+PASS pair read 64 Synchronous distributed p99
+PASS pair read 64 Synchronous distributed mean_inflight
+PASS pair read 256 Native single rate
+PASS pair read 256 Native single p50
+PASS pair read 256 Native single p99
+PASS pair read 256 Native single mean_inflight
+PASS pair read 256 Native distributed rate
+PASS pair read 256 Native distributed p50
+PASS pair read 256 Native distributed p99
+PASS pair read 256 Native distributed mean_inflight
+PASS pair read 256 Synchronous single rate
+PASS pair read 256 Synchronous single p50
+PASS pair read 256 Synchronous single p99
+PASS pair read 256 Synchronous single mean_inflight
+PASS pair read 256 Synchronous distributed rate
+PASS pair read 256 Synchronous distributed p50
+PASS pair read 256 Synchronous distributed p99
+PASS pair read 256 Synchronous distributed mean_inflight
+PASS pair read 1024 Native single rate
+PASS pair read 1024 Native single p50
+PASS pair read 1024 Native single p99
+PASS pair read 1024 Native single mean_inflight
+PASS pair read 1024 Native distributed rate
+PASS pair read 1024 Native distributed p50
+PASS pair read 1024 Native distributed p99
+PASS pair read 1024 Native distributed mean_inflight
+PASS pair read 1024 Synchronous single rate
+PASS pair read 1024 Synchronous single p50
+PASS pair read 1024 Synchronous single p99
+PASS pair read 1024 Synchronous single mean_inflight
+PASS pair read 1024 Synchronous distributed rate
+PASS pair read 1024 Synchronous distributed p50
+PASS pair read 1024 Synchronous distributed p99
+PASS pair read 1024 Synchronous distributed mean_inflight
+PASS pair read 8192 Native single rate
+PASS pair read 8192 Native single p50
+PASS pair read 8192 Native single p99
+PASS pair read 8192 Native single mean_inflight
+PASS pair read 8192 Native distributed rate
+PASS pair read 8192 Native distributed p50
+PASS pair read 8192 Native distributed p99
+PASS pair read 8192 Native distributed mean_inflight
+PASS pair read 8192 Synchronous single rate
+PASS pair read 8192 Synchronous single p50
+PASS pair read 8192 Synchronous single p99
+PASS pair read 8192 Synchronous single mean_inflight
+PASS pair read 8192 Synchronous distributed rate
+PASS pair read 8192 Synchronous distributed p50
+PASS pair read 8192 Synchronous distributed p99
+PASS pair read 8192 Synchronous distributed mean_inflight
+PASS pair read 65536 Native single rate
+PASS pair read 65536 Native single p50
+PASS pair read 65536 Native single p99
+PASS pair read 65536 Native single mean_inflight
+PASS pair read 65536 Native distributed rate
+PASS pair read 65536 Native distributed p50
+PASS pair read 65536 Native distributed p99
+PASS pair read 65536 Native distributed mean_inflight
+PASS pair read 65536 Synchronous single rate
+PASS pair read 65536 Synchronous single p50
+PASS pair read 65536 Synchronous single p99
+PASS pair read 65536 Synchronous single mean_inflight
+PASS pair read 65536 Synchronous distributed rate
+PASS pair read 65536 Synchronous distributed p50
+PASS pair read 65536 Synchronous distributed p99
+PASS pair read 65536 Synchronous distributed mean_inflight
+PASS pair write 64 Native single rate
+PASS pair write 64 Native single p50
+PASS pair write 64 Native single p99
+PASS pair write 64 Native single mean_inflight
+PASS pair write 64 Native distributed rate
+PASS pair write 64 Native distributed p50
+PASS pair write 64 Native distributed p99
+PASS pair write 64 Native distributed mean_inflight
+PASS pair write 64 Synchronous single rate
+PASS pair write 64 Synchronous single p50
+PASS pair write 64 Synchronous single p99
+PASS pair write 64 Synchronous single mean_inflight
+PASS pair write 64 Synchronous distributed rate
+PASS pair write 64 Synchronous distributed p50
+PASS pair write 64 Synchronous distributed p99
+PASS pair write 64 Synchronous distributed mean_inflight
+PASS pair write 256 Native single rate
+PASS pair write 256 Native single p50
+PASS pair write 256 Native single p99
+PASS pair write 256 Native single mean_inflight
+PASS pair write 256 Native distributed rate
+PASS pair write 256 Native distributed p50
+PASS pair write 256 Native distributed p99
+PASS pair write 256 Native distributed mean_inflight
+PASS pair write 256 Synchronous single rate
+PASS pair write 256 Synchronous single p50
+PASS pair write 256 Synchronous single p99
+PASS pair write 256 Synchronous single mean_inflight
+PASS pair write 256 Synchronous distributed rate
+PASS pair write 256 Synchronous distributed p50
+PASS pair write 256 Synchronous distributed p99
+PASS pair write 256 Synchronous distributed mean_inflight
+PASS pair write 1024 Native single rate
+PASS pair write 1024 Native single p50
+PASS pair write 1024 Native single p99
+PASS pair write 1024 Native single mean_inflight
+PASS pair write 1024 Native distributed rate
+PASS pair write 1024 Native distributed p50
+PASS pair write 1024 Native distributed p99
+PASS pair write 1024 Native distributed mean_inflight
+PASS pair write 1024 Synchronous single rate
+PASS pair write 1024 Synchronous single p50
+PASS pair write 1024 Synchronous single p99
+PASS pair write 1024 Synchronous single mean_inflight
+PASS pair write 1024 Synchronous distributed rate
+PASS pair write 1024 Synchronous distributed p50
+PASS pair write 1024 Synchronous distributed p99
+PASS pair write 1024 Synchronous distributed mean_inflight
+PASS pair write 8192 Native single rate
+PASS pair write 8192 Native single p50
+PASS pair write 8192 Native single p99
+PASS pair write 8192 Native single mean_inflight
+PASS pair write 8192 Native distributed rate
+PASS pair write 8192 Native distributed p50
+PASS pair write 8192 Native distributed p99
+PASS pair write 8192 Native distributed mean_inflight
+PASS pair write 8192 Synchronous single rate
+PASS pair write 8192 Synchronous single p50
+PASS pair write 8192 Synchronous single p99
+PASS pair write 8192 Synchronous single mean_inflight
+PASS pair write 8192 Synchronous distributed rate
+PASS pair write 8192 Synchronous distributed p50
+PASS pair write 8192 Synchronous distributed p99
+PASS pair write 8192 Synchronous distributed mean_inflight
+PASS pair write 65536 Native single rate
+PASS pair write 65536 Native single p50
+PASS pair write 65536 Native single p99
+PASS pair write 65536 Native single mean_inflight
+PASS pair write 65536 Native distributed rate
+PASS pair write 65536 Native distributed p50
+PASS pair write 65536 Native distributed p99
+PASS pair write 65536 Native distributed mean_inflight
+PASS pair write 65536 Synchronous single rate
+PASS pair write 65536 Synchronous single p50
+PASS pair write 65536 Synchronous single p99
+PASS pair write 65536 Synchronous single mean_inflight
+PASS pair write 65536 Synchronous distributed rate
+PASS pair write 65536 Synchronous distributed p50
+PASS pair write 65536 Synchronous distributed p99
+PASS pair write 65536 Synchronous distributed mean_inflight
+PASS pair read 8K single page k/s: 221.42280041248657 ~ 221.0 (tol 0.5)
+PASS pair read 8K dist native k/s: 181.3741430532935 ~ 181.0 (tol 0.5)
+PASS pair read 8K single group k/s: 220.88112639070988 ~ 221.0 (tol 0.5)
+PASS pair read 8K dist sync k/s: 182.97605395744284 ~ 183.0 (tol 0.5)
+PASS pair read 64K single page k/s: 202.3291613399456 ~ 202.0 (tol 0.5)
+PASS pair read 64K dist native k/s: 113.80601273340912 ~ 114.0 (tol 0.5)
+PASS pair read 64K single group k/s: 184.86761114036779 ~ 185.0 (tol 0.5)
+PASS pair read 64K dist sync k/s: 116.27471263454198 ~ 116.0 (tol 0.5)
+PASS pair write 1K single page k/s: 221.81846736219606 ~ 222.0 (tol 0.5)
+PASS pair write 1K dist native k/s: 94.86571290494702 ~ 95.0 (tol 0.5)
+PASS pair write 1K single group k/s: 115.21799957192688 ~ 115.0 (tol 0.5)
+PASS pair write 1K dist sync k/s: 71.9265168079328 ~ 72.0 (tol 0.5)
+PASS pair write 64K single group k/s: 13.170530358254151 ~ 13.2 (tol 0.05)
+PASS pair write 64K dist sync k/s: 22.719022105841468 ~ 22.7 (tol 0.05)
+PASS pair write 64K sync ratio: 1.7249891604860959 ~ 1.72 (tol 0.01)
+PASS pair read 8K single page inflight: 0.5400123787662731 ~ 0.54 (tol 0.05)
+PASS pair read 8K dist native inflight: 9.125230415484802 ~ 9.1 (tol 0.05)
+PASS pair read 8K single group inflight: 0.4342082164687599 ~ 0.43 (tol 0.05)
+PASS pair read 8K dist sync inflight: 9.004637867360858 ~ 9.0 (tol 0.05)
+PASS pair read 64K single page inflight: 2.9227103097649088 ~ 2.9 (tol 0.05)
+PASS pair read 64K single group inflight: 2.545502571808159 ~ 2.55 (tol 0.05)
+PASS pair read 64K dist native inflight: 8.597941806034461 ~ 8.6 (tol 0.05)
+PASS pair read 64K dist sync inflight: 8.6189130500197 ~ 8.6 (tol 0.05)
+PASS pair write 1K single page inflight: 0.706754144880602 ~ 0.71 (tol 0.05)
+PASS pair write 1K dist native inflight: 13.796117254762288 ~ 13.8 (tol 0.05)
+PASS pair write 1K single group inflight: 12.503057454203729 ~ 12.5 (tol 0.05)
+PASS pair write 1K dist sync inflight: 14.4535248374502 ~ 14.5 (tol 0.05)
+PASS pair write 64K dist sync inflight: 14.687176653986132 ~ 14.7 (tol 0.05)
+PASS pair write 64K single group inflight: 14.988607433361803 ~ 15.0 (tol 0.05)
+PASS pair read 8K single page p50: 2.4356666666666666 ~ 2.4 (tol 0.5)
+PASS pair read 8K single page p99: 3.7736666666666667 ~ 3.7 (tol 0.5)
+PASS pair read 8K single group p50: 1.8973333333333333 ~ 1.9 (tol 0.5)
+PASS pair read 8K single group p99: 2.856666666666667 ~ 3.0 (tol 0.5)
+PASS pair read 8K dist native p50: 45.504333333333335 ~ 45.5 (tol 0.5)
+PASS pair read 8K dist native p99: 86.63 ~ 86.6 (tol 0.5)
+PASS pair read 8K dist sync p50: 44.785000000000004 ~ 44.8 (tol 0.5)
+PASS pair read 8K dist sync p99: 84.75033333333333 ~ 84.8 (tol 0.5)
+PASS pair write 64K single group p50: 1116.992 ~ 1117.0 (tol 0.5)
+PASS pair write 64K single group p99: 1443.332 ~ 1443.0 (tol 0.5)
+PASS pair write 64K dist sync p50: 598.117 ~ 598.0 (tol 0.5)
+PASS pair write 64K dist sync p99: 1347.025 ~ 1347.0 (tol 0.5)
+PASS pair native 1K mean latency us: 44.03868298339844 ~ 44.0 (tol 0.5)
+PASS pair 256 mean latency us: 44.61593530273438 ~ 44.6 (tol 0.5)
+PASS pair sync 1K rate k/s: 157.6239209846985 ~ 157.6 (tol 0.05)
+PASS pair sync 1K inflight: 6.904781163371902 ~ 6.9 (tol 0.005)
+PASS pair sync 1K mean latency us: 43.80541430664062 ~ 43.8 (tol 0.5)
+PASS pair callers per storage machine: 3.2 ~ 3.2 (tol 0.01)
+PASS read measurement operations 8192
+PASS write measurement operations 4096
+PASS pair window min ms: 17.9013 ~ 18.0 (tol 0.5)
+PASS pair window max ms: 310.997347 ~ 311.0 (tol 0.5)
+PASS pair read window min ms: 35.615631 ~ 36.0 (tol 0.5)
+PASS pair read window max ms: 71.982137 ~ 72.0 (tol 0.5)
+PASS pair distributed native read 1K k/s: 159.0328812906512 ~ 159.0 (tol 0.05)
+PASS pair distributed native read 1K inflight: 7.003598643095426 ~ 7.0 (tol 0.005)
+PASS pair distributed native read 256 k/s: 197.92717671572322 ~ 197.9 (tol 0.05)
+PASS pair distributed native read 256 inflight: 8.83070611100158 ~ 8.83 (tol 0.005)
+PASS pair distributed native read 8K r0 k/s: 182.94498912066885 ~ 182.9 (tol 0.05)
+PASS pair distributed native read 8K r0 inflight: 9.331155375322187 ~ 9.33 (tol 0.005)
+PASS pair distributed read p50 min: 39.581 ~ 39.6 (tol 0.05)
+PASS pair distributed read p50 max: 45.94 ~ 45.9 (tol 0.05)
+PASS pair single read inflight min: 0.27528618176861064 ~ 0.28 (tol 0.005)
+PASS pair single read inflight max: 0.5621463705788227 ~ 0.56 (tol 0.005)
+PASS historical competing window min ms: 32.901897999999996 ~ 33.0 (tol 0.5)
+PASS historical competing window max ms: 527.372748 ~ 527.0 (tol 0.5)
+PASS historical competing inflight min: 6.945232628186378 ~ 6.9 (tol 0.05)
+PASS historical competing inflight max: 15.84434234631982 ~ 15.8 (tol 0.05)
+PASS hist old valkey_tcp put 64 rate
+PASS hist old valkey_tcp put 64 p50
+PASS hist old valkey_tcp put 256 rate
+PASS hist old valkey_tcp put 256 p50
+PASS hist old valkey_tcp put 1024 rate
+PASS hist old valkey_tcp put 1024 p50
+PASS hist old valkey_tcp put 8192 rate
+PASS hist old valkey_tcp put 8192 p50
+PASS hist old valkey_tcp put 65536 rate
+PASS hist old valkey_tcp put 65536 p50
+PASS hist old valkey_rdma put 64 rate
+PASS hist old valkey_rdma put 64 p50
+PASS hist old valkey_rdma put 256 rate
+PASS hist old valkey_rdma put 256 p50
+PASS hist old valkey_rdma put 1024 rate
+PASS hist old valkey_rdma put 1024 p50
+PASS hist old valkey_rdma put 8192 rate
+PASS hist old valkey_rdma put 8192 p50
+PASS hist old valkey_rdma put 65536 rate
+PASS hist old valkey_rdma put 65536 p50
+PASS hist old garnet put 64 rate
+PASS hist old garnet put 64 p50
+PASS hist old garnet put 256 rate
+PASS hist old garnet put 256 p50
+PASS hist old garnet put 1024 rate
+PASS hist old garnet put 1024 p50
+PASS hist old garnet put 8192 rate
+PASS hist old garnet put 8192 p50
+PASS hist old garnet put 65536 rate
+PASS hist old garnet put 65536 p50
+PASS hist old kvrocks put 64 rate
+PASS hist old kvrocks put 64 p50
+PASS hist old kvrocks put 256 rate
+PASS hist old kvrocks put 256 p50
+PASS hist old kvrocks put 1024 rate
+PASS hist old kvrocks put 1024 p50
+PASS hist old kvrocks put 8192 rate
+PASS hist old kvrocks put 8192 p50
+PASS hist old kvrocks put 65536 rate
+PASS hist old kvrocks put 65536 p50
+PASS hist old cassandra put 64 rate
+PASS hist old cassandra put 64 p50
+PASS hist old cassandra put 256 rate
+PASS hist old cassandra put 256 p50
+PASS hist old cassandra put 1024 rate
+PASS hist old cassandra put 1024 p50
+PASS hist old cassandra put 8192 rate
+PASS hist old cassandra put 8192 p50
+PASS hist old cassandra put 65536 rate
+PASS hist old cassandra put 65536 p50
+PASS hist old tikv put 64 rate
+PASS hist old tikv put 64 p50
+PASS hist old tikv put 256 rate
+PASS hist old tikv put 256 p50
+PASS hist old tikv put 1024 rate
+PASS hist old tikv put 1024 p50
+PASS hist old tikv put 8192 rate
+PASS hist old tikv put 8192 p50
+PASS hist old tikv put 65536 rate
+PASS hist old tikv put 65536 p50
+PASS hist old foundationdb put 64 rate
+PASS hist old foundationdb put 64 p50
+PASS hist old foundationdb put 256 rate
+PASS hist old foundationdb put 256 p50
+PASS hist old foundationdb put 1024 rate
+PASS hist old foundationdb put 1024 p50
+PASS hist old foundationdb put 8192 rate
+PASS hist old foundationdb put 8192 p50
+PASS hist old foundationdb put 65536 rate
+PASS hist old foundationdb put 65536 p50
+PASS hist old valkey_tcp read 64 rate
+PASS hist old valkey_tcp read 64 p50
+PASS hist old valkey_tcp read 256 rate
+PASS hist old valkey_tcp read 256 p50
+PASS hist old valkey_tcp read 1024 rate
+PASS hist old valkey_tcp read 1024 p50
+PASS hist old valkey_tcp read 8192 rate
+PASS hist old valkey_tcp read 8192 p50
+PASS hist old valkey_tcp read 65536 rate
+PASS hist old valkey_tcp read 65536 p50
+PASS hist old valkey_rdma read 64 rate
+PASS hist old valkey_rdma read 64 p50
+PASS hist old valkey_rdma read 256 rate
+PASS hist old valkey_rdma read 256 p50
+PASS hist old valkey_rdma read 1024 rate
+PASS hist old valkey_rdma read 1024 p50
+PASS hist old valkey_rdma read 8192 rate
+PASS hist old valkey_rdma read 8192 p50
+PASS hist old valkey_rdma read 65536 rate
+PASS hist old valkey_rdma read 65536 p50
+PASS hist old garnet read 64 rate
+PASS hist old garnet read 64 p50
+PASS hist old garnet read 256 rate
+PASS hist old garnet read 256 p50
+PASS hist old garnet read 1024 rate
+PASS hist old garnet read 1024 p50
+PASS hist old garnet read 8192 rate
+PASS hist old garnet read 8192 p50
+PASS hist old garnet read 65536 rate
+PASS hist old garnet read 65536 p50
+PASS hist old kvrocks read 64 rate
+PASS hist old kvrocks read 64 p50
+PASS hist old kvrocks read 256 rate
+PASS hist old kvrocks read 256 p50
+PASS hist old kvrocks read 1024 rate
+PASS hist old kvrocks read 1024 p50
+PASS hist old kvrocks read 8192 rate
+PASS hist old kvrocks read 8192 p50
+PASS hist old kvrocks read 65536 rate
+PASS hist old kvrocks read 65536 p50
+PASS hist old cassandra read 64 rate
+PASS hist old cassandra read 64 p50
+PASS hist old cassandra read 256 rate
+PASS hist old cassandra read 256 p50
+PASS hist old cassandra read 1024 rate
+PASS hist old cassandra read 1024 p50
+PASS hist old cassandra read 8192 rate
+PASS hist old cassandra read 8192 p50
+PASS hist old cassandra read 65536 rate
+PASS hist old cassandra read 65536 p50
+PASS hist old tikv read 64 rate
+PASS hist old tikv read 64 p50
+PASS hist old tikv read 256 rate
+PASS hist old tikv read 256 p50
+PASS hist old tikv read 1024 rate
+PASS hist old tikv read 1024 p50
+PASS hist old tikv read 8192 rate
+PASS hist old tikv read 8192 p50
+PASS hist old tikv read 65536 rate
+PASS hist old tikv read 65536 p50
+PASS hist old foundationdb read 64 rate
+PASS hist old foundationdb read 64 p50
+PASS hist old foundationdb read 256 rate
+PASS hist old foundationdb read 256 p50
+PASS hist old foundationdb read 1024 rate
+PASS hist old foundationdb read 1024 p50
+PASS hist old foundationdb read 8192 rate
+PASS hist old foundationdb read 8192 p50
+PASS hist old foundationdb read 65536 rate
+PASS hist old foundationdb read 65536 p50
+PASS hist local_page_cache put 64 rate
+PASS hist local_page_cache put 64 p50
+PASS hist local_page_cache put 256 rate
+PASS hist local_page_cache put 256 p50
+PASS hist local_page_cache put 1024 rate
+PASS hist local_page_cache put 1024 p50
+PASS hist local_page_cache put 8192 rate
+PASS hist local_page_cache put 8192 p50
+PASS hist local_page_cache put 65536 rate
+PASS hist local_page_cache put 65536 p50
+PASS hist local_page_cache read 64 rate
+PASS hist local_page_cache read 64 p50
+PASS hist local_page_cache read 256 rate
+PASS hist local_page_cache read 256 p50
+PASS hist local_page_cache read 1024 rate
+PASS hist local_page_cache read 1024 p50
+PASS hist local_page_cache read 8192 rate
+PASS hist local_page_cache read 8192 p50
+PASS hist local_page_cache read 65536 rate
+PASS hist local_page_cache read 65536 p50
+PASS hist local_group_barrier put 64 rate
+PASS hist local_group_barrier put 64 p50
+PASS hist local_group_barrier put 256 rate
+PASS hist local_group_barrier put 256 p50
+PASS hist local_group_barrier put 1024 rate
+PASS hist local_group_barrier put 1024 p50
+PASS hist local_group_barrier put 8192 rate
+PASS hist local_group_barrier put 8192 p50
+PASS hist local_group_barrier put 65536 rate
+PASS hist local_group_barrier put 65536 p50
+PASS hist local_group_barrier read 64 rate
+PASS hist local_group_barrier read 64 p50
+PASS hist local_group_barrier read 256 rate
+PASS hist local_group_barrier read 256 p50
+PASS hist local_group_barrier read 1024 rate
+PASS hist local_group_barrier read 1024 p50
+PASS hist local_group_barrier read 8192 rate
+PASS hist local_group_barrier read 8192 p50
+PASS hist local_group_barrier read 65536 rate
+PASS hist local_group_barrier read 65536 p50
+PASS hist distributed_native put 64 rate
+PASS hist distributed_native put 64 p50
+PASS hist distributed_native put 256 rate
+PASS hist distributed_native put 256 p50
+PASS hist distributed_native put 1024 rate
+PASS hist distributed_native put 1024 p50
+PASS hist distributed_native put 8192 rate
+PASS hist distributed_native put 8192 p50
+PASS hist distributed_native put 65536 rate
+PASS hist distributed_native put 65536 p50
+PASS hist distributed_native read 64 rate
+PASS hist distributed_native read 64 p50
+PASS hist distributed_native read 256 rate
+PASS hist distributed_native read 256 p50
+PASS hist distributed_native read 1024 rate
+PASS hist distributed_native read 1024 p50
+PASS hist distributed_native read 8192 rate
+PASS hist distributed_native read 8192 p50
+PASS hist distributed_native read 65536 rate
+PASS hist distributed_native read 65536 p50
+PASS hist distributed_synchronous put 64 rate
+PASS hist distributed_synchronous put 64 p50
+PASS hist distributed_synchronous put 256 rate
+PASS hist distributed_synchronous put 256 p50
+PASS hist distributed_synchronous put 1024 rate
+PASS hist distributed_synchronous put 1024 p50
+PASS hist distributed_synchronous put 8192 rate
+PASS hist distributed_synchronous put 8192 p50
+PASS hist distributed_synchronous put 65536 rate
+PASS hist distributed_synchronous put 65536 p50
+PASS hist distributed_synchronous read 64 rate
+PASS hist distributed_synchronous read 64 p50
+PASS hist distributed_synchronous read 256 rate
+PASS hist distributed_synchronous read 256 p50
+PASS hist distributed_synchronous read 1024 rate
+PASS hist distributed_synchronous read 1024 p50
+PASS hist distributed_synchronous read 8192 rate
+PASS hist distributed_synchronous read 8192 p50
+PASS hist distributed_synchronous read 65536 rate
+PASS hist distributed_synchronous read 65536 p50
+PASS caption provenance 188840a0
+PASS caption provenance bench-75fce0a4830d4a5e
+PASS caption provenance 57bcabf0
+PASS caption provenance bench-64c50a2044ae4b8c
+PASS caption provenance 82c40918
+PASS caption provenance one run per cell
+PASS caption provenance mean of three runs
+PASS caption provenance 93796870
+PASS caption provenance ANALYSIS-2026-11-30.md
+PASS caption provenance 220--230k
+PASS caption provenance client\_shards
+PASS point-mapping rows 216
+PASS new-cell cohort primary_rf1
+PASS new-cell callers 16
+PASS seven competing stores
+PASS cross-store sizes 512/1024/4096/65536
+PASS five-owner revision
+PASS five-owner fleet
+PASS five-owner owners
+PASS native-twin revision
+PASS native-twin fleet
+PASS native-twin owners
+
+681 checks, 0 failures
+ALL VALUES MATCH THE COPIED INPUTS
