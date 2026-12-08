@@ -1971,7 +1971,27 @@ impl PublisherActor {
                     }
                     #[cfg(test)]
                     ControlMsg::Inspect { apply, reply } => {
+                        // Parallel: the retry window lives in `shared.recent`
+                        // under its own lock and the publication-state slot is
+                        // empty. Swap the live window into `state.recent` so the
+                        // inspection closure sees and may edit it, then swap it
+                        // back. The `ReceiptIndex` travels with the window, so a
+                        // probe stays valid; the shared lock serialises harvester
+                        // pushes, and no path takes the state lock under the
+                        // window lock, so there is no cycle. Default mode keeps
+                        // the window in `state.recent` and swaps nothing.
+                        let mut window = self
+                            .shared
+                            .recent
+                            .as_ref()
+                            .map(|w| w.lock().unwrap_or_else(|e| e.into_inner()));
+                        if let Some(w) = window.as_mut() {
+                            std::mem::swap(&mut state.recent, w);
+                        }
                         apply(&mut state);
+                        if let Some(w) = window.as_mut() {
+                            std::mem::swap(&mut state.recent, w);
+                        }
                         let _ = reply.send(());
                     }
                 }
