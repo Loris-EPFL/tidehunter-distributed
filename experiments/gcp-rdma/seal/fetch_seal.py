@@ -27,13 +27,13 @@ from pathlib import Path
 
 SEAL_ROOT = Path(__file__).resolve().parent
 KIND = 'campaign-seal-artifact'
-CAMPAIGNS = ('five-owner', 'perf', 'native-twin')
+CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin')
 PACKAGE_FILES = ('campaign-manifest.json', 'package-receipt.json')
 
 
 def sealed_campaigns(manifest):
     """The campaigns one seal covers. An older seal without the key covered all three."""
-    names = manifest.get('campaign_set', list(CAMPAIGNS))
+    names = manifest.get('campaign_set', ['five-owner', 'perf', 'native-twin'])
     if (not isinstance(names, list) or not names or len(set(names)) != len(names)
             or set(names) - set(CAMPAIGNS)
             or set(names) != set(manifest.get('campaigns') or {})):
