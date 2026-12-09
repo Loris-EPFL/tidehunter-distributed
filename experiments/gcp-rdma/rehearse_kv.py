@@ -212,6 +212,35 @@ def scope_for(tag, work, addresses=OWNER_ADDRESSES):
                  work=Path(work), image_root=Path(work) / "images" / ("reh-" + tag))
 
 
+def _mount_source_device(path):
+    """The major:minor of the whole disk whose mount longest-prefixes `path`.
+
+    `cold_device_trace.resolve_device` derives the device from st_dev, which
+    is not a block-device number on file systems such as btrfs. The rehearsal
+    work tree sits on such a file system, so the snapshot falls back to the
+    mount source of the owner storage path.
+    """
+    text = str(path)
+    best = None
+    for line in Path("/proc/mounts").read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        source, target = fields[0].split("[", 1)[0], fields[1]
+        if text.startswith(target) and (best is None or len(target) > len(best[0])):
+            best = (target, source)
+    if best is None:
+        raise ValueError("no mount covers the path: " + text)
+    name = Path(best[1]).name
+    if re.fullmatch(r".+p\d+", name):
+        # A partition (nvme0n1p1) resolves to its whole disk.
+        name = re.sub(r"p\d+$", "", name)
+    device = (Path("/sys/block") / name / "dev").read_text().strip()
+    if not re.fullmatch(r"\d+:\d+", device):
+        raise ValueError("mount source is not a block device: " + best[1])
+    return device
+
+
 # ---------------------------------------------------------------------------
 # Cell selection.
 # ---------------------------------------------------------------------------
@@ -1449,7 +1478,10 @@ class ContainerFleet:
             name = self.name(role)
             if docker("inspect", name, check=False).returncode == 0:
                 docker("rm", "-f", name, check=False, timeout=60)
-            memory = "1500m" if role == COORDINATOR else "900m"
+            # The coordinator container hosts the campaign-B read charge:
+            # 4 lanes x 5 owners x 8 grants x 16 MiB + 64 MiB pending window =
+            # 2624 MiB. It must exceed the admitted read allowance.
+            memory = "4g" if role == COORDINATOR else "900m"
             argv = ["run", "-d", "--name", self.name(role),
                     "--privileged", "--network", "host", "--pid", "host",
                     "--cgroupns", "host", "--memory", memory,
@@ -2029,6 +2061,42 @@ class ContainerMode:
                 import local_dry_run
                 result["scoped_file_eviction"] = local_dry_run.scoped_file_eviction(
                     self.fixture, paths)
+        # The guest-side snapshot proves a GCP Local SSD model before it records
+        # device counters. This kernel has no such device, and the work tree can
+        # sit on a file system whose st_dev is not a block-device number: resolve
+        # the owner's backing device and, when that is impossible, the device
+        # mounting the owner storage path. The snapshot keeps its "no physical
+        # disk claim" scope and names the source it used.
+        resource_job = request.get("resource_job")
+        if (isinstance(resource_job, dict) and resource_job.get("device_counters")
+                and 0 <= index < resource_job.get("owner_count", OWNER_COUNT)):
+            import cloud_campaign
+            import cold_device_trace
+            if resource_job.get("backend") in cloud_campaign.TRANSPORTS:
+                try:
+                    owner_case = request.get("resource_owner_case") or resource_job["case_id"]
+                    owner_root = (Path(self.fixture) / "cells" / owner_case
+                                  / f"node-{index}" / "storage")
+                    try:
+                        mapping = cold_device_trace.resolve_device(owner_root)
+                        device_source = "owner_storage_device"
+                    except (OSError, ValueError):
+                        device_source = "mount_source_device"
+                        mapping = {"device": _mount_source_device(owner_root)}
+                    major, minor = map(int, mapping["device"].split(":"))
+                    matches = [tuple(int(row[column]) for column in (3, 5, 7, 9))
+                               for row in (line.split()
+                                           for line in result["diskstats"].splitlines())
+                               if len(row) >= 10 and row[0] == str(major)
+                               and row[1] == str(minor)]
+                    if len(matches) != 1 or any(value < 0 for value in matches[0]):
+                        raise ValueError("physical device counters unavailable")
+                    result["media_device"] = dict(
+                        zip(("owner_index", "major", "minor", "read_ops", "read_sectors",
+                             "write_ops", "write_sectors", "device_source"),
+                            (index, major, minor, *matches[0], device_source)))
+                except (OSError, ValueError, KeyError) as exc:
+                    result["media_device_error"] = f"{type(exc).__name__}: {exc}"
         if group:
             result["resource_accounting"] = resource_accounting.capture(
                 index, boot, [{"role": role, "cgroup": group}])
@@ -2164,7 +2232,10 @@ def load_cells(args, tag):
         return spec, apply_contract_arm(
             [prepare_cell(by_id[name], tag, args.max_keys) for name in sorted(wanted)],
             args)
-    selected = select_cells(jobs)
+    # An explicit job list bypasses the family selection: campaign-B profiles
+    # are not among the legacy families and select_cells would refuse them. The
+    # given jobs still pass through prepare_cell like any selected cell.
+    selected = jobs if args.jobs is not None else select_cells(jobs)
     cells = [prepare_cell(job, tag, args.max_keys) for job in selected]
     if args.cells is not None:
         wanted = {name.strip() for name in args.cells.split(",") if name.strip()}
@@ -2391,7 +2462,7 @@ def build_config(*, scope, spec, cells, binary, libs, engine, revision, deadline
                   "nodes": [{"instance_id": f"rehearsal-{index}",
                              "address": address, "rdma_address": address}
                             for index, address in enumerate(OWNER_ADDRESSES)],
-                  "client_cpus": 2, "client_memory_mib": 1400,
+                  "client_cpus": 2, "client_memory_mib": 4096,
                   "server_cpus": 1, "server_memory_mib": 800},
         "prefix": "reh-" + scope.tag, "binary": str(binary),
         "binary_sha256": sha256_file(binary),
