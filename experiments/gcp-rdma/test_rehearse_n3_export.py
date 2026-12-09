@@ -136,7 +136,8 @@ class N3ExportProvenanceTest(unittest.TestCase):
              mock.patch.object(rehearse_pairs, 'assert_native_no_nvmet',
                                return_value={}), \
              mock.patch.object(rehearse_launch, 'NativeTeardown', _Teardown):
-            return rehearse_launch.stage_n3(None, work, HERE_ENGINE,
+            args = rehearse_launch.parse_args(['--campaign', 'native-twin'])
+            return rehearse_launch.stage_n3(args, work, HERE_ENGINE,
                                             seal, '0' * 40)
 
     def test_accepts_the_sealed_source_digest(self):

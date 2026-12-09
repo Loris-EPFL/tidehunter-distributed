@@ -302,8 +302,10 @@ def parse_args(argv):
     parser.add_argument('--driver-image', default=None)
     parser.add_argument('--build-image', default=DEFAULT_BUILD_IMAGE)
     parser.add_argument('--engine', type=Path, default=None)
-    parser.add_argument('--campaign', choices=('five-owner', 'native-twin'),
+    parser.add_argument('--campaign', choices=('five-owner', 'native-twin', 'b-twin-rehearsal'),
                         default='five-owner')
+    parser.add_argument('--skip-case-ids', default=None,
+                        help='comma-separated case ids a rehearsal N2 run skips')
     parser.add_argument('--seal-campaigns', default='five-owner native-twin',
                         help='campaigns the seal plans and admits (space separated); '
                              'the next launch runs the five-owner fleet with its '
@@ -352,6 +354,8 @@ def plan(args, revision):
     import manual_campaign
     if args.campaign == 'native-twin':
         return native_plan(revision)
+    if args.campaign == 'b-twin-rehearsal':
+        return campaign_b_rehearsal_plan(revision)
     matrix = manual_campaign.dry_run(None)
     spec = {'suite': 'kv', 'owners': 5, 'cells': matrix['cells'],
             'tiers': ['synchronous', 'native'],
@@ -396,6 +400,31 @@ def native_plan(revision):
         'root_steps': [],
         'root_note': ('none: the native twin selects no RDMA backend, starts no '
                       'nvmet target, and needs no kernel module or rxe device'),
+    }
+
+
+def campaign_b_rehearsal_plan(revision):
+    import manual_campaign
+    matrix = manual_campaign.dry_run(manual_campaign.REHEARSAL_SPECS['b-twin-rehearsal'])
+    return {
+        'schema_version': 1,
+        'campaign': 'b-twin-rehearsal',
+        'revision': revision,
+        'cells': matrix['cells'],
+        'ids': matrix['ids'],
+        'matrix_sha256': matrix['matrix_sha256'],
+        'spec_sha256': matrix['spec_sha256'],
+        'executed_keys': matrix['executed_keys'],
+        'case_limits': matrix['case_limits'],
+        'modeled_minutes': matrix['modeled_minutes'],
+        'reservation_hours': matrix['reservation_hours'],
+        'ceiling_cents': matrix['ceiling_cents'],
+        'compute_cents': matrix['compute_cents'],
+        'expected_wall_time': '30-60 min (5 native cells on one host)',
+        'expected_resources': '1 guest container 2g, 10-20 GiB RAM, 40-60 GiB disk',
+        'root_steps': [],
+        'root_note': ('none: the rehearsal twin selects no RDMA backend and needs '
+                      'no kernel module or rxe device'),
     }
 
 
@@ -629,6 +658,8 @@ def inner(args):
     store_dir = work / 'store'
     tag = sanitize_tag(args.tag)
     revision = args.revision or git('rev-parse', 'HEAD', cwd=engine)
+    if args.campaign == 'b-twin-rehearsal':
+        raise RehearsalError('the campaign B rehearsal runs only through --staged N1-N3')
     if args.campaign == 'native-twin':
         return native_inner(args, work, engine, seal, revision, output, guest_root, store_dir)
     # Config and package root come from the seal's own five-owner campaign.
@@ -1348,8 +1379,9 @@ def stage_inputs(args, work, engine, seal, revision):
             upstream = {'S4': 'S3', 'S5': 'S4', 'S6': 'S5'}[stage]
             base[upstream.lower()] = _receipt_inputs(work, upstream)
         elif stage in ('N1', 'N2', 'N3'):
-            base['native_spec'] = manual_campaign._digest(
-                manual_campaign._json(manual_campaign.native_twin_spec()))
+            campaign_name, campaign_spec = _campaign_spec(args)
+            base['campaign'] = campaign_name
+            base['native_spec'] = manual_campaign._digest(manual_campaign._json(campaign_spec))
             base['image'] = args.image
             base['harness_files'] = {
                 name: sha256_file(HERE / name) for name in (
@@ -1370,6 +1402,7 @@ def stage_inputs(args, work, engine, seal, revision):
                 base['s3'] = _receipt_inputs(work, 'S3')
             elif stage == 'N2':
                 base['n1'] = _receipt_inputs(work, 'N1')
+                base['skip_case_ids'] = args.skip_case_ids or ''
             elif stage == 'N3':
                 base['n2'] = _receipt_inputs(work, 'N2')
         return base
@@ -1965,6 +1998,24 @@ def native_image_receipt(*, work, seal_dir, receipt, run, base_image,
                           'sha256': hashlib.sha256(raw).hexdigest()}}
 
 
+def _campaign_spec(args):
+    """The spec of the selected native campaign, else the reviewed twin."""
+    import manual_campaign
+    if args.campaign in manual_campaign.REHEARSAL_SPECS:
+        return args.campaign, manual_campaign.REHEARSAL_SPECS[args.campaign]
+    return 'native-twin', manual_campaign.native_twin_spec()
+
+
+def _expected_cells(spec):
+    """The launched cell count of the selected native campaign."""
+    import manual_campaign
+    campaign = manual_campaign.workflow_input.cloud_campaign
+    if spec.get('selection') in (*campaign.CAMPAIGN_B_SELECTIONS,
+                                 campaign.CAMPAIGN_B_REHEARSAL_SELECTION):
+        return spec['job_count']
+    return manual_campaign.NATIVE_TWIN_LAUNCH_CELLS
+
+
 def stage_n1(args, work, engine, seal, revision):
     """One privileged 2 GiB native guest through the real solo bootstrap.
 
@@ -1986,14 +2037,14 @@ def stage_n1(args, work, engine, seal, revision):
     if receipt.get('source_revision') != revision:
         raise RehearsalError('N1 seal revision ' + str(receipt.get('source_revision'))
                              + ' differs from the staged engine ' + revision)
-    package_root = seal_dir / 'campaigns' / 'native-twin' / 'package-root'
-    spec = manual_campaign.native_twin_spec()
+    campaign_name, spec = _campaign_spec(args)
+    package_root = seal_dir / 'campaigns' / campaign_name / 'package-root'
     if json.loads((package_root / 'spec.json').read_text()) != spec:
         raise RehearsalError('the native package root names another matrix')
-    if args.cells not in ('all', str(manual_campaign.NATIVE_TWIN_LAUNCH_CELLS)):
+    if args.cells not in ('all', str(_expected_cells(spec))):
         raise RehearsalError(
-            f'the native twin runs the full reviewed '
-            f'{manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}-cell matrix')
+            f'the {campaign_name} campaign runs the full reviewed '
+            f'{_expected_cells(spec)}-cell matrix')
     jobs = manual_campaign._reviewed_jobs(spec)
     guard = rehearse_pairs.assert_native_no_nvmet(spec, jobs)
     ensure_image(HERE.parents[1], args.image)
@@ -2277,18 +2328,20 @@ def stage_n2(args, work, engine, seal, revision):
     require_disk(work)
     seal_dir = Path(seal)
     receipt = json.loads((seal_dir / 'package-receipt.json').read_text())
-    package_root = seal_dir / 'campaigns' / 'native-twin' / 'package-root'
-    spec = manual_campaign.native_twin_spec()
+    campaign_name, spec = _campaign_spec(args)
+    package_root = seal_dir / 'campaigns' / campaign_name / 'package-root'
     if json.loads((package_root / 'spec.json').read_text()) != spec:
         raise RehearsalError('the native package root names another matrix')
-    if args.cells not in ('all', str(manual_campaign.NATIVE_TWIN_LAUNCH_CELLS)):
+    expected_cells = _expected_cells(spec)
+    if args.cells not in ('all', str(expected_cells)):
         raise RehearsalError(
-            f'the native twin runs the full reviewed '
-            f'{manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}-cell matrix')
+            f'the {campaign_name} campaign runs the full reviewed '
+            f'{expected_cells}-cell matrix')
     jobs = manual_campaign._reviewed_jobs(spec)
     guard = rehearse_pairs.assert_native_no_nvmet(spec, jobs)
     ensure_image(HERE.parents[1], args.image)
-    quick = native_quick_check(seal_dir, spec, jobs, work, revision)
+    quick = (native_quick_check(seal_dir, spec, jobs, work, revision)
+             if campaign_name == 'native-twin' else {'cells': [], 'output': None})
 
     tag = 'n2-' + uuid.uuid4().hex[:8]
     base = work / 'N2' / tag
@@ -2343,12 +2396,18 @@ def stage_n2(args, work, engine, seal, revision):
         async def execute(argv):
             return await asyncio.to_thread(fake.execute, argv)
 
+        skip_ids = tuple(part.strip() for part in (args.skip_case_ids or '').split(',')
+                         if part.strip())
+        unknown = [case_id for case_id in skip_ids
+                   if case_id not in {job['case_id'] for job in jobs}]
+        if unknown:
+            raise RehearsalError('skip_case_ids names an unknown case: ' + ', '.join(unknown))
         result = asyncio.run(manual_campaign.run(
             config, package_dir=package_root, revision=revision, spec=spec,
             wheels=sealed_wheels(seal_dir), base_image=base_name,
             base_image_id=IMAGE_ID, rdma_device='none', output=output,
             execute=execute, artifacts=store, surcharge_cents=297,
-            rehearsal=rehearsal))
+            rehearsal=rehearsal, skip_case_ids=skip_ids))
         (base / 'full-result.json').write_text(
             json.dumps(result, indent=2, sort_keys=True) + '\n')
         peaks = guests.write_peaks(base / 'memory-peaks.json')
@@ -2360,46 +2419,73 @@ def stage_n2(args, work, engine, seal, revision):
         terminal = json.loads((output / 'campaign-receipt.json').read_text())
         payload = json.loads(terminal['stdout'].strip().splitlines()[-1])
         kv = payload.get('kv') or {}
-        reviewed_cells = manual_campaign.NATIVE_TWIN_LAUNCH_CELLS
-        if (terminal.get('exit_code') != 0 or kv.get('complete') is not True
-                or kv.get('planned_cases') != reviewed_cells
-                or kv.get('completed_cases') != reviewed_cells):
-            raise RehearsalError(
-                f'the real coordinator did not complete {reviewed_cells} cells: '
-                + json.dumps({'exit': terminal.get('exit_code'),
-                              'kv': kv}, sort_keys=True))
+        if terminal.get('exit_code') != 0:
+            raise RehearsalError('the real coordinator exited nonzero: '
+                                 + json.dumps({'exit': terminal.get('exit_code')}, sort_keys=True))
+        failed_ids = {row['case_id'] for row in kv.get('failed_cases') or []}
+        skipped_ids = set(kv.get('skipped_case_ids') or ())
+        if campaign_name == 'native-twin':
+            reviewed_cells = manual_campaign.NATIVE_TWIN_LAUNCH_CELLS
+            if (kv.get('complete') is not True or kv.get('planned_cases') != reviewed_cells
+                    or kv.get('completed_cases') != reviewed_cells):
+                raise RehearsalError(
+                    f'the real coordinator did not complete {reviewed_cells} cells: '
+                    + json.dumps({'exit': terminal.get('exit_code'),
+                                  'kv': kv}, sort_keys=True))
+        else:
+            if (kv.get('planned_cases') != expected_cells
+                    or (kv.get('completed_cases') or 0) + len(failed_ids) + len(skipped_ids)
+                    != expected_cells):
+                raise RehearsalError('the rehearsal outcome accounting differs: '
+                                     + json.dumps({'kv': kv}, sort_keys=True))
+            if skipped_ids != set(skip_ids):
+                raise RehearsalError('the terminal report skips another set than requested: '
+                                     + json.dumps(sorted(skipped_ids)))
+            injected = next((job['case_id'] for job in jobs if 'T0-fail' in job['case_id']), None)
+            if injected is not None and injected not in skipped_ids and injected not in failed_ids:
+                raise RehearsalError('the injected failing case did not fail: ' + injected)
         prefix = fleet_run + '/results/'
         checkpoints = sorted(meta['name'] for meta in store.list(prefix + 'case-checkpoints/')
                              if meta['name'].endswith('.tar.gz'))
-        if len(checkpoints) != manual_campaign.NATIVE_TWIN_LAUNCH_CELLS:
+        if len(checkpoints) != expected_cells - len(skipped_ids):
             raise RehearsalError(
                 'the controller uploaded ' + str(len(checkpoints))
-                + f' case checkpoints, not {manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}')
+                + f' case checkpoints, not {expected_cells - len(skipped_ids)}')
         controller_receipt = json.loads(store.get(prefix + 'receipt.json'))
-        if controller_receipt.get('status') != 'completed':
-            raise RehearsalError('the terminal controller receipt is not completed')
+        expected_status = 'completed' if not failed_ids else 'incomplete'
+        if controller_receipt.get('status') != expected_status:
+            raise RehearsalError('the terminal controller receipt is not ' + expected_status)
+        if campaign_name != 'native-twin':
+            progress = json.loads(store.get(prefix + 'progress.json'))
+            if (sorted(row['case_id'] for row in progress.get('failed_cases') or [])
+                    != sorted(failed_ids)):
+                raise RehearsalError('progress.json failed_cases differs from the terminal report')
         terminal_export = fleet.get('terminal_export') or {}
         for key in (prefix + 'receipt.json', prefix + 'controller.tar.gz',
                     prefix + 'controller-inventory.json'):
             if key not in terminal_export:
                 raise RehearsalError('the terminal export omits ' + key)
         manifest = json.loads((output / 'results' / 'receipt.json').read_text())
-        if manifest.get('status') != 'completed':
-            raise RehearsalError('the collected terminal receipt is not completed')
+        if manifest.get('status') != expected_status:
+            raise RehearsalError('the collected terminal receipt is not ' + expected_status)
         report = teardown.teardown()
         if not report.get('empty'):
             raise RehearsalError('native teardown is not empty: '
                                  + json.dumps(report, sort_keys=True))
-        return {'complete': True, 'cells': manual_campaign.NATIVE_TWIN_LAUNCH_CELLS,
-                'checkpoints': len(checkpoints),
+        return {'complete': True, 'campaign': campaign_name,
+                'cells': expected_cells, 'checkpoints': len(checkpoints),
+                'planned_cases': expected_cells,
+                'failed_case_ids': sorted(failed_ids),
+                'skipped_case_ids': sorted(skipped_ids),
                 'parent_run_id': result['parent_run_id'], 'run_id': fleet_run,
                 'output': str(output), 'store': str(store_dir), 'tag': tag,
                 'guest_names': guests.names, 'teardown': report,
                 'teardown_path': str(base / 'teardown.json'),
                 'terminal_export': sorted(terminal_export),
                 'image_receipt': result.get('image_qualification'),
-                'quick': {'cells': len(quick['cells']),
-                          'output': str(Path(work) / 'N2' / 'quick')},
+                'quick': ({'cells': len(quick['cells']),
+                           'output': str(Path(work) / 'N2' / 'quick')}
+                          if campaign_name == 'native-twin' else {'skipped': True}),
                 'lock': 'none', **guard}
     finally:
         failures = []
@@ -2447,14 +2533,17 @@ def stage_n3(args, work, engine, seal, revision):
     n2 = _stage_outputs(work, 'N2')
     if not n1 or not n2:
         raise RehearsalError('N3 needs passed N1 and N2 receipts')
-    if n2.get('complete') is not True or n2.get('cells') != manual_campaign.NATIVE_TWIN_LAUNCH_CELLS:
+    campaign_name, spec = _campaign_spec(args)
+    expected_cells = _expected_cells(spec)
+    if n2.get('complete') is not True or n2.get('cells') != expected_cells:
         raise RehearsalError(
             f'N2 did not complete the reviewed '
-            f'{manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}-cell campaign')
+            f'{expected_cells}-cell campaign')
+    skipped_ids = set(n2.get('skipped_case_ids') or ())
+    failed_ids = set(n2.get('failed_case_ids') or ())
     run = n2['run_id']
     store_dir = Path(n2['store'])
     out = Path(n2['output'])
-    spec = manual_campaign.native_twin_spec()
     jobs = manual_campaign._reviewed_jobs(spec)
     guard = rehearse_pairs.assert_native_no_nvmet(spec, jobs)
     index = json.loads((store_dir / BUCKET / 'index.json').read_text())
@@ -2479,10 +2568,11 @@ def stage_n3(args, work, engine, seal, revision):
 
     receipt_row, receipt_raw = pinned(prefix + 'receipt.json')
     receipt = json.loads(receipt_raw)
-    if (receipt.get('schema_version') != 2 or receipt.get('status') != 'completed'
+    expected_status = 'completed' if not failed_ids else 'incomplete'
+    if (receipt.get('schema_version') != 2 or receipt.get('status') != expected_status
             or receipt.get('source_sha256') != sealed_source
             or not isinstance(receipt.get('inventory'), dict)):
-        raise RehearsalError('the terminal controller receipt is not a completed export')
+        raise RehearsalError('the terminal controller receipt is not a ' + expected_status + ' export')
     inventory_row, inventory_raw = pinned(prefix + 'controller-inventory.json')
     inventory = json.loads(inventory_raw)
     # The controller writes a path -> {bytes, sha256} map; the receipt keeps a
@@ -2505,10 +2595,10 @@ def stage_n3(args, work, engine, seal, revision):
     checkpoints = sorted(key for key in objects
                          if key.startswith(prefix + 'case-checkpoints/')
                          and key.endswith('.tar.gz'))
-    if len(checkpoints) != manual_campaign.NATIVE_TWIN_LAUNCH_CELLS:
+    if len(checkpoints) != expected_cells - len(skipped_ids):
         raise RehearsalError(
             'the store holds ' + str(len(checkpoints))
-            + f' case checkpoints, not {manual_campaign.NATIVE_TWIN_LAUNCH_CELLS}')
+            + f' case checkpoints, not {expected_cells - len(skipped_ids)}')
     cases = set()
     for key in checkpoints:
         row = objects[key]
@@ -2517,20 +2607,23 @@ def stage_n3(args, work, engine, seal, revision):
         manifest_row, manifest_raw = pinned(manifest_key)
         document = json.loads(manifest_raw)
         archive = document.get('archive') or {}
+        status_ok = (document.get('status') == 'completed'
+                     or (document.get('status') == 'failed'
+                         and document.get('case_id') in failed_ids))
         if (archive.get('key') != key
                 or archive.get('sha256') != row['sha256']
                 or archive.get('bytes') != row['size']
-                or document.get('status') != 'completed'
+                or not status_ok
                 or document.get('source_sha256') != sealed_source):
             raise RehearsalError('case checkpoint manifest mismatch: ' + key)
         cases.add(document['case_id'])
         if len(data) != row['size']:
             raise RehearsalError('case checkpoint bytes differ from the store: ' + key)
-    if len(cases) != manual_campaign.NATIVE_TWIN_LAUNCH_CELLS:
+    if len(cases) != expected_cells - len(skipped_ids):
         raise RehearsalError('the checkpoints name ' + str(len(cases)) + ' distinct cases')
-    expected = {job['case_id'] for job in jobs}
+    expected = {job['case_id'] for job in jobs} - skipped_ids
     if cases != expected:
-        raise RehearsalError('the checkpoints differ from the reviewed matrix')
+        raise RehearsalError('the checkpoints differ from the reviewed matrix minus the skipped cases')
     export = work / 'N3' / 'export'
     export.mkdir(parents=True, exist_ok=True)
     (export / 'receipt.json').write_bytes(receipt_raw)
@@ -2538,11 +2631,11 @@ def stage_n3(args, work, engine, seal, revision):
     teardown_path = Path(n2.get('teardown_path') or (Path(n2['output']).parent / 'teardown.json'))
     if teardown_path.exists():
         (export / 'teardown.json').write_bytes(teardown_path.read_bytes())
-    review = {'schema_version': 1, 'kind': 'native-twin-terminal-export-review',
+    review = {'schema_version': 1, 'kind': campaign_name + '-terminal-export-review',
               'status': 'completed', 'run_id': run,
               'package_manifest': n1.get('package_manifest'),
               'package_source_sha256': sealed_source,
-              'cells': manual_campaign.NATIVE_TWIN_LAUNCH_CELLS, 'checkpoints': len(checkpoints),
+              'cells': expected_cells, 'checkpoints': len(checkpoints),
               'controller_archive': {'generation': archive_row['generation'],
                                      'size': archive_row['size'],
                                      'sha256': archive_row['sha256']},
@@ -2556,8 +2649,8 @@ def stage_n3(args, work, engine, seal, revision):
         raise RehearsalError('native teardown is not empty')
     (export / 'teardown.json').write_text(
         json.dumps(report, indent=2, sort_keys=True) + '\n')
-    return {'run_id': run, 'cells': manual_campaign.NATIVE_TWIN_LAUNCH_CELLS,
-            'checkpoints': len(checkpoints),
+    return {'run_id': run, 'campaign': campaign_name,
+            'cells': expected_cells, 'checkpoints': len(checkpoints),
             'export': str(export), 'teardown': report, 'lock': 'none', **guard}
 
 

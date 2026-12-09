@@ -1132,7 +1132,8 @@ class NativeStageTests(unittest.TestCase):
             (seal / 'package-receipt.json').write_text(json.dumps(
                 {'source_sha256': package_manifest}))
             result = rehearse_launch.stage_n3(
-                type('Args', (), {'cells': 'all'})(), work, None, str(seal),
+                type('Args', (), {'cells': 'all', 'campaign': 'native-twin',
+                                  'skip_case_ids': None})(), work, None, str(seal),
                 'c' * 40)
             self.assertEqual(result['cells'], 98)
             self.assertEqual(result['checkpoints'], 98)
@@ -1211,7 +1212,8 @@ class NativeStageTests(unittest.TestCase):
             with self.assertRaisesRegex(rehearse_launch.RehearsalError,
                                         'manifest mismatch'):
                 rehearse_launch.stage_n3(
-                    type('Args', (), {'cells': 'all'})(), work, None, str(seal),
+                    type('Args', (), {'cells': 'all', 'campaign': 'native-twin',
+                                      'skip_case_ids': None})(), work, None, str(seal),
                     'c' * 40)
 
 
