@@ -6236,8 +6236,9 @@ class Controller:
                     # arm. The enclosing admission handler wraps a mismatch as
                     # SafetyError.
                     cloud_campaign.admit_publication_arm(
-                        job, (manifest.get("run") or {}).get("config", {}).get("backend", {})
-                             .get("options", {}).get("external_remote_config"))
+                        job, ((((manifest.get("run") or {}).get("config") or {})
+                               .get("backend") or {}).get("options") or {})
+                        .get("external_remote_config"))
                 cloud_campaign.admit_replay_summary(admitted, summary)
                 capacity = cloud_campaign.admit_capacity_step(
                     job, manifest, completed=manifest["status"] == "completed")
