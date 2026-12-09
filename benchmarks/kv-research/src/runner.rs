@@ -4583,4 +4583,7 @@ fn write_json_artifact(path: &Path, value: &serde_json::Value) -> std::io::Resul
 #[path = "runner/direct_dispatch_bench_tests.rs"]
 mod direct_dispatch_bench;
 #[cfg(test)]
+#[path = "runner/scheduling_tests.rs"]
+mod scheduling_tests;
+#[cfg(test)]
 mod tests;

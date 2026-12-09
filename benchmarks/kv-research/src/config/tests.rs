@@ -606,7 +606,7 @@ fn rejects_unknown_json_configuration_fields() {
 #[test]
 fn admits_only_value_sizes_and_tidehunter_batch_limits_that_fit() {
     let mut config = config();
-    for size in [64, 512, 4096, 16_384, 65_536] {
+    for size in [64, 128, 512, 4096, 16_384, 65_536] {
         config.dataset.value_size = size;
         config.limits.max_bytes = config.dataset.keys * size as u64;
         assert!(config.validate().is_ok(), "value size {size}");
