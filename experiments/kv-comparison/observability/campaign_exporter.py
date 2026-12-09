@@ -127,7 +127,12 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "lock_sui_write_gate_acquisitions", "lock_sui_write_gate_contended", "lock_sui_write_gate_wait_ns", "lock_sui_write_gate_hold_ns", "lock_sui_write_gate_hold_samples",
     "lock_admission_acquisitions", "lock_admission_contended", "lock_admission_wait_ns", "lock_admission_hold_ns", "lock_admission_hold_samples",
     "lock_sequencer_slot_acquisitions", "lock_sequencer_slot_contended", "lock_sequencer_slot_wait_ns", "lock_sequencer_slot_hold_ns", "lock_sequencer_slot_hold_samples",
-    "lock_owner_queue_acquisitions", "lock_owner_queue_contended", "lock_owner_queue_wait_ns", "lock_owner_queue_hold_ns", "lock_owner_queue_hold_samples")
+    "lock_owner_queue_acquisitions", "lock_owner_queue_contended", "lock_owner_queue_wait_ns", "lock_owner_queue_hold_ns", "lock_owner_queue_hold_samples",
+    # Read EIO retries (e75ed0a0) and resume step failures (c36810af): kv-research
+    # LIVE_NVMEOF_DELTA_FIELDS emits them on every live NVMe-oF run.
+    "read_eio_retries", "read_eio_exhausted",
+    "resume_failed_step_session", "resume_failed_step_probe", "resume_failed_step_declare",
+    "resume_failed_step_reopen", "resume_failed_step_data", "resume_failed_step_bound")
 # The five stages of one sampled leased put; the only name source for them. One
 # put budget is spent at write entry and its token rides the batch through the
 # owner-queue handoff. Admission (caller entry to the window READY) counts once
