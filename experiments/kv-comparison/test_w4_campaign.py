@@ -70,7 +70,7 @@ class W4SelectionTests(unittest.TestCase):
                 self.assertIs(job["owner_sampler"], True)
                 self.assertIs(job["drop_os_caches"], cold)
                 self.assertEqual(job["warmup_operations"], warmup)
-                self.assertEqual(job["keys"], w4_campaign.W4K_DATASET_KEYS)
+                self.assertEqual(job["keys"], w4_campaign.W4K_K3_KEYS)
                 if cache_on:
                     self.assertEqual(job["cache"], "on")
                     self.assertEqual(job["coordinator_cache_bytes"],
@@ -84,6 +84,7 @@ class W4SelectionTests(unittest.TestCase):
                               ("CB4K-read1k-c16-o5-r0", 5), ("CB4K-put1k-c16-o5-r0", 5)):
             with self.subTest(case=label):
                 self.assertEqual(profiles[label]["owner_count"], owners)
+                self.assertEqual(profiles[label]["keys"], w4_campaign.W4K_K5_KEYS)
                 self.assertEqual(profiles[label]["concurrency"], 16)
         # The read_lanes and io_queues A/B cells differ in exactly one knob.
         base = profiles["CB4K-many64-4k-base-r0"]
@@ -95,13 +96,30 @@ class W4SelectionTests(unittest.TestCase):
     def test_host_setup_caps_are_the_window_contract(self):
         setup = w4_campaign.host_setup()
         self.assertEqual(setup["owner_page_cache_bytes"],
-                         64 * GIB // 5 // 4 + w4_campaign.W4K_OWNER_ANON_BYTES - 4 * GIB)
+                         8 * GIB // 5 // 4 + w4_campaign.W4K_OWNER_ANON_BYTES - 4 * GIB)
         self.assertEqual(setup["coordinator_page_cache_bytes"], 32 * GIB - 4 * GIB)
         # Both caps stay positive, and the owner cache is exactly one quarter
-        # of the integer owner data share (data:owner cache = 4:1).
+        # of the integer owner data share of the 8 GiB K3 dataset (the 4:1
+        # data to cache ratio).
         self.assertGreater(setup["owner_page_cache_bytes"], 0)
         self.assertGreater(setup["coordinator_page_cache_bytes"], 0)
-        self.assertEqual(setup["owner_page_cache_bytes"], (64 * GIB // 5) // 4)
+        self.assertEqual(setup["owner_page_cache_bytes"], (8 * GIB // 5) // 4)
+
+    def test_non_k3_cells_fit_the_window_owner_cache(self):
+        # Every non-K3 cell stays page-cache-resident like W1: its dataset
+        # fits the window owner page cache of its owner_count hosts with at
+        # least a 25% margin. K3 is the oversubscribed cache cohort: its
+        # 8 GiB dataset is the 4:1 data-to-cache ratio by construction.
+        cache = w4_campaign.W4K_OWNER_PAGE_CACHE_BYTES
+        for job in w4_campaign.matrix(w4_campaign.SELECTION):
+            with self.subTest(case=job["case_id"]):
+                if job["measurement_seconds"] == 300:
+                    continue
+                budget = job.get("owner_count", 5) * cache
+                self.assertLessEqual(job["keys"] * job["value_size"] * 4, budget * 3)
+        k3 = w4_campaign.W4K_K3_KEYS * 1024
+        self.assertEqual(k3, 8 * GIB)
+        self.assertLessEqual(k3, 4 * 5 * cache + 16)
 
     def test_rehearsal_scales_every_pick_and_includes_the_floors(self):
         rehearsal = w4_campaign.matrix(w4_campaign.REHEARSAL_SELECTION)
