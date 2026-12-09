@@ -7,7 +7,8 @@ gate-line rules so the shell seal and its tests share one implementation.
 import manual_campaign
 
 # The reviewed campaigns, in the order the seal records them.
-CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin')
+CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin',
+             'b-w3', 'b-w3-rehearsal')
 
 
 def parse(selection=None):
@@ -35,7 +36,7 @@ def spec(name):
         return manual_campaign.perf_spec()
     if name == 'native-twin':
         return manual_campaign.native_twin_spec()
-    if name in ('b-w1', 'b-w2', 'b-twin'):
+    if name in ('b-w1', 'b-w2', 'b-twin', 'b-w3', 'b-w3-rehearsal'):
         return manual_campaign.campaign_b_spec(name.split('-', 1)[1])
     raise ValueError('unknown seal campaign: ' + name)
 

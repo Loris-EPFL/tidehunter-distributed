@@ -813,12 +813,13 @@ class ManualCampaignTest(unittest.TestCase):
 
 
 class CampaignBWindowTest(unittest.TestCase):
-    """The three campaign-B windows and their local rehearsal twin."""
+    """The reviewed campaign-B specifications, their matrices and dry runs."""
 
     def test_campaign_b_specs_build_and_bind_their_matrices(self):
         campaign = manual.workflow_input.cloud_campaign
         for which, selection in (('w1', 'campaign_b_w1'), ('w2', 'campaign_b_w2'),
-                                 ('twin', 'campaign_b_twin')):
+                                 ('twin', 'campaign_b_twin'), ('w3', 'campaign_b_w3'),
+                                 ('w3-rehearsal', 'campaign_b_w3_rehearsal')):
             with self.subTest(selection=selection):
                 spec = manual.campaign_b_spec(which)
                 expected_mode = (campaign.NATIVE_TWIN_MODE if selection == 'campaign_b_twin'
@@ -924,6 +925,70 @@ class CampaignBWindowTest(unittest.TestCase):
                                    base_image='projects/mysten-research/global/images/img',
                                    base_image_id='42', rdma_device='irdma0',
                                    output='out', execute=None, surcharge_cents=297))
+
+    def test_w3_frozen_source_binds_the_reviewed_five_owner_matrix(self):
+        import campaign_b_w3_source
+        self.assertEqual(campaign_b_w3_source.CAMPAIGN_B_W3_SOURCE_MATRIX_SHA256,
+                         manual.TWO_TIER_MATRIX_SHA256)
+
+    def test_campaign_b_w3_window_binds_and_quotes(self):
+        spec = manual.campaign_b_spec('w3')
+        jobs = manual._reviewed_jobs(spec)
+        self.assertEqual(len(jobs), 103)
+        self.assertTrue(all(job['case_id'].startswith('CB3-') for job in jobs))
+        plan = manual.dry_run(spec)
+        self.assertEqual(plan['cells'], 103)
+        self.assertEqual(plan['matrix_sha256'], spec['matrix_sha256'])
+        self.assertEqual(plan['modeled_minutes'], 117.1)
+        self.assertEqual(plan['reservation_seconds'], 14400)
+        # The run-upper-bound reasoning covers the compute base (the W2
+        # pattern): 7890 cents fits the reviewed 9000-cent run bound.
+        self.assertLessEqual(plan['compute_cents'], 9000)
+        # The reviewed sizing rule: at least 1.3x the modeled cell time plus
+        # 30 minutes.
+        self.assertGreaterEqual(plan['reservation_seconds'] / 60,
+                                1.3 * (plan['modeled_minutes']
+                                       - manual.CAMPAIGN_B_FLEET_MINUTES) + 30)
+
+    def test_campaign_b_w3_rehearsal_window_runs_every_cell(self):
+        spec = manual.campaign_b_spec('w3-rehearsal')
+        jobs = manual._reviewed_jobs(spec)
+        self.assertEqual(len(jobs), 33)
+        self.assertEqual(spec['max_failed_cases'], 33)
+        # The failure bound must equal the cell count so one launch shows
+        # every failure; the matrix size derives both.
+        self.assertEqual(spec['max_failed_cases'], spec['job_count'])
+        self.assertTrue(spec['continue_on_case_failure'])
+        self.assertTrue(spec['host_setup']['apply'])
+        self.assertIsNone(spec['host_setup']['owner_page_cache_bytes'])
+        self.assertEqual(manual.expected_case_count(spec), 33)
+        # The rehearsal is a cloud spec: it must never enter REHEARSAL_SPECS,
+        # whose entries run() refuses without the local rehearsal flag.
+        self.assertIsNone(manual._rehearsal_spec(spec))
+        plan = manual.dry_run(spec)
+        self.assertEqual(plan['cells'], 33)
+        self.assertEqual(plan['reservation_seconds'], 7200)
+        self.assertLessEqual(plan['modeled_minutes'], 90)
+        self.assertLessEqual(plan['modeled_minutes'], plan['reservation_seconds'] / 60)
+        self.assertLessEqual(plan['compute_cents'], 9000)
+
+    def test_campaign_b_surcharge_fits_the_reviewed_fleet_ceiling(self):
+        # The GO's six-host surcharge must fit each window's ceiling slack;
+        # _check_config refuses a quote above ceiling - compute. The reviewed
+        # windows fit the standard 889: W3 leaves 1778 cents (4 h) and the
+        # rehearsal exactly 889 (2 h), so no special quote exists.
+        w3 = manual.campaign_b_spec('w3')
+        manual._check_config(CONFIG, w3, 889)
+        _, compute, ceiling = manual.reservation_quote(w3, 'z4m-highmem-16')
+        self.assertEqual((compute, ceiling), (7890, 9668))
+        rehearsal = manual.campaign_b_spec('w3-rehearsal')
+        manual._check_config(CONFIG, rehearsal, 889)
+        _, compute, ceiling = manual.reservation_quote(rehearsal, 'z4m-highmem-16')
+        self.assertEqual((compute, ceiling), (3945, 4834))
+        self.assertEqual(ceiling - compute, 889)
+        with self.assertRaisesRegex(ValueError,
+                'non-compute quote exceeds the selected fleet ceiling'):
+            manual._check_config(CONFIG, rehearsal, ceiling - compute + 1)
 
 
 class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):

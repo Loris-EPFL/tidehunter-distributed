@@ -757,7 +757,8 @@ class SealToolingTests(unittest.TestCase):
         self.assertIn('SEAL_CAMPAIGNS', seal)
         self.assertIn('import seal_plan', seal)
         self.assertIn('SEAL_NATIVE_SURCHARGE_CENTS', seal)
-        self.assertIn("('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin')", plan)
+        self.assertIn("('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin',\n"
+                      "             'b-w3', 'b-w3-rehearsal')", plan)
         self.assertIn('manual_campaign.native_twin_spec()', plan)
         self.assertIn("name + '-' + stage_date", plan)
 

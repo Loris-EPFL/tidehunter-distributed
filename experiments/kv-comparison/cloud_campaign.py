@@ -61,7 +61,8 @@ DEFAULT_VISIBILITY = "native"
 DEFAULT_RECOVERY = "native"
 NVMEOF_PATH_SELECTIONS = ("nvmeof_path_compact", "nvmeof_path_core", "nvmeof_path_fix", "nvmeof_first_put", "nvmeof_contracts", "nvmeof_contracts_crossing", "nvmeof_contracts_crossing2", "nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2")
 REDRAIN_AB_SELECTION = "nvmeof_p16_redrain_ab"
-CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin")
+CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin",
+                         "campaign_b_w3", "campaign_b_w3_rehearsal")
 CAMPAIGN_B_ARM_P_OVERRIDES = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
                               "publication_defer_finalize": True}
 CAMPAIGN_B_REHEARSAL_SELECTION = "campaign_b_twin_rehearsal"
@@ -1678,6 +1679,8 @@ FOCUSED_COUNTS[Q0_SELECTION] = 60
 FOCUSED_COUNTS["campaign_b_w1"] = 37
 FOCUSED_COUNTS["campaign_b_w2"] = 6
 FOCUSED_COUNTS["campaign_b_twin"] = 4
+FOCUSED_COUNTS["campaign_b_w3"] = 103
+FOCUSED_COUNTS["campaign_b_w3_rehearsal"] = 33
 FOCUSED_COUNTS["nvmeof_f7_highmem32"] = 8
 FOCUSED_COUNTS["nvmeof_f9_tools"] = 34
 NVMEOF_PATH_NATIVE_SETTING_KEYS = ("native_shards", "native_wal_geometry")
@@ -1733,7 +1736,8 @@ def selection_owner_hosts(selection):
     """Return the reviewed layout's owner host count."""
     if selection in M3_SELECTIONS:
         return dict(zip(M3_SELECTIONS, (1, 2, 5, 5, 2, 2, 2, 2)))[selection]
-    if selection in ("campaign_b_w1", "campaign_b_w2"):
+    if selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_w3",
+                     "campaign_b_w3_rehearsal"):
         return 5
     if selection in ("campaign_b_twin", CAMPAIGN_B_REHEARSAL_SELECTION):
         return 0
@@ -3007,6 +3011,257 @@ def _campaign_b_twin_rehearsal():
     return jobs
 
 
+
+# The W3 rehearsal scale: keys at or below 8192, a 5 s bound for timed cells
+# with an operation ceiling that cannot be reached before the bound, and a
+# 2048-operation ceiling for count cells.
+CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS = 5
+CAMPAIGN_B_W3_REHEARSAL_COUNT_OPERATIONS = 2048
+CAMPAIGN_B_W3_REHEARSAL_KEYS = 4096
+CAMPAIGN_B_W3_REHEARSAL_WARMUP = 512
+# The W3 rehearsal series families, in rehearsal order. A family runs one
+# representative: the synchronous tier when the family has one, else native;
+# the lowest concurrency; the first in source order on a tie. Merges and cuts:
+# sui-read-8k merges into sui-read (same profile, tier and size class), the
+# -poll1 probes merge into sui-read (W1 rehearsed the live poll queues on
+# fi15), sui-checkpoint-batch256-catchup merges into sui-checkpoint-batch256
+# (one batch-limit family), and dispatch-write is cut (dispatch-read carries
+# the caller_dispatch mechanism; the write side runs in the plane cells and
+# sui-put).
+CAMPAIGN_B_W3_REHEARSAL_FAMILIES = ("sui-read", "sui-getmany8", "sui-exists-proxy",
+                                    "sui-checkpoint-batch256", "sui-checkpoint-64k",
+                                    "sui-put", "write-diag", "dispatch-read", "sui-diag")
+_CAMPAIGN_B_W3_REPEAT_TOKEN = re.compile(r"-r[0-9]+(?=-|$)")
+_CAMPAIGN_B_W3_CONCURRENCY_TOKEN = re.compile(r"-c[0-9]+(?:-poll1)?$")
+
+
+def _campaign_b_w3_source_jobs():
+    """The sealed five-owner KV cells in source order, digest-bound.
+
+    W3 re-runs the reviewed five-owner launch matrix minus its seven
+    FLOOR_CELLS_V1 cells. The source spec is frozen in campaign_b_w3_source.py
+    and its matrix digest is the reviewed five-owner launch digest, so a drift
+    in the builder or in the frozen spec refuses the window before any fleet.
+    """
+    from campaign_b_w3_source import (CAMPAIGN_B_W3_SOURCE,
+                                      CAMPAIGN_B_W3_SOURCE_MATRIX_SHA256)
+    jobs = make_matrix(copy.deepcopy(CAMPAIGN_B_W3_SOURCE))
+    if matrix_digest(jobs) != CAMPAIGN_B_W3_SOURCE_MATRIX_SHA256:
+        raise ValueError("campaign-B W3 source differs from the reviewed five-owner matrix")
+    return [job for job in jobs if job.get("case_kind") not in FLOOR_CASE_KINDS]
+
+
+def _campaign_b_w3_label(case_id):
+    """The traceable W3 case label of one five-owner case ID."""
+    if not case_id.startswith("5o-"):
+        raise ValueError("campaign-B W3 source cell lacks its five-owner case ID")
+    return _CAMPAIGN_B_W3_REPEAT_TOKEN.sub("", case_id[3:])
+
+
+def _campaign_b_w3_canary(job):
+    """The canary rank of one five-owner cell, or None for the grouped rest.
+
+    The reviewer-listed failure-prone kinds run first on the fi15 harness.
+    Each rank is a distinct (profile, tier, value-size, offered-rate/series-
+    kind) combination; lower sorts first.
+    """
+    profile = job["profile"]
+    synchronous = 0 if job["durability_tier"] == "synchronous" else 1
+    size = job["value_size"]
+    series = job.get("series_suffix", "")
+    base = not series and job["repeat"] == 0 and "live_io_queues" not in job
+    if profile == "write-batch32" and size == 65_536:
+        return (0, synchronous)
+    if profile.startswith("offered-"):
+        return (1, -int(profile.split("-")[1]), synchronous)
+    if profile == "point-mixed":
+        return (2, -size, synchronous)
+    if profile == "read-many32" and size == 65_536:
+        return (3,)
+    if profile == "zipf-read":
+        return (4,)
+    if profile == "write-concurrent" and job["durability_tier"] == "synchronous" and base:
+        return (5, -size)
+    if series.endswith(("-c1", "-c2")):
+        return (6,)
+    return None
+
+
+def _campaign_b_w3():
+    """W3: the sealed five-owner matrix under the campaign-B source fixes.
+
+    Execution order is error-susceptible first:
+
+    1. the canaries of `_campaign_b_w3_canary`, in rank order: write-batch32
+       at 65,536 B (synchronous, then native); the offered-rate cells (rate
+       50000, 10000 and 1000, synchronous then native at each rate); the
+       point-mixed cells (65,536 B down to 64 B, synchronous then native at
+       each size); read-many32 at 65,536 B native; zipf-read at 1024 B
+       native; the synchronous write-concurrent base cells (65,536 B down to
+       64 B); and the series probes whose suffix ends -c1 or -c2, in source
+       order;
+    2. the remaining cells grouped by profile (alphabetical), source order
+       inside each group.
+
+    Every cell keeps its five-owner shape and parameters; the only changes
+    are the campaign-B source fixes `_clone_job` applies (owner_count 5, WAL
+    replay persistence, the live-route lease flags) plus arm D with empty
+    remote overrides and the CB3 case identity. The seven FLOOR_CELLS_V1
+    cells stay excluded: W1 measured them, and the NVMe-oF fio floor branch
+    of run_fio_case is unreachable for any admissible job, so no floor cell
+    runs in this window.
+    """
+    source = _campaign_b_w3_source_jobs()
+
+    def rank(pair):
+        index, job = pair
+        canary = _campaign_b_w3_canary(job)
+        if canary is None:
+            return (1, job["profile"], index)
+        return (0, *canary, index)
+
+    jobs = []
+    for _, job in sorted(enumerate(source), key=rank):
+        _clone_job(jobs, "campaign_b_w3", job, "CB3",
+                   case_label=_campaign_b_w3_label(job["case_id"]),
+                   arm="D", owner_count=5, remote_config_overrides={})
+    return jobs
+
+
+def _campaign_b_w3_rehearsal_family(suffix):
+    """The rehearsal family of one series suffix, or None when cut."""
+    if suffix.startswith("sui-cap-read"):
+        return None  # the capacity ladder rehears as its own group
+    family = _CAMPAIGN_B_W3_CONCURRENCY_TOKEN.sub("", suffix)
+    if family.startswith("sui-read-8k"):
+        family = "sui-read"
+    elif family.startswith("sui-checkpoint-batch256-catchup"):
+        family = "sui-checkpoint-batch256"
+    elif family.startswith("dispatch-write"):
+        return None  # dispatch-read carries the caller_dispatch mechanism
+    elif family.startswith("write-diag"):
+        family = "write-diag"
+    elif family.startswith("dispatch-"):
+        family = family.rsplit("-", 1)[0]
+    return family
+
+
+def _campaign_b_w3_rehearsal_scale(job):
+    """The rehearsal scale of one W3 cell.
+
+    Keys stay at or below 8192 (4096 everywhere: a small preload); the
+    warmup stays small (512 operations, the five-owner base-cell value); a
+    timed cell keeps a 5 s bound with an operation ceiling that cannot be
+    reached before the bound (the campaign-B peak assumption times the bound,
+    the rule analyze's duration-bound admission applies); a count cell stops
+    at 2048 operations.
+    """
+    scaled = copy.deepcopy(job)
+    scaled["keys"] = CAMPAIGN_B_W3_REHEARSAL_KEYS
+    scaled["warmup_operations"] = min(scaled.get("warmup_operations", 0),
+                                      CAMPAIGN_B_W3_REHEARSAL_WARMUP)
+    if scaled.get("measurement_seconds") is not None:
+        scaled["measurement_seconds"] = CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS
+        scaled["measurement_operations"] = (CAMPAIGN_B_TIMED_CALLS_PER_SECOND
+                                            * CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS)
+    else:
+        scaled["measurement_operations"] = CAMPAIGN_B_W3_REHEARSAL_COUNT_OPERATIONS
+    return scaled
+
+
+def _campaign_b_w3_rehearsal():
+    """The scaled GCP rehearsal of every W3 kind, one cell per kind: 33 cells.
+
+    Order: the plane cells (one per (profile, tier, size class) W3 contains
+    among its base cells, size class <= 8 KiB or 64 KiB; the representative is
+    the largest base cell of its class), the series families (one
+    representative each, see CAMPAIGN_B_W3_REHEARSAL_FAMILIES), one
+    offered-rate cell per tier (the highest rate), one capacity-ladder cell
+    (the gentlest rate), and the four unrehearsed W2 shapes L2, L3, L5 and
+    L6. (read-concurrent, synchronous) has no base cell in W3 - its two
+    synchronous copies are dispatch-read series probes, which the series
+    group rehearses - so those combos are skipped. read-many32 has no
+    synchronous cell at all: drop_synchronous_reads dropped the pure-read
+    synchronous copies and none carries a keep flag. Every cell keeps its W3
+    shape and the campaign-B fixes; the scale is
+    `_campaign_b_w3_rehearsal_scale`.
+    """
+    source = _campaign_b_w3_source_jobs()
+
+    def base(job):
+        return (not job.get("series_suffix") and job["repeat"] == 0
+                and "live_io_queues" not in job)
+
+    def tier_rank(tier):
+        return 0 if tier == "synchronous" else 1
+
+    def size_class(job):
+        return ("le8k", 0) if job["value_size"] <= 8192 else ("64k", 1)
+
+    picks = []
+    planes = {}
+    for index, job in enumerate(source):
+        if not base(job) or job["profile"].startswith("offered-"):
+            continue
+        key = (job["profile"], job["durability_tier"]) + size_class(job)
+        candidate = (job["value_size"], -index)
+        if key not in planes or candidate > planes[key][0]:
+            planes[key] = (candidate, job)
+    for key in sorted(planes, key=lambda item: (item[0], tier_rank(item[1]), item[3])):
+        picks.append((planes[key][1], f"plane-{key[0]}-{key[1]}-{key[2]}"))
+
+    families = {}
+    for index, job in enumerate(source):
+        suffix = job.get("series_suffix")
+        if suffix is None:
+            continue
+        family = _campaign_b_w3_rehearsal_family(suffix)
+        if family is None:
+            continue
+        candidate = (tier_rank(job["durability_tier"]), job["concurrency"], index)
+        if family not in families or candidate < families[family][0]:
+            families[family] = (candidate, job)
+    if set(families) != set(CAMPAIGN_B_W3_REHEARSAL_FAMILIES):
+        raise ValueError("campaign-B W3 rehearsal families differ from the reviewed set")
+    for family in CAMPAIGN_B_W3_REHEARSAL_FAMILIES:
+        picks.append((families[family][1], f"series-{family}"))
+
+    offered = {}
+    for index, job in enumerate(source):
+        if not job["profile"].startswith("offered-"):
+            continue
+        tier = job["durability_tier"]
+        rate = int(job["profile"].split("-")[1])
+        if tier not in offered or (rate, -index) > offered[tier][0]:
+            offered[tier] = ((rate, -index), job)
+    for tier in ("synchronous", "native"):
+        rate = offered[tier][0][0]
+        picks.append((offered[tier][1], f"offered-{rate}-{tier}"))
+
+    capacity = [(job["offered_ops_per_second"], index, job)
+                for index, job in enumerate(source) if "capacity_step" in job]
+    if not capacity:
+        raise ValueError("campaign-B W3 source has no capacity-ladder cell")
+    rate, _, cap_job = min(capacity, key=lambda row: (row[0], row[1]))
+    picks.append((cap_job, f"cap-{rate}"))
+
+    w2 = _campaign_b_w2()
+    for index, label in ((1, "w2-L2"), (2, "w2-L3"), (4, "w2-L5"), (5, "w2-L6")):
+        picks.append((w2[index], label))
+
+    jobs = []
+    for job, label in picks:
+        scaled = _campaign_b_w3_rehearsal_scale(job)
+        # A W2 shape already carries its campaign-B arm and fixes; a
+        # five-owner cell takes the campaign-B arm-D conversion.
+        stated = ({"profile": f"CB3R-{label}-r{scaled['repeat']}"} if "arm" in job
+                  else {"arm": "D", "owner_count": 5, "remote_config_overrides": {},
+                        "profile": f"CB3R-{label}-r{scaled['repeat']}"})
+        _clone_job(jobs, "campaign_b_w3_rehearsal", scaled, "CB3R",
+                   case_label=label, **stated)
+    return jobs
+
+
 def _campaign_b_cases(selection):
     """The campaign-B cell set of one reviewed selection."""
     if selection == "campaign_b_w1":
@@ -3017,6 +3272,10 @@ def _campaign_b_cases(selection):
         jobs = _campaign_b_twin()
     elif selection == CAMPAIGN_B_REHEARSAL_SELECTION:
         jobs = _campaign_b_twin_rehearsal()
+    elif selection == "campaign_b_w3":
+        jobs = _campaign_b_w3()
+    elif selection == "campaign_b_w3_rehearsal":
+        jobs = _campaign_b_w3_rehearsal()
     else:
         raise ValueError("unknown campaign-B selection")
     ids = [job["case_id"] for job in jobs]

@@ -601,14 +601,19 @@ def _digest(data):
 def _json(value):
     return campaign.json_bytes(value)
 
-# Campaign B (GCP, 2026-12): three reviewed windows. Their matrix digests are
-# computed from the canonical job lists, never retyped.
+# Campaign B (GCP, 2026-12): the reviewed campaign-B specifications - the W1,
+# W2 and twin windows, the W3 window and the W3 GCP rehearsal. Their matrix
+# digests are computed from the canonical job lists, never retyped.
 FOCUSED_MATRIX_SHA256["campaign_b_w1"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w1")))
 FOCUSED_MATRIX_SHA256["campaign_b_w2"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w2")))
 FOCUSED_MATRIX_SHA256["campaign_b_twin"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_twin")))
+FOCUSED_MATRIX_SHA256["campaign_b_w3"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w3")))
+FOCUSED_MATRIX_SHA256["campaign_b_w3_rehearsal"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w3_rehearsal")))
 
 CAMPAIGN_B_HOST_SETUP = {'apply': True, 'dirty_bytes': 2147483648,
                          'dirty_background_bytes': 536870912}
@@ -664,8 +669,41 @@ REVIEWED_SPECS["campaign_b_twin"] = {
     'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
                    'twin_page_cache_bytes': 85899345920},
 }
+# W3 re-runs the sealed five-owner matrix (minus the seven floor cells W1
+# measured) under the campaign-B source fixes. The window is four hours, the
+# W2 pattern: the dry-run model is 103 x 0.7 + 45 = 117.1 min and the
+# reviewed sizing rule needs at least 1.3 x the modeled cell time plus 30 min
+# (123.7 min); at the measured 1.5-2.5 min-per-case GCP pace, 103 cells plus
+# fleet setup run 165-268 min, so four hours removes the hard-deadline abort
+# risk. Billing follows actual fleet time.
+REVIEWED_SPECS["campaign_b_w3"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
+    'selection': 'campaign_b_w3',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w3"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3"],
+    'case_deadline_seconds': 600, 'hard_deadline_seconds': 14400,
+    'reservation_hours': 4,
+}
+# The W3 rehearsal launches on GCP on the real W3 layout (one coordinator +
+# five owners) so one short fleet shows every W3 failure at once: every cell
+# must run, so the failure bound is the cell count. Two hours: the model is
+# 33 x 0.7 + 45 = 68.1 min and the measured GCP pace runs 33 cells plus fleet
+# setup in 60-93 min. At two hours the standard six-host surcharge 889 fits
+# the ceiling slack exactly (4834 - 3945), so no special quote exists.
+REVIEWED_SPECS["campaign_b_w3_rehearsal"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w3"]),
+    'selection': 'campaign_b_w3_rehearsal',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w3_rehearsal"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"],
+    'max_failed_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"],
+    'reservation_hours': 2, 'hard_deadline_seconds': 7200,
+}
 
-CAMPAIGN_B_SEAL_NAMES = {'w1': 'campaign_b_w1', 'w2': 'campaign_b_w2', 'twin': 'campaign_b_twin'}
+CAMPAIGN_B_SEAL_NAMES = {'w1': 'campaign_b_w1', 'w2': 'campaign_b_w2',
+                         'twin': 'campaign_b_twin', 'w3': 'campaign_b_w3',
+                         'w3-rehearsal': 'campaign_b_w3_rehearsal'}
 
 
 def campaign_b_spec(which, *, rehearsal=False):
@@ -1214,7 +1252,8 @@ def main(argv=None):
                         help='plan the performance-plan matrix instead of the five-owner matrix')
     parser.add_argument('--native-twin', action='store_true',
                         help='plan the native single-host twin of the five-owner matrix')
-    parser.add_argument('--campaign-b', choices=('w1', 'w2', 'twin'), default=None,
+    parser.add_argument('--campaign-b', choices=('w1', 'w2', 'twin', 'w3', 'w3-rehearsal'),
+                        default=None,
                         help='plan one campaign-B window instead of the five-owner matrix')
     args = parser.parse_args(argv)
     if not args.dry_run:
