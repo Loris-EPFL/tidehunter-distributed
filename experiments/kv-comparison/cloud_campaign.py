@@ -1009,6 +1009,11 @@ def make_matrix(spec, *, _allow_live_nvme=False):
 
 def _make_matrix_dispatch(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
+    if spec.get("selection") in (*CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION):
+        # The campaign-B cells are focused matrix selections that run on the
+        # seal's standard-qualified package: the five-owner and native-twin
+        # patterns composed, never a focused-profile package.
+        return make_focused_matrix(spec.get("selection"))
     if spec.get("mode") == NATIVE_TWIN_MODE:
         jobs = native_twin_matrix(
             {key: value for key, value in spec.items() if key not in ("suite", "reservation_hours")})

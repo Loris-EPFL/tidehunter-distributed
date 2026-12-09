@@ -821,6 +821,9 @@ class CampaignBWindowTest(unittest.TestCase):
                                  ('twin', 'campaign_b_twin')):
             with self.subTest(selection=selection):
                 spec = manual.campaign_b_spec(which)
+                expected_mode = (campaign.NATIVE_TWIN_MODE if selection == 'campaign_b_twin'
+                                 else 'standard-with-live-nvmeof')
+                self.assertEqual(spec['mode'], expected_mode)
                 jobs = campaign.make_focused_matrix(selection)
                 self.assertEqual(len(jobs), spec['job_count'])
                 self.assertEqual(manual._digest(manual._json(jobs)), spec['matrix_sha256'])
@@ -834,6 +837,41 @@ class CampaignBWindowTest(unittest.TestCase):
                 self.assertEqual(plan['matrix_sha256'], spec['matrix_sha256'])
                 self.assertLessEqual(plan['campaign']['total_cents'],
                                      plan['campaign']['limit_cents'])
+
+    def test_mode_change_reaches_nothing_but_package_admission(self):
+        # The spec mode may change the package admission, never the guest-facing
+        # config: for every window the reviewed jobs, the live-mode decision,
+        # the coordinator case count and the dry run are equal between the new
+        # mode and the old focused mode, and the guest controller spec
+        # projection may differ only in the mode field itself. make_run_config
+        # and external_prepare_input take no mode (same job, same options,
+        # same fleet -> same documents); measured 2026-12-09 for stall-64k,
+        # L5 and T1.
+        import gcp_runtime
+        for which, selection in (('w1', 'campaign_b_w1'), ('w2', 'campaign_b_w2'),
+                                 ('twin', 'campaign_b_twin')):
+            with self.subTest(which=which):
+                new = manual.campaign_b_spec(which)
+                old = {**new, 'mode': 'focused'}
+                jobs_new = manual._reviewed_jobs(new)
+                live_new = gcp_runtime.live_mode(new)
+                count_new = manual.expected_case_count(new)
+                dry_new = {k: v for k, v in manual.dry_run(new).items() if k != 'spec_sha256'}
+                saved = dict(manual.REVIEWED_SPECS)
+                try:
+                    manual.REVIEWED_SPECS[selection] = old
+                    self.assertEqual(manual._reviewed_jobs(old), jobs_new)
+                    self.assertEqual(gcp_runtime.live_mode(old), live_new)
+                    self.assertEqual(manual.expected_case_count(old), count_new)
+                    self.assertEqual({k: v for k, v in manual.dry_run(old).items()
+                                      if k != 'spec_sha256'}, dry_new)
+                finally:
+                    manual.REVIEWED_SPECS.clear()
+                    manual.REVIEWED_SPECS.update(saved)
+                guest_new = gcp_runtime._controller_spec(new)
+                guest_old = gcp_runtime._controller_spec(old)
+                self.assertEqual(sorted(k for k in set(guest_new) | set(guest_old)
+                                        if guest_new.get(k) != guest_old.get(k)), ['mode'])
 
     def test_w2_dry_run_shows_the_larger_than_memory_dataset(self):
         plan = manual.dry_run(manual.campaign_b_spec('w2'))

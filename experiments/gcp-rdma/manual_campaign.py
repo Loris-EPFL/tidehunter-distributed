@@ -614,7 +614,8 @@ CAMPAIGN_B_HOST_SETUP = {'apply': True, 'dirty_bytes': 2147483648,
                          'dirty_background_bytes': 536870912}
 
 REVIEWED_SPECS["campaign_b_w1"] = {
-    'schema_version': 1, 'suite': 'kv', 'mode': 'focused', 'selection': 'campaign_b_w1',
+    'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof',
+    'selection': 'campaign_b_w1',
     'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w1"],
     'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w1"],
     'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w1"],
@@ -640,7 +641,8 @@ REVIEWED_SPECS["campaign_b_w2"] = {
                    'twin_page_cache_bytes': None},
 }
 REVIEWED_SPECS["campaign_b_twin"] = {
-    'schema_version': 1, 'suite': 'kv', 'mode': 'focused', 'selection': 'campaign_b_twin',
+    'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
+    'selection': 'campaign_b_twin',
     'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_twin"],
     'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_twin"],
     'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_twin"],
@@ -1077,7 +1079,10 @@ def admit_planned_cap(spec, machine, *, value=None,
         raise ValueError('watch_stop_usd must be a nonnegative USD amount')
     ceilings = [reservation_quote(spec, machine)[2]]
     if (isinstance(spec, dict) and spec.get('native_twin') is not None
-            and spec.get('mode') == workflow_input.cloud_campaign.NATIVE_TWIN_MODE):
+            and spec.get('mode') == workflow_input.cloud_campaign.NATIVE_TWIN_MODE
+            and spec.get('selection') not in (
+                    *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
+                    workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION)):
         ceilings.insert(0, reservation_quote(two_tier_spec(), machine)[2])
     campaign = gcp_budget._campaign(value if value is not None else gcp_budget.load())
     spent = gcp_budget._cents(campaign['spent_usd'])
