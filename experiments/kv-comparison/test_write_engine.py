@@ -168,6 +168,31 @@ class WriteEngineTests(unittest.TestCase):
                         self.assertGreaterEqual(job["measurement_operations"],
                                                 200_000 * 2 * job["measurement_seconds"])
 
+    def test_campaign_b_owner_endpoints_match_the_guest_listener_rule(self):
+        # validate_launch on a guest derives each owner's listener from
+        # case_owner_job; the prepared document must give the same endpoint.
+        import cloud_controller as controller
+        for selection in ("campaign_b_w1", "campaign_b_w2"):
+            jobs = campaign.make_focused_matrix(selection)
+            config = {"spec": {"mode": "standard-with-live-nvmeof", "selection": selection,
+                               "backends": ["tidehunter_nvme_rdma"]},
+                      "jobs": jobs, "fleet": {"data_root": "/data", "nodes": [
+                          {"index": i, "address": f"10.0.0.{i + 2}", "rdma_address": f"10.1.0.{i + 2}",
+                           "instance_id": f"i-{i + 2:017x}"} for i in range(5)],
+                          "coordinator": {"address": "10.0.0.1", "rdma_address": "10.1.0.1"},
+                          "server_cpus": 16, "server_memory_mib": 262144}}
+            for job in jobs:
+                if job.get("profile") == "floor":
+                    continue
+                with self.subTest(case=job["case_id"]):
+                    prep = controller.external_prepare_input(config, job, "/data/cells/" + job["case_id"],
+                                                             storage_batches=16384)
+                    reviewed = controller.case_owner_job(config, job["case_id"])
+                    for index, endpoint in enumerate(prep["addresses"]):
+                        host = controller.logical_owner_hosts(config, reviewed)[index]
+                        port = 9400 + index if reviewed.get("owner_topology") else 9400
+                        self.assertEqual(endpoint, host["address"] + ":" + str(port))
+
     def test_campaign_b_publication_arm_and_case_limits(self):
         source = campaign.make_focused_matrix(campaign.REDRAIN_AB_SELECTION)[0]
         base = {key: value for key, value in source.items()
