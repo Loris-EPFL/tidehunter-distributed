@@ -410,5 +410,51 @@ class HostAbiClosureTests(unittest.TestCase):
         self.assertEqual(loader.call_args.kwargs['env'], {**environment, 'LC_ALL':'C'})
 
 
+class PaperClientAdmissionTests(unittest.TestCase):
+    """admit_paper_client binds the sealed paper client and refuses a
+    mis-linked or unbound binary."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.binary = self.root / "paper-benchmark"
+        self.binary.write_bytes(b"fake elf")
+        self.binary.chmod(0o755)
+        self.build_command = ["cargo", "build", "--release", "-p", "tidehunter",
+                              "--bin", "kv-research"]
+        self.addCleanup(self._tmp.cleanup)
+
+    def _identity(self, needed):
+        return {"elf": True, "needed": list(needed)}
+
+    def _receipt(self, identity):
+        return {"build_command": package.paper_benchmark_command(self.build_command),
+                "binary": identity}
+
+    def test_accepts_a_bound_clean_paper_binary(self):
+        identity = self._identity(["libc.so.6"])
+        with patch.object(package, "elf_identity", return_value=identity):
+            admitted = package.admit_paper_client(self._receipt(identity),
+                                                  self.build_command, self.binary)
+        self.assertEqual(admitted, identity)
+
+    def test_refuses_a_paper_binary_linked_to_fabric_or_fdb(self):
+        for bad in (["libfabric.so.1"], ["libfdb_c.so"]):
+            identity = self._identity(["libc.so.6"] + bad)
+            with self.subTest(needed=bad), \
+                    patch.object(package, "elf_identity", return_value=identity):
+                with self.assertRaisesRegex(ValueError, "binding differs"):
+                    package.admit_paper_client(self._receipt(identity),
+                                               self.build_command, self.binary)
+
+    def test_refuses_an_unbound_binary_that_exists(self):
+        with self.assertRaisesRegex(ValueError, "unbound paper-benchmark"):
+            package.admit_paper_client(None, self.build_command, self.binary)
+
+    def test_returns_none_when_no_binary_and_no_receipt(self):
+        missing = self.root / "absent"
+        self.assertIsNone(package.admit_paper_client(None, self.build_command, missing))
+
+
 if __name__ == "__main__":
     unittest.main()

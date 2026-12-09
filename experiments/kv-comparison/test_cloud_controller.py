@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 import io
 import json
+import os
 import sys
 from pathlib import Path
 import tarfile
@@ -469,6 +470,58 @@ class OwnerCountTests(unittest.TestCase):
                             {**request, "page_cache_bytes": -5}):
                     with self.assertRaisesRegex(controller.SafetyError, "host_setup values"):
                         controller.guest_operation(config, bad, clients_fixture(config))
+
+    def test_host_setup_cap_selects_the_role_cap(self):
+        caps = {"coordinator_page_cache_bytes": 100, "owner_page_cache_bytes": 200,
+                "twin_page_cache_bytes": 300}
+        # A non-twin fleet: index -1 is the coordinator cap, owners the owner cap.
+        self.assertEqual(controller.host_setup_cap(caps, False, -1), 100)
+        self.assertEqual(controller.host_setup_cap(caps, False, 0), 200)
+        self.assertEqual(controller.host_setup_cap(caps, False, 4), 200)
+        # A native twin: index -1 takes the twin cap; the coordinator cap is ignored.
+        self.assertEqual(controller.host_setup_cap(caps, True, -1), 300)
+        self.assertEqual(controller.host_setup_cap(caps, True, 0), 200)
+
+    def test_host_setup_cap_allows_none_and_rejects_bad_values(self):
+        # A missing key and an explicit None both mean unlimited.
+        self.assertIsNone(controller.host_setup_cap({}, False, -1))
+        self.assertIsNone(controller.host_setup_cap({"owner_page_cache_bytes": None}, False, 0))
+        # The rehearsal carries no owner cap.
+        rehearsal = {"coordinator_page_cache_bytes": 100, "owner_page_cache_bytes": None,
+                     "twin_page_cache_bytes": None}
+        self.assertIsNone(controller.host_setup_cap(rehearsal, False, 0))
+        for bad in (0, -5, 1.5, True):
+            with self.subTest(bad=bad), self.assertRaises(controller.SafetyError):
+                controller.host_setup_cap({"coordinator_page_cache_bytes": bad}, False, -1)
+
+    def test_owner_anon_sample_reads_rss_anon_and_meminfo(self):
+        config = config_fixture()
+        request = {"index": 0, "action": "owner_anon_sample", "case_id": "w4case"}
+        with patch.object(controller, "verify_local_identity", return_value={}), \
+                patch.object(controller, "guarded", side_effect=lambda path, *a, **k: Path(path)), \
+                patch.object(controller, "unit_name", return_value="kvcloud-test-storage-0"), \
+                patch.object(controller, "unit_status", return_value={"MainPID": str(os.getpid())}):
+            result = controller.guest_operation(config, request, clients_fixture(config))
+        self.assertEqual(result["case_id"], "w4case")
+        self.assertEqual(result["host_index"], 0)
+        self.assertEqual(result["pid"], os.getpid())
+        self.assertGreater(result["rss_anon_bytes"], 0)
+        self.assertIn("MemTotal", result["meminfo"])
+
+    def test_owner_anon_sample_rejects_bad_requests(self):
+        config = config_fixture()
+        base = {"index": 0, "action": "owner_anon_sample", "case_id": "w4"}
+        with patch.object(controller, "verify_local_identity", return_value={}), \
+                patch.object(controller, "guarded", side_effect=lambda path, *a, **k: Path(path)), \
+                patch.object(controller, "unit_name", return_value="kvcloud-test-storage-0"):
+            for bad, message in (({**base, "extra": 1}, "owner_anon_sample request keys"),
+                                 ({**base, "case_id": ""}, "owner_anon_sample case_id")):
+                with self.subTest(bad=bad), self.assertRaisesRegex(controller.SafetyError, message):
+                    controller.guest_operation(config, bad, clients_fixture(config))
+            # A unit with no main process cannot be sampled.
+            with patch.object(controller, "unit_status", return_value={"MainPID": "0"}), \
+                    self.assertRaisesRegex(controller.SafetyError, "no main process"):
+                controller.guest_operation(config, base, clients_fixture(config))
 
     def test_compact_snapshots_contact_only_two_hosts(self):
         config = config_fixture()

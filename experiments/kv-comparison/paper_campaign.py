@@ -101,6 +101,14 @@ def _workload(name, read_mode, read_percentage, zipf):
             "read_percentage": read_percentage, "zipf": zipf}
 
 
+# Each --reuse invocation restarts the write counter at parameters.writes (main.rs
+# run_mixed_operations), so the mix50 and write workloads insert over the same
+# key range; a later writing workload overwrites the earlier one's keys instead
+# of adding fresh ones. Recorded in each writing workload's evidence.
+_WRITE_OFFSET_REUSE = ("restarts at parameters.writes each invocation; overwrites "
+                       "the prior writing workload's keys")
+
+
 def paper_workloads():
     """The 13 measured workloads of one case, in execution order.
 
@@ -114,6 +122,11 @@ def paper_workloads():
     the `lt` mode (Lt(1)): the largest key strictly below the query key and
     its value, one pair, as the paper's read operation defines it. The E7
     digest queries a deeper Lt(4) set for a stronger equivalence check.
+
+    Labelled deviation: each mix50 and write workload restarts the write counter
+    at the same offset, so a later writing workload overwrites the earlier one's
+    keys rather than inserting into a growing dataset. Each carries
+    `write_offset_reuse` in its evidence.
     """
     workloads = []
     for mode, percentage, prefix in (
@@ -122,9 +135,14 @@ def paper_workloads():
         op = mode.split(":")[0]
         for theta in (0.0, 2.0):
             tag = "t0" if theta == 0.0 else "t2"
-            workloads.append(_workload(f"{prefix}-{op}-{tag}", mode, percentage, theta))
+            workload = _workload(f"{prefix}-{op}-{tag}", mode, percentage, theta)
+            if percentage < 100:
+                workload["write_offset_reuse"] = _WRITE_OFFSET_REUSE
+            workloads.append(workload)
     # The write workload: read_percentage 0 makes every mixed operation a write.
-    workloads.append(_workload("write", "get", 0, 0.0))
+    write = _workload("write", "get", 0, 0.0)
+    write["write_offset_reuse"] = _WRITE_OFFSET_REUSE
+    workloads.append(write)
     return workloads
 
 
@@ -303,6 +321,7 @@ _REPORT_OPS = re.compile(r"(?:Write|Mixed) test done in .*?: ([\d.]+)([KMG])? ?(
 _REPORT_LATENCY = re.compile(
     r"Latency\(mcs\): p50: ([\d.]+)\S*, p90: ([\d.]+)\S*, p99: ([\d.]+)\S*, "
     r"p99\.9: ([\d.]+)\S*, p99\.99: ([\d.]+)\S*, p99\.999: ([\d.]+)\S*")
+_RAW_LINE = re.compile(r"RAW phase=(\w+) ops=(\d+) elapsed_ns=(\d+)")
 
 
 def paper_binary(controller, api):
@@ -409,6 +428,23 @@ def _parse_report(text):
     return result
 
 
+def _parse_raw(text):
+    """The machine-readable phase line: exact ops and elapsed, not the print.
+
+    The client prints RAW phase=<name> ops=<u64> elapsed_ns=<u64> after each
+    phase. This is the primary rate source; the printed ops/s is rounded, and
+    the Prometheus series stays the fill-rate time series.
+    """
+    match = _RAW_LINE.search(text)
+    if match is None:
+        return None
+    ops = int(match.group(2))
+    elapsed_ns = int(match.group(3))
+    rate = ops / (elapsed_ns / 1e9) if elapsed_ns > 0 else None
+    return {"phase": match.group(1), "ops": ops, "elapsed_ns": elapsed_ns,
+            "ops_per_second": rate}
+
+
 def _client_argv(binary, paper, phase, *, db_path, config_document=None,
                  digest_dir=None, mixed=None):
     """One paper client invocation. `phase` is 'fill' or a workload dict."""
@@ -512,12 +548,20 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         clean = clean and "DISTRIBUTED_CLOSE_OK" in output
         if (directory / "lifecycle-errors.txt").exists():
             clean = False
+    parsed = _parse_report(output)
+    raw = _parse_raw(output)
+    if raw is not None:
+        # The RAW phase line is the exact rate; the printed ops/s is rounded.
+        parsed["raw_phase"] = {"phase": raw["phase"], "ops": raw["ops"],
+                               "elapsed_ns": raw["elapsed_ns"]}
+        if raw["ops_per_second"] is not None:
+            parsed["ops_per_second"] = raw["ops_per_second"]
     result = {"argv": argv, "exit_status": status, "clean_exit": clean,
               "elapsed_seconds": time.monotonic() - started,
               "cpu_seconds": cpu_seconds, "thread_cpu": thread_cpu,
               "rate_series_path": "phase-rate.jsonl",
               "owner_anon_samples": anon_samples,
-              **_parse_report(output)}
+              **parsed}
     (directory / "phase-rate.jsonl").write_text(
         "".join(json.dumps(point) + "\n" for point in series))
     if not clean:
@@ -527,18 +571,46 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     return result
 
 
+def _admit_paper_arm(options, api):
+    """A distributed paper case must execute the P publication arm.
+
+    E1 makes parallel publication the engine default and always serializes the
+    three mode keys, so the prepared remote document names the arm it ran. A
+    document missing a P value means a mis-ordered merge measured the wrong
+    arm; refuse the case before it runs. Native cases carry no remote document
+    and never reach this guard.
+    """
+    remote = options.get("external_remote_config") or {}
+    for key, expected in api.cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES.items():
+        actual = remote.get(key)
+        if type(actual) is not type(expected) or actual != expected:
+            raise api.SafetyError(
+                "prepared remote document is not the P publication arm: "
+                + f"{key}={actual!r}, expected {expected!r}")
+
+
 def _prepared_document(controller, job, directory, api, *, cache_bytes=None):
     """The prepared-case document the distributed client reads.
 
     `prepare_tide` starts the owners and prepares the coordinator directory;
     its options are the document. A cache-off document overrides the coordinator
-    read cache to zero on the same dataset.
+    read cache to zero on the same dataset. The document must also carry the P
+    publication arm; `_admit_paper_arm` refuses any other before the client runs.
     """
     options = controller.prepare_tide(job, directory)
-    if cache_bytes is not None:
-        options = dict(options, coordinator_read_cache_bytes=cache_bytes)
-    document = directory / "paper-config.json"
-    api.dump(document, options)
+    try:
+        _admit_paper_arm(options, api)
+        if cache_bytes is not None:
+            options = dict(options, coordinator_read_cache_bytes=cache_bytes)
+        document = directory / "paper-config.json"
+        api.dump(document, options)
+    except Exception:
+        # prepare_tide already started the owners. A refusal, or a document
+        # write that fails, must not leak them into the next case, so stop them
+        # the way the runners' finally block does before the error propagates.
+        controller.stop_tide()
+        controller.shared_tide = None
+        raise
     return document, options
 
 
