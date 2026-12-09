@@ -473,6 +473,12 @@ def remove_fio_scratch(scratch_root, case_id, identity):
         os.close(dir_fd)
 
 
+def ssd_floor_fio(ssd):
+    """The fio dimensions of one owner-local SSD floor: the documented QD1
+    direct randread over the floor's own scratch file."""
+    return {**ssd, "location": "local_file", "queue_depth": 1, "direct": True, "pattern": "randread"}
+
+
 def fio_read_command(binary, target, fio, region_bytes, *, runtime_seconds=10):
     """Build only the reviewed single-job read-only fio command.
 
@@ -3356,7 +3362,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
             binary = shutil.which("fio")
             if binary is None:
                 raise FioFailure("fio binary unavailable")
-            fio = {**ssd, "location": "local_file"}
+            fio = ssd_floor_fio(ssd)
             argv = fio_read_command(binary, identity["path"], fio, identity["size"],
                                     runtime_seconds=ssd["runtime_seconds"])
             argv += ["--write_lat_log=" + str(case_root / "lat"), "--log_offset=1", "--lat_percentiles=1"]

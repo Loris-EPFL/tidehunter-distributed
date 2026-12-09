@@ -122,6 +122,22 @@ class DeadlineBoundaryTests(unittest.TestCase):
                           controller.core_workload_failure(result, manifest, {}, False, False))
 
 
+class SsdFloorTests(unittest.TestCase):
+    def test_every_reviewed_ssd_floor_builds_its_fio_command(self):
+        import cloud_campaign
+        jobs = cloud_campaign.floor_cells(cloud_campaign.FLOOR_CELLS_V1, prefix="t-",
+                                          backend="tidehunter_nvme_rdma", owner_count=5)
+        ssd_jobs = [job for job in jobs if job["case_kind"] == "ssd_floor"]
+        self.assertTrue(ssd_jobs)
+        for job in ssd_jobs:
+            with self.subTest(case=job["case_id"]):
+                ssd = job["ssd"]
+                argv = controller.fio_read_command("/usr/bin/fio", "/scratch/file", controller.ssd_floor_fio(ssd),
+                                                   ssd["region_bytes"], runtime_seconds=ssd["runtime_seconds"])
+                self.assertIn("--rw=randread", argv)
+                self.assertIn("--iodepth=1", argv)
+
+
 class CaseTelemetryTests(unittest.TestCase):
     def test_start_rows_leave_the_case_directory_fresh_and_join_it_at_end(self):
         with tempfile.TemporaryDirectory() as tmp:

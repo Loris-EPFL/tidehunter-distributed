@@ -176,7 +176,10 @@ def server_argv(net, size, port, address, binary):
     if tool == "fi_pingpong":
         return [tool, "-p", net["provider"], "-e", net["endpoint"], "-s", address,
                 "-B", str(port), "-S", str(size), "-I", str(net["iterations"])]
-    return [str(binary), "server", address, str(port), net["mode"], str(size),
+    # floors_tcp_rtt.c accepts block/spin/busy_poll; the reviewed floor mode is
+    # perftest's polled/event pair, so polled spins and event blocks.
+    wait = {"polled": "spin", "event": "block"}[net["mode"]]
+    return [str(binary), "server", address, str(port), wait, str(size),
             str(net["iterations"]), str(net["warmup"])]
 
 
