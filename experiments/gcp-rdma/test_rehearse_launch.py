@@ -783,6 +783,12 @@ class SealToolingTests(unittest.TestCase):
                                     'do not cover the five-owner launch'):
             rehearse_launch.require_sealed_campaign(seal, 'five-owner')
 
+    def test_twin_rehearsal_runs_on_a_seal_that_covers_the_twin(self):
+        rehearse_launch.require_sealed_campaign(self._seal(['b-w1', 'b-twin']), 'b-twin-rehearsal')
+        with self.assertRaisesRegex(rehearse_launch.RehearsalError,
+                                    'do not cover the b-twin-rehearsal launch'):
+            rehearse_launch.require_sealed_campaign(self._seal(['b-w1']), 'b-twin-rehearsal')
+
     def test_seal_without_a_campaign_manifest_is_refused(self):
         with self.assertRaisesRegex(rehearse_launch.RehearsalError,
                                     'no campaign manifest'):
