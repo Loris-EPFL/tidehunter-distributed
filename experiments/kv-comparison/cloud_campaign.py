@@ -65,6 +65,11 @@ CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin",
                          "campaign_b_w3", "campaign_b_w3_rehearsal")
 CAMPAIGN_B_ARM_P_OVERRIDES = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
                               "publication_defer_finalize": True}
+# The D arm is now explicit: the engine defaults to the P arm values
+# (parallel publication, work-conserving seal, deferred finalize), so a D cell
+# must name the earlier single-writer behaviour in its executed document.
+CAMPAIGN_B_ARM_D_OVERRIDES = {"parallel_publication": False, "leased_seal_mode": "adaptive",
+                              "publication_defer_finalize": False}
 CAMPAIGN_B_REHEARSAL_SELECTION = "campaign_b_twin_rehearsal"
 CAMPAIGN_B_REHEARSAL_KEYS = 81_920
 # Engine limits of the 320 GiB larger-than-memory dataset: a 352 GiB byte

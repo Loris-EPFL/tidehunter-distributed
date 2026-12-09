@@ -42,7 +42,10 @@ fn worker_with_failure_context(
         (completion.clone(), completion),
         true,
         None,
-        LeasedSealPolicy::default(),
+        LeasedSealPolicy {
+            mode: LeasedSealMode::Adaptive,
+            ..LeasedSealPolicy::default()
+        },
     )
 }
 
@@ -124,7 +127,10 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
             (sink.clone(), sink.clone()),
             redrain,
             Some(seam.clone()),
-            LeasedSealPolicy::default(),
+            LeasedSealPolicy {
+                mode: LeasedSealMode::Adaptive,
+                ..LeasedSealPolicy::default()
+            },
         );
         let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
         let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
@@ -1181,7 +1187,9 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
         target_inflight: Some(2),
         max_wait_us: 0,
         min_batches_per_frame: 2.0,
-        ..LeasedSealPolicy::default()
+        // The K_target floor under test is the §5.5 adaptive policy; the
+        // engine default is now work-conserving.
+        mode: LeasedSealMode::Adaptive,
     };
     let (worker, failure) = worker_with_completion(
         &fixture,

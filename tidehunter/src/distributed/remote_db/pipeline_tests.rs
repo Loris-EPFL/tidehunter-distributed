@@ -100,7 +100,10 @@ pub(super) fn coordinator_config(
         target_inflight: None,
         max_wait_us: 0,
         leased_min_batches_per_frame: 2.0,
-        leased_seal_mode: Default::default(),
+        // The fixture keeps the earlier publication default (single-writer,
+        // adaptive seal, no deferred finalize) as the A/B control; the engine
+        // default is now parallel publication. `.parallel()` opts in.
+        leased_seal_mode: LeasedSealMode::Adaptive,
         publication_combine_budget_us: 0,
         publication_defer_finalize: false,
         parallel_publication: false,
@@ -222,8 +225,8 @@ impl Fixture {
 
     /// Opt one test into parallel publication: harvesters publish their own
     /// frames on their threads and the actor is an off-path tracker. Call
-    /// before `open`. Absent, the fixture opens in the default single-writer
-    /// mode.
+    /// before `open`. Absent, the fixture keeps the single-writer A/B
+    /// control; the engine default is now parallel publication.
     pub(super) fn parallel(mut self) -> Self {
         self.config.parallel_publication = true;
         self

@@ -270,13 +270,13 @@ impl VisibilityMode {
 pub enum LeasedSealMode {
     /// The adaptive §5.5 policy: seal when the frame is full, nothing is in
     /// flight, in-flight is below the adaptive `K_target`, or the wait
-    /// deadline expires.
-    #[default]
+    /// deadline expires. The explicit A/B control of the earlier default.
     Adaptive,
-    /// Work-conserving: seal every assembled frame on the turn that found
-    /// it. `K_target` becomes the transport limit, so a lone write seals at
-    /// once and the frame carries the writes already queued; the flight
-    /// window stays the only bound and no timer is read.
+    /// Work-conserving, the default: seal every assembled frame on the turn
+    /// that found it. `K_target` becomes the transport limit, so a lone write
+    /// seals at once and the frame carries the writes already queued; the
+    /// flight window stays the only bound and no timer is read.
+    #[default]
     WorkConserving,
 }
 
@@ -290,10 +290,10 @@ impl LeasedSealMode {
         }
     }
 
-    /// Whether this is [`Self::Adaptive`], the value an absent key means.
+    /// Whether this is [`Self::WorkConserving`], the value an absent key means.
     #[must_use]
     pub const fn is_default(&self) -> bool {
-        matches!(self, Self::Adaptive)
+        matches!(self, Self::WorkConserving)
     }
 }
 
@@ -306,7 +306,8 @@ pub(crate) struct LeasedSealPolicy {
     pub(crate) target_inflight: Option<usize>,
     pub(crate) max_wait_us: u64,
     pub(crate) min_batches_per_frame: f64,
-    /// Which seal rule applies; `Adaptive` is the §5.5 policy above.
+    /// Which seal rule applies; the default is `WorkConserving`, `Adaptive`
+    /// is the §5.5 policy above.
     pub(crate) mode: LeasedSealMode,
 }
 
@@ -424,14 +425,17 @@ pub struct RemoteDatabaseConfig {
     )]
     pub leased_min_batches_per_frame: f64,
     /// Which leased seal rule the owner workers apply. Absent means
-    /// `adaptive`, the §5.5 policy above. `work_conserving` seals every
-    /// assembled frame on the turn that found it: `K_target` becomes the
-    /// transport limit, so a lone write seals at once and the frame carries
-    /// the writes already queued. It ignores `target_inflight` and
-    /// `leased_min_batches_per_frame`; the flight window stays the only
-    /// bound, and the resume-retain budget already covers every frame it
-    /// admits (two write windows).
-    #[serde(default, skip_serializing_if = "LeasedSealMode::is_default")]
+    /// `work_conserving`, the default: every assembled frame seals on the
+    /// turn that found it, `K_target` becomes the transport limit, so a lone
+    /// write seals at once and the frame carries the writes already queued.
+    /// It ignores `target_inflight` and `leased_min_batches_per_frame`; the
+    /// flight window stays the only bound, and the resume-retain budget
+    /// already covers every frame it admits (two write windows). `adaptive`
+    /// selects the §5.5 policy: seal when the frame is full, nothing is in
+    /// flight, in-flight is below the adaptive `K_target`, or the wait
+    /// deadline expires. The key is always serialized, so an executed
+    /// document names the mode it ran.
+    #[serde(default)]
     pub leased_seal_mode: LeasedSealMode,
     /// Flat-combining retry budget for publication, in microseconds. After
     /// a hand-off enqueues a frame's receipts, the writer retries the
@@ -451,20 +455,24 @@ pub struct RemoteDatabaseConfig {
     /// FINALIZED move to a tail the publishing thread runs immediately
     /// after releasing the lock. The index insert, the Durable→Published
     /// transition, the prefix advance and the outcome install keep their
-    /// order under the lock. False (the default) keeps today's single
-    /// critical section.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// order under the lock. True is the default. False keeps the single
+    /// critical section, the A/B control of the earlier default. The key
+    /// is always serialized, so an executed document names the mode it ran.
+    #[serde(default = "default_publication_defer_finalize")]
     pub publication_defer_finalize: bool,
     /// Parallel publication: the thread that harvests a frame publishes its
     /// own batches (bounded claim CAS on the sequencer slot), and the
     /// publication actor becomes an off-path tracker that scans resolved slot
     /// states and advances the global prefix, floor, cut and retry window.
     /// This removes the single publication lock from the write acknowledgement
-    /// path. False (the default, and absent) keeps today's single-writer
-    /// publication: the actor and the inline fast path run the one pass under
-    /// the one lock. Fixed at open; independent of the durability tier and
-    /// the read-visibility contract, and compatible with `global_prefix`.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// path. True is the default, and absent means true. False keeps the
+    /// single-writer publication: the actor and the inline fast path run the
+    /// one pass under the one lock; the A/B control of the earlier default.
+    /// Fixed at open; independent of the durability tier and the
+    /// read-visibility contract, and compatible with `global_prefix`. The
+    /// key is always serialized, so an executed document names the mode it
+    /// ran.
+    #[serde(default = "default_parallel_publication")]
     pub parallel_publication: bool,
     /// Parallel tracker linger window, in microseconds. After a tracker pass
     /// that left the cursor backlog empty, the off-path tracker parks with this
@@ -598,6 +606,12 @@ fn default_pipeline() -> bool {
     true
 }
 fn default_leased_submit_redrain() -> bool {
+    true
+}
+fn default_publication_defer_finalize() -> bool {
+    true
+}
+fn default_parallel_publication() -> bool {
     true
 }
 fn default_leased_min_batches_per_frame() -> f64 {
@@ -776,7 +790,7 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
-    /// The adaptive seal policy the owner workers apply.
+    /// The seal policy the owner workers apply.
     pub(crate) const fn leased_seal_policy(&self) -> LeasedSealPolicy {
         LeasedSealPolicy {
             target_inflight: self.target_inflight,
