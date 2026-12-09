@@ -187,6 +187,9 @@ async fn direct_pool_runs_the_call_on_the_caller_thread() {
     let scheduled = duration_ns(origin.elapsed());
     pool.try_dispatch(read_work(), "measurement", scheduled, deadline, false, None)
         .expect("the call admits");
+    // The direct pool executes the call at `receive`, so a known delay between
+    // admission and execution must appear in the scheduling term.
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let completion = pool.receive().await.expect("the call completes");
     pool.shutdown(true);
     let sample = &completion.sample;
@@ -197,6 +200,11 @@ async fn direct_pool_runs_the_call_on_the_caller_thread() {
         "scheduling_ns is dispatched minus scheduled"
     );
     assert_eq!(sample.scheduled_ns, scheduled, "the row keeps the admission clock");
+    assert!(
+        sample.scheduling_ns >= 20_000_000,
+        "the row counts the delay from admission to execution: {} ns",
+        sample.scheduling_ns
+    );
     let threads = backend.threads.lock().expect("the thread log is unpoisoned").clone();
     assert_eq!(threads.len(), 1);
     assert!(
