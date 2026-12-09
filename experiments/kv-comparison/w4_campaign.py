@@ -186,7 +186,8 @@ def _w4k_jobs():
 # The W4-K rehearsal scale: the W3 rehearsal pattern. Keys stay at 4096, the
 # warmup stays at 512, a timed cell keeps a 5 s bound with a ceiling that
 # cannot be reached before the bound, and every cell is one representative of
-# its kind plus the fio and perftest floors.
+# its kind. The E2a floor points run at full scale: the fio QD sweep, the
+# multi-controller point and the perftest bandwidth pairs.
 W4K_REHEARSAL_KEYS = 4096
 W4K_REHEARSAL_WARMUP = 512
 W4K_REHEARSAL_TIMED_SECONDS = 5
@@ -215,6 +216,14 @@ def _w4k_floor_cells():
          "fio": {"location": "nvmeof_namespace", "block_bytes": 4096,
                  "queue_depth": 1, "runtime_seconds": 10, "direct": True,
                  "pattern": "randread", "controllers": 1}},
+        {"suffix": "floor-fio-nvme-qd4",
+         "fio": {"location": "nvmeof_namespace", "block_bytes": 4096,
+                 "queue_depth": 4, "runtime_seconds": 10, "direct": True,
+                 "pattern": "randread", "controllers": 1}},
+        {"suffix": "floor-fio-nvme-qd16",
+         "fio": {"location": "nvmeof_namespace", "block_bytes": 4096,
+                 "queue_depth": 16, "runtime_seconds": 10, "direct": True,
+                 "pattern": "randread", "controllers": 1}},
         {"suffix": "floor-fio-nvme-qd32",
          "fio": {"location": "nvmeof_namespace", "block_bytes": 4096,
                  "queue_depth": 32, "runtime_seconds": 10, "direct": True,
@@ -225,6 +234,14 @@ def _w4k_floor_cells():
                  "pattern": "randread", "controllers": 4}},
         {"suffix": "floor-readbw-q1",
          "net": {"tool": "ib_read_bw", "mode": "polled", "interface": "rdma0",
+                 "provider": None, "endpoint": None, "sizes": [4096],
+                 "iterations": 20000, "warmup": 0, "peer_index": 0, "qps": 1}},
+        {"suffix": "floor-readbw-q4",
+         "net": {"tool": "ib_read_bw", "mode": "polled", "interface": "rdma0",
+                 "provider": None, "endpoint": None, "sizes": [4096],
+                 "iterations": 20000, "warmup": 0, "peer_index": 0, "qps": 4}},
+        {"suffix": "floor-sendbw-q1",
+         "net": {"tool": "ib_send_bw", "mode": "polled", "interface": "rdma0",
                  "provider": None, "endpoint": None, "sizes": [4096],
                  "iterations": 20000, "warmup": 0, "peer_index": 0, "qps": 1}},
         {"suffix": "floor-sendbw-q4",
@@ -274,7 +291,7 @@ def matrix(selection):
         expected = 26
     elif selection == REHEARSAL_SELECTION:
         jobs = _w4k_rehearsal_jobs()
-        expected = 17
+        expected = 21
     else:
         raise ValueError("unknown W4-K selection: " + str(selection))
     if len(jobs) != expected:

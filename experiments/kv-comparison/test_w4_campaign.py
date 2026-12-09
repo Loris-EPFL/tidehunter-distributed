@@ -13,9 +13,9 @@ class W4SelectionTests(unittest.TestCase):
         main = cloud_campaign.make_focused_matrix("campaign_b_w4_k")
         rehearsal = cloud_campaign.make_focused_matrix("campaign_b_w4_k_rehearsal")
         self.assertEqual(len(main), 26)
-        self.assertEqual(len(rehearsal), 17)
+        self.assertEqual(len(rehearsal), 21)
         self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"], 26)
-        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"], 17)
+        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"], 21)
         self.assertEqual(main, w4_campaign.matrix(w4_campaign.SELECTION))
         self.assertEqual(rehearsal, w4_campaign.matrix(w4_campaign.REHEARSAL_SELECTION))
         self.assertEqual(cloud_campaign.selection_owner_hosts("campaign_b_w4_k"), 5)
@@ -105,7 +105,7 @@ class W4SelectionTests(unittest.TestCase):
         floors_cells = [job for job in rehearsal if job["case_kind"] in
                         cloud_campaign.FLOOR_CASE_KINDS]
         self.assertEqual(len(kinds), 12)
-        self.assertEqual(len(floors_cells), 5)
+        self.assertEqual(len(floors_cells), 9)
         for job in kinds:
             with self.subTest(case=job["case_id"]):
                 self.assertEqual(job["keys"], w4_campaign.W4K_REHEARSAL_KEYS)
@@ -120,14 +120,14 @@ class W4SelectionTests(unittest.TestCase):
         for job in floors_cells:
             by_kind.setdefault(job["case_kind"], []).append(job)
             cloud_campaign.validate_floor_job(job)
-        self.assertEqual(len(by_kind["fio_floor"]), 3)
-        self.assertEqual(len(by_kind["net_floor"]), 2)
+        self.assertEqual(len(by_kind["fio_floor"]), 5)
+        self.assertEqual(len(by_kind["net_floor"]), 4)
         depths = sorted(job["fio"]["queue_depth"] for job in by_kind["fio_floor"])
-        self.assertEqual(depths, [1, 32, 32])
+        self.assertEqual(depths, [1, 4, 16, 32, 32])
         controller_counts = sorted(job["fio"]["controllers"] for job in by_kind["fio_floor"])
-        self.assertEqual(controller_counts, [1, 1, 4])
+        self.assertEqual(controller_counts, [1, 1, 1, 1, 4])
         qps = sorted(job["net"]["qps"] for job in by_kind["net_floor"])
-        self.assertEqual(qps, [1, 4])
+        self.assertEqual(qps, [1, 1, 4, 4])
 
     def test_run_config_admits_every_cell(self):
         for job in w4_campaign.matrix(w4_campaign.SELECTION):
