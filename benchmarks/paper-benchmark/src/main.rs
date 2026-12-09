@@ -443,7 +443,7 @@ pub fn main() {
         }
         return;
     }
-    let stress = Stress {
+    let mut stress = Stress {
         storage,
         parameters: Arc::new(config.stress_client_parameters),
         benchmark_metrics,
@@ -470,6 +470,12 @@ pub fn main() {
     } else {
         write_sec = "".to_string();
         report!(report, "Skipping writes because reuse is specified");
+    }
+    if let Some(digest_dir) = &stress.parameters.digest_dir {
+        if stress.parameters.mixed_duration_secs != 0 {
+            panic!("--digest-dir requires --mixed-duration-secs 0");
+        }
+        run_digest(&stress.storage, &stress.parameters, digest_dir, &mut report);
     }
     {
         let storage_len = fs_extra::dir::get_size(&path).unwrap();
@@ -564,7 +570,32 @@ pub fn main() {
         )
         .unwrap();
     }
+    let mut close_failed = false;
+    if matches!(stress.parameters.backend, Backend::Dist) {
+        // Graceful close at a known point: the run never exits unclean after
+        // a workload. A failed close fails the run, so the runner sees a
+        // non-zero exit instead of a silent unclean shutdown.
+        match Arc::get_mut(&mut stress.storage) {
+            None => {
+                report!(report, "DISTRIBUTED_CLOSE_FAILED: storage handle still shared");
+                close_failed = true;
+            }
+            Some(storage) => match storage.close() {
+                Ok(()) => {
+                    report!(report, "DISTRIBUTED_CLOSE_OK");
+                }
+                Err(error) => {
+                    report!(report, "DISTRIBUTED_CLOSE_FAILED: {error}");
+                    close_failed = true;
+                }
+            },
+        }
+    }
     report!(report, "BENCHMARK_END");
+
+    if close_failed {
+        std::process::exit(1);
+    }
 
     if stress.parameters.preserve {
         temp_dir.into_path();
@@ -683,6 +714,81 @@ fn run_measure_open(
             "RECOVERY CORRUPTION: {mismatches}/{hits} sampled values disagree with the writer's deterministic value"
         );
     }
+}
+
+/// The E7 deterministic equivalence check: a fixed query set over the filled
+/// dataset, serialized in a fixed order and hashed. No RNG is involved: the
+/// query positions and the key derivation (`pos_to_key_value`) are fixed, so
+/// two backends over the same dataset produce byte-identical answers. The
+/// measured path never calls this; it runs only under `--digest-dir`.
+fn run_digest(
+    storage: &Arc<dyn Storage>,
+    params: &StressClientParameters,
+    digest_dir: &str,
+    report: &mut Report,
+) {
+    let total_keys = (params.writes as u64).saturating_mul(params.write_threads as u64);
+    // Missing keys beyond the fill: probes whose answers must be absent on
+    // both backends.
+    let missing = 64u64;
+    // Bounded reverse iterators over filled keys plus one missing key.
+    let lt_positions = total_keys.min(64);
+    let lt_iterations = 4usize;
+    let key_at = |pos: u64| {
+        pos_to_key_value(pos, params.key_len, params.write_size, &params.key_layout).0
+    };
+    let mut answers: Vec<u8> = Vec::new();
+    // Get block: tag 0 absent; tag 1 present + u64 length + value.
+    for pos in 0..total_keys + missing {
+        match storage.get(&key_at(pos)) {
+            Some(value) => {
+                answers.push(1);
+                answers.extend_from_slice(&(value.len() as u64).to_le_bytes());
+                answers.extend_from_slice(&value);
+            }
+            None => answers.push(0),
+        }
+    }
+    // Exists block: tag 0 false, tag 1 true.
+    for pos in 0..total_keys + missing {
+        answers.push(u8::from(storage.exists(&key_at(pos))));
+    }
+    // Lt block: tag 2 + u32 count + each u64 length + value.
+    let mut lt = |pos: u64| {
+        answers.push(2);
+        let rows = storage.get_lt(&key_at(pos), lt_iterations);
+        answers.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for value in &rows {
+            answers.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            answers.extend_from_slice(value);
+        }
+    };
+    for pos in 0..lt_positions {
+        lt(pos);
+    }
+    lt(total_keys);
+    let queries = 2 * (total_keys + missing) + lt_positions + 1;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &answers);
+    let hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    let directory = std::path::Path::new(digest_dir);
+    if let Err(error) = fs::create_dir_all(directory) {
+        eprintln!("digest directory {digest_dir}: {error}");
+        std::process::exit(1);
+    }
+    for (name, bytes) in [
+        ("digest-answers.bin", answers.as_slice()),
+        ("digest.sha256", hex.as_bytes()),
+    ] {
+        if let Err(error) = fs::write(directory.join(name), bytes) {
+            eprintln!("digest {name}: {error}");
+            std::process::exit(1);
+        }
+    }
+    report!(
+        report,
+        "DIGEST: queries={queries} answers_bytes={} sha256={hex}",
+        answers.len()
+    );
 }
 
 /// Args for the byte-counting relocation filter (R2-D6).

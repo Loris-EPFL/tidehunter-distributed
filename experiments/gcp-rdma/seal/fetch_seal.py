@@ -28,7 +28,8 @@ from pathlib import Path
 SEAL_ROOT = Path(__file__).resolve().parent
 KIND = 'campaign-seal-artifact'
 CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin',
-             'b-w3', 'b-w3-rehearsal')
+             'b-w3', 'b-w3-rehearsal', 'b-w4-paper-native', 'b-w4-paper-dist',
+             'b-w4-paper-rehearsal')
 PACKAGE_FILES = ('campaign-manifest.json', 'package-receipt.json')
 
 

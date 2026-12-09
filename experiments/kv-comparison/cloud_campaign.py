@@ -71,6 +71,8 @@ CAMPAIGN_B_ARM_P_OVERRIDES = {"parallel_publication": True, "leased_seal_mode": 
 CAMPAIGN_B_ARM_D_OVERRIDES = {"parallel_publication": False, "leased_seal_mode": "adaptive",
                               "publication_defer_finalize": False}
 CAMPAIGN_B_REHEARSAL_SELECTION = "campaign_b_twin_rehearsal"
+PAPER_SELECTIONS = ("campaign_b_w4_paper_native", "campaign_b_w4_paper_dist",
+                    "campaign_b_w4_paper_rehearsal")
 CAMPAIGN_B_REHEARSAL_KEYS = 81_920
 # Engine limits of the 320 GiB larger-than-memory dataset: a 352 GiB byte
 # bound, 6 million keys and a one-hour case deadline.
@@ -1015,7 +1017,8 @@ def make_matrix(spec, *, _allow_live_nvme=False):
 
 def _make_matrix_dispatch(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
-    if spec.get("selection") in (*CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION):
+    if spec.get("selection") in (*CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION,
+                                 *PAPER_SELECTIONS):
         # The campaign-B cells are focused matrix selections that run on the
         # seal's standard-qualified package: the five-owner and native-twin
         # patterns composed, never a focused-profile package.
@@ -1743,6 +1746,10 @@ def selection_owner_hosts(selection):
         return dict(zip(M3_SELECTIONS, (1, 2, 5, 5, 2, 2, 2, 2)))[selection]
     if selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_w3",
                      "campaign_b_w3_rehearsal"):
+        return 5
+    if selection == "campaign_b_w4_paper_native":
+        return 0
+    if selection in ("campaign_b_w4_paper_dist", "campaign_b_w4_paper_rehearsal"):
         return 5
     if selection in ("campaign_b_twin", CAMPAIGN_B_REHEARSAL_SELECTION):
         return 0
@@ -3294,6 +3301,9 @@ def _campaign_b_cases(selection):
 def make_focused_matrix(selection):
     if selection in CAMPAIGN_B_SELECTIONS or selection == CAMPAIGN_B_REHEARSAL_SELECTION:
         return _campaign_b_cases(selection)
+    if selection in PAPER_SELECTIONS:
+        import paper_campaign
+        return paper_campaign.make_jobs(selection)
     if selection not in FOCUSED_SELECTIONS:
         raise ValueError("unknown focused selection")
     if selection in M3_SELECTIONS:
@@ -3500,7 +3510,8 @@ def validate_focused_job(job):
         raise ValueError("focused case_id is required")
     candidates = (make_focused_matrix(job["selection"])
                   if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
-                                              *CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION)
+                                              *CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION,
+                                              *PAPER_SELECTIONS)
                   else _focused_jobs())
     expected = next((item for item in candidates if item["case_id"] == case_id), None)
     if expected is None or not _focused_exact(job, expected):

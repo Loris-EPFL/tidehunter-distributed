@@ -2114,7 +2114,11 @@ impl TidehunterBackend {
         &self.effective_configuration
     }
 
-    fn close(&mut self) -> BackendResult<()> {
+    /// Graceful close: write the read evidence, drain the coordinator and
+    /// stop the leased fixture owners. Public so a paper stress client can
+    /// close at a known point and surface a failed close; `Drop` calls the
+    /// same close and records its errors in the evidence directory.
+    pub fn close(&mut self) -> BackendResult<()> {
         let mut errors = Vec::new();
         if let Err(error) = self.write_read_evidence() {
             errors.push(format!("read evidence export failed: {error}"));

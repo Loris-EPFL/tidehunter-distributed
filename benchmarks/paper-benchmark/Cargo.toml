@@ -47,3 +47,7 @@ serde = { version = "1.0.219", features = ["derive"] }
 serde_yaml = "0.9.33"
 fdlimit = { version = "0.2.1", optional = true }
 rand_distr = "0.4"
+# SHA-256 of the deterministic answer stream (E7 native/distributed equivalence
+# check). Already pinned in the workspace Cargo.lock through kv-research; the
+# same version adds no new package.
+ring = "0.17.14"

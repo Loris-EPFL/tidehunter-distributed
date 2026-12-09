@@ -94,7 +94,7 @@ fn prepared_coordinator_path(options: &serde_json::Value) -> Result<&str, String
 }
 
 pub struct DistributedTidehunter {
-    db: Arc<SuiDb>,
+    db: Option<Arc<SuiDb>>,
     ks: KeySpace,
     /// Live-visibility mode and recovery contract the prepared case opened
     /// with; the native defaults when the document omitted the keys.
@@ -144,7 +144,7 @@ impl DistributedTidehunter {
             .map(|descriptor| descriptor.id())
             .ok_or_else(|| "distributed database has no keyspace".to_owned())?;
         Ok(Arc::new(Self {
-            db,
+            db: Some(db),
             ks,
             modes,
             _owner: Some(owner),
@@ -182,7 +182,7 @@ impl DistributedTidehunter {
             .map(|descriptor| descriptor.id())
             .expect("test shape has one keyspace");
         Self {
-            db,
+            db: Some(db),
             ks,
             modes: ("native", "native"),
             _owner: None,
@@ -193,24 +193,44 @@ impl DistributedTidehunter {
         eprintln!("distributed storage {operation} failed: {error:?}");
         std::process::exit(1);
     }
+    /// Graceful close: release the database handle, then drain the coordinator
+    /// and close the sessions through the research backend. The backend's own
+    /// Drop then finds its database already taken and records no second
+    /// lifecycle evidence.
+    pub fn close(&mut self) -> Result<(), String> {
+        self.db.take();
+        match self._owner.take() {
+            Some(mut owner) => owner.close().map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Storage for Arc<DistributedTidehunter> {
     fn insert(&self, k: Bytes, v: Bytes) {
-        if let Err(error) = self.db.insert(self.ks, k, v) {
+        let Some(db) = self.db.as_ref() else {
+            DistributedTidehunter::fail("insert", "database is closed");
+        };
+        if let Err(error) = db.insert(self.ks, k, v) {
             DistributedTidehunter::fail("insert", error);
         }
     }
 
     fn get(&self, k: &[u8]) -> Option<Bytes> {
-        match self.db.get(self.ks, k) {
+        let Some(db) = self.db.as_ref() else {
+            DistributedTidehunter::fail("get", "database is closed");
+        };
+        match db.get(self.ks, k) {
             Ok(value) => value,
             Err(error) => DistributedTidehunter::fail("get", error),
         }
     }
 
     fn get_lt(&self, k: &[u8], iterations: usize) -> Vec<Bytes> {
-        let mut iterator = self.db.iterator(self.ks);
+        let Some(db) = self.db.as_ref() else {
+            DistributedTidehunter::fail("get_lt", "database is closed");
+        };
+        let mut iterator = db.iterator(self.ks);
         iterator.set_upper_bound(k.to_vec());
         iterator.reverse();
         let mut result = Vec::with_capacity(iterations);
@@ -225,14 +245,20 @@ impl Storage for Arc<DistributedTidehunter> {
     }
 
     fn exists(&self, k: &[u8]) -> bool {
-        match self.db.exists(self.ks, k) {
+        let Some(db) = self.db.as_ref() else {
+            DistributedTidehunter::fail("exists", "database is closed");
+        };
+        match db.exists(self.ks, k) {
             Ok(exists) => exists,
             Err(error) => DistributedTidehunter::fail("exists", error),
         }
     }
 
     fn delete(&self, k: Bytes) {
-        if let Err(error) = self.db.remove(self.ks, k) {
+        let Some(db) = self.db.as_ref() else {
+            DistributedTidehunter::fail("delete", "database is closed");
+        };
+        if let Err(error) = db.remove(self.ks, k) {
             DistributedTidehunter::fail("delete", error);
         }
     }
@@ -242,6 +268,16 @@ impl Storage for Arc<DistributedTidehunter> {
         // scrape distinguishable. The benchmark log lines carry no db name, so
         // the paper's parser reads both formats unchanged.
         "tidehunter-distributed"
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        // The research backend's graceful close drains the coordinator with
+        // its own database Arc as the last owner (Arc::try_unwrap), so this
+        // handle must be released first.
+        let Some(inner) = Arc::get_mut(self) else {
+            return Err("distributed storage handle is still shared".to_owned());
+        };
+        inner.close()
     }
 }
 
