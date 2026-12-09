@@ -2185,28 +2185,53 @@ def floor_metrics(focused, labels):
                                  base | {"statistic": statistic})
                 result += sample("kv_case_net_floor_one_way_seconds", seconds / 2,
                                  base | {"statistic": statistic, "derivation": "rtt_over_2"})
+            # The bandwidth tools report rates, not latencies.
+            bandwidth = run.get("bandwidth")
+            if isinstance(bandwidth, dict) and run.get("qps") is not None:
+                rate_labels = base | {"qps": str(count(run["qps"]))}
+                for statistic, field, metric in (
+                        ("peak", "peak_mbps", "kv_case_net_floor_bandwidth_mbps"),
+                        ("average", "average_mbps", "kv_case_net_floor_bandwidth_mbps"),
+                        ("msgrate", "msgrate_mps", "kv_case_net_floor_msgrate_mps")):
+                    value = bandwidth.get(field)
+                    if value is None:
+                        continue
+                    result += sample(metric, number(value), rate_labels | {"statistic": statistic})
     for key in ("fio_result", "ssd_floor_result"):
-        fio = focused.get(key)
-        if not isinstance(fio, dict) or "latency_ns" not in fio:
+        evidence = focused.get(key)
+        if not isinstance(evidence, dict):
             continue
-        base = labels | {"block_bytes": str(count(fio["block_bytes"])),
-                         "location": token(fio["location"])}
-        for statistic, field in (("p50", "p50"), ("p90", "p90"), ("p99", "p99"),
-                                 ("p999", "p999"), ("mean", "mean")):
-            value = fio["latency_ns"].get(field)
-            if value is None:
-                raise ValueError("floor latency statistic missing")
-            result += sample("kv_case_fio_floor_seconds", number(value) / 1e9,
-                             base | {"statistic": statistic})
-        buckets = fio.get("latency_buckets") or []
-        if not isinstance(buckets, list) or len(buckets) > FLOOR_BUCKET_LIMIT:
-            raise ValueError("invalid floor latency buckets")
-        for index, row in enumerate(buckets):
-            bucket = base | {"bucket": str(index), "low_ns": str(row[0]), "high_ns": str(row[1])}
-            result += sample("kv_case_fio_floor_bucket_width_seconds",
-                             (row[1] - row[0]) / 1e9, bucket)
-            if len(row) == 3:
-                result += sample("kv_case_fio_floor_bucket_calls", count(row[2]), bucket)
+        # The multi-controller floor (schema 2) exports one labelled sample
+        # set per admitted point.
+        if evidence.get("schema_version") == 2:
+            documents = [{**point, "block_bytes": evidence["block_bytes"],
+                          "location": evidence["location"], "controller_index": index}
+                         for index, point in enumerate(evidence.get("points", []))]
+        else:
+            documents = [evidence]
+        for fio in documents:
+            if "latency_ns" not in fio:
+                continue
+            base = labels | {"block_bytes": str(count(fio["block_bytes"])),
+                             "location": token(fio["location"])}
+            if "controller_index" in fio:
+                base = base | {"controller_index": str(count(fio["controller_index"]))}
+            for statistic, field in (("p50", "p50"), ("p90", "p90"), ("p99", "p99"),
+                                     ("p999", "p999"), ("mean", "mean")):
+                value = fio["latency_ns"].get(field)
+                if value is None:
+                    raise ValueError("floor latency statistic missing")
+                result += sample("kv_case_fio_floor_seconds", number(value) / 1e9,
+                                 base | {"statistic": statistic})
+            buckets = fio.get("latency_buckets") or []
+            if not isinstance(buckets, list) or len(buckets) > FLOOR_BUCKET_LIMIT:
+                raise ValueError("invalid floor latency buckets")
+            for index, row in enumerate(buckets):
+                bucket = base | {"bucket": str(index), "low_ns": str(row[0]), "high_ns": str(row[1])}
+                result += sample("kv_case_fio_floor_bucket_width_seconds",
+                                 (row[1] - row[0]) / 1e9, bucket)
+                if len(row) == 3:
+                    result += sample("kv_case_fio_floor_bucket_calls", count(row[2]), bucket)
     return result
 
 
