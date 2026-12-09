@@ -1356,6 +1356,16 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "lock_owner_queue_wait_ns",
     "lock_owner_queue_hold_ns",
     "lock_owner_queue_hold_samples",
+    // Parallel publication tracker and flat-combining evidence: the
+    // harvester's per-frame publication cost, the tracker pass lag, bounded
+    // claim CAS losses, and the combine hits and give-ups.
+    "publication_combine_hits",
+    "publication_combine_gives_up",
+    "parallel_claim_contentions",
+    "parallel_publish_one_ns",
+    "parallel_publish_one_samples",
+    "parallel_tracker_lag",
+    "parallel_tracker_lag_samples",
 ];
 /// Lifetime maxima of `LiveNvmeCounts`: gauge peaks recorded at both boundaries, never deltas.
 const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
@@ -1366,6 +1376,9 @@ const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
     "max_publication_queue_depth",
     "max_leased_seal_members",
     "max_leased_slots_in_flight",
+    // Deepest per-slot dependent mailbox observed at a gate registration
+    // (parallel publication), peak.
+    "max_parallel_dependents",
 ];
 /// Component groups this binary no longer samples. Readers admit a listed group
 /// as explicitly unavailable and still reject an absent group that is not listed,
