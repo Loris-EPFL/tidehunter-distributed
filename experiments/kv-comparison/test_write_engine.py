@@ -158,6 +158,16 @@ class WriteEngineTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "differs from the reviewed arm"):
                         campaign.admit_redrain_arm(job, echo)
 
+    def test_campaign_b_timed_cells_cannot_reach_their_ceiling_before_their_bound(self):
+        # The 2026-11-30 RDMA campaign reached about 200,000 calls/s; a timed
+        # cell that hits its ceiling first fails terminal admission.
+        for selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin"):
+            for job in campaign.make_focused_matrix(selection):
+                if job.get("measurement_seconds"):
+                    with self.subTest(case=job["case_id"]):
+                        self.assertGreaterEqual(job["measurement_operations"],
+                                                200_000 * 2 * job["measurement_seconds"])
+
     def test_campaign_b_publication_arm_and_case_limits(self):
         source = campaign.make_focused_matrix(campaign.REDRAIN_AB_SELECTION)[0]
         base = {key: value for key, value in source.items()
