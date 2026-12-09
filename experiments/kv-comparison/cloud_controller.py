@@ -6149,6 +6149,11 @@ class Controller:
                 analyze.admit_ack_contract(backend, summary["backend"], job.get("ack_contract", "synced"))
                 if manifest["status"] == "completed":
                     cloud_campaign.admit_redrain_arm(job, summary["backend"])
+                    # The executed manifest binds the normalized config the binary
+                    # ran; its remote document must name the planned arm. The
+                    # enclosing admission handler wraps a mismatch as SafetyError.
+                    cloud_campaign.admit_publication_arm(
+                        job, manifest["run"]["config"]["backend"]["options"].get("external_remote_config"))
                 cloud_campaign.admit_replay_summary(admitted, summary)
                 capacity = cloud_campaign.admit_capacity_step(
                     job, manifest, completed=manifest["status"] == "completed")
