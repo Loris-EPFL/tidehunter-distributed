@@ -202,6 +202,10 @@ cd "$WT"
 if [[ -f $OUT/package-receipt.json ]]; then
     echo "resume: sealed package receipt already present; skipping the build step" | tee -a "$LOG"
 else
+    paper_args=()
+    case " $SEAL_CAMPAIGNS " in
+        *" b-w4-paper-"*) paper_args=(--paper-client) ;;
+    esac
     python3 "$SEAL_ROOT/seal_prepare.py" \
         --worktree "$WT" --output "$OUT" --revision "$REV" \
         --spec "$STAGE/build-spec.json" \
@@ -209,7 +213,7 @@ else
         --deadline "$DEADLINE" \
         --target-dir "$TARGET_DIR" \
         --container-home "$HOME_CACHE" \
-        --image "$BUILD_IMAGE" 2>&1 | tee -a "$LOG"
+        --image "$BUILD_IMAGE" "${paper_args[@]}" 2>&1 | tee -a "$LOG"
 fi
 
 AFTER_BUILD_BYTES=$(free_bytes)

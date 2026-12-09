@@ -41,6 +41,8 @@ def main():
     parser.add_argument('--target-dir', type=Path, required=True)
     parser.add_argument('--container-home', type=Path, required=True)
     parser.add_argument('--image', default='tidehunter-gcp-build:latest')
+    parser.add_argument('--paper-client', action='store_true',
+                        help='also build and seal runtime/bin/paper-benchmark (a paper window is sealed)')
     args = parser.parse_args()
 
     worktree = args.worktree.resolve(strict=True)
@@ -71,7 +73,8 @@ def main():
     prepare.ci_prepare.bounded = guarded_bounded
 
     def container_build(engine, output, image_name, timeout, deadline, with_valkey,
-                        *, focused=False, focused_valkey=False, admission_options=False):
+                        *, focused=False, focused_valkey=False, admission_options=False,
+                        paper_client=False):
         if focused or focused_valkey or admission_options:
             raise ValueError('seal.sh only builds the standard unfocused profile')
         image = cloud_package.command(['docker', 'image', 'inspect', '--format', '{{.Id}}', image_name])
@@ -109,7 +112,7 @@ def main():
                 '--env', f'SEAL_BUILD_TIMEOUT={timeout}',
                 *((f'--env', f'SEAL_VALKEY_SOURCE={valkey_source}') if valkey_source else ()),
                 image, 'bash', str(SEAL_ROOT / 'container_target.sh'),
-                str(engine), str(output), '1' if with_valkey else '0']
+                str(engine), str(output), '1' if with_valkey else '0', '1' if paper_client else '0']
         try:
             ci_prepare.bounded(argv, deadline - 1200)
         finally:
@@ -118,7 +121,7 @@ def main():
     prepare.container_build = container_build
     receipt = prepare.prepare(worktree, args.output, args.revision, None, args.deadline,
                               spec_path=args.spec, build_container=args.image,
-                              nvmet_fix_prefix=args.nvmet_fix)
+                              nvmet_fix_prefix=args.nvmet_fix, paper_client=args.paper_client)
     print(json.dumps(receipt, sort_keys=True))
 
 
