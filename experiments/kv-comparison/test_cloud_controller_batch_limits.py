@@ -51,6 +51,13 @@ class BatchLimitDerivationTests(unittest.TestCase):
             fleet_config(), j, "/guest", storage_batches=16384)
         self.assertEqual(prep["batch_limits"], {"max_operations": 32, "max_encoded_bytes": 320 * 1024})
 
+    def test_large_write_plans_clamp_to_the_admission_bound(self):
+        # A 320 GiB fill of 64 KiB values on five owners plans more than one
+        # million batches per partition; kv-research rejects such a document.
+        prep = controller.external_prepare_input(
+            fleet_config(), job("put", 1, 65536), "/guest", storage_batches=1_052_672)
+        self.assertEqual(prep["max_batches_per_partition"], controller.MAX_ADMITTED_BATCHES)
+
 
 if __name__ == "__main__":
     unittest.main()

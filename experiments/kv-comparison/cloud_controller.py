@@ -2160,6 +2160,10 @@ def require_zero_owner_history_waits(directory, owner_count):
             raise RuntimeError("memory-only owner waited for history")
 
 
+# kv-research --prepare-external-case rejects batch bounds above this value.
+MAX_ADMITTED_BATCHES = 1_000_000
+
+
 def planned_write_batches_per_partition(job):
     """Reserve a per-owner write-batch ceiling, with fixed history slack."""
     owners = job["owner_count"]
@@ -2299,8 +2303,11 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             "addresses": [h["address"] + ":" + str(9400 + (i if job.get("owner_topology") else 0))
                           for i, h in enumerate(owner_hosts)],
             "transport": owner_control_settings(job)["owner_transport"],
-            "max_batches_per_partition": max(16384, storage_batches),
-            "max_admitted_batches": 1_000_000,
+            # kv-research admits at most MAX_ADMITTED_BATCHES; the reference
+            # directory keeps at most 1024 batches resident whatever the bound,
+            # so the clamp changes admission only, not retained history.
+            "max_batches_per_partition": min(MAX_ADMITTED_BATCHES, max(16384, storage_batches)),
+            "max_admitted_batches": MAX_ADMITTED_BATCHES,
             "coordinator_cache_bytes": job["coordinator_cache_bytes"],
             "owner_wal_member_read": "async",
             "polling": polling, "owner_wal_geometry": job.get("owner_wal_geometry", "research"),
@@ -5633,7 +5640,7 @@ class Controller:
                 command_path = directory / "fio_command.json"
                 dump(command_path, result["argv"])
                 receipt["fio_command"] = {"path": command_path.name, "sha256": digest(command_path)}
-                fio_job = {**job, "fio": {**ssd, "location": "local_file"}}
+                fio_job = {**job, "fio": ssd_floor_fio(ssd)}
                 evidence = fio_result_from_raw(fio_job, raw_path, device_identity=result["device_identity"],
                     namespace_uuid="owned-scratch", region_bytes=ssd["region_bytes"],
                     opened_read_only=result["opened_read_only"], actual_direct=result["actual_direct"],
