@@ -37,6 +37,9 @@ RESUMABLE_ATTEMPTS = 5
 # Each chunk gets its own socket bound; no request covers the whole object.
 RESUMABLE_TIMEOUT_SECONDS = 300
 TRANSIENT_STATUS = (408, 429, 500, 502, 503, 504)
+# testIamPermissions is a read-only POST. The Resource Manager read quota is
+# per minute for the whole project, so its retries span about one minute.
+IAM_TEST_RETRY = {'read_only': True, 'read_retries': 7, 'max_backoff': 30}
 
 
 class ApiError(RuntimeError):
@@ -271,9 +274,10 @@ class GoogleApi:
         self.token_provider = token_provider
         self.opener = opener or urllib.request.urlopen
 
-    def _request(self, method, url, body=None, headers=None, read_retries=3):
+    def _request(self, method, url, body=None, headers=None, read_retries=3, read_only=False, max_backoff=4):
+        """A GET, or a POST the caller marks read_only, retries transient errors."""
         headers = dict(headers or {})
-        attempts = read_retries if method == 'GET' else 1
+        attempts = read_retries if method == 'GET' or read_only else 1
         for n in range(attempts):
             headers['Authorization'] = 'Bearer ' + self.token_provider()
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
@@ -289,7 +293,7 @@ class GoogleApi:
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
                 if n + 1 == attempts:
                     raise ApiError(None, str(exc)) from exc
-            time.sleep(min(2 ** n, 4))
+            time.sleep(min(2 ** n, max_backoff))
         raise AssertionError('unreachable')
 
     def request(self, method, path, body=None, query=None):
@@ -309,14 +313,16 @@ class GoogleApi:
         url = ((base or 'https://cloudresourcemanager.googleapis.com') + '/v1/projects/'
                + urllib.parse.quote(self.project, safe='') + ':testIamPermissions')
         body = json.dumps({'permissions': list(permissions)}).encode()
-        return json.loads(self._request('POST', url, body, {'Content-Type': 'application/json'})).get('permissions', [])
+        return json.loads(self._request('POST', url, body, {'Content-Type': 'application/json'},
+                                        **IAM_TEST_RETRY)).get('permissions', [])
 
     def service_account_permissions(self, account, permissions):
         base = rehearsal_api()
         url = ((base or 'https://iam.googleapis.com') + '/v1/projects/-/serviceAccounts/'
                + urllib.parse.quote(account, safe='') + ':testIamPermissions')
         body = json.dumps({'permissions': list(permissions)}).encode()
-        return json.loads(self._request('POST', url, body, {'Content-Type': 'application/json'})).get('permissions', [])
+        return json.loads(self._request('POST', url, body, {'Content-Type': 'application/json'},
+                                        **IAM_TEST_RETRY)).get('permissions', [])
 
     def impersonated(self, account):
         """A client that acts as `account` with a token refreshed before expiry."""
