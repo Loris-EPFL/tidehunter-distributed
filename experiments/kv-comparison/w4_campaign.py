@@ -5,17 +5,21 @@ binary; the D arm is an explicit remote override set. Every closed-loop cell
 carries the E4 share-nothing dispatch (`caller_dispatch` with one client shard
 per caller), so latency rows exclude client queueing.
 
-Dataset. The window dataset is 64 GiB at 1 KiB (67,108,864 keys). Owners are
-capped through the spec `host_setup` so the owner file cache is a 4:1 data to
-cache ratio (owner usable = 64 GiB / 5 / 4 + owner anonymous memory); the
-coordinator usable memory is 32 GiB. Cells whose value size is not 1 KiB carry
-their own bounded dataset, because a 64 GiB budget at 64 B or 64 KiB would not
-fill inside the window:
+Dataset. Owners are capped through the spec `host_setup`: the owner page cache
+is 8 GiB / 5 / 4 = 410 MiB per host, and the coordinator usable memory is
+32 GiB. The 4:1 data-to-cache ratio therefore holds at the K3 cache cohort:
+its dataset is 8 GiB at 1 KiB (8,388,608 keys), a 1-1.5 min fill. Every other
+cell stays W1-sized, so its whole dataset stays page-cache-resident on the
+window owner cache (5 x 410 MiB) with margin:
 
-- K1 put-64 B cells: 16,777,216 keys (1 GiB).
+- K1 put-64 B cells: 16,777,216 keys (1 GiB); put1k-c36: 1,048,576 keys
+  (1 GiB).
 - K2 cells: the W1 shapes (262,144 keys at 4 KiB; 1,048,576 keys at 1 KiB).
 - K4 cells: 8,388,608 keys at 64 B, 4,194,304 at 128 B (0.5 GiB each) and
   16,384 keys at 64 KiB (1 GiB).
+- K5 owner-scaling cells: 204,800 keys (200 MiB). The 1-owner cells hold the
+  whole dataset on one owner, so they size to that owner's page cache; all
+  four K5 cells share one size to keep the owner-count A/B controlled.
 
 Each live cell provisions its own owner capsules and refills its dataset, so
 the per-cell fill time scales with keys x value_size; the rehearsal measures
@@ -39,19 +43,22 @@ GROUP = "CB4K"
 REHEARSAL_GROUP = "CB4KR"
 
 GIB = 1024**3
-# The window dataset: 64 GiB at 1 KiB.
-W4K_DATASET_KEYS = 64 * GIB // 1024
-W4K_DATASET_VALUE_SIZE = 1024
+# The K3 cache cohort dataset: 8 GiB at 1 KiB. With the owner cap below this
+# is the 4:1 data-to-cache ratio of the cache decomposition.
+W4K_K3_KEYS = 8 * GIB // 1024
+# The K5 owner-scaling dataset: 200 MiB at 1 KiB. The 1-owner cells hold the
+# whole dataset on one owner, so they fit that owner's 410 MiB page cache.
+W4K_K5_KEYS = 204_800
+# The W1-sized 1 KiB dataset of the K1 put1k-c36 cell.
+W4K_W1_1K_KEYS = 1_048_576
 # Per-window memory caps (spec `host_setup`). A role's usable memory is its
 # page-cache budget plus the 4 GiB the host setup leaves outside the hugepage
 # reservation. The owner anonymous-memory figure is the rehearsal-measured
-# parameter; 4 GiB keeps the owner file cache at the 4:1 data to cache ratio.
+# parameter; 4 GiB keeps the owner file cache at 8 GiB / 5 / 4, the 4:1 data
+# to cache ratio of the K3 cohort.
 W4K_OWNER_ANON_BYTES = 4 * GIB
 W4K_COORDINATOR_USABLE_BYTES = 32 * GIB
-W4K_OWNER_PAGE_CACHE_BYTES = 64 * GIB // 5 // 4 + W4K_OWNER_ANON_BYTES - 4 * GIB
-# The 64 GiB cells exceed the default 16 GiB byte bound of a generated case.
-W4K_CASE_LIMITS = {"max_keys": W4K_DATASET_KEYS, "max_bytes": 72 * GIB,
-                   "deadline_seconds": 1800}
+W4K_OWNER_PAGE_CACHE_BYTES = 8 * GIB // 5 // 4 + W4K_OWNER_ANON_BYTES - 4 * GIB
 
 # E10: ceiling = margin x expected peak rate x measured seconds.
 W4K_CEILING_MARGIN = 3
@@ -133,8 +140,7 @@ def _w4k_jobs():
         _cell(jobs, source, SELECTION, GROUP, label, arm, "put", 60,
               value_size=64, keys=16_777_216, concurrency=36)
     _cell(jobs, source, SELECTION, GROUP, "put1k-c36-p", "P", "put", 60,
-          value_size=1024, keys=W4K_DATASET_KEYS, concurrency=36,
-          case_limits=dict(W4K_CASE_LIMITS))
+          value_size=1024, keys=W4K_W1_1K_KEYS, concurrency=36)
     # K3: the cache decomposition, 5 min each with the E8 owner sampler.
     hot_warmup_c8 = 168_000 * 120
     hot_warmup_c1 = 50_000 * 120
@@ -146,10 +152,9 @@ def _w4k_jobs():
             ("read1k-c1-hot-on", 1, hot_warmup_c1, False, True),
             ("read1k-c1-hot-off", 1, hot_warmup_c1, False, False)):
         shape = {"case_kind": read, "mix": cloud_campaign.mix(read=100),
-                 "value_size": 1024, "keys": W4K_DATASET_KEYS,
+                 "value_size": 1024, "keys": W4K_K3_KEYS,
                  "concurrency": concurrency, "warmup_operations": warmup,
-                 "drop_os_caches": cold, "owner_sampler": True,
-                 "case_limits": dict(W4K_CASE_LIMITS)}
+                 "drop_os_caches": cold, "owner_sampler": True}
         if cache_on:
             shape["cache"] = "on"
             shape["coordinator_cache_bytes"] = cloud_campaign.COORDINATOR_READ_CACHE_BYTES
@@ -173,9 +178,8 @@ def _w4k_jobs():
     for label, operation, owners in (
             ("read1k-c16-o1", "read", 1), ("put1k-c16-o1", "put", 1),
             ("read1k-c16-o5", "read", 5), ("put1k-c16-o5", "put", 5)):
-        shape = {"value_size": 1024, "keys": W4K_DATASET_KEYS,
-                 "concurrency": 16, "owner_count": owners,
-                 "case_limits": dict(W4K_CASE_LIMITS)}
+        shape = {"value_size": 1024, "keys": W4K_K5_KEYS,
+                 "concurrency": 16, "owner_count": owners}
         if operation == "read":
             shape["case_kind"] = read
             shape["mix"] = cloud_campaign.mix(read=100)
