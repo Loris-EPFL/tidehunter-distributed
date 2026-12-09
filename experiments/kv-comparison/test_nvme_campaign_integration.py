@@ -324,10 +324,15 @@ class CampaignModeTests(unittest.TestCase):
             value = 554 if name == 'adoption_async_exchanges' else 0
             current['end']['live_nvmeof'][name] = value
             current['live_nvmeof']['counters'][name] = value
+        # The current engine counts every live read submission under read_rpc_count.
         current['start']['coordinator']['read_rpc_count'] = 0
-        current['end']['coordinator']['read_rpc_count'] = 0
-        current['deltas']['coordinator']['counters']['read_rpc_count'] = 0
+        current['end']['coordinator']['read_rpc_count'] = 1
+        current['deltas']['coordinator']['counters']['read_rpc_count'] = 1
         self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(current, mixed, self.exported(mixed))['qualified'])
+        bad = copy.deepcopy(current)
+        bad['deltas']['coordinator']['counters']['read_rpc_count'] = 2
+        self.assertIn('mixed workload coordinator read RPC evidence differs',
+                      cloud_campaign.qualify_live_nvme_measurement(bad, mixed, self.exported(mixed))['reasons'])
         for name, value, reason in (
                 ('metadata_requests', 554 + mixed['read_lanes'] + 2, 'permanent export sent owner requests for reads'),
                 ('unknown_writes', 1, 'live NVMe errors or unknown writes observed')):

@@ -2902,16 +2902,15 @@ def _campaign_b_cell(result, source, selection, group, label, arm, repeat=0, **o
 
 
 def _campaign_b_w1():
-    """Floors, the arm-P smoke and stall, the synchronous tier, the D-P-P-D
-    publication A/B cells and the read cells, in execution order."""
+    """Floors, the arm-P smoke, the synchronous tier, the D-P-P-D publication
+    A/B cells, the read cells and the arm-P 64 KiB stall, in execution order.
+
+    The stall cell runs last: a write-core fail-stop is a workload failure that
+    aborts the window, so it must not cost the cells after it."""
     source = _campaign_b_source()
     jobs = floor_cells(FLOOR_CELLS_V1, prefix="cb1-", backend="tidehunter_nvme_rdma", owner_count=5)
     _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", "smoke-p", "P",
                      value_size=64, concurrency=1, keys=262_144, measurement_seconds=10)
-    _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", "stall-64k", "P",
-                     value_size=65_536, concurrency=8, keys=16_384,
-                     owner_wal_geometry="research", owner_wal_prewrite=True,
-                     measurement_operations=98_304)
     for concurrency in (1, 4):
         _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", f"sync-c{concurrency}", "D",
                          value_size=64, concurrency=concurrency, keys=262_144,
@@ -2942,6 +2941,10 @@ def _campaign_b_w1():
                                   "keys": 1_048_576, "live_poll_queues": 2})):
         _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", label, "D",
                          measurement_seconds=20, case_kind="live_read", **shape)
+    _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", "stall-64k", "P",
+                     value_size=65_536, concurrency=8, keys=16_384,
+                     owner_wal_geometry="research", owner_wal_prewrite=True,
+                     measurement_operations=98_304)
     return jobs
 
 
@@ -3713,13 +3716,18 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
                 if valid:
                     metadata_bound += job["read_lanes"] * counters["extents_leased"]
                     read_metadata -= sum(counters[name] for name in WRITE_METADATA_EXCHANGES)
+                # `read_rpc_count` keeps its schema name but, since owner-RPC
+                # payload reads were removed (2d49a9cc, 7955e78d), it counts live
+                # NVMe-oF read submissions, inline and lane alike. Owner requests
+                # for reads are bounded by `metadata_requests` below; this check
+                # only requires a consistent, monotonic boundary delta.
                 coordinator = (data.get("deltas") or {}).get("coordinator") or {}
                 a = ((data.get("start") or {}).get("coordinator") or {}).get("read_rpc_count")
                 b = ((data.get("end") or {}).get("coordinator") or {}).get("read_rpc_count")
                 value = (coordinator.get("counters") or {}).get("read_rpc_count")
                 if (coordinator.get("available") is not True or type(a) is not int
                         or type(b) is not int or type(value) is not int
-                        or a < 0 or b < a or value != b - a or value != 0):
+                        or a < 0 or b < a or value != b - a):
                     reasons.append("mixed workload coordinator read RPC evidence differs")
             if read_metadata < 0 or read_metadata > metadata_bound:
                 reasons.append("permanent export sent owner requests for reads")
