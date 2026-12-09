@@ -52,6 +52,17 @@ class CampaignTargetsTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 campaign.validate_disconnect_proof(target, dict(proof, **change))
 
+    def test_cleanup_requires_a_proof_or_the_never_connected_attestation(self):
+        args = SimpleNamespace(state='/nonexistent-state', readers_drained=True,
+                               host_disconnected=None, never_connected=False)
+        with self.assertRaisesRegex(ValueError, 'disconnect proof'):
+            campaign.cleanup(args)
+        # The attestation admits the call past the gate; the state loader then
+        # fails on the missing directory.
+        args.never_connected = True
+        with self.assertRaises(OSError):
+            campaign.cleanup(args)
+
     @unittest.skipUnless(os.geteuid() == 0 and Path('/run').is_dir(),
                          'requires root and a trusted /run directory')
     def test_large_catalog_uses_raw_hash_not_receipt_content(self):
