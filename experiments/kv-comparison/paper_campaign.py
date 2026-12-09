@@ -22,6 +22,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+import cloud_campaign
+
 # The W4 scale point. s = usable RAM / 256 GiB; data = s x 1 TB. D125:
 # R = 32 GiB, data = 125 GB. The parent switches to D62 (R = 16 GiB, data =
 # 62.5 GB) after the rehearsal selects the point; every derived number below
@@ -184,7 +186,8 @@ def _paper_job(selection, group, label, *, backend, value_size, mode,
         job.update(owner_count=5,
                    coordinator_cache_bytes=PAPER_COORDINATOR_CACHE_BYTES,
                    nvmeof_route="live", durability_tier="native",
-                   owner_wal_geometry="paper", history_persistence="wal_replay")
+                   owner_wal_geometry="paper", history_persistence="wal_replay",
+                   remote_config_overrides=dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES))
     job["case_id"] = _case_id(group, label, repeat, job)
     return job
 
@@ -593,24 +596,28 @@ def _prepared_document(controller, job, directory, api, *, cache_bytes=None):
     """The prepared-case document the distributed client reads.
 
     `prepare_tide` starts the owners and prepares the coordinator directory;
-    its options are the document. A cache-off document overrides the coordinator
-    read cache to zero on the same dataset. The document must also carry the P
-    publication arm; `_admit_paper_arm` refuses any other before the client runs.
+    its options are the document. The prepared remote.json carries the prepare
+    process defaults, so the job's P publication arm overrides are applied to
+    the in-memory remote config here, the way make_run_config does for
+    kv-research; `_admit_paper_arm` then refuses any document that is not the P
+    arm before the client runs. A cache-off document overrides the coordinator
+    read cache to zero on the same dataset. On any refusal the error propagates
+    unchanged; the case runner's finally block stops the owners prepare_tide
+    started, so a refusal fails only its own case.
     """
     options = controller.prepare_tide(job, directory)
-    try:
-        _admit_paper_arm(options, api)
-        if cache_bytes is not None:
-            options = dict(options, coordinator_read_cache_bytes=cache_bytes)
-        document = directory / "paper-config.json"
-        api.dump(document, options)
-    except Exception:
-        # prepare_tide already started the owners. A refusal, or a document
-        # write that fails, must not leak them into the next case, so stop them
-        # the way the runners' finally block does before the error propagates.
-        controller.stop_tide()
-        controller.shared_tide = None
-        raise
+    remote = options.get("external_remote_config")
+    overrides = job.get("remote_config_overrides") or {}
+    if remote is not None and overrides:
+        remote = dict(remote)
+        for key, value in overrides.items():
+            remote[key] = {**remote.get(key, {}), **value} if isinstance(value, dict) else value
+        options["external_remote_config"] = remote
+    _admit_paper_arm(options, api)
+    if cache_bytes is not None:
+        options = dict(options, coordinator_read_cache_bytes=cache_bytes)
+    document = directory / "paper-config.json"
+    api.dump(document, options)
     return document, options
 
 
