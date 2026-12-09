@@ -8,8 +8,8 @@ import manual_campaign
 
 # The reviewed campaigns, in the order the seal records them.
 CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin',
-             'b-w3', 'b-w3-rehearsal', 'b-w4-paper-native', 'b-w4-paper-dist',
-             'b-w4-paper-rehearsal')
+             'b-w3', 'b-w3-rehearsal', 'b-w4-k', 'b-w4-k-rehearsal',
+             'b-w4-paper-native', 'b-w4-paper-dist', 'b-w4-paper-rehearsal')
 
 
 def parse(selection=None):
@@ -38,7 +38,8 @@ def spec(name):
     if name == 'native-twin':
         return manual_campaign.native_twin_spec()
     if name in ('b-w1', 'b-w2', 'b-twin', 'b-w3', 'b-w3-rehearsal',
-                'b-w4-paper-native', 'b-w4-paper-dist', 'b-w4-paper-rehearsal'):
+                'b-w4-k', 'b-w4-k-rehearsal', 'b-w4-paper-native',
+                'b-w4-paper-dist', 'b-w4-paper-rehearsal'):
         return manual_campaign.campaign_b_spec(name.split('-', 1)[1])
     raise ValueError('unknown seal campaign: ' + name)
 

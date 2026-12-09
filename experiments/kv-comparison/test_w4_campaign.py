@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""W4-K selection tests: the matrix contract, the caps and the rehearsal scale."""
+import unittest
+
+import cloud_campaign
+import w4_campaign
+
+GIB = 1024**3
+
+
+class W4SelectionTests(unittest.TestCase):
+    def test_matrix_counts_match_the_reviewed_registry(self):
+        main = cloud_campaign.make_focused_matrix("campaign_b_w4_k")
+        rehearsal = cloud_campaign.make_focused_matrix("campaign_b_w4_k_rehearsal")
+        self.assertEqual(len(main), 26)
+        self.assertEqual(len(rehearsal), 17)
+        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"], 26)
+        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"], 17)
+        self.assertEqual(main, w4_campaign.matrix(w4_campaign.SELECTION))
+        self.assertEqual(rehearsal, w4_campaign.matrix(w4_campaign.REHEARSAL_SELECTION))
+        self.assertEqual(cloud_campaign.selection_owner_hosts("campaign_b_w4_k"), 5)
+
+    def test_every_cell_carries_the_e4_dispatch_and_its_arm(self):
+        for job in w4_campaign.matrix(w4_campaign.SELECTION):
+            with self.subTest(case=job["case_id"]):
+                self.assertIs(job["caller_dispatch"], True)
+                self.assertEqual(job["client_shards"], job["concurrency"])
+                self.assertIsNone(job["offered_ops_per_second"])
+                overrides = job["remote_config_overrides"]
+                self.assertTrue(overrides)
+                if job["arm"] == "P":
+                    self.assertEqual(overrides, cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
+                else:
+                    expected = cloud_campaign.CAMPAIGN_B_ARM_D_OVERRIDES
+                    self.assertEqual(overrides, expected)
+                cloud_campaign.validate_focused_job(job)
+
+    def test_timed_ceilings_follow_the_e10_rule(self):
+        profiles = {job["profile"]: job for job in w4_campaign.matrix(w4_campaign.SELECTION)}
+        # W1 measured rates x the 3x margin x the measured seconds.
+        self.assertEqual(profiles["CB4K-put64-c8-d-r0"]["measurement_operations"],
+                         3 * 84_000 * 60)
+        self.assertEqual(profiles["CB4K-put64-c8-p-r0"]["measurement_operations"],
+                         3 * 104_000 * 60)
+        self.assertEqual(profiles["CB4K-many64-4k-base-r0"]["measurement_operations"],
+                         3 * 7_400 * 60)
+        self.assertEqual(profiles["CB4K-read1k-c8-hot-on-r0"]["measurement_operations"],
+                         3 * 168_000 * 300)
+        # An unmeasured kind carries the campaign-B assumption.
+        self.assertEqual(profiles["CB4K-put1k-c36-p-r0"]["measurement_operations"],
+                         3 * cloud_campaign.CAMPAIGN_B_TIMED_CALLS_PER_SECOND * 60)
+        k3 = {"CB4K-read1k-c8-cold-on-r0", "CB4K-read1k-c8-cold-off-r0",
+              "CB4K-read1k-c8-hot-on-r0", "CB4K-read1k-c8-hot-off-r0",
+              "CB4K-read1k-c1-hot-on-r0", "CB4K-read1k-c1-hot-off-r0"}
+        for job in w4_campaign.matrix(w4_campaign.SELECTION):
+            self.assertEqual(job["measurement_seconds"],
+                             300 if job["profile"] in k3 else 60)
+
+    def test_cache_cohort_cells_state_their_caches(self):
+        profiles = {job["profile"]: job for job in w4_campaign.matrix(w4_campaign.SELECTION)}
+        for label, cold, cache_on, warmup in (
+                ("CB4K-read1k-c8-cold-on-r0", True, True, 0),
+                ("CB4K-read1k-c8-cold-off-r0", True, False, 0),
+                ("CB4K-read1k-c8-hot-on-r0", False, True, 168_000 * 120),
+                ("CB4K-read1k-c8-hot-off-r0", False, False, 168_000 * 120),
+                ("CB4K-read1k-c1-hot-on-r0", False, True, 50_000 * 120),
+                ("CB4K-read1k-c1-hot-off-r0", False, False, 50_000 * 120)):
+            job = profiles[label]
+            with self.subTest(case=label):
+                self.assertIs(job["owner_sampler"], True)
+                self.assertIs(job["drop_os_caches"], cold)
+                self.assertEqual(job["warmup_operations"], warmup)
+                self.assertEqual(job["keys"], w4_campaign.W4K_DATASET_KEYS)
+                if cache_on:
+                    self.assertEqual(job["cache"], "on")
+                    self.assertEqual(job["coordinator_cache_bytes"],
+                                     cloud_campaign.COORDINATOR_READ_CACHE_BYTES)
+                else:
+                    self.assertEqual(job["coordinator_cache_bytes"], 0)
+
+    def test_owner_scaling_cells_state_their_owner_count(self):
+        profiles = {job["profile"]: job for job in w4_campaign.matrix(w4_campaign.SELECTION)}
+        for label, owners in (("CB4K-read1k-c16-o1-r0", 1), ("CB4K-put1k-c16-o1-r0", 1),
+                              ("CB4K-read1k-c16-o5-r0", 5), ("CB4K-put1k-c16-o5-r0", 5)):
+            with self.subTest(case=label):
+                self.assertEqual(profiles[label]["owner_count"], owners)
+                self.assertEqual(profiles[label]["concurrency"], 16)
+        # The read_lanes and io_queues A/B cells differ in exactly one knob.
+        base = profiles["CB4K-many64-4k-base-r0"]
+        self.assertEqual(base["read_lanes"], 4)
+        self.assertEqual(base["live_io_queues"], 1)
+        self.assertEqual(profiles["CB4K-many64-4k-lanes8-r0"]["read_lanes"], 8)
+        self.assertEqual(profiles["CB4K-many64-4k-ioq4-r0"]["live_io_queues"], 4)
+
+    def test_host_setup_caps_are_the_window_contract(self):
+        setup = w4_campaign.host_setup()
+        self.assertEqual(setup["owner_page_cache_bytes"],
+                         64 * GIB // 5 // 4 + w4_campaign.W4K_OWNER_ANON_BYTES - 4 * GIB)
+        self.assertEqual(setup["coordinator_page_cache_bytes"], 32 * GIB - 4 * GIB)
+
+    def test_rehearsal_scales_every_pick_and_includes_the_floors(self):
+        rehearsal = w4_campaign.matrix(w4_campaign.REHEARSAL_SELECTION)
+        kinds = [job for job in rehearsal if job["case_kind"] not in
+                 cloud_campaign.FLOOR_CASE_KINDS]
+        floors_cells = [job for job in rehearsal if job["case_kind"] in
+                        cloud_campaign.FLOOR_CASE_KINDS]
+        self.assertEqual(len(kinds), 12)
+        self.assertEqual(len(floors_cells), 5)
+        for job in kinds:
+            with self.subTest(case=job["case_id"]):
+                self.assertEqual(job["keys"], w4_campaign.W4K_REHEARSAL_KEYS)
+                self.assertEqual(job["measurement_seconds"], 5)
+                self.assertLessEqual(job["warmup_operations"], 512)
+        # The ceiling of a timed rehearsal cell cannot be reached in 5 s at the
+        # campaign-B assumption.
+        for job in kinds:
+            self.assertGreaterEqual(job["measurement_operations"],
+                                    cloud_campaign.CAMPAIGN_B_TIMED_CALLS_PER_SECOND * 5)
+        by_kind = {}
+        for job in floors_cells:
+            by_kind.setdefault(job["case_kind"], []).append(job)
+            cloud_campaign.validate_floor_job(job)
+        self.assertEqual(len(by_kind["fio_floor"]), 3)
+        self.assertEqual(len(by_kind["net_floor"]), 2)
+        depths = sorted(job["fio"]["queue_depth"] for job in by_kind["fio_floor"])
+        self.assertEqual(depths, [1, 32, 32])
+        controller_counts = sorted(job["fio"]["controllers"] for job in by_kind["fio_floor"])
+        self.assertEqual(controller_counts, [1, 1, 4])
+        qps = sorted(job["net"]["qps"] for job in by_kind["net_floor"])
+        self.assertEqual(qps, [1, 4])
+
+    def test_run_config_admits_every_cell(self):
+        for job in w4_campaign.matrix(w4_campaign.SELECTION):
+            with self.subTest(case=job["case_id"]):
+                options = {"external_remote_config": {}}
+                if job.get("cache") == "on":
+                    options["coordinator_read_cache_bytes"] = job["coordinator_cache_bytes"]
+                config = cloud_campaign.make_run_config(
+                    job, "/tmp/w4k/" + job["case_id"], options, "a" * 40)
+                self.assertEqual(config["dataset"]["keys"], job["keys"])
+                self.assertEqual(config["dataset"]["value_size"], job["value_size"])
+                self.assertTrue(config["execution"]["caller_dispatch"])
+                self.assertEqual(config["execution"]["client_shards"], job["concurrency"])
+                self.assertEqual(config["phases"]["measurement_operations"],
+                                 job["measurement_operations"])
+                self.assertEqual(config["phases"]["measurement_seconds"], job["measurement_seconds"])
+                remote = config["backend"]["options"]["external_remote_config"]
+                for key, value in job["remote_config_overrides"].items():
+                    self.assertEqual(remote[key], value)
+
+
+if __name__ == "__main__":
+    unittest.main()
