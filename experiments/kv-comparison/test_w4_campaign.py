@@ -97,6 +97,11 @@ class W4SelectionTests(unittest.TestCase):
         self.assertEqual(setup["owner_page_cache_bytes"],
                          64 * GIB // 5 // 4 + w4_campaign.W4K_OWNER_ANON_BYTES - 4 * GIB)
         self.assertEqual(setup["coordinator_page_cache_bytes"], 32 * GIB - 4 * GIB)
+        # Both caps stay positive, and the owner cache is exactly one quarter
+        # of the integer owner data share (data:owner cache = 4:1).
+        self.assertGreater(setup["owner_page_cache_bytes"], 0)
+        self.assertGreater(setup["coordinator_page_cache_bytes"], 0)
+        self.assertEqual(setup["owner_page_cache_bytes"], (64 * GIB // 5) // 4)
 
     def test_rehearsal_scales_every_pick_and_includes_the_floors(self):
         rehearsal = w4_campaign.matrix(w4_campaign.REHEARSAL_SELECTION)

@@ -2099,3 +2099,42 @@ class FloorExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid floor latency buckets"):
             campaign.floor_metrics({"fio_result": {**self.focused()["fio_result"],
                                                    "latency_buckets": [[0, 1]] * 33}}, labels)
+
+    def test_multi_controller_fio_floor_exports_one_labelled_set_per_point(self):
+        labels = campaign.context("run", job())
+        point = {"latency_ns": {"p50": 40_000, "p90": 60_000, "p99": 90_000,
+                                "p999": 120_000, "mean": 45_000},
+                 "latency_buckets": [[40_000, 50_000, 7]]}
+        focused = {"fio_result": {"schema_version": 2, "location": "nvmeof_namespace",
+                                  "block_bytes": 8192, "controllers": 2,
+                                  "queue_depth": 32,
+                                  "points": [{**point, "controller_index": 0},
+                                             {**point, "controller_index": 1}]}}
+        text = campaign.floor_metrics(focused, labels)
+        for index in (0, 1):
+            expected = ('block_bytes="8192",location="nvmeof_namespace",'
+                        'controller_index="' + str(index) + '",statistic="p50"} 4e-05')
+            self.assertIn(expected, text)
+        self.assertIn('controller_index="1",bucket="0",low_ns="40000",high_ns="50000"} 7',
+                      text)
+
+    def test_bandwidth_floor_exports_rates_not_latencies(self):
+        labels = campaign.context("run", job())
+        run = {"size_bytes": 4096, "iterations": 100, "status": "completed",
+               "argv_client": [], "argv_server": [], "latency_semantics": "round_trip",
+               "latency_us": dict.fromkeys(("min", "p50", "avg", "p90", "p99", "p999",
+                                            "max", "stdev")),
+               "setsockopt": None, "raw_client_output": "", "raw_server_output": "",
+               "error": None, "qps": 4,
+               "bandwidth": {"peak_mbps": 12000.0, "average_mbps": 11000.0,
+                             "msgrate_mps": 2.75, "iterations_observed": 100}}
+        focused = {"net_floor_result": {**self.focused()["net_floor_result"],
+                                        "tool": "ib_read_bw", "runs": [run]}}
+        text = campaign.floor_metrics(focused, labels)
+        self.assertIn('kv_case_net_floor_bandwidth_mbps{', text)
+        self.assertIn('size_bytes="4096",tool="ib_read_bw",qps="4",statistic="peak"} 12000.0',
+                      text)
+        self.assertIn('statistic="average"} 11000.0', text)
+        self.assertIn('kv_case_net_floor_msgrate_mps{', text)
+        self.assertIn('statistic="msgrate"} 2.75', text)
+        self.assertNotIn('kv_case_net_floor_seconds{', text)
