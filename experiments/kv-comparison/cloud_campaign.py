@@ -1046,7 +1046,8 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
                 "cohorts", "cache", "cache_on_tiers", "client_shards", "oracle_presence",
                 "legacy_case_ids", "headline_repeats", "queue_cells", "cell_series",
                 "owner_wal_geometry", "drop_synchronous_reads", "capture_block_sizes",
-                "host_setup", "continue_on_case_failure", "max_failed_cases"}
+                "host_setup", "continue_on_case_failure", "max_failed_cases",
+                "case_telemetry"}
     if not required <= set(spec) or set(spec) - required - optional:
         raise ValueError("cloud matrix requires its explicit schema")
     if spec["schema_version"] != 1 or isinstance(spec["seed"], bool) or not isinstance(spec["seed"], int):
