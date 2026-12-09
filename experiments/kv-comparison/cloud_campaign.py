@@ -61,6 +61,7 @@ DEFAULT_VISIBILITY = "native"
 DEFAULT_RECOVERY = "native"
 NVMEOF_PATH_SELECTIONS = ("nvmeof_path_compact", "nvmeof_path_core", "nvmeof_path_fix", "nvmeof_first_put", "nvmeof_contracts", "nvmeof_contracts_crossing", "nvmeof_contracts_crossing2", "nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2")
 REDRAIN_AB_SELECTION = "nvmeof_p16_redrain_ab"
+CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin")
 WRITE_ENGINE_ARCHIVE_LIMIT_BYTES = {
     "nvmeof_p13_write_engine": 12_874_071_655,
     REDRAIN_AB_SELECTION: 4_177_736_500,
@@ -2568,6 +2569,29 @@ def admit_redrain_arm(job, backend_info):
             raise ValueError("executed leased_submit_redrain differs from the reviewed arm")
 
 
+def admit_publication_arm(job, executed_remote):
+    """Verify the executed remote document, not just the plan, selected the arm."""
+    if job.get("selection") not in CAMPAIGN_B_SELECTIONS:
+        return
+    mismatch = ValueError("executed remote config does not match the planned publication arm")
+    overrides = job.get("remote_config_overrides") or {}
+    if not isinstance(overrides, dict):
+        raise mismatch
+    if overrides:
+        if not isinstance(executed_remote, dict):
+            raise mismatch
+        for key, value in overrides.items():
+            actual = executed_remote.get(key)
+            if type(actual) is not type(value) or actual != value:
+                raise mismatch
+    elif isinstance(executed_remote, dict):
+        # Arm D keeps the single-writer publication: the executed document must
+        # not turn it on. A native case carries no remote document at all.
+        parallel = executed_remote.get("parallel_publication")
+        if parallel is not None and (type(parallel) is not bool or parallel):
+            raise mismatch
+
+
 
 @functools.cache
 def _m3_cases():
@@ -3012,7 +3036,8 @@ def validate_focused_job(job):
     if not isinstance(case_id, str):
         raise ValueError("focused case_id is required")
     candidates = (make_focused_matrix(job["selection"])
-                  if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS) else _focused_jobs())
+                  if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
+                                              *CAMPAIGN_B_SELECTIONS) else _focused_jobs())
     expected = next((item for item in candidates if item["case_id"] == case_id), None)
     if expected is None or not _focused_exact(job, expected):
         raise ValueError("focused job differs from the exact reviewed case")
@@ -3172,7 +3197,7 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         if protocol_key(selected) != protocol_key(expected):
             raise ValueError("runtime transport differs from research case provider/security")
         options["transport"] = selected
-    if job.get("selection") == REDRAIN_AB_SELECTION and "remote_config_overrides" in job:
+    if job.get("selection") in (REDRAIN_AB_SELECTION, *CAMPAIGN_B_SELECTIONS) and "remote_config_overrides" in job:
         # The exact focused job binds the override. Keep unrelated typed options.
         remote = dict(options["external_remote_config"])
         for key, value in job["remote_config_overrides"].items():
@@ -3230,6 +3255,17 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         "limits": {"max_keys": max(job["keys"], 1000000), "max_bytes": 16 * 1024**3,
             "max_operations": maximum, "deadline_seconds": max(deadline_seconds, 600 if job["keys"] > 65536 else deadline_seconds),
             "shutdown_grace_seconds": 20}}
+    if "case_limits" in job:
+        # A cell may state the engine limits its own dataset needs: the
+        # larger-than-memory cells exceed the default 16 GiB byte bound, and a
+        # rehearsed failure cell shortens the deadline below the built value.
+        stated = job["case_limits"]
+        allowed_limits = {"max_keys", "max_bytes", "max_operations",
+                          "deadline_seconds", "shutdown_grace_seconds"}
+        if (not isinstance(stated, dict) or not stated or set(stated) - allowed_limits
+                or any(type(value) is not int or value <= 0 for value in stated.values())):
+            raise ValueError("case_limits must state positive integer limits")
+        config["limits"].update(stated)
     if job.get("client_shards"):
         config["execution"]["client_shards"] = job["client_shards"]
     if job.get("caller_dispatch"):

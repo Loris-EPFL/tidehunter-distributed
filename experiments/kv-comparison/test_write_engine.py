@@ -158,6 +158,69 @@ class WriteEngineTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "differs from the reviewed arm"):
                         campaign.admit_redrain_arm(job, echo)
 
+    def test_campaign_b_publication_arm_and_case_limits(self):
+        source = campaign.make_focused_matrix(campaign.REDRAIN_AB_SELECTION)[0]
+        base = {key: value for key, value in source.items()
+                if key != "case_kind" and key != "owner_count"}
+        base["owner_count"] = 5
+        p_job = {**base, "selection": "campaign_b_w1",
+                 "remote_config_overrides": {"parallel_publication": True,
+                                             "leased_seal_mode": "work_conserving",
+                                             "publication_defer_finalize": True}}
+        d_job = {**base, "selection": "campaign_b_w2", "remote_config_overrides": {}}
+        executed = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
+                    "publication_defer_finalize": True, "read_lanes": 4}
+        campaign.admit_publication_arm(p_job, executed)
+        for wrong in ({**executed, "parallel_publication": False},
+                      {key: value for key, value in executed.items() if key != "parallel_publication"},
+                      {**executed, "leased_seal_mode": "adaptive"},
+                      {**executed, "publication_defer_finalize": False}):
+            with self.assertRaisesRegex(ValueError,
+                    "executed remote config does not match the planned publication arm"):
+                campaign.admit_publication_arm(p_job, wrong)
+        with self.assertRaisesRegex(ValueError,
+                "executed remote config does not match the planned publication arm"):
+            campaign.admit_publication_arm(p_job, None)
+        campaign.admit_publication_arm(d_job, {"read_lanes": 4})
+        campaign.admit_publication_arm(d_job, {"parallel_publication": False})
+        campaign.admit_publication_arm(d_job, None)
+        for wrong in ({"parallel_publication": True}, {"parallel_publication": 1}):
+            with self.assertRaisesRegex(ValueError,
+                    "executed remote config does not match the planned publication arm"):
+                campaign.admit_publication_arm(d_job, wrong)
+        # The gate binds campaign-B selections only; other selections pass through.
+        campaign.admit_publication_arm(source, {"parallel_publication": True})
+        options = {"external_remote_config": {"durable_cut": {"lag_ms": 1234}, "live_nvme": {}}}
+        config = campaign.make_run_config(p_job, Path("/case"), options, "test")
+        remote = config["backend"]["options"]["external_remote_config"]
+        self.assertEqual(remote["parallel_publication"], True)
+        self.assertEqual(remote["leased_seal_mode"], "work_conserving")
+        self.assertEqual(remote["publication_defer_finalize"], True)
+        self.assertEqual(remote["durable_cut"], {"lag_ms": 1234})
+        config_d = campaign.make_run_config(d_job, Path("/case"), options, "test")
+        self.assertEqual(config_d["backend"]["options"]["external_remote_config"]["durable_cut"],
+                         {"lag_ms": 1234})
+        self.assertNotIn("parallel_publication",
+                         config_d["backend"]["options"]["external_remote_config"])
+        w2 = {**base, "selection": "campaign_b_w2", "keys": 5_242_880, "value_size": 65_536,
+              "measurement_seconds": 60,
+              "case_limits": {"max_keys": 6_000_000, "max_bytes": 377_957_122_048,
+                              "deadline_seconds": 3600}}
+        config = campaign.make_run_config(w2, Path("/case"), options, "test", 3600)
+        limits = config["limits"]
+        self.assertGreaterEqual(limits["max_bytes"], w2["keys"] * w2["value_size"])
+        self.assertEqual(limits["max_keys"], 6_000_000)
+        self.assertEqual(limits["deadline_seconds"], 3600)
+        self.assertGreaterEqual(limits["max_operations"],
+                                w2["keys"] + w2["warmup_operations"] + w2["measurement_operations"])
+        # A rehearsed failure cell shortens the deadline below the built floor.
+        fail = {**w2, "case_limits": {"deadline_seconds": 1}}
+        config_fail = campaign.make_run_config(fail, Path("/case"), options, "test", 3600)
+        self.assertEqual(config_fail["limits"]["deadline_seconds"], 1)
+        for bad in ({"max_bytes": 0}, {"unknown_limit": 5}, {"deadline_seconds": 1.5}, {}, "x"):
+            with self.assertRaises(ValueError):
+                campaign.make_run_config({**w2, "case_limits": bad}, Path("/case"), options, "test", 3600)
+
     def test_p16_device_snapshot_keeps_raw_counters_when_free_space_unavailable(self):
         counters = {"owner_index": 1, "major": 259, "minor": 3, "write_sectors": 1048576}
         with patch.object(controller, "media_device_snapshot", side_effect=lambda *_: dict(counters)):
