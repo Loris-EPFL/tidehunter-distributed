@@ -23,7 +23,8 @@ def budget(spent_usd):
 
 class CampaignSetTest(unittest.TestCase):
     def test_default_is_all_campaigns(self):
-        expected = ['five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin']
+        expected = ['five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin',
+                    'b-w3', 'b-w3-rehearsal']
         self.assertEqual(seal_plan.parse(None), expected)
         self.assertEqual(seal_plan.parse('  '), expected)
 
@@ -51,14 +52,20 @@ class CampaignSetTest(unittest.TestCase):
         self.assertEqual(seal_plan.spec('b-w1'), manual_campaign.campaign_b_spec('w1'))
         self.assertEqual(seal_plan.spec('b-w2'), manual_campaign.campaign_b_spec('w2'))
         self.assertEqual(seal_plan.spec('b-twin'), manual_campaign.campaign_b_spec('twin'))
-        self.assertEqual(seal_plan.surcharges(['b-w1', 'b-w2', 'b-twin'], 889, 297),
-                         {'b-w1': 889, 'b-w2': 889, 'b-twin': 297})
+        self.assertEqual(seal_plan.spec('b-w3'), manual_campaign.campaign_b_spec('w3'))
+        self.assertEqual(seal_plan.spec('b-w3-rehearsal'),
+                         manual_campaign.campaign_b_spec('w3-rehearsal'))
+        self.assertEqual(seal_plan.surcharges(['b-w1', 'b-w2', 'b-twin', 'b-w3',
+                                               'b-w3-rehearsal'], 889, 297),
+                         {'b-w1': 889, 'b-w2': 889, 'b-twin': 297,
+                          'b-w3': 889, 'b-w3-rehearsal': 889})
         self.assertEqual(seal_plan.parse('b-twin,b-w1'), ['b-w1', 'b-twin'])
+        self.assertEqual(seal_plan.parse('b-w3-rehearsal b-w3'), ['b-w3', 'b-w3-rehearsal'])
 
     def test_campaign_b_plans_admit_at_the_recorded_spend(self):
         with mock.patch.object(manual_campaign.gcp_budget, 'load',
                                return_value=budget(408.76)):
-            for name in ('b-w1', 'b-w2', 'b-twin'):
+            for name in ('b-w1', 'b-w2', 'b-twin', 'b-w3', 'b-w3-rehearsal'):
                 with self.subTest(campaign=name):
                     plan = seal_plan.plan(name)
                     self.assertLessEqual(plan['campaign']['total_cents'],

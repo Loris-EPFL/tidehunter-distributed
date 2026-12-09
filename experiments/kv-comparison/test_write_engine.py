@@ -161,7 +161,13 @@ class WriteEngineTests(unittest.TestCase):
     def test_campaign_b_timed_cells_cannot_reach_their_ceiling_before_their_bound(self):
         # The 2026-11-30 RDMA campaign reached about 200,000 calls/s; a timed
         # cell that hits its ceiling first fails terminal admission.
-        for selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin"):
+        # campaign_b_w3 is excluded by decision: its timed write-side cells
+        # keep the reviewed five-owner 3,000,000-call ceiling at the 10 s
+        # bound (300,000 calls/s, a 1.5x margin over the measured peak),
+        # below this test's 400,000 calls/s rule. The assignment pins those
+        # operation counts.
+        for selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin",
+                          "campaign_b_w3_rehearsal"):
             for job in campaign.make_focused_matrix(selection):
                 if job.get("measurement_seconds"):
                     with self.subTest(case=job["case_id"]):
@@ -172,7 +178,8 @@ class WriteEngineTests(unittest.TestCase):
         # validate_launch on a guest derives each owner's listener from
         # case_owner_job; the prepared document must give the same endpoint.
         import cloud_controller as controller
-        for selection in ("campaign_b_w1", "campaign_b_w2"):
+        for selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_w3",
+                          "campaign_b_w3_rehearsal"):
             jobs = campaign.make_focused_matrix(selection)
             config = {"spec": {"mode": "standard-with-live-nvmeof", "selection": selection,
                                "backends": ["tidehunter_nvme_rdma"]},
@@ -180,7 +187,16 @@ class WriteEngineTests(unittest.TestCase):
                           {"index": i, "address": f"10.0.0.{i + 2}", "rdma_address": f"10.1.0.{i + 2}",
                            "instance_id": f"i-{i + 2:017x}"} for i in range(5)],
                           "coordinator": {"address": "10.0.0.1", "rdma_address": "10.1.0.1"},
-                          "server_cpus": 16, "server_memory_mib": 262144}}
+                          # The production fleet (gcp_runtime) always names the
+                          # client CPU count and memory. Without client_cpus the
+                          # prepare budget falls back to the worst case (32
+                          # CPUs, 16 automatic read lanes), where the poll-queue
+                          # series cells exceed the 16 GiB allowance cap; every
+                          # real fleet resolves 8 lanes on the 16-vCPU
+                          # coordinator, and the poll cells then derive 10.06
+                          # GiB, inside the three-quarter cap of 16384 MiB.
+                          "server_cpus": 16, "server_memory_mib": 16384,
+                          "client_cpus": 16, "client_memory_mib": 16384}}
             for job in jobs:
                 if job.get("profile") == "floor":
                     continue
@@ -581,6 +597,108 @@ class WriteEngineTests(unittest.TestCase):
                              patch.object(controller, "logical_owner_hosts",
                                           return_value=[{"address": "10.0.0.1"}]):
                             controller.validate_launch(config, launch, job["case_id"], 0)
+
+
+class CampaignBW3Tests(unittest.TestCase):
+    """W3 re-runs the sealed five-owner matrix under the campaign-B fixes."""
+
+    CAMPAIGN_B_DELTAS = frozenset(("selection", "group", "case_id", "owner_count",
+                                   "history_persistence", "live_lease_ahead",
+                                   "live_polled_writes", "arm", "remote_config_overrides"))
+
+    @staticmethod
+    def _five_owner_kv():
+        import campaign_b_w3_source
+        jobs = campaign.make_matrix(copy.deepcopy(campaign_b_w3_source.CAMPAIGN_B_W3_SOURCE))
+        assert campaign.matrix_digest(jobs) == campaign_b_w3_source.CAMPAIGN_B_W3_SOURCE_MATRIX_SHA256
+        return [job for job in jobs if job.get("case_kind") not in campaign.FLOOR_CASE_KINDS]
+
+    @staticmethod
+    def _label(case_id, group):
+        # "<group>-<label>-r<N>-<20 hex>"; every repeat index is a single digit
+        return case_id[len(group) + 1:-24]
+
+    def test_w3_carries_every_five_owner_cell_under_the_campaign_b_fixes(self):
+        source = self._five_owner_kv()
+        w3 = campaign.make_focused_matrix("campaign_b_w3")
+        self.assertEqual(len(source), 103)
+        self.assertEqual(len(w3), campaign.FOCUSED_COUNTS["campaign_b_w3"])
+
+        def shape(job):
+            return json.dumps({key: value for key, value in job.items()
+                               if key not in self.CAMPAIGN_B_DELTAS}, sort_keys=True)
+
+        self.assertEqual(sorted(shape(job) for job in w3),
+                         sorted(shape(job) for job in source))
+        for job in w3:
+            self.assertEqual(job["selection"], "campaign_b_w3")
+            self.assertEqual(job["group"], "CB3")
+            self.assertEqual(job["arm"], "D")
+            self.assertEqual(job["remote_config_overrides"], {})
+            self.assertEqual(job["owner_count"], 5)
+            self.assertEqual(job["history_persistence"], "wal_replay")
+            self.assertTrue(job["live_lease_ahead"])
+            self.assertFalse(job["live_polled_writes"])
+            self.assertNotIn("case_kind", job)
+            self.assertNotIn("owner_topology", job)
+            self.assertLessEqual(len(job["case_id"]), 160)
+        self.assertEqual(len({job["case_id"] for job in w3}), 103)
+
+    def test_w3_order_runs_the_canaries_first_then_the_profile_groups(self):
+        source = self._five_owner_kv()
+
+        def rank(pair):
+            index, job = pair
+            canary = campaign._campaign_b_w3_canary(job)
+            if canary is None:
+                return (1, job["profile"], index)
+            return (0, *canary, index)
+
+        expected = [campaign._campaign_b_w3_label(job["case_id"])
+                    for _, job in sorted(enumerate(source), key=rank)]
+        w3 = campaign.make_focused_matrix("campaign_b_w3")
+        self.assertEqual([self._label(job["case_id"], "CB3") for job in w3], expected)
+        canaries = sum(1 for job in source
+                       if campaign._campaign_b_w3_canary(job) is not None)
+        self.assertEqual(canaries, 40)
+        rest = [job["profile"] for job in w3[canaries:]]
+        runs = [profile for index, profile in enumerate(rest)
+                if index == 0 or rest[index - 1] != profile]
+        self.assertEqual(runs, ["read-concurrent", "read-many32",
+                                "write-batch32", "write-concurrent"])
+        # the first two cells are the 64 KiB batch writes, synchronous then native
+        self.assertEqual((w3[0]["profile"], w3[0]["durability_tier"], w3[0]["value_size"]),
+                         ("write-batch32", "synchronous", 65_536))
+        self.assertEqual((w3[1]["profile"], w3[1]["durability_tier"], w3[1]["value_size"]),
+                         ("write-batch32", "native", 65_536))
+
+    def test_w3_rehearsal_scales_every_kind_once(self):
+        rehearsal = campaign.make_focused_matrix("campaign_b_w3_rehearsal")
+        self.assertEqual(len(rehearsal), campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"])
+        self.assertEqual(len(rehearsal), 33)
+        kinds = {}
+        for job in rehearsal:
+            self.assertEqual(job["selection"], "campaign_b_w3_rehearsal")
+            self.assertEqual(job["group"], "CB3R")
+            self.assertLessEqual(job["keys"], 8192)
+            self.assertLessEqual(job["warmup_operations"], 512)
+            if job.get("measurement_seconds") is not None:
+                self.assertEqual(job["measurement_seconds"], 5)
+                self.assertGreaterEqual(job["measurement_operations"], 400_000 * 5)
+            else:
+                self.assertLessEqual(job["measurement_operations"], 2048)
+            kind = self._label(job["case_id"], "CB3R").split("-", 1)[0]
+            kinds[kind] = kinds.get(kind, 0) + 1
+        self.assertEqual(kinds, {"plane": 17, "series": 9, "offered": 2,
+                                 "cap": 1, "w2": 4})
+        l5 = next(job for job in rehearsal
+                  if self._label(job["case_id"], "CB3R") == "w2-L5")
+        self.assertEqual(l5["arm"], "P")
+        self.assertEqual(l5["remote_config_overrides"], campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
+        l2 = next(job for job in rehearsal
+                  if self._label(job["case_id"], "CB3R") == "w2-L2")
+        self.assertEqual(l2["concurrency"], 1)
+        self.assertEqual(l2["case_limits"], campaign.CAMPAIGN_B_CASE_LIMITS)
 
 
 if __name__ == "__main__":

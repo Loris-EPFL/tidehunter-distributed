@@ -21,7 +21,8 @@ from pathlib import Path
 
 KIND = 'campaign-seal-artifact'
 SCHEMA_VERSION = 1
-CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin')
+CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin',
+             'b-w3', 'b-w3-rehearsal')
 
 
 def sealed_campaigns(manifest):
