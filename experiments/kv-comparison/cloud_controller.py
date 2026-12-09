@@ -4912,7 +4912,10 @@ class Controller:
         if self.active_nvme is not None:
             raise InfrastructureError("NVMe ownership remains live or quarantined; owner removal forbidden")
         if self.tide_cleanup_forbidden:
-            raise InfrastructureError("client quiescence unconfirmed; shared owner data retained")
+            # The flag holds the reason that set it.
+            reason = (self.tide_cleanup_forbidden if isinstance(self.tide_cleanup_forbidden, str)
+                      else "client quiescence unconfirmed")
+            raise InfrastructureError(reason + "; shared owner data retained")
         if not self.active_tide:
             return
         job, directory, indices = self.active_tide
@@ -4944,7 +4947,7 @@ class Controller:
                 except Exception as exc:
                     errors.append(repr(exc))
         if errors:
-            self.tide_cleanup_forbidden = True
+            self.tide_cleanup_forbidden = "Tidehunter exact unit cleanup incomplete"
             raise InfrastructureError("Tidehunter exact unit cleanup incomplete: " + "; ".join(errors))
         if job.get("owner_topology") == "colocated":
             cleaned = self.request(0, {"action": "tide_slice_cleanup", "case_id": job["case_id"]},
@@ -5122,7 +5125,7 @@ class Controller:
             if transport == "tcp" or job.get("case_kind") is not None:
                 case = job["case_id"]
                 # Preserve the authoritative WAL if any owner transition is uncertain.
-                self.tide_cleanup_forbidden = True
+                self.tide_cleanup_forbidden = "owner transition unconfirmed"
                 stopped = self.owner_batch("nvme_owner_stop", case, timeout=120)
                 dump(block / "owner-stopped.json", stopped)
                 exports = record_phase_span(spans, "export_copy", self.owner_batch,
@@ -6275,6 +6278,12 @@ class Controller:
                         or summary.get("backend") != manifest.get("backend_info")
                         or manifest.get("raw_samples_complete") is not True):
                     raise ValueError("terminal manifest/summary schema, backend, status or raw writer completeness differs")
+                # Drain depends only on the runner's own terminal state. Prove it
+                # before the measurement admission below, so a refused but fully
+                # drained run still confirms cleanup.
+                drain_proved = (completion_observed and status.get("Result") == "success"
+                                and status.get("ExecMainStatus") == "0"
+                                and manifest["status"] == "completed")
                 analyze.admit_ack_contract(backend, summary["backend"], job.get("ack_contract", "synced"))
                 if manifest["status"] == "completed":
                     cloud_campaign.admit_redrain_arm(job, summary["backend"])
@@ -6357,9 +6366,14 @@ class Controller:
                 if preliminary_core_error is not None:
                     receipt["raw_admission_error"] = type(exc).__name__ + ": " + str(exc)
                     raise RuntimeError(preliminary_core_error) from exc
+                if isinstance(exc, analyze.MeasurementCeilingExceeded):
+                    # Intact rows from an undersized cell: a case failure, not a
+                    # safety violation.
+                    receipt["raw_admission_error"] = type(exc).__name__ + ": " + str(exc)
+                    raise RuntimeError("measurement admission refused: " + str(exc)) from exc
+                # Any other refusal keeps the shared owner data for evidence.
+                drain_proved = False
                 raise SafetyError("terminal source/config/binary/schema/raw-row admission failed: " + str(exc)) from exc
-            drain_proved = (completion_observed and status.get("Result") == "success"
-                            and status.get("ExecMainStatus") == "0" and manifest["status"] == "completed")
             qualification_error = None
             if job.get("case_kind") == "hybrid_put":
                 samples = list(analyze.read_samples(directory / "result" / "samples.csv"))
@@ -6620,9 +6634,9 @@ class Controller:
                 except Exception as exc:
                     record_cleanup_error("client_stop", InfrastructureError("client cleanup/export failed: " + repr(exc)))
             if started and not client_quiesced and self.shared_tide is not None:
-                self.tide_cleanup_forbidden = True
+                self.tide_cleanup_forbidden = "client quiescence unconfirmed"
             if job.get("nvmeof_route") == "live" and started and not (client_quiesced and drain_proved):
-                self.tide_cleanup_forbidden = True
+                self.tide_cleanup_forbidden = "initiator drain unconfirmed"
             if native_dataset_path is not None:
                 if not native_cleanup_safe or (started and not client_quiesced):
                     record_cleanup_error("native_dataset", InfrastructureError(

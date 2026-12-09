@@ -15,6 +15,14 @@ import floors
 import local
 
 
+class MeasurementCeilingExceeded(ValueError):
+    """A timed cell reached its operation ceiling before its wall-clock bound.
+
+    The rows are intact; the cell was sized too small. The controller fails
+    the case, not the campaign.
+    """
+
+
 _FOCUSED_ARTIFACTS = {
     "media_read": "media_evidence", "fio_floor": "fio_result",
     "native_media_read": "media_evidence",
@@ -2383,7 +2391,7 @@ def measurement_row_accounting(config, manifest, sample_count, elapsed_seconds, 
     if manifest.get("raw_samples_complete") is not True or sample_count <= 0:
         raise ValueError("timed measurement raw rows are incomplete")
     if sample_count >= ceiling:
-        raise ValueError("timed measurement exhausted its operation ceiling")
+        raise MeasurementCeilingExceeded("timed measurement exhausted its operation ceiling")
     phases = (manifest.get("run") or {}).get("phase_semantics") or {}
     end = phases.get("measurement_end")
     if end != "duration" or phases.get("measurement_ended_by_duration") is not True:
