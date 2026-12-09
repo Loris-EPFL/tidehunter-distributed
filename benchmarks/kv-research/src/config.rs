@@ -707,10 +707,10 @@ impl RunConfig {
         }
         if !matches!(
             self.dataset.value_size,
-            64 | 256 | 512 | 1024 | 4096 | 8192 | 16_384 | 65_536
+            64 | 128 | 256 | 512 | 1024 | 4096 | 8192 | 16_384 | 65_536
         ) {
             return invalid(
-                "dataset.value_size must be 64, 256, 512, 1024, 4096, 8192, 16384, or 65536 bytes",
+                "dataset.value_size must be 64, 128, 256, 512, 1024, 4096, 8192, 16384, or 65536 bytes",
             );
         }
         if self.backend.kind == "tidehunter" {
