@@ -55,12 +55,15 @@ class JobBuilderTest(unittest.TestCase):
         self.assertEqual(job["owner_wal_geometry"], "paper")
         self.assertEqual(job["coordinator_cache_bytes"], paper_campaign.PAPER_COORDINATOR_CACHE_BYTES)
         self.assertEqual(len(job["paper"]["cache_off_workloads"]), 2)
+        self.assertEqual(job["remote_config_overrides"],
+                         cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
 
     def test_native_job_has_no_owner_fields(self):
         job = paper_campaign.make_jobs(paper_campaign.NATIVE)[0]
         self.assertEqual(job["backend"], "native")
         self.assertNotIn("owner_count", job)
         self.assertNotIn("nvmeof_route", job)
+        self.assertNotIn("remote_config_overrides", job)
 
     def test_rehearsal_modes_are_the_error_prone_first_set(self):
         modes = [job["paper"]["mode"] for job in paper_campaign.make_jobs(paper_campaign.REHEARSAL)]
@@ -232,20 +235,19 @@ class PaperArmGuardTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 paper_campaign._admit_paper_arm(bad, self._api())
 
-    def test_prepared_document_stops_owners_when_the_arm_refuses(self):
-        # prepare_tide starts the owners. A D-arm document must refuse the case
-        # and stop them, so they do not leak into the next case.
+    def test_prepared_document_refuses_a_d_arm_document_without_stopping_owners(self):
+        # A D-arm document must refuse the case. The owners prepare_tide started
+        # are stopped by the case runner's finally, not here, so a cleanup
+        # failure cannot mask the refusal.
         controller = mock.MagicMock()
         controller.prepare_tide.return_value = {
             "external_remote_config": {"parallel_publication": False,
                                        "leased_seal_mode": "adaptive",
                                        "publication_defer_finalize": False},
             "path": "/prepared-db"}
-        controller.shared_tide = {"ready": "stale"}
         with self.assertRaises(ValueError):
             paper_campaign._prepared_document(controller, {}, Path("/case"), self._api())
-        controller.stop_tide.assert_called_once_with()
-        self.assertIsNone(controller.shared_tide)
+        controller.stop_tide.assert_not_called()
 
     def test_prepared_document_returns_the_document_for_the_p_arm(self):
         controller = mock.MagicMock()
@@ -256,6 +258,66 @@ class PaperArmGuardTest(unittest.TestCase):
             controller, {}, Path("/case"), self._api())
         controller.stop_tide.assert_not_called()
         self.assertEqual(options["path"], "/prepared-db")
+
+    def test_prepared_document_applies_the_job_p_arm_overrides(self):
+        # The prepared remote.json carries prepare-process defaults. The job's
+        # P overrides are applied to the client-facing document before the guard.
+        controller = mock.MagicMock()
+        controller.prepare_tide.return_value = {
+            "external_remote_config": {"parallel_publication": False,
+                                       "leased_seal_mode": "adaptive",
+                                       "publication_defer_finalize": False},
+            "path": "/prepared-db"}
+        job = {"remote_config_overrides": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)}
+        _, options = paper_campaign._prepared_document(
+            controller, job, Path("/case"), self._api())
+        remote = options["external_remote_config"]
+        self.assertIs(remote["parallel_publication"], True)
+        self.assertEqual(remote["leased_seal_mode"], "work_conserving")
+        self.assertIs(remote["publication_defer_finalize"], True)
+
+    def test_run_case_refused_case_propagates_the_case_error_not_the_cleanup_error(self):
+        # A refused paper case started the owners. Its cleanup can fail (an owner
+        # that never served a target has no complete live-target shutdown proof).
+        # The case error must still propagate; the cleanup failure is contained so
+        # it cannot abort the window as an infrastructure error.
+        class _Refused(ValueError):
+            pass
+
+        class _CleanupError(Exception):
+            pass
+
+        controller = mock.MagicMock()
+        controller.root = Path("/root")
+        controller.config = {"binary_blake2b512": "x" * 128}
+        controller.active_tide = None
+        controller.active_backend = None
+        controller.shared_tide = None
+
+        def stop_tide():
+            # The quiescent stop (no active tide) is a no-op; the cleanup stop
+            # after the refused case fails the way admit_live_shutdown does.
+            if controller.active_tide is not None:
+                raise _CleanupError("Tidehunter exact unit cleanup incomplete: "
+                                    "live target shutdown unconfirmed")
+
+        controller.stop_tide.side_effect = stop_tide
+        api = mock.MagicMock()
+        api.cloud_campaign = mock.MagicMock()
+        api.SafetyError = _Refused
+        api.InfrastructureError = _CleanupError
+
+        def refuse(ctrl, job, api_):
+            ctrl.active_tide = (job, Path("/root/cases/c1"), [0, 1, 2, 3, 4])
+            raise _Refused("prepared remote document is not the P publication arm")
+
+        job = {"case_id": "CBPD-refused-r0-abc",
+               "backend": "tidehunter_nvme_rdma", "selection": paper_campaign.DIST}
+        with mock.patch.object(paper_campaign, "run_paper_case", refuse):
+            with self.assertRaises(_Refused):
+                paper_campaign.run_case(controller, job, api)
+        # The cleanup was attempted: the quiescent stop plus the finally stop.
+        self.assertGreaterEqual(controller.stop_tide.call_count, 2)
 
 
 class DryRunModelTest(unittest.TestCase):
