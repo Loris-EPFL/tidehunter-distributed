@@ -486,7 +486,7 @@ def fio_read_command(binary, target, fio, region_bytes, *, runtime_seconds=10):
     qualification proves it, while the guest fio package ships no libaio engine.
     """
     if (fio.get("location") not in ("local_file", "nvmeof_namespace")
-            or fio.get("block_bytes") not in (4096, 8192, 65536) or fio.get("queue_depth") not in (1, 16)
+            or fio.get("block_bytes") not in (4096, 8192, 65536) or fio.get("queue_depth") not in (1, 4, 16, 32)
             or fio.get("runtime_seconds") != runtime_seconds or fio.get("direct") is not True
             or fio.get("pattern") != "randread" or type(region_bytes) is not int or region_bytes < fio["block_bytes"]):
         raise ValueError("invalid reviewed fio dimensions")
@@ -692,6 +692,78 @@ def fio_result_from_raw(job, raw_path, *, device_identity, namespace_uuid, regio
         "latency_buckets": fio_buckets(clat.get("bins")),
         "fio_sha256": hashlib.sha256(raw).hexdigest(), "raw_fio_path": Path(raw_path).name,
     }
+    analyze._validate_focused_artifact("fio_result", evidence, job, {})
+    return evidence
+
+
+FLOOR_IMAGE_MIN_BYTES = 256 * 1024**2
+FLOOR_IMAGE_MAX_BYTES = 2 * 1024**3
+
+
+def floor_image_bytes(data_root, controllers):
+    """One page-cache-resident image per controller, bounded by the host cache.
+
+    The host-setup receipt names the file-cache budget when a window capped
+    it; without a cap the image stays at the 2 GiB bound. The size is a
+    multiple of the 4096-byte block size the manifest admits.
+    """
+    budget = 8 * 1024**3
+    try:
+        record = json.loads((Path(data_root) / "host-setup.json").read_text())
+        stated = record.get("page_cache_bytes")
+        if type(stated) is int and stated > 0:
+            budget = stated
+    except (OSError, ValueError):
+        pass
+    size = max(FLOOR_IMAGE_MIN_BYTES, min(FLOOR_IMAGE_MAX_BYTES, budget // controllers))
+    return size // 4096 * 4096
+
+
+def write_floor_image(path, size):
+    """Provision one bounded fio floor image and leave it page-cache resident.
+
+    The write plus fsync leaves clean pages in the owner page cache; the
+    kernel target reads the image with buffered IO, so the floor measures the
+    fabric over cached data instead of the owner SSD.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        chunk = bytes([0xA5]) * (1024 * 1024)
+        remaining = size
+        while remaining:
+            written = os.write(fd, memoryview(chunk)[:min(len(chunk), remaining)])
+            if written <= 0:
+                raise OSError("short floor image write")
+            remaining -= written
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fio_multi_result(job, points, directory):
+    """Bind every controller point to its raw output and wrap the admitted rows."""
+    rows = []
+    for index, point in enumerate(points):
+        if len(point["raw"]) > MAX_JSON_BYTES:
+            raise SafetyError("fio output exceeds the bound")
+        raw_path = directory / f"fio_raw-{index}.json"
+        raw_path.write_bytes(point["raw"])
+        rows.append(fio_result_from_raw(job, raw_path, device_identity=point["device"],
+                                        namespace_uuid=point["namespace_uuid"],
+                                        region_bytes=point["size"],
+                                        opened_read_only=point["flags"]["read_only"],
+                                        actual_direct=point["flags"]["direct"], quiescent=True,
+                                        target_buffered_io=1))
+    command_path = directory / "fio_command.json"
+    dump(command_path, [point["argv"] for point in points])
+    shared = {"schema_version", "case_id", "location", "block_bytes", "requested_depth"}
+    point_fields = set(analyze._FIO_FIELDS.split()) - shared
+    evidence = {"schema_version": 2, "case_id": job["case_id"], "location": job["fio"]["location"],
+                "controllers": job["fio"].get("controllers", 1),
+                "queue_depth": job["fio"]["queue_depth"], "block_bytes": job["fio"]["block_bytes"],
+                "points": [{"controller_index": index,
+                            **{key: value for key, value in row.items() if key not in shared}}
+                           for index, row in enumerate(rows)]}
     analyze._validate_focused_artifact("fio_result", evidence, job, {})
     return evidence
 
@@ -3233,11 +3305,15 @@ def guest_operation(config, request, clients, *, local_mode=None):
             runs = []
             for i, size in enumerate(net["sizes"]):
                 argv = floors.client_argv(net, size, ports[i], client_address, server_address, binary)
-                semantics = "round_trip" if net["tool"] in ("ib_read_lat", "tcp_rtt") else "half_round_trip"
+                semantics = "round_trip" if net["tool"] in ("ib_read_lat", "ib_read_bw", "tcp_rtt") else "half_round_trip"
+                bandwidth = net["tool"].endswith("_bw")
                 row = {"size_bytes": size, "iterations": net["iterations"], "status": "failed",
                        "argv_client": argv, "argv_server": None, "latency_semantics": semantics,
                        "latency_us": dict.fromkeys(floors.LATENCY_FIELDS), "setsockopt": None,
                        "raw_client_output": "", "raw_server_output": "", "raw_sha256": None, "error": None}
+                if bandwidth:
+                    row["qps"] = net["qps"]
+                    row["bandwidth"] = None
                 try:
                     status, raw, attempts = floor_client_attempts(
                         argv, deadline, perftest=net["tool"].startswith("ib_"))
@@ -3245,7 +3321,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
                     row["raw_client_output"] = raw
                     if status:
                         raise FioFailure("network floor client exited " + str(status))
-                    if net["tool"].startswith("ib_"):
+                    if bandwidth:
+                        row["bandwidth"] = floors.parse_perftest_bw(raw, size, net["iterations"], net["qps"])
+                    elif net["tool"].startswith("ib_"):
                         row["latency_us"] = floors.parse_perftest(raw, size, net["iterations"])
                     elif net["tool"] == "fi_pingpong":
                         row["latency_us"] = floors.parse_fi_pingpong(raw, size)
@@ -3436,6 +3514,111 @@ def guest_operation(config, request, clients, *, local_mode=None):
                     remove_fio_scratch(scratch_root, job["case_id"], identity)
                 except Exception as exc:
                     raise InfrastructureError("fio scratch cleanup unconfirmed: " + repr(exc)) from exc
+    if action == "nvmeof_floor_export":
+        # E2a: the fio floor live NVMe-oF export. Owner 0 provisions one
+        # bounded scratch image per controller and publishes a kernel nvmet
+        # target with buffered IO, so the coordinator's fio reads land in the
+        # owner page cache. This route has no KV dataset.
+        job = request.get("job")
+        if (local_mode is not None or index != 0
+                or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
+                or not isinstance(job, dict) or job.get("case_kind") != "fio_floor"
+                or job.get("fio", {}).get("location") != "nvmeof_namespace"
+                or "sealed_dataset" in job
+                or request.get("quiescent") is not True):
+            raise SafetyError("fio floor export requires an owned quiescent owner")
+        cloud_campaign.validate_floor_job(job)
+        if job["case_id"] != request.get("case_id"):
+            raise SafetyError("fio floor export case identity differs")
+        address = request.get("address")
+        if not isinstance(address, str) or not re.fullmatch(r"[0-9.]{7,15}", address):
+            raise SafetyError("fio floor export needs the owner data address")
+        duration = request.get("timeout")
+        if type(duration) is not int or not 15 <= duration <= 600:
+            raise SafetyError("invalid fio floor export deadline")
+        deadline = min(time.monotonic() + duration,
+                       time.monotonic() + (timestamp(config["deadline_utc"]) - utc()).total_seconds())
+        base = guarded(root / "floors" / job["case_id"], root)
+        exports, manifests = [], []
+        try:
+            base.mkdir(mode=0o700, parents=True, exist_ok=True)
+            controllers = job["fio"].get("controllers", 1)
+            image_bytes = floor_image_bytes(root, controllers)
+            for slot in range(controllers):
+                export = base / f"export-{slot}"
+                export.mkdir(mode=0o700)
+                ident = list(uuid.uuid4().bytes)
+                nqn = ("nqn.2026-12.org.tidehunter:fio-floor-"
+                       + hashlib.sha256((job["case_id"] + "-" + str(slot)).encode()).hexdigest()[:24])
+                manifest = {"version": 1, "nqn": nqn, "nsid": 1, "image_len": image_bytes,
+                            "block_size": 4096, "export_uuid": ident}
+                write_floor_image(export / "image.wal", image_bytes)
+                manifest_path = export / "manifest.json"
+                manifest_path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+                exports.append({"manifest_path": str(manifest_path), "export_uuid": ident,
+                                "nqn": nqn, "nsid": 1, "image_len": image_bytes,
+                                "block_size": 4096})
+                manifests.append({"name": f"export-{slot}", "sha256": digest(manifest_path),
+                                  "base64": base64.b64encode(manifest_path.read_bytes()).decode("ascii")})
+            dump(base / "ready.json", {"exports": exports})
+            script = Path(config["repository_root"]) / "experiments/nvmeof/campaign_targets.py"
+            remaining = max(1, min(120, int(deadline - time.monotonic())))
+            targets = json.loads(command([sys.executable, "-B", str(script), "target-setup",
+                                          "--ready", str(base / "ready.json"),
+                                          "--export-root", str(base),
+                                          "--state", str(base / "target-state"),
+                                          "--address", address, "--transport", "rdma",
+                                          "--base-port-id", "21000", "--base-service", "21100",
+                                          "--target-kind", "kernel"], timeout=remaining))
+            dump(base / "targets.json", targets)
+            return {"exports": exports, "manifests": manifests, "targets": targets,
+                    "image_bytes": image_bytes}
+        except Exception as exc:
+            try:
+                shutil.rmtree(base)
+            except OSError as cleanup_error:
+                raise InfrastructureError("fio floor export cleanup unconfirmed: "
+                                          + repr(cleanup_error)) from exc
+            if isinstance(exc, SafetyError):
+                raise
+            return {"fio_failed": (type(exc).__name__ + ": " + str(exc))[:4096]}
+    if action == "nvmeof_floor_cleanup":
+        # E2a: tear down one fio floor export. The proof is the coordinator
+        # disconnect receipt; its absence means the coordinator never
+        # connected, so no controller can exist.
+        case = request.get("case_id")
+        if (local_mode is not None or index != 0
+                or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
+                or not isinstance(case, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case)
+                or request.get("quiescent") is not True
+                or set(request) != {"index", "action", "case_id", "proof", "quiescent", "timeout"}):
+            raise SafetyError("fio floor cleanup requires an owned quiescent owner")
+        duration = request.get("timeout")
+        if type(duration) is not int or not 15 <= duration <= 600:
+            raise SafetyError("invalid fio floor cleanup deadline")
+        deadline = min(time.monotonic() + duration,
+                       time.monotonic() + (timestamp(config["deadline_utc"]) - utc()).total_seconds())
+        proof = request.get("proof")
+        if proof is not None and not isinstance(proof, dict):
+            raise SafetyError("invalid fio floor disconnect proof")
+        base = guarded(root / "floors" / case, root)
+        script = Path(config["repository_root"]) / "experiments/nvmeof/campaign_targets.py"
+        try:
+            remaining = max(1, min(120, int(deadline - time.monotonic())))
+            argv = [sys.executable, "-B", str(script), "target-cleanup",
+                    "--state", str(base / "target-state"), "--readers-drained"]
+            if proof is not None:
+                (base / "disconnect-proof.json").write_text(json.dumps(proof, sort_keys=True) + "\n")
+                argv += ["--host-disconnected", str(base / "disconnect-proof.json")]
+            else:
+                argv += ["--never-connected"]
+            result = json.loads(command(argv, timeout=remaining))
+            if result.get("phase") != "cleaned":
+                raise SafetyError("fio floor target cleanup phase unconfirmed")
+            shutil.rmtree(base)
+            return {"cleaned": True, "case_id": case}
+        except Exception as exc:
+            raise InfrastructureError("fio floor cleanup unconfirmed: " + repr(exc)) from exc
     if action == "snapshot":
         observed = snapshot(config, request.get("unit"), drop=request.get("drop", False))
         resource_job = request.get("resource_job")
@@ -3624,6 +3807,27 @@ def guest_operation(config, request, clients, *, local_mode=None):
             if "host_cpu_sampler" in state:
                 result["host_cpu"] = owner_ftrace.stop_cpu(state["host_cpu_sampler"])
         return result
+    if action in ("owner_sampler_start", "owner_sampler_stop"):
+        # E8: a one-hertz owner cache sampler. Telemetry never blocks a case:
+        # it reads /proc outside the measured path and bounds its own artifact.
+        import owner_ftrace
+        case = request.get("case_id")
+        keys = {"index", "action", "case_id"}
+        if action == "owner_sampler_start":
+            keys.add("duration_seconds")
+        if (local_mode is not None or index < 0 or not isinstance(case, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case)
+                or set(request) != keys):
+            raise SafetyError("owner sampler requires an owned storage host")
+        directory = guarded(root / "cells" / case / ("node-" + str(index)) / "owner-cache", root)
+        if action == "owner_sampler_stop":
+            return owner_ftrace.stop_cache({"directory": str(directory)})
+        duration = request.get("duration_seconds")
+        if type(duration) is not int or not 1 <= duration <= owner_ftrace.CPU_MAX_SAMPLES:
+            raise SafetyError("owner sampler duration out of bounds")
+        directory.mkdir(parents=True, exist_ok=True)
+        result = owner_ftrace.start_cache(directory, duration)
+        return {"case_id": case, "owner_index": index, **result}
     if action == "host_setup":
         if set(request) != {"index", "action", "apply", "dirty_bytes", "dirty_background_bytes",
                             "page_cache_bytes"}:
@@ -5495,6 +5699,7 @@ class Controller:
                    "artifacts_sha256": {}, "measurement_evidence": {}, "counter_evidence": {},
                    "raw_artifacts_validated": False}
         spans, failure = [], None
+        points = None
         self.select_monitoring(job, directory)
         try:
             cloud_campaign.validate_case_job(job)
@@ -5525,7 +5730,7 @@ class Controller:
                 device = result["device_identity"]
                 namespace, size, buffered = "owned-scratch", result["scratch"]["size"], None
                 flags = {"read_only": result["opened_read_only"], "direct": result["actual_direct"]}
-            else:
+            elif "sealed_dataset" in job:
                 self.prepared_tide_options(job, directory, spans)
                 readers = record_phase_span(spans, "target_setup", self.connect_nvme, job, directory)
                 selected = max(readers, key=lambda row: row["manifest"]["image_len"])
@@ -5553,21 +5758,37 @@ class Controller:
                     device = f"{os.major(identity.st_rdev)}:{os.minor(identity.st_rdev)}"
                 finally:
                     os.close(fd)
-            if len(raw) > MAX_JSON_BYTES:
-                raise SafetyError("fio output exceeds the bound")
-            raw_path = directory / "fio_raw.json"
-            raw_path.write_bytes(raw)
-            command_path = directory / "fio_command.json"
-            dump(command_path, argv)
-            receipt["fio_command"] = {"path": command_path.name, "sha256": digest(command_path)}
-            evidence = fio_result_from_raw(job, raw_path, device_identity=device, namespace_uuid=namespace,
-                                           region_bytes=size, opened_read_only=flags["read_only"],
-                                           actual_direct=flags["direct"], quiescent=True,
-                                           target_buffered_io=buffered)
-            result_path = directory / "fio_result.json"
-            dump(result_path, evidence)
-            receipt["fio_result"] = {"path": result_path.name, "sha256": digest(result_path)}
-            receipt["status"] = "completed"
+            else:
+                points = self.run_fio_live_nvme(job, directory, spans)
+            if points is not None and len(points) > 1:
+                evidence = fio_multi_result(job, points, directory)
+                command_path = directory / "fio_command.json"
+                receipt["fio_command"] = {"path": command_path.name, "sha256": digest(command_path)}
+                result_path = directory / "fio_result.json"
+                dump(result_path, evidence)
+                receipt["fio_result"] = {"path": result_path.name, "sha256": digest(result_path)}
+                receipt["status"] = "completed"
+            else:
+                if points is not None:
+                    point = points[0]
+                    raw, argv, device = point["raw"], point["argv"], point["device"]
+                    namespace, size, buffered = point["namespace_uuid"], point["size"], 1
+                    flags = point["flags"]
+                if len(raw) > MAX_JSON_BYTES:
+                    raise SafetyError("fio output exceeds the bound")
+                raw_path = directory / "fio_raw.json"
+                raw_path.write_bytes(raw)
+                command_path = directory / "fio_command.json"
+                dump(command_path, argv)
+                receipt["fio_command"] = {"path": command_path.name, "sha256": digest(command_path)}
+                evidence = fio_result_from_raw(job, raw_path, device_identity=device, namespace_uuid=namespace,
+                                               region_bytes=size, opened_read_only=flags["read_only"],
+                                               actual_direct=flags["direct"], quiescent=True,
+                                               target_buffered_io=buffered)
+                result_path = directory / "fio_result.json"
+                dump(result_path, evidence)
+                receipt["fio_result"] = {"path": result_path.name, "sha256": digest(result_path)}
+                receipt["status"] = "completed"
         except Exception as exc:
             failure = exc
             receipt["error"] = type(exc).__name__ + ": " + str(exc)
@@ -5590,6 +5811,139 @@ class Controller:
         if isinstance(failure, (SafetyError, InfrastructureError, OSError, subprocess.TimeoutExpired)):
             raise failure
         return receipt
+
+
+    def run_fio_live_nvme(self, job, directory, spans):
+        """Run the fio floor over the leased live NVMe-oF route (E2a).
+
+        Owner 0 exports bounded scratch images through a kernel nvmet target
+        with buffered IO, so every fio read lands in the owner page cache.
+        The coordinator connects one controller per image with a single I/O
+        queue and runs the reviewed read-only fio against each namespace.
+        This route has no KV dataset, so no tide is prepared.
+        """
+        fio = job["fio"]
+        controllers = fio.get("controllers", 1)
+        self.stop_tide()
+        self.shared_tide = None
+        if self.active_tide is not None or self.active_backend is not None:
+            raise SafetyError("fio owner is not quiescent")
+        timeout = min(600, int(self.remaining()))
+        if timeout < 15:
+            raise DeadlineError("insufficient time for fio floor")
+        binary = shutil.which("fio")
+        if binary is None:
+            raise RuntimeError("fio binary unavailable")
+        field = live_data_address_field(self.config, transport="rdma")
+        host = self.config["fleet"]["nodes"][0]
+        script = Path(self.config["repository_root"]) / "experiments/nvmeof/campaign_targets.py"
+        host_state = directory / "nvme-floor-host"
+        exported = None
+        try:
+            exported = self.request(0, {"action": "nvmeof_floor_export", "case_id": job["case_id"],
+                                        "job": job, "quiescent": True, "timeout": timeout,
+                                        "address": host[field]}, case=job["case_id"], timeout=timeout)
+            if "fio_failed" in exported:
+                message = exported["fio_failed"]
+                if not isinstance(message, str) or len(message) > 4096:
+                    raise SafetyError("invalid fio floor export receipt")
+                raise FioFailure(message)
+            for entry in exported.get("targets", {}).get("exports", []):
+                policy = entry.get("target_receipt", {})
+                if (policy.get("target_cache_verified") is not True
+                        or policy.get("target_cache") != "buffered_file_page_cache"
+                        or policy.get("buffered_io") != 1):
+                    raise SafetyError("kernel target buffered_io readback is unavailable")
+            ready_path = directory / "nvme-floor-ready.json"
+            dump(ready_path, {"exports": exported["exports"]})
+            targets_path = directory / "nvme-floor-targets.json"
+            dump(targets_path, exported["targets"])
+            mirror = directory / "nvme-floor-mirrors"
+            mirror.mkdir(mode=0o700)
+            for entry in exported["manifests"]:
+                name = entry["name"]
+                if not re.fullmatch(r"export-[0-9]+", name):
+                    raise SafetyError("invalid fio floor manifest name")
+                raw = base64.b64decode(entry["base64"], validate=True)
+                if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                    raise SafetyError("fio floor manifest differs from owner bytes")
+                destination = mirror / name / "manifest.json"
+                destination.parent.mkdir(mode=0o700)
+                destination.write_bytes(raw)
+
+            def run_connect():
+                return json.loads(command([sys.executable, "-B", str(script), "host-connect",
+                                           "--ready", str(ready_path),
+                                           "--export-root", str(mirror),
+                                           "--state", str(host_state),
+                                           "--targets", str(targets_path),
+                                           "--nr-io-queues", "1", "--queue-size", "64"],
+                                          timeout=min(180, max(1, self.remaining()))))
+
+            connect = record_phase_span(spans, "target_setup", run_connect)
+            if connect.get("phase") != "connected" or connect.get("transport") != "rdma":
+                raise InfrastructureError("fio floor namespace connection incomplete")
+            bindings = connect.get("bindings")
+            if not isinstance(bindings, list) or len(bindings) != controllers:
+                raise SafetyError("fio floor controller count differs from the job")
+
+            def run_point(binding):
+                target = binding.get("namespace_path")
+                if (binding.get("transport") != "rdma" or binding.get("target", "kernel") != "kernel"
+                        or not isinstance(target, str) or not target.startswith("/dev/")):
+                    raise SafetyError("fio floor namespace binding differs from admission")
+                ident = binding.get("export_uuid")
+                if not isinstance(ident, list) or len(ident) != 16:
+                    raise SafetyError("invalid fio floor export identity")
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    identity = os.fstat(fd)
+                    argv = fio_read_command(binary, target, fio, exported["image_bytes"])
+                    raw, flags = run_readonly_fio(argv, identity.st_dev, identity.st_ino,
+                                                  min(60, self.remaining()))
+                    device = f"{os.major(identity.st_rdev)}:{os.minor(identity.st_rdev)}"
+                finally:
+                    os.close(fd)
+                return {"raw": raw, "argv": argv, "device": device,
+                        "namespace_uuid": str(uuid.UUID(bytes=bytes(ident))),
+                        "size": exported["image_bytes"], "flags": flags}
+
+            if controllers == 1:
+                return [run_point(bindings[0])]
+            with ThreadPoolExecutor(max_workers=controllers) as pool:
+                return list(pool.map(run_point, bindings))
+        finally:
+            self.teardown_fio_floor(job, exported, script, host_state, directory)
+
+    def teardown_fio_floor(self, job, exported, script, host_state, directory):
+        """Disconnect the floor controllers and remove the owner export.
+
+        A missing host state proves the coordinator never connected, so the
+        owner tears its targets down under the never-connected attestation.
+        """
+        if exported is None:
+            return
+        proof = None
+        if host_state.is_dir():
+            try:
+                proof = json.loads(command([sys.executable, "-B", str(script), "host-disconnect",
+                                            "--state", str(host_state), "--readers-drained"],
+                                           timeout=min(120, max(1, self.remaining()))))
+            except Exception as exc:
+                raise InfrastructureError("fio floor disconnect unconfirmed: " + repr(exc)) from exc
+            if proof.get("phase") != "disconnected":
+                raise InfrastructureError("fio floor disconnect phase unconfirmed")
+        timeout = min(600, int(self.remaining()))
+        if timeout < 15:
+            raise DeadlineError("insufficient time for fio floor cleanup")
+        try:
+            cleaned = self.request(0, {"action": "nvmeof_floor_cleanup", "case_id": job["case_id"],
+                                       "proof": proof, "quiescent": True, "timeout": timeout},
+                                   case=job["case_id"], timeout=timeout)
+        except Exception as exc:
+            raise InfrastructureError("fio floor owner cleanup unconfirmed: " + repr(exc)) from exc
+        if cleaned.get("cleaned") is not True:
+            raise SafetyError("invalid fio floor cleanup receipt")
 
 
     def run_floor_case(self, job):
@@ -5830,6 +6184,7 @@ class Controller:
         tracer_stopped = False
         tracer_clean = True
         owner_ftrace_active = False
+        owner_sampler_active = False
         thread_cpu_active = False
         cgroup_memory_active = False
         replay_platform = (platform_module(self.config) if self.local_mode is None
@@ -6152,6 +6507,17 @@ class Controller:
                     receipt["thread_cpu_start"] = self.all_hosts(
                         {"action": "thread_cpu_start", "case_id": job["case_id"]},
                         case=job["case_id"], owner_count=0 if job["backend"] == "native" else owner_count, timeout=60)
+                if job.get("owner_sampler") is True and self.local_mode is None:
+                    owner_sampler_active = True
+                    try:
+                        import owner_ftrace
+                        receipt["owner_sampler_start"] = self.owner_sampler(
+                            "start", job, owner_count,
+                            min(owner_ftrace.CPU_MAX_SAMPLES, int(client_deadline) + 60))
+                    except Exception as exc:
+                        owner_sampler_active = False
+                        receipt["owner_sampler_start"] = {"available": False,
+                                                          "reason": repr(exc)[:300]}
                 if replay_platform:
                     limit = process_before.get("cgroup", {}).get("memory.max", "").strip()
                     if limit != str(memory_budget["cap_bytes"]):
@@ -6227,6 +6593,20 @@ class Controller:
                                     if uploaded and all(row.get("complete") is True for row in traces) else None)
                             except Exception as exc:
                                 receipt["nvmeof_trace_evidence"] = {"available": False, "reason": repr(exc)}
+                        if owner_sampler_active:
+                            owner_sampler_active = False
+                            try:
+                                rows = self.owner_sampler("stop", job, owner_count)
+                                nodes = {}
+                                for row in rows:
+                                    name = "owner-sampler-node-%d.json" % row.get("index", 0)
+                                    dump(directory / name, row)
+                                    samples = row.get("samples")
+                                    nodes[name] = {"sha256": digest(directory / name),
+                                                   "rows": len(samples) if isinstance(samples, list) else 0}
+                                receipt["owner_sampler"] = {"nodes": nodes}
+                            except Exception as exc:
+                                receipt["owner_sampler"] = {"available": False, "reason": repr(exc)[:300]}
                         resources = resource_accounting.interval(
                             [host["resource_accounting"] for host in before],
                             [host["resource_accounting"] for host in ended])
@@ -6759,6 +7139,23 @@ class Controller:
         if failure is not None and not isinstance(failure, (RuntimeError, ValueError)):
             raise InfrastructureError("unexpected infrastructure/API failure: " + repr(failure)) from failure
         return receipt
+
+    def owner_sampler(self, action, job, owner_count, duration_seconds=None):
+        """Start or stop the E8 owner sampler on every active owner.
+
+        Telemetry never fails a case: an unreachable owner is an error row.
+        """
+        def capture(index):
+            request = {"action": "owner_sampler_" + action, "case_id": job["case_id"]}
+            if action == "start":
+                request["duration_seconds"] = duration_seconds
+            try:
+                return {"index": index, **self.request(index, request, case=job["case_id"], timeout=90)}
+            except Exception as exc:
+                return {"index": index, "available": False, "reason": repr(exc)[:300]}
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            return list(pool.map(capture, range(owner_count)))
+
 
     def snapshot_case_telemetry(self, job, phase):
         """Record every host's device and pressure state around one case.

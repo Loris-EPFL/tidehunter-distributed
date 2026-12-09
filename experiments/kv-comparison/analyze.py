@@ -122,7 +122,8 @@ def _validate_focused_artifact(name, data, job, receipt):
         "ssd_floor_result": _FIO_FIELDS + " state age_seconds lat_log",
         "ssd_write_floor_result": "schema_version case_id mode block_bytes region_bytes location preheat requested_depth actual_direct device_identity elapsed_seconds total_operations logged_operations dropped_operations sampling summary_population write sync total raw lat_log",
     }
-    if name in ("fio_result", "ssd_floor_result"):
+    if name in ("fio_result", "ssd_floor_result") and not (
+            name == "fio_result" and data.get("schema_version") == 2):
         # Newer optional evidence arrived after the first campaigns: archived
         # artifacts keep analyzing, and any artifact that carries a field is
         # validated strictly below.
@@ -144,9 +145,12 @@ def _validate_focused_artifact(name, data, job, receipt):
             schemas[name] = schemas[name].replace(" preheat", "") + " host_index warmup_operations"
         elif "host" in spec:
             schemas[name] += " host_index"
+    if name == "fio_result" and data.get("schema_version") == 2:
+        # The multi-controller fio floor (E2a) wraps admitted single points.
+        schemas[name] = "schema_version case_id location controllers queue_depth block_bytes points"
     _focused_object(data, schemas[name])
     if (type(data["schema_version"]) is not int
-            or data["schema_version"] not in ((1, 2) if name == "media_evidence" else (1,))
+            or data["schema_version"] not in ((1, 2) if name in ("media_evidence", "fio_result") else (1,))
             or data["case_id"] != job.get("case_id")):
         raise ValueError("focused artifact schema or case identity mismatch")
     if name == "ssd_write_floor_result":
@@ -207,10 +211,22 @@ def _validate_focused_artifact(name, data, job, receipt):
         for run, size in zip(data["runs"], net["sizes"]):
             if not isinstance(run, dict):
                 raise ValueError("invalid network run")
-            _focused_object({key: value for key, value in run.items() if key != "attempts"},
-                            "size_bytes iterations status argv_client argv_server latency_semantics latency_us setsockopt raw_client_output raw_server_output raw_sha256 error")
+            run_fields = ("size_bytes iterations status argv_client argv_server latency_semantics latency_us "
+                          "setsockopt raw_client_output raw_server_output raw_sha256 error")
+            if net.get("tool", "").endswith("_bw"):
+                run_fields += " qps bandwidth"
+            _focused_object({key: value for key, value in run.items() if key != "attempts"}, run_fields)
             if "attempts" in run and (type(run["attempts"]) is not int or not 1 <= run["attempts"] <= 3):
                 raise ValueError("invalid network attempt count")
+            if net.get("tool", "").endswith("_bw"):
+                if type(run["qps"]) is not int or not 1 <= run["qps"] <= 16:
+                    raise ValueError("invalid network floor queue count")
+                _focused_object(run["bandwidth"], "peak_mbps average_mbps msgrate_mps iterations_observed")
+                for key in ("peak_mbps", "average_mbps", "msgrate_mps"):
+                    _focused_number(run["bandwidth"][key])
+                observed = run["bandwidth"]["iterations_observed"]
+                if type(observed) is not int or observed < 1:
+                    raise ValueError("invalid network floor observed iteration count")
             if run["size_bytes"] != size or run["iterations"] != net.get("iterations") or run["status"] not in ("completed", "failed"):
                 raise ValueError("network run dimensions or status mismatch")
             if run["latency_semantics"] not in ("half_round_trip", "round_trip"):
@@ -311,6 +327,55 @@ def _validate_focused_artifact(name, data, job, receipt):
                 raise ValueError("media qualification lacks gate, counter or approved history proof")
         elif not data["reason_codes"]:
             raise ValueError("unqualified media evidence needs a reason")
+    elif name == "fio_result" and data.get("schema_version", 1) == 2:
+        fio = job.get("fio", {})
+        if (data["location"] != fio.get("location") or data["block_bytes"] != fio.get("block_bytes")
+                or data["queue_depth"] != fio.get("queue_depth")):
+            raise ValueError("fio dimensions differ from job")
+        controllers = data["controllers"]
+        points = data["points"]
+        if (type(controllers) is not int or not 2 <= controllers <= 4
+                or not isinstance(points, list) or len(points) != controllers):
+            raise ValueError("invalid fio floor controller count")
+        point_fields = sorted(set(_FIO_FIELDS.split())
+                              - {"schema_version", "case_id", "location", "block_bytes", "requested_depth"}
+                              | {"controller_index"})
+        for index, point in enumerate(points):
+            _focused_object(point, " ".join(point_fields))
+            if type(point["controller_index"]) is not int or point["controller_index"] != index:
+                raise ValueError("fio point identity mismatch")
+            for key in ("effective_depth", "read_ios", "read_bytes", "errors", "region_bytes", "write_ios"):
+                _focused_uint(point[key], nullable=key == "effective_depth")
+            _focused_number(point["elapsed_seconds"])
+            for key in ("actual_direct", "read_only", "opened_read_only", "quiescent"):
+                _focused_bool(point[key])
+            for key in ("device_identity", "namespace_uuid", "raw_fio_path"):
+                _focused_text(point[key])
+            if point["write_ios"] != 0 or point["errors"] != 0:
+                raise ValueError("fio point reported writes or errors")
+            if not re.fullmatch(r"[0-9a-f]{64}", point["fio_sha256"] if isinstance(point["fio_sha256"], str) else ""):
+                raise ValueError("fio point output hash missing")
+            if type(point["target_buffered_io"]) is not int or point["target_buffered_io"] not in (0, 1):
+                raise ValueError("invalid fio point target buffered_io")
+            latency = point["latency_ns"]
+            if (not isinstance(latency, dict)
+                    or not {"p50", "p99", "p999"} <= set(latency) <= {"p50", "p90", "p99", "p999", "mean"}):
+                raise ValueError("invalid fio latency fields")
+            for value in latency.values():
+                _focused_number(value)
+            ordered = [latency[key] for key in ("p50", "p90", "p99", "p999") if key in latency]
+            if ordered != sorted(ordered):
+                raise ValueError("fio latency quantiles out of order")
+            buckets = point["latency_buckets"]
+            if not isinstance(buckets, list) or len(buckets) > 32:
+                raise ValueError("invalid fio latency buckets")
+            previous = -1
+            for row in buckets:
+                if (not isinstance(row, list) or len(row) not in (2, 3)
+                        or any(type(value) is not int or value < 0 for value in row)
+                        or row[1] < row[0] or row[0] < previous):
+                    raise ValueError("invalid fio latency bucket interval")
+                previous = row[1]
     elif name == "fio_result":
         fio = job.get("fio", {})
         if (data["location"] != fio.get("location") or data["block_bytes"] != fio.get("block_bytes")
@@ -445,19 +510,21 @@ def _verify_fio_command(root, receipt):
         argv = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("fio command unavailable") from exc
-    if not isinstance(argv, list) or any(not isinstance(arg, str) or not arg for arg in argv):
-        raise ValueError("invalid fio command argv")
-    for option in ("--readonly", "--direct=1", "--rw=randread", "--output-format=json", "--numjobs=1"):
-        if argv.count(option) != 1:
-            raise ValueError("fio command lacks required exact option")
-    if len([arg for arg in argv if arg.startswith("--name=") and len(arg) > len("--name=")]) != 1:
-        raise ValueError("fio command requires one named job")
-    if any(arg.startswith("--readonly=") for arg in argv):
-        raise ValueError("conflicting fio readonly option")
-    for prefix, expected in (("--direct", "--direct=1"), ("--rw", "--rw=randread"),
-                             ("--output-format", "--output-format=json"), ("--numjobs", "--numjobs=1")):
-        if any(arg.startswith(prefix + "=") and arg != expected or arg == prefix for arg in argv):
-            raise ValueError("conflicting fio command option")
+    commands = argv if argv and isinstance(argv[0], list) else [argv]
+    for command in commands:
+        if not isinstance(command, list) or any(not isinstance(arg, str) or not arg for arg in command):
+            raise ValueError("invalid fio command argv")
+        for option in ("--readonly", "--direct=1", "--rw=randread", "--output-format=json", "--numjobs=1"):
+            if command.count(option) != 1:
+                raise ValueError("fio command lacks required exact option")
+        if len([arg for arg in command if arg.startswith("--name=") and len(arg) > len("--name=")]) != 1:
+            raise ValueError("fio command requires one named job")
+        if any(arg.startswith("--readonly=") for arg in command):
+            raise ValueError("conflicting fio readonly option")
+        for prefix, expected in (("--direct", "--direct=1"), ("--rw", "--rw=randread"),
+                                 ("--output-format", "--output-format=json"), ("--numjobs", "--numjobs=1")):
+            if any(arg.startswith(prefix + "=") and arg != expected or arg == prefix for arg in command):
+                raise ValueError("conflicting fio command option")
 
 
 def _verify_fio_raw(raw, data):
@@ -521,41 +588,49 @@ def _verify_fio_raw(raw, data):
 def _focused_qualification(name, data, root, receipt):
     reasons = []
     if name in ("fio_result", "ssd_floor_result"):
-        path = data["raw_fio_path"]
-        if Path(path).is_absolute() or any(part in ("", ".", "..") for part in path.split("/")):
-            raise ValueError("invalid raw fio path")
-        candidate = (root / path).resolve()
-        if root not in candidate.parents:
-            raise ValueError("raw fio path escapes case directory")
-        try:
-            raw = candidate.read_bytes()
-        except OSError as exc:
-            raise ValueError("raw fio output unavailable") from exc
-        if hashlib.sha256(raw).hexdigest() != data["fio_sha256"]:
-            raise ValueError("raw fio output hash mismatch")
+        if name == "fio_result" and data.get("schema_version", 1) == 2:
+            points = [{**point, "location": data["location"], "block_bytes": data["block_bytes"],
+                       "requested_depth": data["queue_depth"]} for point in data["points"]]
+        else:
+            points = [data]
+        depth_reasons = []
         _verify_fio_command(root, receipt)
-        raw_complete, depth_confirmed = _verify_fio_raw(raw, data)
-        if not raw_complete:
-            reasons.append("raw_fio_fields_unavailable")
-        if data["read_bytes"] != data["read_ios"] * data["block_bytes"]:
-            raise ValueError("fio read bytes disagree with completed blocks")
-        if not data["elapsed_seconds"] or not data["read_ios"] or not data["read_bytes"]:
-            reasons.append("read_exposure_unavailable")
-        depth_reasons = [] if depth_confirmed else ["effective_depth_unobserved"]
-        if name == "fio_result" and data["location"] == "local_file" and data["region_bytes"] < 1024**3:
-            reasons.append("region_too_small")
-        if data["location"] == "nvmeof_namespace" and data["target_buffered_io"] != 1:
-            reasons.append("target_not_buffered")
-        if not data["actual_direct"]:
-            reasons.append("direct_io_unproven")
-        if not data["read_only"]:
-            reasons.append("read_only_unproven")
-        if not data["opened_read_only"]:
-            reasons.append("read_only_open_unproven")
-        if not data["quiescent"]:
-            reasons.append("quiescence_unproven")
-        if data["errors"]:
-            reasons.append("fio_errors")
+        for point in points:
+            path = point["raw_fio_path"]
+            if Path(path).is_absolute() or any(part in ("", ".", "..") for part in path.split("/")):
+                raise ValueError("invalid raw fio path")
+            candidate = (root / path).resolve()
+            if root not in candidate.parents:
+                raise ValueError("raw fio path escapes case directory")
+            try:
+                raw = candidate.read_bytes()
+            except OSError as exc:
+                raise ValueError("raw fio output unavailable") from exc
+            if hashlib.sha256(raw).hexdigest() != point["fio_sha256"]:
+                raise ValueError("raw fio output hash mismatch")
+            raw_complete, depth_confirmed = _verify_fio_raw(raw, point)
+            if not raw_complete:
+                reasons.append("raw_fio_fields_unavailable")
+            if point["read_bytes"] != point["read_ios"] * point["block_bytes"]:
+                raise ValueError("fio read bytes disagree with completed blocks")
+            if not point["elapsed_seconds"] or not point["read_ios"] or not point["read_bytes"]:
+                reasons.append("read_exposure_unavailable")
+            if not depth_confirmed:
+                depth_reasons.append("effective_depth_unobserved")
+            if name == "fio_result" and point["location"] == "local_file" and point["region_bytes"] < 1024**3:
+                reasons.append("region_too_small")
+            if point["location"] == "nvmeof_namespace" and point["target_buffered_io"] != 1:
+                reasons.append("target_not_buffered")
+            if not point["actual_direct"]:
+                reasons.append("direct_io_unproven")
+            if not point["read_only"]:
+                reasons.append("read_only_unproven")
+            if not point["opened_read_only"]:
+                reasons.append("read_only_open_unproven")
+            if not point["quiescent"]:
+                reasons.append("quiescence_unproven")
+            if point["errors"]:
+                reasons.append("fio_errors")
     elif name == "interference_result":
         windows = [(data[s]["first_dispatch_ns"], data[s]["last_completion_ns"]) for s in ("read", "put")]
         if any(start is None for start, _ in windows):
@@ -806,7 +881,8 @@ def admit_focused_artifacts(directory, job, receipt, *, completed):
             data = json.loads(raw)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("unreadable focused artifact") from exc
-        if name in ("fio_result", "ssd_floor_result"):
+        if name in ("fio_result", "ssd_floor_result") and not (
+                name == "fio_result" and isinstance(data, dict) and data.get("schema_version") == 2):
             # Artifacts recorded before the histogram existed keep their schema;
             # an absent histogram is "not recorded", never a fabricated bucket.
             data = {"latency_buckets": [], **data}
