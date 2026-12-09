@@ -20,6 +20,16 @@ class W4SelectionTests(unittest.TestCase):
         self.assertEqual(rehearsal, w4_campaign.matrix(w4_campaign.REHEARSAL_SELECTION))
         self.assertEqual(cloud_campaign.selection_owner_hosts("campaign_b_w4_k"), 5)
 
+    def test_no_cell_requests_a_cold_trace(self):
+        # The admitted base image predates the trace boot argument, so the
+        # launcher refuses any cold-trace job before the lease.
+        import cloud_controller
+        for selection in (w4_campaign.SELECTION, w4_campaign.REHEARSAL_SELECTION):
+            for job in w4_campaign.matrix(selection):
+                if "backend" in job:
+                    with self.subTest(case=job["case_id"]):
+                        self.assertFalse(cloud_controller.requests_cold_trace(job))
+
     def test_every_cell_carries_the_e4_dispatch_and_its_arm(self):
         for job in w4_campaign.matrix(w4_campaign.SELECTION):
             with self.subTest(case=job["case_id"]):

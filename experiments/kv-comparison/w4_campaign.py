@@ -115,9 +115,13 @@ def _w4k_jobs():
     jobs = []
     read = "live_read"
     # K2: the get_many fabric path, first because it is the error-prone kind.
+    # No per-call read profile: a live job with diagnostics requests a cold
+    # trace, which the admitted base image (recipe before the trace boot
+    # argument) cannot run. The interval read-profile counters and the
+    # owner-request histogram carry the stage decomposition.
     many_shape = {"case_kind": read, "mix": cloud_campaign.mix(get_many=100),
                   "value_size": 4096, "keys": 262_144, "batch_size": 64,
-                  "concurrency": 8, "diagnostics": {"read_profile_limit": 4096}}
+                  "concurrency": 8}
     _cell(jobs, source, SELECTION, GROUP, "many64-4k-base", "P", "get_many",
           60, **many_shape)
     _cell(jobs, source, SELECTION, GROUP, "many64-4k-lanes8", "P", "get_many",
@@ -126,12 +130,10 @@ def _w4k_jobs():
           60, live_io_queues=4, **many_shape)
     _cell(jobs, source, SELECTION, GROUP, "many8-1k", "P", "get_many", 60,
           case_kind=read, mix=cloud_campaign.mix(get_many=100),
-          value_size=1024, keys=1_048_576, batch_size=8, concurrency=8,
-          diagnostics={"read_profile_limit": 4096})
+          value_size=1024, keys=1_048_576, batch_size=8, concurrency=8)
     _cell(jobs, source, SELECTION, GROUP, "mixed-scalar-many", "P", "mixed",
           60, case_kind=read, mix=cloud_campaign.mix(read=50, get_many=50),
-          value_size=1024, keys=1_048_576, batch_size=64, concurrency=8,
-          diagnostics={"read_profile_limit": 4096})
+          value_size=1024, keys=1_048_576, batch_size=64, concurrency=8)
     # K1: the write scaling and the publication arms.
     for arm, label in (("D", "put64-c8-d"), ("P", "put64-c8-p")):
         _cell(jobs, source, SELECTION, GROUP, label, arm, "put", 60,
