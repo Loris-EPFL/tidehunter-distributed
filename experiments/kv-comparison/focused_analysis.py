@@ -1439,8 +1439,22 @@ def generate(export, report, output, baseline_root=None):
         row['case_ids'] += baseline.get('case_ids', [])
         tables['interference'].append(row)
     for c in by_kind['fio_floor']:
-        e = c.get('focused_evidence', {}).get('fio_result', {}) if c.get('status') == 'completed' else {}; j = c['job'].get('fio', {}); v, reasons = verdict(c); elapsed = e.get('elapsed_seconds')
-        tables['fio_floor'].append({**base(c), 'location': j.get('location'), 'block_bytes': j.get('block_bytes'), 'requested_depth': j.get('queue_depth'), 'effective_depth': e.get('effective_depth'), 'iops': ratio(e.get('read_ios'), elapsed), 'bandwidth_bytes_per_second': ratio(e.get('read_bytes'), elapsed), 'p50_us': latency(e, 'latency', 'p50'), 'p99_us': latency(e, 'latency', 'p99'), 'p999_us': latency(e, 'latency', 'p999'), 'region_bytes': e.get('region_bytes'), 'target_buffered_io': e.get('target_buffered_io'), 'verdict': v, 'reason_codes': reasons})
+        e = c.get('focused_evidence', {}).get('fio_result', {}) if c.get('status') == 'completed' else {}; j = c['job'].get('fio', {}); v, reasons = verdict(c)
+        # The multi-controller fio floor (E2a) carries one admitted point per
+        # controller; each point becomes its own report row.
+        points = e.get('points') if isinstance(e, dict) and e.get('schema_version') == 2 else None
+        for point in (points if points else [e]):
+            elapsed = point.get('elapsed_seconds')
+            row = {**base(c), 'location': j.get('location'), 'block_bytes': j.get('block_bytes'),
+                   'requested_depth': j.get('queue_depth'), 'effective_depth': point.get('effective_depth'),
+                   'iops': ratio(point.get('read_ios'), elapsed),
+                   'bandwidth_bytes_per_second': ratio(point.get('read_bytes'), elapsed),
+                   'p50_us': latency(point, 'latency', 'p50'), 'p99_us': latency(point, 'latency', 'p99'),
+                   'p999_us': latency(point, 'latency', 'p999'), 'region_bytes': point.get('region_bytes'),
+                   'target_buffered_io': point.get('target_buffered_io'), 'verdict': v, 'reason_codes': reasons}
+            if points:
+                row['controller_index'] = point.get('controller_index')
+            tables['fio_floor'].append(row)
     for c in by_kind['net_floor']:
         job = c['job']['net']
         evidence = c.get('focused_evidence', {}).get('net_floor_result', {}) if c.get('status') == 'completed' else {}
@@ -1456,6 +1470,11 @@ def generate(export, report, output, baseline_root=None):
                    'endpoint': job['endpoint'], 'size_bytes': size, 'latency_semantics': semantics,
                    **{key + '_us': values.get(key) for key in ('min', 'p50', 'avg', 'p99', 'p999', 'max')},
                    'verdict': v, 'reason_codes': [] if completed else ['artifact_missing']}
+            if run.get('qps') is not None:
+                bandwidth = run.get('bandwidth') or {}
+                row.update(qps=run['qps'], bw_peak_mbps=bandwidth.get('peak_mbps'),
+                           bw_average_mbps=bandwidth.get('average_mbps'),
+                           bw_msgrate_mps=bandwidth.get('msgrate_mps'))
             row['round_trip_p50_us'] = (row['p50_us'] * (2 if semantics == 'half_round_trip' else 1)
                                         if row['p50_us'] is not None and semantics in ('half_round_trip', 'round_trip') else None)
             tables['net_floor'].append(row)
