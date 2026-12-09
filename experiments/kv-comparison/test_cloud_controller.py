@@ -283,6 +283,40 @@ class OwnerCountTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "floor body reached"):
                     controller.guest_operation(config, request, clients_fixture(config))
 
+    def test_host_setup_records_host_state_and_validates_its_request(self):
+        config = config_fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            config["fleet"]["data_root"] = tmp
+            request = {"index": -1, "action": "host_setup", "apply": False,
+                       "dirty_bytes": 2147483648, "dirty_background_bytes": 536870912,
+                       "page_cache_bytes": None}
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *args, **kwargs: Path(path)):
+                record = controller.guest_operation(config, request, clients_fixture(config))
+                setup = json.loads((Path(tmp) / "host-setup.json").read_text())
+                self.assertEqual(setup, record)
+                self.assertFalse(setup["apply"])
+                self.assertIsNone(setup["page_cache_bytes"])
+                # Record-only mode changes nothing and records no post-state.
+                self.assertNotIn("vm_after", setup)
+                self.assertNotIn("meminfo_after", setup)
+                self.assertNotIn("hugepages_requested", setup)
+                self.assertGreater(setup["meminfo"]["MemTotal"], 0)
+                self.assertGreater(setup["cpus"], 0)
+                self.assertTrue(setup["kernel"])
+                self.assertTrue(setup["run_root_fstype"])
+                self.assertIn("dirty_bytes", setup["vm"])
+                for bad in ({**request, "case_id": "x"},
+                            {key: value for key, value in request.items() if key != "apply"}):
+                    with self.assertRaisesRegex(controller.SafetyError, "host_setup request keys"):
+                        controller.guest_operation(config, bad, clients_fixture(config))
+                for bad in ({**request, "apply": "yes"}, {**request, "dirty_bytes": 0},
+                            {**request, "dirty_background_bytes": -1},
+                            {**request, "page_cache_bytes": -5}):
+                    with self.assertRaisesRegex(controller.SafetyError, "host_setup values"):
+                        controller.guest_operation(config, bad, clients_fixture(config))
+
     def test_compact_snapshots_contact_only_two_hosts(self):
         config = config_fixture()
         config["fleet"]["nodes"] = config["fleet"]["nodes"][:1]
