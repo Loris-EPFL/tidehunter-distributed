@@ -158,7 +158,7 @@ def container_build(engine, output, image_name, timeout, deadline, with_valkey, 
 
 
 def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, build_container=None,
-            manual_allow_dirty=False, nvmet_fix_prefix=None):
+            manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None):
     engine = Path(engine).resolve(strict=True)
     if engine != ROOT:
         raise ValueError('preparer must execute from the selected engine checkout')
@@ -180,7 +180,10 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     if admission_options and not build_container:
         raise ValueError('F9 admission-options requires --build-container for guest-compatible glibc')
     import cloud_campaign
-    paper_client = spec.get('selection') in cloud_campaign.PAPER_SELECTIONS
+    # A seal builds one package for several windows from a non-paper build
+    # spec, so its driver states the paper client explicitly.
+    if paper_client is None:
+        paper_client = spec.get('selection') in cloud_campaign.PAPER_SELECTIONS
     build_args = {}
     if admission_options:
         build_args['admission_options'] = True

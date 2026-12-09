@@ -14,6 +14,7 @@ fi
 engine=$1
 output=$2
 with_valkey=${3:-0}
+paper_client=${4:-0}
 export HOME="$output/container-home"
 export CARGO_HOME="$HOME/cargo" RUSTUP_HOME="$HOME/rustup"
 export PATH="$CARGO_HOME/bin:$PATH"
@@ -22,6 +23,9 @@ export TIDEHUNTER_LIBFABRIC_PREFIX="$output/fabric"
 mkdir -p "$HOME"
 bash "$engine/.github/scripts/setup.sh" fabric
 args=()
+if [[ $paper_client == 1 ]]; then
+    args+=(--paper-client)
+fi
 if [[ $with_valkey == 1 ]]; then
     source_args=()
     if [[ -n ${SEAL_VALKEY_SOURCE:-} ]]; then
