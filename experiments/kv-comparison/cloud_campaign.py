@@ -2874,6 +2874,11 @@ def _campaign_b_source():
     source["owner_count"] = 5
     # Write-engine planning metadata is not a campaign-B bound.
     source.pop("measurement_sizing", None)
+    # Guests resolve owner topology only for M3 selections (case_owner_job);
+    # campaign B is not one, so a "separate" topology would prepare owners on
+    # 9400 + index while every guest check expects the default 9400 endpoint.
+    # Five owners on the first five nodes is the default one-owner-per-host path.
+    source.pop("owner_topology", None)
     return source
 
 
