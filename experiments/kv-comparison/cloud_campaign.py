@@ -2877,10 +2877,21 @@ def _campaign_b_source():
     return source
 
 
+# A duration-bound cell fails terminal admission when it reaches its operation
+# ceiling before its wall-clock bound (analyze.py). The redrain source carries a
+# 524,288-call ceiling, which a 20 s cell exceeds at 26,215 calls/s; the
+# 2026-11-30 RDMA campaign measured up to about 200,000 calls/s. The ceiling is
+# a bound, not a planned count: the runner streams its rows.
+CAMPAIGN_B_TIMED_CALLS_PER_SECOND = 500_000
+
+
 def _campaign_b_cell(result, source, selection, group, label, arm, repeat=0, **overrides):
     """One campaign-B cell; its arm binds the remote overrides into the job."""
     stated = {"arm": arm, "repeat": repeat, "profile": f"{group}-{label}-r{repeat}",
               "remote_config_overrides": copy.deepcopy(CAMPAIGN_B_ARM_P_OVERRIDES) if arm == "P" else {}}
+    if "measurement_seconds" in overrides:
+        stated["measurement_operations"] = (CAMPAIGN_B_TIMED_CALLS_PER_SECOND
+                                            * overrides["measurement_seconds"])
     stated.update(copy.deepcopy(overrides))
     return _clone_job(result, selection, source, group, case_label=label, **stated)
 
