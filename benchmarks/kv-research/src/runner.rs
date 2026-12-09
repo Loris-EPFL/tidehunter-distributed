@@ -1440,6 +1440,28 @@ pub(crate) const MEASUREMENT_COORDINATOR_COUNTERS: &[&str] = &[
     "read_profile_nvme_flight_count",
     "read_profile_nvme_flight_max_ns",
     "read_profile_nvme_flight_ns",
+    // The per-owner-request completion histogram (E2d): cumulative counts
+    // strictly below each bound in µs, plus the total over every bucket.
+    // Every completed owner read request is recorded, sampled or not, so the
+    // engine maintains them in every run like the aggregates above.
+    "read_profile_owner_request_le_1_us",
+    "read_profile_owner_request_le_2_us",
+    "read_profile_owner_request_le_4_us",
+    "read_profile_owner_request_le_8_us",
+    "read_profile_owner_request_le_16_us",
+    "read_profile_owner_request_le_32_us",
+    "read_profile_owner_request_le_64_us",
+    "read_profile_owner_request_le_128_us",
+    "read_profile_owner_request_le_256_us",
+    "read_profile_owner_request_le_512_us",
+    "read_profile_owner_request_le_1024_us",
+    "read_profile_owner_request_le_2048_us",
+    "read_profile_owner_request_le_4096_us",
+    "read_profile_owner_request_le_8192_us",
+    "read_profile_owner_request_le_16384_us",
+    "read_profile_owner_request_le_32768_us",
+    "read_profile_owner_request_le_65536_us",
+    "read_profile_owner_request_count",
     "read_profile_read_retries",
     "read_profile_read_timeouts",
     "read_profile_selected",

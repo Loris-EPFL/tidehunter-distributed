@@ -19,6 +19,9 @@ macro_rules! read_diagnostics {
             /// the lane, so no completion counter here is shared between lanes
             /// (see `FlightCounters`).
             flight: FlightShards,
+            /// Per-lane shards of the owner-request completion histogram
+            /// (`OwnerRequestShards`), indexed by the same lane slot.
+            owner_requests: OwnerRequestShards,
             $(pub(super) $name: AtomicU64,)+
         }
         impl ReadDiagnostics {
@@ -53,6 +56,20 @@ macro_rules! read_diagnostics {
                 set("read_profile_nvme_flight_ns", flight.flight_ns);
                 set("read_profile_nvme_flight_count", flight.flight_count);
                 set("read_profile_nvme_flight_max_ns", flight.flight_max_ns);
+                // The per-owner-request completion histogram: cumulative
+                // counts strictly below each bound, plus the total over every
+                // bucket. Every completed owner request is recorded, sampled
+                // or not.
+                let requests = self.owner_requests.totals();
+                let mut cumulative = 0u64;
+                for (name, count) in OWNER_REQUEST_LE_NAMES.into_iter().zip(requests.iter()) {
+                    cumulative += *count;
+                    set(name, cumulative);
+                }
+                set(
+                    "read_profile_owner_request_count",
+                    cumulative.saturating_add(requests[OWNER_REQUEST_BUCKETS - 1]),
+                );
                 $(set(concat!("read_profile_", stringify!($name)),
                     self.$name.load(Ordering::Relaxed));)+
             }
@@ -63,6 +80,7 @@ macro_rules! read_diagnostics {
             pub(super) fn with_lanes(lanes: usize) -> Self {
                 Self {
                     flight: FlightShards::new(lanes),
+                    owner_requests: OwnerRequestShards::new(lanes),
                     ..Self::default()
                 }
             }
@@ -135,6 +153,114 @@ read_diagnostics!(
     decode_inline_batches,
     decode_pool_queue_wait_ns,
 );
+
+/// Fixed log2 buckets of one completed owner read request.
+///
+/// Bucket 0 holds durations below 1 µs; bucket `k` (1..=16) holds
+/// [2^(k-1), 2^k) µs; bucket 17 holds 2^16 µs (65536 µs) and above. The
+/// export is cumulative: `le_X_us` sums the buckets strictly below X µs, and
+/// the overflow bucket shows only as `count` minus `le_65536_us`.
+const OWNER_REQUEST_BUCKETS: usize = 18;
+
+/// The cumulative export names, one per bound: `le_X_us` counts the
+/// completed owner requests whose duration was strictly below X µs. X
+/// doubles from 1 µs to 65536 µs.
+const OWNER_REQUEST_LE_NAMES: [&str; 17] = [
+    "read_profile_owner_request_le_1_us",
+    "read_profile_owner_request_le_2_us",
+    "read_profile_owner_request_le_4_us",
+    "read_profile_owner_request_le_8_us",
+    "read_profile_owner_request_le_16_us",
+    "read_profile_owner_request_le_32_us",
+    "read_profile_owner_request_le_64_us",
+    "read_profile_owner_request_le_128_us",
+    "read_profile_owner_request_le_256_us",
+    "read_profile_owner_request_le_512_us",
+    "read_profile_owner_request_le_1024_us",
+    "read_profile_owner_request_le_2048_us",
+    "read_profile_owner_request_le_4096_us",
+    "read_profile_owner_request_le_8192_us",
+    "read_profile_owner_request_le_16384_us",
+    "read_profile_owner_request_le_32768_us",
+    "read_profile_owner_request_le_65536_us",
+];
+
+/// The bucket one completion duration falls into.
+fn owner_request_bucket(elapsed_ns: u64) -> usize {
+    let us = elapsed_ns / 1_000;
+    if us == 0 {
+        return 0;
+    }
+    // 63 - leading_zeros is floor(log2(us)) for us >= 1; +1 maps the
+    // magnitude to the bucket whose lower bound is 2^magnitude µs, and the
+    // clamp keeps the overflow bucket (2^16 µs and above) at index 17.
+    let magnitude = (63 - us.leading_zeros()) as usize;
+    (magnitude + 1).min(OWNER_REQUEST_BUCKETS - 1)
+}
+
+/// One owner-request histogram shard, padded so two lanes never write the
+/// same cache line: 18 buckets span three lines, so the shard takes four.
+#[derive(Default)]
+#[repr(align(256))]
+struct OwnerRequestShard([AtomicU64; OWNER_REQUEST_BUCKETS]);
+
+impl OwnerRequestShard {
+    fn record(&self, elapsed_ns: u64) {
+        // Relaxed: statistics, not a handoff.
+        self.0[owner_request_bucket(elapsed_ns)].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The owner-request completion histogram, one shard per lane slot, fixed at
+/// open, as in [`FlightShards`].
+struct OwnerRequestShards {
+    shards: Box<[OwnerRequestShard]>,
+}
+
+impl Default for OwnerRequestShards {
+    /// One shard for a set that no configuration has sized yet (tests, a
+    /// diagnostics value built before open).
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl OwnerRequestShards {
+    fn new(lanes: usize) -> Self {
+        Self {
+            shards: (0..lanes.max(1))
+                .map(|_| OwnerRequestShard::default())
+                .collect(),
+        }
+    }
+    fn get(&self, slot: usize) -> &OwnerRequestShard {
+        // Bounded by construction: the modulo keeps a slot index inside the
+        // fixed shard array (an owner's set is indexed by its own lane index).
+        &self.shards[slot % self.shards.len()]
+    }
+    /// Sequential relaxed loads: independent statistics, not a globally
+    /// atomic cut.
+    fn totals(&self) -> [u64; OWNER_REQUEST_BUCKETS] {
+        let mut totals = [0u64; OWNER_REQUEST_BUCKETS];
+        for shard in &self.shards {
+            for (index, bucket) in shard.0.iter().enumerate() {
+                totals[index] += bucket.load(Ordering::Relaxed);
+            }
+        }
+        totals
+    }
+}
+
+impl ReadDiagnostics {
+    /// One completed owner read request on `slot` (an owner lane): its
+    /// admission-to-completion duration goes into the fixed log2 histogram.
+    /// Recorded for every completed request, sampled or not: the max-of-5
+    /// tail of a batched call needs the whole distribution.
+    pub(super) fn note_owner_request(&self, slot: usize, elapsed_ns: u64) {
+        self.owner_requests.get(slot).record(elapsed_ns);
+    }
+}
+
 /// The sampled completion counters of one owner lane.
 ///
 /// A lane worker completes its own lane's flights and an inline flight runs on
@@ -295,6 +421,12 @@ impl ReadDiagnostics {
         totals
             .inline_completed
             .saturating_add(totals.actor_completed)
+    }
+    /// Exported owner-request completion total, summed over the shards.
+    /// Test-only: production reads the names through `visit`.
+    #[cfg(test)]
+    pub(super) fn owner_request_count(&self) -> u64 {
+        self.owner_requests.totals().iter().sum()
     }
     pub(super) fn select(&self) -> bool {
         // Once exhausted (and by default), no RMW or timestamp is performed.

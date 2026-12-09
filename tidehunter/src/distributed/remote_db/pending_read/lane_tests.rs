@@ -563,6 +563,42 @@ fn coalesced_submissions_share_one_flight() {
     );
 }
 
+/// The lane worker's completion records the owner request exactly once: the
+/// histogram counts completed owner requests, not callers, so a coalesced
+/// second caller on the same flight adds nothing.
+#[test]
+fn a_lane_completion_records_the_owner_request_once() {
+    let case = Case::new(1);
+    let parked = case.reads.bench_park_live_lane(0);
+    let first = case
+        .reads
+        .submit_positions(0, &[case.positions[0]], None)
+        .unwrap();
+    let second = case
+        .reads
+        .submit_positions(0, &[case.positions[0]], None)
+        .unwrap();
+    assert_eq!(case.coalesced(), 1, "the second caller joined the flight");
+    assert_eq!(
+        case.reads.state.diagnostics.owner_request_count(),
+        0,
+        "a parked lane has not completed the request yet"
+    );
+    drop(parked);
+    first.finish_member().unwrap();
+    second.finish_member().unwrap();
+    assert_eq!(
+        case.reads.state.diagnostics.owner_request_count(),
+        1,
+        "the lane worker recorded the one owner request both callers shared"
+    );
+    assert_eq!(
+        case.reads.state.retained_requests(),
+        0,
+        "both callers released their credits"
+    );
+}
+
 /// A batch is submitted as the largest admitted waves the byte budget allows,
 /// and completed frames land in their caller slots, preserving order.
 #[test]

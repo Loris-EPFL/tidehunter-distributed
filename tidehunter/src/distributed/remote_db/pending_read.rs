@@ -595,7 +595,6 @@ impl ReadBatch {
                 *node,
                 wave_positions.as_slice(),
                 0,
-                false,
                 ReadContext {
                     trace: child.clone(),
                 },
@@ -1259,7 +1258,10 @@ struct Request {
     /// Deadline of this request's outstanding transport I/O; `None` while
     /// it is queued or parked for device credit. Mirrored in its flight.
     io_deadline: Option<Instant>,
-    submitted: Option<Instant>,
+    /// Admission time of this owner request. Every request carries it, so the
+    /// completion histogram times each completed request without a second
+    /// clock read at completion.
+    submitted: Instant,
     sampled: bool,
     trace: Option<ReadTraceChild>,
     flight: Arc<ReadFlight>,
@@ -1305,18 +1307,26 @@ impl Request {
     /// Publish one terminal result and return its flight slot for a batched
     /// retirement. The caller retires and wakes the whole batch once.
     fn publish_completion(self, result: ReadCompletion) -> usize {
+        let duration = elapsed(self.submitted);
+        let state = &self._credit.state;
+        // The histogram records every completed owner request, sampled or
+        // not: the max-of-5 tail of a batched call needs the whole
+        // distribution, not a bounded sample. One relaxed counter add.
+        state
+            .diagnostics
+            .note_owner_request(self.flight.node * state.read_lanes + self.lane, duration);
         if self.sampled {
-            let duration = self.submitted.map(elapsed);
-            let state = &self._credit.state;
             let failed = result.is_err();
             state.diagnostics.nvme_complete(
                 self.flight.node * state.read_lanes + self.lane,
-                duration,
+                Some(duration),
                 failed,
             );
-            state.owner_diagnostics[self.flight.node]
-                .1
-                .nvme_complete(self.lane, duration, failed);
+            state.owner_diagnostics[self.flight.node].1.nvme_complete(
+                self.lane,
+                Some(duration),
+                failed,
+            );
         }
         if let Some(trace) = &self.trace {
             trace.event(if result.is_err() {
@@ -2907,26 +2917,17 @@ impl ReadService {
         trace: Option<ReadTraceChild>,
         deadline: Instant,
     ) -> Result<ReadRequest, LocalDbError> {
-        self.submit_until(node, positions, 0, false, ReadContext { trace }, deadline)
+        self.submit_until(node, positions, 0, ReadContext { trace }, deadline)
     }
     fn submit_until(
         &self,
         node: usize,
         positions: &[VersionPosition],
         extra_bytes: usize,
-        profiled: bool,
         context: ReadContext,
         deadline: Instant,
     ) -> Result<ReadRequest, LocalDbError> {
-        self.submit_until_planned(
-            node,
-            positions,
-            extra_bytes,
-            profiled,
-            context,
-            None,
-            deadline,
-        )
+        self.submit_until_planned(node, positions, extra_bytes, context, None, deadline)
     }
     #[allow(
         clippy::expect_used,
@@ -2938,7 +2939,6 @@ impl ReadService {
         node: usize,
         positions: &[VersionPosition],
         extra_bytes: usize,
-        profiled: bool,
         context: ReadContext,
         planned: Option<PlannedMembers<'_>>,
         deadline: Instant,
@@ -3178,7 +3178,7 @@ impl ReadService {
                 positions: missing,
                 deadline,
                 io_deadline: None,
-                submitted: (profiled || sampled).then(Instant::now),
+                submitted: Instant::now(),
                 sampled,
                 trace: trace.clone(),
                 flight: flight.clone(),

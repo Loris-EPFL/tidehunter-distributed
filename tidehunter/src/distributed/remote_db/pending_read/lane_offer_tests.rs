@@ -45,7 +45,7 @@ fn request(state: &Arc<State>, lane: usize, slot: usize) -> Request {
         positions: vec![position(0, slot as u64)],
         deadline: Instant::now() + WAIT,
         io_deadline: None,
-        submitted: None,
+        submitted: Instant::now(),
         sampled: false,
         trace: None,
         _credit: Arc::clone(&flight._credit),
