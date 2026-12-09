@@ -78,7 +78,8 @@ class DeadlineBoundaryTests(unittest.TestCase):
             runtime.root = Path(tmp)
             runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
             with patch.object(controller, "platform_module", return_value=None):
-                self.assertEqual(runtime.run(), {"complete": False})
+                self.assertEqual(runtime.run(),
+                                 {"complete": False, "failed_cases": [], "skipped_case_ids": []})
             runtime.run_case.assert_not_called()
             runtime.export.assert_called_once_with(None)
             self.assertEqual(json.loads((runtime.root / "campaign-outcome.json").read_text()),
@@ -119,6 +120,89 @@ class DeadlineBoundaryTests(unittest.TestCase):
             manifest["run"] = {}
             self.assertIn("without an unsuccessful recorded sample",
                           controller.core_workload_failure(result, manifest, {}, False, False))
+
+
+class ContinuedWindowTests(unittest.TestCase):
+    """The continue/skip semantics a campaign-B window runs under."""
+
+    def _runtime(self, config, tmp, outcomes):
+        runtime = controller.Controller(config, clients_fixture(config), clock=lambda: 100)
+        runtime.work_end = 10**9
+        runtime.end = 10**9
+        runtime.bootstrap = Mock()
+        runtime.run_case = Mock(side_effect=outcomes)
+        runtime.stop_tide = Mock()
+        runtime.stop_backend = Mock()
+        runtime.start_backend = Mock()
+        runtime.export = Mock(return_value={"complete": False})
+        runtime.terminate = Mock(return_value={})
+        runtime.root = Path(tmp)
+        runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
+        return runtime
+
+    def _continued_config(self):
+        config = config_fixture()
+        config["spec"].update(continue_on_case_failure=True, max_failed_cases=3)
+        return config
+
+    def test_continued_window_lists_a_failed_case_and_keeps_running(self):
+        config = self._continued_config()
+        jobs = controller.controller_matrix(config["spec"])
+        outcomes = [{"status": "completed"} for _ in jobs]
+        outcomes[1] = ValueError("injected workload failure")
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._runtime(config, tmp, outcomes)
+            with patch.object(controller, "platform_module", return_value=None):
+                report = runtime.run()
+            self.assertEqual(runtime.run_case.call_count, len(jobs))
+            self.assertEqual(report["failed_cases"],
+                             [{"case_id": jobs[1]["case_id"],
+                               "error": "ValueError: injected workload failure"}])
+            self.assertEqual(report["skipped_case_ids"], [])
+            progress = json.loads((Path(tmp) / "progress.json").read_text())
+            self.assertEqual(progress["failed_cases"], report["failed_cases"])
+            self.assertEqual(progress["case_id"], jobs[-1]["case_id"])
+
+    def test_continued_window_aborts_above_the_failure_bound(self):
+        config = self._continued_config()
+        config["spec"]["max_failed_cases"] = 1
+        jobs = controller.controller_matrix(config["spec"])
+        outcomes = [ValueError("injected") for _ in jobs]
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._runtime(config, tmp, outcomes)
+            with patch.object(controller, "platform_module", return_value=None):
+                with self.assertRaises(controller.InfrastructureError):
+                    runtime.run()
+            self.assertEqual(runtime.run_case.call_count, 2)
+            progress = json.loads((Path(tmp) / "progress.json").read_text())
+            self.assertEqual([row["case_id"] for row in progress["failed_cases"]],
+                             [jobs[0]["case_id"], jobs[1]["case_id"]])
+
+    def test_skip_list_must_name_known_cases(self):
+        config = self._continued_config()
+        config["skip_case_ids"] = ["nope"]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(controller, "validate_config", side_effect=lambda value: value):
+            runtime = self._runtime(config, tmp, [])
+            with patch.object(controller, "platform_module", return_value=None):
+                with self.assertRaises(controller.InfrastructureError) as raised:
+                    runtime.run()
+            self.assertIn("skip_case_ids names an unknown case", str(raised.exception))
+
+    def test_skipped_cases_do_not_run(self):
+        config = self._continued_config()
+        jobs = controller.controller_matrix(config["spec"])
+        config["skip_case_ids"] = [jobs[0]["case_id"]]
+        outcomes = [{"status": "completed"} for _ in jobs]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(controller, "validate_config", side_effect=lambda value: value):
+            runtime = self._runtime(config, tmp, outcomes)
+            with patch.object(controller, "platform_module", return_value=None):
+                report = runtime.run()
+            self.assertEqual(report["skipped_case_ids"], [jobs[0]["case_id"]])
+            self.assertEqual(runtime.run_case.call_count, len(jobs) - 1)
+            ran = {call.args[0]["case_id"] for call in runtime.run_case.call_args_list}
+            self.assertNotIn(jobs[0]["case_id"], ran)
 
 
 class F7PackageTests(unittest.TestCase):

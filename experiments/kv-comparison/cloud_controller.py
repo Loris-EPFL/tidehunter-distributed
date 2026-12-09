@@ -4079,6 +4079,9 @@ class Controller:
         self.perf_trace_pending = False
         self.perf_fio_attempted = False
         self.resource_io_complete = None
+        self.completed_case_ids = []
+        self.failed_cases = []
+        self.skipped_case_ids = []
 
     def remaining(self, *, export=False):
         remaining = (self.end if export else self.work_end) - self.clock()
@@ -6922,6 +6925,8 @@ class Controller:
         export_error = None
         report = {"complete": False}
         time_limit_reached = False
+        continue_on_case_failure = self.config["spec"].get("continue_on_case_failure", False)
+        max_failed_cases = self.config["spec"].get("max_failed_cases", 0)
         try:
             self.bootstrap()
             jobs = controller_matrix(self.config["spec"])
@@ -6941,6 +6946,10 @@ class Controller:
             if platform_module(self.config):
                 persist_json(self.clients, self.config, self.config["prefix"] + "/results/matrix.json",
                              {"schema_version": 1, "spec": self.config["spec"], "jobs": jobs})
+            skip_case_ids = tuple(self.config.get("skip_case_ids") or ())
+            known_case_ids = {job["case_id"] for job in jobs}
+            if any(case_id not in known_case_ids for case_id in skip_case_ids):
+                raise SafetyError("skip_case_ids names an unknown case")
             if self.config["spec"].get("valkey_reproduction_profiles"):
                 import valkey_cloud
                 valkey_cloud.run(self)
@@ -6976,6 +6985,10 @@ class Controller:
                     dump(directory / ("host-%d.json" % (index + 1)), result)
             active_block = None
             for position, job in enumerate(jobs):
+                if job["case_id"] in skip_case_ids:
+                    print("case " + job["case_id"] + " skipped: completed in an earlier window", flush=True)
+                    self.skipped_case_ids.append(job["case_id"])
+                    continue
                 self.client_runtime_seconds(self.config["spec"]["case_deadline_seconds"])
                 if not self.monitoring_complete:
                     raise InfrastructureError("monitoring failed; refusing the next benchmark case")
@@ -6998,10 +7011,31 @@ class Controller:
                     active_block = block
                 case_failed = False
                 try:
-                    self.run_case(job)
-                except BaseException:
+                    outcome = self.run_case(job)
+                except BaseException as exc:
                     case_failed = True
-                    raise
+                    if isinstance(exc, InfrastructureError) or not continue_on_case_failure:
+                        raise
+                    self.failed_cases.append({"case_id": job["case_id"],
+                                              "error": type(exc).__name__ + ": " + str(exc)})
+                    if len(self.failed_cases) > max_failed_cases:
+                        raise
+                    # A failed case may leave its owners behind; the next case
+                    # stops and restarts the backend instead of sharing state.
+                    active_block = None
+                else:
+                    status = outcome.get("status") if isinstance(outcome, dict) else None
+                    if status == "completed" or not continue_on_case_failure:
+                        self.completed_case_ids.append(job["case_id"])
+                    else:
+                        # run_case can return a failed receipt (a RuntimeError
+                        # or ValueError workload failure) without raising.
+                        self.failed_cases.append({"case_id": job["case_id"],
+                                                  "error": str(outcome.get("error")
+                                                                or "case receipt did not complete")})
+                        if len(self.failed_cases) > max_failed_cases:
+                            raise SafetyError("failed cases exceed max_failed_cases at " + job["case_id"])
+                        active_block = None
                 finally:
                     try:
                         path = self.root / "cases" / job["case_id"] / "receipt.json"
@@ -7009,6 +7043,7 @@ class Controller:
                         checkpoint = self.checkpoint_case(job, receipt) if platform_module(self.config) else None
                         self.persist("progress.json", {"observed_utc": utc().isoformat(), "case_index": position,
                             "total_cases": len(jobs), "case_id": job["case_id"], "status": receipt["status"],
+                            "failed_cases": self.failed_cases,
                             "remaining_work_seconds": max(0, self.work_end - self.clock()), "checkpoint": checkpoint})
                         if (self.config["spec"].get("perf_diagnostics") is True
                                 and not case_failed and receipt["status"] == "completed"):
@@ -7028,6 +7063,10 @@ class Controller:
                         if not case_failed:
                             raise
                         case_finalization_error = type(exc).__name__ + ": " + str(exc)
+            if case_finalization_error:
+                # A checkpoint upload failure loses the failed case's evidence;
+                # a continued window must not end without it.
+                raise RuntimeError("case finalization: " + case_finalization_error)
         except CampaignTimeLimit:
             time_limit_reached = True
             self.persist("campaign-outcome.json", {"outcome": "campaign time limit reached"})
@@ -7064,7 +7103,17 @@ class Controller:
                 if self.root_owned:
                     name = "lifecycle-owner.json" if termination.get("external_lifecycle_owner") else "termination-request.json"
                     dump(self.root / name, termination)
-        if error or export_error or (not report.get("complete") and not time_limit_reached):
+        if isinstance(report, dict):
+            report["failed_cases"] = self.failed_cases
+            report["skipped_case_ids"] = list(self.skipped_case_ids)
+        # A continued window that ran every case to an outcome is not aborted:
+        # the failed and skipped cases stay listed in the report, and the
+        # receipt keeps the truthful incomplete status of the case rows.
+        tolerated = (error is None and export_error is None and continue_on_case_failure
+                     and len(self.failed_cases) <= max_failed_cases
+                     and len(self.completed_case_ids) + len(self.failed_cases)
+                         + len(self.skipped_case_ids) == len(jobs))
+        if error or export_error or (not report.get("complete") and not time_limit_reached and not tolerated):
             raise InfrastructureError(json.dumps({"controller_error": error, "export_error": export_error,
                                                   "complete": report.get("complete", False)}))
         return report
