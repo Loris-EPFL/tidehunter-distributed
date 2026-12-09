@@ -650,9 +650,10 @@ REVIEWED_SPECS["campaign_b_twin"] = {
     'backends': ['native'], 'keys': 4096, 'direct_control_arm': True,
     # The native surcharge 297 is calibrated for this window (ceiling 1612 −
     # compute 1315 = 297), exactly as in the reviewed native-twin campaign.
-    # reviewed_window_spec requires the hard deadline to equal the reservation
-    # window (W2 pairs 4 h with 14400), so 10800 cannot stay under a 4 h window.
-    'case_deadline_seconds': 3600, 'hard_deadline_seconds': 14400,
+    # The reviewed-jobs path pins this document without window normalization,
+    # and expected_case_count mirrors that skip for the campaign-B selections,
+    # so the hard deadline stays at the reviewed 10800 under the 4 h window.
+    'case_deadline_seconds': 3600, 'hard_deadline_seconds': 10800,
     'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 4,
     # One coordinator host and no owners: the native client runs in process.
     'owner_hosts': 0,
@@ -978,7 +979,11 @@ def _reviewed_jobs(spec):
 def expected_case_count(spec):
     """Cases the coordinator is asked to run: the reviewed jobs after arm selection,
     not the selection's full job_count."""
-    if spec.get('mode') == 'focused':
+    if (spec.get('mode') == 'focused'
+            or spec.get('selection') in (*workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
+                                         workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION)):
+        # The campaign-B selections pin their reviewed documents without window
+        # normalization, exactly as _reviewed_jobs already does for them.
         return len(_reviewed_jobs(spec))
     return len(workflow_input.cloud_campaign.make_matrix(
         {k: v for k, v in reviewed_window_spec(spec).items() if k != 'suite'}))
