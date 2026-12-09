@@ -3692,6 +3692,38 @@ def guest_operation(config, request, clients, *, local_mode=None):
                     raise SafetyError("hugepage reservation short")
         (root / "host-setup.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         return record
+    if action == "case_telemetry":
+        if set(request) != {"index", "action", "case_id", "phase"}:
+            raise SafetyError("case_telemetry request keys")
+        phase = request["phase"]
+        case_id = request["case_id"]
+        if phase not in ("start", "end") or type(case_id) is not str or not case_id:
+            raise SafetyError("case_telemetry values")
+        meminfo_values = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            name, _, rest = line.partition(":")
+            if name in ("Dirty", "Writeback", "Cached"):
+                meminfo_values[name] = int(rest.split()[0])
+        temperature = {}
+        for path in sorted(Path("/sys/class/nvme").glob("nvme*/temperature")):
+            try:
+                temperature[path.parent.name] = int(path.read_text().strip())
+            except (OSError, ValueError):
+                pass
+        try:
+            dmesg_text = command(["dmesg"], timeout=30)
+        except Exception:
+            dmesg_text = ""
+        return {"case_id": case_id, "phase": phase, "utc": utc().isoformat(),
+                "diskstats_nvme": [line for line in Path("/proc/diskstats").read_text().splitlines()
+                                   if " nvme" in line],
+                "pressure": {name: Path("/proc/pressure/" + name).read_text()
+                             for name in ("cpu", "io") if Path("/proc/pressure/" + name).is_file()},
+                "meminfo": meminfo_values,
+                "nvme_temperature": temperature,
+                "dmesg_error_lines": sum(1 for line in dmesg_text.splitlines()
+                                         if re.search(r"I/O error|reset|timeout", line))}
+
     case = request["case_id"]
     if action == "tide_slice_cleanup":
         return cleanup_owner_slice(config, case, physical_index)
@@ -6662,6 +6694,30 @@ class Controller:
             raise InfrastructureError("unexpected infrastructure/API failure: " + repr(failure)) from failure
         return receipt
 
+    def snapshot_case_telemetry(self, job, phase):
+        """Record every host's device and pressure state around one case.
+
+        Telemetry never fails a case: an unreachable host is recorded as an
+        error row, and a failed snapshot is simply absent.
+        """
+        if self.config["spec"].get("case_telemetry") is not True:
+            return
+        try:
+            directory = self.root / "cases" / job["case_id"]
+            directory.mkdir(parents=True, exist_ok=True)
+            for index in range(-1, len(self.config["fleet"]["nodes"])):
+                try:
+                    result = self.request(index, {"action": "case_telemetry",
+                                                  "case_id": job["case_id"], "phase": phase},
+                                          case=job["case_id"], timeout=60)
+                except Exception as exc:
+                    result = {"error": type(exc).__name__ + ": " + str(exc)[:256]}
+                dump(directory / ("case-host-%d-%s.json" % (index + 1, phase)), result)
+        except Exception:
+            # A snapshot failure is deliberately silent: telemetry never fails
+            # a case, and the checkpoint proceeds without the missing rows.
+            pass
+
     def checkpoint_case(self, job, receipt):
         """Retain a finished or failed case independently of the final fleet archive."""
         case = job["case_id"]
@@ -7012,6 +7068,7 @@ class Controller:
                     if desired:
                         self.start_backend(desired, **({"ack_contract": contract} if contract != "synced" else {}))
                     active_block = block
+                self.snapshot_case_telemetry(job, "start")
                 case_failed = False
                 try:
                     outcome = self.run_case(job)
@@ -7041,6 +7098,7 @@ class Controller:
                         active_block = None
                 finally:
                     try:
+                        self.snapshot_case_telemetry(job, "end")
                         path = self.root / "cases" / job["case_id"] / "receipt.json"
                         receipt = json.loads(path.read_text()) if path.is_file() else {"status": "failed"}
                         checkpoint = self.checkpoint_case(job, receipt) if platform_module(self.config) else None

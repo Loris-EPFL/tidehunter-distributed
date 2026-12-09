@@ -624,6 +624,7 @@ REVIEWED_SPECS["campaign_b_w1"] = {
     'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 3,
     'owner_hosts': 5,
     'continue_on_case_failure': True, 'max_failed_cases': 3,
+    'case_telemetry': True,
     'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
                    'twin_page_cache_bytes': None},
 }
@@ -652,6 +653,7 @@ REVIEWED_SPECS["campaign_b_twin"] = {
     'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
     'native_twin': {'native_wal_geometry': workflow_input.cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY},
     'continue_on_case_failure': True, 'max_failed_cases': 3,
+    'case_telemetry': True,
     'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
                    'twin_page_cache_bytes': 85899345920},
 }
