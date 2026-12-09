@@ -191,7 +191,7 @@ impl Fixture {
             target_inflight: None,
             max_wait_us: 0,
             leased_min_batches_per_frame: 2.0,
-            leased_seal_mode: Default::default(),
+            leased_seal_mode: LeasedSealMode::Adaptive,
             publication_combine_budget_us: 0,
             publication_defer_finalize: false,
             parallel_publication: false,

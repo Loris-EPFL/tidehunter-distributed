@@ -1,11 +1,14 @@
 //! The `leased_seal_mode` and publication keys of the coordinator config
 //! document.
 //!
-//! Absent `leased_seal_mode` means `adaptive`, today's §5.5 seal policy;
-//! `work_conserving` seals every assembled frame on the turn that found
-//! it. `publication_combine_budget_us` (default 0) and
-//! `publication_defer_finalize` (default false) keep today's publication
-//! behaviour when absent. Unknown values fail at parse.
+//! Absent `leased_seal_mode` means `work_conserving`, the default: every
+//! assembled frame seals on the turn that found it. `adaptive` selects the
+//! §5.5 seal policy. Absent `publication_defer_finalize` and
+//! `parallel_publication` mean `true`: deferred finalize and the off-path
+//! tracker publication are the default. `publication_combine_budget_us`
+//! (default 0) never adds a deadline. The three mode keys are always
+//! serialized, so an executed document names the mode it ran. Unknown values
+//! fail at parse.
 
 use super::pipeline_tests::coordinator_config;
 use super::*;
@@ -32,42 +35,86 @@ fn document() -> RemoteDatabaseConfig {
     config
 }
 
+/// The keys that name the publication mode. An executed document carries all
+/// of them: the run manifest admits a campaign arm from this document.
+const MODE_KEYS: [&str; 3] = [
+    "leased_seal_mode",
+    "publication_defer_finalize",
+    "parallel_publication",
+];
+
+/// An absent key means the parallel default: work-conserving seal, deferred
+/// finalize, off-path tracker publication.
 #[test]
-fn absent_seal_and_publication_keys_mean_today_and_are_not_serialized() {
-    let config = document();
-    assert_eq!(config.leased_seal_mode, LeasedSealMode::Adaptive);
-    assert_eq!(config.publication_combine_budget_us, 0);
-    assert!(!config.publication_defer_finalize);
-    assert!(!config.parallel_publication);
-    let yaml = serde_yaml::to_string(&config).expect("serialize a default config");
-    for key in [
-        "leased_seal_mode:",
-        "publication_combine_budget_us:",
-        "publication_defer_finalize:",
-        "parallel_publication:",
-    ] {
-        assert!(
-            !yaml.lines().any(|line| line.starts_with(key)),
-            "a default config must not grow a {key} key:\n{yaml}"
-        );
-    }
-    let mut value = serde_yaml::to_value(&config).expect("a document value");
-    for key in [
-        "leased_seal_mode",
-        "publication_combine_budget_us",
-        "publication_defer_finalize",
-        "parallel_publication",
-    ] {
+fn absent_seal_and_publication_keys_mean_the_parallel_default() {
+    let mut value = serde_yaml::to_value(document()).expect("a document value");
+    for key in MODE_KEYS {
         value
             .as_mapping_mut()
             .expect("a mapping")
             .remove(serde_yaml::Value::from(key));
     }
     let parsed: RemoteDatabaseConfig = serde_yaml::from_value(value).expect("absent keys parse");
-    assert_eq!(parsed.leased_seal_mode, LeasedSealMode::Adaptive);
-    assert_eq!(parsed.publication_combine_budget_us, 0);
-    assert!(!parsed.publication_defer_finalize);
-    assert!(!parsed.parallel_publication);
+    assert_eq!(
+        parsed.leased_seal_mode,
+        LeasedSealMode::WorkConserving,
+        "an absent seal mode is the work-conserving default"
+    );
+    assert!(
+        parsed.publication_defer_finalize,
+        "an absent finalize key defers by default"
+    );
+    assert!(
+        parsed.parallel_publication,
+        "an absent publication key publishes in parallel by default"
+    );
+    assert_eq!(
+        parsed.publication_combine_budget_us, 0,
+        "the combine budget still defaults to zero"
+    );
+    assert!(
+        LeasedSealMode::default().is_default(),
+        "the default variant names itself"
+    );
+}
+
+/// The mode keys are always serialized, and an explicit old arm survives a
+/// re-parse: the manifest admits either arm from the executed document.
+#[test]
+fn the_mode_keys_are_always_serialized() {
+    // The fixture document keeps the earlier single-writer arm explicitly.
+    let old_arm = serde_yaml::to_string(&document()).expect("serialize the old arm");
+    for key in [
+        "leased_seal_mode: adaptive",
+        "publication_defer_finalize: false",
+        "parallel_publication: false",
+    ] {
+        assert!(
+            old_arm.contains(key),
+            "the old arm must name itself:\n{old_arm}"
+        );
+    }
+    let reparsed: RemoteDatabaseConfig =
+        serde_yaml::from_str(&old_arm).expect("the old arm re-parses");
+    assert_eq!(reparsed.leased_seal_mode, LeasedSealMode::Adaptive);
+    assert!(!reparsed.publication_defer_finalize);
+    assert!(!reparsed.parallel_publication);
+    // The parallel default names itself too.
+    let mut config = document();
+    config.leased_seal_mode = LeasedSealMode::WorkConserving;
+    config.publication_defer_finalize = true;
+    config.parallel_publication = true;
+    let default_arm = serde_yaml::to_string(&config).expect("serialize the default");
+    for key in [
+        "leased_seal_mode: work_conserving",
+        "publication_defer_finalize: true",
+        "parallel_publication: true",
+    ] {
+        assert!(
+            default_arm.contains(key),
+            "the default arm must name itself:\n{default_arm}"
+        );
+    }
 }
 
 #[test]
@@ -86,10 +133,7 @@ fn the_work_conserving_mode_and_publication_knobs_round_trip_by_name() {
         "publication_defer_finalize".into(),
         serde_yaml::Value::from(true),
     );
-    mapping.insert(
-        "parallel_publication".into(),
-        serde_yaml::Value::from(true),
-    );
+    mapping.insert("parallel_publication".into(), serde_yaml::Value::from(true));
     let parsed: RemoteDatabaseConfig = serde_yaml::from_value(value).expect("the values parse");
     assert_eq!(parsed.leased_seal_mode, LeasedSealMode::WorkConserving);
     assert_eq!(parsed.publication_combine_budget_us, 20);

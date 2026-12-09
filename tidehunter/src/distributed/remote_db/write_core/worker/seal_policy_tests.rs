@@ -195,13 +195,17 @@ fn k_target_is_the_ceiling_of_unresolved_over_p_min_below_the_target() {
     );
 }
 
-/// The default policy keeps today's low-load latency: a lone caller targets
-/// one frame, and a second caller gets its own frame instead of waiting a
-/// full round trip behind the first. Its coalescing bound starts to apply
-/// only with more callers.
+/// The adaptive policy keeps low-load latency: a lone caller targets one
+/// frame, and a second caller gets its own frame instead of waiting a full
+/// round trip behind the first. Its coalescing bound starts to apply only
+/// with more callers. The engine default is now work-conserving; this test
+/// pins the adaptive arm explicitly.
 #[test]
-fn default_policy_keeps_low_load_overlap() {
-    let policy = LeasedSealPolicy::default();
+fn adaptive_policy_keeps_low_load_overlap() {
+    let policy = LeasedSealPolicy {
+        mode: LeasedSealMode::Adaptive,
+        ..LeasedSealPolicy::default()
+    };
     for unresolved in 0..=1 {
         assert_eq!(
             policy.k_target(unresolved, 31),
@@ -252,7 +256,7 @@ fn work_conserving_mode_targets_the_transport_limit() {
     );
     assert_eq!(
         LeasedSealPolicy::default().mode,
-        LeasedSealMode::Adaptive,
-        "the default policy stays today's adaptive rule"
+        LeasedSealMode::WorkConserving,
+        "the default policy is the work-conserving rule"
     );
 }

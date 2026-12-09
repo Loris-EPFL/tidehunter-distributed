@@ -254,8 +254,11 @@ fn leased_seal_policy_defaults_parse_and_validate() {
     let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
     assert_eq!(
         config.leased_seal_policy(),
-        LeasedSealPolicy::default(),
-        "absent keys keep the §5.5 policy"
+        LeasedSealPolicy {
+            mode: LeasedSealMode::Adaptive,
+            ..LeasedSealPolicy::default()
+        },
+        "the fixture's explicit adaptive arm parses back unchanged"
     );
     assert_eq!(
         config.leased_seal_policy().target_inflight,

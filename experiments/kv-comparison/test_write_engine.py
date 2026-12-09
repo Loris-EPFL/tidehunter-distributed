@@ -272,6 +272,42 @@ class WriteEngineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 campaign.make_run_config({**w2, "case_limits": bad}, Path("/case"), options, "test", 3600)
 
+    def test_publication_arm_admits_documents_from_the_new_binary(self):
+        # The new binary always serializes the three publication keys into the
+        # executed remote document, so both arms verify against a full
+        # document: the P arm at the engine default, the D arm at the values
+        # it must keep.
+        self.assertEqual(campaign.CAMPAIGN_B_ARM_D_OVERRIDES,
+                         {"parallel_publication": False, "leased_seal_mode": "adaptive",
+                          "publication_defer_finalize": False})
+        source = campaign.make_focused_matrix(campaign.REDRAIN_AB_SELECTION)[0]
+        base = {key: value for key, value in source.items()
+                if key != "case_kind" and key != "owner_count"}
+        base["owner_count"] = 5
+        p_job = {**base, "selection": "campaign_b_w1",
+                 "remote_config_overrides": campaign.CAMPAIGN_B_ARM_P_OVERRIDES}
+        p_document = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
+                      "publication_defer_finalize": True, "read_lanes": 4}
+        campaign.admit_publication_arm(p_job, p_document)
+        d_job = {**base, "selection": "campaign_b_w2",
+                 "remote_config_overrides": campaign.CAMPAIGN_B_ARM_D_OVERRIDES}
+        d_document = {"parallel_publication": False, "leased_seal_mode": "adaptive",
+                      "publication_defer_finalize": False, "read_lanes": 4}
+        campaign.admit_publication_arm(d_job, d_document)
+        # A D cell whose executed document carries the parallel default fails:
+        # the gate must not admit a D arm that ran as P.
+        for wrong in ({**d_document, "parallel_publication": True},
+                      {**d_document, "leased_seal_mode": "work_conserving"},
+                      {**d_document, "publication_defer_finalize": True}):
+            with self.assertRaisesRegex(ValueError,
+                    "executed remote config does not match the planned publication arm"):
+                campaign.admit_publication_arm(d_job, wrong)
+        # A P cell against a document that lacks the keys (an older binary's
+        # output) also fails: the gate verifies the executed document.
+        with self.assertRaisesRegex(ValueError,
+                "executed remote config does not match the planned publication arm"):
+            campaign.admit_publication_arm(p_job, {"read_lanes": 4})
+
     def test_p16_device_snapshot_keeps_raw_counters_when_free_space_unavailable(self):
         counters = {"owner_index": 1, "major": 259, "minor": 3, "write_sectors": 1048576}
         with patch.object(controller, "media_device_snapshot", side_effect=lambda *_: dict(counters)):
