@@ -825,6 +825,10 @@ class CampaignBWindowTest(unittest.TestCase):
                 self.assertEqual(len(jobs), spec['job_count'])
                 self.assertEqual(manual._digest(manual._json(jobs)), spec['matrix_sha256'])
                 self.assertEqual(len(manual._reviewed_jobs(spec)), spec['job_count'])
+                if selection == 'campaign_b_twin':
+                    self.assertTrue(all(job.get('caller_dispatch') is True
+                                        and job['client_shards'] == job['concurrency']
+                                        for job in jobs))
                 plan = manual.dry_run(spec)
                 self.assertEqual(plan['cells'], spec['job_count'])
                 self.assertEqual(plan['matrix_sha256'], spec['matrix_sha256'])

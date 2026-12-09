@@ -2948,6 +2948,12 @@ def _campaign_b_native(job):
               "native_wal_geometry": "native_default"}
     for name in CAMPAIGN_B_NATIVE_POP:
         native.pop(name, None)
+    if job.get("offered_ops_per_second") is None:
+        # One in-process client: a closed-loop cell keeps its calls in flight
+        # on the caller instead of one worker hop per call, as the reviewed
+        # native twin recipe does.
+        native["caller_dispatch"] = True
+        native["client_shards"] = job["concurrency"]
     return native
 
 
