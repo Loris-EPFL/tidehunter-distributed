@@ -3680,13 +3680,15 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 meminfo_before = record["meminfo"]
                 pages = ((meminfo_before["MemTotal"] * 1024 - page_cache_bytes - 4 * 1024**3)
                          // (meminfo_before["Hugepagesize"] * 1024))
-                if pages <= 0:
-                    raise SafetyError("hugepage reservation short")
-                Path("/proc/sys/vm/nr_hugepages").write_text(str(pages))
-                meminfo_after = meminfo()
                 record["hugepages_requested"] = pages
-                record["meminfo_after"] = meminfo_after
-                if meminfo_after["HugePages_Total"] < 0.98 * pages:
+                if pages > 0:
+                    Path("/proc/sys/vm/nr_hugepages").write_text(str(pages))
+                    record["meminfo_after"] = meminfo()
+                # Evidence first: a short reservation must not lose the pages
+                # it requested and the meminfo it read back.
+                (root / "host-setup.json").write_text(
+                    json.dumps(record, indent=2, sort_keys=True) + "\n")
+                if pages <= 0 or record["meminfo_after"]["HugePages_Total"] < 0.98 * pages:
                     raise SafetyError("hugepage reservation short")
         (root / "host-setup.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         return record
