@@ -574,6 +574,7 @@ class OwnerCountTests(unittest.TestCase):
                     "coordinator_read_cache_bytes": 0,
                     "external_remote_config": {"tls": {}, "live_nvme": {},
                         "storage": {"fragment_bytes": 4194304, "wal_file_bytes": 1073741824}}, "durability_tier": "native",
+                    "transport": {"kind": "tcp"},
                     "external_owner_durability_receipts": [
                         str((directory / "owner-durability" / f"node-{i}.durability.json").absolute())
                         for i in range(count)]})

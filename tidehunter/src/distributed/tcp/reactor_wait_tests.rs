@@ -38,3 +38,21 @@ fn partial_frame_waits_but_plaintext_or_peer_close_does_not() {
     session.peer_closed = true;
     assert!(!session.wait_quiet());
 }
+
+/// A spent control deadline names the request kind that spent it; the unnamed
+/// form keeps the base message. Both constructors keep the `TimedOut` class
+/// the lifecycle retry decides on.
+#[test]
+fn deadline_errors_name_the_request_kind() {
+    let correlated = super::correlated_deadline(Some("fence"));
+    assert_eq!(correlated.kind(), io::ErrorKind::TimedOut);
+    assert!(correlated
+        .to_string()
+        .contains("remote operation deadline expired (fence)"));
+    let unnamed = super::correlated_deadline(None);
+    assert!(unnamed.to_string().contains("remote operation deadline expired"));
+    let admission = super::admission_deadline(Some("open_live_exports"));
+    assert_eq!(admission.kind(), io::ErrorKind::TimedOut);
+    assert!(admission.to_string().contains(
+        "control output admission deadline expired (open_live_exports)"));
+}

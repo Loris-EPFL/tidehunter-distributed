@@ -112,7 +112,7 @@ def remove_build_container(name, owner):
         raise RuntimeError(f'build container cleanup failed: {removed.stderr}')
 
 
-def container_build(engine, output, image_name, timeout, deadline, with_valkey, *, focused=False, focused_valkey=False, admission_options=False):
+def container_build(engine, output, image_name, timeout, deadline, with_valkey, *, focused=False, focused_valkey=False, admission_options=False, paper_client=False):
     image = cloud_package.command(['docker', 'image', 'inspect', '--format', '{{.Id}}', image_name])
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
         raise ValueError('Docker did not resolve the build image to an immutable image ID')
@@ -138,6 +138,15 @@ def container_build(engine, output, image_name, timeout, deadline, with_valkey, 
     if focused or focused_valkey or admission_options:
         argv.append('2' if focused_valkey else ('1' if focused else '0'))
     if admission_options:
+        argv.append('1')
+    if paper_client:
+        # paper_client is positional argument 7 of build-container.sh; positions
+        # 5 and 6 must be present for it to align, so fill them when the earlier
+        # flags are off.
+        if not (focused or focused_valkey or admission_options):
+            argv.append('0')
+        if not admission_options:
+            argv.append('0')
         argv.append('1')
     try:
         ci_prepare.bounded(argv, deadline - 1200)
@@ -170,7 +179,13 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     admission_options = spec.get('selection') == 'nvmeof_f9_tools'
     if admission_options and not build_container:
         raise ValueError('F9 admission-options requires --build-container for guest-compatible glibc')
-    build_args = {'admission_options': True} if admission_options else {}
+    import cloud_campaign
+    paper_client = spec.get('selection') in cloud_campaign.PAPER_SELECTIONS
+    build_args = {}
+    if admission_options:
+        build_args['admission_options'] = True
+    if paper_client:
+        build_args['paper_client'] = True
     profile_args = {'focused_valkey': True} if focused_valkey else ({'focused': True} if focused else {})
     if focused:
         import manual_campaign
@@ -227,7 +242,8 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
              [built['binary'], built['fdb']['elf'], built['fabric_build']]) +
             ([built['valkey_rdma']['server_elf'], built['valkey_rdma']['cli_elf'],
               built['valkey_rdma']['benchmark_elf']] if valkey_source else []) +
-            ([built['admission_options']['binary']] if admission_options else [])))
+            ([built['admission_options']['binary']] if admission_options else []) +
+            ([built['paper_client']['binary']] if paper_client else [])))
     package = output / 'package'
     cloud_package.stage(engine, snapshot, build, fdb, package,
                         valkey_source=valkey_source, nvmet_fix_prefix=nvmet_fix_prefix,

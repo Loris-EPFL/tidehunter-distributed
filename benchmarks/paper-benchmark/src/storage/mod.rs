@@ -17,4 +17,10 @@ pub trait Storage: Sync + Send + 'static {
     fn delete(&self, k: Bytes);
 
     fn name(&self) -> &'static str;
+    /// Graceful end of a measured run: release the database handle and drain
+    /// background work before the process exits. The default keeps the
+    /// in-process backends' Drop-based shutdown.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }

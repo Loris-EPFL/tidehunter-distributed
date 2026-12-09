@@ -285,6 +285,13 @@ pub struct StressClientParameters {
     /// meaningful when `epoch_budget_bytes` is set.
     #[serde(default = "defaults::default_epoch_filter_mode")]
     pub epoch_filter_mode: EpochFilterMode,
+    /// Directory for the deterministic answer digest (the E7 native vs
+    /// distributed equivalence check). The run writes `digest-answers.bin` and
+    /// `digest.sha256` there after the write phase and skips the mixed phase.
+    /// Requires `mixed_duration_secs == 0`. `None` (the default) keeps the
+    /// measured path free of digest work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_dir: Option<String>,
 }
 
 impl Default for StressClientParameters {
@@ -324,6 +331,7 @@ impl Default for StressClientParameters {
             clean_after_measure: defaults::default_clean_after_measure(),
             epoch_budget_bytes: None,
             epoch_filter_mode: defaults::default_epoch_filter_mode(),
+            digest_dir: None,
         }
     }
 }
@@ -568,6 +576,11 @@ pub struct StressArgs {
     num_mutexes: Option<usize>,
     #[arg(
         long,
+        help = "Index map-cache size in 1 GiB fragments; overrides the default 100. W4 sets round(100 x usable_RAM / 256_GiB)"
+    )]
+    max_maps: Option<usize>,
+    #[arg(
+        long,
         help = "Measure recovery time only: open the DB at --reuse, print phase breakdown, optionally sample reads, then exit. Tidehunter only."
     )]
     measure_open: Option<bool>,
@@ -596,6 +609,11 @@ pub struct StressArgs {
         help = "Filter behavior under budget: 'stop' (default) returns StopRelocation when budget exceeded; 'keep' is the ablation that disables the short-circuit."
     )]
     epoch_filter_mode: Option<EpochFilterMode>,
+    #[arg(
+        long,
+        help = "Directory for the deterministic answer digest (E7 equivalence check); requires --mixed-duration-secs 0. Writes digest-answers.bin and digest.sha256 there"
+    )]
+    digest_dir: Option<String>,
 }
 
 /// Override default arguments with the ones provided by the user
@@ -722,6 +740,9 @@ pub fn override_default_args(args: StressArgs, mut config: StressTestConfigs) ->
     if let Some(num_mutexes) = args.num_mutexes {
         config.stress_client_parameters.num_mutexes = Some(num_mutexes);
     }
+    if let Some(max_maps) = args.max_maps {
+        config.db_parameters.max_maps = max_maps;
+    }
     if let Some(measure_open) = args.measure_open {
         config.stress_client_parameters.measure_open = measure_open;
     }
@@ -739,6 +760,9 @@ pub fn override_default_args(args: StressArgs, mut config: StressTestConfigs) ->
     }
     if let Some(epoch_filter_mode) = args.epoch_filter_mode {
         config.stress_client_parameters.epoch_filter_mode = epoch_filter_mode;
+    }
+    if let Some(digest_dir) = args.digest_dir {
+        config.stress_client_parameters.digest_dir = Some(digest_dir);
     }
 
     config

@@ -2350,6 +2350,7 @@ dependencies = [
  "prometheus 0.14.0",
  "rand 0.8.8",
  "rand_distr",
+ "ring",
  "rocksdb",
  "serde",
  "serde_json",

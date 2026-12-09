@@ -35,6 +35,7 @@ import workflow_input
 import q0_campaign
 from q1_package import PROFILE as Q1_PROFILE
 from cloud_campaign import NVMEOF_PATH_SELECTIONS, REDRAIN_AB_SELECTION
+import paper_campaign
 import gcp_api
 from gcp_api import ApiError
 from gcp_manual_storage import ACCOUNT, PROJECT, CredentialUnavailable, DelegatedArtifacts, TRANSPORT
@@ -614,6 +615,12 @@ FOCUSED_MATRIX_SHA256["campaign_b_w3"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w3")))
 FOCUSED_MATRIX_SHA256["campaign_b_w3_rehearsal"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w3_rehearsal")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_native"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_native")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_dist"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_rehearsal"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")))
 
 CAMPAIGN_B_HOST_SETUP = {'apply': True, 'dirty_bytes': 2147483648,
                          'dirty_background_bytes': 536870912}
@@ -700,10 +707,71 @@ REVIEWED_SPECS["campaign_b_w3_rehearsal"] = {
     'max_failed_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"],
     'reservation_hours': 2, 'hard_deadline_seconds': 7200,
 }
+# W4 paper replica windows. The scale point is a single constant set in
+# paper_campaign (PAPER_USABLE_RAM_BYTES / PAPER_DATA_BYTES); the parent switches
+# D125 -> D62 after the rehearsal and these caps follow. The native window is a
+# one-host fleet (the native twin layout); the distributed and rehearsal windows
+# are the six-host campaign-B layout. The native host's usable RAM is the scale
+# point R, so its cap is R - 4 GiB; the distributed coordinator holds the index
+# like the native host (cap R - 4 GiB) and each owner's cap is the provisional
+# R/5 + anon - 4 GiB until the rehearsal measures the owner anonymous memory.
+# The rehearsal applies the coordinator cap only and records the owner anonymous
+# memory, so a short owner reservation cannot fail the cheap rehearsal before the
+# error-prone cases run.
+REVIEWED_SPECS["campaign_b_w4_paper_native"] = {
+    'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
+    'selection': 'campaign_b_w4_paper_native',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_native"],
+    'job_count': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_native")),
+    'max_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_native")),
+    'seed': 1775, 'repeats': 1,
+    'backends': ['native'], 'keys': 4096, 'direct_control_arm': True,
+    # One coordinator host and no owners: the paper native client runs in process.
+    'case_deadline_seconds': 12000, 'hard_deadline_seconds': 21600,  # 64 B fill cell at the planning rate + margin
+    'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 6,
+    'owner_hosts': 0,
+    'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
+    'native_twin': {'native_wal_geometry': workflow_input.cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY},
+    'continue_on_case_failure': True, 'max_failed_cases': 3,
+    'case_telemetry': True,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': paper_campaign.PAPER_USABLE_RAM_BYTES - 4 * 1024**3},
+}
+REVIEWED_SPECS["campaign_b_w4_paper_dist"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
+    'selection': 'campaign_b_w4_paper_dist',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_dist"],
+    'job_count': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")),
+    'max_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")),
+    'case_deadline_seconds': 19000, 'hard_deadline_seconds': 21600,  # 64 B fill cell at the planning rate + margin
+    'reservation_hours': 6,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP,
+                   'coordinator_page_cache_bytes': paper_campaign.PAPER_USABLE_RAM_BYTES - 4 * 1024**3,
+                   'owner_page_cache_bytes': paper_campaign.owner_page_cache_bytes(),
+                   'twin_page_cache_bytes': None},
+}
+REVIEWED_SPECS["campaign_b_w4_paper_rehearsal"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w4_paper_dist"]),
+    'selection': 'campaign_b_w4_paper_rehearsal',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_rehearsal"],
+    'job_count': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")),
+    'max_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")),
+    'max_failed_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")),
+    'backends': ['native', 'tidehunter_nvme_rdma'],
+    'reservation_hours': 2, 'hard_deadline_seconds': 7200,
+    'case_deadline_seconds': 1800,  # largest tiny rehearsal case + margin
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP,
+                   'coordinator_page_cache_bytes': paper_campaign.PAPER_USABLE_RAM_BYTES - 4 * 1024**3,
+                   'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': None},
+}
 
 CAMPAIGN_B_SEAL_NAMES = {'w1': 'campaign_b_w1', 'w2': 'campaign_b_w2',
                          'twin': 'campaign_b_twin', 'w3': 'campaign_b_w3',
-                         'w3-rehearsal': 'campaign_b_w3_rehearsal'}
+                         'w3-rehearsal': 'campaign_b_w3_rehearsal',
+                         'w4-paper-native': 'campaign_b_w4_paper_native',
+                         'w4-paper-dist': 'campaign_b_w4_paper_dist',
+                         'w4-paper-rehearsal': 'campaign_b_w4_paper_rehearsal'}
 
 
 def campaign_b_spec(which, *, rehearsal=False):
@@ -932,7 +1000,8 @@ def _reviewed_jobs(spec):
         return workflow_input.cloud_campaign.q0_matrix(spec)
     if isinstance(spec, dict) and spec.get('native_twin') is not None:
         if spec.get('selection') in ('campaign_b_twin',
-                                     workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION):
+                                     workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+                                     'campaign_b_w4_paper_native'):
             # The campaign-B twin and its rehearsal pin their own reviewed
             # documents; the five-owner twin coupling does not apply.
             reviewed = (REVIEWED_SPECS.get(spec['selection'])
@@ -958,7 +1027,8 @@ def _reviewed_jobs(spec):
     if not isinstance(spec, dict) or spec.get("selection") not in (
             "nvmeof_p13_write_engine", REDRAIN_AB_SELECTION,
             *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
-            workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION):
+            workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+            *workflow_input.cloud_campaign.PAPER_SELECTIONS):
         spec = reviewed_window_spec(spec)
     # The sealed package separately admits this evidence and cap, not a matrix edit.
     if isinstance(spec, dict) and 'replay_memory' in spec:
@@ -1019,7 +1089,8 @@ def expected_case_count(spec):
     not the selection's full job_count."""
     if (spec.get('mode') == 'focused'
             or spec.get('selection') in (*workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
-                                         workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION)):
+                                         workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+                                         *workflow_input.cloud_campaign.PAPER_SELECTIONS)):
         # The campaign-B selections pin their reviewed documents without window
         # normalization, exactly as _reviewed_jobs already does for them.
         return len(_reviewed_jobs(spec))
@@ -1129,7 +1200,8 @@ def admit_planned_cap(spec, machine, *, value=None,
             and spec.get('mode') == workflow_input.cloud_campaign.NATIVE_TWIN_MODE
             and spec.get('selection') not in (
                     *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
-                    workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION)):
+                    workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+                    *workflow_input.cloud_campaign.PAPER_SELECTIONS)):
         ceilings.insert(0, reservation_quote(two_tier_spec(), machine)[2])
     campaign = gcp_budget._campaign(value if value is not None else gcp_budget.load())
     spent = gcp_budget._cents(campaign['spent_usd'])
@@ -1161,7 +1233,8 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
     submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
     if isinstance(submitted, dict) and submitted.get('selection') in (
             *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
-            workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION):
+            workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
+            *workflow_input.cloud_campaign.PAPER_SELECTIONS):
         return campaign_b_dry_run(submitted, machine)
     if isinstance(submitted, dict) and submitted.get('native_twin') is not None:
         return native_twin_dry_run(submitted, machine)
@@ -1222,6 +1295,23 @@ def campaign_b_dry_run(submitted, machine):
     duration, compute, ceiling = reservation_quote(submitted, machine)
     if duration != submitted['reservation_hours'] * 3600:
         raise ValueError('campaign-B reservation window changed')
+    if submitted['selection'] in workflow_input.cloud_campaign.PAPER_SELECTIONS:
+        # A paper case is fill-dominated; the per-case minutes come from the
+        # job's own parameters at the documented planning rate. The plan reports
+        # the estimate and a fits_window flag instead of raising, so the parent
+        # reads the hours and fixes the D125/D62 scale point after the rehearsal.
+        minutes = round(sum(paper_campaign.dry_run_case_minutes(job) for job in jobs), 1)
+        spare = round(duration / 60 - minutes, 1)
+        return {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
+                'selection': submitted['selection'],
+                'executed_keys': {job['case_id']: job['keys'] for job in jobs},
+                'spec_sha256': _digest(_json(submitted)),
+                'matrix_sha256': _digest(_json(jobs)),
+                'reservation_hours': duration / 3600, 'reservation_seconds': duration,
+                'compute_cents': compute, 'ceiling_cents': ceiling,
+                'modeled_minutes': minutes, 'spare_minutes': spare,
+                'fits_window': spare >= 0,
+                'campaign': admit_planned_cap(submitted, machine)}
     large = submitted['selection'] in ('campaign_b_w2', 'campaign_b_twin',
                                        workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION)
     minutes = round(len(jobs) * (CAMPAIGN_B_LARGE_CELL_MINUTES if large else CAMPAIGN_B_CELL_MINUTES)
@@ -1252,7 +1342,9 @@ def main(argv=None):
                         help='plan the performance-plan matrix instead of the five-owner matrix')
     parser.add_argument('--native-twin', action='store_true',
                         help='plan the native single-host twin of the five-owner matrix')
-    parser.add_argument('--campaign-b', choices=('w1', 'w2', 'twin', 'w3', 'w3-rehearsal'),
+    parser.add_argument('--campaign-b',
+                        choices=('w1', 'w2', 'twin', 'w3', 'w3-rehearsal',
+                                 'w4-paper-native', 'w4-paper-dist', 'w4-paper-rehearsal'),
                         default=None,
                         help='plan one campaign-B window instead of the five-owner matrix')
     args = parser.parse_args(argv)
@@ -1333,6 +1425,9 @@ def _admit_package(package_dir, revision, spec):
     if (spec.get('selection') == 'nvmeof_f9_tools'
             and 'runtime/bin/admission-options' not in manifest.get('files', {})):
         raise ValueError('F9 tools require sealed runtime/bin/admission-options')
+    if (spec.get('selection') in workflow_input.cloud_campaign.PAPER_SELECTIONS
+            and 'runtime/bin/paper-benchmark' not in manifest.get('files', {})):
+        raise ValueError('paper windows require sealed runtime/bin/paper-benchmark')
     if focused and expected_profile != 'focused_valkey' and (
             'valkey-rdma' in manifest.get('features', [])
             or any(name.startswith('runtime/bin/valkey-') or name == 'runtime/valkey-rdma.json'

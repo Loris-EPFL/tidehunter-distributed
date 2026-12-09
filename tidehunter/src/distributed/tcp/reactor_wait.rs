@@ -25,17 +25,31 @@ pub(super) fn idle_wait_timeout(deadline: Instant, now: Instant) -> libc::c_int 
 }
 
 /// A control exchange that spent its budget is a typed timeout: an idempotent
-/// request may be repeated, and no caller poisons on it.
-pub(super) fn correlated_deadline() -> TcpError {
-    TcpError::with_kind(io::ErrorKind::TimedOut, "remote operation deadline expired")
+/// request may be repeated, and no caller poisons on it. `name` is the stable
+/// request-kind name of the exchange that spent the budget, so the error names
+/// the request; `None` keeps the unnamed form.
+pub(super) fn correlated_deadline(name: Option<&'static str>) -> TcpError {
+    let message = "remote operation deadline expired";
+    TcpError::with_kind(
+        io::ErrorKind::TimedOut,
+        match name {
+            Some(name) => format!("{message} ({name})"),
+            None => message.to_owned(),
+        },
+    )
 }
 
 /// The output-admission budget is spent before the request was sent: nothing
-/// entered the output queue, so the typed timeout is retry-safe.
-pub(super) fn admission_deadline() -> TcpError {
+/// entered the output queue, so the typed timeout is retry-safe. `name` is the
+/// stable request-kind name of the request that was never admitted.
+pub(super) fn admission_deadline(name: Option<&'static str>) -> TcpError {
+    let message = "control output admission deadline expired";
     TcpError::with_kind(
         io::ErrorKind::TimedOut,
-        "control output admission deadline expired",
+        match name {
+            Some(name) => format!("{message} ({name})"),
+            None => message.to_owned(),
+        },
     )
 }
 

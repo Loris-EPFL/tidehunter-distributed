@@ -3705,6 +3705,36 @@ def guest_operation(config, request, clients, *, local_mode=None):
                     raise SafetyError("hugepage reservation short")
         (root / "host-setup.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         return record
+    if action == "owner_anon_sample":
+        # The owner process's anonymous RSS under load. The W4 rehearsal records
+        # it so the owner page-cache cap can be derived (usable = R/5 + anon).
+        # Read-only; it changes nothing on the host.
+        if set(request) != {"index", "action", "case_id"}:
+            raise SafetyError("owner_anon_sample request keys")
+        case_id = request["case_id"]
+        if not isinstance(case_id, str) or not case_id:
+            raise SafetyError("owner_anon_sample case_id")
+        unit = unit_name(config, case_id, "storage-" + str(index))
+        status = unit_status(unit)
+        pid = int(status.get("MainPID") or 0)
+        if pid <= 0:
+            raise SafetyError("owner unit has no main process: " + unit)
+        rss_anon = None
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("RssAnon:"):
+                rss_anon = int(line.split()[1]) * 1024
+                break
+        if rss_anon is None:
+            raise SafetyError("owner process status has no RssAnon: " + str(pid))
+        meminfo = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            name, _, rest = line.partition(":")
+            if name in ("MemTotal", "MemFree", "MemAvailable", "Cached"):
+                meminfo[name] = int(rest.split()[0]) * 1024
+        return {"case_id": case_id, "host_index": index, "unit": unit, "pid": pid,
+                "rss_anon_bytes": rss_anon,
+                "memory_peak_bytes": int(status.get("MemoryPeak") or 0),
+                "meminfo": meminfo}
     if action == "case_telemetry":
         if set(request) != {"index", "action", "case_id", "phase"}:
             raise SafetyError("case_telemetry request keys")
@@ -4797,6 +4827,10 @@ class Controller:
                 "coordinator_read_cache_bytes": job["coordinator_cache_bytes"],
                 "external_remote_config": remote,
                 "durability_tier": tier,
+                # The prepared-case document a paper stress client reads carries
+                # the same control transport the owners were prepared with; the
+                # research path revalidates this row in make_run_config.
+                "transport": cloud_campaign.CONTROL_TRANSPORTS[cloud_campaign.owner_control_backend(job)],
                 "external_owner_durability_receipts": receipt_paths}
         if job.get("value_cache_size"):
             options["value_cache_size"] = job["value_cache_size"]
@@ -5726,6 +5760,11 @@ class Controller:
             if self.config["spec"].get("selection") != job["selection"]:
                 raise SafetyError("F9 tool selection differs from admitted fleet")
             return fleet_tools.run_case(self, job, sys.modules[__name__])
+        if job.get("selection") in cloud_campaign.PAPER_SELECTIONS:
+            import paper_campaign
+            if self.config["spec"].get("selection") != job["selection"]:
+                raise SafetyError("paper selection differs from admitted fleet")
+            return paper_campaign.run_case(self, job, sys.modules[__name__])
         host_count = len(self.config["fleet"]["nodes"])
         owner_count = job.get("owner_count", host_count)
         if (native_twin_fleet(self.config)
@@ -7081,8 +7120,17 @@ class Controller:
                 directory = self.root / "host-setup"
                 directory.mkdir(parents=True, exist_ok=True)
                 for index in range(-1, len(self.config["fleet"]["nodes"])):
-                    page_cache_bytes = (host_setup.get("twin_page_cache_bytes") if twin else None) \
+                    # Index -1 is the coordinator host: the native twin takes the
+                    # twin cap; every other fleet takes the coordinator cap. Owner
+                    # hosts take the owner cap. A cap is None (unlimited) or a
+                    # usable page-cache byte count; the guest reserves the rest of
+                    # the host as hugepages and fails the window when short.
+                    stated = (host_setup.get("twin_page_cache_bytes") if twin
+                              else host_setup.get("coordinator_page_cache_bytes")) \
                         if index == -1 else host_setup.get("owner_page_cache_bytes")
+                    if stated is not None and (type(stated) is not int or stated <= 0):
+                        raise SafetyError("host_setup page cache caps must be None or positive byte counts")
+                    page_cache_bytes = stated
                     result = self.request(
                         index, {"action": "host_setup", "apply": host_setup["apply"],
                                 "dirty_bytes": host_setup["dirty_bytes"],

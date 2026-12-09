@@ -177,6 +177,8 @@ fn connect_session(
         lease_validity: None,
         resume_writes: false,
         resume_reaper: None,
+        #[cfg(test)]
+        lifecycle_retries: 0,
     };
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {

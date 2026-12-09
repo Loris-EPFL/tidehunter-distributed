@@ -47,7 +47,10 @@ mod wait;
 pub(crate) use host_session::HostClient;
 pub(super) use host_session::serve_host_session;
 pub(super) use reply::Envelope;
-use reply::{flush_responses, pop_retired, queue_response, request_kind_code, retire_responses};
+use reply::{
+    flush_responses, pop_retired, queue_response, request_kind_code, request_kind_name,
+    retire_responses,
+};
 use wait::idle_wait_timeout;
 
 pub(super) const TLS_BUFFER_BYTES: usize = 256 * 1024;
@@ -1123,6 +1126,11 @@ pub(super) struct ClientState {
     position: Option<(u64, Instant)>,
     position_result: Option<Response>,
     position_target: Option<super::super::write_timeline::ControlTimelineTarget>,
+    /// Stable request-kind names of the slot occupants, so a spent deadline
+    /// error names the request that spent it. Set with each slot, cleared
+    /// when the slot retires or the connection fails.
+    control_request: Option<&'static str>,
+    position_request: Option<&'static str>,
     progressed: bool,
 }
 impl ClientState {
@@ -1247,8 +1255,10 @@ impl Client {
         self.reactor.control = None;
         self.reactor.control_result = None;
         self.reactor.control_profiled = false;
+        self.reactor.control_request = None;
         self.reactor.position = None;
         self.reactor.position_result = None;
+        self.reactor.position_request = None;
     }
     pub(crate) fn has_pending_io(&self) -> bool {
         !self.stream.output.is_empty()
@@ -1303,12 +1313,15 @@ impl Client {
             .reactor
             .control
             .is_some_and(|(_, deadline)| now >= deadline)
-            || self
-                .reactor
-                .position
-                .is_some_and(|(_, deadline)| now >= deadline)
         {
-            return Err(wait::correlated_deadline());
+            return Err(wait::correlated_deadline(self.reactor.control_request));
+        }
+        if self
+            .reactor
+            .position
+            .is_some_and(|(_, deadline)| now >= deadline)
+        {
+            return Err(wait::correlated_deadline(self.reactor.position_request));
         }
         let (progressed, _) = self.stream.progress(None)?;
         self.reactor.progressed = progressed;
@@ -1409,7 +1422,10 @@ impl Client {
             .ok_or_else(|| TcpError::new("request ID space exhausted"))?;
         let size = self.stream.queue_size(id, request, self.frame_limit)?;
         if Instant::now() >= deadline {
-            return Err(TcpError::new("position output admission deadline expired"));
+            return Err(TcpError::new(format!(
+                "position output admission deadline expired ({})",
+                request_kind_name(request)
+            )));
         }
         if !self.stream.can_queue(size) {
             return Ok(false);
@@ -1417,6 +1433,7 @@ impl Client {
         let id = self.reactor.allocate_id()?;
         self.stream.queue(id, request, self.frame_limit)?;
         self.reactor.position = Some((id, deadline));
+        self.reactor.position_request = Some(request_kind_name(request));
         self.trace_control_submit(id, request);
         Ok(true)
     }
@@ -1429,6 +1446,7 @@ impl Client {
         let response = self.reactor.position_result.take()?;
         self.trace_control_complete(id, !matches!(&response, Response::Error(_)));
         self.reactor.position = None;
+        self.reactor.position_request = None;
         Some(match response {
             Response::Error(error) => Err(error.into()),
             response => Ok(response),
@@ -1452,7 +1470,7 @@ impl Client {
             .ok_or_else(|| TcpError::new("request ID space exhausted"))?;
         let size = self.stream.queue_size(id, request, self.frame_limit)?;
         if Instant::now() >= deadline {
-            return Err(wait::admission_deadline());
+            return Err(wait::admission_deadline(Some(request_kind_name(request))));
         }
         if !self.stream.can_queue(size) {
             return Ok(false);
@@ -1460,6 +1478,7 @@ impl Client {
         let id = self.reactor.allocate_id()?;
         self.stream.queue(id, request, self.frame_limit)?;
         self.reactor.control = Some((id, deadline));
+        self.reactor.control_request = Some(request_kind_name(request));
         self.reactor.control_decode_ns = 0;
         self.reactor.control_profiled = false;
         self.trace_control_submit(id, request);
@@ -1474,6 +1493,7 @@ impl Client {
         let response = self.reactor.control_result.take()?;
         self.trace_control_complete(id, !matches!(&response, Response::Error(_)));
         self.reactor.control = None;
+        self.reactor.control_request = None;
         self.reactor.control_profiled = false;
         self.reactor.control_decode_ns = 0;
         Some(match response {
@@ -1504,7 +1524,7 @@ impl Client {
                 break;
             }
             if Instant::now() >= deadline {
-                return Err(wait::admission_deadline());
+                return Err(wait::admission_deadline(Some(request_kind_name(request))));
             }
             if let Err(error) = self.progress_correlated() {
                 self.fail_connection();
@@ -1523,6 +1543,7 @@ impl Client {
             profile.request_encode_count += 1;
         }
         self.reactor.control = Some((id, deadline));
+        self.reactor.control_request = Some(request_kind_name(request));
         self.reactor.control_decode_ns = 0;
         self.reactor.control_profiled = profile.is_some();
         self.trace_control_submit(id, request);
@@ -1538,6 +1559,7 @@ impl Client {
             {
                 self.trace_control_complete(id, !matches!(&response, Response::Error(_)));
                 self.reactor.control = None;
+                self.reactor.control_request = None;
                 self.reactor.control_profiled = false;
                 if let Some(profile) = profile.as_deref_mut() {
                     profile.exchange_ns += began.map_or(0, elapsed_ns);
