@@ -137,6 +137,38 @@ class SsdFloorTests(unittest.TestCase):
                 self.assertIn("--rw=randread", argv)
                 self.assertIn("--iodepth=1", argv)
 
+    def test_reviewed_ssd_floor_result_completes_on_the_controller(self):
+        import base64
+        import cloud_campaign
+        job = next(job for job in cloud_campaign.floor_cells(
+            cloud_campaign.FLOOR_CELLS_V1, prefix="t-", backend="tidehunter_nvme_rdma", owner_count=5)
+            if job["case_kind"] == "ssd_floor")
+        block = job["ssd"]["block_bytes"]
+        raw = {"jobs": [{"read": {"total_ios": 2, "io_bytes": 2 * block, "runtime": 10000,
+                                  "clat_ns": {"percentile": {"50.000000": 1, "90.000000": 2,
+                                                             "99.000000": 2, "99.900000": 3},
+                                              "mean": 2, "bins": []}},
+                         "write": {"total_ios": 0}, "elapsed": 10, "error": 0, "iodepth_level": {"1": 100.0}}]}
+        log = f"1, 900, 0, {block}, 0\n2, 950, 0, {block}, {block}\n".encode()
+        guest = {"raw_base64": base64.b64encode(json.dumps(raw).encode()).decode(),
+                 "lat_base64": base64.b64encode(log).decode(), "argv": ["fio"],
+                 "device_identity": "259:0", "scratch": {}, "opened_read_only": True,
+                 "actual_direct": True, "host_index": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            run = object.__new__(controller.Controller)
+            run.root = Path(tmp)
+            run.config = {"binary_blake2b512": "0" * 128}
+            run.active_nvme = run.active_tide = run.active_backend = None
+            run.monitoring_attempted, run.monitoring_events = False, []
+            with patch.object(run, "select_monitoring", create=True), \
+                 patch.object(run, "finish_monitoring", create=True), \
+                 patch.object(run, "guard", create=True), patch.object(run, "stop_tide", create=True), \
+                 patch.object(run, "remaining", create=True, return_value=600), \
+                 patch.object(run, "request", create=True, return_value=guest):
+                receipt = run.run_floor_case(job)
+            self.assertEqual(receipt["status"], "completed", receipt.get("error"))
+            self.assertIn("ssd_floor_result", receipt)
+
 
 class CaseTelemetryTests(unittest.TestCase):
     def test_start_rows_leave_the_case_directory_fresh_and_join_it_at_end(self):
