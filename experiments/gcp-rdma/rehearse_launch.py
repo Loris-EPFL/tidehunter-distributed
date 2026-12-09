@@ -148,6 +148,11 @@ def seal_campaign_set(args):
     return seal_plan.parse(args.seal_campaigns)
 
 
+# A rehearsal-only campaign is never sealed; it runs the package of the sealed
+# campaign it rehearses.
+SEALED_FOR_REHEARSAL = {'b-twin-rehearsal': 'b-twin'}
+
+
 def require_sealed_campaign(seal, campaign):
     """A completed seal must cover the campaign this rehearsal launches.
 
@@ -158,7 +163,7 @@ def require_sealed_campaign(seal, campaign):
     if not manifest.is_file():
         raise RehearsalError('seal has no campaign manifest: ' + str(manifest))
     sealed = json.loads(manifest.read_text()).get('campaign_set')
-    if not isinstance(sealed, list) or campaign not in sealed:
+    if not isinstance(sealed, list) or SEALED_FOR_REHEARSAL.get(campaign, campaign) not in sealed:
         raise RehearsalError('seal campaigns %r do not cover the %s launch'
                              % (sealed, campaign))
 
