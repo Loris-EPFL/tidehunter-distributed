@@ -1038,13 +1038,17 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
                 "shapes", "arms", "durability_tier", "visibility", "recovery", "tiers",
                 "cohorts", "cache", "cache_on_tiers", "client_shards", "oracle_presence",
                 "legacy_case_ids", "headline_repeats", "queue_cells", "cell_series",
-                "owner_wal_geometry", "drop_synchronous_reads", "capture_block_sizes"}
+                "owner_wal_geometry", "drop_synchronous_reads", "capture_block_sizes",
+                "host_setup", "continue_on_case_failure", "max_failed_cases"}
     if not required <= set(spec) or set(spec) - required - optional:
         raise ValueError("cloud matrix requires its explicit schema")
     if spec["schema_version"] != 1 or isinstance(spec["seed"], bool) or not isinstance(spec["seed"], int):
         raise ValueError("invalid cloud schema/seed")
+    # The larger-than-memory windows (W2 and its native twin) reserve a full
+    # hour per case; every other spec keeps the historical ten-minute cap.
+    case_deadline_upper = 3600 if spec.get("selection") in ("campaign_b_w2", "campaign_b_twin") else 600
     for name, lower, upper in (("repeats", 1, 10), ("keys", 1024, 65536), ("max_cases", 1, 2000),
-                              ("offered_seconds", 2, 60), ("case_deadline_seconds", 60, 600),
+                              ("offered_seconds", 2, 60), ("case_deadline_seconds", 60, case_deadline_upper),
                               ("hard_deadline_seconds", 3600, 21600), ("export_reserve_seconds", 300, 1800)):
         value = spec[name]
         if isinstance(value, bool) or not isinstance(value, int) or not lower <= value <= upper:

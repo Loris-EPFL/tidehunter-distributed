@@ -3611,6 +3611,85 @@ def guest_operation(config, request, clients, *, local_mode=None):
             if "host_cpu_sampler" in state:
                 result["host_cpu"] = owner_ftrace.stop_cpu(state["host_cpu_sampler"])
         return result
+    if action == "host_setup":
+        if set(request) != {"index", "action", "apply", "dirty_bytes", "dirty_background_bytes",
+                            "page_cache_bytes"}:
+            raise SafetyError("host_setup request keys")
+        stated_apply = request["apply"]
+        dirty_bytes = request["dirty_bytes"]
+        dirty_background_bytes = request["dirty_background_bytes"]
+        page_cache_bytes = request["page_cache_bytes"]
+        if (type(stated_apply) is not bool or type(dirty_bytes) is not int or dirty_bytes <= 0
+                or type(dirty_background_bytes) is not int or dirty_background_bytes <= 0
+                or (page_cache_bytes is not None
+                    and (type(page_cache_bytes) is not int or page_cache_bytes <= 0))):
+            raise SafetyError("host_setup values")
+
+        def vm_values():
+            values = {}
+            for name in ("dirty_bytes", "dirty_background_bytes", "dirty_ratio",
+                         "dirty_background_ratio", "swappiness"):
+                values[name] = int((Path("/proc/sys/vm") / name).read_text().strip())
+            return values
+
+        def meminfo():
+            wanted = ("MemTotal", "MemAvailable", "Cached", "HugePages_Total", "Hugepagesize")
+            values = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                name, _, rest = line.partition(":")
+                if name in wanted:
+                    values[name] = int(rest.split()[0])
+            return values
+
+        pretty_name = None
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith("PRETTY_NAME="):
+                pretty_name = line.split("=", 1)[1].strip().strip('"')
+        cpu_model = None
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+        nvme_models = {path.parts[3]: path.read_text().strip()
+                       for path in sorted(Path("/sys/block").glob("nvme*/device/model"))}
+        infiniband = Path("/sys/class/infiniband")
+        irdma_version = Path("/sys/module/irdma/version")
+        record = {"kernel": command(["uname", "-r"], timeout=10).strip(),
+                  "cmdline": Path("/proc/cmdline").read_text().strip(),
+                  "os_pretty_name": pretty_name,
+                  "vm": vm_values(),
+                  "meminfo": meminfo(),
+                  "cpus": int(command(["nproc"], timeout=10).strip()),
+                  "cpu_model": cpu_model,
+                  "nvme_models": nvme_models,
+                  "infiniband": sorted(path.name for path in infiniband.iterdir())
+                                 if infiniband.is_dir() else [],
+                  "irdma_version": irdma_version.read_text().strip() if irdma_version.is_file() else None,
+                  "run_root_fstype": command(["findmnt", "-T", str(root), "-no", "FSTYPE"],
+                                             timeout=10).strip(),
+                  "apply": stated_apply,
+                  "page_cache_bytes": page_cache_bytes}
+        if stated_apply:
+            # Record-only mode writes the receipt and changes nothing; apply owns
+            # the whole-machine writeback and hugepage reservation.
+            Path("/proc/sys/vm/dirty_bytes").write_text(str(dirty_bytes))
+            Path("/proc/sys/vm/dirty_background_bytes").write_text(str(dirty_background_bytes))
+            record["vm_after"] = vm_values()
+            if page_cache_bytes is not None:
+                Path("/proc/sys/vm/compact_memory").write_text("1")
+                meminfo_before = record["meminfo"]
+                pages = ((meminfo_before["MemTotal"] * 1024 - page_cache_bytes - 4 * 1024**3)
+                         // (meminfo_before["Hugepagesize"] * 1024))
+                if pages <= 0:
+                    raise SafetyError("hugepage reservation short")
+                Path("/proc/sys/vm/nr_hugepages").write_text(str(pages))
+                meminfo_after = meminfo()
+                record["hugepages_requested"] = pages
+                record["meminfo_after"] = meminfo_after
+                if meminfo_after["HugePages_Total"] < 0.98 * pages:
+                    raise SafetyError("hugepage reservation short")
+        (root / "host-setup.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        return record
     case = request["case_id"]
     if action == "tide_slice_cleanup":
         return cleanup_owner_slice(config, case, physical_index)
@@ -6149,11 +6228,13 @@ class Controller:
                 analyze.admit_ack_contract(backend, summary["backend"], job.get("ack_contract", "synced"))
                 if manifest["status"] == "completed":
                     cloud_campaign.admit_redrain_arm(job, summary["backend"])
-                    # The executed manifest binds the normalized config the binary
-                    # ran; its remote document must name the planned arm. The
-                    # enclosing admission handler wraps a mismatch as SafetyError.
+                    # verify_run_identity above bound the executed manifest to the
+                    # admitted config; its remote document must name the planned
+                    # arm. The enclosing admission handler wraps a mismatch as
+                    # SafetyError.
                     cloud_campaign.admit_publication_arm(
-                        job, manifest["run"]["config"]["backend"]["options"].get("external_remote_config"))
+                        job, (manifest.get("run") or {}).get("config", {}).get("backend", {})
+                             .get("options", {}).get("external_remote_config"))
                 cloud_campaign.admit_replay_summary(admitted, summary)
                 capacity = cloud_campaign.admit_capacity_step(
                     job, manifest, completed=manifest["status"] == "completed")
@@ -6876,6 +6957,23 @@ class Controller:
                 dump(self.root / "trace-capability.json", capability)
                 if any(proof.get("cleanup_complete") is not True for proof in probes):
                     raise InfrastructureError("trace capability probe teardown unconfirmed")
+            host_setup = self.config["spec"].get("host_setup")
+            if host_setup is not None:
+                # One recorded host-setup receipt per host before the first case;
+                # a short hugepage reservation fails the window here, not mid-case.
+                twin = native_twin_fleet(self.config)
+                directory = self.root / "host-setup"
+                directory.mkdir(parents=True, exist_ok=True)
+                for index in range(-1, len(self.config["fleet"]["nodes"])):
+                    page_cache_bytes = (host_setup.get("twin_page_cache_bytes") if twin else None) \
+                        if index == -1 else host_setup.get("owner_page_cache_bytes")
+                    result = self.request(
+                        index, {"action": "host_setup", "apply": host_setup["apply"],
+                                "dirty_bytes": host_setup["dirty_bytes"],
+                                "dirty_background_bytes": host_setup["dirty_background_bytes"],
+                                "page_cache_bytes": page_cache_bytes},
+                        timeout=300)
+                    dump(directory / ("host-%d.json" % (index + 1)), result)
             active_block = None
             for position, job in enumerate(jobs):
                 self.client_runtime_seconds(self.config["spec"]["case_deadline_seconds"])
