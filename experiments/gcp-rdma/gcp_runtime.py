@@ -209,7 +209,8 @@ def validate_runtime(config):
             raise RuntimeSafetyError('missing ' + name)
     spec = config.get('spec') if isinstance(config.get('spec'), dict) else {}
     _run(config.get('run_id')); _sha(config.get('source_sha256'))
-    _fleet(config.get('fleet'), solo=spec.get('mode') == 'native-twin')
+    _fleet(config.get('fleet'), solo=(spec.get('mode') == 'native-twin'
+                                      or spec.get('native_twin') is not None))
     if _deadline(config.get('deadline_utc')) <= time.time():
         raise RuntimeSafetyError('runtime has expired')
     if not time.time() < _deadline(config.get('campaign_deadline_utc')) <= _deadline(config['deadline_utc']) - 60:

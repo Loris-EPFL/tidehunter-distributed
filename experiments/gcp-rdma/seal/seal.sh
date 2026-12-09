@@ -352,6 +352,11 @@ if 'native-twin' in configs:
     # five-owner campaign's pinned image_qualification, which the seal cannot mint.
     configs['native-twin'] = dict(config, image=base_image,
                                   qualification_profile='full')
+if 'b-twin' in configs:
+    # The campaign-B twin boots the same already-qualified image; its GO injects
+    # the pinned full-profile image_qualification, which the seal cannot mint.
+    configs['b-twin'] = dict(config, image=base_image,
+                             qualification_profile='full')
 for name, spec in specs.items():
     manual_campaign._check_config(configs[name], spec, surcharges[name])
     root = out / 'campaigns' / name / 'package-root'
@@ -397,7 +402,7 @@ for name in names:
         'gate': plan['campaign'],
         'dry_run_file': str(out / ('dry-run-' + name + '.json')),
         **({'pinned_image_qualification_required': True}
-           if name == 'native-twin' else {}),
+           if name in ('native-twin', 'b-twin') else {}),
         'run_arguments': {
             'config': configs[name],
             'spec_path': str(root / 'spec.json'),

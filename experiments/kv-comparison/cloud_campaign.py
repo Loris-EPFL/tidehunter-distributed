@@ -62,6 +62,13 @@ DEFAULT_RECOVERY = "native"
 NVMEOF_PATH_SELECTIONS = ("nvmeof_path_compact", "nvmeof_path_core", "nvmeof_path_fix", "nvmeof_first_put", "nvmeof_contracts", "nvmeof_contracts_crossing", "nvmeof_contracts_crossing2", "nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2")
 REDRAIN_AB_SELECTION = "nvmeof_p16_redrain_ab"
 CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin")
+CAMPAIGN_B_ARM_P_OVERRIDES = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
+                              "publication_defer_finalize": True}
+CAMPAIGN_B_REHEARSAL_SELECTION = "campaign_b_twin_rehearsal"
+CAMPAIGN_B_REHEARSAL_KEYS = 81_920
+# Engine limits of the 320 GiB larger-than-memory dataset: a 352 GiB byte
+# bound, 6 million keys and a one-hour case deadline.
+CAMPAIGN_B_CASE_LIMITS = {"max_keys": 6_000_000, "max_bytes": 377_957_122_048, "deadline_seconds": 3600}
 WRITE_ENGINE_ARCHIVE_LIMIT_BYTES = {
     "nvmeof_p13_write_engine": 12_874_071_655,
     REDRAIN_AB_SELECTION: 4_177_736_500,
@@ -1647,7 +1654,8 @@ def _contract_core_matrix(spec, sources):
     return jobs
 
 
-FOCUSED_SELECTIONS = ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS)
+FOCUSED_SELECTIONS = ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
+                      "campaign_b_w1", "campaign_b_w2")
 FOCUSED_COUNTS = {"nvmeof_path_compact": 123, "nvmeof_path_core": 53, "nvmeof_path_fix": 29,
                   "nvmeof_first_put": 12, "nvmeof_contracts": 30, "nvmeof_contracts_crossing": 31,
                   "nvmeof_contracts_crossing2": 32, "nvmeof_parallel_writes": 44, "nvmeof_single_caller": 20, "valkey_rdma_reads": 22,
@@ -1661,6 +1669,9 @@ FOCUSED_COUNTS["nvmeof_p9_write_engine"] = 18
 FOCUSED_COUNTS["nvmeof_p13_write_engine"] = 50
 FOCUSED_COUNTS[REDRAIN_AB_SELECTION] = 20
 FOCUSED_COUNTS[Q0_SELECTION] = 60
+FOCUSED_COUNTS["campaign_b_w1"] = 37
+FOCUSED_COUNTS["campaign_b_w2"] = 6
+FOCUSED_COUNTS["campaign_b_twin"] = 4
 FOCUSED_COUNTS["nvmeof_f7_highmem32"] = 8
 FOCUSED_COUNTS["nvmeof_f9_tools"] = 34
 NVMEOF_PATH_NATIVE_SETTING_KEYS = ("native_shards", "native_wal_geometry")
@@ -1706,6 +1717,9 @@ _FOCUSED_GROUP_COUNTS = {
     "nvmeof_reads_geometry_rest2": {"G24C": 6, "G24W": 8, "G24N": 4},
     "valkey_rdma_reads": {"G25R": 12, "G25M": 2, "G25A": 8},
     "nvmeof_f9_tools": {"G33F": 8, "G33A": 26},
+    "campaign_b_w1": {"CB1": 30},
+    "campaign_b_w2": {"CB2": 6},
+    "campaign_b_twin": {"CBT": 4},
 }
 
 
@@ -1713,6 +1727,10 @@ def selection_owner_hosts(selection):
     """Return the reviewed layout's owner host count."""
     if selection in M3_SELECTIONS:
         return dict(zip(M3_SELECTIONS, (1, 2, 5, 5, 2, 2, 2, 2)))[selection]
+    if selection in ("campaign_b_w1", "campaign_b_w2"):
+        return 5
+    if selection in ("campaign_b_twin", CAMPAIGN_B_REHEARSAL_SELECTION):
+        return 0
     return 1
 
 
@@ -2834,7 +2852,151 @@ def q0_matrix(spec):
     return jobs
 
 
+CAMPAIGN_B_NATIVE_POP = ("arm", "durability_tier", "nvmeof_route", "nvmeof_target", "target_io",
+                         "owner_count", "owner_topology", "owner_polling", "owner_wal_geometry",
+                         "owner_wal_prewrite", "owner_read_resident_first", "live_max_inflight_requests",
+                         "remote_config_overrides", "measurement_sizing", "thread_cpu_sampling",
+                         "device_counters", "history_persistence", "read_lanes",
+                         "live_write_mode", "live_export_mode", "live_inline_reads",
+                         "live_io_queues", "live_io_queue_size", "live_poll_queues",
+                         "live_lease_ahead", "live_polled_writes")
+
+
+def _campaign_b_source():
+    """The first planned redrain job: the reviewed six-host TideHunter cell."""
+    source = copy.deepcopy(make_focused_matrix(REDRAIN_AB_SELECTION)[0])
+    source["owner_count"] = 5
+    # Write-engine planning metadata is not a campaign-B bound.
+    source.pop("measurement_sizing", None)
+    return source
+
+
+def _campaign_b_cell(result, source, selection, group, label, arm, repeat=0, **overrides):
+    """One campaign-B cell; its arm binds the remote overrides into the job."""
+    stated = {"arm": arm, "repeat": repeat, "profile": f"{group}-{label}-r{repeat}",
+              "remote_config_overrides": copy.deepcopy(CAMPAIGN_B_ARM_P_OVERRIDES) if arm == "P" else {}}
+    stated.update(copy.deepcopy(overrides))
+    return _clone_job(result, selection, source, group, case_label=label, **stated)
+
+
+def _campaign_b_w1():
+    """Floors, the arm-P smoke and stall, the synchronous tier, the D-P-P-D
+    publication A/B cells and the read cells, in execution order."""
+    source = _campaign_b_source()
+    jobs = floor_cells(FLOOR_CELLS_V1, prefix="cb1-", backend="tidehunter_nvme_rdma", owner_count=5)
+    _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", "smoke-p", "P",
+                     value_size=64, concurrency=1, keys=262_144, measurement_seconds=10)
+    _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", "stall-64k", "P",
+                     value_size=65_536, concurrency=8, keys=16_384,
+                     owner_wal_geometry="research", owner_wal_prewrite=True,
+                     measurement_operations=98_304)
+    for concurrency in (1, 4):
+        _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", f"sync-c{concurrency}", "D",
+                         value_size=64, concurrency=concurrency, keys=262_144,
+                         durability_tier="synchronous", measurement_seconds=20)
+    for label, shape in (
+            ("ab-put64-c1", {"value_size": 64, "concurrency": 1, "keys": 262_144}),
+            ("ab-put64-c4", {"value_size": 64, "concurrency": 4, "keys": 262_144}),
+            ("ab-put64-c8", {"value_size": 64, "concurrency": 8, "keys": 262_144}),
+            ("ab-put64k-c4", {"value_size": 65_536, "concurrency": 4, "keys": 16_384,
+                              "owner_wal_geometry": "research"}),
+            ("ab-mixed1k-c8", {"value_size": 1024, "concurrency": 8, "keys": 1_048_576,
+                               "mix": mix(read=45, put=45, delete=5, missing_read=5)})):
+        for arm, repeat in (("D", 0), ("P", 1), ("P", 2), ("D", 3)):
+            _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", f"{label}-{arm}", arm,
+                             repeat=repeat, measurement_seconds=20, **shape)
+    for label, shape in (
+            ("read-1k-c1", {"mix": mix(read=100), "value_size": 1024, "concurrency": 1,
+                            "keys": 1_048_576}),
+            ("read-1k-c4", {"mix": mix(read=100), "value_size": 1024, "concurrency": 4,
+                            "keys": 1_048_576}),
+            ("read-1k-c8", {"mix": mix(read=100), "value_size": 1024, "concurrency": 8,
+                            "keys": 1_048_576}),
+            ("read-64k-c8", {"mix": mix(read=100), "value_size": 65_536, "concurrency": 8,
+                             "keys": 16_384}),
+            ("read-many64-4k-c8", {"mix": mix(get_many=100), "value_size": 4096, "concurrency": 8,
+                                   "keys": 262_144, "batch_size": 64}),
+            ("read-1k-c8-poll2", {"mix": mix(read=100), "value_size": 1024, "concurrency": 8,
+                                  "keys": 1_048_576, "live_poll_queues": 2})):
+        _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", label, "D",
+                         measurement_seconds=20, case_kind="live_read", **shape)
+    return jobs
+
+
+def _campaign_b_w2():
+    """The 320 GiB larger-than-memory cells; every case gets a fresh fill."""
+    source = _campaign_b_source()
+    jobs = []
+    base = {"keys": 5_242_880, "value_size": 65_536, "measurement_seconds": 60,
+            "owner_wal_geometry": "native_default", "case_limits": dict(CAMPAIGN_B_CASE_LIMITS)}
+    for label, arm, shape in (
+            ("L1", "D", {"mix": mix(read=100), "concurrency": 8, "case_kind": "live_read"}),
+            ("L2", "D", {"mix": mix(read=100), "concurrency": 1, "case_kind": "live_read"}),
+            ("L3", "D", {"mix": mix(read=100), "concurrency": 8, "case_kind": "live_read",
+                         "distribution": {"zipf": {"exponent": 2}}}),
+            ("L4", "D", {"mix": mix(read=50, put=50), "concurrency": 8}),
+            ("L5", "P", {"mix": mix(read=50, put=50), "concurrency": 8}),
+            ("L6", "D", {"mix": mix(get_many=100), "concurrency": 8, "case_kind": "live_read",
+                         "batch_size": 8})):
+        _campaign_b_cell(jobs, source, "campaign_b_w2", "CB2", label, arm, **base, **shape)
+    return jobs
+
+
+def _campaign_b_native(job):
+    """The native-twin conversion of one campaign-B cell (reviewed twin recipe)."""
+    native = {**job, "backend": "native", "native_durability": "page_cache",
+              "native_wal_geometry": "native_default"}
+    for name in CAMPAIGN_B_NATIVE_POP:
+        native.pop(name, None)
+    return native
+
+
+def _campaign_b_twin():
+    """T1-T4: the native twins of W2's L1-L4 on the same 320 GiB dataset."""
+    w2 = _campaign_b_w2()
+    jobs = []
+    for index, label in enumerate(("T1", "T2", "T3", "T4")):
+        _clone_job(jobs, "campaign_b_twin", _campaign_b_native(w2[index]), "CBT",
+                   case_label=label, profile=f"CBT-{label}-r0", repeat=0)
+    return jobs
+
+
+def _campaign_b_twin_rehearsal():
+    """The scaled rehearsal twin; its second case fails on a 1 s preload deadline."""
+    jobs = []
+    for index, job in enumerate(_campaign_b_twin()):
+        scaled = {**job, "keys": CAMPAIGN_B_REHEARSAL_KEYS, "measurement_seconds": 5,
+                }
+        _clone_job(jobs, CAMPAIGN_B_REHEARSAL_SELECTION, scaled, "CBTR",
+                   case_label=f"T{index + 1}", profile=f"CBTR-T{index + 1}-r0", repeat=0)
+        if index == 0:
+            failed = {**scaled, "case_limits": {**scaled["case_limits"], "deadline_seconds": 1}}
+            _clone_job(jobs, CAMPAIGN_B_REHEARSAL_SELECTION, failed, "CBTR",
+                       case_label="T0-fail", profile="CBTR-T0-fail-r0", repeat=0)
+    return jobs
+
+
+def _campaign_b_cases(selection):
+    """The campaign-B cell set of one reviewed selection."""
+    if selection == "campaign_b_w1":
+        jobs = _campaign_b_w1()
+    elif selection == "campaign_b_w2":
+        jobs = _campaign_b_w2()
+    elif selection == "campaign_b_twin":
+        jobs = _campaign_b_twin()
+    elif selection == CAMPAIGN_B_REHEARSAL_SELECTION:
+        jobs = _campaign_b_twin_rehearsal()
+    else:
+        raise ValueError("unknown campaign-B selection")
+    ids = [job["case_id"] for job in jobs]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate campaign-B case ID")
+    return jobs
+
+
 def make_focused_matrix(selection):
+    if selection in CAMPAIGN_B_SELECTIONS or selection == CAMPAIGN_B_REHEARSAL_SELECTION:
+        return _campaign_b_cases(selection)
     if selection not in FOCUSED_SELECTIONS:
         raise ValueError("unknown focused selection")
     if selection in M3_SELECTIONS:
@@ -3041,7 +3203,8 @@ def validate_focused_job(job):
         raise ValueError("focused case_id is required")
     candidates = (make_focused_matrix(job["selection"])
                   if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
-                                              *CAMPAIGN_B_SELECTIONS) else _focused_jobs())
+                                              *CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION)
+                  else _focused_jobs())
     expected = next((item for item in candidates if item["case_id"] == case_id), None)
     if expected is None or not _focused_exact(job, expected):
         raise ValueError("focused job differs from the exact reviewed case")
