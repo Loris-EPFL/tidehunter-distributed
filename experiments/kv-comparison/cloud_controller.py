@@ -3711,7 +3711,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
             except (OSError, ValueError):
                 pass
         try:
-            dmesg_text = command(["dmesg"], timeout=30)
+            dmesg_text = command(["dmesg"], timeout=10)
         except Exception:
             dmesg_text = ""
         return {"case_id": case_id, "phase": phase, "utc": utc().isoformat(),
@@ -6698,21 +6698,32 @@ class Controller:
         """Record every host's device and pressure state around one case.
 
         Telemetry never fails a case: an unreachable host is recorded as an
-        error row, and a failed snapshot is simply absent.
+        error row, and a failed snapshot is simply absent. A phase stops
+        asking hosts after its first timeout, and the end phase yields to
+        the export reserve.
         """
         if self.config["spec"].get("case_telemetry") is not True:
             return
         try:
+            if (phase == "end"
+                    and self.remaining() <= self.config["spec"]["export_reserve_seconds"]):
+                return
             directory = self.root / "cases" / job["case_id"]
             directory.mkdir(parents=True, exist_ok=True)
+            timed_out = False
             for index in range(-1, len(self.config["fleet"]["nodes"])):
+                name = "case-host-%d-%s.json" % (index + 1, phase)
+                if timed_out:
+                    dump(directory / name, {"error": "skipped after an earlier host timeout"})
+                    continue
                 try:
                     result = self.request(index, {"action": "case_telemetry",
                                                   "case_id": job["case_id"], "phase": phase},
-                                          case=job["case_id"], timeout=60)
+                                          case=job["case_id"], timeout=20)
                 except Exception as exc:
+                    timed_out = True
                     result = {"error": type(exc).__name__ + ": " + str(exc)[:256]}
-                dump(directory / ("case-host-%d-%s.json" % (index + 1, phase)), result)
+                dump(directory / name, result)
         except Exception:
             # A snapshot failure is deliberately silent: telemetry never fails
             # a case, and the checkpoint proceeds without the missing rows.
