@@ -673,7 +673,7 @@ class LaunchPlanTests(unittest.TestCase):
     def test_plan_declares_the_five_owner_matrix(self):
         args = rehearse_launch.parse_args(['--dry-run'])
         # 408.76 recorded spend plus the two-and-a-half-hour fleet ceiling
-        # 60.42 fits 495.00, so the plan is exercised against the repository budget.
+        # 60.42 fits the 790.00 watch stop, so the plan is exercised against the repository budget.
         document = rehearse_launch.plan(args, 'f' * 40)
         self.assertEqual(document['spec']['cells'], 110)
         self.assertEqual(document['spec']['matrix_sha256'],
@@ -685,7 +685,7 @@ class LaunchPlanTests(unittest.TestCase):
     def test_native_twin_plan_is_solo_and_needs_no_rdma(self):
         args = rehearse_launch.parse_args(['--dry-run', '--campaign', 'native-twin'])
         # The paired gate bundles the two-and-a-half-hour five-owner ceiling with
-        # the twin: 408.76 + 60.42 + 16.12 = 485.30 fits 495.00, so the plan is
+        # the twin: 408.76 + 60.42 + 16.12 = 485.30 fits the 790.00 watch stop, so the plan is
         # exercised against the repository budget.
         budget = manual_campaign.gcp_budget.load()['campaign']
         with patch.object(manual_campaign.gcp_budget, 'load',
