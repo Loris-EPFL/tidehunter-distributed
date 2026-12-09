@@ -62,7 +62,8 @@ DEFAULT_RECOVERY = "native"
 NVMEOF_PATH_SELECTIONS = ("nvmeof_path_compact", "nvmeof_path_core", "nvmeof_path_fix", "nvmeof_first_put", "nvmeof_contracts", "nvmeof_contracts_crossing", "nvmeof_contracts_crossing2", "nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2")
 REDRAIN_AB_SELECTION = "nvmeof_p16_redrain_ab"
 CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin",
-                         "campaign_b_w3", "campaign_b_w3_rehearsal")
+                         "campaign_b_w3", "campaign_b_w3_rehearsal",
+                         "campaign_b_w4_k", "campaign_b_w4_k_rehearsal")
 CAMPAIGN_B_ARM_P_OVERRIDES = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
                               "publication_defer_finalize": True}
 # The D arm is now explicit: the engine defaults to the P arm values
@@ -1670,7 +1671,8 @@ def _contract_core_matrix(spec, sources):
 
 
 FOCUSED_SELECTIONS = ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
-                      "campaign_b_w1", "campaign_b_w2")
+                      "campaign_b_w1", "campaign_b_w2", "campaign_b_w4_k",
+                      "campaign_b_w4_k_rehearsal")
 FOCUSED_COUNTS = {"nvmeof_path_compact": 123, "nvmeof_path_core": 53, "nvmeof_path_fix": 29,
                   "nvmeof_first_put": 12, "nvmeof_contracts": 30, "nvmeof_contracts_crossing": 31,
                   "nvmeof_contracts_crossing2": 32, "nvmeof_parallel_writes": 44, "nvmeof_single_caller": 20, "valkey_rdma_reads": 22,
@@ -1689,6 +1691,8 @@ FOCUSED_COUNTS["campaign_b_w2"] = 6
 FOCUSED_COUNTS["campaign_b_twin"] = 4
 FOCUSED_COUNTS["campaign_b_w3"] = 103
 FOCUSED_COUNTS["campaign_b_w3_rehearsal"] = 33
+FOCUSED_COUNTS["campaign_b_w4_k"] = 26
+FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"] = 17
 FOCUSED_COUNTS["nvmeof_f7_highmem32"] = 8
 FOCUSED_COUNTS["nvmeof_f9_tools"] = 34
 NVMEOF_PATH_NATIVE_SETTING_KEYS = ("native_shards", "native_wal_geometry")
@@ -1745,7 +1749,8 @@ def selection_owner_hosts(selection):
     if selection in M3_SELECTIONS:
         return dict(zip(M3_SELECTIONS, (1, 2, 5, 5, 2, 2, 2, 2)))[selection]
     if selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_w3",
-                     "campaign_b_w3_rehearsal"):
+                     "campaign_b_w3_rehearsal", "campaign_b_w4_k",
+                     "campaign_b_w4_k_rehearsal"):
         return 5
     if selection == "campaign_b_w4_paper_native":
         return 0
@@ -3290,6 +3295,9 @@ def _campaign_b_cases(selection):
         jobs = _campaign_b_w3()
     elif selection == "campaign_b_w3_rehearsal":
         jobs = _campaign_b_w3_rehearsal()
+    elif selection in ("campaign_b_w4_k", "campaign_b_w4_k_rehearsal"):
+        import w4_campaign
+        jobs = w4_campaign.matrix(selection)
     else:
         raise ValueError("unknown campaign-B selection")
     ids = [job["case_id"] for job in jobs]
@@ -3418,7 +3426,8 @@ def _focused_exact(actual, expected):
 
 
 FLOOR_CASE_KINDS = ("net_floor", "ssd_floor", "fio_floor", "ssd_write_floor")
-NET_FLOOR_TOOLS = ("ib_send_lat", "ib_read_lat", "ib_write_lat", "fi_pingpong", "tcp_rtt")
+NET_FLOOR_TOOLS = ("ib_send_lat", "ib_read_lat", "ib_write_lat", "fi_pingpong", "tcp_rtt",
+                   "ib_read_bw", "ib_send_bw")
 FLOOR_BLOCK_BYTES = (4096, 8192, 65536)
 
 
@@ -3449,14 +3458,21 @@ def validate_floor_job(job):
     kind = job["case_kind"]
     if kind == "net_floor":
         net = job.get("net")
-        if not isinstance(net, dict) or set(net) != {"tool", "mode", "interface", "provider",
-                                                    "endpoint", "sizes", "iterations", "warmup",
-                                                    "peer_index"}:
+        # The bandwidth tools add one dimension: the queue (QP) count.
+        bandwidth = isinstance(net, dict) and isinstance(net.get("tool"), str) \
+            and net["tool"].endswith("_bw")
+        keys = {"tool", "mode", "interface", "provider", "endpoint", "sizes",
+                "iterations", "warmup", "peer_index"}
+        if bandwidth:
+            keys.add("qps")
+        if not isinstance(net, dict) or set(net) != keys:
             raise ValueError("net floor requires its exact schema")
         if (net["tool"] not in NET_FLOOR_TOOLS or net["mode"] not in ("polled", "event")
                 or net["interface"] not in ("rdma0", "tcp")
                 or net["provider"] is not None or net["endpoint"] is not None):
             raise ValueError("invalid net floor tool, mode or interface")
+        if bandwidth and not _floor_uint(net.get("qps"), minimum=1, maximum=16):
+            raise ValueError("invalid net floor queue count")
         sizes = net["sizes"]
         if (not isinstance(sizes, list) or not 1 <= len(sizes) <= 8
                 or any(not _floor_uint(size, minimum=1) for size in sizes)
@@ -3480,9 +3496,11 @@ def validate_floor_job(job):
         fio = job.get("fio")
         if (not isinstance(fio, dict) or fio.get("location") not in ("local_file", "nvmeof_namespace")
                 or fio.get("block_bytes") not in FLOOR_BLOCK_BYTES
-                or fio.get("queue_depth") not in (1, 16)
+                or fio.get("queue_depth") not in (1, 4, 16, 32)
                 or not _floor_uint(fio.get("runtime_seconds"), minimum=1, maximum=60)
-                or fio.get("direct") is not True or fio.get("pattern") != "randread"):
+                or fio.get("direct") is not True or fio.get("pattern") != "randread"
+                or not _floor_uint(fio.get("controllers", 1), minimum=1, maximum=4)
+                or fio.get("location") == "local_file" and fio.get("controllers", 1) != 1):
             raise ValueError("invalid fio floor dimensions")
         return job
     if not isinstance(job.get("ssd_write"), dict):

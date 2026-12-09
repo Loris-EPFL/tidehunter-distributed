@@ -32,6 +32,7 @@ import gcp_qualify_bootstrap as qualify
 import gcp_runtime
 import prepare
 import workflow_input
+import w4_campaign
 import q0_campaign
 from q1_package import PROFILE as Q1_PROFILE
 from cloud_campaign import NVMEOF_PATH_SELECTIONS, REDRAIN_AB_SELECTION
@@ -621,6 +622,10 @@ FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_dist"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")))
 FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_rehearsal"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_rehearsal")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_k"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_k_rehearsal"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k_rehearsal")))
 
 CAMPAIGN_B_HOST_SETUP = {'apply': True, 'dirty_bytes': 2147483648,
                          'dirty_background_bytes': 536870912}
@@ -766,9 +771,43 @@ REVIEWED_SPECS["campaign_b_w4_paper_rehearsal"] = {
                    'twin_page_cache_bytes': None},
 }
 
+# W4-K: the kv-research decomposition and A/B on the leased six-host fleet.
+# Every cell runs the P-default binary except the explicit D-arm overrides;
+# the window dataset is 64 GiB at 1 KiB and the owners are capped so their
+# file cache is a 4:1 data-to-cache ratio (the coordinator keeps 32 GiB
+# usable). Each live cell refills its own dataset: a 64 GiB fill dominates
+# the cell time, so the rehearsal measures the real preload rate before the
+# window is scheduled. The dry-run model (26 x 0.7 + 45 = 63.2 min)
+# understates it.
+REVIEWED_SPECS["campaign_b_w4_k"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
+    'selection': 'campaign_b_w4_k',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"],
+    'case_deadline_seconds': 1800, 'hard_deadline_seconds': 7200,
+    'reservation_hours': 2,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, **w4_campaign.host_setup(),
+                   'twin_page_cache_bytes': None},
+}
+# The W4-K rehearsal: one cell per kind at rehearsal scale plus the fio and
+# perftest floors. Every cell must run, so the failure bound is the cell
+# count.
+REVIEWED_SPECS["campaign_b_w4_k_rehearsal"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w4_k"]),
+    'selection': 'campaign_b_w4_k_rehearsal',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k_rehearsal"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"],
+    'max_failed_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"],
+    'reservation_hours': 2, 'hard_deadline_seconds': 7200,
+}
+
 CAMPAIGN_B_SEAL_NAMES = {'w1': 'campaign_b_w1', 'w2': 'campaign_b_w2',
                          'twin': 'campaign_b_twin', 'w3': 'campaign_b_w3',
                          'w3-rehearsal': 'campaign_b_w3_rehearsal',
+                         'w4-k': 'campaign_b_w4_k',
+                         'w4-k-rehearsal': 'campaign_b_w4_k_rehearsal',
                          'w4-paper-native': 'campaign_b_w4_paper_native',
                          'w4-paper-dist': 'campaign_b_w4_paper_dist',
                          'w4-paper-rehearsal': 'campaign_b_w4_paper_rehearsal'}
@@ -1344,7 +1383,8 @@ def main(argv=None):
                         help='plan the native single-host twin of the five-owner matrix')
     parser.add_argument('--campaign-b',
                         choices=('w1', 'w2', 'twin', 'w3', 'w3-rehearsal',
-                                 'w4-paper-native', 'w4-paper-dist', 'w4-paper-rehearsal'),
+                                 'w4-k', 'w4-k-rehearsal', 'w4-paper-native',
+                                 'w4-paper-dist', 'w4-paper-rehearsal'),
                         default=None,
                         help='plan one campaign-B window instead of the five-owner matrix')
     args = parser.parse_args(argv)
