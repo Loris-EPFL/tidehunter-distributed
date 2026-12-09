@@ -1939,6 +1939,7 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
     Path(output, 'campaign-receipt.json').write_bytes(_json(terminal))
     workload_error = None
     result = {}
+    fully_complete = False
     if terminal['exit_code'] != 0:
         workload_error = RuntimeError('coordinator failed; see campaign-receipt.json')
     else:
@@ -1948,7 +1949,17 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             result = json.loads(terminal['stdout'].strip().splitlines()[-1])
             kv = result.get('kv', {})
             expected_cases = expected_case_count(spec)
-            if kv.get('complete') is not True or kv.get('planned_cases') != expected_cases or kv.get('completed_cases') != expected_cases:
+            failed = kv.get('failed_cases') or []
+            skipped = kv.get('skipped_case_ids') or []
+            planned_ok = kv.get('planned_cases') == expected_cases
+            fully_complete = (kv.get('complete') is True and planned_ok
+                              and kv.get('completed_cases') == expected_cases)
+            # A continued window tolerates listed failed and skipped cases up
+            # to its reviewed failure bound; any other shortfall still raises.
+            tolerated = (spec.get('continue_on_case_failure') is True and planned_ok
+                         and (kv.get('completed_cases') or 0) + len(failed) + len(skipped) == expected_cases
+                         and len(failed) <= spec.get('max_failed_cases', 0))
+            if not (fully_complete or tolerated):
                 raise RuntimeError('coordinator did not complete the reviewed combined suite')
             profiles = spec.get('valkey_reproduction_profiles', [])
             if profiles:
@@ -1964,7 +1975,7 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             workload_error = exc
     try:
         references = await _blocking(_terminal_export, store, state, package,
-                                     require_complete=workload_error is None)
+                                     require_complete=fully_complete)
         state['terminal_export'] = references
         try:
             await _blocking(campaign.save, path, state)
@@ -2087,7 +2098,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
               base_image_id, rdma_device, output, execute, artifacts=None,
               surcharge_cents, preflight_api=None, ledger_path=None,
               resume=False, qualification_only=False,
-              watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD, rehearsal=None):
+              watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD, rehearsal=None, skip_case_ids=()):
     """Run one reviewed campaign; never creates a replacement on failure.
 
     ``execute`` is an async callback accepting gcloud argv without ``gcloud``.
@@ -2108,6 +2119,10 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         # spec. Only the local control plane may admit it, so a cloud process
         # without that endpoint cannot start a patched-kernel campaign.
         raise ValueError('a rehearsal run requires ' + gcp_api.REHEARSAL_API)
+    skip_case_ids = tuple(skip_case_ids)
+    if (any(not isinstance(item, str) or not item for item in skip_case_ids)
+            or len(set(skip_case_ids)) != len(skip_case_ids)):
+        raise ValueError('skip_case_ids must be distinct nonempty case id strings')
     _check_config(config, spec, surcharge_cents)
     spec = copy.deepcopy(spec)
     # The reviewed jobs are admitted before the window fields below are
@@ -2326,7 +2341,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             fleet_state['qualification_receipt'] = reference
             await _blocking(campaign.save, fleet_path, fleet_state)
             (out / 'image-receipt.json').write_bytes(_json(image_receipt))
-        admitted_config = dict(config, image=image['path'], image_qualification=reference)
+        admitted_config = dict(config, image=image['path'], image_qualification=reference,
+                               skip_case_ids=list(skip_case_ids))
         if spec.get('mode') == 'focused':
             admitted_config['qualification_profile'] = 'focused'
         elif rehearsal is not None:

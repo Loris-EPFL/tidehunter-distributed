@@ -367,6 +367,10 @@ def build_runtime_config(launch_config, fleet, package_receipt, spec, deadline_u
     for key in ('poweroff_grace_seconds', 'poweroff_hard_cap_seconds'):
         if key in launch_config:
             config[key] = launch_config[key]
+    if 'skip_case_ids' in launch_config:
+        # A relaunch argument, not a spec field: the reviewed spec and matrix
+        # digests stay unchanged when completed cases are skipped.
+        config['skip_case_ids'] = [str(item) for item in launch_config['skip_case_ids']]
     # The guard runs on every guest, so its window is part of the immutable
     # runtime, not a worker default that could drift from the launch record.
     config['idle_stop_seconds'] = launch_config.get('idle_stop_seconds', IDLE_STOP_SECONDS)
@@ -1070,8 +1074,8 @@ def _controller_config(runtime):
             'binary_blake2b512': manifest['binary_blake2b512'], 'repository_root': str(root / 'source'),
             'binary': str(root / 'runtime/bin/kv-research'), 'fdb_library_dir': str(root / 'runtime/lib'),
             'deadline_utc': runtime['deadline_utc'], 'spec': spec,
+            'skip_case_ids': tuple(runtime.get('skip_case_ids') or ()),
             'platform': {'name': 'gcp', 'runtime': runtime}}
-
 
 def execute_campaign(runtime_config, *, api=None):
     import gcp_api
@@ -1090,6 +1094,8 @@ def execute_campaign(runtime_config, *, api=None):
     clients = make_clients(config, guest=True, api=api)
     report = cloud_controller.Controller(config, clients).run()
     results['kv'] = {key: report[key] for key in ('complete', 'planned_cases', 'completed_cases')}
+    results['kv']['failed_cases'] = report.get('failed_cases') or []
+    results['kv']['skipped_case_ids'] = report.get('skipped_case_ids') or []
     if runtime['spec'].get('valkey_reproduction_profiles'):
         results['kv']['native_valkey_reproduction'] = report['native_valkey_reproduction']
     return results
