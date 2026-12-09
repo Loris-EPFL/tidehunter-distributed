@@ -3930,6 +3930,23 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "lock_owner_queue_wait_ns",
         "lock_owner_queue_hold_ns",
         "lock_owner_queue_hold_samples",
+        // The read-eio and resume failed-step classes, and the parallel
+        // publication tracker: every one is a required delta field.
+        "read_eio_retries",
+        "read_eio_exhausted",
+        "resume_failed_step_session",
+        "resume_failed_step_probe",
+        "resume_failed_step_declare",
+        "resume_failed_step_reopen",
+        "resume_failed_step_data",
+        "resume_failed_step_bound",
+        "publication_combine_hits",
+        "publication_combine_gives_up",
+        "parallel_claim_contentions",
+        "parallel_publish_one_ns",
+        "parallel_publish_one_samples",
+        "parallel_tracker_lag",
+        "parallel_tracker_lag_samples",
     ] {
         stats[name] = serde_json::json!(0);
     }

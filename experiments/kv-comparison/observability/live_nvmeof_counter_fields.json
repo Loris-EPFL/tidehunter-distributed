@@ -202,6 +202,13 @@
         "owner_drain_stop_fence",
         "owner_drain_stop_limit",
         "owner_drains",
+        "parallel_claim_contentions",
+        "parallel_publish_one_ns",
+        "parallel_publish_one_samples",
+        "parallel_tracker_lag",
+        "parallel_tracker_lag_samples",
+        "publication_combine_gives_up",
+        "publication_combine_hits",
         "publication_lag_ns",
         "publication_lag_samples",
         "publication_ns",
@@ -248,6 +255,7 @@
         "max_leased_in_flight",
         "max_leased_seal_members",
         "max_leased_slots_in_flight",
+        "max_parallel_dependents",
         "max_publication_queue_depth"
     ]
 }

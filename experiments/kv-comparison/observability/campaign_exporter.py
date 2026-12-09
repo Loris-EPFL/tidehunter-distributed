@@ -132,7 +132,14 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # LIVE_NVMEOF_DELTA_FIELDS emits them on every live NVMe-oF run.
     "read_eio_retries", "read_eio_exhausted",
     "resume_failed_step_session", "resume_failed_step_probe", "resume_failed_step_declare",
-    "resume_failed_step_reopen", "resume_failed_step_data", "resume_failed_step_bound")
+    "resume_failed_step_reopen", "resume_failed_step_data", "resume_failed_step_bound",
+    # Parallel publication tracker and flat-combining evidence: the
+    # harvester's per-frame publication cost, the tracker pass lag, bounded
+    # claim CAS losses, and the combine hits and give-ups.
+    "publication_combine_hits", "publication_combine_gives_up",
+    "parallel_claim_contentions",
+    "parallel_publish_one_ns", "parallel_publish_one_samples",
+    "parallel_tracker_lag", "parallel_tracker_lag_samples")
 # The five stages of one sampled leased put; the only name source for them. One
 # put budget is spent at write entry and its token rides the batch through the
 # owner-queue handoff. Admission (caller entry to the window READY) counts once
@@ -161,7 +168,10 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline",
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
 LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
                     "max_publication_queue_depth", "max_leased_seal_members",
-                    "max_leased_slots_in_flight", "max_leased_flush_covered_frames")
+                    "max_leased_slots_in_flight", "max_leased_flush_covered_frames",
+                    # Deepest per-slot dependent mailbox observed at a gate
+                    # registration (parallel publication).
+                    "max_parallel_dependents")
 
 
 def live_nvmeof_expected_counters():
