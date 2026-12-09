@@ -648,8 +648,12 @@ REVIEWED_SPECS["campaign_b_twin"] = {
     'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_twin"],
     'seed': 1775, 'repeats': 1,
     'backends': ['native'], 'keys': 4096, 'direct_control_arm': True,
-    'case_deadline_seconds': 3600, 'hard_deadline_seconds': 10800,
-    'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 3,
+    # The native surcharge 297 is calibrated for this window (ceiling 1612 −
+    # compute 1315 = 297), exactly as in the reviewed native-twin campaign.
+    # reviewed_window_spec requires the hard deadline to equal the reservation
+    # window (W2 pairs 4 h with 14400), so 10800 cannot stay under a 4 h window.
+    'case_deadline_seconds': 3600, 'hard_deadline_seconds': 14400,
+    'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 4,
     # One coordinator host and no owners: the native client runs in process.
     'owner_hosts': 0,
     'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
