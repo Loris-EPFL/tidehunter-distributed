@@ -32,8 +32,8 @@ CEILING_CENTS = 9668
 def planned_budget(spent_usd):
     """The repository budget document at one admissible spend total.
 
-    The recorded launch spend (408.76) plus the four-hour perf ceiling (96.68)
-    is 505.44, inside the 790.00 watch stop; the plan tests exercise their own
+    The recorded spend (637.00) plus the four-hour perf ceiling (96.68) is
+    733.68, inside the 990.00 watch stop; the plan tests exercise their own
     arithmetic at a fixed synthetic spend.
     """
     value = json.loads((ROOT / 'experiments/gcp-rdma/budget.json').read_text())
@@ -183,7 +183,7 @@ class PerfSpecTest(unittest.TestCase):
         self.assertEqual(admitted['total_cents'], 37163 + CEILING_CENTS)
         self.assertLessEqual(admitted['total_cents'], admitted['limit_cents'])
         refused = json.loads(json.dumps(budget))
-        refused['campaign']['spent_usd'] = 700.00
+        refused['campaign']['spent_usd'] = 900.00
         with self.assertRaises(ValueError):
             manual.admit_campaign_cap(CEILING_CENTS, value=refused)
 

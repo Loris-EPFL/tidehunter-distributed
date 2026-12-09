@@ -944,7 +944,7 @@ def reservation_quote(spec, machine, seconds=None):
     return duration, compute, ceiling
 
 
-CAMPAIGN_CAP_WATCH_STOP_USD = 790.0
+CAMPAIGN_CAP_WATCH_STOP_USD = 990.0
 
 
 def admit_campaign_cap(ceiling_cents, *, value=None,
