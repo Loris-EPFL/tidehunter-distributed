@@ -354,3 +354,85 @@ fn read_completion_rmw_cost() {
         2.0 * (old_ns - new_ns)
     );
 }
+
+/// The bucket edges are the powers of two in µs: below 1 µs, then
+/// [2^(k-1), 2^k) µs, and the overflow bucket at 2^16 µs and above.
+#[test]
+fn owner_request_buckets_split_at_the_power_of_two_edges() {
+    assert_eq!(
+        owner_request_bucket(0),
+        0,
+        "zero duration is the lowest bucket"
+    );
+    assert_eq!(owner_request_bucket(999), 0, "999 ns is below 1 µs");
+    assert_eq!(owner_request_bucket(1_000), 1, "1 µs opens bucket 1");
+    assert_eq!(
+        owner_request_bucket(1_999),
+        1,
+        "the whole [1, 2) µs range is bucket 1"
+    );
+    assert_eq!(owner_request_bucket(2_000), 2, "2 µs opens bucket 2");
+    assert_eq!(owner_request_bucket(3_999), 2, "[2, 4) µs is bucket 2");
+    assert_eq!(owner_request_bucket(4_000), 3, "4 µs opens bucket 3");
+    assert_eq!(
+        owner_request_bucket(65_535_999),
+        16,
+        "the last µs below the overflow bound is bucket 16"
+    );
+    assert_eq!(
+        owner_request_bucket(65_536_000),
+        17,
+        "65536 µs opens the overflow bucket"
+    );
+    assert_eq!(
+        owner_request_bucket(u64::MAX),
+        17,
+        "the overflow bucket clamps every larger duration"
+    );
+    assert_eq!(
+        OWNER_REQUEST_LE_NAMES.len(),
+        OWNER_REQUEST_BUCKETS - 1,
+        "one cumulative name per bucket but the overflow bucket"
+    );
+}
+
+/// Recorded requests move the cumulative exports: one bound per request, and
+/// the total over every bucket. The shards sum, so no slot loses a request.
+#[test]
+fn owner_request_observations_export_cumulative_counts() {
+    let diagnostics = ReadDiagnostics::with_lanes(2);
+    diagnostics.note_owner_request(1, 1_500);
+    let mut exports = BTreeMap::new();
+    diagnostics.visit(&mut |name, value| {
+        exports.insert(name, value);
+    });
+    assert_eq!(
+        exports["read_profile_owner_request_le_1_us"], 0,
+        "1500 ns is not below 1 µs"
+    );
+    assert_eq!(
+        exports["read_profile_owner_request_le_2_us"], 1,
+        "1500 ns is below 2 µs: exactly one completion"
+    );
+    assert_eq!(
+        exports["read_profile_owner_request_le_4_us"], 1,
+        "the cumulative count carries through the higher bounds"
+    );
+    assert_eq!(
+        exports["read_profile_owner_request_count"], 1,
+        "the total counts every recorded request"
+    );
+    // A second request on another lane lands in its own bucket and shard.
+    diagnostics.note_owner_request(0, 300);
+    diagnostics.visit(&mut |name, value| {
+        exports.insert(name, value);
+    });
+    assert_eq!(
+        exports["read_profile_owner_request_le_1_us"], 1,
+        "300 ns is below 1 µs"
+    );
+    assert_eq!(
+        exports["read_profile_owner_request_count"], 2,
+        "both lanes' requests are recorded"
+    );
+}
