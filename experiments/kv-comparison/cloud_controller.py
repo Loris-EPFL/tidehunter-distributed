@@ -6708,8 +6708,18 @@ class Controller:
             if (phase == "end"
                     and self.remaining() <= self.config["spec"]["export_reserve_seconds"]):
                 return
+            # run_case creates the case directory fresh (exist_ok=False), so the
+            # start rows wait in a staging directory and join the case
+            # directory with the end rows, before the checkpoint upload.
             directory = self.root / "cases" / job["case_id"]
+            staging = self.root / "case-telemetry" / job["case_id"]
+            if phase == "start":
+                directory = staging
             directory.mkdir(parents=True, exist_ok=True)
+            if phase == "end" and staging.is_dir():
+                for staged in staging.iterdir():
+                    staged.replace(directory / staged.name)
+                staging.rmdir()
             timed_out = False
             for index in range(-1, len(self.config["fleet"]["nodes"])):
                 name = "case-host-%d-%s.json" % (index + 1, phase)

@@ -122,6 +122,27 @@ class DeadlineBoundaryTests(unittest.TestCase):
                           controller.core_workload_failure(result, manifest, {}, False, False))
 
 
+class CaseTelemetryTests(unittest.TestCase):
+    def test_start_rows_leave_the_case_directory_fresh_and_join_it_at_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = types.SimpleNamespace(
+                config={"spec": {"case_telemetry": True, "export_reserve_seconds": 0},
+                        "fleet": {"nodes": [{}]}},
+                root=root, remaining=lambda: 10_000,
+                request=lambda index, request, case, timeout: {"host": index, "phase": request["phase"]})
+            job = {"case_id": "CASE-1"}
+            case = root / "cases" / "CASE-1"
+            controller.Controller.snapshot_case_telemetry(runtime, job, "start")
+            # run_case creates the case directory with exist_ok=False.
+            case.mkdir(parents=True, exist_ok=False)
+            controller.Controller.snapshot_case_telemetry(runtime, job, "end")
+            self.assertEqual(sorted(path.name for path in case.iterdir()),
+                             ["case-host-0-end.json", "case-host-0-start.json",
+                              "case-host-1-end.json", "case-host-1-start.json"])
+            self.assertFalse((root / "case-telemetry" / "CASE-1").exists())
+
+
 class ContinuedWindowTests(unittest.TestCase):
     """The continue/skip semantics a campaign-B window runs under."""
 
