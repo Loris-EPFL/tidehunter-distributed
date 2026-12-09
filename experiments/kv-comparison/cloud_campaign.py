@@ -3152,8 +3152,9 @@ def _campaign_b_w3_rehearsal_scale(job):
     Keys stay at or below 8192 (4096 everywhere: a small preload); the
     warmup stays small (512 operations, the five-owner base-cell value); a
     timed cell keeps a 5 s bound with an operation ceiling that cannot be
-    reached before the bound (the campaign-B peak assumption times the bound,
-    the rule analyze's duration-bound admission applies); a count cell stops
+    reached before the bound (the cell's own ceiling rate, at least the
+    campaign-B peak assumption, times the bound: an exists-only cell ran at
+    800k calls/s, above the 500k/s assumption); a count cell stops
     at 2048 operations.
     """
     scaled = copy.deepcopy(job)
@@ -3161,9 +3162,10 @@ def _campaign_b_w3_rehearsal_scale(job):
     scaled["warmup_operations"] = min(scaled.get("warmup_operations", 0),
                                       CAMPAIGN_B_W3_REHEARSAL_WARMUP)
     if scaled.get("measurement_seconds") is not None:
+        rate = max(CAMPAIGN_B_TIMED_CALLS_PER_SECOND,
+                   job["measurement_operations"] // job["measurement_seconds"])
         scaled["measurement_seconds"] = CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS
-        scaled["measurement_operations"] = (CAMPAIGN_B_TIMED_CALLS_PER_SECOND
-                                            * CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS)
+        scaled["measurement_operations"] = rate * CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS
     else:
         scaled["measurement_operations"] = CAMPAIGN_B_W3_REHEARSAL_COUNT_OPERATIONS
     return scaled

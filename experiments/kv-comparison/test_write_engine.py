@@ -685,6 +685,9 @@ class CampaignBW3Tests(unittest.TestCase):
             if job.get("measurement_seconds") is not None:
                 self.assertEqual(job["measurement_seconds"], 5)
                 self.assertGreaterEqual(job["measurement_operations"], 400_000 * 5)
+                if (job.get("mix") or {}).get("missing_read"):
+                    # The W3 rehearsal exists cell ran at 800k calls/s.
+                    self.assertGreater(job["measurement_operations"], 800_000 * 5 * 2)
             else:
                 self.assertLessEqual(job["measurement_operations"], 2048)
             kind = self._label(job["case_id"], "CB3R").split("-", 1)[0]

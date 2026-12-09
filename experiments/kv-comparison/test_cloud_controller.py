@@ -1721,7 +1721,11 @@ class CommandSafetyTests(unittest.TestCase):
     def test_q0_unavailable_overhead_fails_one_case_without_stopping_fleet(self):
         self._exercise_live_case_diagnostics(failed=False, q0=True)
 
-    def _exercise_live_case_diagnostics(self, failed, observe=False, cold=False, qualification=False, q0=False):
+    def test_ceiling_exhaustion_fails_one_case_and_confirms_cleanup(self):
+        self._exercise_live_case_diagnostics(failed=False, ceiling=True)
+
+    def _exercise_live_case_diagnostics(self, failed, observe=False, cold=False, qualification=False, q0=False,
+                                        ceiling=False):
         config = config_fixture()
         runtime = controller.Controller(config, clients_fixture(config))
         runtime.config["platform"] = {"name": "gcp", "runtime": {}}
@@ -1768,6 +1772,8 @@ class CommandSafetyTests(unittest.TestCase):
                        durability_tier="native", measurement_sizing={"case_deadline_seconds": 30})
         admitted = {"dataset": {"keys": 2}, "phases": {"preload": True, "warmup_operations": 0,
             "aging_operations": 0, "measurement_operations": 1}, "execution": {"concurrency": 1}}
+        if ceiling:
+            admitted["phases"]["measurement_seconds"] = 5
         run_config = {"backend": {"options": {}}, "limits": {"deadline_seconds": 30}}
         terminal = {"SubState": "exited", "ActiveState": "failed" if failed else "inactive",
                     "Result": "exit-code" if failed else "success", "ExecMainStatus": "1" if failed else "0"}
@@ -1864,6 +1870,16 @@ class CommandSafetyTests(unittest.TestCase):
                     receipt = runtime.run_case(job)
                     self.assertEqual(receipt["status"], "completed")
                     self.assertEqual(receipt["q0_overhead"]["counts"]["durable_cut_nudges"], 0)
+                    return
+                if ceiling:
+                    mock(controller, "admit_measurement_bound",
+                         side_effect=controller.analyze.MeasurementCeilingExceeded(
+                             "timed measurement exhausted its operation ceiling"))
+                    receipt = runtime.run_case(job)
+                    self.assertEqual(receipt["status"], "failed")
+                    self.assertIn("measurement admission refused", receipt["error"])
+                    self.assertIn("MeasurementCeilingExceeded", receipt["raw_admission_error"])
+                    self.assertFalse(runtime.tide_cleanup_forbidden)
                     return
                 if failed:
                     with self.assertRaises(controller.InfrastructureError) as raised:
