@@ -510,6 +510,11 @@ if [[ ${SEAL_KEEP_INTERMEDIATES:-0} != 1 ]]; then
         git -C "$ENGINE" worktree remove --force "$WT" 2>/dev/null || true
     fi
     if (( TARGET_OWNED == 1 && HOME_OWNED == 1 )); then
+        # The prepare log lives in the state directory. Keep it next to the
+        # seal, outside the sealed tree, so the last lines still have a file.
+        KEPT_LOG=$(dirname "$OUT")/$(basename "$LOG")
+        mv "$LOG" "$KEPT_LOG"
+        LOG=$KEPT_LOG
         rm -rf "$STATE"
     fi
 fi
