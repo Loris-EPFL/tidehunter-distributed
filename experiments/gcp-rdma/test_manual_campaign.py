@@ -812,6 +812,78 @@ class ManualCampaignTest(unittest.TestCase):
                     'runtime_sha256': 'a' * 64, 'service_account': CONFIG['service_account'], 'evidence': entries})
 
 
+class CampaignBWindowTest(unittest.TestCase):
+    """The three campaign-B windows and their local rehearsal twin."""
+
+    def test_campaign_b_specs_build_and_bind_their_matrices(self):
+        campaign = manual.workflow_input.cloud_campaign
+        for which, selection in (('w1', 'campaign_b_w1'), ('w2', 'campaign_b_w2'),
+                                 ('twin', 'campaign_b_twin')):
+            with self.subTest(selection=selection):
+                spec = manual.campaign_b_spec(which)
+                jobs = campaign.make_focused_matrix(selection)
+                self.assertEqual(len(jobs), spec['job_count'])
+                self.assertEqual(manual._digest(manual._json(jobs)), spec['matrix_sha256'])
+                self.assertEqual(len(manual._reviewed_jobs(spec)), spec['job_count'])
+                plan = manual.dry_run(spec)
+                self.assertEqual(plan['cells'], spec['job_count'])
+                self.assertEqual(plan['matrix_sha256'], spec['matrix_sha256'])
+                self.assertLessEqual(plan['campaign']['total_cents'],
+                                     plan['campaign']['limit_cents'])
+
+    def test_w2_dry_run_shows_the_larger_than_memory_dataset(self):
+        plan = manual.dry_run(manual.campaign_b_spec('w2'))
+        self.assertEqual(set(plan['executed_keys'].values()), {5_242_880})
+        self.assertTrue(plan['case_limits'])
+        self.assertTrue(all(row['max_bytes'] >= 5_242_880 * 65_536
+                            for row in plan['case_limits'].values()))
+        self.assertTrue(all(row['max_keys'] >= 5_242_880
+                            for row in plan['case_limits'].values()))
+
+    def test_campaign_b_deadline_bound_is_selection_specific(self):
+        w2 = manual.campaign_b_spec('w2')
+        self.assertEqual(w2['case_deadline_seconds'], 3600)
+        self.assertEqual(len(manual._reviewed_jobs(w2)), 6)
+        redrain = copy.deepcopy(manual.REVIEWED_SPECS[manual.REDRAIN_AB_SELECTION])
+        redrain['case_deadline_seconds'] = 3600
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(redrain)
+        w1 = manual.campaign_b_spec('w1')
+        w1['case_deadline_seconds'] = 3600
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(w1)
+
+    def test_campaign_b_rehearsal_spec(self):
+        campaign = manual.workflow_input.cloud_campaign
+        spec = manual.REHEARSAL_SPECS['b-twin-rehearsal']
+        self.assertEqual(spec['selection'], campaign.CAMPAIGN_B_REHEARSAL_SELECTION)
+        self.assertFalse(spec['host_setup']['apply'])
+        self.assertTrue(spec['continue_on_case_failure'])
+        self.assertEqual(spec['max_failed_cases'], 3)
+        self.assertEqual(spec['job_count'], 5)
+        self.assertEqual(spec['case_deadline_seconds'], 600)
+        self.assertEqual(len(campaign.make_matrix(spec)), 5)
+        jobs = campaign.make_focused_matrix(spec['selection'])
+        self.assertEqual(len(jobs), 5)
+        self.assertTrue(jobs[0]['case_id'].startswith('CBTR-T1-'))
+        self.assertTrue(jobs[1]['case_id'].startswith('CBTR-T0-fail'))
+        self.assertEqual(jobs[1]['keys'], campaign.CAMPAIGN_B_REHEARSAL_KEYS)
+        self.assertEqual(jobs[1]['measurement_seconds'], 5)
+        self.assertEqual(jobs[1]['case_limits']['deadline_seconds'], 1)
+        self.assertEqual(jobs[0]['case_limits']['deadline_seconds'], 3600)
+        self.assertEqual(manual._digest(manual._json(jobs)), spec['matrix_sha256'])
+        self.assertEqual(len(manual._reviewed_jobs(spec)), 5)
+
+    def test_rehearsal_spec_requires_the_rehearsal_flag(self):
+        with self.assertRaisesRegex(ValueError,
+                'rehearsal specification requires the rehearsal flag'):
+            asyncio.run(manual.run(CONFIG, package_dir='package', revision='b' * 40,
+                                   spec=manual.REHEARSAL_SPECS['b-twin-rehearsal'], wheels=[],
+                                   base_image='projects/mysten-research/global/images/img',
+                                   base_image_id='42', rdma_device='irdma0',
+                                   output='out', execute=None, surcharge_cents=297))
+
+
 class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # The gate has its own tests; these cases exercise the run lifecycle.
@@ -2690,7 +2762,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
         self.assertEqual(plan['modeled_minutes'], 122.0)
         self.assertEqual(plan['spare_minutes'], 28.0)
-        self.assertEqual(plan['campaign']['line'], '408.76 + 60.42 = 469.18 <= 495.00')
+        self.assertEqual(plan['campaign']['line'], '408.76 + 60.42 = 469.18 <= 790.00')
         self.assertGreaterEqual(plan['spare_minutes'], manual.TWO_TIER_MARGIN_MINUTES)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
         output = io.StringIO()
@@ -2703,8 +2775,8 @@ class FiveOwnerCampaignTest(unittest.TestCase):
 
     def test_campaign_cap_gate_arithmetic(self):
         admitted = manual.admit_campaign_cap(6042, value=self.budget(408.76))
-        self.assertEqual((admitted['total_cents'], admitted['limit_cents']), (46918, 49500))
-        for spent in (435.0, 450.0):
+        self.assertEqual((admitted['total_cents'], admitted['limit_cents']), (46918, 50000))
+        for spent in (440.0, 450.0):
             with self.subTest(spent=spent), self.assertRaisesRegex(ValueError, 'campaign cap'):
                 manual.admit_campaign_cap(6042, value=self.budget(spent))
         with self.assertRaisesRegex(ValueError, 'watch stop'):
@@ -2713,8 +2785,8 @@ class FiveOwnerCampaignTest(unittest.TestCase):
     def test_run_refuses_before_any_write(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
-        # 435.00 + 60.42 = 495.42 crosses the 495.00 watch stop before any write.
-        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(435.0)):
+        # 440.00 + 60.42 = 500.42 crosses the mocked 500.00 cap before any write.
+        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(440.0)):
             with self.assertRaisesRegex(ValueError, 'campaign cap'):
                 asyncio.run(manual.run(CONFIG, package_dir=str(root / 'package'), revision='b' * 40,
                                        spec=manual.two_tier_spec(), wheels=[],
@@ -2946,7 +3018,7 @@ class NativeTwinCampaignTest(unittest.TestCase):
 
     def test_dry_run_prints_twin_ids_digest_reservation_and_gate(self):
         # The paired gate bundles the two-and-a-half-hour five-owner ceiling 60.42
-        # with the twin: 408.76 + 60.42 + 16.12 = 485.30 fits 495.00.
+        # with the twin: 408.76 + 60.42 + 16.12 = 485.30 fits 790.00.
         plan = manual.dry_run(manual.native_twin_spec())
         output = io.StringIO()
         with redirect_stdout(output):
@@ -2962,19 +3034,19 @@ class NativeTwinCampaignTest(unittest.TestCase):
         self.assertEqual(plan['modeled_minutes'], 113.6)
         self.assertEqual(plan['spare_minutes'], 126.4)
         self.assertEqual(plan['campaign']['line'],
-                         '408.76 + 60.42 + 16.12 = 485.30 <= 495.00')
+                         '408.76 + 60.42 + 16.12 = 485.30 <= 790.00')
         self.assertEqual(plan['campaign']['ceilings_cents'], [6042, 1612])
         printed = output.getvalue()
         self.assertIn('"cells": 98', printed)
         self.assertIn('"topology": "one-host-in-process-client"', printed)
         self.assertIn(manual.NATIVE_TWIN_LAUNCH_SHA256, printed)
-        self.assertIn('408.76 + 60.42 + 16.12 = 485.30 <= 495.00', printed)
+        self.assertIn('408.76 + 60.42 + 16.12 = 485.30 <= 790.00', printed)
 
     def test_combined_gate_refuses_a_plan_that_crosses_the_cap(self):
         admitted = manual.admit_planned_cap(
             manual.native_twin_spec(), 'z4m-highmem-16', value=self.budget(408.76))
         self.assertEqual(admitted['total_cents'], 48530)
-        for spent in (419.0, 425.0, 430.0):
+        for spent in (425.0, 430.0, 435.0):
             with self.subTest(spent=spent), \
                     self.assertRaisesRegex(ValueError, 'campaign cap'):
                 manual.admit_planned_cap(manual.native_twin_spec(), 'z4m-highmem-16',

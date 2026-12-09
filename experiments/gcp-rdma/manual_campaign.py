@@ -601,6 +601,92 @@ def _digest(data):
 def _json(value):
     return campaign.json_bytes(value)
 
+# Campaign B (GCP, 2026-12): three reviewed windows. Their matrix digests are
+# computed from the canonical job lists, never retyped.
+FOCUSED_MATRIX_SHA256["campaign_b_w1"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w1")))
+FOCUSED_MATRIX_SHA256["campaign_b_w2"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w2")))
+FOCUSED_MATRIX_SHA256["campaign_b_twin"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_twin")))
+
+CAMPAIGN_B_HOST_SETUP = {'apply': True, 'dirty_bytes': 2147483648,
+                         'dirty_background_bytes': 536870912}
+
+REVIEWED_SPECS["campaign_b_w1"] = {
+    'schema_version': 1, 'suite': 'kv', 'mode': 'focused', 'selection': 'campaign_b_w1',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w1"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w1"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w1"],
+    'seed': 1775, 'repeats': 1,
+    'backends': ['tidehunter_nvme_rdma'], 'keys': 4096, 'direct_control_arm': True,
+    'case_deadline_seconds': 600, 'hard_deadline_seconds': 10800,
+    'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 3,
+    'owner_hosts': 5,
+    'continue_on_case_failure': True, 'max_failed_cases': 3,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': None},
+}
+REVIEWED_SPECS["campaign_b_w2"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
+    'selection': 'campaign_b_w2',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w2"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w2"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w2"],
+    'case_deadline_seconds': 3600, 'hard_deadline_seconds': 14400,
+    'reservation_hours': 4,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': 17179869184,
+                   'twin_page_cache_bytes': None},
+}
+REVIEWED_SPECS["campaign_b_twin"] = {
+    'schema_version': 1, 'suite': 'kv', 'mode': 'focused', 'selection': 'campaign_b_twin',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_twin"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_twin"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_twin"],
+    'seed': 1775, 'repeats': 1,
+    'backends': ['native'], 'keys': 4096, 'direct_control_arm': True,
+    'case_deadline_seconds': 3600, 'hard_deadline_seconds': 10800,
+    'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 3,
+    # One coordinator host and no owners: the native client runs in process.
+    'owner_hosts': 0,
+    'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
+    'native_twin': {'native_wal_geometry': workflow_input.cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY},
+    'continue_on_case_failure': True, 'max_failed_cases': 3,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': 85899345920},
+}
+
+CAMPAIGN_B_SEAL_NAMES = {'w1': 'campaign_b_w1', 'w2': 'campaign_b_w2', 'twin': 'campaign_b_twin'}
+
+
+def campaign_b_spec(which, *, rehearsal=False):
+    """The submitted specification of one campaign-B window."""
+    if which not in CAMPAIGN_B_SEAL_NAMES:
+        raise ValueError('unknown campaign-B window: ' + str(which))
+    spec = copy.deepcopy(REVIEWED_SPECS[CAMPAIGN_B_SEAL_NAMES[which]])
+    if not rehearsal:
+        return spec
+    # The local rehearsal twin: a 5 GiB dataset, a 5 s measurement bound and
+    # one injected failing case. It is never sealed and never admissible in a
+    # cloud campaign without the rehearsal flag.
+    rehearsal_selection = workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION
+    spec.update(selection=rehearsal_selection, job_count=5, max_cases=5,
+                case_deadline_seconds=600,
+                matrix_sha256=_digest(_json(
+                    workflow_input.cloud_campaign.make_focused_matrix(rehearsal_selection))),
+                host_setup={**spec['host_setup'], 'apply': False})
+    return spec
+
+
+REHEARSAL_SPECS = {'b-twin-rehearsal': campaign_b_spec('twin', rehearsal=True)}
+
+
+def _rehearsal_spec(spec):
+    """The local rehearsal specification equal to this document, if any."""
+    if not isinstance(spec, dict):
+        return None
+    return next((entry for entry in REHEARSAL_SPECS.values() if _json(entry) == _json(spec)), None)
+
 
 async def _blocking(function, *args, **kwargs):
     """Join in-flight synchronous I/O before propagating cancellation."""
@@ -704,7 +790,7 @@ def reservation_quote(spec, machine, seconds=None):
     return duration, compute, ceiling
 
 
-CAMPAIGN_CAP_WATCH_STOP_USD = 495.0
+CAMPAIGN_CAP_WATCH_STOP_USD = 790.0
 
 
 def admit_campaign_cap(ceiling_cents, *, value=None,
@@ -798,6 +884,19 @@ def _reviewed_jobs(spec):
             raise ValueError('an exact reviewed Q0 specification is required')
         return workflow_input.cloud_campaign.q0_matrix(spec)
     if isinstance(spec, dict) and spec.get('native_twin') is not None:
+        if spec.get('selection') in ('campaign_b_twin',
+                                     workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION):
+            # The campaign-B twin and its rehearsal pin their own reviewed
+            # documents; the five-owner twin coupling does not apply.
+            reviewed = (REVIEWED_SPECS.get(spec['selection'])
+                        if spec['selection'] in REVIEWED_SPECS else _rehearsal_spec(spec))
+            if reviewed is None or _json(spec) != _json(reviewed):
+                raise ValueError('an exact reviewed campaign-B twin specification is required')
+            jobs = workflow_input.cloud_campaign.make_focused_matrix(spec['selection'])
+            if (len(jobs) != spec['job_count']
+                    or _digest(_json(jobs)) != spec['matrix_sha256']):
+                raise ValueError('campaign-B twin matrix differs from the reviewed specification')
+            return jobs
         if _json(reviewed_window_spec(spec)) != _json(NATIVE_TWIN_SPEC):
             raise ValueError('an exact reviewed native twin specification is required')
         jobs = workflow_input.cloud_campaign.make_matrix(
@@ -810,7 +909,9 @@ def _reviewed_jobs(spec):
     # P13 and P16 pin the reservation as part of their exact reviews;
     # historical selections retain the legacy variable-window normalization.
     if not isinstance(spec, dict) or spec.get("selection") not in (
-            "nvmeof_p13_write_engine", REDRAIN_AB_SELECTION):
+            "nvmeof_p13_write_engine", REDRAIN_AB_SELECTION,
+            *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
+            workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION):
         spec = reviewed_window_spec(spec)
     # The sealed package separately admits this evidence and cap, not a matrix edit.
     if isinstance(spec, dict) and 'replay_memory' in spec:
@@ -904,7 +1005,7 @@ def _check_config(config, spec, surcharge_cents):
     if (spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']
             and reservation_seconds(spec) != TWO_TIER_WINDOW_HOURS * 3600):
         raise ValueError('five-owner matrix requires the reviewed two-and-a-half-hour window')
-    if (spec.get('native_twin') is not None
+    if (spec.get('native_twin') is not None and spec.get('selection') is None
             and reservation_seconds(spec) != NATIVE_TWIN_WINDOW_HOURS * 3600):
         raise ValueError('native twin requires the reviewed four-hour window')
     if (spec.get('perf_variant') == PERF_SPEC['perf_variant']
@@ -973,7 +1074,8 @@ def admit_planned_cap(spec, machine, *, value=None,
     if type(watch_stop_usd) not in (int, float) or watch_stop_usd < 0:
         raise ValueError('watch_stop_usd must be a nonnegative USD amount')
     ceilings = [reservation_quote(spec, machine)[2]]
-    if isinstance(spec, dict) and spec.get('native_twin') is not None:
+    if (isinstance(spec, dict) and spec.get('native_twin') is not None
+            and spec.get('mode') == workflow_input.cloud_campaign.NATIVE_TWIN_MODE):
         ceilings.insert(0, reservation_quote(two_tier_spec(), machine)[2])
     campaign = gcp_budget._campaign(value if value is not None else gcp_budget.load())
     spent = gcp_budget._cents(campaign['spent_usd'])
@@ -1003,6 +1105,10 @@ def _window_quote(jobs, duration, cell_minutes, fleet_minutes):
 def dry_run(spec=None, *, machine='z4m-highmem-16'):
     """Plan a reviewed matrix without any cloud client, allocation or write."""
     submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
+    if isinstance(submitted, dict) and submitted.get('selection') in (
+            *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
+            workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION):
+        return campaign_b_dry_run(submitted, machine)
     if isinstance(submitted, dict) and submitted.get('native_twin') is not None:
         return native_twin_dry_run(submitted, machine)
     perf = submitted.get('perf_variant') == PERF_SPEC['perf_variant']
@@ -1051,6 +1157,37 @@ def native_twin_dry_run(submitted, machine):
     return plan
 
 
+CAMPAIGN_B_CELL_MINUTES = 0.7
+CAMPAIGN_B_LARGE_CELL_MINUTES = 5.0
+CAMPAIGN_B_FLEET_MINUTES = 45
+
+
+def campaign_b_dry_run(submitted, machine):
+    """Plan one campaign-B window: its cells, executed keys and ceiling."""
+    jobs = _reviewed_jobs(submitted)
+    duration, compute, ceiling = reservation_quote(submitted, machine)
+    if duration != submitted['reservation_hours'] * 3600:
+        raise ValueError('campaign-B reservation window changed')
+    large = submitted['selection'] in ('campaign_b_w2', 'campaign_b_twin',
+                                       workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION)
+    minutes = round(len(jobs) * (CAMPAIGN_B_LARGE_CELL_MINUTES if large else CAMPAIGN_B_CELL_MINUTES)
+                    + CAMPAIGN_B_FLEET_MINUTES, 1)
+    spare = round(duration / 60 - minutes, 1)
+    if minutes > duration / 60:
+        raise ValueError('campaign-B cell count does not fit the reservation window')
+    return {'cells': len(jobs), 'ids': [job['case_id'] for job in jobs],
+            'selection': submitted['selection'],
+            'executed_keys': {job['case_id']: job['keys'] for job in jobs},
+            'case_limits': {job['case_id']: job['case_limits'] for job in jobs
+                            if 'case_limits' in job},
+            'spec_sha256': _digest(_json(submitted)),
+            'matrix_sha256': _digest(_json(jobs)),
+            'reservation_hours': duration / 3600, 'reservation_seconds': duration,
+            'compute_cents': compute, 'ceiling_cents': ceiling,
+            'modeled_minutes': minutes, 'spare_minutes': spare,
+            'campaign': admit_planned_cap(submitted, machine)}
+
+
 def main(argv=None):
     """Operator entry: a reviewed matrix plan, never a cloud call."""
     import argparse
@@ -1061,12 +1198,17 @@ def main(argv=None):
                         help='plan the performance-plan matrix instead of the five-owner matrix')
     parser.add_argument('--native-twin', action='store_true',
                         help='plan the native single-host twin of the five-owner matrix')
+    parser.add_argument('--campaign-b', choices=('w1', 'w2', 'twin'), default=None,
+                        help='plan one campaign-B window instead of the five-owner matrix')
     args = parser.parse_args(argv)
     if not args.dry_run:
         parser.error('the manual campaign only offers an offline --dry-run plan here')
     if args.perf and args.native_twin:
         parser.error('choose one of --perf and --native-twin')
-    print(json.dumps(dry_run(native_twin_spec() if args.native_twin
+    if args.campaign_b and (args.perf or args.native_twin):
+        parser.error('choose only one of --perf, --native-twin and --campaign-b')
+    print(json.dumps(dry_run(campaign_b_spec(args.campaign_b) if args.campaign_b
+                             else native_twin_spec() if args.native_twin
                              else perf_spec() if args.perf else None),
                      indent=2, sort_keys=True))
     return 0
@@ -2123,6 +2265,9 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     if (any(not isinstance(item, str) or not item for item in skip_case_ids)
             or len(set(skip_case_ids)) != len(skip_case_ids)):
         raise ValueError('skip_case_ids must be distinct nonempty case id strings')
+    if rehearsal is None and _rehearsal_spec(spec) is not None:
+        # A rehearsal specification is never admissible in a cloud campaign.
+        raise ValueError('a rehearsal specification requires the rehearsal flag')
     _check_config(config, spec, surcharge_cents)
     spec = copy.deepcopy(spec)
     # The reviewed jobs are admitted before the window fields below are
@@ -2343,7 +2488,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             (out / 'image-receipt.json').write_bytes(_json(image_receipt))
         admitted_config = dict(config, image=image['path'], image_qualification=reference,
                                skip_case_ids=list(skip_case_ids))
-        if spec.get('mode') == 'focused':
+        if spec.get('mode') == 'focused' and spec.get('native_twin') is None:
             admitted_config['qualification_profile'] = 'focused'
         elif rehearsal is not None:
             # A native twin pins its own receipt, so the profile that admission

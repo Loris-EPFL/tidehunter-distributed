@@ -7,14 +7,14 @@ gate-line rules so the shell seal and its tests share one implementation.
 import manual_campaign
 
 # The reviewed campaigns, in the order the seal records them.
-CAMPAIGNS = ('five-owner', 'perf', 'native-twin')
+CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin')
 
 
 def parse(selection=None):
     """The campaigns to seal, in reviewed order.
 
     `selection` is a space- or comma-separated string; empty or absent means all
-    three campaigns, which keeps the earlier seal behaviour.
+    campaigns, which keeps the earlier seal behaviour.
     """
     if selection is None or not selection.strip():
         return list(CAMPAIGNS)
@@ -35,6 +35,8 @@ def spec(name):
         return manual_campaign.perf_spec()
     if name == 'native-twin':
         return manual_campaign.native_twin_spec()
+    if name in ('b-w1', 'b-w2', 'b-twin'):
+        return manual_campaign.campaign_b_spec(name.split('-', 1)[1])
     raise ValueError('unknown seal campaign: ' + name)
 
 
@@ -49,7 +51,7 @@ def plan(name):
 
 def surcharges(names, six_host_cents, native_cents):
     """Per-campaign non-compute surcharge of the GO arguments."""
-    return {name: (native_cents if name == 'native-twin' else six_host_cents)
+    return {name: (native_cents if name in ('native-twin', 'b-twin') else six_host_cents)
             for name in names}
 
 

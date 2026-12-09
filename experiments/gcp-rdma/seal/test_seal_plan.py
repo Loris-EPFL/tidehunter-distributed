@@ -22,9 +22,10 @@ def budget(spent_usd):
 
 
 class CampaignSetTest(unittest.TestCase):
-    def test_default_is_all_three(self):
-        self.assertEqual(seal_plan.parse(None), ['five-owner', 'perf', 'native-twin'])
-        self.assertEqual(seal_plan.parse('  '), ['five-owner', 'perf', 'native-twin'])
+    def test_default_is_all_campaigns(self):
+        expected = ['five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin']
+        self.assertEqual(seal_plan.parse(None), expected)
+        self.assertEqual(seal_plan.parse('  '), expected)
 
     def test_subset_keeps_the_reviewed_order(self):
         self.assertEqual(seal_plan.parse('native-twin five-owner'),
@@ -46,6 +47,23 @@ class CampaignSetTest(unittest.TestCase):
         self.assertEqual([seal_plan.stage_key(name, '2026-11-30') for name in names],
                          ['five-owner-2026-11-30', 'native-twin-2026-11-30'])
 
+    def test_campaign_b_windows_resolve_specs_and_surcharges(self):
+        self.assertEqual(seal_plan.spec('b-w1'), manual_campaign.campaign_b_spec('w1'))
+        self.assertEqual(seal_plan.spec('b-w2'), manual_campaign.campaign_b_spec('w2'))
+        self.assertEqual(seal_plan.spec('b-twin'), manual_campaign.campaign_b_spec('twin'))
+        self.assertEqual(seal_plan.surcharges(['b-w1', 'b-w2', 'b-twin'], 889, 297),
+                         {'b-w1': 889, 'b-w2': 889, 'b-twin': 297})
+        self.assertEqual(seal_plan.parse('b-twin,b-w1'), ['b-w1', 'b-twin'])
+
+    def test_campaign_b_plans_admit_at_the_recorded_spend(self):
+        with mock.patch.object(manual_campaign.gcp_budget, 'load',
+                               return_value=budget(408.76)):
+            for name in ('b-w1', 'b-w2', 'b-twin'):
+                with self.subTest(campaign=name):
+                    plan = seal_plan.plan(name)
+                    self.assertLessEqual(plan['campaign']['total_cents'],
+                                         plan['campaign']['limit_cents'])
+
 
 class PlanAdmissionTest(unittest.TestCase):
     def test_two_campaign_seal_admits_at_the_recorded_spend(self):
@@ -55,18 +73,18 @@ class PlanAdmissionTest(unittest.TestCase):
             twin = seal_plan.plan('native-twin')
         self.assertEqual(five['campaign']['total_cents'], 46918)
         self.assertEqual(seal_plan.gate_line(five['campaign']),
-                         '$408.76 + $60.42 = $469.18 <= $495.00 '
-                         '(cap $500.00, watch stop $495.00)')
+                         '$408.76 + $60.42 = $469.18 <= $790.00 '
+                         '(cap $800.00, watch stop $790.00)')
         # The twin is admitted as a planned campaign beside the fleet.
         self.assertEqual(twin['campaign']['total_cents'], 48530)
         self.assertEqual(seal_plan.gate_line(twin['campaign']),
-                         '$408.76 + $60.42 + $16.12 = $485.30 <= $495.00 '
-                         '(cap $500.00, watch stop $495.00)')
+                         '$408.76 + $60.42 + $16.12 = $485.30 <= $790.00 '
+                         '(cap $800.00, watch stop $790.00)')
         self.assertNotIn('gate_basis', twin['campaign'])
 
     def test_three_campaign_seal_still_refuses_on_the_perf_ceiling(self):
         with mock.patch.object(manual_campaign.gcp_budget, 'load',
-                               return_value=budget(408.76)):
+                               return_value=budget(700.0)):
             seal_plan.plan('five-owner')
             seal_plan.plan('native-twin')
             with self.assertRaisesRegex(ValueError, 'campaign cap'):
