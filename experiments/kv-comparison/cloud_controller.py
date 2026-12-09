@@ -133,6 +133,21 @@ def native_twin_fleet(config):
     return config.get("fleet", {}).get("native_twin") is True
 
 
+def host_setup_cap(host_setup, twin, index):
+    """The page-cache cap for one host-setup index, as None or a positive count.
+
+    Index -1 is the coordinator host: a native twin takes the twin cap, every
+    other fleet the coordinator cap. Owner hosts take the owner cap. A cap that
+    is neither None nor a positive int is a SafetyError before any host is touched.
+    """
+    stated = (host_setup.get("twin_page_cache_bytes") if twin
+              else host_setup.get("coordinator_page_cache_bytes")) \
+        if index == -1 else host_setup.get("owner_page_cache_bytes")
+    if stated is not None and (type(stated) is not int or stated <= 0):
+        raise SafetyError("host_setup page cache caps must be None or positive byte counts")
+    return stated
+
+
 def logical_owner_hosts(config, job):
     """Map logical WAL owners to physical fleet nodes without sharing state."""
     count = job.get("owner_count", len(config["fleet"]["nodes"]))
@@ -7517,17 +7532,9 @@ class Controller:
                 directory = self.root / "host-setup"
                 directory.mkdir(parents=True, exist_ok=True)
                 for index in range(-1, len(self.config["fleet"]["nodes"])):
-                    # Index -1 is the coordinator host: the native twin takes the
-                    # twin cap; every other fleet takes the coordinator cap. Owner
-                    # hosts take the owner cap. A cap is None (unlimited) or a
-                    # usable page-cache byte count; the guest reserves the rest of
-                    # the host as hugepages and fails the window when short.
-                    stated = (host_setup.get("twin_page_cache_bytes") if twin
-                              else host_setup.get("coordinator_page_cache_bytes")) \
-                        if index == -1 else host_setup.get("owner_page_cache_bytes")
-                    if stated is not None and (type(stated) is not int or stated <= 0):
-                        raise SafetyError("host_setup page cache caps must be None or positive byte counts")
-                    page_cache_bytes = stated
+                    # host_setup_cap picks the coordinator or owner cap and rejects
+                    # a value that is not None or a positive byte count.
+                    page_cache_bytes = host_setup_cap(host_setup, twin, index)
                     result = self.request(
                         index, {"action": "host_setup", "apply": host_setup["apply"],
                                 "dirty_bytes": host_setup["dirty_bytes"],

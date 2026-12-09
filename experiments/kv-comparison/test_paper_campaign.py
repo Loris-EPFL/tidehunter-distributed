@@ -111,6 +111,16 @@ class WorkloadTest(unittest.TestCase):
         self.assertEqual(workloads[0]["read_mode"], "get")
         self.assertEqual(workloads[4]["read_mode"], "lt")
 
+    def test_write_workloads_record_the_offset_reuse_deviation(self):
+        workloads = paper_campaign.paper_workloads()
+        # Read-only workloads (percentage 100) do not write; the mix50 (50) and
+        # write (0) workloads restart at the same offset and carry the note.
+        for w in workloads[:6]:
+            self.assertNotIn("write_offset_reuse", w)
+        for w in workloads[6:]:
+            self.assertIn("write_offset_reuse", w)
+            self.assertIn("overwrites", w["write_offset_reuse"])
+
 
 class ClientArgvTest(unittest.TestCase):
     PAPER = {"client_backend": "dist", "threads": 36, "writes_per_thread": 10,
@@ -189,6 +199,63 @@ class ReportParseTest(unittest.TestCase):
                                return_value=response):
             point = paper_campaign._scrape_metrics("tidehunter")
         self.assertEqual(point, {"writes": 1200, "reads": 340})
+
+    def test_parse_raw_phase_line_is_the_exact_rate(self):
+        text = "[1733123456789] RAW phase=mixed ops=9060000 elapsed_ns=180000000000\n"
+        raw = paper_campaign._parse_raw(text)
+        self.assertEqual(raw["phase"], "mixed")
+        self.assertEqual(raw["ops"], 9060000)
+        self.assertEqual(raw["elapsed_ns"], 180000000000)
+        self.assertAlmostEqual(raw["ops_per_second"], 9060000 / 180.0)
+        self.assertIsNone(paper_campaign._parse_raw("no raw line here"))
+
+
+class PaperArmGuardTest(unittest.TestCase):
+    """The distributed paper client must execute the P publication arm."""
+
+    def _api(self):
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        return api
+
+    def test_guard_accepts_the_p_document(self):
+        options = {"external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)}
+        paper_campaign._admit_paper_arm(options, self._api())
+
+    def test_guard_refuses_a_wrong_or_missing_arm(self):
+        for bad in ({"external_remote_config": {"parallel_publication": False,
+                                                "leased_seal_mode": "adaptive",
+                                                "publication_defer_finalize": False}},
+                    {"external_remote_config": {"parallel_publication": True}},
+                    {}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                paper_campaign._admit_paper_arm(bad, self._api())
+
+    def test_prepared_document_stops_owners_when_the_arm_refuses(self):
+        # prepare_tide starts the owners. A D-arm document must refuse the case
+        # and stop them, so they do not leak into the next case.
+        controller = mock.MagicMock()
+        controller.prepare_tide.return_value = {
+            "external_remote_config": {"parallel_publication": False,
+                                       "leased_seal_mode": "adaptive",
+                                       "publication_defer_finalize": False},
+            "path": "/prepared-db"}
+        controller.shared_tide = {"ready": "stale"}
+        with self.assertRaises(ValueError):
+            paper_campaign._prepared_document(controller, {}, Path("/case"), self._api())
+        controller.stop_tide.assert_called_once_with()
+        self.assertIsNone(controller.shared_tide)
+
+    def test_prepared_document_returns_the_document_for_the_p_arm(self):
+        controller = mock.MagicMock()
+        controller.prepare_tide.return_value = {
+            "external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
+            "path": "/prepared-db"}
+        document, options = paper_campaign._prepared_document(
+            controller, {}, Path("/case"), self._api())
+        controller.stop_tide.assert_not_called()
+        self.assertEqual(options["path"], "/prepared-db")
 
 
 class DryRunModelTest(unittest.TestCase):

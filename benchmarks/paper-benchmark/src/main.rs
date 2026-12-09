@@ -35,6 +35,9 @@ const LATENCY_HISTOGRAM_MAX_VALUE_POWER: u8 = 26;
 mod prometheus;
 mod storage;
 
+#[cfg(test)]
+mod digest_tests;
+
 macro_rules! report {
     ($report: expr, $($arg:tt)*) => {
         let timestamp = SystemTime::now()
@@ -467,6 +470,7 @@ pub fn main() {
             write_sec,
             byte_div(written_bytes / msecs * 1000)
         );
+        report!(report, "RAW phase=write ops={} elapsed_ns={}", written, elapsed.as_nanos());
     } else {
         write_sec = "".to_string();
         report!(report, "Skipping writes because reuse is specified");
@@ -533,6 +537,7 @@ pub fn main() {
             ops_sec,
             byte_div(total_bytes / msecs * 1000),
         );
+        report!(report, "RAW phase=mixed ops={} elapsed_ns={}", total_ops, elapsed.as_nanos());
         ops_sec
     };
     {
