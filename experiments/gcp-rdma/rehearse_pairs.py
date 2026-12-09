@@ -146,7 +146,10 @@ def assert_native_no_nvmet(spec, jobs, *, configfs=Path('/sys/kernel/config/nvme
     """
     import inspect
     import rehearse_kv
-    if spec.get('mode') != 'native-twin':
+    # The campaign-B twin and its rehearsal are focused-mode native-only specs.
+    if (spec.get('mode') != 'native-twin'
+            and spec.get('selection') not in ('campaign_b_twin',
+                                              'campaign_b_twin_rehearsal')):
         raise ValueError('native guard requires the native-twin specification')
     if any(backend.startswith('tidehunter_nvme_')
            for backend in spec.get('backends', [])):
