@@ -23,7 +23,8 @@ KIND = 'campaign-seal-artifact'
 SCHEMA_VERSION = 1
 CAMPAIGNS = ('five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin',
              'b-w3', 'b-w3-rehearsal', 'b-w4-k', 'b-w4-k-rehearsal',
-             'b-w4-paper-native', 'b-w4-paper-dist', 'b-w4-paper-rehearsal')
+             'b-w4-k-twin', 'b-w4-paper-native', 'b-w4-paper-dist',
+             'b-w4-paper-rehearsal')
 
 
 def sealed_campaigns(manifest):

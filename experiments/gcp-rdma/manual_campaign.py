@@ -626,6 +626,8 @@ FOCUSED_MATRIX_SHA256["campaign_b_w4_k"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k")))
 FOCUSED_MATRIX_SHA256["campaign_b_w4_k_rehearsal"] = _digest(_json(
     workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k_rehearsal")))
+FOCUSED_MATRIX_SHA256["campaign_b_w4_k_twin"] = _digest(_json(
+    workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_k_twin")))
 
 CAMPAIGN_B_HOST_SETUP = {'apply': True, 'dirty_bytes': 2147483648,
                          'dirty_background_bytes': 536870912}
@@ -802,12 +804,30 @@ REVIEWED_SPECS["campaign_b_w4_k_rehearsal"] = {
     'max_failed_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"],
     'reservation_hours': 2, 'hard_deadline_seconds': 7200,
 }
+# The native twin of W4-K: every kv-research measure with a native meaning on
+# the one-host native twin fleet, with the same datasets, callers and
+# durations. The twin host page cache equals the distributed owners' total
+# value cache (5 x 409.6 MiB), so both backends see the same 4:1
+# data-to-cache ratio at the 8 GiB K3 dataset under the same process-
+# anonymous allowance rule.
+REVIEWED_SPECS["campaign_b_w4_k_twin"] = {
+    **copy.deepcopy(REVIEWED_SPECS["campaign_b_twin"]),
+    'selection': 'campaign_b_w4_k_twin',
+    'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k_twin"],
+    'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin"],
+    'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin"],
+    'case_deadline_seconds': 1800, 'hard_deadline_seconds': 7200,
+    'reservation_hours': 2,
+    'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
+                   'twin_page_cache_bytes': w4_campaign.W4K_TWIN_PAGE_CACHE_BYTES},
+}
 
 CAMPAIGN_B_SEAL_NAMES = {'w1': 'campaign_b_w1', 'w2': 'campaign_b_w2',
                          'twin': 'campaign_b_twin', 'w3': 'campaign_b_w3',
                          'w3-rehearsal': 'campaign_b_w3_rehearsal',
                          'w4-k': 'campaign_b_w4_k',
                          'w4-k-rehearsal': 'campaign_b_w4_k_rehearsal',
+                         'w4-k-twin': 'campaign_b_w4_k_twin',
                          'w4-paper-native': 'campaign_b_w4_paper_native',
                          'w4-paper-dist': 'campaign_b_w4_paper_dist',
                          'w4-paper-rehearsal': 'campaign_b_w4_paper_rehearsal'}
@@ -1040,7 +1060,8 @@ def _reviewed_jobs(spec):
     if isinstance(spec, dict) and spec.get('native_twin') is not None:
         if spec.get('selection') in ('campaign_b_twin',
                                      workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
-                                     'campaign_b_w4_paper_native'):
+                                     'campaign_b_w4_paper_native',
+                                     'campaign_b_w4_k_twin'):
             # The campaign-B twin and its rehearsal pin their own reviewed
             # documents; the five-owner twin coupling does not apply.
             reviewed = (REVIEWED_SPECS.get(spec['selection'])
@@ -1383,8 +1404,9 @@ def main(argv=None):
                         help='plan the native single-host twin of the five-owner matrix')
     parser.add_argument('--campaign-b',
                         choices=('w1', 'w2', 'twin', 'w3', 'w3-rehearsal',
-                                 'w4-k', 'w4-k-rehearsal', 'w4-paper-native',
-                                 'w4-paper-dist', 'w4-paper-rehearsal'),
+                                 'w4-k', 'w4-k-rehearsal', 'w4-k-twin',
+                                 'w4-paper-native', 'w4-paper-dist',
+                                 'w4-paper-rehearsal'),
                         default=None,
                         help='plan one campaign-B window instead of the five-owner matrix')
     args = parser.parse_args(argv)

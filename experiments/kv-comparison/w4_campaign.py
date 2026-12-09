@@ -32,6 +32,16 @@ the campaign-B 500k calls/s assumption. A ceiling hit fails the case
 
 Order: error-prone kinds first (the get_many fabric path, then the write arms,
 then the cache cells, the value sizes and the owner scaling).
+
+Native twin. `campaign_b_w4_k_twin` re-runs every W4-K measure that has a
+native meaning on single TideHunter with the reviewed twin conversion: the
+same datasets, callers and durations on one host. The publication arms, the
+lane and queue A/B cells and the owner-count scaling have no native meaning
+and stay out. The twin host page cache equals the distributed owners' total
+value cache (5 x 409.6 MiB), so both backends see the same 4:1 data-to-cache
+ratio at the K3 dataset; the coordinator cache maps to the native value
+cache, and a cache-off row carries no value cache. The twin ceilings use the
+native peaks: 5M reads/s and 2M puts/s.
 """
 import copy
 
@@ -70,6 +80,28 @@ W4K_MEASURED_CALLS_PER_SECOND = {
     ("read", 1024, "P", 8): 168_000,
     ("get_many", 4096, "P", 8): 7_400,
 }
+
+# The native single-host twin of W4-K (`campaign_b_w4_k_twin`).
+TWIN_SELECTION = "campaign_b_w4_k_twin"
+TWIN_GROUP = "CB4KT"
+# E10 native ceilings: a native read sustains at least 5M calls/s and a
+# native put at least 2M on this hardware class; the ceiling is 3 x the peak.
+W4K_NATIVE_READ_CALLS_PER_SECOND = 5_000_000
+W4K_NATIVE_PUT_CALLS_PER_SECOND = 2_000_000
+# The twin host page cache equals the distributed owners' total value cache
+# (5 x 409.6 MiB), so both backends see the same 4:1 data-to-cache ratio at
+# the 8 GiB K3 dataset. The host setup applies the same process-anonymous
+# allowance rule (usable = page cache + 4 GiB) to the twin host.
+W4K_TWIN_PAGE_CACHE_BYTES = 5 * W4K_OWNER_PAGE_CACHE_BYTES
+# The native value cache is counted in entries per keyspace and the backend
+# caps it at 1,000,000 entries, while the distributed coordinator cache is
+# 1 GiB of bytes. A cache-on twin row carries the largest legal entry count
+# (97.7% of the distributed cache at 1 KiB values); a cache-off row carries
+# no value cache.
+W4K_NATIVE_VALUE_CACHE_ENTRIES = 1_000_000
+# The K1 put-64 B twin names its 16,777,216-key scaling cohort so its label
+# stays distinct from the K4 value-size put64-c8 cell (8,388,608 keys).
+W4K_TWIN_LABELS = {"put64-c8-p": "put64-c8-16m"}
 
 
 def host_setup():
@@ -290,6 +322,48 @@ def _w4k_rehearsal_jobs():
     return jobs + _w4k_floor_cells()
 
 
+def _twin_job(job):
+    """The native twin of one W4-K cell, or None without a native meaning."""
+    # K5 owner scaling is the c16 cohort; the source template stamps
+    # owner_count on every cell, so owner_count cannot separate it.
+    if job.get("concurrency") == 16:
+        return None
+    if job.get("arm") == "D":  # the publication arms do not exist natively
+        return None
+    if job.get("read_lanes", 4) != 4 or job.get("live_io_queues", 1) != 1:
+        return None  # the lane and queue A/B cells have no native meaning
+    twin = cloud_campaign._campaign_b_native(job)
+    for name in ("cache", "coordinator_cache_bytes", "owner_sampler"):
+        twin.pop(name, None)
+    if job.get("cache") == "on":
+        # The coordinator read cache maps to the native value cache.
+        twin["value_cache_size"] = min(
+            W4K_NATIVE_VALUE_CACHE_ENTRIES,
+            cloud_campaign.COORDINATOR_READ_CACHE_BYTES // job["value_size"])
+    # Put cells carry no case_kind; every other cell is a read-family cell.
+    peak = (W4K_NATIVE_PUT_CALLS_PER_SECOND if "case_kind" not in twin
+            else W4K_NATIVE_READ_CALLS_PER_SECOND)
+    twin["measurement_operations"] = (W4K_CEILING_MARGIN * peak
+                                      * twin["measurement_seconds"])
+    return twin
+
+
+def _w4k_twin_jobs():
+    """The native twins of the W4-K cells with a native meaning, in W4-K order."""
+    jobs = []
+    for job in _w4k_jobs():
+        twin = _twin_job(job)
+        if twin is None:
+            continue
+        source_label = job["profile"].removeprefix(f"{GROUP}-").removesuffix("-r0")
+        label = W4K_TWIN_LABELS.get(source_label, source_label.removesuffix("-p"))
+        cloud_campaign._clone_job(jobs, TWIN_SELECTION, twin, TWIN_GROUP,
+                                  case_label=label,
+                                  profile=f"{TWIN_GROUP}-{label}-r0",
+                                  repeat=0)
+    return jobs
+
+
 def matrix(selection):
     """The exact W4-K job list of one selection, in execution order."""
     if selection == SELECTION:
@@ -298,6 +372,9 @@ def matrix(selection):
     elif selection == REHEARSAL_SELECTION:
         jobs = _w4k_rehearsal_jobs()
         expected = 21
+    elif selection == TWIN_SELECTION:
+        jobs = _w4k_twin_jobs()
+        expected = 18
     else:
         raise ValueError("unknown W4-K selection: " + str(selection))
     if len(jobs) != expected:
