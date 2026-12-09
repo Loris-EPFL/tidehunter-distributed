@@ -2021,7 +2021,7 @@ def _fleet_runtime(config, fleet, package, spec, state):
     return runtime
 
 
-async def _suite(store, config, state, path, fleet, package, spec, output, rdma_device):
+async def _suite(store, config, state, path, fleet, package, spec, output, rdma_device, expected_cases=None):
     runtime = _fleet_runtime(config, fleet, package, spec, state)
     state['runtime_sha256'] = _digest(_json(runtime))
     await _blocking(campaign.save, path, state)
@@ -2106,7 +2106,10 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             # output of verification subprocesses (for example `verified: true` blocks).
             result = json.loads(terminal['stdout'].strip().splitlines()[-1])
             kv = result.get('kv', {})
-            expected_cases = expected_case_count(spec)
+            # run() passes the count of the submitted document: it rewrites the
+            # window fields of `spec`, which the exact reviewed-spec checks refuse.
+            if expected_cases is None:
+                expected_cases = expected_case_count(spec)
             failed = kv.get('failed_cases') or []
             skipped = kv.get('skipped_case_ids') or []
             planned_ok = kv.get('planned_cases') == expected_cases
@@ -2289,6 +2292,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     # The reviewed jobs are admitted before the window fields below are
     # normalized; the image trace admission uses this exact list.
     reviewed_jobs = _reviewed_jobs(spec)
+    expected_cases = expected_case_count(spec)
     host_count = spec.get('owner_hosts', 5) + 1
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
     if spec.get('native_twin') is not None:
@@ -2551,7 +2555,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             entry = ledger.begin(stage='campaign', cell_id='suite', config_hash=identity,
                                  unit='suite')
             publish_ledger(store, ledger, parent['run_id'])
-            result = await _suite(store, admitted_config, fleet_state, fleet_path, fleet, package, spec, out, rdma_device)
+            result = await _suite(store, admitted_config, fleet_state, fleet_path, fleet, package, spec, out,
+                                  rdma_device, expected_cases)
             await _blocking(_record, path, parent, 'complete')
     except BaseException as exc:
         error = exc
