@@ -2117,7 +2117,7 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             workload_error = exc
     try:
         references = await _blocking(_terminal_export, store, state, package,
-                                     require_complete=fully_complete)
+                                     require_complete=fully_complete and workload_error is None)
         state['terminal_export'] = references
         try:
             await _blocking(campaign.save, path, state)
