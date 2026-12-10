@@ -74,22 +74,17 @@ class JobBuilderTest(unittest.TestCase):
 
 class ScalePointTest(unittest.TestCase):
     def test_scale_factor_and_map_cache(self):
-        # D62: s = 16 GiB / 256 GiB = 0.0625; round(100 x 0.0625) = round(6.25) = 6.
-        self.assertEqual(paper_campaign.scale_factor(), 0.0625)
-        self.assertEqual(paper_campaign.paper_max_maps(), 6)
+        # s = 117 GiB / 256 GiB; round(100 x 0.457) = 46 one-GiB maps.
+        self.assertEqual(paper_campaign.scale_factor(), 117 / 256)
+        self.assertEqual(paper_campaign.paper_max_maps(), 46)
 
-    def test_entries_and_owner_cap_follow_the_constants(self):
-        self.assertEqual(paper_campaign.PAPER_DATA_BYTES, 62_500_000_000)
-        self.assertEqual(paper_campaign.paper_entries(64),
-                         paper_campaign.PAPER_DATA_BYTES // 96)
-        self.assertEqual(paper_campaign.paper_entries(1024),
-                         paper_campaign.PAPER_DATA_BYTES // 1056)
-        owner_cap = paper_campaign.owner_page_cache_bytes()
-        # usable = R/5 + the 1.2 GiB kernel/target allowance; cap = usable - 4 GiB.
-        self.assertEqual(owner_cap,
-                         max(0, paper_campaign.PAPER_USABLE_RAM_BYTES // 5
-                             + paper_campaign.OWNER_ALLOWANCE_BYTES - 4 * 1024**3))
-        self.assertGreater(owner_cap, 0)
+    def test_every_dataset_exceeds_the_host_ram(self):
+        # Larger than memory on the uncapped native host at every value size.
+        for value_size in paper_campaign.PAPER_VALUE_SIZES:
+            entries = paper_campaign.paper_entries(value_size)
+            self.assertEqual(entries, paper_campaign.PAPER_DATA_BYTES // (32 + value_size))
+            self.assertGreater(entries * (32 + value_size) * 1.1,
+                               paper_campaign.PAPER_HOST_RAM_BYTES)
 
 
 class WorkloadTest(unittest.TestCase):

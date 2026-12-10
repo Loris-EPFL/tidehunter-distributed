@@ -30,14 +30,15 @@ from pathlib import Path
 
 import cloud_campaign
 
-# The W4 scale point. s = usable RAM / 256 GiB; data = s x 1 TB. D62 is the
-# selected point: R = 16 GiB, data = 62.5 GB. The rehearsal measured the
-# distributed fill at 222k writes/s (36 callers, 64 B); at D125 the 64 B case
-# alone fills 1.30 B entries in about 1.6 h and the whole distributed run
-# exceeds one 6 h window, so the scale point is D62. Every derived number below
-# follows from these two constants.
-PAPER_USABLE_RAM_BYTES = 16 * 1024**3
-PAPER_DATA_BYTES = 62_500_000_000
+# The W4 paper scale: no memory cap on any host. Under the D62 hugepage cap the
+# capped coordinator failed NVMe-oF connects with ENOMEM (rehearsals bccb3b65,
+# 9a577802), so every host keeps its full RAM and the dataset exceeds the
+# native host's RAM instead: PAPER_HOST_RAM_BYTES is the measured MemAvailable
+# of an uncapped z4m-highmem-16 host (117.4 GiB), and 150 GB of keys and
+# values is 1.19 x that. A distributed owner holds a fifth (30 GB) in its own
+# 117 GiB, so distributed has 6 x the aggregate RAM (labelled in the report).
+PAPER_HOST_RAM_BYTES = 117 * 1024**3
+PAPER_DATA_BYTES = 150_000_000_000
 
 PAPER_VALUE_SIZES = (64, 128, 1024)
 PAPER_THREADS = 36            # the paper's client threads
@@ -63,7 +64,7 @@ PAPER_FILLRATE_SECONDS = 180
 # Labelled deviation from the client's 128 GiB periodic-snapshot default, equal
 # on both backends: a 1 GiB cadence keeps a --reuse reopen replaying a short WAL
 # tail instead of the whole log. Without it, every workload reopen of a
-# 0.65-1.3 B entry database replays gigabytes of WAL.
+# 0.14-1.56 B entry database replays gigabytes of WAL.
 PAPER_SNAPSHOT_WRITTEN_BYTES = 1024**3
 # A slow reopen is measured, not killed: every --reuse workload phase carries
 # this open allowance on top of its measurement time and the 120 s reserve.
@@ -86,31 +87,13 @@ REHEARSAL = "campaign_b_w4_paper_rehearsal"
 
 
 def scale_factor():
-    """s = usable RAM / 256 GiB, the paper's machine size."""
-    return PAPER_USABLE_RAM_BYTES / (256 * 1024**3)
+    """s = host RAM / 256 GiB, the paper's machine size."""
+    return PAPER_HOST_RAM_BYTES / (256 * 1024**3)
 
 
 def paper_max_maps():
     """Tidehunter map cache: round(100 x s) 1 GiB fragments (plan section 2.2)."""
     return max(1, round(100 * scale_factor()))
-
-# The owner anonymous memory is measured, not estimated: the memcap rehearsal
-# case recorded owner RssAnon at 10,915,840 bytes (about 10.9 MB) under load.
-# Each owner therefore gets R/5 of the scaled RAM plus a 1.2 GiB kernel/target
-# allowance; the controller leaves page_cache_bytes + 4 GiB unreserved.
-OWNER_ALLOWANCE_BYTES = int(1.2 * 1024**3)
-
-
-def owner_page_cache_bytes():
-    """The distributed owner page-cache cap: usable = R/5 + 1.2 GiB allowance.
-
-    Each owner's usable RAM is R/5 plus a 1.2 GiB kernel/target allowance. The
-    measured owner anon (10,915,840 bytes, about 10.9 MB, from the memcap
-    rehearsal) fits far inside it, so every value byte carries the same
-    page-cache ratio as native. The cap is that usable amount minus the 4 GiB
-    the guest always keeps. At D62: 3.2 + 1.2 - 4 = 0.4 GiB.
-    """
-    return max(0, PAPER_USABLE_RAM_BYTES // 5 + OWNER_ALLOWANCE_BYTES - 4 * 1024**3)
 
 
 def paper_entries(value_size):
@@ -773,9 +756,14 @@ def _phase_deadline(controller, estimate_seconds, reserve=120):
 
 
 def _fill_estimate(paper):
+    """The fill deadline budget: the fill at half its planning rate.
+
+    A paper phase that reaches its deadline is fatal, and neither fill rate was
+    measured at 150 GB, so a slower fill than planned is measured, not killed.
+    """
     rate = (DRY_RUN_NATIVE_FILL_RATE if paper["client_backend"] == "thdb"
             else DRY_RUN_DIST_FILL_RATE)
-    return paper["entries"] / rate
+    return 2 * paper["entries"] / rate
 
 
 def run_harness_case(controller, job, paper, binary, directory, api):
@@ -913,9 +901,6 @@ def run_memcap(controller, job, paper, binary, directory, api):
         anon = [row["rss_anon_bytes"] for row in fill["owner_anon_samples"]
                 if isinstance(row.get("rss_anon_bytes"), int)]
         result["owner_anon_bytes_max"] = max(anon) if anon else None
-        # The owner cap is the fixed rule in owner_page_cache_bytes(); the
-        # measured anon above is the evidence the 1.2 GiB allowance covers it.
-        result["proposed_owner_page_cache_bytes"] = owner_page_cache_bytes()
     finally:
         controller.stop_tide()
         controller.shared_tide = None

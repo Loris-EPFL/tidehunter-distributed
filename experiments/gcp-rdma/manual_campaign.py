@@ -716,17 +716,12 @@ REVIEWED_SPECS["campaign_b_w3_rehearsal"] = {
     'max_failed_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"],
     'reservation_hours': 2, 'hard_deadline_seconds': 7200,
 }
-# W4 paper replica windows. The scale point is a single constant set in
-# paper_campaign (PAPER_USABLE_RAM_BYTES / PAPER_DATA_BYTES); the parent switches
-# D125 -> D62 after the rehearsal and these caps follow. The native window is a
-# one-host fleet (the native twin layout); the distributed and rehearsal windows
-# are the six-host campaign-B layout. The native host's usable RAM is the scale
-# point R, so its cap is R - 4 GiB; the distributed coordinator holds the index
-# like the native host (cap R - 4 GiB) and each owner's cap is the provisional
-# R/5 + anon - 4 GiB until the rehearsal measures the owner anonymous memory.
-# The rehearsal applies the coordinator cap only and records the owner anonymous
-# memory, so a short owner reservation cannot fail the cheap rehearsal before the
-# error-prone cases run.
+# W4 paper replica windows. The scale is set in paper_campaign
+# (PAPER_HOST_RAM_BYTES / PAPER_DATA_BYTES): no host is memory-capped, and the
+# 150 GB dataset exceeds the native host's RAM. The native window is a one-host
+# fleet (the native twin layout); the distributed and rehearsal windows are the
+# six-host campaign-B layout. A case subset runs per window through
+# skip_case_ids, because the three sizes exceed one six-hour window.
 REVIEWED_SPECS["campaign_b_w4_paper_native"] = {
     'schema_version': 1, 'suite': 'kv', 'mode': workflow_input.cloud_campaign.NATIVE_TWIN_MODE,
     'selection': 'campaign_b_w4_paper_native',
@@ -736,7 +731,7 @@ REVIEWED_SPECS["campaign_b_w4_paper_native"] = {
     'seed': 1775, 'repeats': 1,
     'backends': ['native'], 'keys': 4096, 'direct_control_arm': True,
     # One coordinator host and no owners: the paper native client runs in process.
-    'case_deadline_seconds': 12000, 'hard_deadline_seconds': 21600,  # D62 64 B cell: 109.8 min dry-run + 13 x ~400 s reopen headroom
+    'case_deadline_seconds': 19800, 'hard_deadline_seconds': 21600,  # 150 GB 64 B case: fill at half the 200k/s plan, cooldown, 13 x ~400 s
     'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 6,
     'owner_hosts': 0,
     'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
@@ -744,7 +739,7 @@ REVIEWED_SPECS["campaign_b_w4_paper_native"] = {
     'continue_on_case_failure': True, 'max_failed_cases': 3,
     'case_telemetry': True,
     'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
-                   'twin_page_cache_bytes': paper_campaign.PAPER_USABLE_RAM_BYTES - 4 * 1024**3},
+                   'twin_page_cache_bytes': None},
 }
 REVIEWED_SPECS["campaign_b_w4_paper_dist"] = {
     **copy.deepcopy(REVIEWED_SPECS["campaign_b_w1"]),
@@ -752,11 +747,11 @@ REVIEWED_SPECS["campaign_b_w4_paper_dist"] = {
     'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_dist"],
     'job_count': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")),
     'max_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")),
-    'case_deadline_seconds': 13200, 'hard_deadline_seconds': 21600,  # D62 64 B cell: 111.4 min dry-run + 15 x ~400 s reopen headroom
+    'case_deadline_seconds': 19800, 'hard_deadline_seconds': 21600,  # 150 GB 64 B case: 2 h fill at 222k/s, cooldown, 15 x ~400 s
     'reservation_hours': 6,
     'host_setup': {**CAMPAIGN_B_HOST_SETUP,
-                   'coordinator_page_cache_bytes': paper_campaign.PAPER_USABLE_RAM_BYTES - 4 * 1024**3,
-                   'owner_page_cache_bytes': paper_campaign.owner_page_cache_bytes(),
+                   'coordinator_page_cache_bytes': None,
+                   'owner_page_cache_bytes': None,
                    'twin_page_cache_bytes': None},
 }
 REVIEWED_SPECS["campaign_b_w4_paper_rehearsal"] = {
@@ -770,7 +765,7 @@ REVIEWED_SPECS["campaign_b_w4_paper_rehearsal"] = {
     'reservation_hours': 2, 'hard_deadline_seconds': 7200,
     'case_deadline_seconds': 1800,  # largest tiny rehearsal case + margin
     'host_setup': {**CAMPAIGN_B_HOST_SETUP,
-                   'coordinator_page_cache_bytes': paper_campaign.PAPER_USABLE_RAM_BYTES - 4 * 1024**3,
+                   'coordinator_page_cache_bytes': None,
                    'owner_page_cache_bytes': None,
                    'twin_page_cache_bytes': None},
 }
@@ -985,7 +980,7 @@ def reservation_quote(spec, machine, seconds=None):
     return duration, compute, ceiling
 
 
-CAMPAIGN_CAP_WATCH_STOP_USD = 990.0
+CAMPAIGN_CAP_WATCH_STOP_USD = 1120.0
 
 
 def admit_campaign_cap(ceiling_cents, *, value=None,
