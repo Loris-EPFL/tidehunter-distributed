@@ -2290,8 +2290,10 @@ def live_nvme_preparation(config, case, transport):
             or transport not in ("tcp", "rdma")
             or "tidehunter_nvme_" + transport not in config["spec"]["backends"]):
         raise SafetyError("live NVMe transport is not admitted by the campaign")
-    jobs = (cloud_campaign.make_focused_matrix(config["spec"]["selection"])
-            if config["spec"].get("mode") == "focused" else config.get("jobs", []))
+    # The controller's own matrix: a standard-with-live-nvmeof campaign has no
+    # `jobs` in its config, and a missing job would size the targets for every
+    # fleet owner instead of the case's owner count.
+    jobs = config.get("jobs") or controller_matrix(config["spec"])
     job = next((job for job in jobs if job["case_id"] == case), {})
     requests = job.get("live_max_inflight_requests",
                        cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS)
