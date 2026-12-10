@@ -73,8 +73,9 @@ PAPER_SNAPSHOT_WRITTEN_BYTES = 128 * 1024**3
 # (benchmarks/paper-benchmark/generator/src/main.rs DEFAULT_MAX_DIRTY_KEYS).
 # The client default 16384 x 131072 cells never flushes a cell during a
 # 150 GB fill: native 64 B (seal 1aecc99a) reached 122 GB anonymous memory and
-# the kernel OOM killer stopped it. Distributed owners already run 1024
-# (remote.yaml db_parameters), so only the native client takes the flag.
+# the kernel OOM killer stopped it. The distributed coordinator holds the
+# index (owners keep only value logs) and builds it from these same client
+# db_parameters (kv-research open_with_native_index), so both clients take it.
 PAPER_MAX_DIRTY_KEYS = 1024
 # A slow reopen is measured, not killed: every --reuse workload phase carries
 # this open allowance on top of its measurement time and the 120 s reserve.
@@ -564,10 +565,9 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
             "--write-size", str(paper["value_size"]),
             "--key-len", str(paper["key_len"]),
             "--max-maps", str(paper["max_maps"]),
+            "--max-dirty-keys", str(PAPER_MAX_DIRTY_KEYS),
             "--snapshot-written-bytes", str(PAPER_SNAPSHOT_WRITTEN_BYTES),
             "--pause-between-phases-secs", "0"]
-    if paper["client_backend"] == "thdb":
-        argv += ["--max-dirty-keys", str(PAPER_MAX_DIRTY_KEYS)]
     if config_document is not None:
         argv += ["--distributed-config", str(config_document)]
     if phase == "fill":
