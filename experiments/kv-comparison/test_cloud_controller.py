@@ -951,6 +951,17 @@ class NvmeActionAdmissionTests(unittest.TestCase):
         with self.assertRaises(controller.SafetyError):
             controller.live_nvme_preparation(config, "case-1", "rdma")
 
+    def test_live_preparation_sizes_targets_for_the_case_owner_count(self):
+        # A standard-with-live-nvmeof campaign has no config jobs; the W4-K
+        # rehearsal one-owner cell must not get every fleet owner's address.
+        config = config_fixture()
+        config["spec"]["mode"] = "standard-with-live-nvmeof"
+        config["spec"]["backends"] = ["tidehunter_nvme_tcp"]
+        one = {"case_id": "case-one-owner", "owner_count": 1}
+        with patch.object(controller, "controller_matrix", return_value=[one]):
+            prep = controller.live_nvme_preparation(config, "case-one-owner", "tcp")
+        self.assertEqual(prep["addresses"], [config["fleet"]["nodes"][0]["address"]])
+
 
     def test_live_spdk_boundary_retains_partial_owner_failures(self):
         runtime = object.__new__(controller.Controller)
