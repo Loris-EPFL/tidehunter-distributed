@@ -33,15 +33,17 @@ the campaign-B 500k calls/s assumption. A ceiling hit fails the case
 Order: error-prone kinds first (the get_many fabric path, then the write arms,
 then the cache cells, the value sizes and the owner scaling).
 
-Native twin. `campaign_b_w4_k_twin` re-runs every W4-K measure that has a
-native meaning on single TideHunter with the reviewed twin conversion: the
-same datasets, callers and durations on one host. The publication arms, the
-lane and queue A/B cells and the owner-count scaling have no native meaning
-and stay out. The twin host page cache equals the distributed owners' total
-value cache (5 x 409.6 MiB), so both backends see the same 4:1 data-to-cache
-ratio at the K3 dataset; the coordinator cache maps to the native value
-cache, and a cache-off row carries no value cache. The twin ceilings use the
-native peaks: 5M reads/s and 2M puts/s.
+Native twin. The twin windows re-run every W4-K measure that has a native
+meaning on single TideHunter with the reviewed twin conversion: the same
+datasets, callers and durations on one host. The publication arms, the lane
+and queue A/B cells and the owner-count scaling have no native meaning and
+stay out. The windows split by the memory rule: `campaign_b_w4_k_twin` runs
+every twin cell except the K3 cache cohort on an uncapped host (those cells
+are page-cache-resident on distributed too, like W1), and
+`campaign_b_w4_k_twin_k3` runs the six K3 cache cells (8 GiB at 1 KiB) on
+the host capped at 6 GiB of page cache. The coordinator cache maps to the
+native value cache, and a cache-off row carries no value cache. The twin
+ceilings use the native peaks: 5M reads/s and 2M puts/s.
 """
 import copy
 
@@ -85,18 +87,23 @@ W4K_MEASURED_CALLS_PER_SECOND = {
     ("get_many", 4096, "P", 8): 7_400,
 }
 
-# The native single-host twin of W4-K (`campaign_b_w4_k_twin`).
+# The native single-host twin of W4-K: the uncapped window
+# (`campaign_b_w4_k_twin`) and the capped K3 cache window
+# (`campaign_b_w4_k_twin_k3`).
 TWIN_SELECTION = "campaign_b_w4_k_twin"
+TWIN_K3_SELECTION = "campaign_b_w4_k_twin_k3"
 TWIN_GROUP = "CB4KT"
 # E10 native ceilings: a native read sustains at least 5M calls/s and a
 # native put at least 2M on this hardware class; the ceiling is 3 x the peak.
 W4K_NATIVE_READ_CALLS_PER_SECOND = 5_000_000
 W4K_NATIVE_PUT_CALLS_PER_SECOND = 2_000_000
-# The twin host page cache equals the distributed owners' total value cache
-# (5 x 409.6 MiB), so both backends see the same 4:1 data-to-cache ratio at
-# the 8 GiB K3 dataset. The host setup applies the same process-anonymous
-# allowance rule (usable = page cache + 4 GiB) to the twin host.
-W4K_TWIN_PAGE_CACHE_BYTES = 5 * W4K_OWNER_PAGE_CACHE_BYTES
+# The K3 twin window caps the host page cache at 6 GiB: usable memory is
+# about 10 GiB (the 4 GiB process-anonymous allowance plus about the
+# distributed owners' 2 GiB total value cache). The effective value cache is
+# the case host meminfo `Cached` in the report, not the cap. Every other
+# twin cell is page-cache-resident (like W1), so its window leaves the host
+# uncapped (`twin_page_cache_bytes: None`).
+W4K_TWIN_K3_PAGE_CACHE_BYTES = 6 * GIB
 # The native value cache is counted in entries per keyspace and the backend
 # caps it at 1,000,000 entries, while the distributed coordinator cache is
 # 1 GiB of bytes. A cache-on twin row carries the largest legal entry count
@@ -355,19 +362,30 @@ def _twin_job(job):
     return twin
 
 
-def _w4k_twin_jobs():
-    """The native twins of the W4-K cells with a native meaning, in W4-K order."""
+def _is_k3(job):
+    """The K3 cache cohort: the 8 GiB dataset at 1 KiB."""
+    return job["keys"] == W4K_K3_KEYS and job["value_size"] == 1024
+
+
+def _w4k_twin_jobs(include_k3):
+    """The native twins of the W4-K cells with a native meaning, in W4-K order.
+
+    `include_k3` picks the window: the K3 cache cohort runs in the capped
+    twin window, every other twin cell in the uncapped one.
+    """
     jobs = []
     for job in _w4k_jobs():
         twin = _twin_job(job)
         if twin is None:
             continue
+        if _is_k3(twin) != include_k3:
+            continue
         source_label = job["profile"].removeprefix(f"{GROUP}-").removesuffix("-r0")
         label = W4K_TWIN_LABELS.get(source_label, source_label.removesuffix("-p"))
-        cloud_campaign._clone_job(jobs, TWIN_SELECTION, twin, TWIN_GROUP,
-                                  case_label=label,
-                                  profile=f"{TWIN_GROUP}-{label}-r0",
-                                  repeat=0)
+        cloud_campaign._clone_job(
+            jobs, TWIN_K3_SELECTION if include_k3 else TWIN_SELECTION,
+            twin, TWIN_GROUP, case_label=label,
+            profile=f"{TWIN_GROUP}-{label}-r0", repeat=0)
     return jobs
 
 
@@ -380,8 +398,11 @@ def matrix(selection):
         jobs = _w4k_rehearsal_jobs()
         expected = 21
     elif selection == TWIN_SELECTION:
-        jobs = _w4k_twin_jobs()
-        expected = 18
+        jobs = _w4k_twin_jobs(False)
+        expected = 12
+    elif selection == TWIN_K3_SELECTION:
+        jobs = _w4k_twin_jobs(True)
+        expected = 6
     else:
         raise ValueError("unknown W4-K selection: " + str(selection))
     if len(jobs) != expected:

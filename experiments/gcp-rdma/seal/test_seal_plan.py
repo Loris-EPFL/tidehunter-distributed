@@ -25,8 +25,8 @@ class CampaignSetTest(unittest.TestCase):
     def test_default_is_all_campaigns(self):
         expected = ['five-owner', 'perf', 'native-twin', 'b-w1', 'b-w2', 'b-twin',
                     'b-w3', 'b-w3-rehearsal', 'b-w4-k', 'b-w4-k-rehearsal',
-                    'b-w4-k-twin', 'b-w4-paper-native', 'b-w4-paper-dist',
-                    'b-w4-paper-rehearsal']
+                    'b-w4-k-twin', 'b-w4-k-twin-k3', 'b-w4-paper-native',
+                    'b-w4-paper-dist', 'b-w4-paper-rehearsal']
         self.assertEqual(seal_plan.parse(None), expected)
         self.assertEqual(seal_plan.parse('  '), expected)
 
@@ -68,6 +68,8 @@ class CampaignSetTest(unittest.TestCase):
                          manual_campaign.campaign_b_spec('w4-k-rehearsal'))
         self.assertEqual(seal_plan.spec('b-w4-k-twin'),
                          manual_campaign.campaign_b_spec('w4-k-twin'))
+        self.assertEqual(seal_plan.spec('b-w4-k-twin-k3'),
+                         manual_campaign.campaign_b_spec('w4-k-twin-k3'))
         self.assertEqual(seal_plan.surcharges(['b-w1', 'b-w2', 'b-twin', 'b-w3',
                                                'b-w3-rehearsal', 'b-w4-paper-native',
                                                'b-w4-paper-dist', 'b-w4-paper-rehearsal'],
@@ -77,11 +79,12 @@ class CampaignSetTest(unittest.TestCase):
                           'b-w4-paper-dist': 889, 'b-w4-paper-rehearsal': 889})
         self.assertEqual(seal_plan.surcharges(['b-w1', 'b-w2', 'b-twin', 'b-w3',
                                                'b-w3-rehearsal', 'b-w4-k',
-                                               'b-w4-k-rehearsal', 'b-w4-k-twin'],
-                                              889, 297),
+                                               'b-w4-k-rehearsal', 'b-w4-k-twin',
+                                               'b-w4-k-twin-k3'], 889, 297),
                          {'b-w1': 889, 'b-w2': 889, 'b-twin': 297,
                           'b-w3': 889, 'b-w3-rehearsal': 889, 'b-w4-k': 889,
-                          'b-w4-k-rehearsal': 889, 'b-w4-k-twin': 297})
+                          'b-w4-k-rehearsal': 889, 'b-w4-k-twin': 297,
+                          'b-w4-k-twin-k3': 297})
         self.assertEqual(seal_plan.parse('b-twin,b-w1'), ['b-w1', 'b-twin'])
         self.assertEqual(seal_plan.parse('b-w3-rehearsal b-w3'), ['b-w3', 'b-w3-rehearsal'])
         self.assertEqual(seal_plan.parse('b-w4-k-rehearsal b-w4-k'),
@@ -92,8 +95,8 @@ class CampaignSetTest(unittest.TestCase):
                                return_value=budget(637.0)):
             for name in ('b-w1', 'b-w2', 'b-twin', 'b-w3', 'b-w3-rehearsal',
                          'b-w4-k', 'b-w4-k-rehearsal', 'b-w4-k-twin',
-                         'b-w4-paper-native', 'b-w4-paper-dist',
-                         'b-w4-paper-rehearsal'):
+                         'b-w4-k-twin-k3', 'b-w4-paper-native',
+                         'b-w4-paper-dist', 'b-w4-paper-rehearsal'):
                 with self.subTest(campaign=name):
                     plan = seal_plan.plan(name)
                     self.assertLessEqual(plan['campaign']['total_cents'],
