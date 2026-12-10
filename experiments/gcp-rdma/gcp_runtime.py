@@ -1060,10 +1060,18 @@ def _controller_config(runtime):
     nodes = [{**host(item), 'index': i} for i, item in enumerate(raw_hosts[1:])]
     region = raw_hosts[0]['zone'].rsplit('-', 1)[0]
     cpus = int(runtime['machine_type'].rsplit('-', 1)[-1])
+    # The W4 paper replica caps no host: an owner gets the host RAM minus the
+    # host reserve, not the 16 GiB campaign default. At 16 GiB every owner of
+    # the distributed 64 B fill reached its cap, re-read 24-43 GB from disk,
+    # and a write outcome missed its deadline at 470M of 1.56B entries.
+    server_memory_mib = (MACHINE_RAM_MIB[runtime['machine_type']] - REPLAY_HOST_RESERVE_MIB
+                         if str(runtime['spec'].get('selection', '')).startswith('campaign_b_w4_paper')
+                         else 16384)
     fleet = {'schema_version': 1, 'run_id': runtime['run_id'], 'provider': 'gcp', 'replication_factor': 1,
              'qualification_only': False, 'data_root': RUN_DATA_ROOT + '/' + runtime['run_id'],
              'region': region, 'instance_type': runtime['machine_type'], 'coordinator': host(raw_hosts[0]), 'nodes': nodes,
-             'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': 16384, 'client_memory_mib': 16384}
+             'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
+             'client_memory_mib': 16384}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True
     if runtime['spec'].get('native_twin') is not None:
