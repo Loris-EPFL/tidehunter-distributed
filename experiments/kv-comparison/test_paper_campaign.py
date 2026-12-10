@@ -360,6 +360,28 @@ class DryRunModelTest(unittest.TestCase):
         self.assertEqual(sizes, [64, 1024])
 
 
+class PaperReportTest(unittest.TestCase):
+    """The final report of a paper window reads receipts, not kv-research samples."""
+
+    def test_report_lists_paper_case_receipts(self):
+        jobs = paper_campaign.make_jobs(paper_campaign.REHEARSAL)[:2]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "matrix.json").write_text(json.dumps(
+                {"schema_version": 1, "jobs": jobs,
+                 "spec": {"selection": paper_campaign.REHEARSAL}}))
+            for job in jobs:
+                case = root / "cases" / job["case_id"]
+                case.mkdir(parents=True)
+                (case / "receipt.json").write_text(json.dumps({"status": "completed"}))
+            report = cloud_campaign.report(root)
+            self.assertEqual((report["complete"], report["planned_cases"],
+                              report["completed_cases"]), (True, 2, 2))
+            (root / "cases" / jobs[1]["case_id"] / "receipt.json").write_text(
+                json.dumps({"status": "failed", "error": "x"}))
+            self.assertIs(cloud_campaign.report(root)["complete"], False)
+
+
 class FabricsReleaseTest(unittest.TestCase):
     """A distributed client must delete every NVMe-oF controller it connected."""
 
