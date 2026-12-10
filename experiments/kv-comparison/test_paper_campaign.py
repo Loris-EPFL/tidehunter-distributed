@@ -15,7 +15,7 @@ import paper_campaign
 class JobBuilderTest(unittest.TestCase):
     def test_make_jobs_counts_match_the_reviewed_counts(self):
         for selection, count in ((paper_campaign.NATIVE, 3), (paper_campaign.DIST, 3),
-                                 (paper_campaign.REHEARSAL, 6)):
+                                 (paper_campaign.REHEARSAL, 7)):
             jobs = paper_campaign.make_jobs(selection)
             self.assertEqual(len(jobs), count)
             # Paper jobs are not kv-research cells (no `mix`), so they stay out
@@ -68,7 +68,8 @@ class JobBuilderTest(unittest.TestCase):
 
     def test_rehearsal_modes_are_the_error_prone_first_set(self):
         modes = [job["paper"]["mode"] for job in paper_campaign.make_jobs(paper_campaign.REHEARSAL)]
-        self.assertEqual(modes, ["lifecycle", "digest", "memcap", "fillrate", "case", "case"])
+        self.assertEqual(modes, ["lifecycle", "digest", "memcap", "fillrate", "fillrate",
+                                 "case", "case"])
 
 
 class ScalePointTest(unittest.TestCase):
@@ -355,8 +356,8 @@ class DryRunModelTest(unittest.TestCase):
         # lifecycle: cycles x (entries/rate + 60), not the workload formula.
         expected = lifecycle["cycles"] * (lifecycle["entries"] / paper_campaign.DRY_RUN_DIST_FILL_RATE + 60) / 60
         self.assertAlmostEqual(paper_campaign.dry_run_case_minutes(rehearsal[0]), round(expected, 1), delta=0.2)
-        fillrate = rehearsal[3]["paper"]
-        self.assertEqual(len(fillrate["fillrate_sizes"]), 2)
+        sizes = [job["paper"]["value_size"] for job in rehearsal if job["paper"]["mode"] == "fillrate"]
+        self.assertEqual(sizes, [64, 1024])
 
 
 class ReopenProbeTest(unittest.TestCase):
@@ -370,10 +371,12 @@ class ReopenProbeTest(unittest.TestCase):
         self.assertIsNone(paper_campaign._reopen_seconds("BENCHMARK_START\nno config\n"))
         self.assertIsNone(paper_campaign._reopen_seconds(""))
 
-    def test_fillrate_prepares_a_fresh_fleet_per_size(self):
+    def test_fillrate_prepares_once_and_probes_the_reopen(self):
+        # One size per case: the guest keys prepared owner state by case, so
+        # a second prepare inside one case collides.
         paper = {"mode": "fillrate", "client_backend": "dist", "threads": 36,
                  "writes_per_thread": 10, "key_len": 32, "max_maps": 6, "value_size": 64,
-                 "entries": 1000, "fillrate_seconds": 5, "fillrate_sizes": (64, 1024)}
+                 "entries": 1000, "fillrate_seconds": 5}
         controller = mock.MagicMock()
         def fake_prepare(jb, directory):
             # Mirror prepare_tide: the coordinator database is directory/"database".
@@ -399,17 +402,10 @@ class ReopenProbeTest(unittest.TestCase):
             with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
                 result = paper_campaign.run_fillrate(controller, job, paper,
                                                      "/bin/paper-benchmark", Path(tmp), api)
-        self.assertEqual(controller.prepare_tide.call_count, 2)
-        self.assertGreaterEqual(controller.stop_tide.call_count, 2)
-        # Each size prepares into its own subdirectory, so the coordinator
-        # database path differs and no size reopens another size's data.
-        prepared = [call.args[1] for call in controller.prepare_tide.call_args_list]
-        self.assertEqual(len(set(prepared)), 2)
-        self.assertEqual(len({str(Path(d) / "database") for d in prepared}), 2)
-        self.assertEqual(len(result["fills"]), 2)
-        by_size = {row["value_size"]: row for row in result["fills"]}
-        self.assertEqual(by_size[64]["reopen_seconds_after_rate"], 1.5)
-        self.assertNotIn("reopen_seconds_after_rate", by_size[1024])
+        self.assertEqual(controller.prepare_tide.call_count, 1)
+        self.assertEqual(len(result["fills"]), 1)
+        self.assertEqual(result["fills"][0]["value_size"], 64)
+        self.assertEqual(result["fills"][0]["reopen_seconds_after_rate"], 1.5)
 
 
 if __name__ == "__main__":

@@ -280,15 +280,18 @@ def _rehearsal_jobs():
                            client_backend="dist", measurement_seconds=0,
                            cooldown_seconds=0, gap_seconds=0,
                            owner_anon_samples=3))
-    # (d) fill rate: three minutes each at 64 B and 1 KB.
-    jobs.append(_paper_job(REHEARSAL, "CBPR", "fillrate",
-                           backend="tidehunter_nvme_rdma", value_size=64,
-                           mode="fillrate", entries=tiny,
-                           writes_per_thread=tiny // PAPER_THREADS,
-                           client_backend="dist", measurement_seconds=0,
-                           cooldown_seconds=0, gap_seconds=0,
-                           fillrate_sizes=(64, 1024),
-                           fillrate_seconds=PAPER_FILLRATE_SECONDS))
+    # (d) fill rate: three minutes each at 64 B and 1 KB, one size per case.
+    # A case prepares the fleet once: the guest keys the prepared owner state
+    # (TLS material, cells) by case, so a second prepare inside one case
+    # collides (rehearsal 7ac49045: FileExistsError on cells/<case>/tls).
+    for size in (64, 1024):
+        jobs.append(_paper_job(REHEARSAL, "CBPR", f"fillrate-{size}",
+                               backend="tidehunter_nvme_rdma", value_size=size,
+                               mode="fillrate", entries=tiny,
+                               writes_per_thread=tiny // PAPER_THREADS,
+                               client_backend="dist", measurement_seconds=0,
+                               cooldown_seconds=0, gap_seconds=0,
+                               fillrate_seconds=PAPER_FILLRATE_SECONDS))
     # (e) one short case per backend running every workload once.
     for kind, backend in (("native", "native"), ("dist", "tidehunter_nvme_rdma")):
         paper = {
@@ -298,6 +301,10 @@ def _rehearsal_jobs():
             "gap_seconds": PAPER_REHEARSAL_GAP_SECONDS,
             "workloads": paper_workloads(),
         }
+        if kind == "dist":
+            # The W4-P distributed case reprepares a cache-off document on the
+            # same dataset; rehearse that path too.
+            paper["cache_off_workloads"] = _cache_off_workloads()
         jobs.append(_paper_job(REHEARSAL, "CBPR", f"workloads-{kind}",
                                backend=backend, value_size=64, mode="case",
                                entries=tiny, writes_per_thread=tiny // PAPER_THREADS,
@@ -326,8 +333,8 @@ def dry_run_case_minutes(job):
     if paper["mode"] == "lifecycle":
         seconds = paper["cycles"] * (paper["entries"] / rate + 60)
     elif paper["mode"] == "fillrate":
-        seconds = len(paper["fillrate_sizes"]) * (paper["fillrate_seconds"] + 120)
-        seconds += 10 + PAPER_OPEN_ALLOWANCE_SECONDS  # the reopen probe after the largest fill
+        seconds = paper["fillrate_seconds"] + 120
+        seconds += 10 + PAPER_OPEN_ALLOWANCE_SECONDS  # the reopen probe after the rate phase
     elif paper["mode"] == "memcap":
         seconds = paper["entries"] / rate + 300
     elif paper["mode"] == "digest":
@@ -647,7 +654,7 @@ def _admit_paper_arm(options, api):
                 + f"{key}={actual!r}, expected {expected!r}")
 
 
-def _prepared_document(controller, job, directory, api, *, cache_bytes=None):
+def _prepared_document(controller, job, directory, api):
     """The prepared-case document the distributed client reads.
 
     `prepare_tide` starts the owners and prepares the coordinator directory;
@@ -655,8 +662,9 @@ def _prepared_document(controller, job, directory, api, *, cache_bytes=None):
     process defaults, so the job's P publication arm overrides are applied to
     the in-memory remote config here, the way make_run_config does for
     kv-research; `_admit_paper_arm` then refuses any document that is not the P
-    arm before the client runs. A cache-off document overrides the coordinator
-    read cache to zero on the same dataset. On any refusal the error propagates
+    arm before the client runs. A case prepares once: the cache-off rows of a
+    distributed case reuse these options with the coordinator cache at zero.
+    On any refusal the error propagates
     unchanged; the case runner's finally block stops the owners prepare_tide
     started, so a refusal fails only its own case.
     """
@@ -669,8 +677,6 @@ def _prepared_document(controller, job, directory, api, *, cache_bytes=None):
             remote[key] = {**remote.get(key, {}), **value} if isinstance(value, dict) else value
         options["external_remote_config"] = remote
     _admit_paper_arm(options, api)
-    if cache_bytes is not None:
-        options = dict(options, coordinator_read_cache_bytes=cache_bytes)
     document = directory / "paper-config.json"
     api.dump(document, options)
     return document, options
@@ -735,8 +741,10 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             phase["workload"] = workload
             result["phases"].append(phase)
         for workload in paper.get("cache_off_workloads", ()):
-            off_document, _ = _prepared_document(controller, job, directory, api,
-                                                cache_bytes=0)
+            # The same prepared fleet and dataset with the coordinator read
+            # cache off. A second prepare_tide would relaunch the owners.
+            off_document = directory / "paper-config-cacheoff.json"
+            api.dump(off_document, dict(options, coordinator_read_cache_bytes=0))
             phase = run_phase(controller, job, paper,
                               _client_argv(binary, paper, workload, db_path=coordinator,
                                            config_document=off_document,
@@ -830,70 +838,56 @@ def run_memcap(controller, job, paper, binary, directory, api):
 
 
 def run_fillrate(controller, job, paper, binary, directory, api):
-    """(d) distributed 36-caller fill rate, bounded to `fillrate_seconds` each.
+    """(d) distributed 36-caller fill rate of one value size.
 
-    Each size runs on a freshly prepared fleet: the previous size's tide is
-    stopped and `_prepared_document` runs again into a per-size subdirectory,
-    so options["path"] (the coordinator database) is new per size and no size
-    reopens another's data. Per size: a small fill, then the client's
+    The case prepares a fresh fleet, runs a small fill, then the client's
     time-bound mixed phase at read_percentage 0 (pure fresh-key inserts) for
-    `fillrate_seconds`. After the largest dataset (the smallest value size) a
-    reopen probe reopens the coordinator with `--reuse` for 10 s and records
-    how long the reopen took; that is the snapshot-cadence payoff.
+    `fillrate_seconds`. A reopen probe then reopens the coordinator with
+    `--reuse` for 10 s and records how long the reopen took over the dataset
+    the rate phase wrote; that is the snapshot-cadence payoff.
     """
+    size = paper["value_size"]
     result = {"schema_version": 1, "case_id": job["case_id"],
               "selection": job["selection"], "backend": job["backend"],
               "binary_sha256": api.digest(binary), "fills": []}
-    probe_size = min(paper["fillrate_sizes"])
+    config_document, options = _prepared_document(controller, job, directory, api)
+    coordinator = Path(options["path"])
     try:
-        for size in paper["fillrate_sizes"]:
-            # A fresh coordinator per size: stop the previous tide, then
-            # prepare into a per-size subdirectory. prepare_tide sets
-            # options["path"] = directory/"database", so a new subdirectory
-            # gives each size a new coordinator database.
-            controller.stop_tide()
-            controller.shared_tide = None
-            size_dir = directory / f"size-{size}"
-            size_dir.mkdir(parents=True, exist_ok=True)
-            config_document, options = _prepared_document(controller, job, size_dir, api)
-            coordinator = Path(options["path"])
-            sized = dict(paper, value_size=size)
-            fill_phase = run_phase(controller, job, sized,
-                                   _client_argv(binary, sized, "fill", db_path=coordinator,
-                                                config_document=config_document),
-                                   directory / f"fill-{size}" / "client.log", api,
-                                   deadline=_phase_deadline(controller, _fill_estimate(sized)),
-                                   db_label="tidehunter-distributed")
-            rate_phase = run_phase(controller, job, sized,
-                                   _client_argv(binary, sized,
-                                                _workload("fillrate", "get", 0, 0.0),
-                                                db_path=coordinator,
-                                                config_document=config_document,
-                                                mixed={"duration": paper["fillrate_seconds"],
-                                                       "read_mode": "get",
-                                                       "read_percentage": 0, "zipf": 0.0}),
-                                   directory / f"fillrate-{size}" / "client.log", api,
-                                   deadline=_phase_deadline(
-                                       controller,
-                                       paper["fillrate_seconds"] + PAPER_OPEN_ALLOWANCE_SECONDS),
-                                   db_label="tidehunter-distributed")
-            entry = {"value_size": size, "fill": fill_phase, "rate": rate_phase}
-            if size == probe_size:
-                probe_log = directory / f"reopen-{size}" / "client.log"
-                entry["reopen_probe"] = run_phase(
-                    controller, job, sized,
-                    _client_argv(binary, sized,
-                                 _workload("reopen-probe", "get", 100, 0.0),
-                                 db_path=coordinator,
-                                 config_document=config_document,
-                                 mixed={"duration": 10, "read_mode": "get",
-                                        "read_percentage": 100, "zipf": 0.0}),
-                    probe_log, api,
-                    deadline=_phase_deadline(controller, 10 + PAPER_OPEN_ALLOWANCE_SECONDS),
-                    db_label="tidehunter-distributed")
-                entry["reopen_seconds_after_rate"] = _reopen_seconds(
-                    probe_log.read_text(errors="ignore"))
-            result["fills"].append(entry)
+        fill_phase = run_phase(controller, job, paper,
+                               _client_argv(binary, paper, "fill", db_path=coordinator,
+                                            config_document=config_document),
+                               directory / f"fill-{size}" / "client.log", api,
+                               deadline=_phase_deadline(controller, _fill_estimate(paper)),
+                               db_label="tidehunter-distributed")
+        rate_phase = run_phase(controller, job, paper,
+                               _client_argv(binary, paper,
+                                            _workload("fillrate", "get", 0, 0.0),
+                                            db_path=coordinator,
+                                            config_document=config_document,
+                                            mixed={"duration": paper["fillrate_seconds"],
+                                                   "read_mode": "get",
+                                                   "read_percentage": 0, "zipf": 0.0}),
+                               directory / f"fillrate-{size}" / "client.log", api,
+                               deadline=_phase_deadline(
+                                   controller,
+                                   paper["fillrate_seconds"] + PAPER_OPEN_ALLOWANCE_SECONDS),
+                               db_label="tidehunter-distributed")
+        entry = {"value_size": size, "fill": fill_phase, "rate": rate_phase}
+        probe_log = directory / f"reopen-{size}" / "client.log"
+        entry["reopen_probe"] = run_phase(
+            controller, job, paper,
+            _client_argv(binary, paper,
+                         _workload("reopen-probe", "get", 100, 0.0),
+                         db_path=coordinator,
+                         config_document=config_document,
+                         mixed={"duration": 10, "read_mode": "get",
+                                "read_percentage": 100, "zipf": 0.0}),
+            probe_log, api,
+            deadline=_phase_deadline(controller, 10 + PAPER_OPEN_ALLOWANCE_SECONDS),
+            db_label="tidehunter-distributed")
+        entry["reopen_seconds_after_rate"] = _reopen_seconds(
+            probe_log.read_text(errors="ignore"))
+        result["fills"].append(entry)
     finally:
         controller.stop_tide()
         controller.shared_tide = None
