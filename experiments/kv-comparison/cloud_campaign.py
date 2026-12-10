@@ -64,7 +64,7 @@ REDRAIN_AB_SELECTION = "nvmeof_p16_redrain_ab"
 CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin",
                          "campaign_b_w3", "campaign_b_w3_rehearsal",
                          "campaign_b_w4_k", "campaign_b_w4_k_rehearsal",
-                         "campaign_b_w4_k_twin")
+                         "campaign_b_w4_k_twin", "campaign_b_w4_k_twin_k3")
 CAMPAIGN_B_ARM_P_OVERRIDES = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
                               "publication_defer_finalize": True}
 # The D arm is now explicit: the engine defaults to the P arm values
@@ -1694,7 +1694,8 @@ FOCUSED_COUNTS["campaign_b_w3"] = 103
 FOCUSED_COUNTS["campaign_b_w3_rehearsal"] = 33
 FOCUSED_COUNTS["campaign_b_w4_k"] = 26
 FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"] = 21
-FOCUSED_COUNTS["campaign_b_w4_k_twin"] = 18
+FOCUSED_COUNTS["campaign_b_w4_k_twin"] = 12
+FOCUSED_COUNTS["campaign_b_w4_k_twin_k3"] = 6
 FOCUSED_COUNTS["nvmeof_f7_highmem32"] = 8
 FOCUSED_COUNTS["nvmeof_f9_tools"] = 34
 NVMEOF_PATH_NATIVE_SETTING_KEYS = ("native_shards", "native_wal_geometry")
@@ -1759,7 +1760,7 @@ def selection_owner_hosts(selection):
     if selection in ("campaign_b_w4_paper_dist", "campaign_b_w4_paper_rehearsal"):
         return 5
     if selection in ("campaign_b_twin", "campaign_b_w4_k_twin",
-                     CAMPAIGN_B_REHEARSAL_SELECTION):
+                     "campaign_b_w4_k_twin_k3", CAMPAIGN_B_REHEARSAL_SELECTION):
         return 0
     return 1
 
@@ -3299,7 +3300,7 @@ def _campaign_b_cases(selection):
     elif selection == "campaign_b_w3_rehearsal":
         jobs = _campaign_b_w3_rehearsal()
     elif selection in ("campaign_b_w4_k", "campaign_b_w4_k_rehearsal",
-                   "campaign_b_w4_k_twin"):
+                       "campaign_b_w4_k_twin", "campaign_b_w4_k_twin_k3"):
         import w4_campaign
         jobs = w4_campaign.matrix(selection)
     else:

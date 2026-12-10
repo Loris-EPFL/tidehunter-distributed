@@ -181,21 +181,26 @@ class W4SelectionTests(unittest.TestCase):
                 for key, value in job["remote_config_overrides"].items():
                     self.assertEqual(remote[key], value)
 
-    def test_twin_matrix_has_the_native_cells(self):
+    def test_twin_matrices_split_the_cache_cohort(self):
         twin = w4_campaign.matrix(w4_campaign.TWIN_SELECTION)
-        self.assertEqual(len(twin), 18)
-        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin"], 18)
-        self.assertEqual(cloud_campaign.selection_owner_hosts("campaign_b_w4_k_twin"), 0)
+        k3 = w4_campaign.matrix(w4_campaign.TWIN_K3_SELECTION)
+        self.assertEqual((len(twin), len(k3)), (12, 6))
+        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin"], 12)
+        self.assertEqual(cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin_k3"], 6)
+        for selection in ("campaign_b_w4_k_twin", "campaign_b_w4_k_twin_k3"):
+            self.assertEqual(cloud_campaign.selection_owner_hosts(selection), 0)
         self.assertEqual({job["profile"].removeprefix("CB4KT-").removesuffix("-r0")
                           for job in twin},
                          {"put64-c8-16m", "put64-c36", "put1k-c36",
                           "many64-4k-base", "many8-1k", "mixed-scalar-many",
-                          "read1k-c8-cold-on", "read1k-c8-cold-off",
-                          "read1k-c8-hot-on", "read1k-c8-hot-off",
-                          "read1k-c1-hot-on", "read1k-c1-hot-off",
                           "read64-c8", "put64-c8", "read128-c8", "put128-c8",
                           "read64k-c8", "put64k-c8"})
-        for job in twin:
+        self.assertEqual({job["profile"].removeprefix("CB4KT-").removesuffix("-r0")
+                          for job in k3},
+                         {"read1k-c8-cold-on", "read1k-c8-cold-off",
+                          "read1k-c8-hot-on", "read1k-c8-hot-off",
+                          "read1k-c1-hot-on", "read1k-c1-hot-off"})
+        for job in twin + k3:
             with self.subTest(case=job["case_id"]):
                 self.assertEqual(job["backend"], "native")
                 self.assertEqual(job["native_durability"], "page_cache")
@@ -210,39 +215,39 @@ class W4SelectionTests(unittest.TestCase):
                 self.assertTrue(job["case_id"].startswith(f"CB4KT-{label}-r0-"))
 
     def test_twin_ceilings_and_value_caches_follow_the_native_rule(self):
-        twin = {job["profile"].removeprefix("CB4KT-").removesuffix("-r0"): job
-                for job in w4_campaign.matrix(w4_campaign.TWIN_SELECTION)}
-        for label, job in twin.items():
+        cells = (w4_campaign.matrix(w4_campaign.TWIN_SELECTION)
+                 + w4_campaign.matrix(w4_campaign.TWIN_K3_SELECTION))
+        for job in cells:
             peak = (w4_campaign.W4K_NATIVE_PUT_CALLS_PER_SECOND
                     if "case_kind" not in job
                     else w4_campaign.W4K_NATIVE_READ_CALLS_PER_SECOND)
-            with self.subTest(case=label):
+            with self.subTest(case=job["profile"]):
                 self.assertEqual(job["measurement_operations"],
                                  3 * peak * job["measurement_seconds"])
+        k3 = {job["profile"].removeprefix("CB4KT-").removesuffix("-r0"): job
+              for job in w4_campaign.matrix(w4_campaign.TWIN_K3_SELECTION)}
         for label in ("read1k-c8-cold-on", "read1k-c8-hot-on", "read1k-c1-hot-on"):
-            job = twin[label]
+            job = k3[label]
             self.assertEqual(job["keys"], w4_campaign.W4K_K3_KEYS)
             self.assertEqual(job["value_cache_size"],
                              w4_campaign.W4K_NATIVE_VALUE_CACHE_ENTRIES)
         for label in ("read1k-c8-cold-off", "read1k-c8-hot-off", "read1k-c1-hot-off"):
-            self.assertNotIn("value_cache_size", twin[label])
-        # The twin page cache equals the owners' total value cache and keeps
-        # the 4:1 ratio at the 8 GiB K3 dataset.
-        self.assertEqual(w4_campaign.W4K_TWIN_PAGE_CACHE_BYTES,
-                         5 * w4_campaign.W4K_OWNER_PAGE_CACHE_BYTES)
-        self.assertLessEqual(w4_campaign.W4K_K3_KEYS * 1024,
-                             4 * w4_campaign.W4K_TWIN_PAGE_CACHE_BYTES + 16)
+            self.assertNotIn("value_cache_size", k3[label])
+        # The K3 twin window caps the host page cache at 6 GiB; the other
+        # twin window is uncapped (its spec states twin_page_cache_bytes
+        # None).
+        self.assertEqual(w4_campaign.W4K_TWIN_K3_PAGE_CACHE_BYTES, 6 * GIB)
 
-    def test_twin_non_k3_cells_stay_page_cache_resident(self):
-        budget = w4_campaign.W4K_TWIN_PAGE_CACHE_BYTES
+    def test_twin_non_k3_cells_stay_w1_sized(self):
+        # The uncapped twin window runs the W1-sized cells: each dataset is
+        # at most 1 GiB and stays page-cache-resident on the host like W1.
         for job in w4_campaign.matrix(w4_campaign.TWIN_SELECTION):
-            if job["keys"] == w4_campaign.W4K_K3_KEYS and job["value_size"] == 1024:
-                continue
             with self.subTest(case=job["case_id"]):
-                self.assertLessEqual(job["keys"] * job["value_size"] * 4, budget * 3)
+                self.assertLessEqual(job["keys"] * job["value_size"], GIB)
 
     def test_run_config_admits_every_twin_cell(self):
-        for job in w4_campaign.matrix(w4_campaign.TWIN_SELECTION):
+        for job in (w4_campaign.matrix(w4_campaign.TWIN_SELECTION)
+                    + w4_campaign.matrix(w4_campaign.TWIN_K3_SELECTION)):
             with self.subTest(case=job["case_id"]):
                 config = cloud_campaign.make_run_config(
                     job, "/tmp/w4kt/" + job["case_id"],
