@@ -54,17 +54,17 @@ class W4SelectionTests(unittest.TestCase):
                          3 * 104_000 * 60)
         self.assertEqual(profiles["CB4K-many64-4k-base-r0"]["measurement_operations"],
                          3 * 7_400 * 60)
+        # A cache-on read is sized for cache hits (1.75M reads/s observed in
+        # the rehearsal with every key cached).
         self.assertEqual(profiles["CB4K-read1k-c8-hot-on-r0"]["measurement_operations"],
-                         3 * 168_000 * 300)
+                         3 * 2_500_000 * 60)
+        self.assertEqual(profiles["CB4K-read1k-c8-hot-off-r0"]["measurement_operations"],
+                         3 * 168_000 * 60)
         # An unmeasured kind carries the campaign-B assumption.
         self.assertEqual(profiles["CB4K-put1k-c36-p-r0"]["measurement_operations"],
                          3 * cloud_campaign.CAMPAIGN_B_TIMED_CALLS_PER_SECOND * 60)
-        k3 = {"CB4K-read1k-c8-cold-on-r0", "CB4K-read1k-c8-cold-off-r0",
-              "CB4K-read1k-c8-hot-on-r0", "CB4K-read1k-c8-hot-off-r0",
-              "CB4K-read1k-c1-hot-on-r0", "CB4K-read1k-c1-hot-off-r0"}
         for job in w4_campaign.matrix(w4_campaign.SELECTION):
-            self.assertEqual(job["measurement_seconds"],
-                             300 if job["profile"] in k3 else 60)
+            self.assertEqual(job["measurement_seconds"], 60)
 
     def test_cache_cohort_cells_state_their_caches(self):
         profiles = {job["profile"]: job for job in w4_campaign.matrix(w4_campaign.SELECTION)}
@@ -123,7 +123,7 @@ class W4SelectionTests(unittest.TestCase):
         cache = w4_campaign.W4K_OWNER_PAGE_CACHE_BYTES
         for job in w4_campaign.matrix(w4_campaign.SELECTION):
             with self.subTest(case=job["case_id"]):
-                if job["measurement_seconds"] == 300:
+                if job["keys"] == w4_campaign.W4K_K3_KEYS and job["value_size"] == 1024:
                     continue
                 budget = job.get("owner_count", 5) * cache
                 self.assertLessEqual(job["keys"] * job["value_size"] * 4, budget * 3)
@@ -236,7 +236,7 @@ class W4SelectionTests(unittest.TestCase):
     def test_twin_non_k3_cells_stay_page_cache_resident(self):
         budget = w4_campaign.W4K_TWIN_PAGE_CACHE_BYTES
         for job in w4_campaign.matrix(w4_campaign.TWIN_SELECTION):
-            if job["measurement_seconds"] == 300:
+            if job["keys"] == w4_campaign.W4K_K3_KEYS and job["value_size"] == 1024:
                 continue
             with self.subTest(case=job["case_id"]):
                 self.assertLessEqual(job["keys"] * job["value_size"] * 4, budget * 3)

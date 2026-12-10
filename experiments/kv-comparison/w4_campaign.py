@@ -78,6 +78,10 @@ W4K_MEASURED_CALLS_PER_SECOND = {
     ("put", 64, "D", 8): 84_000,
     ("put", 64, "P", 8): 104_000,
     ("read", 1024, "P", 8): 168_000,
+    # A cache-on read can be served by the coordinator cache: the W4-K
+    # rehearsal hot cell (every key cached) ran at 1.75M reads/s at c8.
+    ("read-cached", 1024, "P", 8): 2_500_000,
+    ("read-cached", 1024, "P", 1): 2_500_000,
     ("get_many", 4096, "P", 8): 7_400,
 }
 
@@ -175,7 +179,9 @@ def _w4k_jobs():
               value_size=64, keys=16_777_216, concurrency=36)
     _cell(jobs, source, SELECTION, GROUP, "put1k-c36-p", "P", "put", 60,
           value_size=1024, keys=W4K_W1_1K_KEYS, concurrency=36)
-    # K3: the cache decomposition, 5 min each with the E8 owner sampler.
+    # K3: the cache decomposition, 60 s each with the E8 owner sampler. The
+    # owner cache (about 410 MiB each) reaches steady state within seconds at
+    # the measured miss rate, and 60 s bounds the raw rows of a cache-on cell.
     hot_warmup_c8 = 168_000 * 120
     hot_warmup_c1 = 50_000 * 120
     for label, concurrency, warmup, cold, cache_on in (
@@ -192,7 +198,8 @@ def _w4k_jobs():
         if cache_on:
             shape["cache"] = "on"
             shape["coordinator_cache_bytes"] = cloud_campaign.COORDINATOR_READ_CACHE_BYTES
-        _cell(jobs, source, SELECTION, GROUP, label, "P", "read", 300, **shape)
+        _cell(jobs, source, SELECTION, GROUP, label, "P",
+              "read-cached" if cache_on else "read", 60, **shape)
     # K4: the value sizes at c8.
     for label, kind, value_size, keys, shape_over in (
             ("read64-c8", "read", 64, 8_388_608, {}),
