@@ -11,6 +11,12 @@ Memory-scaled replica (plan section 2.2): the usable RAM and the data scale by
 the same factor, so data:RAM and index:RAM equal the paper's at every value
 size. The scale point is a single constant set so the parent can move it after
 the rehearsal.
+
+Labelled deviations from the paper client's defaults, equal on both backends:
+the periodic snapshot cadence is 1 GiB (PAPER_SNAPSHOT_WRITTEN_BYTES), not the
+128 GiB default, so a --reuse reopen replays a short WAL tail; and each --reuse
+workload phase carries a 900 s open allowance (PAPER_OPEN_ALLOWANCE_SECONDS) so
+a slow reopen is measured, not killed.
 """
 import hashlib
 import json
@@ -24,12 +30,14 @@ from pathlib import Path
 
 import cloud_campaign
 
-# The W4 scale point. s = usable RAM / 256 GiB; data = s x 1 TB. D125:
-# R = 32 GiB, data = 125 GB. The parent switches to D62 (R = 16 GiB, data =
-# 62.5 GB) after the rehearsal selects the point; every derived number below
+# The W4 scale point. s = usable RAM / 256 GiB; data = s x 1 TB. D62 is the
+# selected point: R = 16 GiB, data = 62.5 GB. The rehearsal measured the
+# distributed fill at 222k writes/s (36 callers, 64 B); at D125 the 64 B case
+# alone fills 1.30 B entries in about 1.6 h and the whole distributed run
+# exceeds one 6 h window, so the scale point is D62. Every derived number below
 # follows from these two constants.
-PAPER_USABLE_RAM_BYTES = 32 * 1024**3
-PAPER_DATA_BYTES = 125 * 10**9
+PAPER_USABLE_RAM_BYTES = 16 * 1024**3
+PAPER_DATA_BYTES = 62_500_000_000
 
 PAPER_VALUE_SIZES = (64, 128, 1024)
 PAPER_THREADS = 36            # the paper's client threads
@@ -52,10 +60,19 @@ PAPER_CONSERVATIVE_FILL_RATE = 84_000
 # time-bound mixed phase at read_percentage 0 (pure fresh-key inserts).
 PAPER_FILLRATE_SECONDS = 180
 
-# Dry-run planning rates. The fill dominates a paper case; these are the
-# documented planning assumptions the parent refines with the rehearsal's
-# measured 36-caller rate. They never enter a measured row.
-DRY_RUN_DIST_FILL_RATE = 100_000   # W1 measured distributed put rate (conservative)
+# Labelled deviation from the client's 128 GiB periodic-snapshot default, equal
+# on both backends: a 1 GiB cadence keeps a --reuse reopen replaying a short WAL
+# tail instead of the whole log. Without it, every workload reopen of a
+# 0.65-1.3 B entry database replays gigabytes of WAL.
+PAPER_SNAPSHOT_WRITTEN_BYTES = 1024**3
+# A slow reopen is measured, not killed: every --reuse workload phase carries
+# this open allowance on top of its measurement time and the 120 s reserve.
+PAPER_OPEN_ALLOWANCE_SECONDS = 900
+
+# Dry-run planning rates. The fill dominates a paper case. The distributed rate
+# is the W4 rehearsal's measured 36-caller fill rate (64 B); the native rate is
+# the single-host planning estimate. They never enter a measured row.
+DRY_RUN_DIST_FILL_RATE = 222_000   # W4 rehearsal measured distributed fill (36 callers, 64 B)
 DRY_RUN_NATIVE_FILL_RATE = 200_000  # native single-host planning estimate
 
 SELECTIONS = {
@@ -77,20 +94,23 @@ def paper_max_maps():
     """Tidehunter map cache: round(100 x s) 1 GiB fragments (plan section 2.2)."""
     return max(1, round(100 * scale_factor()))
 
-# Provisional owner anonymous memory. The rehearsal (case c) records the owner
-# anonymous RSS under load; the parent replaces this estimate with the measured
-# value when it fixes the D125/D62 point.
-OWNER_ANON_ESTIMATE_BYTES = 2 * 1024**3
+# The owner anonymous memory is measured, not estimated: the memcap rehearsal
+# case recorded owner RssAnon at 10,915,840 bytes (about 10.9 MB) under load.
+# Each owner therefore gets R/5 of the scaled RAM plus a 1.2 GiB kernel/target
+# allowance; the controller leaves page_cache_bytes + 4 GiB unreserved.
+OWNER_ALLOWANCE_BYTES = int(1.2 * 1024**3)
 
 
 def owner_page_cache_bytes():
-    """The provisional distributed owner page-cache cap: usable = R/5 + anon.
+    """The distributed owner page-cache cap: usable = R/5 + 1.2 GiB allowance.
 
-    Each owner's usable RAM is R/5 plus its anonymous memory, so every value
-    byte carries the same page-cache ratio as native. The cap is that usable
-    amount minus the 4 GiB the guest always keeps.
+    Each owner's usable RAM is R/5 plus a 1.2 GiB kernel/target allowance. The
+    measured owner anon (10,915,840 bytes, about 10.9 MB, from the memcap
+    rehearsal) fits far inside it, so every value byte carries the same
+    page-cache ratio as native. The cap is that usable amount minus the 4 GiB
+    the guest always keeps. At D62: 3.2 + 1.2 - 4 = 0.4 GiB.
     """
-    return max(0, PAPER_USABLE_RAM_BYTES // 5 + OWNER_ANON_ESTIMATE_BYTES - 4 * 1024**3)
+    return max(0, PAPER_USABLE_RAM_BYTES // 5 + OWNER_ALLOWANCE_BYTES - 4 * 1024**3)
 
 
 def paper_entries(value_size):
@@ -307,6 +327,7 @@ def dry_run_case_minutes(job):
         seconds = paper["cycles"] * (paper["entries"] / rate + 60)
     elif paper["mode"] == "fillrate":
         seconds = len(paper["fillrate_sizes"]) * (paper["fillrate_seconds"] + 120)
+        seconds += 10 + PAPER_OPEN_ALLOWANCE_SECONDS  # the reopen probe after the largest fill
     elif paper["mode"] == "memcap":
         seconds = paper["entries"] / rate + 300
     elif paper["mode"] == "digest":
@@ -456,6 +477,29 @@ def _parse_raw(text):
             "ops_per_second": rate}
 
 
+_REOPEN_LINE = re.compile(r"^\[(\d+)\] (BENCHMARK_START|Distributed effective configuration)")
+
+
+def _reopen_seconds(output):
+    """Seconds from client start to the post-open config line, or None.
+
+    The distributed client stamps every line and prints `Distributed effective
+    configuration` only after `DistributedTidehunter::open` returns, so the gap
+    between the two stamped lines is the reopen time (snapshot load plus WAL
+    tail replay). None if either line is missing.
+    """
+    stamps = {}
+    for line in output.splitlines():
+        match = _REOPEN_LINE.match(line)
+        if match is None:
+            continue
+        stamps.setdefault(match.group(2), int(match.group(1)))
+    if len(stamps) < 2:
+        return None
+    return (stamps["Distributed effective configuration"]
+            - stamps["BENCHMARK_START"]) / 1000.0
+
+
 def _client_argv(binary, paper, phase, *, db_path, config_document=None,
                  digest_dir=None, mixed=None):
     """One paper client invocation. `phase` is 'fill' or a workload dict."""
@@ -465,6 +509,7 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
             "--write-size", str(paper["value_size"]),
             "--key-len", str(paper["key_len"]),
             "--max-maps", str(paper["max_maps"]),
+            "--snapshot-written-bytes", str(PAPER_SNAPSHOT_WRITTEN_BYTES),
             "--pause-between-phases-secs", "0"]
     if config_document is not None:
         argv += ["--distributed-config", str(config_document)]
@@ -684,7 +729,8 @@ def run_harness_case(controller, job, paper, binary, directory, api):
                                                   "zipf": workload["zipf"]}),
                               directory / "workloads" / workload["name"] / "client.log", api,
                               deadline=_phase_deadline(controller,
-                                                      paper["measurement_seconds"]),
+                                                      paper["measurement_seconds"]
+                                                      + PAPER_OPEN_ALLOWANCE_SECONDS),
                               db_label=db_label)
             phase["workload"] = workload
             result["phases"].append(phase)
@@ -700,7 +746,8 @@ def run_harness_case(controller, job, paper, binary, directory, api):
                                                   "zipf": workload["zipf"]}),
                               directory / "workloads" / workload["name"] / "client.log", api,
                               deadline=_phase_deadline(controller,
-                                                      paper["measurement_seconds"]),
+                                                      paper["measurement_seconds"]
+                                                      + PAPER_OPEN_ALLOWANCE_SECONDS),
                               db_label=db_label)
             phase["workload"] = workload
             result["phases"].append(phase)
@@ -773,10 +820,9 @@ def run_memcap(controller, job, paper, binary, directory, api):
         anon = [row["rss_anon_bytes"] for row in fill["owner_anon_samples"]
                 if isinstance(row.get("rss_anon_bytes"), int)]
         result["owner_anon_bytes_max"] = max(anon) if anon else None
-        if anon:
-            # usable owner RAM = R/5 + anon; page_cache_bytes = usable - 4 GiB.
-            usable = PAPER_USABLE_RAM_BYTES // 5 + max(anon)
-            result["proposed_owner_page_cache_bytes"] = max(0, usable - 4 * 1024**3)
+        # The owner cap is the fixed rule in owner_page_cache_bytes(); the
+        # measured anon above is the evidence the 1.2 GiB allowance covers it.
+        result["proposed_owner_page_cache_bytes"] = owner_page_cache_bytes()
     finally:
         controller.stop_tide()
         controller.shared_tide = None
@@ -786,17 +832,31 @@ def run_memcap(controller, job, paper, binary, directory, api):
 def run_fillrate(controller, job, paper, binary, directory, api):
     """(d) distributed 36-caller fill rate, bounded to `fillrate_seconds` each.
 
-    Each size runs one invocation: a small fill, then the client's time-bound
-    mixed phase at read_percentage 0 (pure fresh-key inserts) for
-    `fillrate_seconds`. The scraped counter series is the writes/s over time.
+    Each size runs on a freshly prepared fleet: the previous size's tide is
+    stopped and `_prepared_document` runs again into a per-size subdirectory,
+    so options["path"] (the coordinator database) is new per size and no size
+    reopens another's data. Per size: a small fill, then the client's
+    time-bound mixed phase at read_percentage 0 (pure fresh-key inserts) for
+    `fillrate_seconds`. After the largest dataset (the smallest value size) a
+    reopen probe reopens the coordinator with `--reuse` for 10 s and records
+    how long the reopen took; that is the snapshot-cadence payoff.
     """
     result = {"schema_version": 1, "case_id": job["case_id"],
               "selection": job["selection"], "backend": job["backend"],
               "binary_sha256": api.digest(binary), "fills": []}
-    config_document, options = _prepared_document(controller, job, directory, api)
-    coordinator = Path(options["path"])
+    probe_size = min(paper["fillrate_sizes"])
     try:
         for size in paper["fillrate_sizes"]:
+            # A fresh coordinator per size: stop the previous tide, then
+            # prepare into a per-size subdirectory. prepare_tide sets
+            # options["path"] = directory/"database", so a new subdirectory
+            # gives each size a new coordinator database.
+            controller.stop_tide()
+            controller.shared_tide = None
+            size_dir = directory / f"size-{size}"
+            size_dir.mkdir(parents=True, exist_ok=True)
+            config_document, options = _prepared_document(controller, job, size_dir, api)
+            coordinator = Path(options["path"])
             sized = dict(paper, value_size=size)
             fill_phase = run_phase(controller, job, sized,
                                    _client_argv(binary, sized, "fill", db_path=coordinator,
@@ -813,11 +873,27 @@ def run_fillrate(controller, job, paper, binary, directory, api):
                                                        "read_mode": "get",
                                                        "read_percentage": 0, "zipf": 0.0}),
                                    directory / f"fillrate-{size}" / "client.log", api,
-                                   deadline=_phase_deadline(controller,
-                                                            paper["fillrate_seconds"]),
+                                   deadline=_phase_deadline(
+                                       controller,
+                                       paper["fillrate_seconds"] + PAPER_OPEN_ALLOWANCE_SECONDS),
                                    db_label="tidehunter-distributed")
-            result["fills"].append({"value_size": size, "fill": fill_phase,
-                                    "rate": rate_phase})
+            entry = {"value_size": size, "fill": fill_phase, "rate": rate_phase}
+            if size == probe_size:
+                probe_log = directory / f"reopen-{size}" / "client.log"
+                entry["reopen_probe"] = run_phase(
+                    controller, job, sized,
+                    _client_argv(binary, sized,
+                                 _workload("reopen-probe", "get", 100, 0.0),
+                                 db_path=coordinator,
+                                 config_document=config_document,
+                                 mixed={"duration": 10, "read_mode": "get",
+                                        "read_percentage": 100, "zipf": 0.0}),
+                    probe_log, api,
+                    deadline=_phase_deadline(controller, 10 + PAPER_OPEN_ALLOWANCE_SECONDS),
+                    db_label="tidehunter-distributed")
+                entry["reopen_seconds_after_rate"] = _reopen_seconds(
+                    probe_log.read_text(errors="ignore"))
+            result["fills"].append(entry)
     finally:
         controller.stop_tide()
         controller.shared_tide = None

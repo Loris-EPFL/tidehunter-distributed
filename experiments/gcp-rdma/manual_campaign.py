@@ -734,7 +734,7 @@ REVIEWED_SPECS["campaign_b_w4_paper_native"] = {
     'seed': 1775, 'repeats': 1,
     'backends': ['native'], 'keys': 4096, 'direct_control_arm': True,
     # One coordinator host and no owners: the paper native client runs in process.
-    'case_deadline_seconds': 12000, 'hard_deadline_seconds': 21600,  # 64 B fill cell at the planning rate + margin
+    'case_deadline_seconds': 12000, 'hard_deadline_seconds': 21600,  # D62 64 B cell: 109.8 min dry-run + 13 x ~400 s reopen headroom
     'export_reserve_seconds': EXPORT_RESERVE_SECONDS, 'reservation_hours': 6,
     'owner_hosts': 0,
     'topology': workflow_input.cloud_campaign.NATIVE_TWIN_TOPOLOGY,
@@ -750,7 +750,7 @@ REVIEWED_SPECS["campaign_b_w4_paper_dist"] = {
     'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_paper_dist"],
     'job_count': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")),
     'max_cases': len(workflow_input.cloud_campaign.make_focused_matrix("campaign_b_w4_paper_dist")),
-    'case_deadline_seconds': 19000, 'hard_deadline_seconds': 21600,  # 64 B fill cell at the planning rate + margin
+    'case_deadline_seconds': 13200, 'hard_deadline_seconds': 21600,  # D62 64 B cell: 111.4 min dry-run + 15 x ~400 s reopen headroom
     'reservation_hours': 6,
     'host_setup': {**CAMPAIGN_B_HOST_SETUP,
                    'coordinator_page_cache_bytes': paper_campaign.PAPER_USABLE_RAM_BYTES - 4 * 1024**3,
