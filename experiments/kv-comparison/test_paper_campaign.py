@@ -2,6 +2,7 @@
 the report parser and the dry-run time model. No fleet, no cloud, no binary."""
 import json
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -72,17 +73,21 @@ class JobBuilderTest(unittest.TestCase):
 
 class ScalePointTest(unittest.TestCase):
     def test_scale_factor_and_map_cache(self):
-        self.assertEqual(paper_campaign.scale_factor(), 0.125)
-        # round(100 x 0.125) = round(12.5); Python rounds half to even -> 12.
-        self.assertEqual(paper_campaign.paper_max_maps(), 12)
+        # D62: s = 16 GiB / 256 GiB = 0.0625; round(100 x 0.0625) = round(6.25) = 6.
+        self.assertEqual(paper_campaign.scale_factor(), 0.0625)
+        self.assertEqual(paper_campaign.paper_max_maps(), 6)
 
     def test_entries_and_owner_cap_follow_the_constants(self):
-        self.assertEqual(paper_campaign.paper_entries(64), 125 * 10**9 // 96)
-        self.assertEqual(paper_campaign.paper_entries(1024), 125 * 10**9 // 1056)
+        self.assertEqual(paper_campaign.PAPER_DATA_BYTES, 62_500_000_000)
+        self.assertEqual(paper_campaign.paper_entries(64),
+                         paper_campaign.PAPER_DATA_BYTES // 96)
+        self.assertEqual(paper_campaign.paper_entries(1024),
+                         paper_campaign.PAPER_DATA_BYTES // 1056)
         owner_cap = paper_campaign.owner_page_cache_bytes()
+        # usable = R/5 + the 1.2 GiB kernel/target allowance; cap = usable - 4 GiB.
         self.assertEqual(owner_cap,
                          max(0, paper_campaign.PAPER_USABLE_RAM_BYTES // 5
-                             + paper_campaign.OWNER_ANON_ESTIMATE_BYTES - 4 * 1024**3))
+                             + paper_campaign.OWNER_ALLOWANCE_BYTES - 4 * 1024**3))
         self.assertGreater(owner_cap, 0)
 
 
@@ -139,6 +144,8 @@ class ClientArgvTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--mixed-duration-secs") + 1], "0")
         self.assertEqual(argv[argv.index("--write-threads") + 1], "36")
         self.assertEqual(argv[argv.index("--max-maps") + 1], "12")
+        self.assertEqual(argv[argv.index("--snapshot-written-bytes") + 1],
+                         str(paper_campaign.PAPER_SNAPSHOT_WRITTEN_BYTES))
         self.assertEqual(argv[argv.index("--pause-between-phases-secs") + 1], "0")
 
     def test_workload_argv_reuses_and_sets_the_read(self):
@@ -153,12 +160,16 @@ class ClientArgvTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--zipf-exponent") + 1], "2.0")
         self.assertEqual(argv[argv.index("--mixed-duration-secs") + 1], "180")
         self.assertEqual(argv[argv.index("--mixed-threads") + 1], "36")
+        self.assertEqual(argv[argv.index("--snapshot-written-bytes") + 1],
+                         str(paper_campaign.PAPER_SNAPSHOT_WRITTEN_BYTES))
 
     def test_native_argv_has_no_distributed_config(self):
         paper = dict(self.PAPER, client_backend="thdb")
         argv = paper_campaign._client_argv("/bin/paper-benchmark", paper, "fill", db_path="/db")
         self.assertNotIn("--distributed-config", argv)
         self.assertEqual(argv[argv.index("--backend") + 1], "thdb")
+        self.assertEqual(argv[argv.index("--snapshot-written-bytes") + 1],
+                         str(paper_campaign.PAPER_SNAPSHOT_WRITTEN_BYTES))
 
     def test_digest_argv(self):
         argv = paper_campaign._client_argv("/bin/paper-benchmark", self.PAPER, "fill",
@@ -346,6 +357,59 @@ class DryRunModelTest(unittest.TestCase):
         self.assertAlmostEqual(paper_campaign.dry_run_case_minutes(rehearsal[0]), round(expected, 1), delta=0.2)
         fillrate = rehearsal[3]["paper"]
         self.assertEqual(len(fillrate["fillrate_sizes"]), 2)
+
+
+class ReopenProbeTest(unittest.TestCase):
+    """The fillrate reopen probe and its reopen-seconds parsing."""
+
+    def test_reopen_seconds_parses_the_stamped_log_lines(self):
+        text = "[1000] BENCHMARK_START\n[2500] Distributed effective configuration: x\n"
+        self.assertEqual(paper_campaign._reopen_seconds(text), 1.5)
+
+    def test_reopen_seconds_is_none_when_a_marker_is_missing(self):
+        self.assertIsNone(paper_campaign._reopen_seconds("BENCHMARK_START\nno config\n"))
+        self.assertIsNone(paper_campaign._reopen_seconds(""))
+
+    def test_fillrate_prepares_a_fresh_fleet_per_size(self):
+        paper = {"mode": "fillrate", "client_backend": "dist", "threads": 36,
+                 "writes_per_thread": 10, "key_len": 32, "max_maps": 6, "value_size": 64,
+                 "entries": 1000, "fillrate_seconds": 5, "fillrate_sizes": (64, 1024)}
+        controller = mock.MagicMock()
+        def fake_prepare(jb, directory):
+            # Mirror prepare_tide: the coordinator database is directory/"database".
+            return {"external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
+                    "path": str(Path(directory) / "database")}
+
+        controller.prepare_tide.side_effect = fake_prepare
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        job = {"case_id": "CBPR-fillrate-r0-test", "selection": paper_campaign.REHEARSAL,
+               "backend": "tidehunter_nvme_rdma", "owner_count": 5}
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kw):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("[1000] BENCHMARK_START\n"
+                           "[2500] Distributed effective configuration: x\n")
+            return {"clean_exit": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_fillrate(controller, job, paper,
+                                                     "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual(controller.prepare_tide.call_count, 2)
+        self.assertGreaterEqual(controller.stop_tide.call_count, 2)
+        # Each size prepares into its own subdirectory, so the coordinator
+        # database path differs and no size reopens another size's data.
+        prepared = [call.args[1] for call in controller.prepare_tide.call_args_list]
+        self.assertEqual(len(set(prepared)), 2)
+        self.assertEqual(len({str(Path(d) / "database") for d in prepared}), 2)
+        self.assertEqual(len(result["fills"]), 2)
+        by_size = {row["value_size"]: row for row in result["fills"]}
+        self.assertEqual(by_size[64]["reopen_seconds_after_rate"], 1.5)
+        self.assertNotIn("reopen_seconds_after_rate", by_size[1024])
 
 
 if __name__ == "__main__":

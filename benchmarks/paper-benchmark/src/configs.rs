@@ -581,6 +581,11 @@ pub struct StressArgs {
     max_maps: Option<usize>,
     #[arg(
         long,
+        help = "Periodic snapshot cadence in written bytes; overrides the tidehunter default (128 GiB). The native engine and the distributed coordinator read this same db_parameters field. W4 sets 1 GiB so a --reuse reopen replays a short WAL tail, not the whole log."
+    )]
+    snapshot_written_bytes: Option<u64>,
+    #[arg(
+        long,
         help = "Measure recovery time only: open the DB at --reuse, print phase breakdown, optionally sample reads, then exit. Tidehunter only."
     )]
     measure_open: Option<bool>,
@@ -742,6 +747,9 @@ pub fn override_default_args(args: StressArgs, mut config: StressTestConfigs) ->
     }
     if let Some(max_maps) = args.max_maps {
         config.db_parameters.max_maps = max_maps;
+    }
+    if let Some(snapshot_written_bytes) = args.snapshot_written_bytes {
+        config.db_parameters.snapshot_written_bytes = snapshot_written_bytes;
     }
     if let Some(measure_open) = args.measure_open {
         config.stress_client_parameters.measure_open = measure_open;
