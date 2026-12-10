@@ -54,27 +54,48 @@ class W4SelectionTests(unittest.TestCase):
                          3 * 104_000 * 60)
         self.assertEqual(profiles["CB4K-many64-4k-base-r0"]["measurement_operations"],
                          3 * 7_400 * 60)
-        # A cache-on read is sized for cache hits (1.75M reads/s observed in
-        # the rehearsal with every key cached).
-        self.assertEqual(profiles["CB4K-read1k-c8-hot-on-r0"]["measurement_operations"],
-                         3 * 2_500_000 * 60)
         self.assertEqual(profiles["CB4K-read1k-c8-hot-off-r0"]["measurement_operations"],
                          3 * 168_000 * 60)
         # An unmeasured kind carries the campaign-B assumption.
         self.assertEqual(profiles["CB4K-put1k-c36-p-r0"]["measurement_operations"],
                          3 * cloud_campaign.CAMPAIGN_B_TIMED_CALLS_PER_SECOND * 60)
         for job in w4_campaign.matrix(w4_campaign.SELECTION):
-            self.assertEqual(job["measurement_seconds"], 60)
+            with self.subTest(case=job["profile"]):
+                expected = None if job.get("cache") == "on" else 60
+                self.assertEqual(job.get("measurement_seconds"), expected)
+
+    def test_count_bound_cells_fit_the_raw_sample_budget(self):
+        # A cache-on K3 cell and a native twin can offer more than 4 GiB of
+        # samples.csv rows in 60 s; they run count-bound within the budget.
+        profiles = {job["profile"]: job for job in w4_campaign.matrix(w4_campaign.SELECTION)}
+        self.assertEqual(profiles["CB4K-read1k-c8-hot-on-r0"]["measurement_operations"],
+                         w4_campaign.W4K_RAW_SAMPLE_ROWS - w4_campaign.W4K_K3_KEYS
+                         - w4_campaign.W4K_HOT_WARMUP_C8)
+        self.assertEqual(profiles["CB4K-read1k-c1-hot-on-r0"]["measurement_operations"],
+                         w4_campaign.W4K_CALLS_PER_CALLER)
+        cells = (w4_campaign.matrix(w4_campaign.SELECTION)
+                 + w4_campaign.matrix(w4_campaign.TWIN_SELECTION)
+                 + w4_campaign.matrix(w4_campaign.TWIN_K3_SELECTION))
+        bounded = [job for job in cells if job.get("measurement_seconds") is None]
+        self.assertEqual(len(bounded), 3 + 11 + 6)
+        for job in bounded:
+            with self.subTest(case=job["case_id"]):
+                self.assertLessEqual(job["keys"] + job["warmup_operations"]
+                                     + job["measurement_operations"],
+                                     w4_campaign.W4K_RAW_SAMPLE_ROWS)
+        with self.assertRaises(ValueError):
+            w4_campaign.sample_bounded_calls(
+                {"keys": w4_campaign.W4K_RAW_SAMPLE_ROWS, "concurrency": 8})
 
     def test_cache_cohort_cells_state_their_caches(self):
         profiles = {job["profile"]: job for job in w4_campaign.matrix(w4_campaign.SELECTION)}
         for label, cold, cache_on, warmup in (
                 ("CB4K-read1k-c8-cold-on-r0", True, True, 0),
                 ("CB4K-read1k-c8-cold-off-r0", True, False, 0),
-                ("CB4K-read1k-c8-hot-on-r0", False, True, 168_000 * 120),
-                ("CB4K-read1k-c8-hot-off-r0", False, False, 168_000 * 120),
-                ("CB4K-read1k-c1-hot-on-r0", False, True, 50_000 * 120),
-                ("CB4K-read1k-c1-hot-off-r0", False, False, 50_000 * 120)):
+                ("CB4K-read1k-c8-hot-on-r0", False, True, w4_campaign.W4K_HOT_WARMUP_C8),
+                ("CB4K-read1k-c8-hot-off-r0", False, False, w4_campaign.W4K_HOT_WARMUP_C8),
+                ("CB4K-read1k-c1-hot-on-r0", False, True, w4_campaign.W4K_HOT_WARMUP_C1),
+                ("CB4K-read1k-c1-hot-off-r0", False, False, w4_campaign.W4K_HOT_WARMUP_C1)):
             job = profiles[label]
             with self.subTest(case=label):
                 self.assertIs(job["owner_sampler"], True)
@@ -142,13 +163,15 @@ class W4SelectionTests(unittest.TestCase):
         for job in kinds:
             with self.subTest(case=job["case_id"]):
                 self.assertEqual(job["keys"], w4_campaign.W4K_REHEARSAL_KEYS)
-                self.assertEqual(job["measurement_seconds"], 5)
+                if job.get("measurement_seconds") is not None:
+                    self.assertEqual(job["measurement_seconds"], 5)
                 self.assertLessEqual(job["warmup_operations"], 512)
         # The ceiling of a timed rehearsal cell cannot be reached in 5 s at the
         # campaign-B assumption.
         for job in kinds:
-            self.assertGreaterEqual(job["measurement_operations"],
-                                    cloud_campaign.CAMPAIGN_B_TIMED_CALLS_PER_SECOND * 5)
+            if job.get("measurement_seconds") is not None:
+                self.assertGreaterEqual(job["measurement_operations"],
+                                        cloud_campaign.CAMPAIGN_B_TIMED_CALLS_PER_SECOND * 5)
         by_kind = {}
         for job in floors_cells:
             by_kind.setdefault(job["case_kind"], []).append(job)
@@ -176,7 +199,8 @@ class W4SelectionTests(unittest.TestCase):
                 self.assertEqual(config["execution"]["client_shards"], job["concurrency"])
                 self.assertEqual(config["phases"]["measurement_operations"],
                                  job["measurement_operations"])
-                self.assertEqual(config["phases"]["measurement_seconds"], job["measurement_seconds"])
+                self.assertEqual(config["phases"].get("measurement_seconds"),
+                                 job.get("measurement_seconds"))
                 remote = config["backend"]["options"]["external_remote_config"]
                 for key, value in job["remote_config_overrides"].items():
                     self.assertEqual(remote[key], value)
@@ -217,13 +241,11 @@ class W4SelectionTests(unittest.TestCase):
     def test_twin_ceilings_and_value_caches_follow_the_native_rule(self):
         cells = (w4_campaign.matrix(w4_campaign.TWIN_SELECTION)
                  + w4_campaign.matrix(w4_campaign.TWIN_K3_SELECTION))
-        for job in cells:
-            peak = (w4_campaign.W4K_NATIVE_PUT_CALLS_PER_SECOND
-                    if "case_kind" not in job
-                    else w4_campaign.W4K_NATIVE_READ_CALLS_PER_SECOND)
-            with self.subTest(case=job["profile"]):
-                self.assertEqual(job["measurement_operations"],
-                                 3 * peak * job["measurement_seconds"])
+        timed = [job for job in cells if job.get("measurement_seconds") is not None]
+        # Only the disk-bound 64 KiB put keeps its 60 s window.
+        self.assertEqual([job["profile"] for job in timed], ["CB4KT-put64k-c8-r0"])
+        self.assertEqual(timed[0]["measurement_operations"],
+                         3 * w4_campaign.W4K_NATIVE_PUT_CALLS_PER_SECOND * 60)
         k3 = {job["profile"].removeprefix("CB4KT-").removesuffix("-r0"): job
               for job in w4_campaign.matrix(w4_campaign.TWIN_K3_SELECTION)}
         for label in ("read1k-c8-cold-on", "read1k-c8-hot-on", "read1k-c1-hot-on"):

@@ -80,12 +80,19 @@ W4K_MEASURED_CALLS_PER_SECOND = {
     ("put", 64, "D", 8): 84_000,
     ("put", 64, "P", 8): 104_000,
     ("read", 1024, "P", 8): 168_000,
-    # A cache-on read can be served by the coordinator cache: the W4-K
-    # rehearsal hot cell (every key cached) ran at 1.75M reads/s at c8.
-    ("read-cached", 1024, "P", 8): 2_500_000,
-    ("read-cached", 1024, "P", 1): 2_500_000,
     ("get_many", 4096, "P", 8): 7_400,
 }
+# Every call of every phase (preload, warm-up, measurement) is one
+# samples.csv row of about 110 bytes; the controller refuses a retained
+# evidence file over 4 GiB, and the analysis holds every row in memory. A cell
+# whose 60 s window can offer more rows than W4K_RAW_SAMPLE_ROWS (a cache-hit
+# read at 1.75M calls/s, a native twin) runs count-bound instead.
+W4K_RAW_SAMPLE_ROWS = 24_000_000
+W4K_CALLS_PER_CALLER = 1_500_000
+# The K3 hot warm-up fills the caches: the coordinator cache (1M entries) and
+# the five owner caches (about 2M entries) fill after about 3M uniform calls.
+W4K_HOT_WARMUP_C8 = 4_000_000
+W4K_HOT_WARMUP_C1 = 2_000_000
 
 # The native single-host twin of W4-K: the uncapped window
 # (`campaign_b_w4_k_twin`) and the capped K3 cache window
@@ -93,9 +100,9 @@ W4K_MEASURED_CALLS_PER_SECOND = {
 TWIN_SELECTION = "campaign_b_w4_k_twin"
 TWIN_K3_SELECTION = "campaign_b_w4_k_twin_k3"
 TWIN_GROUP = "CB4KT"
-# E10 native ceilings: a native read sustains at least 5M calls/s and a
-# native put at least 2M on this hardware class; the ceiling is 3 x the peak.
-W4K_NATIVE_READ_CALLS_PER_SECOND = 5_000_000
+# E10 native ceiling of the disk-bound 64 KiB put, the one timed twin cell: a
+# native put sustains at most 2M calls/s on this hardware class; the ceiling
+# is 3 x the peak.
 W4K_NATIVE_PUT_CALLS_PER_SECOND = 2_000_000
 # The K3 twin window caps the host page cache at 6 GiB: usable memory is
 # about 10 GiB (the 4 GiB process-anonymous allowance plus about the
@@ -131,6 +138,15 @@ def ceiling_operations(shape, seconds):
     """The E10 operation ceiling of one timed cell."""
     rate = W4K_MEASURED_CALLS_PER_SECOND.get(shape, W4K_ASSUMED_CALLS_PER_SECOND)
     return W4K_CEILING_MARGIN * rate * seconds
+
+
+def sample_bounded_calls(job):
+    """The measurement calls of a count-bound cell within W4K_RAW_SAMPLE_ROWS."""
+    calls = min(W4K_RAW_SAMPLE_ROWS - job["keys"] - job.get("warmup_operations", 0),
+                W4K_CALLS_PER_CALLER * job["concurrency"])
+    if calls <= 0:
+        raise ValueError("cell preload and warm-up exceed the raw-sample budget")
+    return calls
 
 
 def _cell(jobs, source, selection, group, label, arm, kind, seconds, **overrides):
@@ -186,18 +202,15 @@ def _w4k_jobs():
               value_size=64, keys=16_777_216, concurrency=36)
     _cell(jobs, source, SELECTION, GROUP, "put1k-c36-p", "P", "put", 60,
           value_size=1024, keys=W4K_W1_1K_KEYS, concurrency=36)
-    # K3: the cache decomposition, 60 s each with the E8 owner sampler. The
-    # owner cache (about 410 MiB each) reaches steady state within seconds at
-    # the measured miss rate, and 60 s bounds the raw rows of a cache-on cell.
-    hot_warmup_c8 = 168_000 * 120
-    hot_warmup_c1 = 50_000 * 120
+    # K3: the cache decomposition with the E8 owner sampler. A cache-off cell
+    # runs 60 s; a cache-on cell is count-bound (W4K_RAW_SAMPLE_ROWS).
     for label, concurrency, warmup, cold, cache_on in (
             ("read1k-c8-cold-on", 8, 0, True, True),
             ("read1k-c8-cold-off", 8, 0, True, False),
-            ("read1k-c8-hot-on", 8, hot_warmup_c8, False, True),
-            ("read1k-c8-hot-off", 8, hot_warmup_c8, False, False),
-            ("read1k-c1-hot-on", 1, hot_warmup_c1, False, True),
-            ("read1k-c1-hot-off", 1, hot_warmup_c1, False, False)):
+            ("read1k-c8-hot-on", 8, W4K_HOT_WARMUP_C8, False, True),
+            ("read1k-c8-hot-off", 8, W4K_HOT_WARMUP_C8, False, False),
+            ("read1k-c1-hot-on", 1, W4K_HOT_WARMUP_C1, False, True),
+            ("read1k-c1-hot-off", 1, W4K_HOT_WARMUP_C1, False, False)):
         shape = {"case_kind": read, "mix": cloud_campaign.mix(read=100),
                  "value_size": 1024, "keys": W4K_K3_KEYS,
                  "concurrency": concurrency, "warmup_operations": warmup,
@@ -205,8 +218,9 @@ def _w4k_jobs():
         if cache_on:
             shape["cache"] = "on"
             shape["coordinator_cache_bytes"] = cloud_campaign.COORDINATOR_READ_CACHE_BYTES
-        _cell(jobs, source, SELECTION, GROUP, label, "P",
-              "read-cached" if cache_on else "read", 60, **shape)
+            shape["measurement_operations"] = sample_bounded_calls(shape)
+        _cell(jobs, source, SELECTION, GROUP, label, "P", "read",
+              None if cache_on else 60, **shape)
     # K4: the value sizes at c8.
     for label, kind, value_size, keys, shape_over in (
             ("read64-c8", "read", 64, 8_388_608, {}),
@@ -354,11 +368,14 @@ def _twin_job(job):
         twin["value_cache_size"] = min(
             W4K_NATIVE_VALUE_CACHE_ENTRIES,
             cloud_campaign.COORDINATOR_READ_CACHE_BYTES // job["value_size"])
-    # Put cells carry no case_kind; every other cell is a read-family cell.
-    peak = (W4K_NATIVE_PUT_CALLS_PER_SECOND if "case_kind" not in twin
-            else W4K_NATIVE_READ_CALLS_PER_SECOND)
-    twin["measurement_operations"] = (W4K_CEILING_MARGIN * peak
-                                      * twin["measurement_seconds"])
+    if twin["mix"]["put"] != 100 or twin["value_size"] < 65_536:
+        # A native call is 10-50x faster than its distributed source.
+        twin["measurement_seconds"] = None
+        twin["measurement_operations"] = sample_bounded_calls(twin)
+    else:
+        twin["measurement_operations"] = (W4K_CEILING_MARGIN
+                                          * W4K_NATIVE_PUT_CALLS_PER_SECOND
+                                          * twin["measurement_seconds"])
     return twin
 
 
