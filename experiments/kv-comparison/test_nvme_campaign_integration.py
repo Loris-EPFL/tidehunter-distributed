@@ -334,7 +334,8 @@ class CampaignModeTests(unittest.TestCase):
         self.assertIn('mixed workload coordinator read RPC evidence differs',
                       cloud_campaign.qualify_live_nvme_measurement(bad, mixed, self.exported(mixed))['reasons'])
         for name, value, reason in (
-                ('metadata_requests', 554 + mixed['read_lanes'] + 2, 'permanent export sent owner requests for reads'),
+                ('metadata_requests', 554 + mixed['read_lanes'] * mixed.get('owner_count', 5) + 2,
+                 'permanent export sent owner requests for reads'),
                 ('unknown_writes', 1, 'live NVMe errors or unknown writes observed')):
             bad = copy.deepcopy(current)
             bad['end']['live_nvmeof'][name] = bad['start']['live_nvmeof'][name] + value
@@ -363,7 +364,8 @@ class CampaignModeTests(unittest.TestCase):
                           cloud_campaign.qualify_live_nvme_measurement(current, job, self.exported(job))['reasons'])
         for field, value, reason in (
                 ('namespace_connects', job.get('owner_count', 1) + 1, 'permanent export made more than one controller connect'),
-                ('metadata_requests', job['read_lanes'] + 2, 'permanent export sent owner requests for reads')):
+                ('metadata_requests', job['read_lanes'] * job.get('owner_count', 5) + 2,
+                 'permanent export sent owner requests for reads')):
             bad = copy.deepcopy(evidence)
             bad['end']['live_nvmeof'][field] = value
             bad['live_nvmeof']['counters'][field] = value

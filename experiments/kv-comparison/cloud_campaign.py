@@ -4003,7 +4003,11 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
             reasons.append("permanent export made more than one controller connect")
         if any(job.get("mix", {}).get(name, 0) for name in ("read", "get_many")):
             mixed_puts = any(job.get("mix", {}).get(name, 0) for name in ("put", "put_batch"))
-            metadata_bound = job["read_lanes"] + 1
+            # Each read lane opens one grant per owner. A cell without warmup
+            # (a cold-cache row) opens them inside the measurement: 4 lanes x 5
+            # owners = 20 exchanges in the W4-K cold cell. A payload read over
+            # owner RPC would add one request per read, far above this bound.
+            metadata_bound = job["read_lanes"] * job.get("owner_count", 5) + 1
             read_metadata = counters["metadata_requests"]
             if mixed_puts:
                 valid = True
