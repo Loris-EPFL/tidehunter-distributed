@@ -441,10 +441,14 @@ def _await_fabrics_release(before):
     return time.monotonic() - started, sorted(left)
 
 
-def _meminfo_kib(names):
-    """The named /proc/meminfo fields in KiB."""
+def _meminfo_kib(names, path="/proc/meminfo"):
+    """The named `Key: value kB` fields of `path` in KiB; {} once it is gone."""
     values = {}
-    for line in Path("/proc/meminfo").read_text().splitlines():
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return values  # the process exited between polls
+    for line in text.splitlines():
         key, _, rest = line.partition(":")
         if key in names:
             values[key] = int(rest.split()[0])
@@ -591,12 +595,23 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     started = time.monotonic()
     timed_out = False
     with open(log_path, "wb") as log:
-        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT,
+        # The client runs in its own transient scope, outside the guest worker
+        # service. A kernel OOM kill of the client in the worker's cgroup made
+        # systemd stop and restart the whole worker (OOMPolicy=stop,
+        # Restart=on-failure), and the redelivered campaign request then failed
+        # on its started marker (native 64 B, seals 280d550c and dba7eae4). In
+        # its own scope an OOM kill fails only this phase. systemd-run --scope
+        # execs the client in place, so proc.pid is the client.
+        scope = f"paperclient-{os.getpid()}-{time.monotonic_ns()}"
+        proc = subprocess.Popen(["systemd-run", "--scope", "--quiet", "--collect",
+                                 "--unit=" + scope, "--", *argv],
+                                stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True,
                                 env=api.environment(controller.config))
         cpu_start = _process_cpu(proc.pid)
         cpu_last = cpu_start
         series, thread_cpu, anon_samples = [], None, []
+        peak_rss_anon_kib = 0
         next_anon = started + SAMPLE_INTERVAL_SECONDS
         try:
             while proc.poll() is None:
@@ -614,6 +629,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                 cpu_now = _process_cpu(proc.pid)
                 if cpu_now is not None:
                     cpu_last = cpu_now
+                peak_rss_anon_kib = max(peak_rss_anon_kib,
+                                        _meminfo_kib(("RssAnon",), f"/proc/{proc.pid}/status")
+                                        .get("RssAnon", 0))
                 if owner_anon_samples and len(anon_samples) < owner_anon_samples:
                     if time.monotonic() >= next_anon:
                         for owner in range(owner_count):
@@ -686,12 +704,19 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                                "elapsed_ns": raw["elapsed_ns"]}
         if raw["ops_per_second"] is not None:
             parsed["ops_per_second"] = raw["ops_per_second"]
+    kernel_oom = []
+    if status != 0:
+        dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10).stdout
+        kernel_oom = [line for line in dmesg.splitlines()
+                      if re.search(r"oom|out of memory|killed process", line, re.IGNORECASE)][-10:]
     result = {"argv": argv, "exit_status": status, "clean_exit": clean,
               "elapsed_seconds": time.monotonic() - started,
               "cpu_seconds": cpu_seconds, "thread_cpu": thread_cpu,
               "rate_series_path": "phase-rate.jsonl",
               "owner_anon_samples": anon_samples,
               "memory_before_kib": memory_before,
+              "client_peak_rss_anon_kib": peak_rss_anon_kib,
+              "kernel_oom": kernel_oom,
               "fabrics_release_seconds": fabrics_release_seconds,
               "fabrics_leaked": fabrics_leaked,
               **parsed}
@@ -705,7 +730,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                       if re.search(r"failed|error|panic", line, re.IGNORECASE)), "")
         raise RuntimeError(
             "paper client did not exit cleanly (status " + str(status)
-            + ", leaked controllers " + (",".join(fabrics_leaked) or "none") + "): "
+            + ", leaked controllers " + (",".join(fabrics_leaked) or "none")
+            + ", peak RssAnon " + str(peak_rss_anon_kib) + " KiB, kernel OOM "
+            + (" | ".join(kernel_oom) or "none") + "): "
             + first[:1024] + " ... " + output[-1024:])
     return result
 
