@@ -30,13 +30,12 @@ from pathlib import Path
 
 import cloud_campaign
 
-# The W4 paper scale: no memory cap on any host. Under the D62 hugepage cap the
-# capped coordinator failed NVMe-oF connects with ENOMEM (rehearsals bccb3b65,
-# 9a577802), so every host keeps its full RAM and the dataset exceeds the
-# native host's RAM instead: PAPER_HOST_RAM_BYTES is the measured MemAvailable
-# of an uncapped z4m-highmem-16 host (117.4 GiB), and 150 GB of keys and
-# values is 1.19 x that. A distributed owner holds a fifth (30 GB) in its own
-# 117 GiB, so distributed has 6 x the aggregate RAM (labelled in the report).
+# The W4 paper scale: no memory cap on any host. Every host keeps its full RAM
+# and the dataset exceeds the native host's RAM instead: PAPER_HOST_RAM_BYTES
+# is the measured MemAvailable of an uncapped z4m-highmem-16 host (117.4 GiB),
+# and 150 GB of keys and values is 1.19 x that. A distributed owner holds a
+# fifth (30 GB) in its own 117 GiB, so distributed has 6 x the aggregate RAM
+# (labelled in the report).
 PAPER_HOST_RAM_BYTES = 117 * 1024**3
 PAPER_DATA_BYTES = 150_000_000_000
 
@@ -69,6 +68,16 @@ PAPER_SNAPSHOT_WRITTEN_BYTES = 1024**3
 # A slow reopen is measured, not killed: every --reuse workload phase carries
 # this open allowance on top of its measurement time and the 120 s reserve.
 PAPER_OPEN_ALLOWANCE_SECONDS = 900
+# NVMe-oF RDMA I/O queue depth of the distributed paper client. Each controller
+# registers one memory-region pool of queue_size entries per I/O queue, and the
+# coordinator keeps one controller per owner export; every writing invocation
+# adds one export per owner. At the default 4 x 128 the coordinator's RDMA
+# device refused the 31st controller ("failed to initialize MR pool sized 128",
+# ENOMEM) in the 12th invocation (rehearsals bccb3b65, 9a577802, uncapped
+# 280d550c). The client keeps at most 32 requests in flight per lane
+# (max_inflight_requests), so a 32-entry queue loses no depth and the same
+# device budget holds 4 x as many controllers.
+PAPER_LIVE_QUEUE_SIZE = 32
 
 # Dry-run planning rates. The fill dominates a paper case. The distributed rate
 # is the W4 rehearsal's measured 36-caller fill rate (64 B); the native rate is
@@ -190,6 +199,7 @@ def _paper_job(selection, group, label, *, backend, value_size, mode,
                    coordinator_cache_bytes=PAPER_COORDINATOR_CACHE_BYTES,
                    nvmeof_route="live", durability_tier="native",
                    owner_wal_geometry="paper", history_persistence="wal_replay",
+                   live_io_queue_size=PAPER_LIVE_QUEUE_SIZE,
                    remote_config_overrides=dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES))
     job["case_id"] = _case_id(group, label, repeat, job)
     return job
@@ -573,12 +583,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     fabrics_before = None
     if is_dist:
         # Every distributed invocation connects one NVMe-oF controller set and
-        # deletes it on close. On the hugepage-capped coordinator, 9 such
-        # cycles 2 s apart exhausted the kernel allocation of a new connect
-        # (rehearsal bccb3b65: "connect fabrics control: Cannot allocate
-        # memory"). Compact free memory before each connect; the release
-        # check below makes a leaked controller a clear phase failure.
-        Path("/proc/sys/vm/compact_memory").write_text("1")
+        # must delete it on close; the release check below makes a leaked
+        # controller a clear phase failure.
         fabrics_before = _fabrics_controllers()
     memory_before = _meminfo_kib(("MemFree", "MemAvailable"))
     clock = os.sysconf("SC_CLK_TCK") or 100
@@ -651,9 +657,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         fabrics_release_seconds, fabrics_leaked = _await_fabrics_release(fabrics_before)
         clean = clean and not fabrics_leaked
         if owner_count:
-            # Owner kernel memory after every invocation: rehearsals bccb3b65
-            # and 9a577802 failed the 12th invocation with an owner-side
-            # connect ENOMEM. A failed phase keeps the file in its checkpoint.
+            # Owner and coordinator kernel state after every invocation: the
+            # export count per owner and the RDMA connect failures (see
+            # PAPER_LIVE_QUEUE_SIZE). A failed phase keeps the file.
             owners = []
             for owner in range(owner_count):
                 try:
