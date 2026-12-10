@@ -259,6 +259,21 @@ class PermissionQuotaRetry(unittest.TestCase):
             api._request('POST', 'https://compute.googleapis.com/x', b'{}')
         self.assertEqual(len(calls), 1)
 
+    def test_a_token_timeout_is_retried_like_the_request(self):
+        # On a saturated guest the metadata-server token fetch times out once.
+        import urllib.error
+        open_, calls = self.opener([200])
+        tokens = iter([urllib.error.URLError(TimeoutError('timed out')), 't'])
+        def token():
+            value = next(tokens)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        api = gcp_api.GoogleApi('mysten-research', token_provider=token, opener=open_)
+        with mock.patch.object(gcp_api.time, 'sleep'):
+            api._request('GET', 'https://storage.googleapis.com/x')
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

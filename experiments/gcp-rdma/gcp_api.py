@@ -279,9 +279,11 @@ class GoogleApi:
         headers = dict(headers or {})
         attempts = read_retries if method == 'GET' or read_only else 1
         for n in range(attempts):
-            headers['Authorization'] = 'Bearer ' + self.token_provider()
-            req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
+                # Inside the retry: on a saturated guest the metadata-server
+                # token fetch times out like any other transient request.
+                headers['Authorization'] = 'Bearer ' + self.token_provider()
+                req = urllib.request.Request(url, data=body, headers=headers, method=method)
                 with self.opener(req, timeout=30) as response:
                     return response.read()
             except urllib.error.HTTPError as exc:
