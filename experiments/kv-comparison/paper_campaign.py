@@ -616,6 +616,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                 point = _scrape_metrics(db_label)
                 if point is not None:
                     point["elapsed_seconds"] = time.monotonic() - started
+                    if is_dist:
+                        point["fabrics_controllers"] = len(_fabrics_controllers())
                     series.append(point)
                 snapshot = _thread_cpu(proc.pid)
                 if snapshot is not None:
@@ -665,6 +667,28 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             clean = False
         fabrics_release_seconds, fabrics_leaked = _await_fabrics_release(fabrics_before)
         clean = clean and not fabrics_leaked
+        if owner_count:
+            # Owner kernel memory after every invocation: rehearsals bccb3b65
+            # and 9a577802 failed the 12th invocation with an owner-side
+            # connect ENOMEM. A failed phase keeps the file in its checkpoint.
+            owners = []
+            for owner in range(owner_count):
+                try:
+                    owners.append(controller.request(
+                        owner, {"action": "owner_anon_sample", "case_id": job["case_id"]},
+                        case=job["case_id"], timeout=30))
+                except Exception as exc:
+                    owners.append({"error": repr(exc)[:256]})
+            dmesg = subprocess.run(["dmesg"], capture_output=True, text=True,
+                                   timeout=10).stdout.splitlines()
+            coordinator = {
+                "meminfo_kib": _meminfo_kib(("MemFree", "MemAvailable", "Cached", "Slab",
+                                             "SUnreclaim", "PageTables", "Percpu")),
+                "buddyinfo": Path("/proc/buddyinfo").read_text(),
+                "dmesg_nvme_tail": [line for line in dmesg
+                                    if re.search(r"nvme|alloc|oom", line)][-20:]}
+            (directory / "owners-after.json").write_text(
+                json.dumps({"coordinator": coordinator, "owners": owners}))
     parsed = _parse_report(output)
     raw = _parse_raw(output)
     if raw is not None:
@@ -798,7 +822,7 @@ def run_harness_case(controller, job, paper, binary, directory, api):
                               deadline=_phase_deadline(controller,
                                                       paper["measurement_seconds"]
                                                       + PAPER_OPEN_ALLOWANCE_SECONDS),
-                              db_label=db_label)
+                              db_label=db_label, owner_count=job.get("owner_count", 0))
             phase["workload"] = workload
             result["phases"].append(phase)
         for workload in paper.get("cache_off_workloads", ()):
@@ -817,7 +841,7 @@ def run_harness_case(controller, job, paper, binary, directory, api):
                               deadline=_phase_deadline(controller,
                                                       paper["measurement_seconds"]
                                                       + PAPER_OPEN_ALLOWANCE_SECONDS),
-                              db_label=db_label)
+                              db_label=db_label, owner_count=job.get("owner_count", 0))
             phase["workload"] = workload
             result["phases"].append(phase)
     finally:

@@ -3950,12 +3950,27 @@ def guest_operation(config, request, clients, *, local_mode=None):
         meminfo = {}
         for line in Path("/proc/meminfo").read_text().splitlines():
             name, _, rest = line.partition(":")
-            if name in ("MemTotal", "MemFree", "MemAvailable", "Cached"):
+            if name in ("MemTotal", "MemFree", "MemAvailable", "Cached", "Dirty", "Writeback",
+                        "Slab", "SUnreclaim", "KernelStack", "PageTables", "Percpu",
+                        "Unevictable", "Mlocked", "VmallocUsed"):
                 meminfo[name] = int(rest.split()[0]) * 1024
+        nvmet = Path("/sys/kernel/config/nvmet/subsystems")
+        try:
+            dmesg_text = command(["dmesg"], timeout=10)
+        except Exception:
+            dmesg_text = ""
         return {"case_id": case_id, "host_index": index, "unit": unit, "pid": pid,
                 "rss_anon_bytes": rss_anon,
                 "memory_peak_bytes": int(status.get("MemoryPeak") or 0),
-                "meminfo": meminfo}
+                "meminfo": meminfo,
+                # Free blocks per order and zone: a high-order kernel
+                # allocation fails on fragmentation with MemFree left.
+                "buddyinfo": Path("/proc/buddyinfo").read_text(),
+                "open_fds": len(os.listdir(f"/proc/{pid}/fd")),
+                "nvmet_subsystems": len(os.listdir(nvmet)) if nvmet.is_dir() else None,
+                "nvme_controllers": len(list(Path("/sys/class/nvme").glob("nvme*"))),
+                "dmesg_nvme_tail": [line for line in dmesg_text.splitlines()
+                                    if re.search(r"nvme|alloc|oom", line)][-20:]}
     if action == "case_telemetry":
         if set(request) != {"index", "action", "case_id", "phase"}:
             raise SafetyError("case_telemetry request keys")
