@@ -5806,6 +5806,15 @@ def report(root):
     root = Path(root)
     planned = json.loads((root / "matrix.json").read_text())
     q0_spec = planned.get("spec", {})
+    if q0_spec.get("selection") in PAPER_SELECTIONS:
+        # A paper case holds the paper client's phases (paper_result.json),
+        # not kv-research samples; summarize_case cannot read it. Its report
+        # is the case receipts.
+        receipts = aborted_report(root)
+        complete = receipts["completed_cases"] == receipts["planned_cases"]
+        return {**receipts, "complete": complete, "aborted": False,
+                "interpretation": ["Each paper case records its phases in paper_result.json; "
+                                   "this report lists the case receipts."]}
     q0_seals = None
     if q0_spec.get("selection") == Q0_SELECTION:
         q0_seals = q0_spec["case_binaries"]
