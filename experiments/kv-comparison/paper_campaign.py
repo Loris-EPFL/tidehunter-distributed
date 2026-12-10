@@ -419,6 +419,45 @@ def _scrape_metrics(db_label):
     return {"writes": writes, "reads": reads}
 
 
+FABRICS_RELEASE_SECONDS = 60
+
+
+def _fabrics_controllers():
+    """The NVMe-oF controllers on this host (every non-PCIe /sys/class/nvme entry)."""
+    names = set()
+    for entry in Path("/sys/class/nvme").glob("nvme*"):
+        try:
+            if (entry / "transport").read_text().strip() != "pcie":
+                names.add(entry.name)
+        except OSError:
+            continue  # deleted during the scan
+    return names
+
+
+def _await_fabrics_release(before):
+    """(seconds, leaked controller names) once the client's controllers are gone.
+
+    Polls every 0.5 s for at most FABRICS_RELEASE_SECONDS.
+    """
+    started = time.monotonic()
+    for _ in range(int(FABRICS_RELEASE_SECONDS / 0.5)):
+        left = _fabrics_controllers() - before
+        if not left:
+            break
+        time.sleep(0.5)
+    return time.monotonic() - started, sorted(left)
+
+
+def _meminfo_kib(names):
+    """The named /proc/meminfo fields in KiB."""
+    values = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, _, rest = line.partition(":")
+        if key in names:
+            values[key] = int(rest.split()[0])
+    return values
+
+
 def _process_cpu(pid):
     """(utime, stime) in clock ticks from /proc/<pid>/stat, or None."""
     try:
@@ -547,6 +586,18 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     """
     directory = Path(log_path).parent
     directory.mkdir(parents=True, exist_ok=True)
+    is_dist = paper["client_backend"] == "dist"
+    fabrics_before = None
+    if is_dist:
+        # Every distributed invocation connects one NVMe-oF controller set and
+        # deletes it on close. On the hugepage-capped coordinator, 9 such
+        # cycles 2 s apart exhausted the kernel allocation of a new connect
+        # (rehearsal bccb3b65: "connect fabrics control: Cannot allocate
+        # memory"). Compact free memory before each connect; the release
+        # check below makes a leaked controller a clear phase failure.
+        Path("/proc/sys/vm/compact_memory").write_text("1")
+        fabrics_before = _fabrics_controllers()
+    memory_before = _meminfo_kib(("MemFree", "MemAvailable"))
     clock = os.sysconf("SC_CLK_TCK") or 100
     started = time.monotonic()
     timed_out = False
@@ -607,10 +658,13 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         raise api.DeadlineError(
             "paper phase deadline reached; preserving cleanup reserve")
     clean = status == 0 and "BENCHMARK_END" in output
-    if paper["client_backend"] == "dist":
+    fabrics_release_seconds, fabrics_leaked = None, []
+    if is_dist:
         clean = clean and "DISTRIBUTED_CLOSE_OK" in output
         if (directory / "lifecycle-errors.txt").exists():
             clean = False
+        fabrics_release_seconds, fabrics_leaked = _await_fabrics_release(fabrics_before)
+        clean = clean and not fabrics_leaked
     parsed = _parse_report(output)
     raw = _parse_raw(output)
     if raw is not None:
@@ -624,15 +678,22 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "cpu_seconds": cpu_seconds, "thread_cpu": thread_cpu,
               "rate_series_path": "phase-rate.jsonl",
               "owner_anon_samples": anon_samples,
+              "memory_before_kib": memory_before,
+              "fabrics_release_seconds": fabrics_release_seconds,
+              "fabrics_leaked": fabrics_leaked,
               **parsed}
     (directory / "phase-rate.jsonl").write_text(
         "".join(json.dumps(point) + "\n" for point in series))
     if not clean:
         # A client that failed is a measurement failure of this case; the
-        # window continues once cleanup is confirmed.
+        # window continues once cleanup is confirmed. The first failure line
+        # names the cause; the tail is usually the configuration dump.
+        first = next((line for line in output.splitlines()
+                      if re.search(r"failed|error|panic", line, re.IGNORECASE)), "")
         raise RuntimeError(
-            "paper client did not exit cleanly (status " + str(status) + "): "
-            + output[-2048:])
+            "paper client did not exit cleanly (status " + str(status)
+            + ", leaked controllers " + (",".join(fabrics_leaked) or "none") + "): "
+            + first[:1024] + " ... " + output[-1024:])
     return result
 
 

@@ -162,12 +162,27 @@ fn shard_index(key: &[u8], shards: usize) -> usize {
     (hash % shards as u64) as usize
 }
 
-fn keyspace_shape(value_cache_size: usize) -> KeyShape {
+const KEYSHAPE_MUTEXES: usize = 16;
+const KEYSHAPE_CELLS_PER_MUTEX: usize = 64;
+const KEYSHAPE_CELLS: usize = KEYSHAPE_MUTEXES * KEYSHAPE_CELLS_PER_MUTEX;
+
+/// The per-cell value LRU capacity of an entries-per-keyspace budget.
+///
+/// TideHunter keeps one value LRU per large-table cell, each bounded by the
+/// keyspace config's `value_cache_size`. Passing the keyspace budget unchanged
+/// would let the keyspace cache `KEYSHAPE_CELLS` times the budget.
+fn value_cache_entries_per_cell(entries_per_keyspace: usize) -> usize {
+    entries_per_keyspace.div_ceil(KEYSHAPE_CELLS)
+}
+
+fn keyspace_shape(value_cache_entries_per_keyspace: usize) -> KeyShape {
     KeyShape::new_single_config(
         32,
-        16,
-        KeyType::uniform(64),
-        KeySpaceConfig::default().with_value_cache_size(value_cache_size),
+        KEYSHAPE_MUTEXES,
+        KeyType::uniform(KEYSHAPE_CELLS_PER_MUTEX),
+        KeySpaceConfig::default().with_value_cache_size(value_cache_entries_per_cell(
+            value_cache_entries_per_keyspace,
+        )),
     )
 }
 
@@ -404,11 +419,12 @@ impl NativeBackend {
                 "durability": match self.durability { Durability::PageCache => "page_cache", Durability::ValueWalBarrier => "value_wal_barrier", Durability::ValueWalGroupBarrier => "value_wal_group_barrier" },
                 "key_count": self.key_count,
                 "value_cache_entries_per_keyspace": self.value_cache_size,
+                "value_cache_entries_per_cell": value_cache_entries_per_cell(self.value_cache_size),
                 "native_shards": self.shards.len(),
                 "key_bytes": 32,
-                "keyshape_mutexes": 16,
-                "keyshape_cells_per_mutex": 64,
-                "keyshape_total_cells": 1024,
+                "keyshape_mutexes": KEYSHAPE_MUTEXES,
+                "keyshape_cells_per_mutex": KEYSHAPE_CELLS_PER_MUTEX,
+                "keyshape_total_cells": KEYSHAPE_CELLS,
                 "native_config_preset": "default",
                 "native_wal_geometry": self.native_wal_geometry.name(),
                 "value_wal_fragment_bytes": self.config.frag_size,

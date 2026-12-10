@@ -360,6 +360,24 @@ class DryRunModelTest(unittest.TestCase):
         self.assertEqual(sizes, [64, 1024])
 
 
+class FabricsReleaseTest(unittest.TestCase):
+    """A distributed client must delete every NVMe-oF controller it connected."""
+
+    def test_released_controllers_report_no_leak(self):
+        scans = iter([{"nvme1", "nvme7"}, {"nvme1"}])
+        with mock.patch.object(paper_campaign, "_fabrics_controllers", lambda: next(scans)), \
+                mock.patch.object(paper_campaign.time, "sleep"):
+            _, leaked = paper_campaign._await_fabrics_release({"nvme1"})
+        self.assertEqual(leaked, [])
+
+    def test_a_controller_left_after_the_bound_is_reported(self):
+        with mock.patch.object(paper_campaign, "_fabrics_controllers",
+                               lambda: {"nvme1", "nvme7"}), \
+                mock.patch.object(paper_campaign.time, "sleep"):
+            _, leaked = paper_campaign._await_fabrics_release({"nvme1"})
+        self.assertEqual(leaked, ["nvme7"])
+
+
 class ReopenProbeTest(unittest.TestCase):
     """The fillrate reopen probe and its reopen-seconds parsing."""
 
