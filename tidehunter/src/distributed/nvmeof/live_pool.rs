@@ -1218,13 +1218,28 @@ impl LiveControllerPool {
         }
         Ok(())
     }
+
+    /// [`Self::shutdown`] with `per_controller` for each tracked controller.
+    /// Shutdown deletes controllers one by one and a kernel delete takes about
+    /// 0.3 s, so a single fixed deadline fails a pool that grew with the
+    /// owners' exports: 35 controllers missed a 10 s close deadline.
+    pub fn shutdown_each(&self, per_controller: Duration) -> io::Result<()> {
+        let count = self
+            .state
+            .lock()
+            .map_err(|_| invalid("controller pool poisoned"))?
+            .entries
+            .len();
+        let count = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
+        self.shutdown(Instant::now() + per_controller.saturating_mul(count))
+    }
 }
 
 impl Drop for LiveControllerPool {
     fn drop(&mut self) {
         // Pool destruction is blocking, like explicit shutdown. Do not release
         // a pin after an uncertain delete.
-        if let Err(error) = self.shutdown(Instant::now() + Duration::from_secs(30)) {
+        if let Err(error) = self.shutdown_each(Duration::from_secs(30)) {
             eprintln!("live controller pool cleanup failed; pins retained until fence: {error}");
         }
         let Ok(state) = self.state.get_mut() else {

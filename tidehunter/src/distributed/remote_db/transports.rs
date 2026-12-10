@@ -30,7 +30,7 @@ impl LivePoolOpenGuard {
 impl Drop for LivePoolOpenGuard {
     fn drop(&mut self) {
         if self.armed
-            && let Err(error) = self.pool.shutdown(Instant::now() + self.timeout)
+            && let Err(error) = self.pool.shutdown_each(self.timeout)
         {
             // Drop cannot return a secondary error. The persistent journal
             // prevents reuse; report the unresolved cleanup rather than hide it.

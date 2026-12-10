@@ -58,6 +58,9 @@ class JobBuilderTest(unittest.TestCase):
         self.assertEqual(len(job["paper"]["cache_off_workloads"]), 2)
         self.assertEqual(job["remote_config_overrides"],
                          cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
+        # 32-entry queues: the coordinator's RDMA memory-region budget must
+        # hold one controller per owner export across a whole case.
+        self.assertEqual(job["live_io_queue_size"], 32)
 
     def test_native_job_has_no_owner_fields(self):
         job = paper_campaign.make_jobs(paper_campaign.NATIVE)[0]
