@@ -38,7 +38,11 @@ PAPER_HOST_RAM_BYTES = 117 * 1024**3
 PAPER_DATA_BYTES = 150_000_000_000
 
 PAPER_VALUE_SIZES = (64, 128, 1024)
-PAPER_THREADS = 36            # the paper's client threads
+# The paper's generator runs 36 client threads on a 48-thread host (§6.1;
+# benchmarks/paper-benchmark/generator/src/main.rs). Scaled to the 16-vCPU
+# z4m-highmem-16 hosts at the same ratio, 36 x 16 / 48 = 12. At 36 the client
+# oversubscribed 16 vCPUs 2.25 x before TideHunter's own background threads.
+PAPER_THREADS = 12
 PAPER_KEY_BYTES = 32          # the paper's fixed key size
 PAPER_COOLDOWN_SECONDS = 600  # the paper's 10-minute cooldown
 PAPER_GAP_SECONDS = 30        # the gap between measured workloads
@@ -87,9 +91,10 @@ PAPER_OPEN_ALLOWANCE_SECONDS = 900
 PAPER_LIVE_QUEUE_SIZE = 32
 
 # Dry-run planning rates. The fill dominates a paper case. The distributed rate
-# is the W4 rehearsal's measured 36-caller fill rate (64 B); the native rate is
-# the single-host planning estimate. They never enter a measured row.
-DRY_RUN_DIST_FILL_RATE = 222_000   # W4 rehearsal measured distributed fill (36 callers, 64 B)
+# lies between the W4-K 64 B put rates at 8 callers (131k/s) and 36 callers
+# (203k/s); the fill deadline is twice the planned time. The native rate is the
+# single-host planning estimate. They never enter a measured row.
+DRY_RUN_DIST_FILL_RATE = 150_000   # 12-caller distributed fill planning rate (64 B)
 DRY_RUN_NATIVE_FILL_RATE = 200_000  # native single-host planning estimate
 
 SELECTIONS = {
@@ -250,7 +255,7 @@ def _rehearsal_jobs():
     (a) distributed open -> fill -> close, three cycles;
     (b) Get/Exists/Lt digests native vs distributed;
     (c) memory-cap proof per role with the owner anonymous memory recorded;
-    (d) distributed 36-caller fill rate, three minutes each at 64 B and 1 KB;
+    (d) distributed paper-caller fill rate, three minutes each at 64 B and 1 KB;
     (e) one short case per backend running every workload once.
     """
     jobs = []
@@ -950,7 +955,7 @@ def run_memcap(controller, job, paper, binary, directory, api):
 
 
 def run_fillrate(controller, job, paper, binary, directory, api):
-    """(d) distributed 36-caller fill rate of one value size.
+    """(d) distributed paper-caller fill rate of one value size.
 
     The case prepares a fresh fleet, runs a small fill, then the client's
     time-bound mixed phase at read_percentage 0 (pure fresh-key inserts) for
