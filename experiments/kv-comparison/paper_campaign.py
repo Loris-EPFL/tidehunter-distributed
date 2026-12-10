@@ -12,11 +12,9 @@ the same factor, so data:RAM and index:RAM equal the paper's at every value
 size. The scale point is a single constant set so the parent can move it after
 the rehearsal.
 
-Labelled deviations from the paper client's defaults, equal on both backends:
-the periodic snapshot cadence is 1 GiB (PAPER_SNAPSHOT_WRITTEN_BYTES), not the
-128 GiB default, so a --reuse reopen replays a short WAL tail; and each --reuse
-workload phase carries a 900 s open allowance (PAPER_OPEN_ALLOWANCE_SECONDS) so
-a slow reopen is measured, not killed.
+Labelled deviation from the paper client's defaults, equal on both backends:
+each --reuse workload phase carries a 900 s open allowance
+(PAPER_OPEN_ALLOWANCE_SECONDS) so a slow reopen is measured, not killed.
 """
 import hashlib
 import json
@@ -60,11 +58,13 @@ PAPER_CONSERVATIVE_FILL_RATE = 84_000
 # time-bound mixed phase at read_percentage 0 (pure fresh-key inserts).
 PAPER_FILLRATE_SECONDS = 180
 
-# Labelled deviation from the client's 128 GiB periodic-snapshot default, equal
-# on both backends: a 1 GiB cadence keeps a --reuse reopen replaying a short WAL
-# tail instead of the whole log. Without it, every workload reopen of a
-# 0.14-1.56 B entry database replays gigabytes of WAL.
-PAPER_SNAPSHOT_WRITTEN_BYTES = 1024**3
+# The client's 128 GiB periodic-snapshot default, equal on both backends. A
+# 1 GiB cadence (an earlier labelled deviation) made a size-triggered snapshot
+# of a larger-than-memory index run during measured workloads: in native
+# 128 B (seal 280d550c) one insert blocked about 1.7 h in mix50-get-t2 and the
+# close took about 73 min. A --reuse reopen now replays the WAL tail since the
+# last snapshot; the open allowance below covers it.
+PAPER_SNAPSHOT_WRITTEN_BYTES = 128 * 1024**3
 # A slow reopen is measured, not killed: every --reuse workload phase carries
 # this open allowance on top of its measurement time and the 120 s reserve.
 PAPER_OPEN_ALLOWANCE_SECONDS = 900
