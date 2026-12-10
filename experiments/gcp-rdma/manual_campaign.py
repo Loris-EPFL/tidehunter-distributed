@@ -816,8 +816,11 @@ REVIEWED_SPECS["campaign_b_w4_k_twin"] = {
     'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k_twin"],
     'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin"],
     'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k_twin"],
-    'case_deadline_seconds': 1800, 'hard_deadline_seconds': 7200,
-    'reservation_hours': 2,
+    # The reviewed twin window: one host needs four hours of quote before its
+    # price-based ceiling covers the native non-compute surcharge. Billing
+    # follows the run, not the reservation.
+    'case_deadline_seconds': 1800, 'hard_deadline_seconds': 10800,
+    'reservation_hours': 4,
     'host_setup': {**CAMPAIGN_B_HOST_SETUP, 'owner_page_cache_bytes': None,
                    'twin_page_cache_bytes': w4_campaign.W4K_TWIN_PAGE_CACHE_BYTES},
 }
