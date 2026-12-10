@@ -581,6 +581,11 @@ pub struct StressArgs {
     max_maps: Option<usize>,
     #[arg(
         long,
+        help = "Dirty keys a Large Table cell holds before it flushes; overrides the default 16384. The paper's generator sets 1024, which bounds dirty index memory to cells x 1024 keys"
+    )]
+    max_dirty_keys: Option<usize>,
+    #[arg(
+        long,
         help = "Periodic snapshot cadence in written bytes; overrides the tidehunter default (128 GiB). The native engine and the distributed coordinator read this same db_parameters field. W4 sets 1 GiB so a --reuse reopen replays a short WAL tail, not the whole log."
     )]
     snapshot_written_bytes: Option<u64>,
@@ -747,6 +752,9 @@ pub fn override_default_args(args: StressArgs, mut config: StressTestConfigs) ->
     }
     if let Some(max_maps) = args.max_maps {
         config.db_parameters.max_maps = max_maps;
+    }
+    if let Some(max_dirty_keys) = args.max_dirty_keys {
+        config.db_parameters.max_dirty_keys = max_dirty_keys;
     }
     if let Some(snapshot_written_bytes) = args.snapshot_written_bytes {
         config.db_parameters.snapshot_written_bytes = snapshot_written_bytes;

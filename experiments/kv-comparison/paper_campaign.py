@@ -65,6 +65,13 @@ PAPER_FILLRATE_SECONDS = 180
 # close took about 73 min. A --reuse reopen now replays the WAL tail since the
 # last snapshot; the open allowance below covers it.
 PAPER_SNAPSHOT_WRITTEN_BYTES = 128 * 1024**3
+# The paper generator's Large Table dirty-key bound per cell
+# (benchmarks/paper-benchmark/generator/src/main.rs DEFAULT_MAX_DIRTY_KEYS).
+# The client default 16384 x 131072 cells never flushes a cell during a
+# 150 GB fill: native 64 B (seal 1aecc99a) reached 122 GB anonymous memory and
+# the kernel OOM killer stopped it. Distributed owners already run 1024
+# (remote.yaml db_parameters), so only the native client takes the flag.
+PAPER_MAX_DIRTY_KEYS = 1024
 # A slow reopen is measured, not killed: every --reuse workload phase carries
 # this open allowance on top of its measurement time and the 120 s reserve.
 PAPER_OPEN_ALLOWANCE_SECONDS = 900
@@ -554,6 +561,8 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
             "--max-maps", str(paper["max_maps"]),
             "--snapshot-written-bytes", str(PAPER_SNAPSHOT_WRITTEN_BYTES),
             "--pause-between-phases-secs", "0"]
+    if paper["client_backend"] == "thdb":
+        argv += ["--max-dirty-keys", str(PAPER_MAX_DIRTY_KEYS)]
     if config_document is not None:
         argv += ["--distributed-config", str(config_document)]
     if phase == "fill":

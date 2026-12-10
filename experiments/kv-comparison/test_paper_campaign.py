@@ -147,6 +147,17 @@ class ClientArgvTest(unittest.TestCase):
                          str(paper_campaign.PAPER_SNAPSHOT_WRITTEN_BYTES))
         self.assertEqual(argv[argv.index("--pause-between-phases-secs") + 1], "0")
 
+    def test_only_the_native_client_bounds_dirty_keys(self):
+        # Without the paper's 1024 the native 64 B fill ran out of memory;
+        # distributed owners take the bound from remote.yaml instead.
+        native = paper_campaign._client_argv("/bin/paper-benchmark",
+                                             dict(self.PAPER, client_backend="thdb"),
+                                             "fill", db_path="/db")
+        self.assertEqual(native[native.index("--max-dirty-keys") + 1], "1024")
+        dist = paper_campaign._client_argv("/bin/paper-benchmark", self.PAPER, "fill",
+                                           db_path="/db", config_document="/cfg.json")
+        self.assertNotIn("--max-dirty-keys", dist)
+
     def test_workload_argv_reuses_and_sets_the_read(self):
         mixed = {"duration": 180, "read_mode": "lt:4", "read_percentage": 50, "zipf": 2.0}
         argv = paper_campaign._client_argv("/bin/paper-benchmark", self.PAPER, mixed,
