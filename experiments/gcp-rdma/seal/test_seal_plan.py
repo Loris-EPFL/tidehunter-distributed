@@ -111,18 +111,18 @@ class PlanAdmissionTest(unittest.TestCase):
             twin = seal_plan.plan('native-twin')
         self.assertEqual(five['campaign']['total_cents'], 92042)
         self.assertEqual(seal_plan.gate_line(five['campaign']),
-                         '$860.00 + $60.42 = $920.42 <= $1120.00 '
-                         '(cap $1130.00, watch stop $1120.00)')
+                         '$860.00 + $60.42 = $920.42 <= $1190.00 '
+                         '(cap $1200.00, watch stop $1190.00)')
         # The twin is admitted as a planned campaign beside the fleet.
         self.assertEqual(twin['campaign']['total_cents'], 93654)
         self.assertEqual(seal_plan.gate_line(twin['campaign']),
-                         '$860.00 + $60.42 + $16.12 = $936.54 <= $1120.00 '
-                         '(cap $1130.00, watch stop $1120.00)')
+                         '$860.00 + $60.42 + $16.12 = $936.54 <= $1190.00 '
+                         '(cap $1200.00, watch stop $1190.00)')
         self.assertNotIn('gate_basis', twin['campaign'])
 
     def test_three_campaign_seal_still_refuses_on_the_perf_ceiling(self):
         with mock.patch.object(manual_campaign.gcp_budget, 'load',
-                               return_value=budget(1030.0)):
+                               return_value=budget(1100.0)):
             seal_plan.plan('five-owner')
             seal_plan.plan('native-twin')
             with self.assertRaisesRegex(ValueError, 'campaign cap'):

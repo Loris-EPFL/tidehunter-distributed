@@ -187,6 +187,27 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
                 patch('cloud_controller.validate_read_tier_memory'):
             self.assertIs(runtime.validate_controller_config(controller), controller)
 
+    def test_paper_replica_owners_get_the_host_memory_not_the_campaign_default(self):
+        # At the 16 GiB default every distributed paper owner reached its cap
+        # and the 64 B fill failed; other campaigns keep the default.
+        import cloud_package
+        import manual_campaign
+        manifest = dict(revision='b'*40, source_sha256='a'*64,
+                        binary_sha256='c'*64, binary_blake2b512='d'*128,
+                        build_profile='focused', features=cloud_package.FOCUSED_FEATURES,
+                        files={'source/experiments/kv-comparison/nvme_campaign_owner.py': {}})
+        expected = (runtime.MACHINE_RAM_MIB['z4m-highmem-16'] - runtime.REPLAY_HOST_RESERVE_MIB, 16384)
+        for selection, memory in zip(('campaign_b_w4_paper_dist', 'campaign_b_w1'), expected):
+            with self.subTest(selection=selection):
+                config = dict(package_root='/package', package={'source_revision': 'b'*40},
+                              source_sha256='a'*64, spec=manual_campaign.REVIEWED_SPECS[selection],
+                              fleet=fleet()[:2], run_id='bench-'+'1'*16, machine_type='z4m-highmem-16',
+                              bucket='bucket', project_number='1', deadline_utc=deadline())
+                with patch.object(Path, 'read_text', return_value=json.dumps(manifest)):
+                    controller = runtime._controller_config(config)
+                self.assertEqual(controller['fleet']['server_memory_mib'], memory)
+                self.assertEqual(controller['fleet']['client_memory_mib'], 16384)
+
     def test_f7_preparation_requires_only_tidehunter_features(self):
         import cloud_package
         import manual_campaign

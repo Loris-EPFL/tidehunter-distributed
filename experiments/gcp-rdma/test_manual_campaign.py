@@ -2869,7 +2869,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
         self.assertEqual(plan['modeled_minutes'], 122.0)
         self.assertEqual(plan['spare_minutes'], 28.0)
-        self.assertEqual(plan['campaign']['line'], '860.00 + 60.42 = 920.42 <= 1120.00')
+        self.assertEqual(plan['campaign']['line'], '860.00 + 60.42 = 920.42 <= 1190.00')
         self.assertGreaterEqual(plan['spare_minutes'], manual.TWO_TIER_MARGIN_MINUTES)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
         output = io.StringIO()
@@ -2968,7 +2968,7 @@ class NativeTwinCampaignTest(unittest.TestCase):
     """The native twin of the five-owner matrix, cell for cell.
 
     The twin pairs with the two-and-a-half-hour five-owner fleet: 60.42 + 16.12 of
-    ceiling against 1120.00 leaves 1043.46 of admissible spend, and the recorded
+    ceiling against 1190.00 leaves 1113.46 of admissible spend, and the recorded
     spend is 860.00. These tests pin the reviewed arithmetic at the recorded
     spend, not a new admission.
     """
@@ -3125,7 +3125,7 @@ class NativeTwinCampaignTest(unittest.TestCase):
 
     def test_dry_run_prints_twin_ids_digest_reservation_and_gate(self):
         # The paired gate bundles the two-and-a-half-hour five-owner ceiling 60.42
-        # with the twin: 860.00 + 60.42 + 16.12 = 936.54 fits 1120.00.
+        # with the twin: 860.00 + 60.42 + 16.12 = 936.54 fits 1190.00.
         plan = manual.dry_run(manual.native_twin_spec())
         output = io.StringIO()
         with redirect_stdout(output):
@@ -3141,13 +3141,13 @@ class NativeTwinCampaignTest(unittest.TestCase):
         self.assertEqual(plan['modeled_minutes'], 113.6)
         self.assertEqual(plan['spare_minutes'], 126.4)
         self.assertEqual(plan['campaign']['line'],
-                         '860.00 + 60.42 + 16.12 = 936.54 <= 1120.00')
+                         '860.00 + 60.42 + 16.12 = 936.54 <= 1190.00')
         self.assertEqual(plan['campaign']['ceilings_cents'], [6042, 1612])
         printed = output.getvalue()
         self.assertIn('"cells": 98', printed)
         self.assertIn('"topology": "one-host-in-process-client"', printed)
         self.assertIn(manual.NATIVE_TWIN_LAUNCH_SHA256, printed)
-        self.assertIn('860.00 + 60.42 + 16.12 = 936.54 <= 1120.00', printed)
+        self.assertIn('860.00 + 60.42 + 16.12 = 936.54 <= 1190.00', printed)
 
     def test_combined_gate_refuses_a_plan_that_crosses_the_cap(self):
         admitted = manual.admit_planned_cap(
