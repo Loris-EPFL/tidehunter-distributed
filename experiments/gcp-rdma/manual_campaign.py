@@ -789,8 +789,11 @@ REVIEWED_SPECS["campaign_b_w4_k"] = {
     'matrix_sha256': FOCUSED_MATRIX_SHA256["campaign_b_w4_k"],
     'job_count': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"],
     'max_cases': workflow_input.cloud_campaign.FOCUSED_COUNTS["campaign_b_w4_k"],
-    'case_deadline_seconds': 1800, 'hard_deadline_seconds': 7200,
-    'reservation_hours': 2,
+    # The first W4-K window ran 10 of 26 cells in 2 h (about 9 min per cell:
+    # each live cell prepares owners and refills its dataset), so the window
+    # is four hours.
+    'case_deadline_seconds': 1800, 'hard_deadline_seconds': 14400,
+    'reservation_hours': 4,
     'host_setup': {**CAMPAIGN_B_HOST_SETUP, **w4_campaign.host_setup(),
                    'twin_page_cache_bytes': None},
 }
