@@ -183,6 +183,18 @@ class ReportParseTest(unittest.TestCase):
         self.assertEqual(parsed["ops_per_second"], 2_000_000.0)
         self.assertNotIn("latency_micros", parsed)
 
+    def test_parse_the_client_histogram_bucket_ranges(self):
+        # The exact line the paper client printed on GCP (W4 rehearsal).
+        text = ("[1796864468698] Latency(mcs): p50: 131..=131, p90: 213..=213, "
+                "p99: 328..=328, p99.9: 497..=497, p99.99: 1815..=1815, "
+                "p99.999: 4207..=4223, 3 out of bound\n"
+                "[1796864468698] Write test done in 20.261819527s: 248.00K writes/s, 15Mb/sec\n")
+        parsed = paper_campaign._parse_report(text)
+        self.assertEqual(parsed["ops_per_second"], 248_000.0)
+        self.assertEqual(parsed["latency_micros"]["p50"], 131.0)
+        self.assertEqual(parsed["latency_micros"]["p99.999"], 4223.0)
+        self.assertEqual(parsed["latency_micros_bucket"]["p99.999"], [4207.0, 4223.0])
+
     def test_scrape_metrics_reads_labelled_histogram_counts(self):
         # The client's histograms carry a db label, so a sample line reads
         # bench_writes_count{db="tidehunter"} 1200; only the _count sample of

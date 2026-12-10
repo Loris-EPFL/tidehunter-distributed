@@ -321,9 +321,14 @@ def dry_run_case_minutes(job):
 SAMPLE_INTERVAL_SECONDS = 5
 METRICS_URL = "http://127.0.0.1:9092/metrics"
 _REPORT_OPS = re.compile(r"(?:Write|Mixed) test done in .*?: ([\d.]+)([KMG])? ?(?:writes|ops)/s")
+# The client prints each percentile as its histogram bucket, a Rust inclusive
+# range `lo..=hi` (for example `p50: 131..=131`); a plain number is accepted too.
+_LATENCY_VALUE = r"(\d+(?:\.\d+)?)(?:\.\.=(\d+(?:\.\d+)?))?"
 _REPORT_LATENCY = re.compile(
-    r"Latency\(mcs\): p50: ([\d.]+)\S*, p90: ([\d.]+)\S*, p99: ([\d.]+)\S*, "
-    r"p99\.9: ([\d.]+)\S*, p99\.99: ([\d.]+)\S*, p99\.999: ([\d.]+)\S*")
+    r"Latency\(mcs\): " + ", ".join(
+        name + ": " + _LATENCY_VALUE
+        for name in ("p50", "p90", "p99", r"p99\.9", r"p99\.99", r"p99\.999")))
+_LATENCY_NAMES = ("p50", "p90", "p99", "p99.9", "p99.99", "p99.999")
 _RAW_LINE = re.compile(r"RAW phase=(\w+) ops=(\d+) elapsed_ns=(\d+)")
 
 
@@ -422,12 +427,15 @@ def _parse_report(text):
         result["ops_per_second"] = float(ops.group(1)) * scale
     latency = _REPORT_LATENCY.search(text)
     if latency:
-        result["latency_micros"] = {"p50": float(latency.group(1)),
-                                    "p90": float(latency.group(2)),
-                                    "p99": float(latency.group(3)),
-                                    "p99.9": float(latency.group(4)),
-                                    "p99.99": float(latency.group(5)),
-                                    "p99.999": float(latency.group(6))}
+        # The bucket's upper bound is the conservative value; both bounds stay
+        # in the evidence.
+        groups = latency.groups()
+        bounds = {name: (float(groups[2 * i]),
+                         float(groups[2 * i + 1] if groups[2 * i + 1] is not None
+                               else groups[2 * i]))
+                  for i, name in enumerate(_LATENCY_NAMES)}
+        result["latency_micros"] = {name: hi for name, (_, hi) in bounds.items()}
+        result["latency_micros_bucket"] = {name: [lo, hi] for name, (lo, hi) in bounds.items()}
     return result
 
 
@@ -568,7 +576,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     (directory / "phase-rate.jsonl").write_text(
         "".join(json.dumps(point) + "\n" for point in series))
     if not clean:
-        raise api.InfrastructureError(
+        # A client that failed is a measurement failure of this case; the
+        # window continues once cleanup is confirmed.
+        raise RuntimeError(
             "paper client did not exit cleanly (status " + str(status) + "): "
             + output[-2048:])
     return result
@@ -829,8 +839,11 @@ def run_digest_case(controller, job, paper, binary, directory, api):
     # Native: a private directory on the coordinator host, no fleet.
     native_dir = directory / "native-database"
     native_digest = directory / "native-digest"
-    native = run_phase(controller, job, paper,
-                       _client_argv(binary, paper, "fill", db_path=native_dir,
+    # The job's paper block names the distributed backend; the native leg runs
+    # the same dataset through the single-host engine.
+    native_paper = dict(paper, client_backend="thdb")
+    native = run_phase(controller, job, native_paper,
+                       _client_argv(binary, native_paper, "fill", db_path=native_dir,
                                     digest_dir=str(native_digest)),
                        directory / "native" / "client.log", api,
                        deadline=_phase_deadline(controller, _fill_estimate(paper)),
