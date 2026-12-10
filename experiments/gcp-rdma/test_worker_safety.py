@@ -269,6 +269,43 @@ class WorkerQueueTests(unittest.TestCase):
         self.assertEqual(len(submitted), 2)
         self.assertEqual(len(set(submitted)), 2)
 
+    def test_transient_listing_failure_does_not_end_the_worker(self):
+        # A metadata-token or GCS timeout on a saturated host fails one poll;
+        # the worker must list again, not exit (a restart kills the campaign
+        # and the redelivered request fails on its started marker).
+        submissions = []
+        class Pool:
+            def __init__(self, max_workers):
+                pass
+            def shutdown(self, **kwargs):
+                pass
+            def submit(self, fn, *args):
+                submissions.append(args[3])
+                return mock.Mock(done=mock.Mock(return_value=False), result=mock.Mock())
+        clock = [0]
+        store = mock.Mock()
+        store.list.side_effect = [worker.gcp_api.ApiError(None, 'timed out'),
+                                  [{'name': 'runs/run/mailbox/42/requests/op.json', 'generation': '1'}],
+                                  [], [], [], [], [], [], [], []]
+        api = mock.Mock()
+        api.objects.return_value = store
+        config = {'run_id': 'run', 'source_sha256': 'a' * 64, 'package_root': '/package',
+                  'project_id': 'project', 'bucket': 'bucket', 'deadline_utc': 'deadline',
+                  'spec': workflow_input.specification('kv', 'native', 'standard')}
+        with mock.patch.object(worker, 'Path', FakePath), \
+             mock.patch.object(worker, 'WorkerState', MemoryState), \
+             mock.patch.object(worker, 'identify', return_value={'id': '42', 'name': 'vm'}), \
+             mock.patch.object(worker, 'prepare_storage', return_value=FORMATTED_STORAGE), \
+             mock.patch.object(worker.gcp_runtime, 'validate_runtime'), \
+             mock.patch.object(worker.gcp_runtime, 'verify_fleet'), \
+             mock.patch.object(worker.gcp_runtime, '_deadline', return_value=3), \
+             mock.patch.object(worker.cloud_package, 'verify_directory', return_value={'source_sha256': 'a' * 64, 'manifest_sha256': 'b' * 64}), \
+             mock.patch.object(worker.concurrent.futures, 'ThreadPoolExecutor', Pool), \
+             mock.patch.object(worker.time, 'time', side_effect=lambda: clock[0]), \
+             mock.patch.object(worker.time, 'sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            worker.serve(config, api=api)
+        self.assertEqual(submissions, ['runs/run/mailbox/42/requests/op.json'])
+
     def test_unique_requests_are_bounded_without_replaying_completed(self):
         submitted = self.exercise(active_limit=2, request_limit=3, done=True, items=10, expect_error=True)
         self.assertEqual(len(submitted), 3)
