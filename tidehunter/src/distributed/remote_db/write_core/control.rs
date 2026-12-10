@@ -534,7 +534,7 @@ impl WriteCore {
         // fail-stop Drop, so the pool is not shut down underneath it.
         if !drain_failed
             && let Some(pool) = &self.live_pool
-            && let Err(error) = pool.shutdown(Instant::now() + self.config.timeout)
+            && let Err(error) = pool.shutdown_each(self.config.timeout)
         {
             combine_error(&mut result, LocalDbError::component(error));
         }
