@@ -28,6 +28,7 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 /// Disjoint mutable references into the publication state. The actor builds one
 /// per update; nothing outside the actor thread ever holds it, so no lock
@@ -328,6 +329,11 @@ pub(in crate::distributed::remote_db) struct TestHooks {
 /// foreground guards are dropped.
 pub(in crate::distributed::remote_db) struct WriteCore {
     pub config: RemoteDatabaseConfig,
+    /// The caller's outcome, readable and retry deadline, fixed at open from
+    /// [`RemoteDatabaseConfig::effective_outcome_timeout`]: a caller must not
+    /// declare a write unknown while the live transport still owns it. No call
+    /// recomputes it.
+    pub outcome_timeout: Duration,
     pub shape: KeyShape,
     pub path: PathBuf,
     pub epoch: u64,
@@ -456,8 +462,11 @@ impl WriteCore {
         // The retry window's probe index: parallel publication probes the
         // window moved into the publisher, default mode the one in the state.
         let receipts = publisher.receipt_probe();
+        // Fixed once: every caller deadline below reads this field.
+        let outcome_timeout = open.config.effective_outcome_timeout();
         let core = Arc::new(Self {
             config: open.config,
+            outcome_timeout,
             shape: open.shape,
             path: open.path,
             epoch: open.epoch,

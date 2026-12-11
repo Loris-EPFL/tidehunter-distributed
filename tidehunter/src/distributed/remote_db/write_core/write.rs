@@ -130,12 +130,14 @@ impl WriteCore {
         // The outcome deadline starts when the frame is submitted (the READY
         // handoff inside enqueue_window), not at call start: admission time
         // cannot eat the outcome budget. A re-application re-enqueues and
-        // re-bases it.
+        // re-bases it. It is the effective outcome timeout, which covers one
+        // live frame timeout: until that deadline the transport still owns the
+        // I/O, so the caller must not call the outcome unknown.
         let mut deadline;
         let result = loop {
             let queued =
                 self.enqueue_window(&inputs, true, sample, WindowKind::Point, staged.is_some())?;
-            deadline = Instant::now() + self.config.timeout;
+            deadline = Instant::now() + self.outcome_timeout;
             #[cfg(test)]
             if std::mem::take(&mut self.test_hooks.lock().expire_next_write_deadline) {
                 // Already expired: the resolution wait below fails at its first
@@ -223,7 +225,7 @@ impl WriteCore {
             .versions
             .first()
             .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Instant::now() + self.outcome_timeout;
         let result = if queued.owned.contains(&version.sequence) && version.epoch == self.epoch {
             self.sequencer.wait(version, deadline)
         } else {
@@ -269,7 +271,7 @@ impl WriteCore {
         }
         let version = self
             .sequencer
-            .wait(version, Instant::now() + self.config.timeout)?;
+            .wait(version, Instant::now() + self.outcome_timeout)?;
         // The slot is owned until `queued` drops, so its durable receipt is
         // still the one this batch published under.
         let address = self
@@ -1158,7 +1160,7 @@ impl WriteCore {
         let expected = match (&plan.retry, &plan.in_flight) {
             (Some(receipt), _) => Some(receipt.digest),
             (None, Some(entry)) => {
-                match self.in_flight_digest(*entry, Instant::now() + self.config.timeout)? {
+                match self.in_flight_digest(*entry, Instant::now() + self.outcome_timeout)? {
                     Some(digest) => Some(digest),
                     None => {
                         plan.in_flight = None;
