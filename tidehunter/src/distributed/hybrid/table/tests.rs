@@ -4,13 +4,14 @@
 //! exists (the leased fixture tests); the native value cache is covered by
 //! [`value_cache`].
 
-use super::{HybridTable, PublishedMutation, RelocationApply};
+use super::{HybridTable, PublishedMutation, RelocationApply, ResolvedValue};
 use crate::db::WalEntry;
 use crate::distributed::codec::RecordKind;
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::remote_db::VisibilityMode;
 use crate::distributed::types::{
     BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor,
 };
@@ -620,6 +621,7 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         cuts.clone(),
         Metrics::new(),
         &[0, 1],
+        VisibilityMode::Native,
     )
     .expect("open table");
     // A first open has stored nothing, so any configuration is acceptable.
@@ -638,6 +640,7 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         CutSources::new(2, DurabilityTier::Native),
         Metrics::new(),
         &[0, 1],
+        VisibilityMode::Native,
     )
     .expect("reopen table");
     assert_eq!(reopened.opened_fronts().len(), 2);
@@ -660,6 +663,7 @@ fn the_stream_fronts_follow_the_partitions_the_table_was_opened_with() {
         CutSources::new(1, DurabilityTier::Native),
         Metrics::new(),
         &[7, 3],
+        VisibilityMode::Native,
     )
     .expect("open table");
     let fronts = table.stream_fronts();
@@ -1342,4 +1346,194 @@ fn a_promoted_cell_is_not_pruned_by_the_drop() {
             "cut {cut:?}: a promoted cell's entry is not pruned by the drop",
         );
     }
+}
+
+/// Deterministic wait for another thread's progress; the deadline is a
+/// liveness bound, never a latency assertion (TST-9).
+fn wait_for_progress(what: &str, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+fn attached_counters(
+    table: &HybridTable,
+) -> std::sync::Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters> {
+    let counters =
+        std::sync::Arc::new(crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default());
+    table.attach_publication_counters(std::sync::Arc::clone(&counters));
+    counters
+}
+
+fn spawn_paused_put(
+    table: &HybridTable,
+    ks: KeySpace,
+    key: [u8; 4],
+    sequence: u64,
+    offset: u64,
+) -> std::thread::JoinHandle<Result<(), crate::distributed::storage::LocalDbError>> {
+    let table = table.clone();
+    std::thread::spawn(move || {
+        let value = Bytes::copy_from_slice(b"published");
+        table.insert_published(
+            &[PublishedMutation {
+                keyspace: ks,
+                key: &key,
+                kind: RecordKind::Put,
+                position: position(sequence, offset),
+                value: Some(&value),
+            }],
+            64,
+        )
+    })
+}
+
+/// The batch member loop is timed once per native-visibility batch, off the
+/// read fast path; a batch with no reader still records its hold.
+#[test]
+fn a_native_batch_records_its_insert_hold() {
+    let fixture = Fixture::new("hybrid-native-hold");
+    let counters = attached_counters(&fixture.table);
+    fixture.publish(RecordKind::Put, 1, 3, 128);
+    assert_eq!(
+        counters.native_insert_hold_samples(),
+        1,
+        "one native batch insert records exactly one hold sample",
+    );
+    assert_eq!(
+        counters.native_insert_park_samples(),
+        0,
+        "a batch with no reader records no park",
+    );
+}
+
+/// A reader that meets a held insert spins briefly, then parks on the insert
+/// gate; the park and the hold are both recorded, and the answer is the whole
+/// released batch.
+#[test]
+fn a_parked_live_read_records_its_park_and_sees_the_released_batch() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("hybrid-native-park");
+    let counters = attached_counters(&fixture.table);
+    let ks = fixture.ks();
+    let (entered, resume) = fixture.table.pause_after_member(0);
+    let writer = spawn_paused_put(&fixture.table, ks, [1; 4], 3, 128);
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the batch pauses inside its member loop");
+
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        std::thread::spawn(move || {
+            let answer = table.get_value(ks, &[1; 4], table.live_cut());
+            let _ = answer_tx.send(answer);
+        })
+    };
+    wait_for_progress("the live read decides to park on the insert gate", || {
+        counters.native_insert_park_samples() > 0
+    });
+    assert!(
+        matches!(answer_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "a parked live read cannot answer while the batch insert is held",
+    );
+    resume.send(()).expect("the batch insert resumes");
+    writer
+        .join()
+        .expect("the writer joins")
+        .expect("the put publishes");
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the parked read answers after the release")
+        .expect("the lookup succeeds")
+        .expect("the released member is visible");
+    match answer {
+        ResolvedValue::Position(found) => assert_eq!(
+            found.batch,
+            version(3),
+            "the parked read resolves the released batch's member",
+        ),
+        ResolvedValue::Resident { .. } => panic!("the fixture's cache is disabled"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        counters.native_insert_hold_samples(),
+        1,
+        "the released batch records its hold",
+    );
+    assert!(
+        counters.native_insert_hold_ns() > 0,
+        "the held member loop took a measurable time",
+    );
+    assert_eq!(
+        counters.native_insert_park_samples(),
+        1,
+        "the reader recorded exactly one park",
+    );
+}
+
+/// A reader whose spin sees the fence settle resolves without paying a futex
+/// round trip. The budget is raised above the test handshake so the reader is
+/// still spinning when the insert is released.
+#[test]
+fn a_live_read_spins_through_the_batch_tail_before_parking() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("hybrid-native-spin");
+    attached_counters(&fixture.table);
+    fixture
+        .table
+        .set_fence_spin_budget_for_test(Duration::from_secs(30));
+    let ks = fixture.ks();
+    let (entered, resume) = fixture.table.pause_after_member(0);
+    let writer = spawn_paused_put(&fixture.table, ks, [1; 4], 3, 128);
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the batch pauses inside its member loop");
+
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let reader = {
+        let table = fixture.table.clone();
+        std::thread::spawn(move || {
+            let answer = table.get_value(ks, &[1; 4], table.live_cut());
+            let _ = answer_tx.send(answer);
+        })
+    };
+    wait_for_progress("the live read enters the bounded fence spin", || {
+        fixture.table.fence_spin_counts().0 > 0
+    });
+    resume.send(()).expect("the batch insert resumes");
+    writer
+        .join()
+        .expect("the writer joins")
+        .expect("the put publishes");
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the spinning read answers after the release")
+        .expect("the lookup succeeds")
+        .expect("the released member is visible");
+    match answer {
+        ResolvedValue::Position(found) => assert_eq!(
+            found.batch,
+            version(3),
+            "the spin resolves the released batch's member",
+        ),
+        ResolvedValue::Resident { .. } => panic!("the fixture's cache is disabled"),
+    }
+    reader.join().expect("the reader joins");
+    assert_eq!(
+        fixture.table.fence_spin_counts().1,
+        1,
+        "the spin observed the fence settle instead of waiting out its budget",
+    );
+    assert_eq!(
+        fixture.table.fence_spin_counts().2,
+        1,
+        "the bracketed resolve skipped the insert gate instead of parking",
+    );
 }

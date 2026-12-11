@@ -281,10 +281,13 @@ def validate_disconnect_proof(s, proof):
 def cleanup(a):
     if not a.readers_drained:
         raise ValueError('readers-drained attestation required')
-    proof = trusted_json(a.host_disconnected)
+    proof = trusted_json(a.host_disconnected) if a.host_disconnected else None
+    if proof is None and not getattr(a, 'never_connected', False):
+        raise ValueError('target cleanup requires a disconnect proof or a never-connected attestation')
     directory, s = campaign_state(absolute(a.state), 'campaign-target')
     try:
-        validate_disconnect_proof(s, proof)
+        if proof is not None:
+            validate_disconnect_proof(s, proof)
         for e in s['exports']:
             if e['status'] in ('pending', 'cleaned'):
                 continue
@@ -325,7 +328,11 @@ def main():
         c = sub.add_parser(name); c.add_argument('--state', required=True)
         c.add_argument('--readers-drained', action='store_true', required=True)
         if name == 'target-cleanup':
-            c.add_argument('--host-disconnected', required=True)
+            # A missing proof is admitted only with the explicit never-connected
+            # attestation: the controller then knows no controller was ever
+            # created for these exports.
+            c.add_argument('--host-disconnected', required=False, default=None)
+            c.add_argument('--never-connected', action='store_true')
     c = sub.add_parser('status'); c.add_argument('--state', required=True)
     c.add_argument('--kind', choices=('target', 'host'), required=True)
     a = p.parse_args()

@@ -148,7 +148,8 @@ pub(super) fn config(root: &Path) -> NodeConfig {
             max_reference_metadata_bytes: 1024 * 1024,
         },
         wal_member_read_policy: Default::default(),
-        // Shared fixture keeps fallocated, unwritten WAL extents; prewrite tests opt in.
+        // Shared fixture fills WAL extents lazily in the background preparer;
+        // `wal_prewrite` opts into an eager fill inside the owner open.
         wal_prewrite: false,
         max_device_reads_per_status: default_device_reads(),
         live_target: None,
@@ -684,4 +685,115 @@ fn node_wal_prewrite_defaults_on_and_is_always_serialized() {
         restored.wal_prewrite,
         "an absent key is the prewrite default"
     );
+}
+
+/// The retry-safe set is exactly the requests whose owner handler re-derives
+/// the same outcome on a repeated identical request; mutating requests are
+/// never retried.
+#[test]
+fn retry_safe_set_matches_the_idempotent_protocol_requests() {
+    let retry_safe = |request: &Request| request.is_retry_safe();
+    let safe = [
+        (
+            "status",
+            Request::Status {
+                protocol: 1,
+                database: None,
+            },
+        ),
+        (
+            "session_probe",
+            Request::SessionProbe {
+                protocol: 1,
+                database: None,
+            },
+        ),
+        ("fence", Request::Fence { epoch: 1 }),
+        ("seal", Request::Seal { epoch: 1 }),
+        (
+            "open_live_exports",
+            Request::OpenLiveExports { authority_epoch: 1 },
+        ),
+    ];
+    for (name, request) in safe {
+        assert!(retry_safe(&request), "{name} must be retry-safe");
+    }
+    let unsafe_requests = [
+        ("stats", Request::Stats),
+        ("stats_detailed", Request::StatsDetailed),
+        ("partition_stats", Request::PartitionStats),
+        (
+            "connection_profile",
+            Request::ConnectionProfile {
+                enabled: false,
+                reset: false,
+            },
+        ),
+        (
+            "checkpoint_position",
+            Request::CheckpointPosition {
+                authority_epoch: 1,
+                epoch: 1,
+                through: 0,
+            },
+        ),
+        (
+            "retirement_files",
+            Request::RetirementFiles {
+                authority_epoch: 1,
+                epoch: 1,
+                after: None,
+                limit: 1,
+            },
+        ),
+        (
+            "renew_coordinator_lease",
+            Request::RenewCoordinatorLease {
+                authority_epoch: 1,
+                holder: [0; 16],
+                duration_ms: 1,
+            },
+        ),
+        (
+            "durable_progress",
+            Request::DurableProgress {
+                authority_epoch: 1,
+                epoch: 1,
+                after: 0,
+                max_wait_ms: 0,
+                sync: false,
+            },
+        ),
+        (
+            "release_live_epoch_pin",
+            Request::ReleaseLiveEpochPin {
+                epoch: 1,
+                token: [0; 16],
+            },
+        ),
+        ("live_target_stats", Request::LiveTargetStats),
+        ("shutdown_live_target", Request::ShutdownLiveTarget { epoch: 1 }),
+        ("lease_live_extent", Request::LeaseLiveExtent { epoch: 1 }),
+        (
+            "adopt_live_extent",
+            Request::AdoptLiveExtent {
+                epoch: 1,
+                token: [0; 16],
+                through: 0,
+                close: false,
+                lease_next: false,
+                witness: None,
+            },
+        ),
+        (
+            "prelease_live_extent",
+            Request::PreleaseLiveExtent {
+                epoch: 1,
+                after: [0; 16],
+            },
+        ),
+    ];
+    for (name, request) in unsafe_requests {
+        assert!(!retry_safe(&request), "{name} must not be retry-safe");
+    }
 }

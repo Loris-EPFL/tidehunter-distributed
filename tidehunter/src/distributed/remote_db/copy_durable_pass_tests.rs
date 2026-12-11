@@ -203,6 +203,37 @@ pub(super) fn fill(db: &Arc<Db>) -> KeySpace {
     ks
 }
 
+/// Waits on the owner's observable progress until every byte it appended is
+/// synced, and returns that appended end. Adoption of a frame written before
+/// `fill` returned can finish after the data set's certification, and a
+/// descheduled test thread can observe the certification before the owner's
+/// syncer runs (`persist_live_root` does not sync the data end). Nudging the
+/// live progress persist and waiting on the frontier turn the premise "the
+/// owner is synced before the pass" into an event, not a moment.
+pub(super) fn await_owner_synced(log: &crate::distributed::storage::PartitionLog) -> u64 {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        log.self_adopt_live_extent()
+            .expect("adopt the owner's written frames before the pass");
+        log.persist_live_progress()
+            .expect("sync the owner before the pass");
+        let frontier = log
+            .frontier()
+            .expect("the fixture attaches the owner's frontier");
+        let appended = frontier.appended();
+        if frontier.synced() >= appended {
+            return appended;
+        }
+        if let Err(error) = frontier.wait_flush(appended, Some(deadline)) {
+            panic!(
+                "the owner synced {} of {} appended bytes before the pass: {error}",
+                frontier.synced(),
+                frontier.appended()
+            );
+        }
+    }
+}
+
 /// One production relocation pass. The report carries the persistence evidence
 /// the assertions read (`deferred`, `copied_survivors`, `stored_target`); the
 /// same fields a pass receipt projects.
@@ -350,7 +381,7 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
     let epoch = core.epoch;
     let log = fixture.nodes[0].log_for_test(epoch);
     let frontier = log.frontier().unwrap();
-    let pre_pass_appended = frontier.appended();
+    let pre_pass_appended = await_owner_synced(&log);
     assert_eq!(
         frontier.synced(),
         pre_pass_appended,
@@ -361,7 +392,9 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
     // first (a no-op when it is current).
     log.persist_live_root()
         .expect("the live root catches up before the pass");
-    let (entered, resume) = log.pause_next_persist();
+    // Park the persist that actually covers the copies: a root-only catch-up
+    // or a lease namespace sync that runs first must not take the pause.
+    let (entered, resume) = log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
     // The pass must reach the parked persist before its own wait ends. The
     // deferral then comes from that parked sync, not from a timeout that ran
@@ -423,12 +456,15 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
 /// synced. An owner fsync failure of the copies is the claim of
 /// `an_owner_sync_failure_of_the_copies_defers_the_pass_without_re_pointing`.
 ///
-/// Every ordering is forced by hooks, not by time: the first progress nudge
-/// parks before it runs; the test arms the single-shot failure and, before it
-/// releases that nudge, parks the next one (the poller's retry), so no later
-/// nudge can cover the copies. The test then requires proof that the failure
-/// fired (`live_progress_failure_consumed` and exactly one more failed poll
-/// counted by the durable cut) before it accepts the deferral. The pass's own
+/// Every ordering is forced by hooks, not by time: the persist that would
+/// sync the copies is parked for the whole sequence, so no background round
+/// can make them durable while the failed poll is the only durability path
+/// under test; the first progress nudge parks before it runs; the test arms
+/// the single-shot failure and, before it releases that nudge, parks the next
+/// one (the poller's retry), so no later nudge can cover the copies. The test
+/// then requires proof that the failure fired
+/// (`live_progress_failure_consumed` and exactly one more failed poll counted
+/// by the durable cut) before it accepts the deferral. The pass's own
 /// deadline only ends the wait; it is 30 s so that it never ends before the
 /// first park is reached.
 ///
@@ -458,7 +494,7 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
     core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let log = fixture.nodes[0].log_for_test(core.epoch);
     let frontier = log.frontier().unwrap();
-    let pre_pass_appended = frontier.appended();
+    let pre_pass_appended = await_owner_synced(&log);
     assert_eq!(
         frontier.synced(),
         pre_pass_appended,
@@ -475,6 +511,15 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
     };
     let progress = crate::distributed::storage::LivePausePoint::ProgressBeforePersist;
     let (entered, resume) = log.pause_live(progress);
+    // Park the persist that would sync the copies: under the current
+    // semantics a raised demand (the relocation scan's deferral, the lag
+    // timer, or the nudge itself) runs a serving round whose Appended persist
+    // covers the copies. The covering pause freezes exactly that persist, so
+    // the copies stay unsynced and the pass's wait can only end in the
+    // deferral the failed poll produces. A shorter persist (a root catch-up
+    // or a lease namespace sync) leaves the pause armed for the covering one.
+    let (_cover_entered, cover_resume) =
+        log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
     let poll_failures_before = core.durable_cut_stats().poll_failures;
     let retry_parked = std::thread::scope(|scope| {
@@ -511,6 +556,11 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
         relocation.join().unwrap();
         retry.1
     });
+    // Release the covering pause: the parked round now syncs the copies, and
+    // the completing pass below waits on a synced owner. A pause that never
+    // fired keeps its resume pending: the first covering persist takes it and
+    // runs through without blocking.
+    cover_resume.send(()).unwrap();
     assert_eq!(
         core.durable_cut_stats().poll_failures,
         poll_failures_before + 1,
@@ -570,14 +620,13 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
 /// database is quiescent, so no owner read lies inside the pass's wait. It
 /// does not claim reads after the failure or a later pass.
 ///
-/// The hold is the persistence lock, not the syncer. Two paths persist the
-/// appended copies: the log syncer, and the poll worker that serves the copy
-/// wait's nudge (`persist_live_progress`). Parking only the syncer leaves the
-/// nudge free to sync the copies while the test runs, so the pass would apply
-/// at once. `AppendedPersistenceLocked` parks the first appended persist of
-/// either path inside `persist_scope_inner`, after it took the persistence
-/// lock and before the injected failure is checked. The other path blocks on
-/// that lock, so nothing syncs the copies until the test releases the hold.
+/// The hold is the persistence lock, not the syncer. One path persists the
+/// appended copies: the log syncer. The copy wait's nudge raises a barrier
+/// demand on the syncer and parks (`request_live_barrier`); it never syncs on
+/// its worker. `AppendedPersistenceLocked` parks the first appended persist
+/// inside `persist_scope_inner`, after it took the persistence lock and before
+/// the injected failure is checked, so nothing syncs the copies until the test
+/// releases the hold.
 /// Only the index is read at the hold. The pass's own wait bound (30 s) only
 /// ends the wait; the release follows the hold in microseconds and the pass
 /// ends at that bound, so the failure is consumed before the pass returns.
@@ -604,7 +653,7 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
     core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let log = fixture.nodes[0].log_for_test(core.epoch);
     let frontier = log.frontier().unwrap();
-    let pre_pass_appended = frontier.appended();
+    let pre_pass_appended = await_owner_synced(&log);
     assert_eq!(
         frontier.synced(),
         pre_pass_appended,
@@ -686,14 +735,147 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
         before,
         "no re-point and no drop over a failed owner persist"
     );
+    // The failed appended persist poisons the owner's writer and fails its
+    // frontier. The pass's copy wait reports an owner poll failure as a
+    // bounded deferral by design (the sibling progress test owns that class),
+    // so the pass alone never reports it; the poison surfaces on the next
+    // pass's write to that owner, which must fail-stop. Retry the pass until
+    // the coordinator records it: observed progress, bounded by WAIT, not a
+    // latency premise. (Before the read-lane pin release stopped taking the
+    // owner-wide flush barrier, that release happened to observe the poison
+    // first; a bookkeeping request must not be the mechanism.)
+    let deadline = Instant::now() + WAIT;
+    while core.ensure_healthy().is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the owner's writer poison never reached the coordinator"
+        );
+        db.remote_for_test()
+            .background_relocation_pass(&AtomicBool::new(false));
+    }
     assert!(
         core.ensure_healthy().is_err(),
         "a failed persist of the copies is fail-stop, never a silent skip"
+    );
+    // The pass must not have ended as the retryable deferral. Its first
+    // failure is one of the owner-terminal classes: the cut's failed class
+    // (the pass was in its copy wait) or the owner's Poisoned verdict (the
+    // copy write saw it first). Which thread records first is a race; both
+    // are fail-stop.
+    assert_eq!(
+        db.remote_for_test().relocation_copy_deferrals(),
+        0,
+        "a failed owner persist is fail-stop, never a counted deferral"
+    );
+    let failure = core
+        .first_failure
+        .get()
+        .expect("the pass records its first failure");
+    assert!(
+        failure.contains("durable cut failed") || failure.contains("Poisoned"),
+        "the pass ended on an owner-terminal class, not on the copy wait's bound: {failure}"
+    );
+    assert_eq!(
+        offsets(&db, ks),
+        before,
+        "no re-point and no drop after the fail-stop was recorded"
     );
     // The injected failure is fail-stop: the owner poisons its writer and the
     // coordinator records the uncertain version, so no read is claimed here.
     // The sibling test at the parked-sync path owns the healthy-deferral and
     // next-pass claims; the crash test owns loss after a deferred pass.
+}
+
+/// A database that fail-stopped on an owner persist failure must shut down
+/// without waiting for the owner request deadline. The owner's control owner
+/// stops its workers when a persistence fails; before this test, its sessions
+/// kept retrying the read lane's pin-release (kind 26) until the 60 s owner
+/// deadline, so every clean run of the sibling test spent 61 s in `Drop`.
+/// The release now gets the terminal owner-failed answer, and the shutdown
+/// bound below is a hang guard, not a latency premise.
+#[test]
+fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
+    let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    let db = open(&fixture);
+    let ks = fill(&db);
+    // Open a live read grant (and so an owner pin) before the failure: the
+    // shutdown path releases this pin, which is the request the defect held.
+    // Read the same data and padding keys as the sibling test; a subset could
+    // be served from the coordinator's cache without a remote grant.
+    for sequence in (0..SURVIVORS).chain(PAD_BASE..PAD_BASE + PADDING) {
+        db.get(ks, &key(sequence))
+            .expect("read")
+            .unwrap_or_else(|| panic!("key {sequence} unreadable before the pass"));
+    }
+    let core = db.remote_for_test().write_core();
+    core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
+    let log = fixture.nodes[0].log_for_test(core.epoch);
+    let frontier = log.frontier().unwrap();
+    let pre_pass_appended = await_owner_synced(&log);
+    log.persist_live_root()
+        .expect("the live root catches up before the pass");
+    let (entered, resume) =
+        log.pause_live(crate::distributed::storage::LivePausePoint::AppendedPersistenceLocked);
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let relocation = scope.spawn(|| db.remote_for_test().background_relocation_pass(&cancel));
+        entered
+            .recv_timeout(WAIT)
+            .expect("an appended persist of the copies parked under the persistence lock");
+        assert!(
+            frontier.appended() > pre_pass_appended,
+            "premise: the copies advanced the appended end"
+        );
+        log.fail_next_appended_persist();
+        resume.send(()).unwrap();
+        relocation.join().unwrap();
+    });
+    assert!(
+        log.appended_persist_failure_consumed(),
+        "premise: the injected owner persist failure fired"
+    );
+    assert!(
+        core.ensure_healthy().is_err(),
+        "premise: the failed persist fail-stopped the database"
+    );
+    let node = &fixture.nodes[0];
+    let pins = node.live_pins_for_test();
+    assert!(
+        pins > 0,
+        "premise: the read lane holds an owner pin that shutdown must release"
+    );
+    // The fail-stopped coordinator worker refuses control commands before
+    // they reach the owner (`write_core/worker.rs`: it breaks on `failure`
+    // before dequeuing `Command::Control`), so it cannot drive the owner's
+    // queue. Drive the owner's queue directly with a barrier control: it takes
+    // the owner-wide flush barrier, which fails on the failed frontier and
+    // stops the queue. That is the state the pre-patch release retried for the
+    // whole owner deadline. (`Status` takes no owner-wide flush.)
+    let refused = core.control_owner(0, |client| client.status());
+    assert!(
+        refused.is_err(),
+        "premise: the fail-stopped coordinator worker refuses its queued control"
+    );
+    assert!(
+        node.barrier_control_for_test(u64::MAX).is_err(),
+        "premise: the failed frontier fails the owner's flush barrier"
+    );
+    assert!(
+        node.owner_control_stopped_for_test(),
+        "premise: the failed flush barrier stopped the owner's control queue"
+    );
+    let answered_before = node.owner_failed_answers_for_test();
+    let started = Instant::now();
+    drop(db);
+    let elapsed = started.elapsed();
+    assert!(
+        node.owner_failed_answers_for_test() > answered_before,
+        "the pin release did not get the owner-failed answer from the stopped queue"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "shutdown after the owner failure waited for the owner request deadline: {elapsed:?}"
+    );
 }
 
 /// Copies a directory tree: the owner's files frozen at one instant.
@@ -863,7 +1045,9 @@ fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
     // Catch it up first (a no-op when it is current).
     log.persist_live_root()
         .expect("the live root catches up before the pass");
-    let (entered, resume) = log.pause_next_persist();
+    // Park the persist that actually covers the copies: a root-only catch-up
+    // or a lease namespace sync that runs first must not take the pause.
+    let (entered, resume) = log.pause_persist_covering(synced.saturating_add(1));
     drop(log);
     let cancel = AtomicBool::new(false);
     let targeted_syncs_before = core.durable_cut_stats().targeted_syncs;
@@ -1012,7 +1196,7 @@ fn a_pass_accepts_a_stable_cut_at_the_published_floor_and_refuses_one_above_it()
     let remote = db.remote_for_test();
     let core = remote.write_core();
     core.flush_durable().expect("certify the write");
-    let published_next = core.publisher.lock().published_next;
+    let published_next = core.published_next();
     let q = core.table.last_processed();
     assert_eq!(
         (q.epoch, q.sequence),

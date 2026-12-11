@@ -16,7 +16,7 @@ import gcp_image
 
 
 def make_receipt(spec, *, qualification_profile='full'):
-    if qualification_profile not in ('full', 'focused'):
+    if qualification_profile not in ('full', 'focused', 'rehearsal'):
         raise ValueError('unknown qualification profile')
     if not isinstance(spec, dict) or set(spec) != {'image', 'runtime_sha256', 'service_account', 'evidence'}:
         raise ValueError('spec requires image, runtime_sha256, service_account and evidence')
@@ -50,7 +50,39 @@ def make_receipt(spec, *, qualification_profile='full'):
                'runtime_sha256': spec['runtime_sha256'], 'evidence': refs}
     if qualification_profile == 'focused':
         receipt.update(qualification_profile='focused', qualification_proofs=list(gcp_image.FOCUSED_PROOFS))
+    elif qualification_profile == 'rehearsal':
+        receipt.update(qualification_profile='rehearsal',
+                       rehearsal_gaps=records[0]['rehearsal']['gaps'])
     return receipt
+
+
+def make_solo_rehearsal_receipt(*, image, runtime_sha256, reason, nvmet_srcversion,
+                                run_id):
+    """Declare a one-host native-twin rehearsal image qualification.
+
+    The native twin selects no RDMA backend, so its image never runs the
+    two-guest pair probes a physical receipt binds. The document pins the exact
+    image, the sealed runtime manifest, the rehearsal gap map and the run that
+    minted it; it carries no evidence and is never admissible as a cloud
+    receipt. ``gcp_image.admit_image`` refuses it outside the local control
+    plane and never returns guest records for it.
+    """
+    if (not isinstance(image, dict) or set(image) != {'path', 'id'}
+            or not isinstance(image['id'], str) or not image['id'].isdigit()
+            or not isinstance(image['path'], str) or not gcp_image._IMAGE.fullmatch(image['path'])):
+        raise ValueError('captured custom image path and numeric ID required')
+    gcp_image._digest(runtime_sha256, 'runtime manifest')
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 1024:
+        raise ValueError('a bounded rehearsal reason is required')
+    if not isinstance(run_id, str) or not re.fullmatch(r'bench-[0-9a-f]{16}', run_id):
+        raise ValueError('the minting run ID is required')
+    return {'schema_version': 1, 'qualification_profile': gcp_image.SOLO_REHEARSAL_PROFILE,
+            'admissible_as_cloud_receipt': False, 'cloud_receipt': False,
+            'admission': 'not_attempted', 'reason': reason,
+            'minted_for_run': run_id, 'image': dict(image),
+            'recipes': gcp_image.recipe_hashes(), 'runtime_sha256': runtime_sha256,
+            'evidence': [],
+            'rehearsal_gaps': gcp_image.rehearsal_annotation(nvmet_srcversion)['gaps']}
 
 
 def apply_config(config_path, receipt, *, bucket, object_name, generation, sha256):

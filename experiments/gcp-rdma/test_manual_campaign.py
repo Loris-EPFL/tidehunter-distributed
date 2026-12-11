@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import shutil
 import ssl
 import subprocess
@@ -17,7 +18,7 @@ import threading
 import time
 import urllib.error
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import gcp_campaign
 import gcp_image_receipt
@@ -39,6 +40,12 @@ QUOTAS = [
     {'metric': 'LOCAL_SSD_TOTAL_GB', 'limit': 9.223372036854776e+18, 'usage': 0.0},
     {'metric': 'INSTANCES', 'limit': 24000.0, 'usage': 3.0},
 ]
+
+# A trace-capable image advertises the prepare recipe that baked it. Tests that
+# exercise later lifecycle phases use this fixture so the trace admission sees
+# the image the reviewed campaigns expect.
+TRACE_IMAGE_DESCRIPTION = (
+    'run=test,disk-id=42,recipe=' + manual.gcp_image.recipe_hashes()['prepare_sha256'])
 
 class Store:
     def __init__(self):
@@ -145,6 +152,18 @@ class ManualCampaignTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'machine type differs'):
             manual._check_config(config, manual.REVIEWED_SPEC, 0)
 
+    def test_perf_spec_refuses_a_machine_that_changed_the_auto_lane_count(self):
+        manual._check_config(CONFIG, manual.perf_spec(), 0)
+        coordinator = manual.workflow_input.cloud_campaign.PERF_COORDINATOR_MACHINE
+        self.assertEqual(coordinator, 'z4m-highmem-16')
+        for config, spec in (
+                ({**CONFIG, 'machine_type': 'z4m-highmem-32'},
+                 {**manual.perf_spec(), 'machine_type': 'z4m-highmem-32'}),
+                (CONFIG, {**manual.perf_spec(), 'machine_type': 'z4m-highmem-32'})):
+            with self.subTest(spec_machine=spec['machine_type']), \
+                    self.assertRaisesRegex(ValueError, 'budgeted for z4m-highmem-16'):
+                manual._check_config(config, spec, 0)
+
     def test_reviewed_standard_leased_matrix_digest(self):
         jobs = manual._reviewed_jobs(manual.REVIEWED_SPEC)
         self.assertEqual(len(jobs), 285)
@@ -161,7 +180,7 @@ class ManualCampaignTest(unittest.TestCase):
         self.assertEqual(len(jobs), 130)
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True,
                          separators=(',', ':')).encode()).hexdigest(),
-                         '4f0d1a53831a162cb6267be34eb04a26917003c89b32143d3e98e6818002c149')
+                         '1b13aa0acdd4504f58c8a85cc59e58de15017bfd0b37688024f90ab006ed5a6d')
         self.assertEqual(Counter(job['backend'] for job in jobs), {
             'native': 26, 'tidehunter_nvme_rdma': 26,
             'valkey_tcp': 17, 'valkey_rdma': 35, 'kvrocks': 26})
@@ -179,7 +198,7 @@ class ManualCampaignTest(unittest.TestCase):
         self.assertEqual(len(jobs), 130)
         digest = lambda value: hashlib.sha256(json.dumps(
             value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        self.assertEqual(digest(jobs), '56d002cee5abe96e771abf0630cf0c4c2508c0f383e454b9e5393a3d6e7c0291')
+        self.assertEqual(digest(jobs), '73ae155b1209545d5b4001fdd5bf1c21b6306dda535d035b40d313d502ec1f95')
         sealed = {**spec, 'reservation_hours': 2, 'hard_deadline_seconds': 7200,
                   'machine_type': 'z4m-highmem-16'}
         self.assertEqual(manual._reviewed_jobs(sealed), jobs)
@@ -265,9 +284,9 @@ class ManualCampaignTest(unittest.TestCase):
                     'nvmeof_p16_redrain_ab': '36681e83990a39f3c36e730d805e05f1f58f3ecf5a67bf64b49888e45795e152',
                     'nvmeof_q0': 'ec7b1e585125b53a952b97f8da54b4fb10376c9b54db1f45163c8d442b9a82ec',
                     'nvmeof_f7_highmem32': '25ef27bc334edc0d07a84061427893063e162f16f8f1a986ea99d758ca2c05dd',
-                    'nvmeof_reads_geometry': 'c27b1598f34949d642d3cc518985a2f92f5c388e77e2742da9ce780ce8b41aea',
-                    'nvmeof_reads_geometry_rest': 'b5db99b28d0faf8386e5b885e25c55d50b74f732e9b220ef552bd6c90a761935',
-                    'nvmeof_reads_geometry_rest2': 'c80e079b256fad0c765dc66fec387cdb7bac160c90aa0747ac184347cb5bbed4',
+                    'nvmeof_reads_geometry': '1bd52092a5575a1d90ed20d22fd338266faa5a5520d5c48984e3d8b4ce460e62',
+                    'nvmeof_reads_geometry_rest': 'c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e',
+                    'nvmeof_reads_geometry_rest2': '1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7',
                     'nvmeof_contracts_crossing': 'df39156bd7680bb8702a4270f87ea98a68af9321564e2634f54a7d09170db150',
                     'nvmeof_contracts': 'cb960b1bcddd75fe950d5648b79644b217f3243e1fa6e45b3b427c5964ea699a',
                 }[selection])
@@ -791,6 +810,185 @@ class ManualCampaignTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gcp_image_receipt.make_receipt({'image': {'path': 'projects/mysten-research/global/images/test-image', 'id': '123'},
                     'runtime_sha256': 'a' * 64, 'service_account': CONFIG['service_account'], 'evidence': entries})
+
+
+class CampaignBWindowTest(unittest.TestCase):
+    """The reviewed campaign-B specifications, their matrices and dry runs."""
+
+    def test_campaign_b_specs_build_and_bind_their_matrices(self):
+        campaign = manual.workflow_input.cloud_campaign
+        for which, selection in (('w1', 'campaign_b_w1'), ('w2', 'campaign_b_w2'),
+                                 ('twin', 'campaign_b_twin'), ('w3', 'campaign_b_w3'),
+                                 ('w3-rehearsal', 'campaign_b_w3_rehearsal')):
+            with self.subTest(selection=selection):
+                spec = manual.campaign_b_spec(which)
+                expected_mode = (campaign.NATIVE_TWIN_MODE if selection == 'campaign_b_twin'
+                                 else 'standard-with-live-nvmeof')
+                self.assertEqual(spec['mode'], expected_mode)
+                jobs = campaign.make_focused_matrix(selection)
+                self.assertEqual(len(jobs), spec['job_count'])
+                self.assertEqual(manual._digest(manual._json(jobs)), spec['matrix_sha256'])
+                self.assertEqual(len(manual._reviewed_jobs(spec)), spec['job_count'])
+                if selection == 'campaign_b_twin':
+                    self.assertTrue(all(job.get('caller_dispatch') is True
+                                        and job['client_shards'] == job['concurrency']
+                                        for job in jobs))
+                plan = manual.dry_run(spec)
+                self.assertEqual(plan['cells'], spec['job_count'])
+                self.assertEqual(plan['matrix_sha256'], spec['matrix_sha256'])
+                self.assertLessEqual(plan['campaign']['total_cents'],
+                                     plan['campaign']['limit_cents'])
+
+    def test_mode_change_reaches_nothing_but_package_admission(self):
+        # The spec mode may change the package admission, never the guest-facing
+        # config: for every window the reviewed jobs, the live-mode decision,
+        # the coordinator case count and the dry run are equal between the new
+        # mode and the old focused mode, and the guest controller spec
+        # projection may differ only in the mode field itself. make_run_config
+        # and external_prepare_input take no mode (same job, same options,
+        # same fleet -> same documents); measured 2026-12-09 for stall-64k,
+        # L5 and T1.
+        import gcp_runtime
+        for which, selection in (('w1', 'campaign_b_w1'), ('w2', 'campaign_b_w2'),
+                                 ('twin', 'campaign_b_twin')):
+            with self.subTest(which=which):
+                new = manual.campaign_b_spec(which)
+                old = {**new, 'mode': 'focused'}
+                jobs_new = manual._reviewed_jobs(new)
+                live_new = gcp_runtime.live_mode(new)
+                count_new = manual.expected_case_count(new)
+                dry_new = {k: v for k, v in manual.dry_run(new).items() if k != 'spec_sha256'}
+                saved = dict(manual.REVIEWED_SPECS)
+                try:
+                    manual.REVIEWED_SPECS[selection] = old
+                    self.assertEqual(manual._reviewed_jobs(old), jobs_new)
+                    self.assertEqual(gcp_runtime.live_mode(old), live_new)
+                    self.assertEqual(manual.expected_case_count(old), count_new)
+                    self.assertEqual({k: v for k, v in manual.dry_run(old).items()
+                                      if k != 'spec_sha256'}, dry_new)
+                finally:
+                    manual.REVIEWED_SPECS.clear()
+                    manual.REVIEWED_SPECS.update(saved)
+                guest_new = gcp_runtime._controller_spec(new)
+                guest_old = gcp_runtime._controller_spec(old)
+                self.assertEqual(sorted(k for k in set(guest_new) | set(guest_old)
+                                        if guest_new.get(k) != guest_old.get(k)), ['mode'])
+
+    def test_w2_dry_run_shows_the_larger_than_memory_dataset(self):
+        plan = manual.dry_run(manual.campaign_b_spec('w2'))
+        self.assertEqual(set(plan['executed_keys'].values()), {5_242_880})
+        self.assertTrue(plan['case_limits'])
+        self.assertTrue(all(row['max_bytes'] >= 5_242_880 * 65_536
+                            for row in plan['case_limits'].values()))
+        self.assertTrue(all(row['max_keys'] >= 5_242_880
+                            for row in plan['case_limits'].values()))
+
+    def test_campaign_b_deadline_bound_is_selection_specific(self):
+        w2 = manual.campaign_b_spec('w2')
+        self.assertEqual(w2['case_deadline_seconds'], 3600)
+        self.assertEqual(len(manual._reviewed_jobs(w2)), 6)
+        redrain = copy.deepcopy(manual.REVIEWED_SPECS[manual.REDRAIN_AB_SELECTION])
+        redrain['case_deadline_seconds'] = 3600
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(redrain)
+        w1 = manual.campaign_b_spec('w1')
+        w1['case_deadline_seconds'] = 3600
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(w1)
+
+    def test_campaign_b_rehearsal_spec(self):
+        campaign = manual.workflow_input.cloud_campaign
+        spec = manual.REHEARSAL_SPECS['b-twin-rehearsal']
+        self.assertEqual(spec['selection'], campaign.CAMPAIGN_B_REHEARSAL_SELECTION)
+        self.assertFalse(spec['host_setup']['apply'])
+        self.assertTrue(spec['continue_on_case_failure'])
+        self.assertEqual(spec['max_failed_cases'], 3)
+        self.assertEqual(spec['job_count'], 5)
+        self.assertEqual(spec['case_deadline_seconds'], 600)
+        self.assertEqual(len(campaign.make_matrix(spec)), 5)
+        jobs = campaign.make_focused_matrix(spec['selection'])
+        self.assertEqual(len(jobs), 5)
+        self.assertTrue(jobs[0]['case_id'].startswith('CBTR-T1-'))
+        self.assertTrue(jobs[1]['case_id'].startswith('CBTR-T0-fail'))
+        self.assertEqual(jobs[1]['keys'], campaign.CAMPAIGN_B_REHEARSAL_KEYS)
+        self.assertEqual(jobs[1]['measurement_seconds'], 5)
+        self.assertEqual(jobs[1]['case_limits']['deadline_seconds'], 1)
+        self.assertEqual(jobs[0]['case_limits']['deadline_seconds'], 3600)
+        self.assertEqual(manual._digest(manual._json(jobs)), spec['matrix_sha256'])
+        self.assertEqual(len(manual._reviewed_jobs(spec)), 5)
+
+    def test_rehearsal_spec_requires_the_rehearsal_flag(self):
+        with self.assertRaisesRegex(ValueError,
+                'rehearsal specification requires the rehearsal flag'):
+            asyncio.run(manual.run(CONFIG, package_dir='package', revision='b' * 40,
+                                   spec=manual.REHEARSAL_SPECS['b-twin-rehearsal'], wheels=[],
+                                   base_image='projects/mysten-research/global/images/img',
+                                   base_image_id='42', rdma_device='irdma0',
+                                   output='out', execute=None, surcharge_cents=297))
+
+    def test_w3_frozen_source_binds_the_reviewed_five_owner_matrix(self):
+        import campaign_b_w3_source
+        self.assertEqual(campaign_b_w3_source.CAMPAIGN_B_W3_SOURCE_MATRIX_SHA256,
+                         manual.TWO_TIER_MATRIX_SHA256)
+
+    def test_campaign_b_w3_window_binds_and_quotes(self):
+        spec = manual.campaign_b_spec('w3')
+        jobs = manual._reviewed_jobs(spec)
+        self.assertEqual(len(jobs), 103)
+        self.assertTrue(all(job['case_id'].startswith('CB3-') for job in jobs))
+        plan = manual.dry_run(spec)
+        self.assertEqual(plan['cells'], 103)
+        self.assertEqual(plan['matrix_sha256'], spec['matrix_sha256'])
+        self.assertEqual(plan['modeled_minutes'], 117.1)
+        self.assertEqual(plan['reservation_seconds'], 14400)
+        # The run-upper-bound reasoning covers the compute base (the W2
+        # pattern): 7890 cents fits the reviewed 9000-cent run bound.
+        self.assertLessEqual(plan['compute_cents'], 9000)
+        # The reviewed sizing rule: at least 1.3x the modeled cell time plus
+        # 30 minutes.
+        self.assertGreaterEqual(plan['reservation_seconds'] / 60,
+                                1.3 * (plan['modeled_minutes']
+                                       - manual.CAMPAIGN_B_FLEET_MINUTES) + 30)
+
+    def test_campaign_b_w3_rehearsal_window_runs_every_cell(self):
+        spec = manual.campaign_b_spec('w3-rehearsal')
+        jobs = manual._reviewed_jobs(spec)
+        self.assertEqual(len(jobs), 33)
+        self.assertEqual(spec['max_failed_cases'], 33)
+        # The failure bound must equal the cell count so one launch shows
+        # every failure; the matrix size derives both.
+        self.assertEqual(spec['max_failed_cases'], spec['job_count'])
+        self.assertTrue(spec['continue_on_case_failure'])
+        self.assertTrue(spec['host_setup']['apply'])
+        self.assertIsNone(spec['host_setup']['owner_page_cache_bytes'])
+        self.assertEqual(manual.expected_case_count(spec), 33)
+        # The rehearsal is a cloud spec: it must never enter REHEARSAL_SPECS,
+        # whose entries run() refuses without the local rehearsal flag.
+        self.assertIsNone(manual._rehearsal_spec(spec))
+        plan = manual.dry_run(spec)
+        self.assertEqual(plan['cells'], 33)
+        self.assertEqual(plan['reservation_seconds'], 7200)
+        self.assertLessEqual(plan['modeled_minutes'], 90)
+        self.assertLessEqual(plan['modeled_minutes'], plan['reservation_seconds'] / 60)
+        self.assertLessEqual(plan['compute_cents'], 9000)
+
+    def test_campaign_b_surcharge_fits_the_reviewed_fleet_ceiling(self):
+        # The GO's six-host surcharge must fit each window's ceiling slack;
+        # _check_config refuses a quote above ceiling - compute. The reviewed
+        # windows fit the standard 889: W3 leaves 1778 cents (4 h) and the
+        # rehearsal exactly 889 (2 h), so no special quote exists.
+        w3 = manual.campaign_b_spec('w3')
+        manual._check_config(CONFIG, w3, 889)
+        _, compute, ceiling = manual.reservation_quote(w3, 'z4m-highmem-16')
+        self.assertEqual((compute, ceiling), (7890, 9668))
+        rehearsal = manual.campaign_b_spec('w3-rehearsal')
+        manual._check_config(CONFIG, rehearsal, 889)
+        _, compute, ceiling = manual.reservation_quote(rehearsal, 'z4m-highmem-16')
+        self.assertEqual((compute, ceiling), (3945, 4834))
+        self.assertEqual(ceiling - compute, 889)
+        with self.assertRaisesRegex(ValueError,
+                'non-compute quote exceeds the selected fleet ceiling'):
+            manual._check_config(CONFIG, rehearsal, ceiling - compute + 1)
 
 
 class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
@@ -1437,6 +1635,41 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                                                   RuntimeError('original failure'))
             self.assertEqual((Path(tmp) / 'results/case/data').read_bytes(), b'partial')
 
+    async def test_cold_trace_refusal_stops_before_any_vm(self):
+        revision = 'b' * 40
+        image = 'projects/mysten-research/global/images/base-image'
+        receipt = {'source_revision': revision, 'source_sha256': 'a' * 64,
+                   'manifest_sha256': 'c' * 64, 'sha256': 'd' * 64}
+        calls = []
+
+        async def execute(argv):
+            calls.append(tuple(argv))
+            self.fail('cloud operation reached before the trace admission')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / 'package'
+            package.mkdir()
+            (package / 'spec.json').write_text(json.dumps(manual.REVIEWED_SPEC))
+            with patch.object(manual, '_admit_package',
+                              return_value=(receipt, {'tree_sha256': 'f' * 64, 'dirty': True})), \
+                 patch.object(manual, '_qualify_observer', return_value={}), \
+                 patch.object(manual, '_check_snapshot'), \
+                 patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
+                 patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight',
+                              new_callable=AsyncMock,
+                              return_value={'id': '42', 'status': 'READY',
+                                            'selfLink': 'https://example/' + image,
+                                            'description': 'run=old,disk-id=1,recipe='
+                                            + '0' * 64}):
+                with self.assertRaisesRegex(ValueError, 'cold trace'):
+                    await manual.run(CONFIG, package_dir=package, revision=revision,
+                                     spec=manual.REVIEWED_SPEC, wheels=[], base_image=image,
+                                     base_image_id='42', rdma_device='irdma0',
+                                     output=Path(tmp) / 'out', execute=execute,
+                                     surcharge_cents=0)
+            self.assertEqual(calls, [])
+            self.assertFalse((Path(tmp) / 'out/state.json').exists())
+
     async def test_frozen_observer_mismatch_stops_before_preflight_or_allocation(self):
         revision = 'b' * 40
         image = 'projects/mysten-research/global/images/base-image'
@@ -1509,7 +1742,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                  patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
                  patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                  patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
-                              return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://www.googleapis.com/compute/v1/' + image}), \
+                              return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://www.googleapis.com/compute/v1/' + image,
+                                            'description': TRACE_IMAGE_DESCRIPTION}), \
                  patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                  patch.object(manual, '_stage', return_value=({}, 'e' * 64)), \
                  patch('gcp_manual_compute.Compute', CancelCompute), \
@@ -1575,7 +1809,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                  patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
                  patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                  patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
-                              return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image}), \
+                              return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image,
+                                            'description': TRACE_IMAGE_DESCRIPTION}), \
                  patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                  patch.object(manual, '_stage', return_value=({'manifest_sha256': 'c' * 64}, 'e' * 64)), \
                  patch.object(manual, '_admit_boot_images', side_effect=stop_after_creation), \
@@ -1655,7 +1890,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                      patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
                      patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                      patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
-                                  return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image}), \
+                                  return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image,
+                                            'description': TRACE_IMAGE_DESCRIPTION}), \
                      patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                      patch.object(manual, '_stage', return_value=({'manifest_sha256': manifest}, 'f' * 64)), \
                      patch.object(manual, '_fleet_runtime', return_value={'package_root': '/package'}), \
@@ -1786,7 +2022,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                      patch.object(manual.gcp_manual_preflight, 'permission_preflight'), \
                      patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                      patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
-                                  return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image}), \
+                                  return_value={'id': '42', 'status': 'READY', 'selfLink': 'https://example/' + image,
+                                            'description': TRACE_IMAGE_DESCRIPTION}), \
                      patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                      patch.object(manual.qualify, 'fleet_startup_script', return_value='script'), \
                      patch.object(manual, '_suite', new_callable=AsyncMock) as suite:
@@ -1913,6 +2150,17 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                                                 'deadline_utc': runtime['deadline_utc'], 'instance_name': host['name'],
                                                 'instance_id': str(host['id']), 'complete': True}).encode(),
                                     if_generation_match=0)
+                if '/mailbox/' in key and '/requests/block-sizes-' in key:
+                    request = json.loads(data)
+                    operation = request['operation_id']
+                    events.append(('mailbox', operation))
+                    response = {'request_sha256': hashlib.sha256(data).hexdigest(),
+                                'instance_id': request['instance_id'], 'operation_id': operation,
+                                'source_sha256': source, 'exit_code': 0, 'stderr': '',
+                                'stdout': 'device\tnvme0n1\tpcie\t4096\t4096\t4096\t0\t1024\t'
+                                          'Local SSD\tfw\n'}
+                    super().put(key.replace('/requests/', '/responses/'), json.dumps(response).encode(),
+                                if_generation_match=0)
                 if '/mailbox/' in key and '/requests/headroom-' in key:
                     request = json.loads(data)
                     operation = request['operation_id']
@@ -2036,7 +2284,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                  patch.object(manual.gcp_manual_preflight, 'quota_preflight', new_callable=AsyncMock, return_value=QUOTAS), \
                  patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight', new_callable=AsyncMock,
                               return_value={'id': '42', 'status': 'READY',
-                                  'selfLink': 'https://www.googleapis.com/compute/v1/' + base_image}), \
+                                  'selfLink': 'https://www.googleapis.com/compute/v1/' + base_image,
+                                  'description': TRACE_IMAGE_DESCRIPTION}), \
                  patch.object(manual.gcp_budget, 'reserve', return_value={}), \
                  patch('gcp_manual_compute.Compute', SimulatedCompute):
                 result = await asyncio.wait_for(manual.run(CONFIG, package_dir=package_dir, revision=revision,
@@ -2161,7 +2410,8 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(manual.gcp_manual_preflight, 'infrastructure_preflight',
                              new_callable=AsyncMock,
                              return_value={'id': '42', 'status': 'READY',
-                                           'selfLink': 'https://example/' + image}),
+                                           'selfLink': 'https://example/' + image,
+                                           'description': TRACE_IMAGE_DESCRIPTION}),
                 patch.object(manual.gcp_budget, 'reserve', return_value={}),
                 patch.object(manual.gcp_image_receipt, 'make_receipt', return_value={
                     'schema_version': 1, 'image': {'path': image, 'id': '42'},
@@ -2242,7 +2492,7 @@ class ReviewedKvMatrixRegressionTests(unittest.TestCase):
         for spec, count, digest, relies_on_spec_tier in (
                 (manual.REVIEWED_SPEC, 285, 'fecb54b7c9591170ddc490cf8532982b664078e540d28678499a8a9f2797865c', True),
                 # Contract arms name every Tidehunter tier, so it never used the spec default.
-                (manual.REVIEWED_CONTRACT_SPEC, 130, '4f0d1a53831a162cb6267be34eb04a26917003c89b32143d3e98e6818002c149',
+                (manual.REVIEWED_CONTRACT_SPEC, 130, '1b13aa0acdd4504f58c8a85cc59e58de15017bfd0b37688024f90ab006ed5a6d',
                  False)):
             with self.subTest(shapes=spec.get('shapes')):
                 self.assertEqual(spec['durability_tier'], 'synchronous')
@@ -2269,104 +2519,432 @@ class FiveOwnerCampaignTest(unittest.TestCase):
             'nanodollars_per_host_hour': 3287109973,
             'ceiling_numer': 14500, 'ceiling_denom': 11834}}
 
-    def test_reviewed_two_tier_matrix_is_exactly_76_cells(self):
+    def test_probe_series_never_arm_the_per_flight_read_profile(self):
+        """A one-variable probe measures the engine, not the ~56 us traced call."""
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        probes = [job for job in jobs if job.get("series_suffix")]
+        self.assertEqual(len(probes), 46)
+        diagnostics = [job for job in probes if job.get("diagnostic") == "read_profile"]
+        self.assertEqual({job["read_profile"] for job in diagnostics}, {4096})
+        self.assertEqual({job["case_id"].rsplit("-diag-", 1)[1] for job in diagnostics},
+                         {"c1", "c16"})
+        for job in probes:
+            if job.get("diagnostic") is not None:
+                continue
+            self.assertEqual(job.get("read_profile"), "off", job["case_id"])
+        # The historical cells keep their unarmed configuration, so their p99
+        # stays comparable with past campaigns.
+        historical = [job for job in jobs if not job.get("series_suffix")]
+        self.assertTrue(historical)
+        self.assertTrue(all("read_profile" not in job for job in historical))
+        twin = manual._reviewed_jobs(manual.native_twin_spec())
+        self.assertTrue(all(job.get("read_profile") == "off"
+                            for job in twin if job.get("series_suffix")))
+        self.assertTrue(all("read_profile" not in job
+                            for job in twin if not job.get("series_suffix")))
+
+    def test_probe_config_states_the_profile_limit_and_history_does_not(self):
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        probe = next(job for job in jobs if job.get('series_suffix')
+                     and job.get('diagnostic') is None)
+        config = manual.workflow_input.cloud_campaign.make_run_config(
+            probe, Path('/tmp/profile-off'), {'path': '/tmp/profile-off'}, None)
+        self.assertEqual(config["diagnostics"], {"read_profile_limit": 0})
+        historical = next(job for job in jobs if job.get("series_suffix") is None
+                          and job["value_size"] == 8192
+                          and job["profile"] == "read-concurrent" and job["cohort"] == "primary_rf1")
+        config = manual.workflow_input.cloud_campaign.make_run_config(
+            historical, Path('/tmp/profile-default'), {'path': '/tmp/profile-default'}, None)
+        self.assertNotIn("diagnostics", config)
+
+    def test_capacity_ladder_steps_declare_their_operation(self):
+        """A ladder step is explicit data, not a name-parsed case id."""
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        ladder = [job for job in jobs if '-cap-' in job['case_id']]
+        self.assertEqual(len(ladder), 4)
+        for job in ladder:
+            suffix = job['case_id'].split('-cap-')[1]
+            expected = 'read' if suffix.startswith('read-') else 'write'
+            self.assertEqual(job['capacity_step'], {'operation': expected},
+                             job['case_id'])
+            self.assertEqual(job['offered_ops_per_second'] * 10,
+                             job['measurement_operations'], job['case_id'])
+        self.assertEqual({job['capacity_step']['operation'] for job in ladder}, {'read'})
+        # The native twin mirrors every step, including its operation.
+        twin = manual._reviewed_jobs(manual.native_twin_spec())
+        twins = [job for job in twin if '-cap-' in job['case_id']]
+        self.assertEqual(len(twins), 4)
+        self.assertEqual({job['capacity_step']['operation'] for job in twins}, {'read'})
+
+    def test_capacity_step_reaches_the_run_config(self):
+        job = next(job for job in manual._reviewed_jobs(manual.two_tier_spec())
+                   if '-cap-read-' in job['case_id'])
+        config = manual.workflow_input.cloud_campaign.make_run_config(
+            job, Path('/tmp/capacity-step'), {'path': '/tmp/capacity-step'}, None)
+        self.assertEqual(config['workload']['capacity_step'], {'operation': 'read'})
+        self.assertEqual(config['execution']['mode'], 'open_loop')
+        self.assertEqual(config['execution']['offered_ops_per_second'],
+                         job['offered_ops_per_second'])
+
+    def test_floors_are_in_the_shared_builder_and_the_controller(self):
+        """Planner, controller and reviewed matrix carry the same floor cells."""
+        import cloud_controller
+        spec = {key: value for key, value in manual.two_tier_spec().items()
+                if key not in ('suite', 'reservation_hours')}
+        planned = manual.workflow_input.cloud_campaign.make_matrix(spec)
+        reviewed = manual._reviewed_jobs(manual.two_tier_spec())
+        run = cloud_controller.controller_matrix(spec)
+        for jobs in (planned, run):
+            self.assertEqual([job['case_id'] for job in jobs],
+                             [job['case_id'] for job in reviewed])
+            self.assertEqual(manual._digest(manual._json(jobs)),
+                             manual.TWO_TIER_MATRIX_SHA256)
+            self.assertEqual(len([job for job in jobs if 'case_kind' in job]), 7)
+        twin = manual._reviewed_jobs(manual.native_twin_spec())
+        twin_run = cloud_controller.controller_matrix(
+            {key: value for key, value in manual.native_twin_spec().items()
+             if key != 'suite'})
+        self.assertEqual([job['case_id'] for job in twin_run],
+                         [job['case_id'] for job in twin])
+        self.assertEqual(manual._digest(manual._json(twin_run)),
+                         manual.NATIVE_TWIN_LAUNCH_SHA256)
+        self.assertEqual(len([job for job in twin_run if 'case_kind' in job]), 2)
+
+    def test_every_live_cell_admits_its_engine_recovery_bound(self):
+        cloud = manual.workflow_input.cloud_campaign
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        # The builder itself runs the guard; assert it passes on the real matrix.
+        cloud.admit_live_inflight(jobs)
+        admitted = cloud.admitted_group_batch_bytes()
+        batch = [job for job in jobs if 'sui-checkpoint-batch256' in job['case_id']]
+        self.assertEqual(len(batch), 8)
+        for job in batch:
+            self.assertEqual(job['batch_limits']['max_encoded_bytes'], admitted, job['case_id'])
+            self.assertEqual(job['batch_limits']['max_operations'], 65536)
+            # The corrected limits need fewer requests than the engine default,
+            # so the cell carries no redundant override.
+            self.assertNotIn('live_max_inflight_requests', job, job['case_id'])
+            self.assertLessEqual(
+                cloud.required_live_inflight_requests(job['batch_limits']),
+                cloud.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS)
+            self.assertGreaterEqual(
+                cloud.live_inflight_bytes(cloud.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
+                cloud.live_inflight_requirement(job['batch_limits']))
+
+    def test_write_diagnostic_cells_arm_the_stage_profile_without_trace(self):
+        import cloud_controller
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        cells = [job for job in jobs if 'write-diag' in job['case_id']]
+        self.assertEqual(len(cells), 3)
+        self.assertEqual({job['value_size'] for job in cells}, {64, 1024, 65536})
+        for job in cells:
+            self.assertEqual(job['write_profile_limit'], 2048, job['case_id'])
+            self.assertNotIn('diagnostics', job, job['case_id'])
+            self.assertEqual((job['durability_tier'], job['caller_dispatch'],
+                              job['client_shards'], job['concurrency']),
+                             ('native', True, 16, 16))
+            self.assertFalse(cloud_controller.requests_cold_trace(job), job['case_id'])
+        twin = manual._reviewed_jobs(manual.native_twin_spec())
+        self.assertEqual(len([job for job in twin if 'write-diag' in job['case_id']]), 3)
+
+    def test_guard_rejects_a_batch_above_the_prepared_group_cap(self):
+        cloud = manual.workflow_input.cloud_campaign
+        job = {'case_id': 'candidate', 'backend': 'tidehunter_nvme_rdma',
+               'nvmeof_route': 'live',
+               'batch_limits': {'max_operations': 65536, 'max_encoded_bytes': 8 * 1024**2}}
+        with self.assertRaisesRegex(ValueError, 'does not fit the prepared group bound'):
+            cloud.admit_live_inflight([job])
+        admitted = cloud.admitted_group_batch_bytes()
+        self.assertEqual(admitted, 4 * 1024**2 - 32)
+        job['batch_limits']['max_encoded_bytes'] = admitted
+        cloud.admit_live_inflight([job])
+        job['live_max_inflight_requests'] = 1
+        with self.assertRaisesRegex(ValueError, 'recovery/write requirement'):
+            cloud.admit_live_inflight([job])
+        job['live_max_inflight_requests'] = cloud.required_live_inflight_requests(
+            job['batch_limits'])
+        self.assertEqual(cloud.admit_live_inflight([job]), [job])
+
+    def test_reviewed_two_tier_matrix_is_exactly_the_reviewed_cells(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(len(jobs), manual.TWO_TIER_CELLS)
         digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
                                  separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(digest, manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(len({job['case_id'] for job in jobs}), 76)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 110)
         self.assertTrue(all(job['case_id'].startswith('5o-') for job in jobs))
         self.assertEqual(Counter(job['durability_tier'] for job in jobs),
-                         {'synchronous': 30, 'native': 46})
-        self.assertEqual(Counter(job['cache'] for job in jobs), {'off': 60, 'on': 16})
+                         {'synchronous': 32, 'native': 78})
+        self.assertEqual(Counter(job['cache'] for job in jobs if 'case_kind' not in job), {'off': 103})
+        for job in jobs:
+            self.assertEqual(job['coordinator_cache_bytes'], 0)
+            self.assertNotIn('value_cache_size', job)
         self.assertIn('5o-0310-tidehunter_nvme_rdma-1024-point-mixed-primary_rf1-'
                       'synchronous-r0-legacy-presence', [job['case_id'] for job in jobs])
         self.assertEqual(len([job for job in jobs if job['profile'] == 'write-batch32']), 10)
-        self.assertEqual(len([job for job in jobs if job['profile'] == 'cold-os-large']), 2)
+        self.assertEqual(len([job for job in jobs if job['profile'] == 'cold-os-large']), 0)
+        probes = [job for job in jobs if 'live_io_queues' in job]
+        self.assertEqual(len(probes), 4)
+        self.assertEqual([(job['profile'], job['value_size'], job['concurrency'],
+                           job['durability_tier'], job['cohort'], job['live_io_queues'])
+                          for job in probes],
+                         [('read-concurrent', 8192, 16, 'native', 'primary_rf1', 8),
+                          ('read-concurrent', 8192, 16, 'native', 'primary_rf1', 16),
+                          ('read-many32', 8192, 16, 'native', 'primary_rf1', 8),
+                          ('read-many32', 8192, 16, 'native', 'primary_rf1', 16)])
+        for probe in probes:
+            source = next(job for job in jobs if job['repeat'] == 0
+                          and 'live_io_queues' not in job
+                          and (job['profile'], job['value_size'], job['concurrency'],
+                               job['durability_tier'], job['cohort'])
+                          == (probe['profile'], probe['value_size'], probe['concurrency'],
+                              probe['durability_tier'], probe['cohort']))
+            self.assertEqual(probe['case_id'],
+                             source['case_id'] + f"-q{probe['live_io_queues']}")
+            self.assertEqual({key: value for key, value in probe.items()
+                              if key not in ('case_id', 'live_io_queues')},
+                             {key: value for key, value in source.items()
+                              if key not in ('case_id', 'live_io_queues')})
 
-    def test_every_cell_plans_its_reviewed_run_config(self):
-        for job in manual._reviewed_jobs(manual.two_tier_spec()):
-            options = {"path": "/case/database", "evidence": "/case/read-evidence",
-                       "owners": 5, "key_count": 1048576, "max_batches_per_partition": 8,
-                       "coordinator_read_cache_bytes": job["coordinator_cache_bytes"]}
-            config = manual.workflow_input.cloud_campaign.make_run_config(
-                job, "/case", options, "a" * 40)
+    def test_synchronous_pure_read_cells_are_dropped(self):
+        # Every read kind counts, including a get_many-only batch read: no
+        # mutation-free cell may keep a synchronous copy, and each surviving pure
+        # read carries the tier-independent label.
+        kept = [job for job in manual._reviewed_jobs(manual.two_tier_spec())
+                if 'case_kind' not in job]
+        cloud = manual.workflow_input.cloud_campaign
+        spec = {key: value for key, value in manual.TWO_TIER_SPEC.items()
+                if key not in ('suite', 'drop_synchronous_reads')}
+        spec['max_cases'] = 2000
+        undropped = [job for job in cloud.make_matrix(spec) if 'case_kind' not in job]
+        kept_ids = {job['case_id'] for job in kept}
+        dropped = [job for job in undropped if job['case_id'] not in kept_ids]
+        pure_sync = [job for job in undropped if job['durability_tier'] == 'synchronous'
+                     and cloud._pure_read(job)
+                     and job.get('keep_synchronous_tier') is not True]
+        self.assertEqual(len(dropped), 13)
+        self.assertEqual({job['case_id'] for job in dropped},
+                         {job['case_id'] for job in pure_sync})
+        self.assertIn('read-many32', {job['profile'] for job in dropped})
+        # The dispatch series asked for both tiers explicitly, so its two pure
+        # synchronous read copies survive with the tier-independent label.
+        surviving = [job for job in kept if job['durability_tier'] == 'synchronous'
+                     and cloud._pure_read(job)]
+        self.assertEqual({job['series_suffix'] for job in surviving},
+                         {'dispatch-read-1024-c16', 'dispatch-read-65536-c16'})
+        self.assertTrue(all(job.get('keep_synchronous_tier') is True for job in surviving))
+        self.assertTrue(all(job['read_tier_independent']
+                            for job in kept if cloud._pure_read(job)))
+
+    def test_launch_matrix_is_the_source_without_the_cold_cell(self):
+        source = manual.workflow_input.cloud_campaign.make_matrix(
+            {key: value for key, value in manual.TWO_TIER_SOURCE_SPEC.items()
+             if key != 'suite'})
+        cold = [job for job in source if job['cohort'] == 'cold_os_cache']
+        self.assertEqual(len(source), 111)
+        # The cold cell is a pure read, so its synchronous copy is dropped with the
+        # other read copies and only the native-tier cold cell remains.
+        self.assertEqual(len(cold), 1)
+        launch = manual._reviewed_jobs(manual.two_tier_spec())
+        kv = [job for job in launch if 'case_kind' not in job]
+        self.assertEqual(kv, [job for job in source
+                              if job['cohort'] != 'cold_os_cache' and 'case_kind' not in job])
+        floors = [job for job in launch if 'case_kind' in job]
+        self.assertEqual(len(floors), 7)
+        self.assertTrue(all(job['case_id'].startswith('5o-floor-') for job in floors))
+
+    def test_launch_jobs_request_no_cold_trace(self):
+        import cloud_controller
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        self.assertEqual(
+            [job['case_id'] for job in jobs if cloud_controller.requests_cold_trace(job)], [])
+
+    def test_cold_trace_jobs_require_the_matching_image_recipe(self):
+        jobs = manual.workflow_input.cloud_campaign.make_matrix(
+            {key: value for key, value in manual.TWO_TIER_SOURCE_SPEC.items()
+             if key != 'suite'})
+        stale = {'description': 'run=old,disk-id=1,recipe=' + '0' * 64}
+        with self.assertRaisesRegex(ValueError, 'cold trace'):
+            manual.admit_image_trace(jobs, stale)
+        with self.assertRaisesRegex(ValueError, 'cold trace'):
+            manual.admit_image_trace(jobs, {})
+        expected = manual.gcp_image.recipe_hashes()['prepare_sha256']
+        self.assertEqual(
+            manual.admit_image_trace(jobs, {'description': 'run=ok,recipe=' + expected}),
+            expected)
+        # The 90-cell launch matrix requests no cold trace, so any image admits.
+        self.assertIsNone(manual.admit_image_trace(
+            manual._reviewed_jobs(manual.two_tier_spec()), stale))
+
+    def test_headline_repeats_keep_every_r0_cell_byte_identical(self):
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        r0 = [job for job in jobs if job['repeat'] == 0 and 'live_io_queues' not in job]
+        self.assertEqual(len(r0), 100)
+        repeats = [job for job in jobs if job['repeat'] != 0]
+        # The read repeats keep only their tier-independent native copy.
+        self.assertEqual(len(repeats), 6)
+        headline = {(job['profile'], job['value_size'], job['concurrency'],
+                     job['durability_tier']) for job in repeats}
+        self.assertEqual(headline, {('read-concurrent', 8192, 16, 'native'),
+                                    ('write-concurrent', 8192, 16, 'synchronous'),
+                                    ('write-concurrent', 8192, 16, 'native')})
+        self.assertEqual(Counter(job['repeat'] for job in repeats), {1: 3, 2: 3})
+        for job in repeats:
+            base = (job['profile'], job['value_size'], job['concurrency'],
+                    job['durability_tier'], job['cohort'])
+            source = next(other for other in r0 if (other['profile'], other['value_size'],
+                                                    other['concurrency'], other['durability_tier'],
+                                                    other['cohort']) == base)
+            self.assertEqual(job['case_id'], source['case_id'][:-3] + f"-r{job['repeat']}")
+            self.assertEqual({key: value for key, value in job.items()
+                              if key not in ('case_id', 'repeat')},
+                             {key: value for key, value in source.items()
+                              if key not in ('case_id', 'repeat')})
+
+    # Reviewed one-variable probes: the source 8 KiB read and write cells keep
+    # their id and fields, and each suffix names exactly one changed knob.
+    # Every added cell is duration-bound; the operation count is only a safety
+    # ceiling sized above the fastest arm so the window never ends on it.
+    READ_CEILING = 45_000_000
+    WRITE_CEILING = 3_000_000
+    CAPACITY_READ_RATES = (100_000, 200_000, 400_000, 800_000)
+    CAPACITY_WRITE_RATES = ()
+    def test_every_series_cell_matches_its_reviewed_entry(self):
+        """Each appended probe carries exactly the knobs its reviewed list entry names."""
+        jobs = manual._reviewed_jobs(manual.two_tier_spec())
+        series = [job for job in jobs if job.get('series_suffix')]
+        self.assertEqual(len(series), manual.TWO_TIER_SERIES_CELLS)
+        expected = {entry['suffix']: entry for entry in manual.TWO_TIER_CELL_SERIES}
+        self.assertEqual({job['series_suffix'] for job in series}, set(expected))
+        for job in series:
+            entry = expected[job['series_suffix']]
             with self.subTest(case=job['case_id']):
-                self.assertEqual(job['keys'], 131072 if job['profile'] == 'cold-os-large' else 4096)
-                expected = (1 if job['profile'] == 'point-mixed'
-                            else 32 if job['profile'].startswith('offered-') else 16)
-                self.assertEqual(job['concurrency'], expected)
-                self.assertEqual(job['measurement_operations'], self.OPS[job['profile']])
-                self.assertIn(job['value_size'], {64, 256, 1024, 8192, 65536})
-                self.assertEqual(config['execution']['client_shards'], 1)
-                self.assertEqual(config['execution']['queue_capacity'], 128)
-                self.assertEqual(config['execution']['request_timeout_ms'], 10000)
-                self.assertEqual(config['limits']['deadline_seconds'],
-                                 600 if job['profile'] == 'cold-os-large' else 180)
-                self.assertEqual(config['workload'].get('oracle_presence'),
-                                 'legacy' if job['profile'] == 'point-mixed' else None)
-                if job['cache'] == 'on':
-                    self.assertEqual(config['backend']['options']['value_cache_size'], 1000)
-                    self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'],
-                                     1024**3)
-                    self.assertEqual(job['coordinator_read_memory_allowance_bytes'],
-                                     512 * 1024**2 + 1024**3)
+                for key, value in entry['overrides'].items():
+                    self.assertEqual(job[key], value)
+                if 'read_profile' not in entry['overrides']:
+                    self.assertEqual(job['read_profile'], 'off')
+                self.assertEqual(job.get('client_shards', 1) != 1,
+                                 entry['overrides'].get('client_shards', 1) != 1)
+                if 'capacity_step' in entry['overrides']:
+                    self.assertIsNone(job.get('measurement_seconds'))
                 else:
-                    self.assertNotIn('value_cache_size', config['backend']['options'])
-                    self.assertEqual(config['backend']['options']['coordinator_read_cache_bytes'], 0)
-                    self.assertNotIn('coordinator_read_memory_allowance_bytes', job)
+                    self.assertEqual(job.get('measurement_seconds'), 10)
+                self.assertEqual(job['durability_tier'] in ('native', 'synchronous'), True)
+                if 'sui-checkpoint-batch' in job['case_id']:
+                    # Sui checkpoints submit batches: the scalar write flag must be off.
+                    self.assertEqual(job['mix']['put_batch'], 100, job['case_id'])
+                    self.assertEqual(job['mix']['put'], 0, job['case_id'])
+                if 'capacity_step' in entry['overrides']:
+                    self.assertNotIn('caller_dispatch', job, job['case_id'])
+                else:
+                    # The new Sui probes complete calls on the caller, so the
+                    # shard must be single-flight: both keys travel together.
+                    self.assertIs(job.get('caller_dispatch'), True, job['case_id'])
+                    self.assertEqual(job.get('client_shards'), job['concurrency'], job['case_id'])
 
-    def test_reviewed_window_is_four_hours(self):
+    def test_reviewed_window_is_two_and_a_half_hours(self):
+        # 93 cells at the reviewed 0.7 min/cell plus the 45 min fleet overhead and
+        # the 15 min margin need 110.1 + 15 min, inside 150 min.
         spec = manual.two_tier_spec()
-        manual._check_config(CONFIG, spec, 1000)
-        self.assertEqual(manual.reservation_quote(spec, 'z4m-highmem-16'), (14400, 7890, 9668))
-        for hours in (3, 5, 6):
+        manual._check_config(CONFIG, spec, 500)
+        self.assertEqual(manual.reservation_quote(spec, 'z4m-highmem-16'), (9000, 4931, 6042))
+        for hours in (2, 3, 6):
             changed = {**spec, 'reservation_hours': hours}
-            with self.subTest(hours=hours), self.assertRaisesRegex(ValueError, 'four-hour'):
-                manual._check_config(CONFIG, changed, 1000)
+            with self.subTest(hours=hours), \
+                    self.assertRaisesRegex(ValueError, 'two-and-a-half-hour'):
+                manual._check_config(CONFIG, changed, 250)
 
     def test_dry_run_prints_the_reviewed_plan(self):
         plan = manual.dry_run()
-        self.assertEqual(plan['cells'], 76)
-        self.assertEqual(len(plan['ids']), 76)
+        self.assertEqual(plan['cells'], 110)
+        self.assertEqual(len(plan['ids']), 110)
         self.assertEqual(plan['ids'][0],
-                         '5o-0284-tidehunter_nvme_rdma-65536-read-concurrent-primary_rf1-synchronous-r0')
-        self.assertEqual(plan['reservation_hours'], 4)
-        self.assertEqual(plan['reservation_seconds'], 14400)
-        self.assertEqual(plan['compute_cents'], 7890)
-        self.assertEqual(plan['ceiling_cents'], 9668)
+                         '5o-0288-tidehunter_nvme_rdma-1024-offered-50000-primary_rf1-synchronous-r0')
+        self.assertIn('5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-native-r0-sui-cap-read-800000',
+                      plan['ids'])
+        self.assertEqual(plan['reservation_hours'], 2.5)
+        self.assertEqual(plan['reservation_seconds'], 9000)
+        self.assertEqual(plan['compute_cents'], 4931)
+        self.assertEqual(plan['ceiling_cents'], 6042)
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(plan['modeled_minutes'], 212.2)
+        self.assertEqual(plan['modeled_minutes'], 122.0)
+        self.assertEqual(plan['spare_minutes'], 28.0)
+        self.assertEqual(plan['campaign']['line'], '860.00 + 60.42 = 920.42 <= 1190.00')
+        self.assertGreaterEqual(plan['spare_minutes'], manual.TWO_TIER_MARGIN_MINUTES)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(manual.main(['--dry-run']), 0)
         printed = output.getvalue()
-        self.assertIn('"cells": 76', printed)
-        self.assertIn('"reservation_seconds": 14400', printed)
-        self.assertIn('"ceiling_cents": 9668', printed)
+        self.assertIn('"cells": 110', printed)
+        self.assertIn('"reservation_seconds": 9000', printed)
+        self.assertIn('"ceiling_cents": 6042', printed)
 
     def test_campaign_cap_gate_arithmetic(self):
-        admitted = manual.admit_campaign_cap(9666, value=self.budget(371.63))
-        self.assertEqual((admitted['total_cents'], admitted['limit_cents']), (46829, 49500))
-        for spent in (398.35, 403.35):
+        admitted = manual.admit_campaign_cap(6042, value=self.budget(408.76))
+        self.assertEqual((admitted['total_cents'], admitted['limit_cents']), (46918, 50000))
+        for spent in (440.0, 450.0):
             with self.subTest(spent=spent), self.assertRaisesRegex(ValueError, 'campaign cap'):
-                manual.admit_campaign_cap(9666, value=self.budget(spent))
+                manual.admit_campaign_cap(6042, value=self.budget(spent))
         with self.assertRaisesRegex(ValueError, 'watch stop'):
-            manual.admit_campaign_cap(9666, value=self.budget(371.63), watch_stop_usd=400.0)
+            manual.admit_campaign_cap(6042, value=self.budget(408.76), watch_stop_usd=469.0)
 
     def test_run_refuses_before_any_write(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
-        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(398.35)):
+        # 440.00 + 60.42 = 500.42 crosses the mocked 500.00 cap before any write.
+        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(440.0)):
             with self.assertRaisesRegex(ValueError, 'campaign cap'):
                 asyncio.run(manual.run(CONFIG, package_dir=str(root / 'package'), revision='b' * 40,
                                        spec=manual.two_tier_spec(), wheels=[],
                                        base_image='projects/mysten-research/global/images/img',
                                        base_image_id='42', rdma_device='irdma0',
-                                       output=root / 'out', execute=None, surcharge_cents=1000))
+                                       output=root / 'out', execute=None, surcharge_cents=250))
         self.assertEqual(list(root.iterdir()), [])
+
+    def test_run_refuses_a_rehearsal_kwarg_without_the_local_endpoint(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        arguments = dict(package_dir=str(root / 'missing-package'), revision='b' * 40,
+                         spec=manual.two_tier_spec(), wheels=[],
+                         base_image='projects/mysten-research/global/images/img',
+                         base_image_id='42', rdma_device='irdma0',
+                         output=root / 'out', execute=None, surcharge_cents=250,
+                         rehearsal={'nvmet_srcversion': 'ABC'})
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TIDEHUNTER_REHEARSAL_API', None)
+            with self.assertRaisesRegex(ValueError, 'TIDEHUNTER_REHEARSAL_API'):
+                asyncio.run(manual.run(CONFIG, **arguments))
+        self.assertEqual(list(root.iterdir()), [])
+        # The explicit local endpoint is what admits the kwarg; the run then
+        # advances to the package admission and fails on the missing package.
+        with patch.dict(os.environ, {'TIDEHUNTER_REHEARSAL_API': 'http://127.0.0.1:8080'}), \
+                patch.object(manual.gcp_budget, 'load', return_value=self.budget(408.76)):
+            with self.assertRaises(FileNotFoundError):
+                asyncio.run(manual.run(CONFIG, **arguments))
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_wrapper_refuses_the_rehearsal_argument_before_any_write(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        repo = Path(manual.__file__).resolve().parents[2]
+        for where in ('arguments', 'spec'):
+            go = root / ('go-' + where + '.json')
+            arguments = {'config': CONFIG, 'spec': manual.two_tier_spec(),
+                         'output': str(root / ('out-' + where))}
+            if where == 'arguments':
+                arguments['rehearsal'] = {'nvmet_srcversion': 'ABC'}
+            else:
+                arguments['spec'] = {**manual.two_tier_spec(), 'rehearsal': True}
+            go.write_text(json.dumps({'execution_status': 'AUTHORIZED', 'repo': str(repo),
+                                      'watch_stop_usd': 495.0, 'arguments': arguments}))
+            process = subprocess.run(
+                [sys.executable, str(repo / 'experiments/gcp-rdma/run-focused-gcp-campaign.py'),
+                 '--go', str(go)], capture_output=True, text=True, timeout=120)
+            with self.subTest(where=where):
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn('rehearsal', process.stderr)
+                self.assertNotIn('out-' + where, [path.name for path in root.iterdir()])
 
     def test_wrapper_refuses_before_creating_any_directory(self):
         root = Path(tempfile.mkdtemp())
@@ -2384,6 +2962,323 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertNotEqual(process.returncode, 0)
         self.assertIn('campaign cap', process.stderr)
         self.assertEqual(list(root.iterdir()), [go])
+
+
+class NativeTwinCampaignTest(unittest.TestCase):
+    """The native twin of the five-owner matrix, cell for cell.
+
+    The twin pairs with the two-and-a-half-hour five-owner fleet: 60.42 + 16.12 of
+    ceiling against 1190.00 leaves 1113.46 of admissible spend, and the recorded
+    spend is 860.00. These tests pin the reviewed arithmetic at the recorded
+    spend, not a new admission.
+    """
+
+    # The only fields a twin cell may change or add. `durability_tier`,
+    # `nvmeof_route` and `owner_read_resident_first` are owner-transport fields
+    # the native backend has no use for; `native_durability` and
+    # `native_wal_geometry` are the native backend's own fields.
+    BACKEND_ONLY = {'backend', 'native_durability', 'native_wal_geometry',
+                    'durability_tier', 'nvmeof_route', 'owner_read_resident_first',
+                    'owner_wal_geometry', 'live_max_inflight_requests', 'case_id',
+                    'caller_dispatch', 'client_shards'}
+    DROPPED = {'durability_tier', 'nvmeof_route', 'owner_read_resident_first',
+               'owner_wal_geometry', 'live_max_inflight_requests'}
+    ADDED = {'native_wal_geometry', 'caller_dispatch', 'client_shards'}
+
+    @staticmethod
+    def budget(spent):
+        return {'weekly_limit_cents': 319300, 'campaign': {
+            'cap_usd': 500.0, 'spent_usd': spent, 'hosts': 3,
+            'nanodollars_per_host_hour': 3287109973,
+            'ceiling_numer': 14500, 'ceiling_denom': 11834}}
+
+    def test_reviewed_native_matrix_is_the_reviewed_cells(self):
+        jobs = manual._reviewed_jobs(manual.native_twin_spec())
+        self.assertEqual(len(jobs), manual.NATIVE_TWIN_CELLS + 2)
+        digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
+                                 separators=(',', ':')).encode()).hexdigest()
+        self.assertEqual(digest, manual.NATIVE_TWIN_LAUNCH_SHA256)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 98)
+        self.assertEqual({job['backend'] for job in jobs}, {'native'})
+        self.assertEqual({job['native_wal_geometry'] for job in jobs
+                          if 'case_kind' not in job}, {'native_default'})
+        self.assertEqual({job['native_durability'] for job in jobs
+                          if 'case_kind' not in job}, {'page_cache', 'value_wal_group_barrier'})
+        self.assertEqual(Counter(job['native_durability'] for job in jobs
+                                  if 'case_kind' not in job),
+                         {'value_wal_group_barrier': 32, 'page_cache': 64})
+        self.assertTrue(all(job['case_id'].startswith('5n-') for job in jobs))
+        self.assertEqual(jobs[0]['case_id'],
+                         '5n-0288-native-1024-offered-50000-primary_rf1-group_barrier-r0')
+        self.assertEqual(jobs[-1]['case_id'], '5n-floor-fio-ssd-8192')
+        for job in jobs:
+            if 'case_kind' in job:
+                continue
+            self.assertNotIn('durability_tier', job)
+            self.assertNotIn('nvmeof_route', job)
+            self.assertNotIn('owner_read_resident_first', job)
+
+    def test_every_pair_differs_only_in_the_listed_backend_fields(self):
+        # The twin pins the full 72-cell source; the launch matrix drops the two
+        # cold cells, so the pairing is checked against the source it derives from.
+        distributed = manual.workflow_input.cloud_campaign.make_matrix(
+            {key: value for key, value in manual.TWO_TIER_SOURCE_SPEC.items()
+             if key != 'suite'})
+        native = manual._reviewed_jobs(manual.native_twin_spec())
+        probes = [job for job in distributed if 'live_io_queues' in job]
+        initiator_probes = [job for job in distributed
+                            if job.get('live_poll_queues') or job.get('cpu_dma_latency')]
+        armed = [job for job in distributed if job.get('read_profile') not in (None, 'off')]
+        self.assertEqual(len(probes), 4)
+        self.assertEqual(len(initiator_probes), 2)
+        self.assertEqual(len(armed), 2)
+        # The twin mirrors neither the initiator probes nor the trace-on
+        # diagnostics, whose armed profile would distort a one-host comparison.
+        floors = [job for job in distributed if job.get('case_kind') in
+                  manual.workflow_input.cloud_campaign.FLOOR_CASE_KINDS]
+        self.assertEqual(len(distributed),
+                         len(native) + len(probes) + len(initiator_probes) + len(armed)
+                         + len(floors) - len(manual.TWO_TIER_FLOOR_TWIN_CELLS))
+        remaining = [job for job in native if 'case_kind' not in job]
+        for source in distributed:
+            if ('live_io_queues' in source or source.get('live_poll_queues')
+                    or source.get('cpu_dma_latency')
+                    or source.get('read_profile') not in (None, 'off')
+                    or source.get('case_kind') in
+                    manual.workflow_input.cloud_campaign.FLOOR_CASE_KINDS):
+                # Polled queues and the PM QoS arm need the distributed fleet, so
+                # the one-host native twin never mirrors them.
+                continue
+            tier = source['durability_tier']
+            durability = manual.workflow_input.cloud_campaign.NATIVE_TWIN_DURABILITY[tier]
+            match = [job for job in remaining
+                     if (job['profile'], job['value_size'], job['cohort'], job['repeat'],
+                         job['native_durability'], job.get('series_suffix'))
+                     == (source['profile'], source['value_size'], source['cohort'],
+                         source['repeat'], durability, source.get('series_suffix'))]
+            self.assertEqual(len(match), 1, source['case_id'])
+            twin = match[0]
+            remaining.remove(twin)
+            # No field disappears or appears without being named here.
+            # Only live-namespace settings may be dropped; a cell that does not
+            # carry one simply drops nothing.
+            self.assertLessEqual(set(source) - set(twin), self.DROPPED, source['case_id'])
+            # A closed-loop twin adds its caller dispatch keys; an open-loop cell
+            # keeps the source arrival pacing and adds only the WAL geometry.
+            self.assertLessEqual(set(twin) - set(source), self.ADDED, source['case_id'])
+            if source.get('offered_ops_per_second') is None:
+                self.assertEqual(twin['caller_dispatch'], True)
+                self.assertEqual(twin['client_shards'], source['concurrency'])
+            for name in set(source) & set(twin):
+                if name in ('backend', 'native_durability', 'case_id',
+                            'caller_dispatch', 'client_shards'):
+                    continue
+                self.assertEqual(twin[name], source[name], (source['case_id'], name))
+            self.assertEqual(source['backend'], 'tidehunter_nvme_rdma')
+            self.assertEqual(twin['backend'], 'native')
+            self.assertEqual(twin['native_durability'], durability)
+            changed = {name for name in set(source) & set(twin)
+                       if source[name] != twin[name]}
+            self.assertLessEqual(changed, {'backend', 'native_durability', 'case_id',
+                                           'caller_dispatch', 'client_shards'})
+            self.assertTrue({'backend', 'native_durability', 'case_id'} <= changed)
+            self.assertEqual(self.DROPPED | self.ADDED | changed, self.BACKEND_ONLY)
+            number = source['case_id'].split('-')[1]
+            label = 'group_barrier' if durability == 'value_wal_group_barrier' else 'page_cache'
+            suffix = source.get('series_suffix')
+            self.assertEqual(twin['case_id'],
+                             f"5n-{number}-native-{twin['value_size']}-{twin['profile']}-"
+                             f"{twin['cohort']}-{label}-r{twin['repeat']}"
+                             + (f"-{suffix}" if suffix else ""))
+        self.assertEqual(remaining, [])
+
+    def test_twin_derives_the_headline_repeats(self):
+        text = json.dumps(manual.NATIVE_TWIN_SPEC['native_twin']['source_spec'])
+        self.assertIn('headline_repeats', text)
+        native = manual._reviewed_jobs(manual.native_twin_spec())
+        repeats = [job for job in native if job['repeat'] != 0]
+        # A read repeat has one tier-independent copy, so only its page-cache twin
+        # remains; the two write repeats keep both durability arms.
+        self.assertEqual(Counter(job['repeat'] for job in repeats), {1: 3, 2: 3})
+        self.assertEqual({(job['profile'], job['native_durability']) for job in repeats},
+                         {('read-concurrent', 'page_cache'),
+                          ('write-concurrent', 'page_cache'),
+                          ('write-concurrent', 'value_wal_group_barrier')})
+
+    def test_changed_twin_specification_is_refused(self):
+        changed = copy.deepcopy(manual.native_twin_spec())
+        changed['native_twin']['durability']['synchronous'] = 'value_wal_barrier'
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(changed)
+        changed = copy.deepcopy(manual.native_twin_spec())
+        changed['native_twin']['case_prefix'] = '5x-'
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(changed)
+        changed = copy.deepcopy(manual.native_twin_spec())
+        changed['owner_hosts'] = 1
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(changed)
+        changed = copy.deepcopy(manual.native_twin_spec())
+        changed['native_twin']['source_spec']['headline_repeats']['repeats'] = [1]
+        with self.assertRaises(ValueError):
+            manual._reviewed_jobs(changed)
+
+    def test_dry_run_prints_twin_ids_digest_reservation_and_gate(self):
+        # The paired gate bundles the two-and-a-half-hour five-owner ceiling 60.42
+        # with the twin: 860.00 + 60.42 + 16.12 = 936.54 fits 1190.00.
+        plan = manual.dry_run(manual.native_twin_spec())
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(manual.main(['--dry-run', '--native-twin']), 0)
+        self.assertEqual(plan['cells'], 98)
+        self.assertEqual(len(plan['ids']), 98)
+        self.assertEqual(plan['matrix_sha256'], manual.NATIVE_TWIN_LAUNCH_SHA256)
+        self.assertEqual(plan['topology'], 'one-host-in-process-client')
+        self.assertEqual(plan['reservation_hours'], 4)
+        self.assertEqual(plan['reservation_seconds'], 14400)
+        self.assertEqual(plan['compute_cents'], 1315)
+        self.assertEqual(plan['ceiling_cents'], 1612)
+        self.assertEqual(plan['modeled_minutes'], 113.6)
+        self.assertEqual(plan['spare_minutes'], 126.4)
+        self.assertEqual(plan['campaign']['line'],
+                         '860.00 + 60.42 + 16.12 = 936.54 <= 1190.00')
+        self.assertEqual(plan['campaign']['ceilings_cents'], [6042, 1612])
+        printed = output.getvalue()
+        self.assertIn('"cells": 98', printed)
+        self.assertIn('"topology": "one-host-in-process-client"', printed)
+        self.assertIn(manual.NATIVE_TWIN_LAUNCH_SHA256, printed)
+        self.assertIn('860.00 + 60.42 + 16.12 = 936.54 <= 1190.00', printed)
+
+    def test_combined_gate_refuses_a_plan_that_crosses_the_cap(self):
+        admitted = manual.admit_planned_cap(
+            manual.native_twin_spec(), 'z4m-highmem-16', value=self.budget(408.76))
+        self.assertEqual(admitted['total_cents'], 48530)
+        for spent in (425.0, 430.0, 435.0):
+            with self.subTest(spent=spent), \
+                    self.assertRaisesRegex(ValueError, 'campaign cap'):
+                manual.admit_planned_cap(manual.native_twin_spec(), 'z4m-highmem-16',
+                                         value=self.budget(spent))
+        with self.assertRaisesRegex(ValueError, 'campaign cap'):
+            manual.admit_planned_cap(manual.native_twin_spec(), 'z4m-highmem-16',
+                                     value=self.budget(408.76), watch_stop_usd=480.0)
+
+    @staticmethod
+    def image_config():
+        return {**CONFIG, 'image': 'projects/mysten-research/global/images/img',
+                'image_qualification': {
+                    'bucket': 'mysten-research-bench-artifacts',
+                    'object': 'runs/bench-0000000000000000/qualification/image-receipt.json',
+                    'generation': '1', 'sha256': 'a' * 64},
+                'qualification_profile': 'full'}
+
+    def test_run_requires_the_pinned_full_profile_receipt(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        cases = ({'image_qualification': None}, {'qualification_profile': 'focused'},
+                 {'image': 'projects/mysten-research/global/images/other'})
+        for change in cases:
+            with self.subTest(change=change), \
+                    patch.object(manual.gcp_budget, 'load', return_value=self.budget(355.0)):
+                with self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                    asyncio.run(manual.run({**self.image_config(), **change},
+                                           package_dir=str(root / 'package'),
+                                           revision='b' * 40,
+                                           spec=manual.native_twin_spec(), wheels=[],
+                                           base_image='projects/mysten-research/global/images/img',
+                                           base_image_id='42', rdma_device='irdma0',
+                                           output=root / 'out', execute=None,
+                                           surcharge_cents=250))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_run_requires_the_rehearsal_flag_for_a_solo_receipt(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        config = {**self.image_config(), 'qualification_profile': 'rehearsal-solo'}
+        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(355.0)):
+            with self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                asyncio.run(manual.run(config, package_dir=str(root / 'missing-package'),
+                                       revision='b' * 40,
+                                       spec=manual.native_twin_spec(), wheels=[],
+                                       base_image='projects/mysten-research/global/images/img',
+                                       base_image_id='42', rdma_device='none',
+                                       output=root / 'out', execute=None,
+                                       surcharge_cents=250))
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_run_admits_a_solo_receipt_only_under_the_rehearsal_keyword(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        config = {**self.image_config(), 'qualification_profile': 'rehearsal-solo'}
+        previous = os.environ.get(manual.gcp_api.REHEARSAL_API)
+        os.environ[manual.gcp_api.REHEARSAL_API] = 'http://127.0.0.1:1'
+        try:
+            with patch.object(manual.gcp_budget, 'load', return_value=self.budget(355.0)):
+                # The admission gate accepts the declared solo profile and the
+                # run stops at the absent package, not at image qualification.
+                with self.assertRaises(FileNotFoundError):
+                    asyncio.run(manual.run(config, package_dir=str(root / 'missing-package'),
+                                           revision='b' * 40,
+                                           spec=manual.native_twin_spec(), wheels=[],
+                                           base_image='projects/mysten-research/global/images/img',
+                                           base_image_id='42', rdma_device='none',
+                                           output=root / 'out', execute=None,
+                                           surcharge_cents=250,
+                                           rehearsal={'nvmet_srcversion': 'X',
+                                                      'nvmet_build_id': '00',
+                                                      'rdma_device': 'none',
+                                                      'machine_type': 'z4m-highmem-16'}))
+        finally:
+            if previous is None:
+                os.environ.pop(manual.gcp_api.REHEARSAL_API, None)
+            else:
+                os.environ[manual.gcp_api.REHEARSAL_API] = previous
+
+    def test_run_admits_the_one_host_plan_until_the_package(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        with patch.object(manual.gcp_budget, 'load', return_value=self.budget(408.76)):
+            with self.assertRaises(FileNotFoundError):
+                asyncio.run(manual.run(self.image_config(),
+                                       package_dir=str(root / 'missing-package'),
+                                       revision='b' * 40,
+                                       spec=manual.native_twin_spec(), wheels=[],
+                                       base_image='projects/mysten-research/global/images/img',
+                                       base_image_id='42', rdma_device='irdma0',
+                                       output=root / 'out', execute=None,
+                                       surcharge_cents=250))
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_wrapper_refuses_the_completed_twin_at_the_current_spend(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        repo = Path(manual.__file__).resolve().parents[2]
+        go = root / 'go.json'
+        go.write_text(json.dumps({'execution_status': 'AUTHORIZED', 'repo': str(repo),
+                                  'watch_stop_usd': 700.0,
+                                  'arguments': {'config': CONFIG,
+                                                'spec': manual.native_twin_spec(),
+                                                'package_dir': str(root / 'missing-package'),
+                                                'revision': 'b' * 40,
+                                                'output': str(root / 'out')}}))
+        process = subprocess.run(
+            [sys.executable, str(repo / 'experiments/gcp-rdma/run-focused-gcp-campaign.py'),
+             '--go', str(go)], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(process.returncode, 0)
+        # 860.00 + 60.42 + 16.12 = 936.54 exceeds the 700.00 watch stop, so the
+        # wrapper refuses before creating any output directory.
+        self.assertIn('campaign cap', process.stderr)
+        self.assertNotIn('missing-package', process.stderr)
+        self.assertNotIn('out', [path.name for path in root.iterdir() if path.is_dir()])
+
+    def test_native_window_is_four_hours(self):
+        spec = manual.native_twin_spec()
+        manual._check_config(CONFIG, spec, 250)
+        self.assertEqual(manual.reservation_quote(spec, 'z4m-highmem-16'), (14400, 1315, 1612))
+        for hours in (3, 5, 6):
+            changed = {**spec, 'reservation_hours': hours}
+            with self.subTest(hours=hours), self.assertRaisesRegex(ValueError, 'four-hour'):
+                manual._check_config(CONFIG, changed, 250)
+        self.assertEqual(manual.expected_case_count(spec), 98)
 
 
 class FiveOwnerFleetEvidenceTest(unittest.TestCase):

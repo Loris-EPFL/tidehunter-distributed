@@ -50,8 +50,9 @@ use std::time::{Duration, Instant};
 /// trigger (paper §3.1). The default policy is the same: the syncer runs when the appended
 /// frontier crosses a fragment boundary. This is a sync trigger, not a lag bound: a stalled
 /// or slow fsync cannot be interrupted, and writes accumulate meanwhile without backpressure.
-/// Waiters (Synchronous acknowledgements, explicit flush, checkpoint capture) always
-/// trigger an immediate sync in addition.
+/// Waiters (Synchronous acknowledgements, explicit flush, checkpoint capture) and a
+/// queued nudge barrier demand ([`Frontier::request_barrier_sync`]) always trigger
+/// an immediate sync in addition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SyncPolicy {
     /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
@@ -233,6 +234,19 @@ struct State {
     /// Highest position a waiter needs synced. The syncer syncs without waiting for the
     /// cadence while `demand_end > synced_end`.
     demand_end: u64,
+    /// A nudge barrier demand is queued: the syncer's next round runs its barrier
+    /// policy even when nothing is appended above the synced frontier, because the
+    /// round may only install a lagging root. Consumed by
+    /// [`Frontier::take_barrier_demand`] in the round that serves it.
+    barrier_demand: bool,
+    /// Count of barrier demands raised since the frontier was created. A round
+    /// that consumes the demand serves every raise up to the count it reads at
+    /// consume time: its adoption runs after the consume, so it covers every
+    /// byte written before any raise it serves.
+    barrier_raises: u64,
+    /// High-water of barrier raise epochs a completed round has served. A parked
+    /// nudge waits for this to reach the epoch its own raise read.
+    barriers_served: u64,
     /// When the oldest unsynced appended position was appended.
     unsynced_since: Option<Instant>,
     stopping: bool,
@@ -311,6 +325,9 @@ impl Frontier {
                 synced_batches: 0,
                 pending: VecDeque::with_capacity(config.max_pending),
                 demand_end: config.start,
+                barrier_demand: false,
+                barrier_raises: 0,
+                barriers_served: 0,
                 unsynced_since: None,
                 stopping: false,
                 syncer_running: false,
@@ -517,6 +534,70 @@ impl Frontier {
             self.syncer_cv.notify_one();
         }
         Ok(target)
+    }
+
+    /// Ask the syncer to run one explicit barrier round: cover everything appended
+    /// now and apply the sync callback's barrier policy (for an owner log, install
+    /// the strict live root, which is what publishes a durable-progress report).
+    /// Never blocks: the demand is raised and the syncer is notified, and the round
+    /// runs on the syncer thread. Returns the position to wait for and the raise
+    /// epoch: the count of demands raised so far, which the serving round reports
+    /// back through [`Frontier::note_barrier_served`] so a parked nudge can prove
+    /// its own demand was served. Unlike [`Frontier::request_sync`], the demand
+    /// also runs a round when nothing is appended above the synced frontier,
+    /// because the round may still install a lagging root.
+    ///
+    /// # Errors
+    /// [`FrontierError::Failed`] if the frontier failed, [`FrontierError::Stopped`]
+    /// if its syncer ended: the condition can never become true in those states.
+    pub fn request_barrier_sync(&self) -> Result<(u64, u64), FrontierError> {
+        let mut st = self.state.lock();
+        if st.failure.is_some() {
+            return Err(FrontierError::Failed);
+        }
+        if st.syncer_exited {
+            return Err(FrontierError::Stopped);
+        }
+        st.counters.flush_requests += 1;
+        let target = st.appended_end;
+        if target > st.synced_end && st.demand_end < target {
+            st.demand_end = target;
+        }
+        // The flag alone must wake an idle syncer: a root catch-up round runs
+        // even when the frontier is fully synced.
+        st.barrier_demand = true;
+        st.barrier_raises += 1;
+        self.syncer_cv.notify_one();
+        Ok((target, st.barrier_raises))
+    }
+
+    /// Take the queued barrier demand, if any. The sync callback calls this when
+    /// it selects the policy of its round: a round that takes the demand runs the
+    /// callback's barrier policy. One round consumes the demand; a request that
+    /// arrives while a round runs raises it again for the next round. The returned
+    /// epoch is the raise count at consume time: the round serves every demand
+    /// raised up to it, because its adoption runs after this take.
+    pub fn take_barrier_demand(&self) -> Option<u64> {
+        let mut st = self.state.lock();
+        if std::mem::take(&mut st.barrier_demand) {
+            Some(st.barrier_raises)
+        } else {
+            None
+        }
+    }
+
+    /// Publish a completed barrier round as having served every demand raised up
+    /// to `epoch`. Called by the sync callback after its round persisted
+    /// successfully, before it announces the advance: a parked nudge re-reads
+    /// [`Frontier::barriers_served`] only after that announcement.
+    pub fn note_barrier_served(&self, epoch: u64) {
+        let mut st = self.state.lock();
+        st.barriers_served = st.barriers_served.max(epoch);
+    }
+
+    /// The high-water of barrier raise epochs a completed round has served.
+    pub fn barriers_served(&self) -> u64 {
+        self.state.lock().barriers_served
     }
 
     /// Wait for the position returned by [`Frontier::request_sync`] to be synced and
@@ -738,6 +819,14 @@ impl Frontier {
         self.state.lock().stopping
     }
 
+    /// True once the syncer thread ended: the drain completed, the frontier
+    /// stopped or failed, or the thread panicked. A barrier demand raised now can
+    /// never run.
+    #[must_use]
+    pub fn syncer_exited(&self) -> bool {
+        self.state.lock().syncer_exited
+    }
+
     fn wake_all(&self) {
         self.appended_cv.notify_all();
         self.synced_cv.notify_all();
@@ -809,7 +898,7 @@ impl Frontier {
             if st.failure.is_some() {
                 return None;
             }
-            if st.appended_end > st.synced_end {
+            if st.appended_end > st.synced_end || st.barrier_demand {
                 let now = Instant::now();
                 let since = st.unsynced_since.unwrap_or(now);
                 let age = now.saturating_duration_since(since);
@@ -818,6 +907,7 @@ impl Frontier {
                 // a fragment boundary that lies above the synced frontier.
                 let finalized = st.appended_end - st.appended_end % self.policy.fragment_bytes;
                 let due = st.stopping
+                    || st.barrier_demand
                     || st.demand_end > st.synced_end
                     || finalized > st.synced_end
                     || self

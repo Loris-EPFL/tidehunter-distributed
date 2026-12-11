@@ -44,6 +44,7 @@ fn case(seed: u64, owners: usize, hot: bool, profile: usize) -> Case {
     Case {
         concurrent: true,
         gate_waves: 1 + (seed as usize & 1),
+        visibility: super::model_visibility(),
         ..Case::new(seed, owners, hot, leased::profile(profile))
     }
 }
@@ -470,8 +471,10 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
         let paused = entered.recv_timeout(Duration::from_secs(5));
         let acknowledged = result.recv_timeout(Duration::from_secs(5));
         let read = if acknowledged.as_ref().is_ok_and(|result| result.is_ok()) {
-            // The watermark sampled here covers the acknowledged frame.
-            let cut = db.hybrid_table().current();
+            // Read at the live cut: a parallel tracker advances the published
+            // floor in batches, so the floor can lag an acknowledged frame that
+            // is already inserted; the live cut sees every inserted member.
+            let cut = db.hybrid_table().live_cut();
             let reference = db
                 .hybrid_table()
                 .get(KeySpace(0), &key_bytes(32), cut)
@@ -488,9 +491,9 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
             // paused before its scan), and the read takes the cold path.
             let address = reference.address;
             let unadopted = address.offset + u64::from(address.len) > log.appended_frontier();
-            let before = db.read_cache_stats();
+            let before = (db.read_cache_stats(), db.live_read_submission_count());
             let value = db.get(KeySpace(0), &key_bytes(32));
-            let after = db.read_cache_stats();
+            let after = (db.read_cache_stats(), db.live_read_submission_count());
             Some((value, unadopted, before, after))
         } else {
             None
@@ -502,13 +505,18 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
         read.unwrap()
     });
     let shutdown = db.shutdown();
-    let (value, unadopted, before, after) = read;
+    let (value, unadopted, (cache_before, live_before), (cache_after, live_after)) = read;
     assert!(unadopted, "the read must target an unadopted frame");
     assert_eq!(
-        after.hits, before.hits,
+        cache_after.hits, cache_before.hits,
         "the read must not be served from the coordinator cache"
     );
-    assert!(after.misses > before.misses);
+    // A disabled cache counts no miss, so the live lane submission count is
+    // the evidence that the read went to the owner.
+    assert!(
+        live_after > live_before,
+        "the read must be submitted to the live lane: {live_before} -> {live_after}"
+    );
     let value = value.expect("a cold live read must return the synchronously acknowledged value");
     assert_eq!(value.unwrap().as_ref(), 2u64.to_le_bytes().repeat(512));
     shutdown.unwrap();

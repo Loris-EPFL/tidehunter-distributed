@@ -75,6 +75,9 @@ NQN_PREFIX = "nqn.2026-01.local.tidehunter:db-"
 CONTAINER_PREFIX = "reh-"
 COORDINATOR = "coordinator"
 OWNER_COUNT = 5
+# Fragment bytes of each owner WAL geometry, as in cloud_controller's geometry map.
+REHEARSAL_FRAGMENT_BYTES = {"research": 4 * 1024**2, "native_default": 128 * 1024**2,
+                            "paper": 1024 * 1024**2 - 4096}
 # RFC 2544 benchmarking space: private, not loopback, so the production live
 # route validator admits it. The driver creates these on a scoped dummy link.
 COORDINATOR_ADDRESS = "198.18.0.10"
@@ -209,6 +212,35 @@ def scope_for(tag, work, addresses=OWNER_ADDRESSES):
                  work=Path(work), image_root=Path(work) / "images" / ("reh-" + tag))
 
 
+def _mount_source_device(path):
+    """The major:minor of the whole disk whose mount longest-prefixes `path`.
+
+    `cold_device_trace.resolve_device` derives the device from st_dev, which
+    is not a block-device number on file systems such as btrfs. The rehearsal
+    work tree sits on such a file system, so the snapshot falls back to the
+    mount source of the owner storage path.
+    """
+    text = str(path)
+    best = None
+    for line in Path("/proc/mounts").read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        source, target = fields[0].split("[", 1)[0], fields[1]
+        if text.startswith(target) and (best is None or len(target) > len(best[0])):
+            best = (target, source)
+    if best is None:
+        raise ValueError("no mount covers the path: " + text)
+    name = Path(best[1]).name
+    if re.fullmatch(r".+p\d+", name):
+        # A partition (nvme0n1p1) resolves to its whole disk.
+        name = re.sub(r"p\d+$", "", name)
+    device = (Path("/sys/block") / name / "dev").read_text().strip()
+    if not re.fullmatch(r"\d+:\d+", device):
+        raise ValueError("mount source is not a block device: " + best[1])
+    return device
+
+
 # ---------------------------------------------------------------------------
 # Cell selection.
 # ---------------------------------------------------------------------------
@@ -319,7 +351,15 @@ def prepare_cell(job, tag, max_keys):
     cell["owner_count"] = OWNER_COUNT
     cell.setdefault("drop_os_caches", False)
     cell.setdefault("coordinator_cache_bytes", 0)
-    cell.setdefault("owner_wal_file_bytes", 64 * 1024**2)
+    # 64 MiB owner WAL files bound laptop disk use and exercise file rollover;
+    # the engine admits no file below two fragments of the cell's geometry
+    # (benchmarks/kv-research/src/backends/tidehunter.rs), so a geometry with
+    # larger fragments gets that minimum instead.
+    geometry = cell.get("owner_wal_geometry", "research")
+    if geometry not in REHEARSAL_FRAGMENT_BYTES:
+        raise RehearsalError(f"unknown owner WAL geometry {geometry!r}")
+    cell.setdefault("owner_wal_file_bytes",
+                    max(64 * 1024**2, 2 * REHEARSAL_FRAGMENT_BYTES[geometry]))
     original = cell.get("keys")
     if type(original) is int and original > max_keys:
         cell["rehearsal_dataset_keys_from"] = original
@@ -1438,7 +1478,10 @@ class ContainerFleet:
             name = self.name(role)
             if docker("inspect", name, check=False).returncode == 0:
                 docker("rm", "-f", name, check=False, timeout=60)
-            memory = "1500m" if role == COORDINATOR else "900m"
+            # The coordinator container hosts the campaign-B read charge:
+            # 4 lanes x 5 owners x 8 grants x 16 MiB + 64 MiB pending window =
+            # 2624 MiB. It must exceed the admitted read allowance.
+            memory = "4g" if role == COORDINATOR else "900m"
             argv = ["run", "-d", "--name", self.name(role),
                     "--privileged", "--network", "host", "--pid", "host",
                     "--cgroupns", "host", "--memory", memory,
@@ -2018,6 +2061,42 @@ class ContainerMode:
                 import local_dry_run
                 result["scoped_file_eviction"] = local_dry_run.scoped_file_eviction(
                     self.fixture, paths)
+        # The guest-side snapshot proves a GCP Local SSD model before it records
+        # device counters. This kernel has no such device, and the work tree can
+        # sit on a file system whose st_dev is not a block-device number: resolve
+        # the owner's backing device and, when that is impossible, the device
+        # mounting the owner storage path. The snapshot keeps its "no physical
+        # disk claim" scope and names the source it used.
+        resource_job = request.get("resource_job")
+        if (isinstance(resource_job, dict) and resource_job.get("device_counters")
+                and 0 <= index < resource_job.get("owner_count", OWNER_COUNT)):
+            import cloud_campaign
+            import cold_device_trace
+            if resource_job.get("backend") in cloud_campaign.TRANSPORTS:
+                try:
+                    owner_case = request.get("resource_owner_case") or resource_job["case_id"]
+                    owner_root = (Path(self.fixture) / "cells" / owner_case
+                                  / f"node-{index}" / "storage")
+                    try:
+                        mapping = cold_device_trace.resolve_device(owner_root)
+                        device_source = "owner_storage_device"
+                    except (OSError, ValueError):
+                        device_source = "mount_source_device"
+                        mapping = {"device": _mount_source_device(owner_root)}
+                    major, minor = map(int, mapping["device"].split(":"))
+                    matches = [tuple(int(row[column]) for column in (3, 5, 7, 9))
+                               for row in (line.split()
+                                           for line in result["diskstats"].splitlines())
+                               if len(row) >= 10 and row[0] == str(major)
+                               and row[1] == str(minor)]
+                    if len(matches) != 1 or any(value < 0 for value in matches[0]):
+                        raise ValueError("physical device counters unavailable")
+                    result["media_device"] = dict(
+                        zip(("owner_index", "major", "minor", "read_ops", "read_sectors",
+                             "write_ops", "write_sectors", "device_source"),
+                            (index, major, minor, *matches[0], device_source)))
+                except (OSError, ValueError, KeyError) as exc:
+                    result["media_device_error"] = f"{type(exc).__name__}: {exc}"
         if group:
             result["resource_accounting"] = resource_accounting.capture(
                 index, boot, [{"role": role, "cgroup": group}])
@@ -2123,6 +2202,14 @@ def normalise_spec(spec):
 
 def load_cells(args, tag):
     raw = catalogue_spec(args)
+    if raw.get("mode") == "native-twin":
+        # The twin has no owners: its client runs in process on one host. This
+        # driver owns a five-owner live fleet and a live pair qualification, so
+        # it cannot run that topology. The local perf-lab driver can.
+        raise RehearsalError(
+            "the native twin runs in one process on one host; this driver owns a "
+            "five-owner live fleet. Rehearse it with local_dry_run.py and an order "
+            "from risk_order.py --spec")
     if args.jobs is not None:
         payload = json.loads(Path(args.jobs).read_text())
         jobs = payload.get("jobs") if isinstance(payload, dict) else payload
@@ -2142,9 +2229,13 @@ def load_cells(args, tag):
         if unknown:
             raise RehearsalError("selected perf cells are unknown: "
                                  + ", ".join(sorted(str(name) for name in unknown)))
-        return spec, [prepare_cell(by_id[name], tag, args.max_keys)
-                      for name in sorted(wanted)]
-    selected = select_cells(jobs)
+        return spec, apply_contract_arm(
+            [prepare_cell(by_id[name], tag, args.max_keys) for name in sorted(wanted)],
+            args)
+    # An explicit job list bypasses the family selection: campaign-B profiles
+    # are not among the legacy families and select_cells would refuse them. The
+    # given jobs still pass through prepare_cell like any selected cell.
+    selected = jobs if args.jobs is not None else select_cells(jobs)
     cells = [prepare_cell(job, tag, args.max_keys) for job in selected]
     if args.cells is not None:
         wanted = {name.strip() for name in args.cells.split(",") if name.strip()}
@@ -2153,10 +2244,39 @@ def load_cells(args, tag):
             raise RehearsalError("selected cells are unknown: "
                                  + ", ".join(sorted(wanted - known)))
         cells = [cell for cell in cells if cell["case_id"] in wanted]
-    return spec, cells
+    return spec, apply_contract_arm(cells, args)
 
 
-def run_qualification(controller, mode, job):
+def apply_contract_arm(cells, args):
+    """Apply an explicit visibility/recovery arm to the chosen cells only.
+
+    The default native arm writes nothing, so the 16-cell structure, ids and
+    digests are unchanged. A non-default arm gets a suffix so its case id can
+    never collide with the native cell's evidence.
+    """
+    visibility = args.visibility
+    recovery = args.recovery
+    if visibility not in ('native', 'global_prefix'):
+        raise RehearsalError("invalid visibility: " + str(visibility))
+    if recovery not in ('native', 'committed_witness'):
+        raise RehearsalError("invalid recovery: " + str(recovery))
+    if visibility == 'native' and recovery == 'native':
+        return cells
+    suffix = ("-vis-" + visibility if visibility != 'native' else "") + (
+        "-rec-" + recovery if recovery != 'native' else "")
+    for cell in cells:
+        if visibility != 'native':
+            cell["visibility"] = visibility
+        if recovery != 'native':
+            cell["recovery"] = recovery
+        if not cell["case_id"].endswith(suffix):
+            cell["case_id"] = (cell["case_id"] + suffix)[:160].strip("-")
+        if not CASE_ID.fullmatch(cell["case_id"]):
+            raise RehearsalError("cannot derive a bounded contract-arm case id")
+    return cells
+
+
+def run_qualification(controller, mode, job, transport="tcp"):
     """Start all five owners and run a tiny real client through the live route."""
     import analyze
     import campaign
@@ -2226,9 +2346,9 @@ def run_qualification(controller, mode, job):
             raise RehearsalError("qualification client did not complete: "
                                  + json.dumps({"status": summary.get("status"),
                                                "exit": status.get("ExecMainStatus")}))
-        prep = cloud_controller.live_nvme_preparation(controller.config, small["case_id"], "tcp")
+        prep = cloud_controller.live_nvme_preparation(controller.config, small["case_id"], transport)
         identity = options["external_remote_config"]["live_nvme"]
-        expected = {"addresses": prep["addresses"], "transport": "tcp",
+        expected = {"addresses": prep["addresses"], "transport": transport,
                     "service": prep["service"], "host_nqn": identity["host_nqn"],
                     "host_id": identity["host_id"], "identity_scope": "database",
                     "owners": {str(index): {"address": address,
@@ -2342,7 +2462,7 @@ def build_config(*, scope, spec, cells, binary, libs, engine, revision, deadline
                   "nodes": [{"instance_id": f"rehearsal-{index}",
                              "address": address, "rdma_address": address}
                             for index, address in enumerate(OWNER_ADDRESSES)],
-                  "client_cpus": 2, "client_memory_mib": 1400,
+                  "client_cpus": 2, "client_memory_mib": 4096,
                   "server_cpus": 1, "server_memory_mib": 800},
         "prefix": "reh-" + scope.tag, "binary": str(binary),
         "binary_sha256": sha256_file(binary),
@@ -2386,6 +2506,110 @@ def checklist(args, scope, cells):
               f"{cell['durability_tier']})", flush=True)
 
 
+def native_rehearsal_jobs(spec, cells):
+    """The exact reviewed native cells this host will run."""
+    import manual_campaign
+    jobs = manual_campaign._reviewed_jobs(spec)
+    digest = manual_campaign._digest(manual_campaign._json(jobs))
+    if digest != manual_campaign.NATIVE_TWIN_MATRIX_SHA256:
+        raise RehearsalError("native twin matrix differs from its reviewed digest")
+    by_id = {job["case_id"]: job for job in jobs}
+    unknown = set(cells) - set(by_id)
+    if unknown:
+        raise RehearsalError("unknown native cells: " + ", ".join(sorted(unknown)))
+    return [by_id[case] for case in cells]
+
+
+def _native_gate(process, case, trigger, release, timeout, label):
+    """Wait for the client's gate file, then release it; never wait forever."""
+    deadline = time.monotonic() + timeout
+    while not (case / trigger).is_file():
+        if process.poll() is not None:
+            raise RehearsalError("native client exited before its " + label + " gate")
+        if time.monotonic() > deadline:
+            raise RehearsalError("native client never reached its " + label + " gate")
+        time.sleep(0.05)
+    (case / release).touch(exist_ok=False)
+
+
+def run_native_cell(binary, job, root, *, revision, seconds):
+    """Run one native cell on this host with the real engine and its gates.
+
+    No container, root, RDMA or SPDK is involved: the native backend runs in
+    this process tree against the case directory, exactly as the coordinator
+    starts it on the single cloud host.
+    """
+    import cloud_campaign
+    case = Path(root) / job["case_id"]
+    case.mkdir(parents=True, exist_ok=False)
+    options = {"path": str(case / "database"),
+               "key_count": max(1048576, job["keys"]),
+               "durability": job["native_durability"]}
+    config = cloud_campaign.make_run_config(job, case, options, revision,
+                                            deadline_seconds=seconds)
+    (case / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
+    started = time.monotonic()
+    with (case / "client.log").open("wb") as log:
+        process = subprocess.Popen(
+            [str(binary), "--config", str(case / "config.json"),
+             "--output", str(case / "result")],
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            _native_gate(process, case, "measurement.ready", "measurement.release",
+                         seconds, "measurement")
+            _native_gate(process, case, "measurement.complete", "measurement.observed",
+                         seconds, "completion")
+            code = process.wait(seconds + 60)
+        except BaseException:
+            process.kill()
+            process.wait(30)
+            raise
+    summary_path = case / "result" / "summary.json"
+    summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
+    if code != 0 or summary.get("status") != "completed":
+        raise RehearsalError(
+            job["case_id"] + " did not complete: "
+            + json.dumps({"exit": code, "status": summary.get("status"),
+                          "log": str(case / "client.log")}))
+    return {"case_id": job["case_id"], "status": "completed",
+            "native_durability": job["native_durability"],
+            "native_wal_geometry": job["native_wal_geometry"],
+            "value_size": job["value_size"], "profile": job["profile"],
+            "measurement_operations": job["measurement_operations"],
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "summary_sha256": hashlib.sha256(summary_path.read_bytes()).hexdigest()}
+
+
+def run_native_rehearsal(args):
+    """Run reviewed native twin cells on this host; no containers or root."""
+    import manual_campaign
+    cells = [name.strip() for name in (args.native_cells or "").split(",") if name.strip()]
+    if args.spec is None or args.binary is None or not cells:
+        raise SystemExit("--native-cells requires --spec, --binary and one or more case ids")
+    spec = json.loads(Path(args.spec).read_text())
+    if spec.get("mode") != "native-twin":
+        raise SystemExit("--native-cells requires the native twin specification")
+    tag = sanitize_tag(args.tag or uuid.uuid4().hex[:8])
+    work = Path(args.work).resolve() / "native" / tag
+    work.mkdir(parents=True, exist_ok=False)
+    binary = Path(args.binary).resolve(strict=True)
+    revision = args.source_revision or host(
+        ["git", "-C", str(ENGINE), "rev-parse", "HEAD"]).stdout.strip()
+    jobs = native_rehearsal_jobs(spec, cells)
+    seconds = int(spec.get("case_deadline_seconds", 600))
+    receipts = [run_native_cell(binary, job, work, revision=revision, seconds=seconds)
+                for job in jobs]
+    result = {"schema_version": 1, "kind": "native-twin-rehearsal", "tag": tag,
+              "topology": spec.get("topology"),
+              "matrix_sha256": manual_campaign.NATIVE_TWIN_MATRIX_SHA256,
+              "cells": receipts, "complete": True}
+    (work / "native-rehearsal.json").write_text(
+        json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({"complete": True, "cells": len(receipts), "output": str(work)},
+                     sort_keys=True), flush=True)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kv-matrix", action="store_true",
@@ -2415,6 +2639,15 @@ def main(argv=None):
     parser.add_argument("--image", default="tidehunter-rehearsal:latest")
     parser.add_argument("--cells", default=None,
                         help="comma-separated derived case ids; default is all selected cells")
+    parser.add_argument("--visibility", choices=("native", "global_prefix"),
+                        default="native",
+                        help="coordinator live-visibility arm of the chosen cells")
+    parser.add_argument("--recovery", choices=("native", "committed_witness"),
+                        default="native",
+                        help="coordinator recovery contract arm of the chosen cells")
+    parser.add_argument("--native-cells", default=None,
+                        help="comma-separated native twin case ids; runs on this host "
+                             "with no containers, root, RDMA or SPDK")
     parser.add_argument("--max-keys", type=int, default=4096,
                         help="cap a cell's dataset keys to fit the local disk and memory")
     parser.add_argument("--hours", type=float, default=4)
@@ -2423,6 +2656,10 @@ def main(argv=None):
     parser.add_argument("--keep", action="store_true",
                         help="keep containers and fixture for inspection")
     args = parser.parse_args(argv)
+    if args.native_cells is not None:
+        if args.visibility != "native" or args.recovery != "native":
+            raise SystemExit("the native twin has no remote database; a contract arm needs the mixed fleet")
+        return run_native_rehearsal(args)
     if not 1024 <= args.max_keys <= 8192:
         raise SystemExit("--max-keys must be 1024..8192")
     try:
@@ -2573,6 +2810,9 @@ def run_rehearsal(args, scope, spec, cells):
         fleet.start()
         clients = {"objects": gcp_api.campaign_client(
             {"project_id": PROJECT}).objects(BUCKET)}
+        # D1: capture this host's real NVMe block sizes once, under the same
+        # fleet key the production readiness phase uploads, so the controller
+        # copies and binds the artifact exactly as it does on a GCP fleet.
         deadline = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                  time.gmtime(time.time() + args.hours * 3600))
         revision = args.source_revision or host(
@@ -2581,6 +2821,14 @@ def run_rehearsal(args, scope, spec, cells):
         config = build_config(scope=scope, spec=spec, cells=cells, binary=binary,
                               libs=libs, engine=engine, revision=revision,
                               deadline=deadline, source_sha256=source)
+        import mailbox_exec
+        local_sizes = mailbox_exec.local_block_sizes()
+        fleet_sizes = {"schema_version": 1, "scope": "fleet_readiness",
+                       "hosts": [{"name": "rehearsal-host", "index": 0, "role": "coordinator",
+                                  "available": True, **local_sizes}]}
+        clients["objects"].put(config["prefix"] + "/block-sizes.json",
+                               json.dumps(fleet_sizes, sort_keys=True).encode(),
+                               content_type="application/json")
         mode = ContainerMode(fleet, config, fixture,
                              record=lambda: record_owned_hosts(NVMET, scope),
                              record_launch=lambda launch: record_launch_identity(

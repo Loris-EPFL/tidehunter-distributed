@@ -27,7 +27,9 @@ pub(super) fn reopen_result(fixture: &Fixture) -> Result<RemoteDatabase, LocalDb
 }
 
 fn manifest(db: &RemoteDatabase) -> AuthorityManifest {
-    db.core.publisher.lock().manifest.clone()
+    db.core
+        .with_publisher(|state| state.manifest.clone())
+        .unwrap()
 }
 
 /// Waits until the persisted durable cut covers `version` and the index
@@ -154,7 +156,8 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
     assert_eq!(config.read_lanes, None);
     assert_eq!(
         config.effective_read_lanes(),
-        crate::parallelism::available().min(RemoteDatabaseConfig::MAX_AUTO_READ_LANES)
+        RemoteDatabaseConfig::auto_read_lanes(crate::parallelism::available()),
+        "an absent read_lanes takes half the host CPUs for every owner"
     );
     assert!(
         serde_json::to_value(&config)
@@ -162,14 +165,320 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
             .get("read_lanes")
             .is_none()
     );
+    // An explicit count wins over the automatic per-owner share. The allowance
+    // covers every lane so that this test covers the count bounds only.
+    config.read_memory_allowance_bytes = usize::MAX;
     for lanes in [1, 1024] {
         config.read_lanes = Some(lanes);
+        assert_eq!(
+            config.effective_read_lanes(),
+            lanes,
+            "an explicit lane count is not shared between owners"
+        );
         config.validate().unwrap();
     }
     for lanes in [0, 1025] {
         config.read_lanes = Some(lanes);
         assert!(config.validate().is_err());
     }
+}
+
+#[test]
+fn auto_read_lanes_take_half_the_host_cpus_for_every_owner() {
+    for (cores, lanes) in [
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (4, 2),
+        (16, 8),
+        (31, 15),
+        (32, 16),
+        (64, 16),
+        (128, 16),
+    ] {
+        assert_eq!(
+            RemoteDatabaseConfig::auto_read_lanes(cores),
+            lanes,
+            "{cores} cores"
+        );
+    }
+    // The count is per owner: a five-owner fleet keeps the same eight lanes
+    // per owner that a two-owner fleet gets on the same coordinator.
+    assert_eq!(RemoteDatabaseConfig::auto_read_lanes(16), 8);
+}
+
+#[test]
+fn inline_reads_per_lane_default_to_eight_and_validate_bounds() {
+    let fixture = Fixture::new();
+    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("max_inline_reads_per_lane");
+    let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(
+        config.max_inline_reads_per_lane,
+        RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
+        "an absent bound keeps the multi-flight default"
+    );
+    config.validate().unwrap();
+    for reads in [1, RemoteDatabaseConfig::MAX_INLINE_READS_PER_LANE] {
+        config.max_inline_reads_per_lane = reads;
+        config.validate().unwrap();
+    }
+    for reads in [0, RemoteDatabaseConfig::MAX_INLINE_READS_PER_LANE + 1] {
+        config.max_inline_reads_per_lane = reads;
+        let error = config
+            .validate()
+            .expect_err("an out-of-range inline bound must refuse the open")
+            .to_string();
+        assert!(error.contains("max_inline_reads_per_lane"), "{error}");
+    }
+}
+
+#[test]
+fn leased_seal_policy_defaults_parse_and_validate() {
+    let fixture = Fixture::new();
+    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
+    let object = serialized.as_object_mut().unwrap();
+    for key in [
+        "target_inflight",
+        "max_wait_us",
+        "leased_min_batches_per_frame",
+    ] {
+        assert!(
+            object.remove(key).is_none(),
+            "a default config must not serialize {key}"
+        );
+    }
+    let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(
+        config.leased_seal_policy(),
+        LeasedSealPolicy {
+            mode: LeasedSealMode::Adaptive,
+            ..LeasedSealPolicy::default()
+        },
+        "the fixture's explicit adaptive arm parses back unchanged"
+    );
+    assert_eq!(
+        config.leased_seal_policy().target_inflight,
+        None,
+        "absent target_inflight applies only the transport window"
+    );
+    assert_eq!(config.leased_seal_policy().max_wait_us, 0);
+    assert_eq!(config.leased_seal_policy().min_batches_per_frame, 2.0);
+    config.validate().unwrap();
+
+    // A configured target must fit the window and the resume retention.
+    config.target_inflight = Some(1);
+    config.max_wait_us = 10;
+    config.leased_min_batches_per_frame = 0.0;
+    config.validate().unwrap();
+    let bound = config.leased_in_flight_bound();
+    for target in [0, bound + 1] {
+        config.target_inflight = Some(target);
+        let error = config
+            .validate()
+            .expect_err("an out-of-range target must refuse the open")
+            .to_string();
+        assert!(error.contains("target_inflight"), "{error}");
+    }
+    config.target_inflight = None;
+    config.max_wait_us = 1_000_001;
+    let error = config
+        .validate()
+        .expect_err("a deadline above one second must refuse the open")
+        .to_string();
+    assert!(error.contains("max_wait_us"), "{error}");
+    config.max_wait_us = 0;
+    for p_min in [-1.0, 1024.5, f64::NAN] {
+        config.leased_min_batches_per_frame = p_min;
+        let error = config
+            .validate()
+            .expect_err("an out-of-range p_min must refuse the open")
+            .to_string();
+        assert!(error.contains("leased_min_batches_per_frame"), "{error}");
+    }
+
+    // Two largest frames fit the two-window resume budget; three do not.
+    config.leased_min_batches_per_frame = 2.0;
+    config.storage.batch_limits.max_encoded_bytes = 8 * 1024;
+    config.storage.group_limits.max_encoded_bytes = 64 * 1024;
+    config.storage.fragment_bytes = 128 * 1024;
+    config.storage.wal_file_bytes = 256 * 1024;
+    config.live_nvme.max_inflight_bytes = 80 * 1024;
+    config.target_inflight = Some(2);
+    config.validate().unwrap();
+    config.target_inflight = Some(3);
+    let error = config
+        .validate()
+        .expect_err("three largest frames must not fit the retention budget")
+        .to_string();
+    assert!(error.contains("resume retention budget"), "{error}");
+}
+
+#[test]
+fn owner_connection_budget_covers_the_automatic_lane_cap() {
+    let auto = RemoteDatabaseConfig::generated_owner_connection_limit(None).unwrap();
+    assert_eq!(
+        auto,
+        2 * (RemoteDatabaseConfig::MAX_AUTO_READ_LANES
+            + RemoteDatabaseConfig::NON_READ_CONNECTIONS),
+        "an automatic coordinator must fit two session sets"
+    );
+    assert_eq!(
+        RemoteDatabaseConfig::generated_owner_connection_limit(Some(
+            RemoteDatabaseConfig::MAX_AUTO_READ_LANES
+        ))
+        .unwrap(),
+        auto,
+        "an explicit count at the cap needs the same budget"
+    );
+    assert_eq!(
+        RemoteDatabaseConfig::generated_owner_connection_limit(Some(1)).unwrap(),
+        2 * (1 + RemoteDatabaseConfig::NON_READ_CONNECTIONS),
+        "one lane still owns both session sets"
+    );
+    assert!(
+        RemoteDatabaseConfig::generated_owner_connection_limit(Some(125)).is_ok(),
+        "125 lanes keep two session sets within the owner ceiling"
+    );
+    let error = RemoteDatabaseConfig::generated_owner_connection_limit(Some(126))
+        .expect_err("126 lanes exceed the owner max_connections ceiling")
+        .to_string();
+    assert!(error.contains("ceiling 256"), "{error}");
+}
+
+#[test]
+fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.read_cache_bytes = 0;
+    config.max_pending_read_bytes = 16 * 1024 * 1024;
+    config.live_nvme.max_inflight_bytes = 4 * 1024 * 1024;
+    config.read_lanes = Some(2);
+    let owners = config.endpoints.len();
+    let grants = crate::distributed::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
+    let lane_bytes = grants * config.live_nvme.max_inflight_bytes;
+    let need = 2 * owners * lane_bytes + config.max_pending_read_bytes;
+    config.read_memory_allowance_bytes = need;
+    assert!(
+        config.validate().is_ok(),
+        "the exact grant-cache charge fits the allowance"
+    );
+    config.read_memory_allowance_bytes = need - 1;
+    let error = config
+        .validate()
+        .expect_err("one byte less than the lane charge must refuse the open")
+        .to_string();
+    assert!(
+        error.contains("read lanes exceed the coordinator read memory allowance"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("2 lanes per owner x {owners} owners")),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!(
+            "x {grants} grants per lane x 4194304 bytes per ring x 1 rings per grant"
+        )),
+        "{error}"
+    );
+    config.read_lanes = Some(8);
+    config.read_memory_allowance_bytes = need;
+    let error = config
+        .validate()
+        .expect_err("a high explicit lane count must fail at open, not be clamped")
+        .to_string();
+    assert!(
+        error.contains(&format!("8 lanes per owner x {owners} owners")),
+        "{error}"
+    );
+    // A poll queue adds a second ring per grant, so the same lanes need twice.
+    config.read_lanes = Some(2);
+    config.live_nvme.queue_geometry.poll_queues = 2;
+    let polled_need = 4 * owners * lane_bytes + config.max_pending_read_bytes;
+    config.read_memory_allowance_bytes = polled_need;
+    assert!(
+        config.validate().is_ok(),
+        "the doubled ring count fits the doubled need"
+    );
+    config.read_memory_allowance_bytes = polled_need - 1;
+    let error = config
+        .validate()
+        .expect_err("a polled grant set must charge both rings")
+        .to_string();
+    assert!(error.contains("x 2 rings per grant"), "{error}");
+}
+
+#[test]
+fn campaign_lanes8_five_owner_cell_fits_its_planned_allowance() {
+    // The reviewed perf cell `lanes8`: five owners, eight lanes per owner, a
+    // 32-request live ring of 16 MiB and no read cache. The campaign plans
+    // 5 GiB + 64 MiB for it; the engine must accept exactly that budget.
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.read_cache_bytes = 0;
+    config.max_pending_read_bytes = 64 * 1024 * 1024;
+    config.live_nvme.max_inflight_bytes = 16 * 1024 * 1024;
+    config.read_lanes = Some(8);
+    let planned = 5 * 1024 * 1024 * 1024_u64 + 64 * 1024 * 1024;
+    assert_eq!(config.endpoints.len(), 5, "the perf cell has five owners");
+    assert_eq!(
+        planned,
+        (8 * 5 * crate::distributed::tcp::live_read::LIVE_READ_CACHE_CAPACITY * 16 * 1024 * 1024
+            + 64 * 1024 * 1024) as u64,
+        "the planned budget is the whole grant-cache charge"
+    );
+    config.read_memory_allowance_bytes = planned as usize;
+    assert!(
+        config.validate().is_ok(),
+        "the reviewed lanes8 cell opens at its planned allowance"
+    );
+    config.read_memory_allowance_bytes = planned as usize - 1;
+    assert!(
+        config.validate().is_err(),
+        "one byte below the plan must refuse the cell"
+    );
+}
+
+#[test]
+fn open_refuses_an_oversized_lane_count_before_authority_mutation() {
+    let temp = tempdir::TempDir::new("remote-open-lane-budget").unwrap();
+    let path = temp.path().join("coordinator");
+    let mut config = super::pipeline_tests::coordinator_config(
+        1,
+        16,
+        2,
+        TlsFiles {
+            transport: Default::default(),
+            ca: std::path::PathBuf::new(),
+            cert: std::path::PathBuf::new(),
+            key: std::path::PathBuf::new(),
+            server_name: "lane-budget".into(),
+        },
+    );
+    config.endpoints.push(RemoteEndpoint {
+        partition: 0,
+        address: "127.0.0.1:1".into(),
+        server_name: "lane-budget".into(),
+    });
+    let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
+    // 1024 lanes of eight 4 MiB rings need 32 GiB, above the 512 MiB default.
+    config.read_lanes = Some(1024);
+    let Err(error) = RemoteDatabase::open(&path, &shape, config, recovery_metrics()) else {
+        panic!("an oversized lane count opened the database");
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("read lanes exceed the coordinator read memory allowance"),
+        "{error}"
+    );
+    assert!(
+        !path.exists(),
+        "the refused open must not create its directory"
+    );
 }
 
 /// Open keeps the caller's key shape: relocation filters and compactors are
@@ -551,7 +860,10 @@ fn submit_many_answers_retries_and_deduplicates_the_window() {
     assert_eq!(db.core.next_sequence(), 4);
     drop(active_held);
     db.drain().unwrap();
-    assert_eq!(db.core.publisher.lock().recent.len(), 4);
+    assert_eq!(
+        db.core.with_publisher(|state| state.recent.len()).unwrap(),
+        4
+    );
     assert_eq!(
         db.submit_many(&[
             (known_id, vec![known]),
@@ -710,6 +1022,9 @@ fn explicit_cache_host_slice_accepts_large_budgets_and_rejects_overflow() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.read_cache_bytes = 300 * 1024 * 1024;
+    // The lane charge of this fixture (five owners, two lanes, 4 MiB rings)
+    // also needs room; this test covers the cache slice only.
+    config.read_memory_allowance_bytes = 1024 * 1024 * 1024;
     assert!(config.validate().is_ok());
     assert!(config.read_cache_metadata_bytes() > 0);
     assert!(config.read_cache_metadata_bytes() * 100 <= config.read_cache_bytes * 8);
@@ -1105,4 +1420,42 @@ fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
         "the owner's synced prefix must cover the synced batch"
     );
     db.shutdown().unwrap();
+}
+
+/// A failed open must release the live-connection registry lock before it
+/// returns its error: the next open of the same authority must not find it
+/// held. The failure is injected after the read service starts its reactor and
+/// lane threads, so their clients (and their pool clones) must be joined first.
+#[test]
+fn a_failed_read_setup_leaves_the_registry_lock_free() {
+    use std::os::unix::io::AsRawFd;
+    let fixture = Fixture::new();
+    let root = fixture.temp.path().join("authority");
+    let lock_path = root.join("live-nvme-connections").join("lock");
+    let failed = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::AfterReadSetup),
+    );
+    assert!(failed.is_err(), "the injected open must fail");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    // SAFETY: `file` is an open descriptor for the registry lock file and
+    // `flock` only takes the descriptor and its operation flags.
+    let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(
+        held,
+        0,
+        "registry lock held immediately after the failed open returned: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `file` is still open and `LOCK_UN` only releases this probe's lock.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    drop(file);
+    let db = fixture.open();
+    db.shutdown().expect("the next open reserves a new epoch");
 }

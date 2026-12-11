@@ -60,11 +60,17 @@ struct Inner {
 pub(super) struct ReadTrace {
     inner: Mutex<Inner>,
     limit: AtomicU64,
+    /// Calls started under the current arm. The fast path of `begin` reads it
+    /// so a spent sample touches no mutex.
+    started: AtomicU64,
     contention: AtomicU64,
 }
 impl ReadTrace {
     pub fn arm(&self, limit: u64) {
         self.limit.store(0, Ordering::Release);
+        // Release: a reader that observes the new limit also observes this
+        // reset, because the limit store below is a release store too.
+        self.started.store(0, Ordering::Release);
         if limit != 0 {
             let mut inner = self.inner.lock();
             inner.generation = inner.generation.wrapping_add(1);
@@ -83,7 +89,14 @@ impl ReadTrace {
         snapshot
     }
     pub fn begin(self: &Arc<Self>, caller_id: u64, members: usize) -> Option<ReadTraceCallGuard> {
-        if self.limit.load(Ordering::Acquire) == 0 {
+        let limit = self.limit.load(Ordering::Acquire);
+        // A spent sample stops here with two relaxed-friendly loads. The
+        // sample limit is the contract, so a call shed past it is not counted
+        // as a drop: only contention and the byte budget are.
+        //
+        // Relaxed: a stale count can only let one call reach the lock, where
+        // the authoritative `calls.len()` check below rejects it.
+        if limit == 0 || self.started.load(Ordering::Relaxed) >= limit {
             return None;
         }
         let Some(mut inner) = self.inner.try_lock() else {
@@ -94,7 +107,6 @@ impl ReadTrace {
             return None;
         }
         if inner.snapshot.calls.len() >= inner.snapshot.limit {
-            inner.snapshot.dropped_calls += 1;
             return None;
         }
         if !reserve(&mut inner.snapshot, 512) {
@@ -112,6 +124,9 @@ impl ReadTrace {
             dropped_children: 0,
             dropped_events: 0,
         });
+        // Release: publish the new count to the lock-free limit check above.
+        self.started
+            .store(inner.snapshot.calls.len() as u64, Ordering::Release);
         Some(ReadTraceCallGuard {
             trace: self.clone(),
             generation,

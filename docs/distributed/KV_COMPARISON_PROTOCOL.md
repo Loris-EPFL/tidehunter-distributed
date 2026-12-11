@@ -68,6 +68,16 @@ runtime setting, not part of the authority manifest. Effective configuration
 reports it as `client.leased_submit_redrain`. Unknown keys inside
 `external_remote_config` are ignored, so check that value for every case.
 
+The leased owner also seals adaptively (S6). `leased_min_batches_per_frame`
+(absent means 2.0, zero disables it) sets `K_target = ceil(unresolved / p_min)`
+per owner, so a frame carries at least `p_min` batches in steady state;
+`target_inflight` (absent means the transport flight window) caps `K_target`;
+and `max_wait_us` (absent or zero) never adds a deadline. The seal decision
+reads no timer unless `max_wait_us` is non-zero, and without the coalescing
+bound the worker keeps the old window behavior.
+`write_amplification_bytes_per_put = frame_bytes / batches_per_frame`, and a
+campaign that changes `p_min` must state it, because it trades frame rate for
+WAL bytes. Effective configuration reports the three values as `client.*`.
 
 ### Security parity and the trusted TCP mode
 
@@ -107,6 +117,8 @@ A result need not favor this implementation. Do not omit regressions, rejected a
 ## Comparison tiers and acknowledgment
 
 The primary portable contract is an opaque binary key/value API: complete point GET, blind full-value PUT, DELETE, explicit missing GET and ordered GET-many. A batch call is not a transaction. Crash-recovery atomicity, concurrent visibility and serializable isolation are separate properties. Only request an atomic write-batch profile when the backend declares the required mechanism; do not replace it with non-atomic client requests.
+
+Distributed Tidehunter's live visibility and recovery default to the native single-host contract: a write is readable once its own batch is inserted (no cross-owner prefix wait), and recovery replays every CRC-valid owner WAL frame. `visibility: global_prefix` and `recovery: committed_witness` are opt-in arms; report the mode next to the durability tier and never compare runs of different modes as matched.
 
 Native Tidehunter ordinary writes return after mapped WAL/index work, not an fsync. Its explicit Value-WAL synchronization mode is a separate result. Current distributed Tidehunter uses an authoritative coordinator index and RF1 native-WAL owners; a complete batch is placed on one owner. Value-WAL file/directory synchronization is not proof of replicated HA, full coordinator/index transaction recovery or serializable cross-key transactions.
 

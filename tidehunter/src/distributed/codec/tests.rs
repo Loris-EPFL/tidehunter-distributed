@@ -191,26 +191,50 @@ fn owned_decode_reuses_exact_buffer_and_arbitrary_decode_detaches_mmap() {
 }
 
 #[test]
-fn payload_hasher_matches_blake2b256_across_update_boundaries() {
-    use blake2::{Blake2b, Digest, digest::consts::U32};
-
-    for len in [0, 1, 31, 32, 63, 64, 127, 128, 129, 255, 256, 1024, 8192] {
-        let input: Vec<u8> = (0..len).map(|i| (i * 73 + 19) as u8).collect();
-        let expected: [u8; 32] = Blake2b::<U32>::digest(&input).into();
-        for chunk_size in [1, 3, 127, 128, 129, 4096] {
-            let mut actual = PayloadHasher::new();
-            for chunk in input.chunks(chunk_size) {
-                actual.update(chunk);
-            }
-            assert_eq!(actual.finalize(), expected, "len={len}, chunk={chunk_size}");
-        }
+fn shared_decode_slices_an_owned_window_without_copying_or_weakening_checks() {
+    let original = batch(vec![
+        put(b"shared value"),
+        Mutation::Delete {
+            keyspace: KeySpace(0),
+            key: b"key2"[..].into(),
+        },
+    ]);
+    let owner = Bytes::from(original.encoded().as_ref().to_vec());
+    let window = owner.slice(..);
+    let pointer = window.as_ptr();
+    let decoded = CompleteBatch::decode_shared(&shape(), window, limits()).unwrap();
+    assert_eq!(
+        decoded.encoded().as_ptr(),
+        pointer,
+        "the shared decoder must keep the caller's window instead of copying it"
+    );
+    assert_eq!(decoded.mutations(), original.mutations());
+    assert_eq!(decoded.digest(), original.digest());
+    assert_ne!(
+        CompleteBatch::decode(
+            &shape(),
+            Bytes::from(original.encoded().as_ref().to_vec()),
+            limits(),
+        )
+        .unwrap()
+        .encoded()
+        .as_ptr(),
+        pointer,
+        "the copying decoder must not share the caller's window"
+    );
+    // Every check the copying decoder runs still runs on a shared window.
+    for index in 0..original.encoded().len() {
+        let mut bytes = original.encoded().as_ref().to_vec();
+        bytes[index] ^= 1;
+        assert!(
+            CompleteBatch::decode_shared(&shape(), Bytes::from(bytes), limits()).is_err(),
+            "byte {index} of a shared window must be rejected"
+        );
     }
 }
 
 #[test]
-fn codec_v3_batches_preserve_the_complete_payload_digest() {
-    use blake2::{Blake2b, Digest, digest::consts::U32};
-
+fn complete_batch_digest_is_the_crc32_of_the_canonical_bytes() {
     for len in [0, 1, 127, 128, 129, 1024, 8192] {
         for count in [1, 2, 3, 4, 5, 32] {
             let mutations: Vec<_> = (0..count)
@@ -239,12 +263,14 @@ fn codec_v3_batches_preserve_the_complete_payload_digest() {
             let batch =
                 CompleteBatch::new(&shape(), identity(), version(), mutations, bounds).unwrap();
 
-            let mut old_batch = Blake2b::<U32>::new();
-            old_batch.update(b"tidehunter-complete-batch-v2\0");
-            old_batch.update(&batch.encoded()[..DIGEST_OFFSET]);
-            old_batch.update(&batch.encoded()[HEADER_LEN..]);
-            let old_digest: [u8; 32] = old_batch.finalize().into();
-            assert_eq!(batch.digest().0, old_digest);
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(b"tidehunter-complete-batch-v3\0");
+            crc.update(&batch.encoded()[..DIGEST_OFFSET]);
+            crc.update(&batch.encoded()[HEADER_LEN..]);
+            let mut expected = [0; 32];
+            expected[..4].copy_from_slice(&crc.finalize().to_be_bytes());
+            assert_eq!(batch.digest().0, expected);
+            assert_eq!(&batch.encoded()[DIGEST_OFFSET..HEADER_LEN], &expected);
             assert_eq!(
                 CompleteBatch::decode(&shape(), batch.encoded().clone(), bounds)
                     .unwrap()

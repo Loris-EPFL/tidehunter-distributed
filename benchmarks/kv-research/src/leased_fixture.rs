@@ -285,6 +285,13 @@ impl FixtureSpec {
             "owner_append_occupancy": 16, "read_cache_bytes": 0,
             "read_memory_allowance_bytes": coordinator.read_memory_allowance_bytes,
             "read_lanes": 2, "max_pending_reads": 64, "max_pending_read_bytes": 16 * MIB,
+            // The fixture keeps the earlier publication default (single-writer,
+            // adaptive seal, no deferred finalize): the engine default is now
+            // parallel publication, and these fixture tests keep the
+            // pre-change behaviour.
+            "leased_seal_mode": "adaptive",
+            "publication_defer_finalize": false,
+            "parallel_publication": false,
             "live_nvme": live,
         });
         // Absent keeps the hybrid's production index defaults, which is the
@@ -732,7 +739,10 @@ impl BenchmarkGeometry {
                 max_admitted_batches: self.max_admitted_batches,
                 max_pending_batches: 64,
                 max_pending_bytes: 32 * MIB,
-                read_memory_allowance_bytes: 128 * MIB,
+                // Every lane charges its whole grant cache: two owners x
+                // two lanes x eight rings of about 4 MiB. Reserve the
+                // engine default so the fixture opens at any geometry.
+                read_memory_allowance_bytes: 512 * MIB,
             },
             live: LiveSpec {
                 write_window: Some(1),

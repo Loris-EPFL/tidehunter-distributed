@@ -1,6 +1,9 @@
 use super::*;
 
 const DB: [u8; 16] = [7; 16];
+/// Owner fragment size of the tracker tests. With two owners the default byte
+/// trigger is `2 * FRAGMENT` = 64 MiB.
+const FRAGMENT: u64 = 32 << 20;
 
 fn record(live: Option<EpochCut>, truncations: Vec<EpochCut>) -> CutRecord {
     CutRecord {
@@ -352,7 +355,7 @@ fn evaluate(
 
 #[test]
 fn cut_is_the_minimum_over_pinning_owners_and_the_floor() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default());
+    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
     let now = Instant::now();
     // {x=1,y=1} is v0 on owner 0 (synced); {x=2} is v1 on owner 1 (unsynced).
     tracker.report(0, 1, 100);
@@ -369,7 +372,7 @@ fn cut_is_the_minimum_over_pinning_owners_and_the_floor() {
 
 #[test]
 fn idle_owner_does_not_pin_the_cut() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default());
+    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
     let now = Instant::now();
     // Owner 1 never received a batch: its synced end stays 0 but it is idle.
     tracker.report(0, 6, 300);
@@ -382,7 +385,7 @@ fn idle_owner_does_not_pin_the_cut() {
 
 #[test]
 fn cut_never_moves_back_and_certification_raises_it() {
-    let mut tracker = Tracker::new(1, &DurableCutConfig::default());
+    let mut tracker = Tracker::new(1, &DurableCutConfig::default(), FRAGMENT);
     let now = Instant::now();
     tracker.report(0, 4, 10);
     assert_eq!(evaluate(&mut tracker, now, 4, &[4]).0, 4);
@@ -395,7 +398,7 @@ fn cut_never_moves_back_and_certification_raises_it() {
 
 #[test]
 fn lagging_owners_are_nudged_after_the_age_bound() {
-    let mut tracker = Tracker::new(3, &DurableCutConfig::default());
+    let mut tracker = Tracker::new(3, &DurableCutConfig::default(), FRAGMENT);
     let start = Instant::now();
     tracker.report(0, 2, 10);
     tracker.report(1, 1, 10);
@@ -419,9 +422,11 @@ fn lagging_owners_are_nudged_after_the_age_bound() {
     assert_eq!(evaluate(&mut tracker, late, 5, &receipted), (5, Vec::new()));
 }
 
+/// The default byte trigger is one owner fragment per owner: two owners with
+/// 32 MiB fragments nudge once more than 64 MiB were appended above the cut.
 #[test]
 fn lagging_owners_are_nudged_after_the_byte_bound() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default());
+    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
     let now = Instant::now();
     assert_eq!(evaluate(&mut tracker, now, 0, &[0, 0]).0, 0);
     tracker.report(0, 0, 32 << 20);
@@ -436,7 +441,7 @@ fn lagging_owners_are_nudged_after_the_byte_bound() {
 
 #[test]
 fn full_sample_queue_keeps_the_oldest_age() {
-    let mut tracker = Tracker::new(1, &DurableCutConfig::default());
+    let mut tracker = Tracker::new(1, &DurableCutConfig::default(), FRAGMENT);
     let start = Instant::now();
     tracker.report(0, 0, 0);
     for floor in 1..=(MAX_SAMPLES as u64 * 2) {
@@ -465,7 +470,7 @@ fn full_sample_queue_keeps_the_oldest_age() {
 fn nudges_to_a_pinned_owner_are_bounded_by_the_lag() {
     let config = DurableCutConfig::default();
     let lag = Duration::from_millis(config.lag_ms);
-    let mut tracker = Tracker::new(2, &config);
+    let mut tracker = Tracker::new(2, &config, FRAGMENT);
     let start = Instant::now();
     let step = Duration::from_millis(10);
     let total = Duration::from_secs(10);
@@ -496,7 +501,7 @@ fn nudges_to_a_pinned_owner_are_bounded_by_the_lag() {
 /// covering report advances the cut to the floor.
 #[test]
 fn cut_advances_within_the_lag_after_the_lagging_peer_catches_up() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default());
+    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     tracker.report(0, 5, 0);
@@ -549,8 +554,10 @@ fn saturated_inbox_handles_every_report_and_certification() {
         advanced: Mutex::new(()),
         advanced_cv: Condvar::new(),
         counters: Counters::default(),
+        publisher: None,
         persisted_events: Mutex::new(None),
         park_samples: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
+        failure: Mutex::new(None),
     };
     for owner in shared.owners.iter() {
         owner.receipted.store(FLOOR, Ordering::Relaxed);
@@ -596,7 +603,7 @@ fn saturated_inbox_handles_every_report_and_certification() {
     run_actor(
         &inbox,
         &shared,
-        Tracker::new(OWNERS, &DurableCutConfig::default()),
+        Tracker::new(OWNERS, &DurableCutConfig::default(), FRAGMENT),
         stored,
         directory.path(),
         Duration::from_millis(1),
@@ -695,9 +702,11 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
         directory.path().to_path_buf(),
         1,
         DurableCutConfig::default(),
+        FRAGMENT,
         record(Some(EpochCut { epoch: 1, next: 0 }), Vec::new()),
         vec![target],
         CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
+        None,
     )
     .unwrap();
     assert_eq!(attempts.recv_timeout(WATCHDOG), Ok(0));

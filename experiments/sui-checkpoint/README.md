@@ -483,7 +483,17 @@ remote whole-batch publication follows durable shard acknowledgments.
 `native` writes `TH_SYNC_WRITES=false` and is Sui's production tier, because Sui
 runs with db sync disabled; in external mode a stated
 `live_nvme.leased_durability` must name the same tier or the run is refused
-before replay. The runner sets the campaign knobs explicitly and refuses an
+before replay. `--visibility native|global_prefix` (default `native`) and
+`--recovery native|committed_witness` (default `native`) select the coordinator
+contract. `native` is the single-host contract: a write is visible when its own
+batch is inserted (no cross-owner prefix), and recovery replays every CRC-valid
+owner WAL frame, including an uncertain write whose reply was lost.
+`global_prefix`/`committed_witness` are opt-in arms. Only a non-default arm
+writes the key into the prepared coordinator document, so a native run is
+byte-identical to one prepared before the keys existed; both modes are always
+recorded in `external-manifest.json`, `results.json` and the launcher receipt,
+and an external `config.json`/manifest that states another mode is refused.
+The runner sets the campaign knobs explicitly and refuses an
 inherited `TH_*` variable it does not manage; every effective value is recorded
 in `results.json:knobs` and `results.json:environment`:
 `--driver-concurrency` (`SUI_CHECKPOINT_EXECUTION_MAX_CONCURRENCY`, default 4),
@@ -1008,7 +1018,7 @@ exported before the exact-owned fleet termination attempt.
   `/proc/PID/io` plus host swap/diskstats/meminfo. Host counters include desktop
   noise; OS read/write charges differ from logical WAL bytes and mapped reads.
 * Transport protocol is **9**, incompatible with prior endpoints. The current
-  experimental member format is batch v3 with CRC32/IEEE; whole-batch BLAKE2b,
+  experimental member format is batch v3 with CRC32/IEEE; whole-batch CRC32/IEEE,
   sealed-file retirement and separate inventory-witness counters remain.
   Response recheck wait/work/deferrals and output queue/submit/retire spans are monotonic
   local residence, may overlap existing timing and are not one-way network,
@@ -1211,8 +1221,9 @@ name, so a bucket lifecycle rule on `raw/` expires samples after 90 days.
 
 Give each runner knob once, to the launcher. `manual_sui.py` forwards
 `--owners`, `--durability-tier`, `--fragment-mib`, `--coordinator-cache-mib`,
-`--shard-cache-mib`, `--write-profile-limit` and `--resident-reads` to both
-`prepare_external.py` and `run.py`; do not repeat them after `--`.
+`--shard-cache-mib`, `--write-profile-limit` and `--resident-reads` (and, only
+for an opt-in arm, `--visibility`/`--recovery`) to both `prepare_external.py`
+and `run.py`; do not repeat them after `--`.
 `--` carries only `run.py` arguments such as `--driver-concurrency`,
 `--disk-sample-seconds`, `--checkpoints`, `--index-blob-cache-mib`,
 `--lifecycle-checks` and `--tail-checkpoints`.

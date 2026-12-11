@@ -20,7 +20,7 @@
 //! The scan reads only bytes the owner already adopted (`end` at or below the
 //! adopted end), so it never races a leased write; a corrupt group below that
 //! end is an error, never an end of history.
-use super::wal_replay::FRAME_BOUNDARY;
+use super::wal_replay::{FRAME_BOUNDARY, ReplayStart, StartProof};
 use super::*;
 use crate::distributed::codec::MEMBER_HEADER_LEN;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -62,8 +62,10 @@ pub struct RelocationPage {
 impl PartitionLog {
     /// Metadata of the complete batches in `[from, end)`. `end` must not
     /// exceed the adopted end; otherwise the page is empty with the current
-    /// `available_end`, a deferral and not an error. Takes `state` only to
-    /// copy the root and adopted end; reads and decoding run without it.
+    /// `available_end`, a deferral and not an error. A deferred page raises a
+    /// barrier demand so the syncer's adoption publishes leased bytes above
+    /// the adopted end before it persists. Takes `state` only to copy the
+    /// root and adopted end; reads and decoding run without it.
     pub fn relocation_page(
         &self,
         from: u64,
@@ -91,6 +93,15 @@ impl PartitionLog {
             }
         }
         if end > available_end {
+            // The cut is above the adopted end: leased bytes become visible
+            // in `appended_end` only when the syncer's adoption publishes
+            // them. Raise a barrier demand so the serving round adopts before
+            // it persists; the coordinator's next poll then sees the fresh
+            // end. Memory-only: this worker runs no file I/O, and a failed or
+            // ended frontier leaves the page deferred as before.
+            if let Some(frontier) = self.frontier.get() {
+                let _ = frontier.request_barrier_sync();
+            }
             return Ok(RelocationPage {
                 start,
                 available_end,
@@ -103,7 +114,11 @@ impl PartitionLog {
         // `end` whole, up to the adopted end, and name only its batches that
         // start below `end`.
         let page = self.replay_groups(
-            from..end,
+            ReplayStart {
+                at: from,
+                end,
+                proof: StartProof::Walk,
+            },
             available_end,
             root.as_deref(),
             None,

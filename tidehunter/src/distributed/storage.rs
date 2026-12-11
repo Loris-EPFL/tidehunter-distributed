@@ -22,6 +22,7 @@ use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use crate::wal::{PreparedWalWrite, Wal, WalError, WalWriter};
 use crate::{WalKind, WalLayout, WalPosition};
+use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -350,6 +351,14 @@ struct OpenLiveExtent {
     allocation: crate::wal::ExternalWalAllocation,
     adoption: super::nvmeof::live_storage::LiveAdoption,
     closing: bool,
+    /// The coordinator's committed-prefix witness: no own scan, adoption round
+    /// or replay may publish or read a frame ending above it. It starts at the
+    /// extent end (today's unbounded behaviour) and each declaration replaces
+    /// it with the declared frontier, never below what is already adopted.
+    committed_end: u64,
+    /// The declared tuple at `committed_end`, verified when an adoption round
+    /// reaches that frontier.
+    declared: Option<(u64, u64, [u8; 32])>,
     // Independent scratch for close and the revoked-tail seal scan.
     buffer: Vec<u8>,
     round: Arc<Mutex<AdoptionRound>>,
@@ -375,9 +384,24 @@ struct AdoptionRound {
 }
 
 const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-const ADOPTION_ROUND_FRAMES: usize = 32;
+/// Frames one adoption round validates and publishes. The coordinator coalesces
+/// one request per this many frames too, so one round usually answers one
+/// request.
+pub(crate) const ADOPTION_ROUND_FRAMES: usize = 32;
 const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
 const ADOPTION_PARALLEL_BYTES: u64 = 256 * 1024;
+
+/// Return a round's read allocations once every decoded slice of them is gone.
+/// `Bytes::into_vec` is zero-copy only while the handle is the sole owner, so
+/// this must run after the prepared frames and their published groups dropped;
+/// a slot the round did not use keeps the allocation it already holds.
+fn restore_adoption_owners(round: &mut AdoptionRound, owners: [Option<Bytes>; 2]) {
+    for (slot, owner) in round.buffers.iter_mut().zip(owners) {
+        if let Some(owner) = owner {
+            *slot = owner.into_vec();
+        }
+    }
+}
 
 struct PlannedLiveFrame {
     start: u64,
@@ -588,6 +612,9 @@ pub(crate) struct LiveTestAdoption {
     pub validate_worker_ns: u64,
     pub validate_wall_ns: u64,
     pub publish_state_ns: u64,
+    /// State-lock acquisitions of the publish phase. The contiguous validated
+    /// prefix publishes under one acquisition per round.
+    pub publish_locks: u64,
 }
 
 #[cfg(test)]
@@ -652,7 +679,17 @@ pub struct PartitionLog {
     // New file pins serialize only with retirement, never ordinary WAL fsync.
     // False permanently closes read admission after an interrupted retirement.
     read_admission: parking_lot::RwLock<bool>,
-    live_read_pins: std::sync::atomic::AtomicUsize,
+    // Serializes serving-stream retirements of this log from the counter
+    // reservation through commit or rollback, so a closed counter another pass
+    // observes always belongs to a committed pass. Lock order:
+    // `serving_retirement` -> `read_admission` (leaf below the lifecycle and
+    // inventory locks), and `serving_retirement` -> lifecycle -> inventory.
+    // The live-control gate sits above the lifecycle gate on the control paths
+    // that take it; no path takes this mutex while holding either.
+    serving_retirement: Mutex<()>,
+    /// Total record pins of this log. The handle is shared with the owner's
+    /// in-memory pins, which hold no log reference.
+    live_read_pins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     live_stream: bool,
     // Recovery of this handle stopped at a lost, torn or invalid frame and a valid
     // frame followed later: a hole below the recovered tail. Owner continuity input.
@@ -677,7 +714,7 @@ pub struct PartitionLog {
     #[cfg(test)]
     before_seal_sync: file_seal::TestPause,
     #[cfg(test)]
-    before_persist: file_seal::TestPause,
+    before_persist: file_seal::PersistPauseSlot,
     #[cfg(test)]
     fail_persist: AtomicBool,
     #[cfg(test)]
@@ -799,6 +836,12 @@ impl PartitionLog {
         .sync_all()?;
         let lock = DbLock::acquire(&path, Duration::ZERO)?;
         let (references, reference_writer) = ReferenceDirectory::open(&registration.config)?;
+        // A live owner never writes frames through its WAL maps: frames arrive
+        // over NVMe-oF into the target file and adoption/replay read with
+        // `pread`. A non-live owner does append through the writer map, but
+        // those writes fault the pages they touch anyway. In both modes
+        // `MAP_POPULATE` would only pre-fault the writer fragment and its two
+        // lookahead fragments of a freshly allocated WAL, so open without it.
         let wal = Wal::open_owner(&path, registration.config.layout(), metrics, prewrite)?;
         wal.persist_registered_files()?;
         install_metadata(&path, REGISTRATION, &metadata)?;
@@ -840,7 +883,8 @@ impl PartitionLog {
             serve_unsynced: AtomicBool::new(false),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
-            live_read_pins: std::sync::atomic::AtomicUsize::new(0),
+            serving_retirement: Mutex::new(()),
+            live_read_pins: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             live_stream: false,
             recovery_hole: false,
             #[cfg(test)]
@@ -857,7 +901,7 @@ impl PartitionLog {
             #[cfg(test)]
             before_seal_sync: Mutex::new(None),
             #[cfg(test)]
-            before_persist: Mutex::new(None),
+            before_persist: file_seal::PersistPauseSlot::default(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
             #[cfg(test)]
@@ -1160,12 +1204,49 @@ impl PartitionLog {
         Some((next.extent.clone(), next.lease))
     }
 
+    /// Materialize exactly the fragment the next grant will expose: bounded
+    /// lookahead of one, not a whole-file fill. Best effort; a failed fill
+    /// leaves the grant path's cold fallback as the retry. The mapper
+    /// serializes fills and refuses any fragment below the grant watermark, so
+    /// this can never rewrite a granted fragment.
+    pub fn prepare_live_fragments(&self) {
+        let config = self.config();
+        let (position, preparer) = {
+            let state = self.state.lock();
+            if !state.live || state.sealed || state.is_sealing() || state.poison.is_some() {
+                return;
+            }
+            let Some(writer) = state.writer.as_ref() else {
+                return;
+            };
+            (writer.position(), writer.external_file_preparer())
+        };
+        let fragment = position - position % config.fragment_bytes;
+        if preparer.ensure_fragment(fragment).is_err() {
+            self.state
+                .lock()
+                .live_file_preparation
+                .live_file_prepare_failures += 1;
+        }
+    }
+
+    /// Prepare the next file and the fragment the next grant will expose.
+    /// Preparing a file implies its first lease fragment is materialized, so a
+    /// grant that follows a completed preparation never pays the cold fill.
+    pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
+        let prepared = self.prepare_next_live_file_inner();
+        if prepared.is_ok() {
+            self.prepare_live_fragments();
+        }
+        prepared
+    }
+
     /// Prepare the file after the durable namespace highwater, or the file the
     /// allocator is in when no namespace is published yet (the first file of a
     /// fenced epoch). At most one file beyond the allocator-position file (two
     /// beyond the last grant with two-fragment files). Allocation/file sync run
     /// unlocked; publication uses persistence -> state.
-    pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
+    fn prepare_next_live_file_inner(&self) -> Result<Option<u64>, StorageError> {
         use crate::wal::position::WalFileId;
         let config = self.config();
         let live = |state: &State| {
@@ -1347,7 +1428,41 @@ impl PartitionLog {
         }
         // State may have changed while waiting for persistence. Recheck authority,
         // lifecycle, token, geometry and readiness before any allocator mutation.
-        let (range, _ready) = self.validate_live_extent_grant(&state, authority, after)?;
+        let (mut range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
+        // A synchronous-tier lease must never expose a fallocated fragment:
+        // every DSYNC/FUA frame that lands in one pays an extent conversion plus
+        // a metadata journal commit on the acknowledgement path. The background
+        // preparer normally filled the next fragment before publishing
+        // readiness; this is the cold fallback, and it fills exactly this
+        // fragment, never the whole file. `fragment_ready` gates every grant and
+        // only a completed, data-synced fill of that fragment raises it; the
+        // preparation also refuses any fragment below the grant watermark, so a
+        // fill can never rewrite bytes the coordinator already names. Holding
+        // persistence freezes the writer position, so the validated range
+        // cannot move while its fragment is prepared.
+        let fragment = {
+            let len = self.config().fragment_bytes;
+            range.start - range.start % len
+        };
+        let preparer = if ready {
+            None
+        } else {
+            Some(
+                state
+                    .writer
+                    .as_ref()
+                    .ok_or(StorageError::Sealed)?
+                    .external_file_preparer(),
+            )
+        };
+        if let Some(preparer) = preparer {
+            drop(state);
+            preparer
+                .ensure_fragment(fragment)
+                .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
+            state = self.state.lock();
+            range = self.validate_live_extent_grant(&state, authority, after)?.0;
+        }
         let start = range.start;
         let previous_namespace = state.namespace_synced_file.map(|file| file.as_u64());
         let (extent, mut profile) =
@@ -1368,9 +1483,8 @@ impl PartitionLog {
                     0,
                 );
                 #[cfg(test)]
-                if let Some((entered, resume)) = self.before_persist.lock().take() {
-                    let _ = entered.send(());
-                    let _ = resume.recv();
+                if let Some(pause) = self.before_persist.take_uncovering() {
+                    pause.park();
                 }
                 // No bytes have been granted yet. Persist preallocation and the
                 // final inode size before making its directory witness durable.
@@ -1481,13 +1595,17 @@ impl PartitionLog {
         }
         let end = start.checked_add(len).ok_or(StorageError::Capacity)?;
         let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
+        let fragment = start - start % config.fragment_bytes;
+        let preparer = state
+            .writer
+            .as_ref()
+            .ok_or(StorageError::Sealed)?
+            .external_file_preparer();
+        // Allocation, namespace and the fragment's own block state all gate the
+        // grant: a synchronous-tier lease may not expose a fallocated fragment.
         let ready = state.namespace_synced_file.is_some_and(|last| last >= file)
-            && state
-                .writer
-                .as_ref()
-                .ok_or(StorageError::Sealed)?
-                .external_file_preparer()
-                .is_ready(file);
+            && preparer.is_ready(file)
+            && preparer.is_fragment_ready(fragment);
         Ok((start..end, ready))
     }
 
@@ -1517,6 +1635,14 @@ impl PartitionLog {
             .ok_or(StorageError::Sealed)?
             .reserve_external((end - start) as u32)
             .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
+        // No fill may touch this fragment again: the coordinator can name its
+        // bytes from the moment this grant returns.
+        state
+            .writer
+            .as_ref()
+            .ok_or(StorageError::Sealed)?
+            .external_file_preparer()
+            .note_granted_through(end);
         let reserve_ns = duration_ns(reserve_started.elapsed());
         let metadata = allocation
             .file
@@ -1554,6 +1680,8 @@ impl PartitionLog {
             },
             extent: extent.clone(),
             closing: false,
+            committed_end: extent.end,
+            declared: None,
             allocation,
             buffer: Vec::new(),
             round: Arc::new(Mutex::new(AdoptionRound::default())),
@@ -1588,7 +1716,29 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.adopt_live_extent_impl(authority, token, through, close, None)
+        self.adopt_live_extent_impl(authority, token, through, close, None, None)
+    }
+
+    /// Adoption bounded and verified by the coordinator's committed-prefix
+    /// witness (design §6.2): nothing above `witness.committed_end` is adopted,
+    /// and an adoption that reaches that frontier must reproduce its receipt
+    /// count and digest exactly, or the round is refused instead of silently
+    /// truncated.
+    pub fn adopt_live_extent_witnessed(
+        &self,
+        authority: RequestAuthority,
+        token: [u8; 16],
+        through: u64,
+        close: bool,
+        witness: Option<&super::nvmeof::live_storage::LiveCommitWitness>,
+    ) -> Result<
+        (
+            super::nvmeof::live_storage::LiveAdoption,
+            super::tcp::AdoptProfile,
+        ),
+        StorageError,
+    > {
+        self.adopt_live_extent_impl(authority, token, through, close, None, witness)
     }
 
     pub fn self_adopt_live_extent(&self) -> Result<(), StorageError> {
@@ -1608,6 +1758,13 @@ impl PartitionLog {
         #[cfg(test)]
         self.pause_live_at(LivePausePoint::ScanSnapshot);
         if let Some((token, end, observed)) = pending {
+            // The owner's own scan is the read-path durability helper, not the
+            // coordinator's declaration: it publishes receipts this owner can
+            // name, and nothing it publishes becomes coordinator-visible (a
+            // replay is bounded by the opt-in witness, or by its own
+            // contiguous prefix under the default `native` contract). The
+            // declaration bounds the adoption requests it answers and the
+            // sealed replay.
             self.adopt_live_extent_impl(
                 RequestAuthority {
                     epoch: self.config().inventory.epoch,
@@ -1616,7 +1773,93 @@ impl PartitionLog {
                 end,
                 false,
                 Some(observed),
+                None,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Apply one committed-prefix witness declaration to the open extent.
+    ///
+    /// The witness is monotone (I10): each declaration of the same extent cuts
+    /// at least as far as the previous one, so the adopted frontier never
+    /// regresses. When the already-adopted prefix reaches the declared
+    /// frontier, the receipt count and digest must match it exactly, so a
+    /// coordinator that disagrees with the owner about what was committed
+    /// learns it here instead of publishing a different prefix.
+    fn declare_live_witness(
+        &self,
+        state: &mut State,
+        token: [u8; 16],
+        through: u64,
+        witness: &super::nvmeof::live_storage::LiveCommitWitness,
+    ) -> Result<(), StorageError> {
+        if witness.token != token {
+            return Err(StorageError::Invalid(
+                "committed witness names another extent",
+            ));
+        }
+        if witness.epoch != self.config().inventory.epoch {
+            return Err(StorageError::Invalid(
+                "committed witness names another epoch",
+            ));
+        }
+        let Some(open) = state
+            .open_live_extent
+            .as_mut()
+            .filter(|open| open.extent.token == token)
+        else {
+            // A stale declaration for an extent this owner already retired
+            // bounds nothing; the adoption status check answers the request.
+            return Ok(());
+        };
+        // A packed stream commits at an exact frame end, which is 8-aligned
+        // but not necessarily page-aligned. A block-layout stream only ever
+        // declares a page-aligned end, so accepting every 8-aligned end keeps
+        // the block rule and admits packed frames without a wire mode field.
+        if witness.start != open.extent.start
+            || witness.committed_end > open.extent.end
+            || !witness.committed_end.is_multiple_of(8)
+        {
+            return Err(StorageError::Invalid(
+                "committed witness geometry differs from the extent",
+            ));
+        }
+        // The owner's own opportunistic scan can run ahead of the first
+        // declaration; it cannot un-adopt what it already published. The bound
+        // is therefore the witness, never below the adopted frontier, and it
+        // only ever tightens from the extent end.
+        let bound = witness.committed_end.max(open.adoption.adopted_end);
+        open.committed_end = bound;
+        if witness.committed_end >= open.adoption.adopted_end {
+            open.declared = Some((
+                witness.committed_end,
+                witness.receipt_count,
+                witness.receipt_digest,
+            ));
+        } else {
+            // The declared frontier is behind what this owner already
+            // published: nothing at it can be verified, and the frame above it
+            // never becomes visible through the coordinator (the replay is
+            // itself bounded by this witness).
+            open.declared = None;
+        }
+        if through > open.committed_end {
+            return Err(StorageError::Invalid(
+                "adoption extends beyond the committed witness",
+            ));
+        }
+        // The owner may have adopted exactly this prefix before the witness
+        // arrived (its own scan is unbounded until the first declaration). The
+        // digest then decides, and a mismatch is a lost-ack disagreement, not
+        // a truncation.
+        if open.adoption.adopted_end == witness.committed_end
+            && (open.adoption.receipt_count != witness.receipt_count
+                || open.adoption.receipt_digest != witness.receipt_digest)
+        {
+            return Err(StorageError::Invalid(
+                "live adoption receipt count or digest differs from the committed witness",
+            ));
         }
         Ok(())
     }
@@ -1628,6 +1871,7 @@ impl PartitionLog {
         through: u64,
         close: bool,
         opportunistic: Option<super::nvmeof::live_storage::LiveAdoption>,
+        witness: Option<&super::nvmeof::live_storage::LiveCommitWitness>,
     ) -> Result<
         (
             super::nvmeof::live_storage::LiveAdoption,
@@ -1640,6 +1884,13 @@ impl PartitionLog {
         let result = (|| {
             if authority.epoch != self.config().inventory.epoch {
                 return Err(StorageError::Fenced);
+            }
+            // I9: the declaration bounds this adoption before any byte is
+            // planned, and an adoption declared past the witness is refused
+            // rather than silently truncated.
+            if let Some(witness) = witness {
+                let mut state = self.state.lock();
+                self.declare_live_witness(&mut state, token, through, witness)?;
             }
             // A round publishes up to 32 frames or drains pressure. Larger
             // rounds reduce attempts; each successful frame still advances by
@@ -1657,6 +1908,20 @@ impl PartitionLog {
                         opportunistic.as_ref(),
                     )? {
                         return Ok(summary);
+                    }
+                    // A probe of a prefix the owner already adopted is answered
+                    // from memory under this lock, before the extent's round
+                    // gate: a background round can hold that gate across a
+                    // stalled read. `adopted_end` is prefix-monotone and only
+                    // published under this lock, and a round only publishes
+                    // above its own cursor, so this snapshot is the same answer
+                    // the gated path returns when nothing is left to publish
+                    // below `through`.
+                    if !close
+                        && let Some(open) = state.open_live_extent.as_ref()
+                        && through <= open.adoption.adopted_end
+                    {
+                        return Ok(open.adoption.clone());
                     }
                     Arc::clone(
                         &state
@@ -1702,9 +1967,10 @@ impl PartitionLog {
                     )
                 };
                 // Two reusable read buffers: 2 x 64 MiB maximum capacity.
-                // At most 32 results are held, whose encoded-frame bytes total
-                // <= 8 MiB, or one oversized frame <= 64 MiB. Existing detached
-                // group/batch decode storage is bounded by that same input.
+                // Each round hands one buffer per half to the decoders as the
+                // owner of its frames, so at most 32 validated groups (<= 8 MiB
+                // of frames, or one oversized frame <= 64 MiB) slice those two
+                // allocations instead of holding detached copies of them.
                 #[cfg(test)]
                 let wall_started = Instant::now();
                 #[cfg(test)]
@@ -1756,26 +2022,69 @@ impl PartitionLog {
                 let [first_buffer, second_buffer] = &mut round.buffers;
                 let (first_plans, second_plans) = plans[..count].split_at_mut(split);
                 let (first_results, second_results) = prepared[..count].split_at_mut(split);
+                // One owner per half. Every planned frame of a half is read into
+                // its own window of that allocation, then decoded as a slice of
+                // it: no frame or member payload is copied. The owner must not be
+                // refilled while decoded slices live, so it is returned here and
+                // reclaimed after publication drops those slices.
                 let validate = |plans: &mut [Option<PlannedLiveFrame>],
                                 results: &mut [Option<PreparedLiveFrame>],
-                                buffer: &mut Vec<u8>| {
+                                buffer: &mut Vec<u8>|
+                 -> (Option<Bytes>, u64) {
                     #[cfg(test)]
                     let started = Instant::now();
-                    for (plan, result) in plans.iter_mut().zip(results) {
+                    let mut owned = std::mem::take(buffer);
+                    let mut filled = 0usize;
+                    let mut consumed = 0usize;
+                    let mut read_failed = None;
+                    for (index, plan) in plans.iter().enumerate() {
+                        let Some(plan) = plan.as_ref() else {
+                            break;
+                        };
+                        consumed = index + 1;
+                        if plan.probe.is_err() {
+                            break;
+                        }
+                        let offset = filled;
+                        let end = offset + plan.len as usize;
+                        if owned.len() < end {
+                            owned.resize(end, 0);
+                        }
+                        if file
+                            .read_exact_at(&mut owned[offset..end], plan.start % file_bytes)
+                            .is_err()
+                        {
+                            read_failed = Some(index);
+                            break;
+                        }
+                        filled = end;
+                    }
+                    let frames = Bytes::from(owned);
+                    let mut offset = 0usize;
+                    for (index, (plan, result)) in plans.iter_mut().zip(results).enumerate() {
+                        if index >= consumed {
+                            break;
+                        }
                         let Some(plan) = plan.take() else {
                             break;
                         };
-                        let validated = plan.probe.and_then(|probe_crc| {
-                            let validated = self.validate_planned_frame(
-                                &file, buffer, plan.start, plan.len, file_bytes, 0,
-                            )?;
-                            // Re-read the full frame, but never attach authority
-                            // to a different CRC than the boundary probe saw.
-                            if validated.crc != probe_crc {
-                                return Err(StorageError::IncompleteLiveFrame);
+                        let len = plan.len as usize;
+                        let validated = match plan.probe {
+                            Ok(probe_crc) if Some(index) != read_failed => {
+                                let frame = frames.slice(offset..offset + len);
+                                self.decode_live_frame(&frame).and_then(|validated| {
+                                    // Re-read the full frame, but never attach
+                                    // authority to a different CRC than the
+                                    // boundary probe saw.
+                                    if validated.crc != probe_crc {
+                                        return Err(StorageError::IncompleteLiveFrame);
+                                    }
+                                    Ok(validated)
+                                })
                             }
-                            Ok(validated)
-                        });
+                            _ => Err(StorageError::IncompleteLiveFrame),
+                        };
+                        offset += len;
                         let failed = validated.is_err();
                         *result = Some(PreparedLiveFrame {
                             start: plan.start,
@@ -1788,14 +2097,14 @@ impl PartitionLog {
                     }
                     #[cfg(test)]
                     {
-                        duration_ns(started.elapsed())
+                        (Some(frames), duration_ns(started.elapsed()))
                     }
                     #[cfg(not(test))]
                     {
-                        0u64
+                        (Some(frames), 0u64)
                     }
                 };
-                let (first_ns, second_ns) = if parallel {
+                let ((first_owner, first_ns), (second_owner, second_ns)) = if parallel {
                     std::thread::scope(|scope| {
                         let worker =
                             scope.spawn(|| validate(second_plans, second_results, second_buffer));
@@ -1807,7 +2116,10 @@ impl PartitionLog {
                         (first, second)
                     })
                 } else {
-                    (validate(first_plans, first_results, first_buffer), 0)
+                    (
+                        validate(first_plans, first_results, first_buffer),
+                        (None, 0),
+                    )
                 };
                 #[cfg(test)]
                 {
@@ -1823,92 +2135,136 @@ impl PartitionLog {
                 let _ = (first_ns, second_ns);
                 #[cfg(test)]
                 self.pause_live_at(LivePausePoint::ValidatedBeforePublish);
+                #[cfg(feature = "test-utils")]
+                {
+                    let validated_frames = prepared
+                        .iter()
+                        .filter(|frame| frame.as_ref().is_some_and(|frame| frame.validated.is_ok()))
+                        .count();
+                    self.test_adoption_pause(cursor, through, validated_frames);
+                }
                 let mut pressure = None;
                 let mut incomplete_summary = None;
                 #[cfg(test)]
                 let frames_before = profile.frames;
-                let mut adopted_end = cursor;
+                #[cfg(test)]
+                let publish_started = Instant::now();
+                // Publish the whole contiguous validated prefix under ONE state
+                // acquisition. Only the bytes above ran without it; a frame
+                // past the first validation failure was never prepared, so the
+                // adopted cursor stops at the last validated frame and the next
+                // round retries the rest. Identity, cursor and lifecycle are
+                // rechecked here, after the unlocked work, under that lock.
+                let mut state = self.state.lock();
+                #[cfg(test)]
+                {
+                    state.live_test_diagnostics.adoption.publish_locks += 1;
+                }
+                if let Some(summary) =
+                    Self::adoption_status(&state, token, through, close, opportunistic.as_ref())?
+                {
+                    adoption_round_span.end_at(summary.adopted_end);
+                    return Ok(summary);
+                }
+                let cursor_now = state
+                    .open_live_extent
+                    .as_ref()
+                    .ok_or(StorageError::Poisoned)?
+                    .adoption
+                    .adopted_end;
+                if cursor_now != cursor {
+                    // A concurrent control moved the cursor after the unlocked
+                    // validation. Discard the stale prefix; the next round
+                    // replans from the real cursor.
+                    drop(state);
+                    adoption_round_span.end_at(cursor_now);
+                    drop(prepared);
+                    restore_adoption_owners(&mut round, [first_owner, second_owner]);
+                    continue 'rounds;
+                }
+                let mut open = state
+                    .open_live_extent
+                    .take()
+                    .ok_or(StorageError::Poisoned)?;
+                let mut failure = None;
                 for PreparedLiveFrame {
                     start,
                     len,
                     validated,
                 } in prepared.into_iter().flatten()
                 {
-                    let mut state = self.state.lock();
-                    #[cfg(test)]
-                    let publish_started = Instant::now();
-                    if let Some(summary) = Self::adoption_status(
-                        &state,
-                        token,
-                        through,
-                        close,
-                        opportunistic.as_ref(),
-                    )? {
-                        adoption_round_span.end_at(summary.adopted_end);
-                        return Ok(summary);
-                    }
-                    let open = state
-                        .open_live_extent
-                        .as_ref()
-                        .ok_or(StorageError::Poisoned)?;
-                    if open.adoption.adopted_end != start {
-                        adoption_round_span.end_at(open.adoption.adopted_end);
-                        continue 'rounds;
-                    }
-                    let mut open = state
-                        .open_live_extent
-                        .take()
-                        .ok_or(StorageError::Poisoned)?;
                     let result = validated.and_then(|validated| {
                         self.publish_adoption_frame(&mut state, &mut open, start, len, validated)
                     });
-                    let cursor = open.adoption.adopted_end;
-                    adopted_end = cursor;
-                    adoption_round_span.set_end_a(cursor);
-                    let summary = open.adoption.clone();
-                    state.open_live_extent = Some(open);
+                    adoption_round_span.set_end_a(open.adoption.adopted_end);
                     #[cfg(test)]
-                    {
+                    if matches!(result, Ok(LiveFrameStep::Adopted)) {
                         let diagnostics = &mut state.live_test_diagnostics.adoption;
-                        diagnostics.publish_state_ns += duration_ns(publish_started.elapsed());
-                        if matches!(result, Ok(LiveFrameStep::Adopted)) {
-                            diagnostics.frames += 1;
-                            diagnostics.bytes += len;
-                        }
+                        diagnostics.frames += 1;
+                        diagnostics.bytes += len;
                     }
                     match result {
-                        Ok(LiveFrameStep::Adopted) => {
-                            profile.frames += 1;
-                            drop(state);
-                        }
+                        Ok(LiveFrameStep::Adopted) => profile.frames += 1,
                         Ok(LiveFrameStep::Pressure(demand)) => {
-                            pressure = Some((state, demand));
+                            pressure = Some(demand);
                             break;
                         }
                         Err(StorageError::IncompleteLiveFrame) if opportunistic.is_some() => {
-                            incomplete_summary = Some(summary);
+                            incomplete_summary = Some(open.adoption.clone());
                             break;
                         }
                         Err(error) => {
-                            state.poison =
-                                Some(if matches!(error, StorageError::IncompleteLiveFrame) {
-                                    WriterPoison::IncompleteLiveFrame
-                                } else {
-                                    WriterPoison::Fatal
-                                });
-                            adoption_round_span.end_at(adopted_end);
-                            return Err(error);
+                            failure = Some(error);
+                            break;
                         }
-                        Ok(LiveFrameStep::End) => {
-                            adoption_round_span.end_at(summary.adopted_end);
-                            return Ok(summary);
-                        }
+                        // A publish never reports `End`: the caller's frontier
+                        // check owns it. Stopping here re-plans once and answers
+                        // from the adopted summary.
+                        Ok(LiveFrameStep::End) => break,
                     }
+                }
+                // Publication consumed every prepared frame, so no decoded slice
+                // pins the round's read allocations any more.
+                restore_adoption_owners(&mut round, [first_owner, second_owner]);
+                let adopted_end = open.adoption.adopted_end;
+                // The round reached the declared frontier: the digest must be
+                // the one the coordinator committed. A mismatch means the two
+                // sides disagree about the committed prefix, so the round is
+                // refused instead of publishing it (design §6.2, test 6).
+                let witness_mismatch = open.declared.is_some_and(|(end, count, digest)| {
+                    open.adoption.adopted_end == end
+                        && (open.adoption.receipt_count != count
+                            || open.adoption.receipt_digest != digest)
+                });
+                if witness_mismatch && failure.is_none() {
+                    open.declared = None;
+                    failure = Some(StorageError::Invalid(
+                        "live adoption receipt count or digest differs from the committed witness",
+                    ));
+                }
+                state.open_live_extent = Some(open);
+                if let Some(error) = failure {
+                    // The validated prefix above stays published; only the
+                    // frame that failed and everything after it is unadopted.
+                    state.poison = Some(if matches!(error, StorageError::IncompleteLiveFrame) {
+                        WriterPoison::IncompleteLiveFrame
+                    } else {
+                        WriterPoison::Fatal
+                    });
+                    adoption_round_span.end_at(adopted_end);
+                    return Err(error);
+                }
+                #[cfg(test)]
+                {
+                    state.live_test_diagnostics.adoption.publish_state_ns +=
+                        duration_ns(publish_started.elapsed());
                 }
                 adoption_round_span.end_at(adopted_end);
                 drop(round);
-                if let Some((state, demand)) = pressure {
+                if let Some(demand) = pressure {
                     self.drain_adoption_pressure(state, demand)?;
+                } else {
+                    drop(state);
                 }
                 #[cfg(test)]
                 if profile.frames > frames_before {
@@ -2013,8 +2369,35 @@ impl PartitionLog {
         file_bytes: u64,
     ) -> [Option<PlannedLiveFrame>; ADOPTION_ROUND_FRAMES] {
         let mut plans = std::array::from_fn(|_| None);
+        if cursor >= through {
+            return plans;
+        }
+        // The block layout always starts a frame on a page boundary with a
+        // page-multiple length. Any other first frame is packed, and the round
+        // is planned by the exact-length scanner instead of one block probe per
+        // frame. This probe is also the round's first plan: the block path must
+        // keep exactly one header read per frame, because the CRC it publishes
+        // is the CRC of the header bytes that probe read, and re-reading the
+        // header would let a rewrite between the two reads publish a tail CRC
+        // the probed frame never had.
+        let first = self.probe_adoption_frame(file, buffer, cursor, through, end, file_bytes);
+        let block_shaped =
+            cursor.is_multiple_of(4096) && first.as_ref().is_ok_and(|len| len.is_multiple_of(4096));
+        if !block_shaped {
+            return self.plan_packed_round(file, buffer, cursor, through, end, file_bytes);
+        }
         let mut bytes = 0;
-        for slot in &mut plans {
+        // `block_shaped` just proved this probe succeeded, so slot 0 is the
+        // probe the loop would have run, not a re-read.
+        let len = first.as_ref().copied().unwrap_or(0);
+        plans[0] = Some(PlannedLiveFrame {
+            start: cursor,
+            len,
+            probe: first.map(|_| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]])),
+        });
+        cursor += len;
+        bytes += len;
+        for slot in &mut plans[1..] {
             if cursor >= through || bytes >= ADOPTION_ROUND_BYTES {
                 break;
             }
@@ -2040,6 +2423,96 @@ impl PartitionLog {
         plans
     }
 
+    /// Plan one adoption round of packed frames by their exact lengths. The
+    /// scanner reads four header bytes per frame; the frame body and its CRC
+    /// are validated by the round's existing readers. A shape break is
+    /// reported as the failing plan the block path would also produce, so the
+    /// round publishes exactly the valid prefix.
+    fn plan_packed_round(
+        &self,
+        file: &File,
+        buffer: &mut Vec<u8>,
+        cursor: u64,
+        through: u64,
+        end: u64,
+        file_bytes: u64,
+    ) -> [Option<PlannedLiveFrame>; ADOPTION_ROUND_FRAMES] {
+        let mut plans = std::array::from_fn(|_| None);
+        let max_frame =
+            (self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096;
+        let max_frame = max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64);
+        let scan = crate::distributed::group::packed::scan(
+            |offset, out| file.read_exact_at(out, offset % file_bytes),
+            cursor,
+            through,
+            end,
+            max_frame,
+            ADOPTION_ROUND_FRAMES,
+            None,
+        );
+        let scan = match scan {
+            Ok(scan) => scan,
+            Err(error) => {
+                plans[0] = Some(PlannedLiveFrame {
+                    start: cursor,
+                    len: 0,
+                    probe: Err(StorageError::Io(error)),
+                });
+                return plans;
+            }
+        };
+        let mut bytes = 0u64;
+        let mut index = 0usize;
+        let mut next = cursor;
+        for placed in &scan.frames {
+            if index == ADOPTION_ROUND_FRAMES || bytes >= ADOPTION_ROUND_BYTES {
+                break;
+            }
+            let len = u64::from(placed.len);
+            if bytes != 0 && len > ADOPTION_ROUND_BYTES - bytes {
+                break;
+            }
+            if buffer.len() < 8 {
+                buffer.resize(8, 0);
+            }
+            let probe = file
+                .read_exact_at(&mut buffer[..8], placed.start % file_bytes)
+                .map_err(Self::adoption_read_error)
+                .map(|()| u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]));
+            #[cfg(test)]
+            self.pause_live_at(LivePausePoint::FrameProbe);
+            let failed = probe.is_err();
+            plans[index] = Some(PlannedLiveFrame {
+                start: placed.start,
+                len,
+                probe,
+            });
+            bytes += len;
+            index += 1;
+            next = placed.start + len;
+            if failed {
+                return plans;
+            }
+        }
+        if index == scan.frames.len()
+            && index < ADOPTION_ROUND_FRAMES
+            && next < through
+            && bytes < ADOPTION_ROUND_BYTES
+            && matches!(
+                scan.stop,
+                crate::distributed::group::packed::ScanStop::Zero
+                    | crate::distributed::group::packed::ScanStop::Invalid
+            )
+        {
+            plans[index] = Some(PlannedLiveFrame {
+                start: next,
+                len: 0,
+                probe: Err(StorageError::IncompleteLiveFrame),
+            });
+        }
+        plans
+    }
+
     fn probe_adoption_frame(
         &self,
         file: &File,
@@ -2049,24 +2522,33 @@ impl PartitionLog {
         end: u64,
         file_bytes: u64,
     ) -> Result<u64, StorageError> {
-        if through - start < 4096 || end - start < 4096 {
+        // A packed frame can be a few hundred bytes and start inside a page,
+        // so the probe reads only the declared bytes, not a whole block. The
+        // block layout always declares at least one block and is unchanged by
+        // this bound.
+        if through - start < crate::distributed::group::packed::PACKED_MIN_FRAME_BYTES
+            || end - start < crate::distributed::group::packed::PACKED_MIN_FRAME_BYTES
+        {
             return Err(StorageError::IncompleteLiveFrame);
         }
-        if buffer.len() < 4096 {
-            buffer.resize(4096, 0);
+        let read_len = (through - start).min(end - start).min(4096) as usize;
+        if buffer.len() < read_len {
+            buffer.resize(read_len, 0);
         }
-        file.read_exact_at(&mut buffer[..4096], start % file_bytes)
+        file.read_exact_at(&mut buffer[..read_len], start % file_bytes)
             .map_err(Self::adoption_read_error)?;
         let len = u64::from(u32::from_be_bytes([
             buffer[0], buffer[1], buffer[2], buffer[3],
         ])) + 8;
         let max_frame =
             (self.config().group_limits.max_encoded_bytes as u64 + 8).div_ceil(4096) * 4096;
-        if !len.is_multiple_of(4096)
-            || len > max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64)
-            || len > through - start
-            || len > end - start
-        {
+        if !crate::distributed::group::packed::frame_len_is_valid(
+            len,
+            start,
+            through,
+            end,
+            max_frame.min(ADOPTION_MAX_FRAME_BYTES as u64),
+        ) {
             return Err(StorageError::IncompleteLiveFrame);
         }
         #[cfg(test)]
@@ -2074,36 +2556,62 @@ impl PartitionLog {
         Ok(len)
     }
 
-    fn validate_planned_frame(
+    /// Read one complete frame into `buffer` and hand the allocation to the
+    /// caller as the owner of those bytes. The returned `Bytes` pins it: nothing
+    /// may resize or refill `buffer` until every decoded slice is dropped, and
+    /// `Bytes::into_vec` then reclaims the same allocation.
+    fn read_frame_owned(
         &self,
         file: &File,
         buffer: &mut Vec<u8>,
         start: u64,
         len: u64,
         file_bytes: u64,
-        prefix_bytes: usize,
-    ) -> Result<ValidatedLiveFrame, StorageError> {
-        // Retain initialized high-water length. Requests re-read the whole frame;
-        // the locked seal fallback retains its already-probed first block.
+    ) -> Result<Bytes, StorageError> {
+        // Keep geometric reuse without allocating past the hard frame cap.
         if buffer.capacity() < len as usize {
-            // Keep geometric reuse without allocating past the hard frame cap.
             let capacity = (len as usize)
                 .max(buffer.capacity() * 2)
                 .min(ADOPTION_MAX_FRAME_BYTES);
             buffer.reserve_exact(capacity - buffer.len());
         }
-        if buffer.len() < len as usize {
-            buffer.resize(len as usize, 0);
-        }
-        if len as usize > prefix_bytes {
-            file.read_exact_at(
-                &mut buffer[prefix_bytes..len as usize],
-                start % file_bytes + prefix_bytes as u64,
-            )
+        // The whole frame is read here, including the block the boundary probe
+        // already inspected: the probe's copy must not be reused as the body of
+        // a buffer this call hands away.
+        buffer.resize(len as usize, 0);
+        file.read_exact_at(&mut buffer[..], start % file_bytes)
             .map_err(Self::adoption_read_error)?;
+        Ok(Bytes::from(std::mem::take(buffer)))
+    }
+
+    /// Verify and decode one complete live frame this call owns. The outer CRC,
+    /// live header, group geometry and every member run exactly the validations
+    /// the copied path ran; each member is a zero-copy slice of `frame`, so the
+    /// caller must keep that owner alive while the group is used.
+    fn decode_live_frame(&self, frame: &Bytes) -> Result<ValidatedLiveFrame, StorageError> {
+        let payload =
+            CrcFrame::read_from_bytes(frame, 0).map_err(|_| StorageError::IncompleteLiveFrame)?;
+        // Version 3 is the block layout (flag = block shift 12); version 2 is
+        // the exact packed layout, whose canonical length is the exact group
+        // payload and has no block tail.
+        if payload.len() + 8 != frame.len()
+            || payload.len() < 12
+            || !matches!(&payload[8..12], [0, 3, 0, 12] | [0, 2, 0, 0])
+        {
+            return Err(StorageError::IncompleteLiveFrame);
         }
-        let group = self.decode_live_frame(&buffer[..len as usize])?;
-        let crc = u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]);
+        let group = CompleteGroup::decode_owned(
+            &self.shape,
+            payload,
+            self.config().batch_limits,
+            self.config().group_limits,
+        )
+        .map_err(|_| StorageError::IncompleteLiveFrame)?;
+        for batch in group.batches() {
+            validate_batch(self.config(), batch).map_err(|_| StorageError::IncompleteLiveFrame)?;
+        }
+        // The outer CRC covered this header, so the value is the frame CRC.
+        let crc = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
         Ok(ValidatedLiveFrame { group, crc })
     }
 
@@ -2137,15 +2645,19 @@ impl PartitionLog {
             open.extent.end,
             open.extent.segment.bytes,
         )?;
-        let validated = self.validate_planned_frame(
+        let frame = self.read_frame_owned(
             &open.allocation.file,
             &mut open.buffer,
             start,
             len,
             open.extent.segment.bytes,
-            4096,
         )?;
-        self.publish_adoption_frame(state, open, start, len, validated)
+        let validated = self.decode_live_frame(&frame)?;
+        let step = self.publish_adoption_frame(state, open, start, len, validated)?;
+        // Publication dropped the group and every slice of `frame`, so the read
+        // allocation returns to the extent instead of being reallocated.
+        open.buffer = frame.into_vec();
+        Ok(step)
     }
 
     fn publish_adoption_frame(
@@ -2156,7 +2668,6 @@ impl PartitionLog {
         len: u64,
         validated: ValidatedLiveFrame,
     ) -> Result<LiveFrameStep, StorageError> {
-        use super::nvmeof::live_storage::extend_live_receipt_digest;
         let ValidatedLiveFrame { group, crc } = validated;
         for batch in group.batches() {
             if !matches!(
@@ -2196,18 +2707,14 @@ impl PartitionLog {
         }
         let mut credit = state.references.reserve_group(count, descriptors)?;
         state.poison = Some(WriterPoison::Fatal);
-        let receipts = self.publish_live_group(
+        self.publish_live_group(
             state,
+            &mut open.adoption,
             &group,
             WalPosition::new(start, len as u32),
             crc,
             &mut credit,
         )?;
-        for receipt in receipts {
-            open.adoption.receipt_digest =
-                extend_live_receipt_digest(open.adoption.receipt_digest, receipt);
-            open.adoption.receipt_count += 1;
-        }
         open.adoption.adopted_end = start + len;
         state.poison = None;
         Ok(LiveFrameStep::Adopted)
@@ -2310,18 +2817,24 @@ impl PartitionLog {
         end: u64,
         bytes: u64,
     ) -> Result<(), StorageError> {
-        let mut cursor = through;
+        // A packed prefix can end inside a page. The marker is a whole block,
+        // so it starts at the next page boundary and the zero padding below it
+        // is part of the last page write (design §15.4). A block-aligned
+        // frontier keeps the earlier rule exactly.
+        let marker = if through.is_multiple_of(4096) {
+            through
+        } else {
+            crate::distributed::group::packed::page_ceil(through)
+        };
+        let mut cursor = marker;
         // At most ceil(extent remainder / 1 MiB) positional reads, with no
         // partition lock held. An extent is strictly smaller than 1 GiB.
         while cursor < end {
             let len = (end - cursor).min(1024 * 1024) as usize;
             buffer.resize(len, 0);
             file.read_exact_at(buffer, cursor % bytes)?;
-            let first = cursor == through;
-            if (first && buffer[..8] != [255; 8])
-                || buffer[if first { 8 } else { 0 }..]
-                    .iter()
-                    .any(|byte| *byte != 0)
+            let first = cursor == marker;
+            if (first && buffer[..8] != [255; 8]) || !all_zero(&buffer[if first { 8 } else { 0 }..])
             {
                 return Err(StorageError::IncompleteLiveFrame);
             }
@@ -2351,6 +2864,82 @@ impl PartitionLog {
         }
     }
 
+    /// Test-only crash rendezvous between frame validation and publication.
+    ///
+    /// With `TIDEHUNTER_TEST_ADOPTION_PAUSE` set, the first round that declares
+    /// at least eight validated frames while the previous adopted prefix is
+    /// fully durable publishes a JSON summary of the durable prefix and stops
+    /// the process with `SIGSTOP`. A kernel crash proof then sends `SIGKILL`,
+    /// so the crash lands exactly in the validated-but-unpublished window.
+    /// A production build compiles this method out.
+    #[cfg(feature = "test-utils")]
+    fn test_adoption_pause(&self, cursor: u64, through: u64, validated_frames: usize) {
+        use std::sync::OnceLock;
+        static DUMP: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        let Some(path) = DUMP.get_or_init(|| {
+            std::env::var_os("TIDEHUNTER_TEST_ADOPTION_PAUSE").map(std::path::PathBuf::from)
+        }) else {
+            return;
+        };
+        if validated_frames < 8 {
+            return;
+        }
+        let (summary, progress) = {
+            let state = self.state.lock();
+            let Some(open) = state.open_live_extent.as_ref() else {
+                return;
+            };
+            (
+                open.adoption.clone(),
+                state.progress.snapshot(state.appended_end),
+            )
+        };
+        if summary.receipt_count == 0 || progress.synced_end < summary.adopted_end {
+            // The crash must recover a non-empty published prefix, so wait for
+            // a round whose predecessor is already durable.
+            return;
+        }
+        let record = serde_json::json!({
+            "cursor": cursor,
+            "through": through,
+            "planned_frames": validated_frames,
+            "summary_before": {
+                "token": summary.token,
+                "adopted_end": summary.adopted_end,
+                "receipt_count": summary.receipt_count,
+                "receipt_digest": summary.receipt_digest,
+                "closed": summary.closed,
+            },
+            "appended_end": progress.appended_end,
+            "synced_end": progress.synced_end,
+            "synced_sequence": progress.synced.map(|version| {
+                serde_json::json!({"epoch": version.epoch, "sequence": version.sequence})
+            }),
+            "process_id": std::process::id(),
+        });
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            // One dump per proof; a later round must not overwrite the record.
+            Err(_) => return,
+        };
+        use std::io::Write as _;
+        if file
+            .write_all(&serde_json::to_vec_pretty(&record).unwrap_or_default())
+            .and_then(|_| file.sync_all())
+            .is_err()
+        {
+            return;
+        }
+        drop(file);
+        // SIGSTOP is uncatchable; the driver owns SIGCONT/SIGKILL.
+        // SAFETY: raise only takes this process's signal number.
+        unsafe { libc::raise(libc::SIGSTOP) };
+    }
+
     /// Take the armed hook of `point`, if any. The caller runs it, so it can
     /// record that the armed point engaged before it blocks.
     #[cfg(test)]
@@ -2370,36 +2959,22 @@ impl PartitionLog {
         let _ = resume.recv();
     }
 
-    fn decode_live_frame(&self, frame: &[u8]) -> Result<CompleteGroup, StorageError> {
-        let payload =
-            CrcFrame::read_from_slice(frame, 0).map_err(|_| StorageError::IncompleteLiveFrame)?;
-        if payload.len() + 8 != frame.len() || payload.len() < 12 || payload[8..12] != [0, 3, 0, 12]
-        {
-            return Err(StorageError::IncompleteLiveFrame);
-        }
-        let group = CompleteGroup::decode_slice(
-            &self.shape,
-            payload,
-            self.config().batch_limits,
-            self.config().group_limits,
-        )
-        .map_err(|_| StorageError::IncompleteLiveFrame)?;
-        for batch in group.batches() {
-            validate_batch(self.config(), batch).map_err(|_| StorageError::IncompleteLiveFrame)?;
-        }
-        Ok(group)
-    }
-
+    /// Publish one validated frame's batches and fold its receipts into the
+    /// extent's adoption proof. The digest and count move only after the whole
+    /// frame publishes, so a failed publish leaves the proof unchanged.
     fn publish_live_group(
         &self,
         state: &mut State,
+        adoption: &mut super::nvmeof::live_storage::LiveAdoption,
         group: &CompleteGroup,
         position: WalPosition,
         crc: u32,
         credit: &mut super::reference_directory::MetadataCredit,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
+    ) -> Result<(), StorageError> {
+        use super::nvmeof::live_storage::extend_live_receipt_digest;
         let group_end = position.offset() + position.frame_len() as u64;
-        let mut receipts = Vec::with_capacity(group.batches().len());
+        let mut receipt_digest = adoption.receipt_digest;
+        let mut receipt_count = adoption.receipt_count;
         let mut metadata = Vec::with_capacity(group.batches().len());
         for (batch, offset) in group.batches().iter().zip(group.batch_offsets()) {
             let receipt = receipt_for(
@@ -2407,6 +2982,8 @@ impl PartitionLog {
                 batch,
                 member_position(position, *offset, batch),
             );
+            receipt_digest = extend_live_receipt_digest(receipt_digest, receipt);
+            receipt_count += 1;
             let descriptors: Box<[_]> = batch.record_descriptors().into();
             let batch_credit = credit.take_batch(descriptors.len())?;
             metadata.push(
@@ -2420,7 +2997,6 @@ impl PartitionLog {
                 )
                 .with_credit(batch_credit),
             );
-            receipts.push(receipt);
         }
         state.references.publish_group(metadata)?;
         #[cfg(test)]
@@ -2467,7 +3043,9 @@ impl PartitionLog {
             digest: tail.digest(),
         });
         state.stats.appended_groups += 1;
-        Ok(receipts)
+        adoption.receipt_digest = receipt_digest;
+        adoption.receipt_count = receipt_count;
+        Ok(())
     }
 
     /// Construct a one-batch group. Callers that need throughput group several
@@ -2851,25 +3429,14 @@ impl PartitionLog {
         self.persist_scope(PersistScope::Appended, None)
     }
 
-    /// Durable-progress nudge on a live stream: make everything appended durable
-    /// and install the strict live root over it, so the next report covers it (see
+    /// Synchronous live-progress barrier: make everything appended durable and
+    /// install the strict live root over it, so the next report covers it (see
     /// [`Self::durable_progress`]). A no-op when the report already covers the
     /// appended end, as on a recovered handle. Returns false when the stream is not
     /// live: its reports follow every sync, so the syncer serves the nudge.
+    /// The durable-progress nudge does not run this on its worker: it raises the
+    /// barrier demand through [`Self::request_live_barrier`] and parks.
     pub fn persist_live_progress(&self) -> Result<bool, StorageError> {
-        // Test hooks sit before the idle early return, so a nudge that finds
-        // everything already persisted still reaches them. They run with no
-        // lock held and only on a live stream, like the returns below.
-        #[cfg(test)]
-        if self.state.lock().live {
-            self.pause_live_at(LivePausePoint::ProgressBeforePersist);
-            if self.fail_live_progress.swap(false, Ordering::AcqRel) {
-                self.failed_live_progress.store(true, Ordering::Release);
-                return Err(StorageError::Io(io::Error::other(
-                    "injected live progress failure",
-                )));
-            }
-        }
         {
             let state = self.state.lock();
             if !state.live {
@@ -2881,6 +3448,67 @@ impl PartitionLog {
         }
         self.persist_scope(PersistScope::Appended, None)?;
         Ok(true)
+    }
+
+    /// The test hooks of a durable-progress nudge: the progress-persist pause
+    /// and the injected nudge failure. They run at the top of every live nudge,
+    /// before anything is inspected, including a nudge whose report is already
+    /// current, exactly where the inline barrier's hooks used to sit. The
+    /// injected failure errors the nudge when armed.
+    #[cfg(test)]
+    pub(crate) fn progress_nudge_hooks(&self) -> Result<(), StorageError> {
+        // The hooks run with no lock held and only on a live stream.
+        if self.state.lock().live {
+            self.pause_live_at(LivePausePoint::ProgressBeforePersist);
+            if self.fail_live_progress.swap(false, Ordering::AcqRel) {
+                self.failed_live_progress.store(true, Ordering::Release);
+                return Err(StorageError::Io(io::Error::other(
+                    "injected live progress failure",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The durable-progress nudge's work signal, from one state lock and no
+    /// file I/O: the durable progress snapshot, plus whether the open live
+    /// extent still holds leased bytes the owner has not adopted. Unadopted
+    /// bytes are invisible to `appended_end` until the syncer's adoption
+    /// publishes them, so the snapshot alone cannot tell a nudge whether the
+    /// syncer has work. The adoption scan reads the WAL file and belongs to
+    /// the syncer thread: a control worker that ran the scan inline was held
+    /// for minutes behind a stalled disk. The second element over-approximates
+    /// (extent capacity alone sets it): a nudge that raises on it costs the
+    /// syncer one round that adopts nothing new, and the round's scan
+    /// resolves written versus unwritten bytes.
+    pub fn nudge_progress(&self) -> (LogDurableProgress, bool) {
+        let state = self.state.lock();
+        let unadopted = state
+            .open_live_extent
+            .as_ref()
+            .is_some_and(|open| open.adoption.adopted_end < open.extent.end);
+        (state.progress.snapshot(state.appended_end), unadopted)
+    }
+
+    /// The worker-side step of a durable-progress nudge: a barrier demand is
+    /// raised on the log's syncer. This never syncs on the calling thread: the
+    /// nudge parks in the progress hub, and the syncer's barrier round serves
+    /// the demand and publishes the report the poll wakes on. The nudge's test
+    /// hooks run before this, on every live nudge, in
+    /// [`Self::progress_nudge_hooks`]. Returns the frontier position the demand
+    /// covers and the raise epoch: the count of demands raised so far. The
+    /// serving round publishes the epoch through
+    /// [`super::durability::frontier::Frontier::note_barrier_served`], which is
+    /// what a parked nudge waits for. A failed or ended syncer is an error, so
+    /// the poll answers with a retryable class instead of waiting for a
+    /// barrier that can never run.
+    pub fn request_live_barrier(
+        &self,
+        frontier: &super::durability::frontier::Frontier,
+    ) -> Result<(u64, u64), StorageError> {
+        frontier
+            .request_barrier_sync()
+            .map_err(|error| StorageError::Io(io::Error::other(error.to_string())))
     }
 
     /// The durability layer's frontier, once the node attached it.
@@ -2898,6 +3526,22 @@ impl PartitionLog {
         let state = self.state.lock();
         if let Some(existing) = self.frontier.get() {
             return Ok(existing.clone());
+        }
+        // The tier is frozen with the frontier, so the fragment-fill policy is
+        // fixed here too: only a synchronous owner pays an extent conversion on
+        // its acknowledgement path. Native acknowledges at the page cache.
+        self.wal.set_live_materialize_sync(
+            config.tier == super::durability::DurabilityTier::Synchronous,
+        );
+        // Synchronous-tier owner: queue the mapper's deferred prefault of the
+        // owner's open-path maps (writer fragment and lookahead). Fire-and-forget
+        // into the mapper, which runs independently of this state lock. A
+        // native-tier owner never queues it, so its mapper never prefaults and
+        // the native write tier is unchanged.
+        if config.tier == super::durability::DurabilityTier::Synchronous
+            && let Some(writer) = state.writer.as_ref()
+        {
+            writer.external_file_preparer().prefault_owner_maps();
         }
         let frontier = super::durability::frontier::Frontier::with_config(
             config.frontier_config(state.durable_end, self.config().fragment_bytes),
@@ -2922,6 +3566,16 @@ impl PartitionLog {
     /// uses the bounded live-root policy; explicit barriers catch the root up.
     pub fn sync_for_frontier(&self) -> io::Result<()> {
         let mut profile = StorageWriteProfile::default();
+        // The barrier demand is taken before the adoption scan: a round that
+        // serves a nudge's demand must adopt after the demand was raised, so
+        // its scan covers every byte written before that raise. A parked nudge
+        // waits for the served epoch its own raise produced; an adoption that
+        // ran before the raise would answer it with a report missing those
+        // bytes.
+        let barrier_epoch = self
+            .frontier
+            .get()
+            .and_then(|frontier| frontier.take_barrier_demand());
         let adopted = self.self_adopt_live_extent();
         let result = adopted.and_then(|()| {
             // Hold point of the adoption-triggered persist: the copies are
@@ -2940,6 +3594,12 @@ impl PartitionLog {
             }
             // The final drain at syncer shutdown (fence, retire, owner stop)
             // is an explicit barrier: it leaves the root covering the prefix.
+            // A queued nudge barrier demand also selects the barrier policy:
+            // the nudge's parked poll wakes only on a published report, and a
+            // live stream publishes its report with a root install. The demand
+            // is taken before the `stopping` read: a short-circuit would leave
+            // it queued, and `next_capture` would stay due on it forever while
+            // the stop never clears, spinning the syncer past its exit.
             let stopping = self
                 .frontier
                 .get()
@@ -2947,9 +3607,18 @@ impl PartitionLog {
             self.persist_scope_with(
                 PersistScope::Appended,
                 Some(&mut profile),
-                syncer_root_policy(stopping),
+                syncer_root_policy(stopping || barrier_epoch.is_some()),
             )
         });
+        if result.is_ok()
+            && let Some(epoch) = barrier_epoch
+            && let Some(frontier) = self.frontier.get()
+        {
+            // The round persisted: publish it as having served every demand
+            // raised up to its take, before the sync callback announces the
+            // advance and the hub re-checks the parked nudges.
+            frontier.note_barrier_served(epoch);
+        }
         let capture = profile.persistence_capture;
         let mut accumulated = self.sync_profile.lock();
         accumulated.add(profile);
@@ -3153,9 +3822,8 @@ impl PartitionLog {
         };
         timing.stage(None);
         #[cfg(test)]
-        if let Some((entered, resume)) = self.before_persist.lock().take() {
-            let _ = entered.send(());
-            let _ = resume.recv();
+        if let Some(pause) = self.before_persist.take_covering(end) {
+            pause.park();
         }
 
         let first_file = self.config().layout().locate_file(start).as_u64();
@@ -3872,11 +4540,85 @@ impl PartitionLog {
             len,
             _plan: plan,
             _file_pin: file_pin,
+            moved: false,
         })
     }
 
     pub(crate) fn release_live_read_pin(&self) {
         self.live_read_pins.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// The log's total record-pin counter. An owner pin keeps this handle so
+    /// it can release the count without holding the log.
+    pub(crate) fn live_read_pins_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        std::sync::Arc::clone(&self.live_read_pins)
+    }
+
+    /// Test-only: whether the file's read-pin counter is closed.
+    #[cfg(test)]
+    pub(crate) fn file_pin_closed_for_test(&self, file_index: u64) -> bool {
+        let global = file_index.saturating_mul(self.config().wal_file_bytes);
+        self.wal
+            .file_read_pin_counters(std::iter::once(global))
+            .into_iter()
+            .next()
+            .and_then(|(_, pins)| pins)
+            .is_some_and(|pins| pins.load(Ordering::Acquire) & Wal::READ_PIN_CLOSED != 0)
+    }
+
+    /// Test-only: pin one WAL file through its real read-pin counters, without
+    /// a record plan.
+    #[cfg(test)]
+    pub(crate) fn pin_file_for_test(
+        &self,
+        file_index: u64,
+    ) -> Option<super::nvmeof::live_storage::LiveReadPin> {
+        let segment = self.live_segment(file_index).ok()?;
+        let metadata = std::fs::metadata(&segment.path).ok()?;
+        let global = file_index.checked_mul(self.config().wal_file_bytes)?;
+        let file_pin = self.wal.read_pin_counter(global, &metadata).ok()??;
+        let previous = file_pin.fetch_add(1, Ordering::AcqRel);
+        if previous >= crate::wal::Wal::READ_PIN_CLOSED - 1 {
+            file_pin.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        let log_pins = self.live_read_pins_handle();
+        log_pins.fetch_add(1, Ordering::AcqRel);
+        Some(super::nvmeof::live_storage::LiveReadPin::new(
+            segment, file_pin, log_pins,
+        ))
+    }
+
+    /// Test-only: the file indices this log serves: registered in the WAL file
+    /// table with a read-pin counter, extended to their final geometry and not
+    /// closed. A retirement can target exactly these files. `wal_files()` in
+    /// the dead-WAL tests is a directory view instead, and lists a preallocated
+    /// file the mapper has not extended or registered yet, which
+    /// [`Self::pin_file_for_test`] rejects.
+    #[cfg(test)]
+    pub(crate) fn live_serving_files_for_test(&self) -> Vec<u64> {
+        self.wal
+            .registered_file_indices_for_test()
+            .into_iter()
+            .filter(|&file| {
+                let Ok(segment) = self.live_segment(file) else {
+                    return false;
+                };
+                let Ok(metadata) = std::fs::metadata(&segment.path) else {
+                    return false;
+                };
+                let Some(global) = file.checked_mul(self.config().wal_file_bytes) else {
+                    return false;
+                };
+                self.wal
+                    .read_pin_counter(global, &metadata)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|pins| {
+                        pins.load(Ordering::Acquire) & crate::wal::Wal::READ_PIN_CLOSED == 0
+                    })
+            })
+            .collect()
     }
 
     fn read_admission(&self) -> Result<parking_lot::RwLockReadGuard<'_, bool>, StorageError> {
@@ -4055,10 +4797,23 @@ impl PartitionLog {
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::SyncSender<()>,
     ) {
-        let (entered, started) = std::sync::mpsc::sync_channel(1);
-        let (resume, released) = std::sync::mpsc::sync_channel(1);
-        *self.before_persist.lock() = Some((entered, released));
-        (started, resume)
+        self.before_persist.arm(0)
+    }
+
+    /// Pauses the next persist that covers at least `appended_end`. A persist
+    /// that captured a shorter prefix (a root catch-up or a lease namespace
+    /// sync) does not take the pause, so a test that needs the persist of
+    /// specific bytes parks on that persist rather than on whichever ran
+    /// first.
+    #[cfg(test)]
+    pub(crate) fn pause_persist_covering(
+        &self,
+        appended_end: u64,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        self.before_persist.arm(appended_end)
     }
 
     #[cfg(test)]
@@ -4429,6 +5184,22 @@ impl PartitionLog {
     }
 }
 
+/// True when every byte in `bytes` is zero. Whole words compare as one `u64`,
+/// so an extent tail scan costs one load per eight bytes. A tail whose length
+/// is not a multiple of eight ends with a byte-wise comparison of the rest.
+fn all_zero(bytes: &[u8]) -> bool {
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        let mut value = [0; 8];
+        // `chunks_exact(8)` yields only eight-byte slices.
+        value.copy_from_slice(word);
+        if u64::from_ne_bytes(value) != 0 {
+            return false;
+        }
+    }
+    words.remainder().iter().all(|byte| *byte == 0)
+}
+
 fn validate_batch(config: &PartitionConfig, batch: &CompleteBatch) -> Result<(), StorageError> {
     if batch.version().epoch != config.inventory.epoch {
         return Err(StorageError::Fenced);
@@ -4519,8 +5290,11 @@ pub(crate) fn baseline_write_path() -> bool {
     false
 }
 
-fn syncer_root_policy(stopping: bool) -> RootPolicy {
-    if stopping || baseline_write_path() {
+/// The live-root policy of one background syncer round: the barrier policy for
+/// the final drain and for the round that took a queued nudge barrier demand,
+/// the bounded policy otherwise.
+fn syncer_root_policy(barrier: bool) -> RootPolicy {
+    if barrier || baseline_write_path() {
         RootPolicy::Barrier
     } else {
         RootPolicy::Bounded

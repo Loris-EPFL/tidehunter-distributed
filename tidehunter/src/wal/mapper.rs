@@ -29,6 +29,16 @@ pub(crate) enum WalMapperMessage {
     DeleteFiles(Vec<WalFileId>, mpsc::SyncSender<()>),
     #[cfg(feature = "experimental-distributed")]
     EnsureExternalFile(WalFileId, mpsc::SyncSender<std::io::Result<()>>),
+    /// Materialize one lease fragment of a synchronous-tier owner. `u64` is the
+    /// absolute fragment start; the mapper allocates its file first.
+    #[cfg(feature = "experimental-distributed")]
+    EnsureLiveFragment(u64, mpsc::SyncSender<std::io::Result<()>>),
+    /// Synchronous-tier owner: the deferred prefault trigger. Sent once from
+    /// `attach_frontier` when the tier is synchronous; the mapper prefaults the
+    /// maps that already exist and populates the maps it creates from now on. A
+    /// native-tier owner never sends it, so its mapper never prefaults.
+    #[cfg(feature = "experimental-distributed")]
+    PrefaultOwnerMaps,
     #[cfg(all(test, feature = "experimental-distributed"))]
     PauseMap(
         MapId,
@@ -84,6 +94,39 @@ impl ExternalFilePreparer {
             .map_err(|_| std::io::Error::other("WAL mapper stopped"))?
     }
 
+    /// Whether a grant may expose `fragment` (absolute start) without a fill.
+    pub(crate) fn is_fragment_ready(&self, fragment: u64) -> bool {
+        self.external_preparation.fragment_ready(fragment)
+    }
+
+    /// Ask the sole preparer to zero-fill and sync exactly one lease fragment.
+    /// A ready fragment, or a tier that needs no fill, returns without work.
+    pub(crate) fn ensure_fragment(&self, fragment: u64) -> std::io::Result<()> {
+        if self.external_preparation.fragment_ready(fragment) {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.sender
+            .send(WalMapperMessage::EnsureLiveFragment(fragment, tx))
+            .map_err(|_| std::io::Error::other("WAL mapper stopped"))?;
+        rx.recv()
+            .map_err(|_| std::io::Error::other("WAL mapper stopped"))?
+    }
+
+    /// Publish the exclusive end of a reserved grant to the fragment fillers.
+    pub(crate) fn note_granted_through(&self, end: u64) {
+        self.external_preparation.note_granted_through(end);
+    }
+
+    /// Queue the mapper's deferred owner prefault. A synchronous-tier owner
+    /// calls this once from `attach_frontier`; the mapper prefaults the maps
+    /// that already exist and populates the maps it creates from now on. A
+    /// native-tier owner never calls it. Fire-and-forget: the prefault is a
+    /// background optimization, and a stopped mapper simply skips it.
+    pub(crate) fn prefault_owner_maps(&self) {
+        let _ = self.sender.send(WalMapperMessage::PrefaultOwnerMaps);
+    }
+
     /// Detach durably retired files (sorted, at most 256, all below the
     /// current file) from this live mapper. The mapper is the only publisher
     /// of maps and files, so detaching here cannot lose a concurrently created
@@ -122,6 +165,9 @@ struct WalMapperThread {
     layout: WalLayout,
     syncer: WalSyncer,
     metrics: Arc<Metrics>,
+    /// Whether maps this thread creates pre-fault their pages. See
+    /// `Wal::populate_maps`.
+    populate: bool,
     unlinker: UnlinkWorker,
     #[cfg(feature = "experimental-distributed")]
     external_preparation: Arc<ExternalPreparation>,
@@ -251,48 +297,41 @@ pub struct WalMaps {
 }
 
 impl WalMapper {
-    pub(super) fn start(
-        maps_arc: Arc<ArcSwap<WalMaps>>,
-        files: Arc<ArcSwap<WalFiles>>,
-        layout: WalLayout,
-        syncer: WalSyncer,
-        metrics: Arc<Metrics>,
-        #[cfg(feature = "experimental-distributed")] health: Arc<BackgroundHealth>,
-        #[cfg(feature = "experimental-distributed")] external_preparation: Arc<ExternalPreparation>,
-    ) -> Self {
-        let maps = maps_arc.load();
+    pub(super) fn start(wal: &Wal, syncer: WalSyncer) -> Self {
+        let maps = wal.maps.load();
         assert!(
             !maps.maps.is_empty(),
             "Should not pass empty maps to WalMapper::start"
         );
         let min_max_maps = INITIAL_MAPS_BUFFER + 1;
-        if layout.max_maps < min_max_maps {
+        if wal.layout.max_maps < min_max_maps {
             panic!(
                 "Provided layout with max_maps {}, minimum allowed {min_max_maps}",
-                layout.max_maps
+                wal.layout.max_maps
             );
         }
         let maps = WalMaps::clone(&maps);
         #[cfg(feature = "experimental-distributed")]
-        let this_files = files.clone();
+        let this_files = wal.files.clone();
         let (sender, receiver) = mpsc::sync_channel(5);
         let unlinker = UnlinkWorker::start(
-            metrics.clone(),
-            layout.kind.name(),
+            wal.metrics.clone(),
+            wal.layout.kind.name(),
             #[cfg(feature = "experimental-distributed")]
-            health.clone(),
+            wal.background_health.clone(),
         );
         let this = WalMapperThread {
             maps,
-            maps_arc,
-            files,
-            layout,
+            maps_arc: wal.maps.clone(),
+            files: wal.files.clone(),
+            layout: wal.layout.clone(),
             receiver,
-            metrics,
+            metrics: wal.metrics.clone(),
             syncer,
+            populate: wal.populate_maps,
             unlinker,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: external_preparation.clone(),
+            external_preparation: wal.external_preparation.clone(),
             #[cfg(feature = "experimental-distributed")]
             prewrite_buffer: Vec::new(),
             #[cfg(all(test, feature = "experimental-distributed"))]
@@ -304,13 +343,18 @@ impl WalMapper {
             this.run();
         };
         #[cfg(feature = "experimental-distributed")]
-        let run = move || {
-            health.run(BackgroundThread::WalMapper, || {
-                if let Err(error) = this.run() {
-                    health
-                        .record_error(BackgroundThread::WalMapper, &crate::db::DbError::Io(error));
-                }
-            });
+        let run = {
+            let health = wal.background_health.clone();
+            move || {
+                health.run(BackgroundThread::WalMapper, || {
+                    if let Err(error) = this.run() {
+                        health.record_error(
+                            BackgroundThread::WalMapper,
+                            &crate::db::DbError::Io(error),
+                        );
+                    }
+                });
+            }
         };
         let jh = thread::Builder::new()
             .name("wal-mapper".to_string())
@@ -322,7 +366,7 @@ impl WalMapper {
             jh,
             sender,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation,
+            external_preparation: wal.external_preparation.clone(),
             #[cfg(feature = "experimental-distributed")]
             files: this_files,
         }
@@ -346,11 +390,14 @@ impl WalMapper {
                 jh: None,
                 sender: Some(sender),
                 #[cfg(feature = "experimental-distributed")]
-                external_preparation: Arc::new(ExternalPreparation::new(false)),
+                // Message-loop fixtures never grant or fill: the dummy
+                // geometry only keeps the fragment-to-file division total.
+                external_preparation: Arc::new(ExternalPreparation::new(false, false, 1, 0)),
                 #[cfg(feature = "experimental-distributed")]
                 files: Arc::new(ArcSwap::from_pointee(WalFiles {
                     base_path: PathBuf::new(),
                     files: BTreeMap::new(),
+                    created: false,
                     read_pins: None,
                 })),
             },
@@ -495,6 +542,26 @@ impl WalMapperThread {
                     let result = self.ensure_external_file(id);
                     let _ = reply.send(result);
                 }
+                #[cfg(feature = "experimental-distributed")]
+                WalMapperMessage::EnsureLiveFragment(fragment, reply) => {
+                    let result = self.ensure_live_fragment(fragment);
+                    let _ = reply.send(result);
+                }
+                #[cfg(feature = "experimental-distributed")]
+                WalMapperMessage::PrefaultOwnerMaps => {
+                    // A synchronous-tier owner just attached its frontier. Raise
+                    // the populate flag for the maps this mapper creates from now
+                    // on, and prefault the maps that already exist (the writer
+                    // fragment and the lookahead created before the tier was
+                    // known). A native-tier owner never sends this message.
+                    self.populate = true;
+                    self.prefault_open_path_maps();
+                    // Publish: the prefault set `populated` on this thread's
+                    // private `self.maps` clone; storing it makes the flag
+                    // visible on the published maps that readers and the
+                    // mapper tests observe through `wal.maps`.
+                    self.publish_maps();
+                }
                 #[cfg(all(test, feature = "experimental-distributed"))]
                 WalMapperMessage::PauseMap(map, entered, resume, ack) => {
                     self.map_pause = Some((map, entered, resume));
@@ -533,6 +600,31 @@ impl WalMapperThread {
             file,
             id,
             self.layout.wal_file_size,
+            &mut self.prewrite_buffer,
+        )
+    }
+
+    /// Materialize one fragment: allocate its file through the same path that
+    /// publishes allocation readiness, then let the preparation write and sync
+    /// that fragment alone. The mapper is the sole filler, so a grant's ensure
+    /// and a lookahead ensure serialize here.
+    #[cfg(feature = "experimental-distributed")]
+    fn ensure_live_fragment(&mut self, fragment: u64) -> std::io::Result<()> {
+        if self.external_preparation.fragment_ready(fragment) {
+            return Ok(());
+        }
+        let id = self.layout.locate_file(fragment);
+        self.ensure_external_file(id)?;
+        let files = self.files.load();
+        let file = files
+            .get_checked(id)
+            .ok_or_else(|| std::io::Error::other("WAL file missing"))?;
+        let offset = fragment % self.layout.wal_file_size;
+        self.external_preparation.materialize_fragment(
+            file,
+            fragment,
+            offset,
+            self.layout.frag_size,
             &mut self.prewrite_buffer,
         )
     }
@@ -711,11 +803,61 @@ impl WalMapperThread {
             &self.layout,
             map_id,
             self.metrics.wal_mmap_bytes.clone(),
+            self.populate,
         );
 
         self.publish_maps();
         Ok(())
     }
+
+    /// Prefault the writable maps that are not yet resident — for a
+    /// synchronous-tier distributed owner, the writer fragment map handed over
+    /// by `into_writer` and the lookahead maps. The mapper runs this only in
+    /// response to `PrefaultOwnerMaps` (sent once from `attach_frontier`), so a
+    /// native-tier owner never prefaults. The mapper thread is background work:
+    /// this never blocks open, and it holds no lock the write, grant, or
+    /// validation paths need (`self.maps` is this thread's private clone; those
+    /// paths read the published `ArcSwap` maps without a lock the prefault
+    /// touches). Read-only historical maps stay lazily faulted. `populated`
+    /// records the prefault for `Wal::frame_source` and the mapper tests.
+    ///
+    /// Crash consistency: prefaulting changes only page residency and page
+    /// tables, never on-disk state. A crash at any point leaves the same
+    /// recoverable on-disk state as without the prefault.
+    #[cfg(all(feature = "experimental-distributed", target_os = "linux"))]
+    fn prefault_open_path_maps(&mut self) {
+        for map in self.maps.maps.values_mut() {
+            if !map.writeable || map.populated {
+                continue;
+            }
+            // SAFETY: `Map` owns the complete, page-aligned `MAP_SHARED`
+            // mapping of its fragment (see `WalMaps::create_map_impl`), and
+            // `&mut self` keeps it mapped for the call. `MADV_POPULATE_READ`
+            // faults the fragment's pages into the page cache and this
+            // process's page tables for read access; file contents are
+            // unchanged, and concurrent writers fault through the same page
+            // cache without interfering.
+            let status = unsafe {
+                libc::madvise(
+                    map.data.as_ptr().cast_mut().cast(),
+                    map.data.len(),
+                    libc::MADV_POPULATE_READ,
+                )
+            };
+            if status != 0 {
+                // The prefault is an optimization: a kernel without
+                // `MADV_POPULATE_READ` (before 5.14) or a transient failure
+                // leaves the pages to fault on first use, as before.
+                let error = std::io::Error::last_os_error();
+                eprintln!("wal mapper: owner prefault skipped: {error}");
+                return;
+            }
+            map.populated = true;
+        }
+    }
+
+    #[cfg(all(feature = "experimental-distributed", not(target_os = "linux")))]
+    fn prefault_open_path_maps(&mut self) {}
 
     fn publish_maps(&self) {
         let new_maps = self.maps.clone();
@@ -769,14 +911,19 @@ impl WalMaps {
         }
     }
 
+    /// mmap a fragment and insert it into the cache, evicting the oldest map
+    /// when the cache exceeds `max_maps`. `populate = true` pre-faults the
+    /// fragment with `MAP_POPULATE`; the single-host engine passes true, owner
+    /// WALs pass false (see `Wal::populate_maps`).
     pub fn map(
         &mut self,
         file: &File,
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
+        populate: bool,
     ) -> &Map {
-        let map = Self::create_map(file, layout, map_id, wal_mmap_bytes);
+        let map = Self::create_map(file, layout, map_id, wal_mmap_bytes, populate);
         assert!(self.maps.insert(map_id, map).is_none());
         if self.maps.len() > layout.max_maps {
             self.maps.pop_first();
@@ -785,13 +932,13 @@ impl WalMaps {
     }
 
     /// mmap an already-written fragment for reading only and insert it into
-    /// the cache. Unlike [`Self::map`] the pages are not pre-faulted: the
-    /// caller is restoring a read window over historical data, so paying
-    /// for every page up front (possibly from disk) would only delay open,
-    /// while partial reads (index lookups) touch a handful of pages per
-    /// blob. Whole-frame copies bypass such maps and use `pread` instead,
-    /// see `Wal::frame_source`. The map is marked non-writeable; the writer
-    /// never allocates below its start position, so nothing can write
+    /// the cache. These pages are never pre-faulted, even when the WAL's other
+    /// maps populate: the caller is restoring a read window over historical
+    /// data, so paying for every page up front (possibly from disk) would only
+    /// delay open, while partial reads (index lookups) touch a handful of
+    /// pages per blob. Whole-frame copies bypass such maps and use `pread`
+    /// instead, see `Wal::frame_source`. The map is marked non-writeable; the
+    /// writer never allocates below its start position, so nothing can write
     /// through it.
     ///
     /// Never evicts. The caller sizes the set so that the writer's map plus
@@ -814,14 +961,15 @@ impl WalMaps {
 
     /// mmap a single WAL fragment without inserting it into the cache.
     /// Used by the scan-mode iterator that doesn't need the map handoff
-    /// to a writer.
+    /// to a writer. `populate` selects `MAP_POPULATE`; owner WALs pass false.
     pub fn create_map(
         file: &File,
         layout: &WalLayout,
         map_id: MapId,
         wal_mmap_bytes: MetricIntGauge,
+        populate: bool,
     ) -> Map {
-        Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, true, true)
+        Self::create_map_impl(file, layout, map_id, wal_mmap_bytes, populate, true)
     }
 
     /// Map only existing bytes in a sealed fragment, including a short crash tail.
@@ -883,3 +1031,7 @@ impl WalMaps {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mapper_tests.rs"]
+mod tests;

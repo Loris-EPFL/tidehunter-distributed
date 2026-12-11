@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::context::DbOpKind;
 use crate::db::{Db as NativeDb, DbError};
 use crate::key_shape::{KeyShape, KeySpace};
+use crate::lock_metrics::{self, LockClass};
 use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics, TimerExt};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
@@ -53,6 +54,8 @@ fn remote_error(e: super::storage::LocalDbError) -> DbError {
 
 #[cfg(test)]
 mod marker_tests;
+#[cfg(test)]
+mod read_tests;
 
 /// Cumulative completed spans, including failed calls and unwinding. Nanoseconds
 /// are sums across callers, not wall time or means. Recording allocates nothing.
@@ -65,7 +68,7 @@ struct Stage {
 }
 struct StageTimer<'a> {
     stage: &'a Stage,
-    began: Option<Instant>,
+    began: Instant,
     failed: bool,
 }
 impl Stage {
@@ -74,22 +77,17 @@ impl Stage {
         self.calls.store(0, Ordering::Relaxed);
         self.errors.store(0, Ordering::Relaxed);
     }
-    fn record(&self, ns: Option<u64>, failed: bool) {
-        if let Some(ns) = ns {
-            self.ns.fetch_add(ns, Ordering::Relaxed);
-        }
+    fn record(&self, ns: u64, failed: bool) {
+        self.ns.fetch_add(ns, Ordering::Relaxed);
         if failed {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
     }
     fn start(&self) -> StageTimer<'_> {
-        self.start_if(true)
-    }
-    fn start_if(&self, timed: bool) -> StageTimer<'_> {
         StageTimer {
             stage: self,
-            began: timed.then(Instant::now),
+            began: Instant::now(),
             failed: true,
         }
     }
@@ -97,14 +95,22 @@ impl Stage {
         &self,
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        self.run_if(true, f)
+        self.run_sampled(true, f)
     }
-    fn run_if<T, E>(
+    /// Run `f` under a stage timer only while `sampled` holds.
+    ///
+    /// A disarmed sample costs one caller-side load: no clock, no counter and
+    /// no `Drop`. `run_if` kept the call and error counts, which is what made
+    /// the read profile keep recording after its sample was spent.
+    fn run_sampled<T, E>(
         &self,
-        timed: bool,
+        sampled: bool,
         f: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        let mut timer = self.start_if(timed);
+        if !sampled {
+            return f();
+        }
+        let mut timer = self.start();
         let result = f();
         timer.failed = result.is_err();
         result
@@ -118,9 +124,7 @@ impl Stage {
 }
 impl Drop for StageTimer<'_> {
     fn drop(&mut self) {
-        let ns = self
-            .began
-            .map(|began| began.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        let ns = self.began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.stage.record(ns, self.failed);
     }
 }
@@ -577,12 +581,15 @@ impl EngineOpMetrics {
         }
     }
 
-    fn get_timer(&self, ks: KeySpace) -> impl Drop {
-        self.get[ks.as_usize()].clone().mcs_timer()
+    /// The scalar read timer borrows the pre-resolved per-keyspace handle:
+    /// the label lookup happened at open, and a per-call clone of it is a
+    /// needless pair of `Arc` bumps on a path that records every call.
+    fn get_timer(&self, ks: KeySpace) -> impl Drop + '_ {
+        self.get[ks.as_usize()].mcs_timer_ref()
     }
 
-    fn exists_timer(&self, ks: KeySpace) -> impl Drop {
-        self.exists[ks.as_usize()].clone().mcs_timer()
+    fn exists_timer(&self, ks: KeySpace) -> impl Drop + '_ {
+        self.exists[ks.as_usize()].mcs_timer_ref()
     }
 
     fn write_batch_timer(&self) -> impl Drop {
@@ -626,14 +633,12 @@ fn remote_multi_get<K: AsRef<[u8]>>(
     keys: &[K],
     caller_id: Option<u64>,
 ) -> Vec<Result<Option<Bytes>>> {
-    let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
+    // An empty page has nothing to resolve and no owner to contact: answer it
+    // before the trace, the stage timer and the output vector exist.
     if keys.is_empty() {
-        if let Some(trace) = trace {
-            trace.event("api_finished");
-            trace.finish(true);
-        }
         return Vec::new();
     }
+    let trace = caller_id.and_then(|id| remote.db.begin_read_trace(id, keys.len()));
     // One call for any key count: the table pages internally at the value
     // reader's bounded window, so no separate large-read path exists.
     let values = remote.bulk_read.run(|| {
@@ -892,13 +897,18 @@ impl Db {
             scan_records: Arc::new(AtomicU64::new(0)),
         })
     }
-    fn write_gate(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
-        self.write_gate_wait.measure(|| self.writes.write())
+    /// The exclusive gate of a flush or eviction. Charged to one lock class,
+    /// so its wait is comparable with the shared commit acquisitions that it
+    /// excludes.
+    fn write_gate(&self) -> crate::lock_metrics::RwWriteProbe<'_, ()> {
+        self.write_gate_wait
+            .measure(|| lock_metrics::rwlock_write(LockClass::SuiWriteGate, &self.writes))
     }
-    fn shared_write_gate(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+    fn shared_write_gate(&self) -> crate::lock_metrics::RwReadProbe<'_, ()> {
         // Hold through acknowledgement so maintenance cannot scan a cut while
         // an earlier writer is still unpublished. Independent writers overlap.
-        self.write_gate_wait.measure(|| self.writes.read())
+        self.write_gate_wait
+            .measure(|| lock_metrics::rwlock_read(LockClass::SuiWriteGate, &self.writes))
     }
     /// Select the first N native foreground durability barriers; zero adds no clocks.
     /// Configure before serving. Maintenance/audit persistence is not sampled.
@@ -1526,7 +1536,7 @@ impl Db {
                     .map(|metrics| metrics.get_timer(ks));
                 remote
                     .scalar_read
-                    .run_if(remote.db.read_profile_enabled(), || {
+                    .run_sampled(remote.db.read_profile_timing(), || {
                         remote.db.traced_get(ks, key, caller_id).map_err(error)
                     })
             }
@@ -1538,7 +1548,7 @@ impl Db {
     fn remote_get(&self, remote: &Remote, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
         remote
             .scalar_read
-            .run_if(remote.db.read_profile_enabled(), || {
+            .run_sampled(remote.db.read_profile_timing(), || {
                 remote.db.get(ks, key).map_err(error)
             })
     }
@@ -1599,6 +1609,11 @@ impl Db {
         keys: &[K],
         caller_id: Option<u64>,
     ) -> Vec<Result<Option<Bytes>>> {
+        // Sui issues empty `multi_get` pages during catch-up. They are not a
+        // read: skip the capture, the counters and the vector of results.
+        if keys.is_empty() {
+            return Vec::new();
+        }
         if let Some(call) =
             kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_GET, keys.len())
         {
@@ -1626,6 +1641,11 @@ impl Db {
         output
     }
     pub fn multi_exists(&self, ks: KeySpace, keys: &[Vec<u8>]) -> Vec<Result<bool>> {
+        // As `multi_get`: an empty page is not a call and has no keys to
+        // count, so it never enters the capture or the per-key counters.
+        if keys.is_empty() {
+            return Vec::new();
+        }
         if let Some(call) =
             kv_capture::Call::begin(self.capture_id, ks, kv_capture::MULTI_EXISTS, keys.len())
         {
@@ -1655,9 +1675,6 @@ impl Db {
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys
             .fetch_add(keys.len() as u64, Ordering::Relaxed);
-        if keys.is_empty() {
-            return Vec::new();
-        }
         match &self.backend {
             Backend::Native(db) => keys.iter().map(|key| db.exists(ks, key)).collect(),
             Backend::Remote(remote) => keys
@@ -1833,6 +1850,11 @@ impl Db {
         };
         kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
     }
+    /// A held read view of everything acknowledged so far, as native
+    /// `DbCheckpoint`. The remote backend drains the coordinator before it pins
+    /// the published cut, as `RemoteDatabase::checkpoint` does: under `native`
+    /// visibility an acknowledgement does not wait for the global floor, so
+    /// only the drain puts every acknowledged write below the pinned cut.
     pub fn checkpoint(self: &Arc<Self>) -> Checkpoint {
         let checkpoint = match &self.backend {
             Backend::Native(db) => Checkpoint::Native(db.checkpoint()),

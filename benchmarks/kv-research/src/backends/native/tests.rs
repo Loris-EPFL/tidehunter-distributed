@@ -363,13 +363,15 @@ fn fixture_tree_is_removed_when_a_test_panics() {
 }
 
 #[test]
-fn value_cache_size_reaches_the_keyspace_configuration() {
-    for cache in [0, 1_000] {
-        let shape = keyspace_shape(cache);
+fn value_cache_budget_is_split_across_the_keyspace_cells() {
+    // TideHunter bounds each of the 1024 cell LRUs separately; the keyspace
+    // total must stay within the stated budget plus rounding.
+    for (budget, per_cell) in [(0, 0), (1_000, 1), (1_000_000, 977)] {
+        let shape = keyspace_shape(budget);
         let document = serde_json::to_value(&shape).expect("keyspace shape serializes");
         assert_eq!(
             document["key_spaces"][0]["inner"]["config"]["value_cache_size"],
-            serde_json::json!(cache)
+            serde_json::json!(per_cell)
         );
     }
 }

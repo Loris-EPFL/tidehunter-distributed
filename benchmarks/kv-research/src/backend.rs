@@ -222,6 +222,17 @@ pub const RELOCATION_MARKER_VALUE: &[u8] = b"kv-relocation-stop-v1";
 /// `get_many` returns exactly one entry per key, in caller order, or an error.
 pub trait KvBackend: Send + Sync + 'static {
     fn info(&self) -> BackendInfo;
+    /// True when one store call runs to completion on the calling thread.
+    ///
+    /// The runner then issues the call on the phase's dispatch thread instead
+    /// of handing it to a dedicated worker thread. The measured interval is
+    /// unchanged: `scheduled_ns` is still the admission attempt and the sample
+    /// still ends when the response bytes are materialized. A backend must not
+    /// report this while a call awaits inside the engine, because one dispatch
+    /// thread can then hold only one call in flight.
+    fn dispatches_on_caller(&self) -> bool {
+        false
+    }
     /// Cold, nonblocking local engine health observation. `None` means that
     /// this backend exposes no local background-thread health capability.
     fn check_background_health(&self) -> Option<BackendResult<()>> {
@@ -302,6 +313,13 @@ pub trait KvBackend: Send + Sync + 'static {
     /// Capture and disable the selected read profile.
     fn finish_read_profile(&self) -> impl Future<Output = BackendResult<serde_json::Value>> + Send {
         async { Err(unsupported("measurement-phase read profiling")) }
+    }
+
+    /// True when the backend publishes cumulative read-profile counters that
+    /// stay valid without the finite sample. The runner then harvests them at
+    /// every measurement boundary, armed or not.
+    fn supports_read_profile(&self) -> bool {
+        false
     }
 
     /// Arm bounded write diagnostics at the measurement boundary.

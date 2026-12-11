@@ -231,6 +231,33 @@ class FocusedEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.admit()
 
+    def test_archived_fio_result_without_optional_latencies_is_admitted(self):
+        self.job = {"case_id": "case", "case_kind": "fio_floor",
+                    "fio": {"location": "local_file", "block_bytes": 4096, "queue_depth": 1}}
+        self.bind("fio_command", ["fio", "--name=case", "--numjobs=1", "--readonly", "--direct=1", "--rw=randread", "--output-format=json"])
+        value = {"schema_version": 1, "case_id": "case", "location": "local_file",
+                 "device_identity": "dev", "namespace_uuid": "uuid", "block_bytes": 4096,
+                 "requested_depth": 1, "effective_depth": None, "actual_direct": True,
+                 "read_only": True, "elapsed_seconds": 10, "read_ios": 10,
+                 "read_bytes": 40960, "errors": 0,
+                 "latency_ns": {"p50": 1, "p99": 2, "p999": 3},
+                 "fio_sha256": "a" * 64, "raw_fio_path": "fio.json",
+                 "region_bytes": 1024**3, "write_ios": 0, "opened_read_only": True,
+                 "quiescent": True, "target_buffered_io": None}
+        raw = {"jobs": [{"read": {"total_ios": 10, "io_bytes": 40960,
+                                  "clat_ns": {"percentile": {"50.000000": 1, "99.000000": 2,
+                                                             "99.900000": 3}}},
+                         "write": {"total_ios": 0}, "error": 0, "elapsed": 10,
+                         "iodepth_level": {"1": 89}}]}
+        encoded = json.dumps(raw).encode()
+        (self.root / "fio.json").write_bytes(encoded)
+        value["fio_sha256"] = hashlib.sha256(encoded).hexdigest()
+        self.bind("fio_result", value)
+        admitted = self.admit()["fio_result"]
+        # Admitted as an archived shape, but its incomplete observations make it
+        # unqualified rather than inadmissible.
+        self.assertFalse(admitted["qualification"]["qualified"])
+
     def test_fio_dimensions_and_depth(self):
         self.job = {"case_id": "case", "case_kind": "fio_floor",
                     "fio": {"location": "local_file", "block_bytes": 4096, "queue_depth": 1}}
@@ -239,14 +266,17 @@ class FocusedEvidenceTests(unittest.TestCase):
                  "device_identity": "dev", "namespace_uuid": "uuid", "block_bytes": 4096,
                  "requested_depth": 1, "effective_depth": None, "actual_direct": True,
                  "read_only": True, "elapsed_seconds": 10, "read_ios": 10,
-                 "read_bytes": 40960, "errors": 0, "latency_ns": {"p50": 1, "p99": 2, "p999": 3},
+                 "read_bytes": 40960, "errors": 0,
+                 "latency_ns": {"p50": 1, "p90": 2, "p99": 2, "p999": 3, "mean": 2},
                  "fio_sha256": "a" * 64, "raw_fio_path": "fio.json",
                  "region_bytes": 1024**3, "write_ios": 0, "opened_read_only": True,
                  "quiescent": True, "target_buffered_io": None}
         def raw_fio(depth, *, incomplete=False):
             raw = {"jobs": []} if incomplete else {"jobs": [{
                 "read": {"total_ios": value["read_ios"], "io_bytes": value["read_bytes"],
-                         "clat_ns": {"percentile": {"50.000000": 1, "99.000000": 2, "99.900000": 3}}},
+                         "clat_ns": {"percentile": {"50.000000": 1, "90.000000": 2,
+                                                    "99.000000": 2, "99.900000": 3},
+                                     "mean": 2}},
                 "write": {"total_ios": value["write_ios"]}, "error": value["errors"],
                 "elapsed": value["elapsed_seconds"], "iodepth_level": {"1": depth}}]}
             encoded = json.dumps(raw).encode()

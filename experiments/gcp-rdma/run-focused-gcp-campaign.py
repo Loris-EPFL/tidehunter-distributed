@@ -31,9 +31,10 @@ args = dict(go['arguments'])
 config = args.pop('config')
 output = Path(args['output'])
 watch_stop_usd = go.get('watch_stop_usd', manual_campaign.CAMPAIGN_CAP_WATCH_STOP_USD)
-# The local rehearsal flag never reaches a cloud campaign; refuse before any
+# The local rehearsal flag never reaches a cloud campaign. The keyword is
+# refused both as a GO argument and inside the submitted spec, before any
 # output directory, lease or reservation exists.
-if 'rehearsal' in args['spec']:
+if 'rehearsal' in args or 'rehearsal' in args['spec']:
     raise ValueError('the local rehearsal flag is not admissible in a cloud campaign')
 # Campaign cap gate: the run path reserves against the weekly limit only, so
 # this refusal is the one check of the USD cap and the watch stop. Nothing is
@@ -41,6 +42,12 @@ if 'rehearsal' in args['spec']:
 _, _, ceiling = manual_campaign.reservation_quote(
     args['spec'], config.get('machine_type', 'z4m-highmem-16'))
 manual_campaign.admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd)
+# The native twin is bought beside the five-owner fleet it mirrors, so its
+# refusal is the combined plan, not only its own one-host ceiling.
+if args['spec'].get('native_twin') is not None:
+    manual_campaign.admit_planned_cap(
+        args['spec'], config.get('machine_type', 'z4m-highmem-16'),
+        watch_stop_usd=watch_stop_usd)
 logs = output.parent / (output.name + '-control-log')
 logs.mkdir(exist_ok=False)
 sequence = 0

@@ -57,6 +57,14 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
             .contains("connection requires replacement"),
         "a session the owner closed must not be reused"
     );
+    let mut diagnostics = server.client();
+    let stats = diagnostics
+        .partition_stats()
+        .expect("the owner serves diagnostics after a deadline close");
+    assert_eq!(
+        stats.control.deadline_closes[18], 1,
+        "the close is counted once under the checkpoint-position kind"
+    );
 }
 
 #[test]
@@ -121,6 +129,7 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
                 through: 0,
                 close: false,
                 lease_next: false,
+                witness: None,
             },
         };
         assert!(control::is_stream_request(&request));
@@ -408,4 +417,88 @@ impl Client {
     pub(crate) fn clear_parked_control_for_test(&mut self) {
         self.reactor.control = None;
     }
+}
+
+#[test]
+fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
+    // Adoption and checkpoint position are independent at the owner, so the
+    // session must not let an adoption request hold a dispatch slot ahead of a
+    // checkpoint. The lane merge is that rule: controls first, one adoption per
+    // sweep while a control waits, the whole lane when none waits.
+    let adoption = |id| {
+        (
+            id,
+            Request::AdoptLiveExtent {
+                epoch: 1,
+                token: [1; 16],
+                through: 4096,
+                close: false,
+                lease_next: false,
+                witness: None,
+            },
+        )
+    };
+    let mut controls: std::collections::VecDeque<(u64, Request)> =
+        std::collections::VecDeque::from([(
+            9_u64,
+            Request::CheckpointPosition {
+                authority_epoch: 1,
+                epoch: 1,
+                through: 4096,
+            },
+        )]);
+    let mut adoptions: std::collections::VecDeque<(u64, Request)> =
+        std::collections::VecDeque::from([adoption(1), adoption(2)]);
+    merge_adoption_lane(&mut controls, &mut adoptions);
+    let order: Vec<u64> = controls.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        order,
+        vec![9, 1],
+        "the checkpoint dispatches before the adoption, and exactly one adoption follows"
+    );
+    assert_eq!(
+        adoptions.len(),
+        1,
+        "the rest of the lane waits for the next sweep"
+    );
+    // Next sweep, both merged requests dispatched: with no control waiting, the
+    // whole lane is offered.
+    controls.clear();
+    merge_adoption_lane(&mut controls, &mut adoptions);
+    assert_eq!(
+        controls.len(),
+        1,
+        "an idle control queue drains the rest of the lane"
+    );
+    assert!(adoptions.is_empty(), "the lane is empty after the drain");
+    // An empty lane adds nothing, so a quiet session still parks.
+    controls.clear();
+    merge_adoption_lane(&mut controls, &mut adoptions);
+    assert!(controls.is_empty(), "an empty lane queues no work");
+}
+
+/// The highest request kind code (the probe's) still has a deadline-close slot,
+/// so a future variant cannot index the array out of bounds.
+#[test]
+fn deadline_close_slots_cover_every_request_kind() {
+    for code in super::reply::REQUEST_KIND_CODES {
+        assert!(
+            usize::try_from(*code)
+                .is_ok_and(|kind| kind < super::super::control::DEADLINE_CLOSE_KINDS),
+            "request kind {code} has no deadline-close slot"
+        );
+    }
+    let mut unique = super::reply::REQUEST_KIND_CODES.to_vec();
+    let all = unique.len();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), all, "request kind codes are never reused");
+    let probe = super::reply::request_kind_code(&Request::SessionProbe {
+        protocol: PROTOCOL,
+        database: None,
+    });
+    assert!(
+        super::reply::REQUEST_KIND_CODES.contains(&probe),
+        "the probe code {probe} is in the table"
+    );
 }

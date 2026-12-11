@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 tidehunter-fabric = { path = "../tidehunter-fabric" }
-arc-swap = "1.6.0"
+tidehunter-sync-core = { path = "../tidehunter-sync-core" }
+arc-swap = { version = "1.6.0", features = ["weak"] }
 memmap2 = "0.7.0"
 minibytes = { path = "../third-party/minibytes", default-features = false, features = ["frommmap", "frombytes"] }
 smallvec = { version = "1.13.2", features = ["serde"] }
@@ -37,6 +38,10 @@ lz4_flex = { version = "0.12", default-features = false, features = ["std"] }
 io-uring = { version = "=0.7.14", optional = true }
 
 [dev-dependencies]
+# Test-only observation words of the extracted coordination cores (floor gate
+# and watermark counters). A dev-dependency feature is unified only into test
+# builds; the release build of the normal dependency has the feature off.
+tidehunter-sync-core = { path = "../tidehunter-sync-core", features = ["observation"] }
 tempdir = "0.3.7"
 hex-literal = "1.0.0"
 parking_lot = {workspace = true, features = ["arc_lock"]}

@@ -1,8 +1,10 @@
+use super::core::PendingExtent;
 use super::super::{CompleteBatch, MutationVersion, NativePublicationRouting};
 use super::Dependency;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
-use parking_lot::{Condvar, Mutex};
+use crate::lock_metrics::{LockClass, ProbedMutex};
+use parking_lot::Condvar;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -20,9 +22,15 @@ pub(super) enum Resolution {
     Published = 4,
     Aborted = 5,
     Unknown = 6,
+    /// Parallel publication only: a harvester has claimed this durable
+    /// generation (`Durable -> Inserting` bounded CAS) and is inserting its
+    /// index row. Not a resolved state: the tracker cursor and `resolved()`
+    /// skip it until the `Inserting -> Published` Release CAS lands. Absent
+    /// from default-mode publication, which never claims.
+    Inserting = 7,
 }
 
-/// Prepared before READY, with no publisher lock held. The owner worker receives
+/// Prepared before READY, with no publication state held. The owner worker receives
 /// its own batch handle; this payload stays with the logical generation until its
 /// authenticated native-index publication.
 pub(super) struct SlotPublication {
@@ -35,6 +43,21 @@ pub(super) struct SlotData {
     pub(super) id: BatchId,
     pub(super) digest: Option<PayloadDigest>,
     pub(super) predecessors: Vec<u64>,
+    /// Parallel publication only: sequences that registered themselves as
+    /// dependents of this generation (same-key order). This generation's
+    /// publisher takes the list under this slot's guard when it resolves, so
+    /// each dependent is woken exactly once. Empty in default mode, which
+    /// tracks dependents in the publication state under the publication lock.
+    pub(super) dependents: Vec<u64>,
+    /// Parallel publication only: the extent this generation recorded at its
+    /// insert, written by the harvester under the slot guard before its
+    /// `Inserting -> Published` Release CAS and consumed by the tracker's
+    /// cursor crossing. The crossing is the only reader: the slot cannot be
+    /// reused before the tracker's `complete_resolve` sets FINALIZED at the
+    /// crossing, so the payload cannot be reset under the tracker. `None` in
+    /// default mode, which keeps pending extents in the publication state's
+    /// map.
+    pub(super) pending: Option<PendingExtent>,
     pub(super) keys: Vec<Dependency>,
     pub(super) receipt: Option<DurableBatch>,
     pub(super) publication: Option<SlotPublication>,
@@ -55,7 +78,10 @@ pub(super) struct SlotData {
 
 pub(super) struct Slot {
     state: AtomicU64,
-    pub(super) data: Mutex<SlotData>,
+    /// The generation payload and its caller-visible outcome. Two to three
+    /// acquisitions per put, so its class times every hold; a section that
+    /// parks on `done` takes it through `lock_parking`.
+    pub(super) data: ProbedMutex<SlotData>,
     pub(super) done: Condvar,
 }
 
@@ -82,19 +108,24 @@ impl Sequencer {
             slots: (0..capacity)
                 .map(|_| Slot {
                     state: AtomicU64::new(0),
-                    data: Mutex::new(SlotData {
-                        id: BatchId {
-                            database: [0; 16],
-                            operation: [0; 16],
+                    data: ProbedMutex::new(
+                        SlotData {
+                            id: BatchId {
+                                database: [0; 16],
+                                operation: [0; 16],
+                            },
+                            digest: None,
+                            predecessors: Vec::new(),
+                            dependents: Vec::new(),
+                            keys: Vec::new(),
+                            receipt: None,
+                            outcome: None,
+                            publication: None,
+                            pending: None,
+                            last_mutation: None,
                         },
-                        digest: None,
-                        predecessors: Vec::new(),
-                        keys: Vec::new(),
-                        receipt: None,
-                        outcome: None,
-                        publication: None,
-                        last_mutation: None,
-                    }),
+                        LockClass::SequencerSlot,
+                    ),
                     done: Condvar::new(),
                 })
                 .collect(),
@@ -118,6 +149,8 @@ impl Sequencer {
         data.id = id;
         data.digest = None;
         data.predecessors.clear();
+        data.dependents.clear();
+        data.pending = None;
         data.keys.clear();
         data.receipt = None;
         data.outcome = None;
@@ -170,6 +203,7 @@ impl Sequencer {
             4 => Some(Resolution::Published),
             5 => Some(Resolution::Aborted),
             6 => Some(Resolution::Unknown),
+            7 => Some(Resolution::Inserting),
             _ => None,
         }
     }
@@ -211,6 +245,43 @@ impl Sequencer {
         }
         Err(LocalDbError::new(
             "write slot resolution changed repeatedly",
+        ))
+    }
+
+    /// Parallel publication: a bounded claim of one durable generation.
+    /// CAS `Durable -> Inserting`. `Ok(true)` is the winner, which owns the
+    /// index insert and the `Inserting -> Published` release; `Ok(false)`
+    /// means this generation is no longer `Durable` (already claimed,
+    /// resolved, or reused), and the caller does nothing — each sequence is
+    /// published exactly once. The retry count is bounded, so the CAS loop is
+    /// finite.
+    ///
+    /// SeqCst matches [`Self::transition`]: the word carries the generation
+    /// tag and the RELEASED/FINALIZED bits the retirement protocol reads, and
+    /// the CAS changes only the resolution bits, preserving those bits.
+    pub(super) fn claim(&self, sequence: u64) -> Result<bool, LocalDbError> {
+        let slot = self.slot(sequence);
+        for _ in 0..3 {
+            let state = slot.state.load(Ordering::SeqCst);
+            if state >> SHIFT != sequence || state & RESOLUTION != Resolution::Durable as u64 {
+                // Not a durable generation of this sequence: the loser does nothing.
+                return Ok(false);
+            }
+            if slot
+                .state
+                .compare_exchange(
+                    state,
+                    (state & !RESOLUTION) | Resolution::Inserting as u64,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        Err(LocalDbError::new(
+            "write slot claim changed repeatedly",
         ))
     }
 
@@ -268,7 +339,7 @@ impl Sequencer {
         deadline: Instant,
     ) -> Result<BatchVersion, LocalDbError> {
         let slot = self.slot(version.sequence);
-        let mut data = slot.data.lock();
+        let mut data = slot.data.lock_parking();
         loop {
             // The caller's unreleased credit pins this generation during every
             // predicate check and condvar wait; the mutex orders outcome writes.

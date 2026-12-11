@@ -27,6 +27,18 @@ import cloud_controller as controller  # noqa: E402
 
 CELLS = cloud.PERF_CELL_COUNT
 CEILING_CENTS = 9668
+
+
+def planned_budget(spent_usd):
+    """The repository budget document at one admissible spend total.
+
+    The recorded spend (860.00) plus the four-hour perf ceiling (96.68) is
+    956.68, inside the 1120.00 watch stop; the plan tests exercise their own
+    arithmetic at a fixed synthetic spend.
+    """
+    value = json.loads((ROOT / 'experiments/gcp-rdma/budget.json').read_text())
+    value['campaign'] = dict(value['campaign'], spent_usd=spent_usd)
+    return value
 BINARY = Path(os.environ.get('KV_RESEARCH_BIN', ROOT / 'target' / 'debug' / 'kv-research'))
 
 
@@ -35,6 +47,11 @@ def _offline_config():
     return {'spec': {'mode': 'standard-with-live-nvmeof',
                      'backends': ['tidehunter_nvme_rdma']},
             'fleet': {'coordinator': {'address': '127.0.0.10'},
+                      # The campaign prepares on the coordinator host, so the
+                      # client CPU count is the preparing host's count here.
+                      # The reviewed coordinator memory is 16 GiB.
+                      'client_cpus': os.cpu_count() or 16,
+                      'client_memory_mib': 16384,
                       'nodes': [{'address': f'127.0.0.1{index + 1}'} for index in range(5)]}}
 
 
@@ -50,10 +67,12 @@ class PerfSpecTest(unittest.TestCase):
 
     def test_cells_cover_every_plan_axis(self):
         cells = {cell['id']: cell for cell in cloud.PERF_CELLS_V1}
-        self.assertEqual({cell['read_cache_bytes'] for cell in cells.values()},
-                         {0, 256 * 1024**2, 1024**3, 4 * 1024**3})
-        self.assertIn(1000, {cell['value_cache_size'] for cell in cells.values()})
-        self.assertEqual({cell['read_lanes'] for cell in cells.values()}, {2, 4, 8})
+        # The owner decision disables both caches in every cell.
+        self.assertEqual({cell['read_cache_bytes'] for cell in cells.values()}, {0})
+        self.assertEqual({cell['value_cache_size'] for cell in cells.values()}, {0})
+        # None is the engine's automatic lane count at c16 point read.
+        self.assertEqual({cell['read_lanes'] for cell in cells.values()},
+                         {None, 2, 4, 8, 16})
         self.assertTrue(any(cell['pin_read_lanes'] for cell in cells.values()))
         self.assertEqual({cell['io_queues'] for cell in cells.values()}, {4, 8, 16})
         self.assertEqual({cell['poll_queues'] for cell in cells.values()}, {0, 1, 2})
@@ -72,8 +91,81 @@ class PerfSpecTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manual._reviewed_jobs(changed)
 
+    def test_lanes8_five_owner_cell_plans_and_opens(self):
+        """The widest reviewed read cell is budgeted for the whole grant cache."""
+        jobs = manual._reviewed_jobs(manual.perf_spec())
+        job = next(job for job in jobs if job['perf_cell'] == 'lanes8')
+        self.assertEqual(job['owner_count'], 5)
+        self.assertEqual(job['read_lanes'], 8)
+        # lanes x owners x grants x rings x 16 MiB rings, plus the pending window.
+        expected = (8 * 5 * cloud.LIVE_READ_CACHE_CAPACITY * 16 * 1024**2
+                    + cloud.READ_PENDING_BYTES)
+        self.assertEqual(expected, 5 * 1024**3 + 64 * 1024**2)
+        # The reviewed 16 GiB coordinator keeps three quarters: 12 GiB.
+        self.assertLessEqual(expected, 16384 * 1024**2 * 3 // 4)
+        self.assertEqual(job['coordinator_read_memory_allowance_bytes'], expected)
+        prep = controller.external_prepare_input(
+            _offline_config(), job, '/tmp/perf-lanes8/guest', storage_batches=16384)
+        self.assertEqual(prep['coordinator_read_memory_allowance_bytes'], expected)
+        self.assertEqual(prep['read_lanes'], 8)
+        self.assertEqual(len(prep['addresses']), 5)
+        # The engine's own gate accepts this document in
+        # PreparedAdmissionTest.test_every_perf_cell_is_prepared_and_admitted,
+        # and `remote_db` tests validate the same charge arithmetic.
+
+    def test_automatic_lane_arm_resolves_from_the_reviewed_coordinator(self):
+        """The planner never needs the preparing host to size the auto arm."""
+        self.assertEqual(cloud.PERF_COORDINATOR_VCPUS, 16)
+        self.assertEqual(cloud.resolved_read_lanes(None, 16, 5), 8)
+        with mock.patch.object(manual.gcp_budget, 'load', return_value=planned_budget(370.0)):
+            plan = manual.dry_run(manual.perf_spec())
+        self.assertEqual(plan['matrix_sha256'], manual.PERF_MATRIX_SHA256)
+        jobs = manual._reviewed_jobs(manual.perf_spec())
+        auto = next(job for job in jobs if job['perf_cell'] == 'lanesauto')
+        self.assertIsNone(auto['read_lanes'], 'the auto arm stays automatic')
+        expected = cloud.coordinator_read_allowance_bytes(
+            owners=5, read_lanes=None, coordinator_cpus=16, requests=32,
+            poll_queues=0, cache_bytes=0)
+        self.assertEqual(expected, 5 * 1024**3 + 64 * 1024**2)
+        self.assertEqual(auto['coordinator_read_memory_allowance_bytes'], expected)
+        planned = cloud.perf_planned_knobs(auto)
+        self.assertIsNone(planned['read_lanes'])
+        self.assertEqual(planned['read_lanes_resolved'], 8)
+        self.assertEqual(planned['read_memory_allowance_bytes'], expected)
+        # Prepare derives that same budget on any host and pins the resolved
+        # count in the prepared document, so the engine validates 8 lanes.
+        prep = controller.external_prepare_input(
+            _offline_config(), auto, '/tmp/perf-lanesauto/guest', storage_batches=16384)
+        self.assertEqual(prep['coordinator_read_memory_allowance_bytes'], expected)
+        self.assertEqual(prep['read_lanes'], 8)
+        # The five-owner matrix keeps its reviewed binding.
+        two_tier = manual._reviewed_jobs(manual.two_tier_spec())
+        self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
+        self.assertEqual(manual.TWO_TIER_MATRIX_SHA256,
+                         '901970a0e921694d10adcf8e2cf72be37d4206d2e47bf6cec27b4114ecb42e15')
+
+    def test_case_admission_requires_the_planned_client_lane_count(self):
+        jobs = manual._reviewed_jobs(manual.perf_spec())
+        for cell, lanes in (('lanesauto', 8), ('lanes8', 8)):
+            job = next(job for job in jobs if job['perf_cell'] == cell)
+            evidence = {
+                'schema_version': 1,
+                'backend': controller.cloud_campaign.diagnostic_backend(job),
+                'coordinator': {'read_rpc_count': 0,
+                                'cache': {'budget_bytes': job['coordinator_cache_bytes']}},
+                'effective_configuration': {
+                    'coordinator': {'read_memory_allowance_bytes':
+                                    job['coordinator_read_memory_allowance_bytes']},
+                    'client': {'read_lanes': lanes}}}
+            controller.verify_counter_evidence(job, evidence)
+            evidence['effective_configuration']['client']['read_lanes'] = lanes + 3
+            with self.subTest(cell=cell), \
+                    self.assertRaisesRegex(controller.SafetyError, 'planned lane count'):
+                controller.verify_counter_evidence(job, evidence)
+
     def test_dry_run_prints_cells_window_and_gate(self):
-        plan = manual.dry_run(manual.perf_spec())
+        with mock.patch.object(manual.gcp_budget, 'load', return_value=planned_budget(370.0)):
+            plan = manual.dry_run(manual.perf_spec())
         self.assertEqual(plan['cells'], CELLS)
         self.assertEqual(plan['reservation_hours'], manual.PERF_WINDOW_HOURS)
         self.assertEqual(plan['reservation_seconds'], manual.PERF_WINDOW_HOURS * 3600)
@@ -91,7 +183,7 @@ class PerfSpecTest(unittest.TestCase):
         self.assertEqual(admitted['total_cents'], 37163 + CEILING_CENTS)
         self.assertLessEqual(admitted['total_cents'], admitted['limit_cents'])
         refused = json.loads(json.dumps(budget))
-        refused['campaign']['spent_usd'] = 398.40
+        refused['campaign']['spent_usd'] = 1050.00
         with self.assertRaises(ValueError):
             manual.admit_campaign_cap(CEILING_CENTS, value=refused)
 
@@ -135,6 +227,12 @@ class PreparedAdmissionTest(unittest.TestCase):
             config = cloud.make_run_config(job, case_dir, options, 'a' * 40)
             emitted = config['backend']['options']
             actual = emitted['external_remote_config']
+            if job.get('live_io_queues') is not None:
+                # A queue probe pins the io queue count; its poll count is the
+                # cell's own reviewed value (zero unless the cell polls).
+                self.assertEqual(actual['live_nvme']['queue_geometry'],
+                                 {'io_queues': job['live_io_queues'], 'queue_size': 128,
+                                  'poll_queues': job.get('live_poll_queues', 0)}, job['case_id'])
             if job.get('perf_family'):
                 planned = cloud.perf_planned_knobs(job)
                 self.assertEqual(emitted['coordinator_read_cache_bytes'],
@@ -170,10 +268,35 @@ class PreparedAdmissionTest(unittest.TestCase):
             self.assertEqual(self._admit(manual.perf_spec(), Path(temporary)), CELLS)
 
     def test_every_five_owner_cell_is_prepared_and_admitted(self):
-        """The 76-cell matrix shares this prepare path and its default limits."""
+        """The 70-cell launch matrix shares this prepare path and its default limits."""
         with tempfile.TemporaryDirectory() as temporary:
             self.assertEqual(self._admit(manual.two_tier_spec(), Path(temporary)),
                              manual.TWO_TIER_CELLS)
+
+    def test_every_native_twin_cell_is_admitted_locally(self):
+        """The native twin's 68 configs go through the real engine admission."""
+        jobs = manual._reviewed_jobs(manual.native_twin_spec())
+        self.assertEqual(len(jobs), manual.NATIVE_TWIN_CELLS)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for job in jobs:
+                case_dir = root / job['case_id']
+                case_dir.mkdir()
+                options = {'path': str(case_dir / 'database'),
+                           'key_count': max(1048576, job['keys']),
+                           'durability': job['native_durability']}
+                config = cloud.make_run_config(job, case_dir, options, 'a' * 40)
+                emitted = config['backend']['options']
+                self.assertEqual(emitted['durability'], job['native_durability'])
+                self.assertEqual(emitted['native_wal_geometry'], 'native_default')
+                path = case_dir / 'config.json'
+                path.write_text(json.dumps(config))
+                checked = subprocess.run(
+                    [str(BINARY), '--config', str(path), '--output', str(case_dir / 'run'),
+                     '--validate-config'],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(checked.returncode, 0,
+                                 f"{job['case_id']}: {checked.stderr[-800:]}")
 
     def test_five_owner_prepare_tide_runs_the_real_engine(self):
         """The controller's own prepare path admits the real 5-owner remote document."""

@@ -162,6 +162,101 @@ fn append_live_fixture(log: &PartitionLog, config: &PartitionConfig, n: u64) -> 
     log.receipt_page(count - 1, 1).unwrap()[0]
 }
 
+/// A frame whose outer CRC the writer recomputed over corrupted member bytes
+/// must still fail adoption: the member checks are the authority, and nothing
+/// is published for a corrupted frame.
+#[test]
+fn live_adoption_rejects_member_corruption_behind_a_valid_outer_crc() {
+    use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    let temp = tempdir::TempDir::new("live-adoption-corrupt-member").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let group = CompleteGroup::new_live(
+        &shape(),
+        vec![batch(&config, 0)],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+    let mut corrupted = frame.clone();
+    // Payload layout from the member offset: 8-byte inner CRC header, the
+    // 96-byte batch header, the 8-byte member header and the native put
+    // header (tag, keyspace, key length, 4-byte key). The next byte is the
+    // first value byte of the only member.
+    let member = group.batch_offsets()[0] as usize;
+    let value_byte = 8 + member + 8 + 96 + 8 + 8;
+    corrupted[value_byte] ^= 0x80;
+    // Repair the outer group CRC so only the inner member checks can reject it.
+    let crc = crc32fast::hash(&corrupted[8..]);
+    corrupted[4..8].copy_from_slice(&crc.to_be_bytes());
+    let span = (corrupted.len() as u64).div_ceil(4096) * 4096;
+    let (extent, offset) = live_fixture_extent(&log, &config, span);
+    write_live_fixture(&extent, offset, &corrupted);
+    let through = offset + span;
+    let error = match log.adopt_live_extent(
+        authority(&config),
+        extent.token,
+        through,
+        through == extent.end,
+    ) {
+        Ok(_) => panic!("a corrupted member must not adopt"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, StorageError::IncompleteLiveFrame),
+        "a corrupted member must not adopt through the owned decode path: {error}"
+    );
+    assert_eq!(
+        log.receipt_count(),
+        0,
+        "no receipt may publish for a corrupted frame"
+    );
+}
+
+/// The adoption decoder slices every member out of the frame it was handed, so
+/// the read allocation is the only owner of the adopted bytes.
+#[test]
+fn live_adoption_decode_keeps_members_inside_the_read_owner() {
+    use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    let temp = tempdir::TempDir::new("live-adoption-zero-copy").unwrap();
+    let config = live_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let group = CompleteGroup::new_live(
+        &shape(),
+        vec![batch(&config, 0)],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let (_, frame_bytes) = LiveGroupDescriptor::from_group(&group).unwrap();
+    let frame = Bytes::from(frame_bytes);
+    let decoded = log.decode_live_frame(&frame).unwrap();
+    assert!(
+        frame
+            .range_of_slice(decoded.group.encoded().as_ref())
+            .is_some(),
+        "the group payload must share the frame read owner"
+    );
+    for batch in decoded.group.batches() {
+        assert!(
+            decoded
+                .group
+                .encoded()
+                .range_of_slice(batch.encoded().as_ref())
+                .is_some(),
+            "each member must slice the group payload instead of copying it"
+        );
+    }
+}
+
 /// Live geometry whose fragment holds several 4 KiB frames, so the syncer can
 /// defer the root within a fragment.
 fn live_multi_frame_config() -> PartitionConfig {
@@ -556,6 +651,74 @@ fn progress_nudge_roots_the_appended_prefix_once() {
     let log =
         PartitionLog::create(&temp.path().join("stream"), config, &shape(), metrics()).unwrap();
     assert!(!log.persist_live_progress().unwrap());
+}
+
+/// A barrier demand queued while the syncer is stopping must be consumed by
+/// the drain round: otherwise `next_capture` stays due on the demand forever
+/// while the stop never clears, and the syncer spins past its exit — a fence,
+/// seal or shutdown that races a queued nudge would hang its join. The wait
+/// handshake fails with a timeout instead of hanging if the syncer spins, and
+/// the Syncer is never joined.
+#[test]
+fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
+    use crate::distributed::durability::frontier::{FrontierError, Syncer};
+    let temp = tempdir::TempDir::new("progress-stop-spin").unwrap();
+    let mut config = config(vec![3], 3);
+    // A fragment far above any appended data: no fragment-boundary round can
+    // run before the test raises its demand. `wal_file_bytes` must stay a
+    // multiple of it (`validate`), so keep the default two-fragments-per-file
+    // ratio.
+    config.fragment_bytes = 1 << 20;
+    config.wal_file_bytes = 2 << 20;
+    let authority = authority(&config);
+    let appended = batch(&config, 0);
+    let log = Arc::new(
+        PartitionLog::create(&temp.path().join("stream"), config, &shape(), metrics()).unwrap(),
+    );
+    let frontier = log
+        .attach_frontier(
+            &crate::distributed::durability::DurabilityConfig::with_tier(
+                crate::distributed::durability::DurabilityTier::Native,
+            ),
+        )
+        .unwrap();
+    let worker = Arc::clone(&log);
+    let syncer = Syncer::spawn("stop-spin-syncer", Arc::clone(&frontier), move |_| {
+        worker.sync_for_frontier()
+    })
+    .unwrap();
+    // One appended batch: the drain has work, and the report lags until it syncs.
+    log.append_complete_batch(authority, &appended).unwrap();
+    // Hold the syncer's round before its persist, then queue the demand and
+    // stop while the round is parked: the drain round must take the demand.
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    frontier.request_barrier_sync().unwrap();
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the syncer reached its hold");
+    frontier.stop();
+    release.send(()).unwrap();
+    // The syncer must end: `wait_synced` on an unreachable target returns
+    // Stopped exactly when the syncer exited. A spinning syncer keeps the wait
+    // parked until the deadline, so the assertion fails instead of hanging.
+    let outcome = frontier.wait_synced(
+        frontier.appended() + 1,
+        Some(Instant::now() + Duration::from_secs(5)),
+    );
+    // Never join: under the defect the syncer spins and a join would hang the
+    // test instead of failing it. The forgotten Syncer leaks its thread; the
+    // test process exit reaps it.
+    std::mem::forget(syncer);
+    assert_eq!(
+        outcome,
+        Err(FrontierError::Stopped),
+        "a stopping syncer must consume the queued demand and exit"
+    );
+    assert_eq!(
+        frontier.synced(),
+        frontier.appended(),
+        "the drain synced the appended data before exiting"
+    );
 }
 
 /// Adoption requests no per-frame sync. An owner read of the newest batch
@@ -1058,7 +1221,7 @@ fn bulk_receipts_are_not_returned_before_the_shared_barrier() {
     let receipts = log.append_group(authority(&config), &group).unwrap();
     let (entered, entered_rx) = mpsc::sync_channel(1);
     let (resume, resume_rx) = mpsc::sync_channel(1);
-    *log.before_persist.lock() = Some((entered, resume_rx));
+    log.before_persist.arm_raw(entered, resume_rx);
     let (done, result) = mpsc::sync_channel(1);
     let thread_log = log.clone();
     let writer = std::thread::spawn(move || {
@@ -1322,7 +1485,7 @@ fn persistence_io_does_not_block_value_reads_or_already_durable_retries() {
         .unwrap();
     let (entered, entered_rx) = mpsc::sync_channel(1);
     let (resume, resume_rx) = mpsc::sync_channel(1);
-    *log.before_persist.lock() = Some((entered, resume_rx));
+    log.before_persist.arm_raw(entered, resume_rx);
     let writer_log = log.clone();
     let writer = std::thread::spawn(move || writer_log.persist_through(current));
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2098,8 +2261,34 @@ mod conflict_index;
 mod file_retirement;
 mod live_extent;
 mod live_native;
+mod packed_tail;
 mod relocation_scan;
 mod wal_replay;
+
+/// The close scan compares whole words and then the trailing bytes. A nonzero
+/// byte at any offset class must be seen, including the last byte of a tail
+/// whose length is not a multiple of eight.
+#[test]
+fn close_scan_words_report_a_nonzero_byte_at_every_offset_class() {
+    for len in [8, 16, 4096, 8192 + 3] {
+        let zero = vec![0; len];
+        assert!(all_zero(&zero), "a zero tail of {len} bytes must pass");
+        let mut offsets = vec![0, 1, len / 2, len - 1];
+        if len > 8 {
+            offsets.push(7);
+            offsets.push(len - 8);
+        }
+        for offset in offsets {
+            let mut bytes = zero.clone();
+            bytes[offset] = 1;
+            assert!(
+                !all_zero(&bytes),
+                "a nonzero byte at {offset} of {len} must fail"
+            );
+        }
+    }
+    assert!(all_zero(&[]), "an empty tail has no nonzero byte");
+}
 
 /// A fragment must hold its group bound, a group must hold the encoded batch
 /// bound, and a member must be a whole number of fragments. The kernel CI's
@@ -2140,5 +2329,31 @@ fn partition_geometry_requires_fragment_and_group_to_hold_their_members() {
     assert!(
         batch_beyond_group.validate().is_err(),
         "a batch whose encoded member exceeds its group must be refused"
+    );
+}
+
+/// The single-host create path shares `Wal::open_owner`, but no live grant can
+/// expose its fragments: preparation is never eligible, so the owner flag
+/// writes no file bytes and the static stream keeps its cheap fallocation.
+#[test]
+fn single_host_create_runs_no_live_materialization() {
+    let temp = tempdir::TempDir::new("static-no-materialization").unwrap();
+    let log = PartitionLog::create(
+        &temp.path().join("stream"),
+        config(vec![3], 3),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    assert_eq!(
+        log.prepare_next_live_file().unwrap(),
+        None,
+        "a static stream has no live file to prepare"
+    );
+    log.prepare_live_fragments();
+    assert_eq!(
+        log.live_file_preparation_stats().live_file_prewrite_bytes,
+        0,
+        "a static stream never materializes WAL extents"
     );
 }

@@ -21,6 +21,12 @@ impl LiveGroupBudget {
     /// Size of an empty group: header only.
     pub(crate) const EMPTY_PAYLOAD: usize = crate::distributed::group::GROUP_HEADER_LEN;
 
+    /// Batches one frame admits. A frame that already carries this many
+    /// cannot grow, so the next member would not fit.
+    pub(crate) const fn max_batches(&self) -> usize {
+        self.max_batches
+    }
+
     /// Counters of a group after adding `extra`, or `None` if it would exceed the
     /// owner's reservation limits (batch count, payload, aligned frame size).
     pub(crate) fn extend(

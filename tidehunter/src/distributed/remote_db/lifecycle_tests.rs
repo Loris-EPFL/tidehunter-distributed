@@ -50,7 +50,8 @@ fn completed_owner_metadata_is_bounded_across_lifetime_capacity_and_reopens() {
                 assert_eq!(db.core.unresolved_slots(), 0);
             }
             db.flush_index().unwrap();
-            assert!(db.core.publisher.lock().recent.len() <= WAL_REPLAY_WINDOW_BATCHES);
+            let recent = db.core.with_publisher(|state| state.recent.len()).unwrap();
+            assert!(recent <= WAL_REPLAY_WINDOW_BATCHES);
             let charge = db.metadata_history_bytes();
             assert!(
                 charge <= bound,
@@ -119,7 +120,7 @@ fn completed_owner_metadata_plateaus_once_the_retry_window_is_full() {
             written += 1;
         }
         db.flush_index().unwrap();
-        let recent = db.core.publisher.lock().recent.len();
+        let recent = db.core.with_publisher(|state| state.recent.len()).unwrap();
         let charge = db.metadata_history_bytes();
         assert!(
             charge <= bound,
@@ -243,6 +244,9 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
         let retried = reopened.submit(operation, vec![put(value)]).unwrap();
         assert!(retried.epoch > version.epoch);
     }
+    // `submit` only enqueues; the last retry's value is visible once the
+    // durable acknowledgement covers it, not at the next read.
+    reopened.drain().expect("the retries publish");
     assert_eq!(
         reopened.get(KeySpace(0), &1u32.to_be_bytes()).unwrap(),
         Some(vec![3; 32].into())

@@ -43,8 +43,9 @@ MAX_JSON = 16 * 1024**2
 SCRAPE_SECONDS = 1
 QUERY_PAGE_SECONDS = 300
 # Case kinds that run no KV client, so no exporter ever sees a final result snapshot for them.
+# A paper case runs the paper stress client, not kv-research.
 STANDALONE_CASE_KINDS = ('fio_floor', 'net_floor', 'ssd_floor', 'ssd_write_floor',
-                         'nvmeof_write_ceiling', 'admission_options')
+                         'nvmeof_write_ceiling', 'admission_options', 'paper_case')
 LEGACY_QUERY_METRICS = ('kv_observer_snapshot_final', 'kv_observer_case_terminal', 'kv_observer_data_available', 'up',
                  'kv_case_success_calls_per_second', 'kv_case_api_quantile_seconds', 'kv_case_read_path_calls',
                  'kv_case_resource_interval_available', 'kv_case_resource_interval_elapsed_seconds',
@@ -280,9 +281,12 @@ def validate_spec(value):
         raise ValueError('session spec must be a JSON object')
     spec = dict(value)
     allowed = {'schema_version', 'run_id', 'state_dir', 'results_root', 'deadline_utc',
-               'hosts', 'ports', 'allow_loopback_hosts'}
+               'hosts', 'ports', 'allow_loopback_hosts', 'native_twin'}
     if set(spec) - allowed or type(spec.get('schema_version')) is not int or spec['schema_version'] != 1:
         raise ValueError('invalid session spec schema')
+    native_twin = spec.get('native_twin', False)
+    if type(native_twin) is not bool:
+        raise ValueError('native_twin must be a boolean')
     if not isinstance(spec.get('run_id'), str) or not re.fullmatch(r'(?:th-[A-Za-z0-9][A-Za-z0-9_-]{0,78}|bench-[0-9a-f]{16})', spec['run_id']):
         raise ValueError('run_id must be a safe th-* or bench-<16 lowercase hex> identity')
     state = absolute(spec['state_dir'])
@@ -301,6 +305,9 @@ def validate_spec(value):
         raise ValueError('allow_loopback_hosts must be boolean')
     hosts = spec['hosts']
     allowed_counts = tuple(count + 1 for count in cloud_layout.OWNER_HOST_COUNTS)
+    if native_twin:
+        # A native twin is one coordinator host and no owner hosts.
+        allowed_counts = (1,)
     if not isinstance(hosts, list) or len(hosts) not in ((1,) + allowed_counts if local else allowed_counts):
         raise ValueError('expected two or six cloud hosts or explicit local loopback hosts')
     expected = set(range(-1, len(hosts) - 1))
@@ -790,7 +797,8 @@ def finish_case(spec, job, result_dir, *, metrics=None, status='completed', writ
                 read_profile_enabled=None, read_evidence=None, measurement_read_evidence=None,
                 resource_evidence=None, write_diagnostics=None, read_diagnostics=None,
                 read_tier_effective=None, cold_device_evidence=None, correlation_summaries=None,
-                spdk_target_io=None, nvmeof_target_evidence=None, nvmeof_trace_evidence=None):
+                spdk_target_io=None, nvmeof_target_evidence=None, nvmeof_trace_evidence=None,
+                capacity_step=None, measurement_counter_deltas=None, block_sizes=None):
     started = time.monotonic()
     spec = validate_spec(spec)
     state, _ = state_for(spec)
@@ -838,7 +846,26 @@ def finish_case(spec, job, result_dir, *, metrics=None, status='completed', writ
         terminal['nvmeof_target_evidence'] = nvmeof_target_evidence
     if nvmeof_trace_evidence is not None:
         terminal['nvmeof_trace_evidence'] = nvmeof_trace_evidence
+    if capacity_step is not None:
+        # The controller admits this verdict; the exporter renders it from the
+        # published selection, so an unsustained step stays visible in monitoring.
+        terminal['capacity_step'] = capacity_step
+    if measurement_counter_deltas is not None:
+        # Device and scheduler deltas of the measured interval, already bounded to
+        # admitted fields by the controller; the exporter derives per-call values.
+        terminal['measurement_counter_deltas'] = measurement_counter_deltas
+    if block_sizes is not None:
+        # The fleet readiness capture, already hash-checked against its receipt
+        # binding by the controller; the exporter renders the live gauges.
+        if not isinstance(block_sizes, dict):
+            raise ValueError('block-size evidence must be the admitted fleet artifact')
+        terminal['block_sizes'] = block_sizes
     import campaign_exporter
+    if 'read_evidence' in terminal:
+        terminal['read_evidence'] = campaign_exporter.project_read_evidence(terminal['read_evidence'])
+    if 'measurement_read_evidence' in terminal:
+        terminal['measurement_read_evidence'] = campaign_exporter.project_read_evidence(
+            terminal['measurement_read_evidence'])
     # Keep only compact metadata in the atomic selection, never trace text or CPU samples.
     # The case-root artifact is owner 0; the remaining owners retain their node identity.
     owner_traces = []
@@ -1498,6 +1525,10 @@ def main():
             command.add_argument('--resource-evidence', type=Path)
             command.add_argument('--write-diagnostics', type=Path)
             command.add_argument('--read-diagnostics', type=Path)
+            command.add_argument('--capacity-step', type=Path,
+                                 help='admitted capacity-ladder verdict JSON')
+            command.add_argument('--measurement-counter-deltas', type=Path,
+                                 help='admitted measurement counter delta evidence JSON')
     command = commands.add_parser('export')
     command.add_argument('--destination', type=Path, required=True)
     command = commands.add_parser('replay')
@@ -1544,7 +1575,10 @@ def main():
                     nvmeof_trace_evidence=load_json(args.nvmeof_trace_evidence) if args.nvmeof_trace_evidence else None,
                     resource_evidence=load_json(args.resource_evidence) if args.resource_evidence else None,
                     write_diagnostics=load_json(args.write_diagnostics) if args.write_diagnostics else None,
-                    read_diagnostics=load_json(args.read_diagnostics) if args.read_diagnostics else None)
+                    read_diagnostics=load_json(args.read_diagnostics) if args.read_diagnostics else None,
+                    capacity_step=load_json(args.capacity_step) if args.capacity_step else None,
+                    measurement_counter_deltas=(load_json(args.measurement_counter_deltas)
+                                                if args.measurement_counter_deltas else None))
             elif args.command == 'export':
                 answer = export_session(spec, args.destination)
             elif args.command == 'verify':

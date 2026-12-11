@@ -218,6 +218,8 @@ fn pin_read_lanes_defaults_off_and_validates_queue_count() {
     let legacy: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
     assert!(!legacy.pin_read_lanes);
     fixture.config.live_nvme = live_config(DurabilityTier::Synchronous);
+    // The grant-cache charge needs room for the lanes this test resolves.
+    fixture.config.read_memory_allowance_bytes = 1024 * MIB;
     fixture.config.pin_read_lanes = true;
     fixture.config.read_lanes = Some(4);
     fixture.config.validate().unwrap();
@@ -620,9 +622,15 @@ fn configure_reads(
     for node in 0..db.write_core().config.endpoints.len() {
         for lane in 0..db.write_core().config.effective_read_lanes() {
             let client = db.write_core().reads.lane_client(node, lane);
-            let mut client = client.lock();
-            super::super::tcp::live_read::tests::configure_local_client(&mut client);
-            client.set_live_metrics(fixture.live.clone()).unwrap();
+            {
+                let mut client = client.lock();
+                super::super::tcp::live_read::tests::configure_local_client(&mut client);
+                client.set_live_metrics(fixture.live.clone()).unwrap();
+            }
+            // The inline route folds grant stats into the counters the lane
+            // captured at build time, before this fixture installed its live
+            // metrics on the client; adopt them so both routes count here.
+            db.write_core().reads.bench_adopt_lane_counters(node, lane);
         }
     }
     db.write_core()

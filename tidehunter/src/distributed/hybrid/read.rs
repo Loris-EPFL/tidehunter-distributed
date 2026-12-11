@@ -15,11 +15,12 @@
 //!
 //! [`WalEntry`]: crate::db::WalEntry
 
+use super::decode_pool::{DecodeOutcome, DecodePool, DecodeTask, worth_pooling};
 use crate::db::decode_record_frame;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::{
-    ReadBatch, ReadRequest, ReadService, admission_error,
+    ReadBatch, ReadRequest, ReadService, admission_error, deadline_error, lane_inline_refusal,
 };
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
@@ -29,6 +30,7 @@ use minibytes::Bytes;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::LazyLock;
 #[cfg(test)]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +43,11 @@ const MEMBER_HEADER_LEN: usize = 8;
 /// Rows one `read_many` call may hold as fetched frames, the same page size the
 /// exact scan builder used.
 const MAX_PAGE_RECORDS: usize = 256;
+
+/// Longest one admission retry parks on a lane that an inline flight holds.
+/// The park ends early when the lane's last inline flight retires, and the
+/// next retry re-checks lane admission.
+const INLINE_RETIRE_WAIT: Duration = Duration::from_micros(500);
 
 /// A failure the value path may retry once.
 ///
@@ -75,7 +82,11 @@ fn retryable_read_error(error: &LocalDbError) -> bool {
 ///   re-resolved address holds the wrong bytes, which is a decode failure, not
 ///   an eviction.
 ///
-/// Only a second *transport* failure becomes `evicted_during_read`.
+/// Only a second retired-member failure becomes `evicted_during_read`: the
+/// re-resolved address was retired too, which a latched view answers as absent.
+/// An already typed eviction (the re-resolve named the same unreachable
+/// member) is preserved, and every other second failure (a timeout, poison,
+/// corruption) keeps its own kind and is not mapped to absent.
 pub(crate) fn retry_once<T>(
     first: Result<T, LocalDbError>,
     version: BatchVersion,
@@ -90,10 +101,12 @@ pub(crate) fn retry_once<T>(
             }
             guard()?;
             again().map_err(|second| {
-                if second.kind() == io::ErrorKind::InvalidData {
+                if second.is_evicted_during_read() {
                     second
-                } else {
+                } else if retryable_read_error(&second) {
                     LocalDbError::evicted_during_read(version, &first_error, &second)
+                } else {
+                    second
                 }
             })
         }
@@ -138,6 +151,10 @@ pub(crate) struct ValueReader {
     /// typed timeout instead of parking the calling thread forever; the live
     /// stream is selected from the position's address, so no open epoch is kept.
     read_timeout: Duration,
+    /// Fixed decode pool for pages large enough to be worth one handoff.
+    /// Created on the first such page, so a point-read workload starts no
+    /// threads.
+    decode_pool: LazyLock<DecodePool>,
     hits: AtomicU64,
     misses: AtomicU64,
     decode_failures: AtomicU64,
@@ -148,6 +165,15 @@ pub(crate) struct ValueReader {
 }
 
 impl ValueReader {
+    /// True while the finite read profile still selects reads.
+    ///
+    /// A caller that times its own read gates its clocks and counters on this,
+    /// so an unarmed or exhausted sample costs one relaxed load per read. The
+    /// gate is the one the read stage timers use.
+    pub(crate) fn profile_timing(&self) -> bool {
+        self.lanes.profile_timing()
+    }
+
     pub(crate) fn new(
         lanes: Arc<ReadService>,
         cache: Arc<ReadCache>,
@@ -161,6 +187,7 @@ impl ValueReader {
             shape,
             partitions,
             read_timeout,
+            decode_pool: LazyLock::new(DecodePool::new),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             decode_failures: AtomicU64::new(0),
@@ -291,11 +318,14 @@ impl ValueReader {
             || match resolve()? {
                 Some(ResolvedValue::Resident { full_key, value }) => resident(full_key, value),
                 // The index returned the same physical member, so the fetch would
-                // fail again for the same reason: report the eviction instead of
-                // spending a second round trip.
+                // fail again for the same reason: the member is unreachable and
+                // no relocation exists. A latched view answers absent, as native
+                // does for a reclaimed position.
                 Some(ResolvedValue::Position(resolved)) if resolved.same_physical(&position) => {
-                    Err(LocalDbError::new(
+                    Err(LocalDbError::evicted_during_read(
+                        position.batch,
                         "re-resolve returned the same physical member",
+                        "the member is unreachable",
                     ))
                 }
                 Some(ResolvedValue::Position(resolved)) => read(resolved),
@@ -397,7 +427,26 @@ impl ValueReader {
             }
             match self.lanes.submit_member_before(node, position, deadline) {
                 Ok(request) => return request.finish_member(),
+                Err(error) if lane_inline_refusal(&error) => {
+                    // A peer's inline flight holds this lane, and lane work is
+                    // exclusive with it. That flight publishes its retirement
+                    // on the lane's own condition before its credit is
+                    // dropped; waiting on the admission generation instead
+                    // parks on the later credit release, which can outlast
+                    // this read's remaining budget. Park on the retirement,
+                    // then retry the inline route.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(deadline_error("remote read admission deadline expired"));
+                    }
+                    self.lanes
+                        .wait_inline_retired(node, INLINE_RETIRE_WAIT.min(remaining));
+                }
                 Err(error) if admission_error(&error) => {
+                    // Admission credit (or a paused/closed authority) refused
+                    // the lane route. Every release that can clear it bumps
+                    // the admission generation before it notifies, so park on
+                    // that progress instead of retrying in a spin.
                     self.lanes.wait_admission(generation, Some(deadline))?;
                 }
                 Err(error) => return Err(error),
@@ -442,14 +491,33 @@ impl ValueReader {
             Instant::now() + self.read_timeout,
         )?;
         self.drain(&mut batch)?;
-        for (slot, key_and_position) in rows.iter().enumerate() {
-            let Some(position) = remote[slot] else {
+        let desc = self.shape.ks(ks);
+        let mut slots = Vec::with_capacity(rows.len());
+        let mut tasks = Vec::with_capacity(rows.len());
+        for (slot, (indexed_key, position)) in rows.iter().enumerate() {
+            if remote[slot].is_none() {
                 continue;
-            };
+            }
             let frame = batch.values[slot]
                 .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
-            let value = self.decode(ks, &key_and_position.0, position, &frame)?;
+            slots.push(slot);
+            tasks.push(DecodeTask {
+                indexed_key: indexed_key.clone(),
+                position: *position,
+                frame,
+            });
+        }
+        let outcomes = self.decode_page(desc, tasks);
+        if slots.len() != outcomes.len() {
+            return Err(LocalDbError::new("decode page returned the wrong count"));
+        }
+        for (slot, outcome) in slots.into_iter().zip(outcomes) {
+            let position = rows[slot].1;
+            let entry = outcome.inspect_err(|_| {
+                self.decode_failures.fetch_add(1, Ordering::Relaxed);
+            })?;
+            let value = entry.map(|(_, value)| value);
             if let Some(value) = &value {
                 let prepared = self.cache.prepare(position.identity(), ks.0, value);
                 self.cache.insert_prepared(prepared);
@@ -497,15 +565,29 @@ impl ValueReader {
             Instant::now() + self.read_timeout,
         )?;
         self.drain(&mut batch)?;
-        let mut entries: Vec<Option<(Bytes, Bytes)>> = vec![None; rows.len()];
+        let desc = self.shape.ks(ks);
+        let mut slots = Vec::with_capacity(rows.len());
+        let mut tasks = Vec::with_capacity(rows.len());
         for (slot, (indexed_key, position)) in rows.iter().enumerate() {
             let frame = batch.values[slot]
                 .take()
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
-            entries[slot] = decode_member_entry(&self.shape, ks, indexed_key, *position, &frame)
-                .inspect_err(|_| {
-                    self.decode_failures.fetch_add(1, Ordering::Relaxed);
-                })?;
+            slots.push(slot);
+            tasks.push(DecodeTask {
+                indexed_key: indexed_key.clone(),
+                position: *position,
+                frame,
+            });
+        }
+        let outcomes = self.decode_page(desc, tasks);
+        if slots.len() != outcomes.len() {
+            return Err(LocalDbError::new("decode page returned the wrong count"));
+        }
+        let mut entries: Vec<Option<(Bytes, Bytes)>> = vec![None; rows.len()];
+        for (slot, outcome) in slots.into_iter().zip(outcomes) {
+            entries[slot] = outcome.inspect_err(|_| {
+                self.decode_failures.fetch_add(1, Ordering::Relaxed);
+            })?;
         }
         Ok(entries)
     }
@@ -559,6 +641,31 @@ impl ValueReader {
         })
     }
 
+    /// Decode one page of fetched members, in task order.
+    ///
+    /// A page at or above the pool thresholds is decoded on the fixed pool; a
+    /// small page, and every point read (which never reaches here), decodes on
+    /// the caller, so no handoff is added where it cannot pay for itself. The
+    /// pool is created on the first pooled page only.
+    fn decode_page(&self, desc: &KeySpaceDesc, tasks: Vec<DecodeTask>) -> Vec<DecodeOutcome> {
+        // A page with nothing to decode (all cache hits) is not a decode batch
+        // on either path, so it counts on neither.
+        if tasks.is_empty() {
+            return Vec::new();
+        }
+        let payload = tasks
+            .iter()
+            .fold(0usize, |bytes, task| bytes.saturating_add(task.frame.len()));
+        if !worth_pooling(payload) || self.decode_pool.worker_count() == 0 {
+            self.lanes.note_decode_inline_batch();
+            return decode_inline(desc, &tasks);
+        }
+        let (outcomes, wait_ns) = self.decode_pool.decode(desc, tasks);
+        self.lanes.note_decode_pool_batch();
+        self.lanes.note_decode_pool_wait(wait_ns);
+        outcomes
+    }
+
     fn node(&self, position: VersionPosition) -> Result<usize, LocalDbError> {
         self.partitions
             .get(&position.address.partition)
@@ -579,7 +686,22 @@ impl ValueReader {
             match batch.dispatch(&self.lanes) {
                 Ok(()) => {
                     if batch.is_idle() {
-                        self.lanes.wait_admission(generation, Some(deadline))?;
+                        if let Some(node) = batch.take_lane_inline_refusal() {
+                            // A peer's inline flight held this owner's lane,
+                            // and lane work is exclusive with it. The lane
+                            // publishes that flight's retirement before its
+                            // credit; waiting on the generation would wait for
+                            // the later release and can outlast this page's
+                            // budget. Park on the lane, then retry the wave.
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return Err(deadline_error("remote read deadline expired"));
+                            }
+                            self.lanes
+                                .wait_inline_retired(node, INLINE_RETIRE_WAIT.min(remaining));
+                        } else {
+                            self.lanes.wait_admission(generation, Some(deadline))?;
+                        }
                     } else {
                         batch.finish_one()?;
                     }
@@ -604,6 +726,14 @@ impl ValueReader {
     pub(crate) fn decode_failure_count(&self) -> u64 {
         self.decode_failures.load(Ordering::Relaxed)
     }
+}
+
+/// Decode a page on the calling thread, in task order.
+fn decode_inline(desc: &KeySpaceDesc, tasks: &[DecodeTask]) -> Vec<DecodeOutcome> {
+    tasks
+        .iter()
+        .map(|task| decode_entry_at(desc, &task.indexed_key, task.position, &task.frame))
+        .collect()
 }
 
 /// Verify and decode one member frame.
@@ -652,7 +782,7 @@ fn decode_member_entry(
 ///
 /// Where the frame comes from, and what keeping a slice of it costs, is
 /// documented once on [`ReadRequest::finish_member`].
-fn decode_entry_at(
+pub(super) fn decode_entry_at(
     desc: &KeySpaceDesc,
     indexed_key: &[u8],
     position: VersionPosition,

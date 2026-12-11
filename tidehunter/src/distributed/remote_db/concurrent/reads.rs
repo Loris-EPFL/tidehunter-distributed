@@ -13,20 +13,20 @@ use crate::key_shape::KeySpace;
 use minibytes::Bytes;
 
 impl ConcurrentRemoteDatabase {
-    /// Presence at the live cut. A write acknowledged before the call is below
-    /// the publication watermark sampled here, so it is visible; a newer write
-    /// may be too. Index-only unless the keyspace indexes a reduction of the key
+    /// Presence at the live cut. A write acknowledged before the call is
+    /// visible; a newer write may be too. Index-only unless the keyspace indexes a reduction of the key
     /// (then the member's own key decides, as native's `exists`).
     ///
     /// # Errors
     /// Returns key/schema validation errors or an observed authority failure.
     pub(crate) fn contains(&self, ks: KeySpace, key: &[u8]) -> Result<bool, LocalDbError> {
-        self.database.exists_at_cut(ks, key, self.table.current())
+        self.database.exists_at_cut(ks, key, self.table.live_cut())
     }
 
-    /// One key: an index lookup at the publication watermark, then either the
-    /// native per-cell LRU's resident value or the owner read of the member
-    /// frame the position names. The lookup is cut-checked: the LRU answers
+    /// One key: an index lookup at the live cut (the publication watermark in
+    /// `global_prefix` visibility, every inserted entry behind the batch fence
+    /// in `native`), then either the native per-cell LRU's resident value or
+    /// the owner read of the member frame the position names. The lookup is cut-checked: the LRU answers
     /// only when the key is unchanged since the watermark.
     ///
     /// The owner may retire the file between the lookup and the fetch (release
@@ -39,7 +39,7 @@ impl ConcurrentRemoteDatabase {
     /// Returns key, admission, authority, transport, or value-integrity errors.
     pub fn get(&self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>, LocalDbError> {
         self.database
-            .get_at_cut(ks, key, self.table.current(), true)
+            .get_at_cut(ks, key, self.table.live_cut(), true)
     }
 
     /// Opens a call-level read trace (`None` when tracing is off); the caller

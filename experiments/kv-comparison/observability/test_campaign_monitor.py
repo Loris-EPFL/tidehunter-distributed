@@ -5,12 +5,14 @@ import io
 import json
 from pathlib import Path
 import socket
+import sys
 import tarfile
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
+import campaign_exporter
 import campaign_monitor as monitor
 
 
@@ -70,6 +72,19 @@ class CampaignMonitorBoundaries(unittest.TestCase):
         with self.assertRaises(ValueError):
             monitor.validate_spec(spec | {'hosts': bad})
 
+
+    def test_native_twin_cloud_spec_admits_one_host(self):
+        spec = copy.deepcopy(self.spec)
+        spec['allow_loopback_hosts'] = False
+        spec['state_dir'] = '/var/lib/tidehunter-observation/' + spec['run_id']
+        hosts = [{'index': -1, 'role': 'coordinator', 'address': '10.7.0.3'}]
+        with self.assertRaises(ValueError):
+            monitor.validate_spec(spec | {'hosts': hosts})
+        self.assertEqual(monitor.validate_spec(
+            spec | {'hosts': hosts, 'native_twin': True})['hosts'], hosts)
+        for value in ('yes', 1, None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                monitor.validate_spec(spec | {'hosts': hosts, 'native_twin': value})
 
     def test_gcp_run_identity_and_six_host_contract(self):
         run = 'bench-b35a62e24b47faaf'
@@ -218,6 +233,193 @@ class CampaignMonitorBoundaries(unittest.TestCase):
         self.assertIsNone(terminal['metrics'])
         self.assertIn(self.job['case_id'], monitor.load_json(state / 'session.json')['seen_case_ids'])
 
+    def test_block_sizes_reach_the_published_selection_and_scrape(self):
+        state, _, result = self.initialize_selection()
+        monitor.select_case(self.spec, self.job, result)
+        artifact = {"schema_version": 1, "scope": "fleet_readiness", "hosts": [
+            {"name": "h0", "index": 0, "role": "coordinator", "available": True,
+             "source": "sysfs_read_only", "devices": [
+                 {"name": "nvme0n1", "kind": "local", "transport": "pcie",
+                  "logical_block_size": 4096, "physical_block_size": 4096,
+                  "minimum_io_size": 4096, "optimal_io_size": 0, "max_hw_sectors_kb": 1024,
+                  "model": "Local SSD", "firmware_rev": "fw", "lba_formats": None}]}]}
+        with patch.object(monitor, 'query', return_value={
+                'resultType': 'vector', 'result': [{'metric': {},
+                 'value': [time.time(), '1']}]}):
+            answer = monitor.finish_case(self.spec, self.job, result, status='completed',
+                                         block_sizes=artifact)
+        self.assertTrue(answer['complete'])
+        selection = monitor.load_json(state / 'benchmark/selection.json')
+        self.assertEqual(selection['terminal']['block_sizes'], artifact)
+        payload = campaign_exporter.benchmark_payload(
+            {'run_id': self.spec['run_id'], 'stale_seconds': 60}, selection).decode()
+        self.assertIn('kv_case_nvme_device_available{', payload)
+        self.assertIn('kv_case_nvme_block_bytes{', payload)
+        self.assertIn('property="logical_block_size"} 4096', payload)
+        self.assertIn('device="nvme0n1"', payload)
+        with self.assertRaisesRegex(ValueError, "admitted fleet artifact"):
+            monitor.finish_case(self.spec, self.job, result, status='completed', block_sizes=[])
+
+    def capacity_verdict(self, **changes):
+        verdict = {'operation': 'read', 'offered_operations': 16_000_000,
+                   'completed_terminal_operations': 10_410_915, 'succeeded_operations': 383_892,
+                   'rejected_arrivals': 5_593_693, 'timeouts_or_unknown_mutations': 10_027_023,
+                   'errors_or_wrong_values': 0,
+                   'completed_fraction': 10_410_915 / 16_000_000, 'sustained': False,
+                   'reasons': ['completed_fraction_below_99_percent', 'rejected_arrivals',
+                               'timeouts_or_unknown_outcomes'],
+                   'rule': 'reviewed rule text',
+                   'series_criterion': 'api_p99_at_most_4x_c1 is applied when the series is analysed'}
+        return {**verdict, **changes}
+
+    def test_published_selection_carries_an_unsustained_capacity_step(self):
+        state, _, result = self.initialize_selection()
+        monitor.select_case(self.spec, self.job, result)
+        verdict = self.capacity_verdict()
+        with patch.object(monitor, 'query', return_value={
+                'resultType': 'vector', 'result': [{'metric': {},
+                 'value': [time.time(), '1']}]}):
+            answer = monitor.finish_case(self.spec, self.job, result, status='completed',
+                                         capacity_step=verdict)
+        self.assertTrue(answer['complete'])
+        selection = monitor.load_json(state / 'benchmark/selection.json')
+        self.assertEqual(selection['terminal']['capacity_step'], verdict)
+        # The published scrape renders the step from that selection, so the
+        # unsustained verdict reaches monitoring instead of only the file report.
+        config = {'run_id': self.spec['run_id'], 'stale_seconds': 60}
+        payload = campaign_exporter.benchmark_payload(config, selection).decode()
+        self.assertIn('kv_case_capacity_step_sustained{', payload)
+        sustained = [line for line in payload.splitlines()
+                     if line.startswith('kv_case_capacity_step_sustained{')]
+        self.assertEqual(len(sustained), 1)
+        self.assertTrue(sustained[0].endswith('} 0'), sustained[0])
+        self.assertIn('step_operation="read"', sustained[0])
+        self.assertIn('kv_case_capacity_step_timeout_calls{', payload)
+        self.assertIn('} 10027023', payload)
+        self.assertIn('reason="timeouts_or_unknown_outcomes"} 1', payload)
+
+    def terminal_metrics_fixture(self):
+        return {"measurement_rows_complete": True, "elapsed_seconds": 1,
+                "offered_calls": 10, "success_calls": 10,
+                "success_calls_per_second": 10, "success_logical_keys_per_second": 10,
+                "success_value_mib_per_second": 0.01,
+                "populations": [{"operation": "read", "outcome": "success", "count": 10,
+                                 "api_ns": {"sample_count": 10, "p50": 2000, "p95": 2000,
+                                            "p99": 2000, "p999": 2000, "max": 2000},
+                                 "response_ns": {"sample_count": 10, "p50": 8000, "p95": 8000,
+                                                 "p99": 8000, "p999": 8000, "max": 8000},
+                                 "scheduling_ns": {"sample_count": 10, "p50": 6000, "p95": 6000,
+                                                   "p99": 6000, "p999": 6000, "max": 6000}}],
+                "measurement_timeline": {"completion_windows": [{"completed_calls": 5},
+                                                                {"completed_calls": 5}],
+                                         "largest_completion_gap_ns": 100_000_000}}
+
+    def counter_delta_fixture(self):
+        return {"schema_version": 1, "hosts": [
+            {"host_index": -1, "boot_id": "b", "available": True,
+             "nic": {"schema_version": 1, "available": True, "interfaces": [
+                 {"interface": "eth0", "peers": ["10.0.0.2"], "available": True,
+                  "tx_bytes": 10_000, "rx_bytes": 20_000, "tx_packets": 10, "rx_packets": 20}]},
+             "rdma": {"schema_version": 1, "ports": []},
+             "context_switches": {"schema_version": 1, "processes": [
+                 {"process_role": "client", "cgroup": "/system.slice/c.service",
+                  "available": True, "pids": [1], "voluntary": 50, "nonvoluntary": 5}]}}]}
+
+    def test_published_selection_carries_measurement_counter_deltas(self):
+        state, _, result = self.initialize_selection()
+        monitor.select_case(self.spec, self.job, result)
+        evidence = self.counter_delta_fixture()
+        with patch.object(monitor, 'query', return_value={
+                'resultType': 'vector', 'result': [{'metric': {},
+                 'value': [time.time(), '1']}]}):
+            answer = monitor.finish_case(self.spec, self.job, result, status='completed',
+                                         metrics=self.terminal_metrics_fixture(),
+                                         measurement_counter_deltas=evidence)
+        self.assertTrue(answer['complete'])
+        selection = monitor.load_json(state / 'benchmark/selection.json')
+        self.assertEqual(selection['terminal']['measurement_counter_deltas'], evidence)
+        config = {'run_id': self.spec['run_id'], 'stale_seconds': 60}
+        payload = campaign_exporter.benchmark_payload(config, selection).decode()
+        self.assertIn('kv_case_nic_bytes_per_call{', payload)
+        self.assertIn('direction="transmit"} 1000.0', payload)
+        self.assertIn('kv_case_context_switches_per_call{', payload)
+        self.assertIn('kind="voluntary"} 5.0', payload)
+        self.assertIn('kv_case_timeline_completion_cv{', payload)
+        self.assertIn('kv_case_timeline_largest_completion_gap_seconds{', payload)
+
+    def test_malformed_counter_deltas_are_refused_before_publication(self):
+        state, _, result = self.initialize_selection()
+        monitor.select_case(self.spec, self.job, result)
+        with patch.object(monitor, 'query', return_value={
+                'resultType': 'vector', 'result': [{'metric': {},
+                 'value': [time.time(), '1']}]}):
+            with self.assertRaisesRegex(ValueError, 'invalid measurement counter deltas'):
+                monitor.finish_case(self.spec, self.job, result, status='completed',
+                                    metrics=self.terminal_metrics_fixture(),
+                                    measurement_counter_deltas={'hosts': []})
+        self.assertIsNone(monitor.load_json(state / 'benchmark/selection.json')['terminal'])
+
+    def test_cli_finish_case_accepts_the_admitted_verdict_file(self):
+        state, _, result = self.initialize_selection()
+        monitor.select_case(self.spec, self.job, result)
+        verdict = self.capacity_verdict()
+        verdict_file = self.root / 'capacity-step.json'
+        verdict_file.write_text(json.dumps(verdict))
+        spec_file = self.root / 'spec.json'
+        job_file = self.root / 'job.json'
+        spec_file.write_text(json.dumps(self.spec))
+        job_file.write_text(json.dumps(self.job))
+        with patch.object(sys, 'argv', ['campaign_monitor', '--spec', str(spec_file),
+                                        'finish-case', '--job', str(job_file),
+                                        '--result-dir', str(result),
+                                        '--capacity-step', str(verdict_file)]), \
+                patch.object(monitor, 'query', return_value={
+                    'resultType': 'vector', 'result': [{'metric': {},
+                     'value': [time.time(), '1']}]}):
+            status = monitor.main()
+        self.assertEqual(status, 0)
+        terminal = monitor.load_json(state / 'benchmark/selection.json')['terminal']
+        self.assertEqual(terminal['capacity_step'], verdict)
+
+    def test_malformed_capacity_verdict_is_refused_before_publication(self):
+        state, _, result = self.initialize_selection()
+        monitor.select_case(self.spec, self.job, result)
+        with patch.object(monitor, 'query', return_value={
+                'resultType': 'vector', 'result': [{'metric': {},
+                 'value': [time.time(), '1']}]}):
+            with self.assertRaisesRegex(ValueError, 'capacity step verdict and reasons disagree'):
+                monitor.finish_case(self.spec, self.job, result, status='completed',
+                                    capacity_step=self.capacity_verdict(sustained=True))
+        self.assertIsNone(monitor.load_json(state / 'benchmark/selection.json')['terminal'])
+
+    def test_selection_publication_projects_raw_route_snapshots(self):
+        state, _, result = self.initialize_selection()
+        monitor.select_case(self.spec, self.job, result)
+        route = {'host_nqn': 'nqn', 'namespace_identity': {'nqn': 'ns'},
+                 'writer': None, 'payload': 'x' * 4096}
+        raw = {'schema_version': 1, 'scope': 'measurement_boundary',
+               'measurement_attempted': True, 'measurement_drained': True,
+               'retired_groups': ['owner_executor'],
+               'start': {'live_nvmeof': {'routes': [route] * 300}},
+               'end': {'live_nvmeof': {'routes': [route] * 300}},
+               'live_nvmeof': {'available': False, 'routes': [route] * 300, 'fences': []},
+               'deltas': {'coordinator': {'available': True, 'counters': {'hits': 0}}}}
+        lifetime = {'live_nvmeof': {'available': False, 'routes': [route] * 300}}
+        self.assertGreater(len(json.dumps(raw, indent=2).encode()), campaign_exporter.MAX_SELECTION)
+        with patch.object(monitor, 'query', return_value={
+                'resultType': 'vector', 'result': [{'metric': {},
+                 'value': [time.time(), '1']}]}):
+            answer = monitor.finish_case(self.spec, self.job, result, status='completed',
+                                         measurement_read_evidence=raw, read_evidence=lifetime)
+        self.assertTrue(answer['complete'])
+        selection_file = state / 'benchmark/selection.json'
+        self.assertLessEqual(selection_file.stat().st_size, campaign_exporter.MAX_SELECTION)
+        terminal = monitor.load_json(selection_file)['terminal']
+        self.assertNotIn('start', terminal['measurement_read_evidence'])
+        self.assertNotIn('end', terminal['measurement_read_evidence'])
+        self.assertNotIn('routes', terminal['read_evidence']['live_nvmeof'])
+        self.assertEqual(terminal['measurement_read_evidence']['deltas'], raw['deltas'])
+
     def test_standalone_case_is_observed_through_its_terminal_record_and_a_kv_case_still_needs_its_snapshot(self):
         state, _, result = self.initialize_selection()
         expressions = []
@@ -233,7 +435,7 @@ class CampaignMonitorBoundaries(unittest.TestCase):
         self.assertNotIn('kv_observer_snapshot_final', expressions[0])
         self.assertIn('status="completed"', expressions[0])
         self.assertIn(fio['case_id'], monitor.load_json(state / 'session.json')['seen_case_ids'])
-        for index, kind in enumerate(('net_floor', 'ssd_floor', 'ssd_write_floor'), start=3):
+        for index, kind in enumerate(('net_floor', 'ssd_floor', 'ssd_write_floor', 'paper_case'), start=3):
             case = self.job | {'case_id': f'case-0{index}', 'case_kind': kind}
             (self.results / f'cases/case-0{index}').mkdir()
             case_result = self.results / f'cases/case-0{index}/result'
@@ -340,7 +542,13 @@ class CampaignMonitorBoundaries(unittest.TestCase):
         observed = {'resultType': 'vector', 'result': [{'metric': {}, 'value': [time.time(), '1']}]}
         with patch.object(monitor, 'query', return_value=observed):
             answer = monitor.finish_case(self.spec, self.job, result, measurement_read_evidence=boundary,
-                                         read_diagnostics=diagnostics)
+                                         read_diagnostics=diagnostics,
+                                         metrics={'measurement_rows_complete': True, 'offered_calls': 0,
+                                                  'success_calls': 0, 'populations': [],
+                                                  'elapsed_seconds': 1, 'success_calls_per_second': 0,
+                                                  'success_logical_keys_per_second': 0,
+                                                  'success_value_mib_per_second': 0,
+                                                  'filler': 'x' * (300 * 1024)})
         self.assertTrue(answer['complete'])
         selection_path = state / 'benchmark/selection.json'
         self.assertGreater(selection_path.stat().st_size, 256 * 1024)

@@ -85,7 +85,7 @@ pub(crate) mod pending_read;
 pub use checkpoint_read::ReadCheckpoint;
 pub(crate) use pending_read::ReadTraceChild;
 pub use pending_read::ReadTraceSnapshot;
-mod write_core;
+pub(crate) mod write_core;
 use write_core::completion::{AppendCompletion, GroupCompletion, WorkerAccounting};
 use write_core::owner_queue::OwnerQueue;
 use write_core::owner_sender::{OrderedCommand, OwnerSender};
@@ -115,6 +115,252 @@ pub struct RemoteEndpoint {
     pub server_name: String,
 }
 
+/// Recovery contract of a crashed owner stream: what a reopen keeps of a
+/// stream whose previous coordinator epoch ended without a checkpoint.
+///
+/// Only recovery differs. Both contracts acknowledge a write under the same
+/// tier rule (page cache for `native`, fsync for `synchronous`), so a caller
+/// sees no difference until an owner restart or a power loss.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryContract {
+    /// Native Tidehunter's recovery rule (paper §3.1), and the default here:
+    /// recovery replays every CRC-valid WAL entry from the replay-from
+    /// position up to the first missing or invalid entry. A write that
+    /// reached the owner WAL is recovered even if its writer crashed or got an
+    /// error before the acknowledgement, so an uncertain write with a lost
+    /// reply is recovered instead of dropped. The write path pays no witness
+    /// cost: no ledger append per release group and no committer fsync.
+    ///
+    /// A released frame always lies in that contiguous prefix: release is
+    /// prefix-ordered over the same frames the owner appends in order, so no
+    /// released frame can sit above a hole. The scan therefore never drops an
+    /// acknowledged frame that survived on the device; it drops only frames
+    /// whose predecessors are missing, which an acknowledged frame cannot be.
+    #[default]
+    Native,
+    /// The stricter committed-prefix witness (design I8/I9, opt-in): an owner
+    /// frame is acknowledged only after a commit record covering it is on the
+    /// device, and recovery stops at that record instead of at the owner's
+    /// CRC-valid scan end. A frame whose bytes are valid on the owner but that
+    /// no record covers is then never replayed, so a write whose reply was
+    /// lost is dropped on reopen. This adds one ledger append for each release
+    /// group and, at the synchronous tier, one group-committed `fdatasync`
+    /// before any acknowledgement.
+    CommittedWitness,
+}
+
+impl RecoveryContract {
+    /// The config label, also used by documentation and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::CommittedWitness => "committed_witness",
+        }
+    }
+
+    /// Whether this contract bounds recovery by the committed-prefix witness.
+    #[must_use]
+    pub const fn is_committed_witness(self) -> bool {
+        matches!(self, Self::CommittedWitness)
+    }
+
+    /// [`Self::Native`], the value a config document without the key means.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Native)
+    }
+}
+
+/// Physical frame layout of a leased owner stream.
+///
+/// `off` is the block layout: every frame is rounded up to `LIVE_BLOCK_SIZE`
+/// and written at its own block-aligned offset, byte-identical to the layout
+/// before packed writes existed. `pack` lays frames out back to back with their
+/// exact 8-byte-aligned length and rewrites the open block page as frames
+/// arrive (design `local://ParLeased.md` §15-§17). Packing removes the 4 KiB
+/// per-frame padding at small values; the page rewrite relies on the native
+/// tier's page-cache acknowledgement rule, so `pack` is refused at the
+/// synchronous tier (§16.4 fallback (a)).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FramePacking {
+    /// Block-rounded frames at block-aligned offsets (the default).
+    #[default]
+    Off,
+    /// Exact-length frames packed back to back; whole pages are the write unit.
+    Pack,
+}
+
+impl FramePacking {
+    /// The config label, also used by documentation and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Pack => "pack",
+        }
+    }
+
+    /// Whether this is [`Self::Off`], the value an absent key means.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    /// Whether exact-length packed frames are selected.
+    #[must_use]
+    pub const fn is_pack(self) -> bool {
+        matches!(self, Self::Pack)
+    }
+}
+
+/// Read visibility of the live point and batch reads.
+///
+/// Every other read consumer (snapshots, iterators at a held cut, checkpoints,
+/// relocation, `DropCells`, the durable cut and recovery) keeps the global
+/// published floor in both modes. Only the live read cut and the write
+/// acknowledgement differ.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisibilityMode {
+    /// Native Tidehunter's visibility unit: a batch becomes readable when its
+    /// own index insert completes. A live read resolves at the unbounded
+    /// all-epoch cut behind the batch fence, so it sees only whole batches; a
+    /// write is acknowledged by its own slot outcome, after its insert, and
+    /// waits for no other owner or batch. Cross-key order between concurrent
+    /// batches is their insert order, as on one host.
+    #[default]
+    Native,
+    /// The global published prefix: a live read sees exactly the contiguous
+    /// published prefix, and an acknowledgement waits for that prefix to cover
+    /// its batch. This is the earlier contract, unchanged; a deployment that
+    /// needs a version prefix for live readers selects it explicitly.
+    GlobalPrefix,
+}
+
+impl VisibilityMode {
+    /// The config label, also used by documentation and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::GlobalPrefix => "global_prefix",
+        }
+    }
+
+    /// Whether this is [`Self::Native`], the value an absent key means.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Native)
+    }
+
+    /// Live reads resolve at the unbounded all-epoch cut and the
+    /// acknowledgement skips the floor wait.
+    #[must_use]
+    pub const fn is_native(self) -> bool {
+        matches!(self, Self::Native)
+    }
+}
+
+/// The seal rule an owner worker applies to leased frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeasedSealMode {
+    /// The adaptive §5.5 policy: seal when the frame is full, nothing is in
+    /// flight, in-flight is below the adaptive `K_target`, or the wait
+    /// deadline expires. The explicit A/B control of the earlier default.
+    Adaptive,
+    /// Work-conserving, the default: seal every assembled frame on the turn
+    /// that found it. `K_target` becomes the transport limit, so a lone write
+    /// seals at once and the frame carries the writes already queued; the
+    /// flight window stays the only bound and no timer is read.
+    #[default]
+    WorkConserving,
+}
+
+impl LeasedSealMode {
+    /// The config label, also used by documentation and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::WorkConserving => "work_conserving",
+        }
+    }
+
+    /// Whether this is [`Self::WorkConserving`], the value an absent key means.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::WorkConserving)
+    }
+}
+
+/// The seal policy an owner worker applies (design note §5.5-§5.6, §19). It
+/// holds only the configured knobs; the worker reads the observed in-flight
+/// count from the transport and computes `K_target` each turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LeasedSealPolicy {
+    /// `None` applies only the transport limit (the §5.5 clamp).
+    pub(crate) target_inflight: Option<usize>,
+    pub(crate) max_wait_us: u64,
+    pub(crate) min_batches_per_frame: f64,
+    /// Which seal rule applies; the default is `WorkConserving`, `Adaptive`
+    /// is the §5.5 policy above.
+    pub(crate) mode: LeasedSealMode,
+}
+
+impl Default for LeasedSealPolicy {
+    fn default() -> Self {
+        Self {
+            target_inflight: None,
+            max_wait_us: 0,
+            min_batches_per_frame: 2.0,
+            mode: LeasedSealMode::default(),
+        }
+    }
+}
+
+impl LeasedSealPolicy {
+    /// `K_target = clamp(ceil(unresolved / p_min), floor, cap)`, where `cap` is
+    /// the configured target bounded by the transport limit.
+    ///
+    /// The floor is two frames as soon as two callers are unresolved: a lone
+    /// caller can never form a second frame, and two callers must overlap as
+    /// they do without this policy. Without the floor, `p_min = 2` would put
+    /// the second caller a full round trip behind the first — at low load,
+    /// where no coalescing gain exists.
+    ///
+    /// `p_min <= 0` disables the coalescing bound, so only the configured
+    /// target and the transport limit apply. `limit` is never zero.
+    ///
+    /// `LeasedSealMode::WorkConserving` returns `limit` unchanged: every
+    /// assembled frame seals on the turn that found it, so `in_flight <
+    /// k_target` holds for every submittable assembly and the transport
+    /// window stays the only bound.
+    pub(crate) fn k_target(&self, unresolved: usize, limit: usize) -> usize {
+        let limit = limit.max(1);
+        if matches!(self.mode, LeasedSealMode::WorkConserving) {
+            return limit;
+        }
+        let cap = self
+            .target_inflight
+            .map_or(limit, |target| target.max(1).min(limit));
+        if self.min_batches_per_frame.is_nan() || self.min_batches_per_frame <= 0.0 {
+            // Non-positive and NaN both mean "no coalescing bound".
+            return cap;
+        }
+        let floor = if unresolved >= 2 { 2.min(cap) } else { 1 };
+        let target = (unresolved as f64 / self.min_batches_per_frame).ceil();
+        if target >= cap as f64 {
+            cap
+        } else {
+            (target as usize).clamp(floor, cap)
+        }
+    }
+}
+
 /// Unknown keys fail at parse: a key of a removed mode (for example
 /// `history_persistence` or `checkpoint_mode`) is never silently ignored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,6 +373,13 @@ pub struct RemoteDatabaseConfig {
     pub endpoints: Vec<RemoteEndpoint>,
     pub tls: TlsFiles,
     pub timeout: Duration,
+    /// Admission wait budget: how long a write may park waiting for admission
+    /// credit (the admission queue and the segment retry loop) before it fails.
+    /// Absent means `timeout`, so existing documents keep their behaviour; set
+    /// it longer than `timeout` to park callers behind a slow owner
+    /// (backpressure) instead of failing their outcome wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_timeout: Option<Duration>,
     /// Resident suffix identities and ordering slots, not a lifetime write limit.
     /// Completed identities leave the bounded retry window as newer batches publish.
     pub max_admitted_batches: usize,
@@ -148,19 +401,127 @@ pub struct RemoteDatabaseConfig {
         skip_serializing_if = "is_true"
     )]
     pub leased_submit_redrain: bool,
+    /// Adaptive leased seal policy: the owner keeps at most this many frames
+    /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
+    /// would allow. Absent means the transport flight window, the §5.5 clamp;
+    /// packed pages set 2. A configured value must satisfy
+    /// `target_inflight * write_frame_bytes <= resume_retain_bytes` (two write
+    /// windows, 64 MiB cap), else open fails: a resume window could not retain
+    /// the frames this cap admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_inflight: Option<usize>,
+    /// Experiment knob: microseconds a ready group may wait at the in-flight
+    /// bound for a free flight before it seals anyway. Absent or zero never
+    /// adds a deadline, so the seal path keeps today's latency (default 0).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_wait_us: u64,
+    /// `p_min` of the seal policy: `K_target = ceil(unresolved / p_min)` keeps
+    /// `batches_per_frame >= p_min` in steady state, so write amplification is
+    /// structural, not statistical. Absent means 2.0; zero disables the
+    /// coalescing bound and leaves only `target_inflight`.
+    #[serde(
+        default = "default_leased_min_batches_per_frame",
+        skip_serializing_if = "is_default_leased_min_batches_per_frame"
+    )]
+    pub leased_min_batches_per_frame: f64,
+    /// Which leased seal rule the owner workers apply. Absent means
+    /// `work_conserving`, the default: every assembled frame seals on the
+    /// turn that found it, `K_target` becomes the transport limit, so a lone
+    /// write seals at once and the frame carries the writes already queued.
+    /// It ignores `target_inflight` and `leased_min_batches_per_frame`; the
+    /// flight window stays the only bound, and the resume-retain budget
+    /// already covers every frame it admits (two write windows). `adaptive`
+    /// selects the §5.5 policy: seal when the frame is full, nothing is in
+    /// flight, in-flight is below the adaptive `K_target`, or the wait
+    /// deadline expires. The key is always serialized, so an executed
+    /// document names the mode it ran.
+    #[serde(default)]
+    pub leased_seal_mode: LeasedSealMode,
+    /// Flat-combining retry budget for publication, in microseconds. After
+    /// a hand-off enqueues a frame's receipts, the writer retries the
+    /// publication lock for this long; on acquisition it publishes every
+    /// queued receipt in one pass, so a burst pays one pass instead of the
+    /// actor's next turn. Zero (the default) keeps today's behaviour: the
+    /// actor services the hand-off and the writer does not spin; the
+    /// receipt still waits for the actor's next turn. A nonzero budget
+    /// spins for the writer's own publication, but the spin occupies the
+    /// owner worker, so a write arriving during it can wait up to the
+    /// budget for its next turn (its seal). Zero is the non-waiting option.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub publication_combine_budget_us: u64,
+    /// Defer the finalize work that does not order publication: the
+    /// read-cache warm moves to a bounded queue drained outside the
+    /// publication lock, and the caller notify, dependency cleanup and
+    /// FINALIZED move to a tail the publishing thread runs immediately
+    /// after releasing the lock. The index insert, the Durable→Published
+    /// transition, the prefix advance and the outcome install keep their
+    /// order under the lock. True is the default. False keeps the single
+    /// critical section, the A/B control of the earlier default. The key
+    /// is always serialized, so an executed document names the mode it ran.
+    #[serde(default = "default_publication_defer_finalize")]
+    pub publication_defer_finalize: bool,
+    /// Parallel publication: the thread that harvests a frame publishes its
+    /// own batches (bounded claim CAS on the sequencer slot), and the
+    /// publication actor becomes an off-path tracker that scans resolved slot
+    /// states and advances the global prefix, floor, cut and retry window.
+    /// This removes the single publication lock from the write acknowledgement
+    /// path. True is the default, and absent means true. False keeps the
+    /// single-writer publication: the actor and the inline fast path run the
+    /// one pass under the one lock; the A/B control of the earlier default.
+    /// Fixed at open; independent of the durability tier and the
+    /// read-visibility contract, and compatible with `global_prefix`. The
+    /// key is always serialized, so an executed document names the mode it
+    /// ran.
+    #[serde(default = "default_parallel_publication")]
+    pub parallel_publication: bool,
+    /// Parallel tracker linger window, in microseconds. After a tracker pass
+    /// that left the cursor backlog empty, the off-path tracker parks with this
+    /// timeout instead of blocking immediately, so a lone write on an idle
+    /// database is crossed within about this window with no waiter registered.
+    /// Only after a linger window with no new publication does the tracker park
+    /// indefinitely; a harvester that then publishes wakes it once (CAS on the
+    /// park state). The capacity/4 backlog wake and the cold-waiter wakes are
+    /// unaffected. Zero disables the linger (the tracker parks immediately);
+    /// absent means 200, so documents are unchanged. Bounded staleness for the
+    /// floor, durable cut and checkpoint follows the window.
+    #[serde(
+        default = "default_tracker_linger_us",
+        skip_serializing_if = "is_default_tracker_linger_us"
+    )]
+    pub tracker_linger_us: u64,
     /// Derivative verified-record cache. Zero disables it; never authoritative.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
     /// Explicit host slice for cache ownership and bounded pending read buffers.
     #[serde(default = "default_read_memory_allowance_bytes")]
     pub read_memory_allowance_bytes: usize,
-    /// Absent resolves to the coordinator host's available CPU parallelism at open.
+    /// Read lanes per owner. Absent resolves at open to half the coordinator
+    /// host's available CPU parallelism, clamped to
+    /// 1..=[`Self::MAX_AUTO_READ_LANES`]. The count is per owner and does not
+    /// divide by the owner count. An explicit value wins and must be in
+    /// 1..=1024. The live read buffers of every lane are charged against
+    /// [`Self::read_memory_allowance_bytes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_lanes: Option<usize>,
+    /// Inline live reads one lane admits at the same time. Default 8; one is
+    /// the exclusive-lane behavior. Each admitted flight holds one ring
+    /// request credit (SQE slots and bytes) reserved before submission, so the
+    /// bound never over-admits the ring. An admitted flight that cannot
+    /// reserve falls back to the lane worker.
+    #[serde(default = "default_max_inline_reads_per_lane")]
+    pub max_inline_reads_per_lane: usize,
     /// Pin live read workers to hardware-queue CPUs once a namespace is known.
     /// Best effort: affinity failures are counted and do not fail reads.
     #[serde(default)]
     pub pin_read_lanes: bool,
+    /// Hold a zero CPU DMA latency request for the rest of the process, so the
+    /// host stays out of the idle states that add wake latency. Absent means
+    /// off. The request belongs to the process, not to this database: once an
+    /// enabled open starts it, a close and reopen keeps it. Enabling it fails
+    /// the open if the device cannot be opened or written; there is no
+    /// fallback.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cpu_dma_latency: bool,
     #[serde(default = "default_max_pending_reads")]
     pub max_pending_reads: usize,
     #[serde(default = "default_max_pending_read_bytes")]
@@ -190,6 +551,34 @@ pub struct RemoteDatabaseConfig {
     /// The durable cut of Native-tier recovery. Absent means the default lags.
     #[serde(default, skip_serializing_if = "DurableCutConfig::is_default")]
     pub durable_cut: DurableCutConfig,
+    /// Recovery contract of a crashed owner stream. Absent means `native`,
+    /// native Tidehunter's rule (paper §3.1): a CRC-valid frame that reached
+    /// the owner WAL is recovered, including a write whose reply was lost.
+    /// `committed_witness` selects the stricter committed-prefix bound and
+    /// adds its ledger cost to the write path.
+    #[serde(default, skip_serializing_if = "RecoveryContract::is_default")]
+    pub recovery: RecoveryContract,
+    /// Read visibility of live point and batch reads. Absent means `native`,
+    /// the contract of single-host Tidehunter: a write is readable once its own
+    /// batch is in the index, a batch is atomic for readers, and the
+    /// acknowledgement waits for nothing. `global_prefix` restores the earlier
+    /// contract, where a live read sees the contiguous published prefix and an
+    /// acknowledgement waits for it. Snapshots, held checkpoints, iterators at
+    /// a held cut, the durable cut and recovery always use the global floor.
+    ///
+    /// `native` needs one publication thread: the batch fence serializes one
+    /// `insert_published` member loop at a time. This engine has exactly one
+    /// publication actor and no insert fan-out setting, so both modes satisfy
+    /// it.
+    #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
+    pub visibility: VisibilityMode,
+    /// Physical frame layout of the leased owner-WAL stream. Absent means
+    /// `off`, the block layout that is byte-identical to the earlier writer.
+    /// `pack` uses exact-length frames and whole-page writes and is refused at
+    /// the synchronous tier, whose rewrite unit is the device's 512-byte
+    /// power-fail unit rather than the exported 4 KiB block.
+    #[serde(default, skip_serializing_if = "FramePacking::is_default")]
+    pub frame_packing: FramePacking,
     /// The native index configuration of the coordinator's `LargeTable`,
     /// `IndexFlusher`, control region and relocation policy (including native
     /// `relocation_max_reclaim_pct`, the one source of that value): Sui's
@@ -206,6 +595,9 @@ fn default_resume_transient_writes() -> bool {
 fn default_max_pending_reads() -> usize {
     256
 }
+fn default_max_inline_reads_per_lane() -> usize {
+    RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE
+}
 fn default_max_pending_read_bytes() -> usize {
     64 * 1024 * 1024
 }
@@ -216,8 +608,32 @@ fn default_pipeline() -> bool {
 fn default_leased_submit_redrain() -> bool {
     true
 }
+fn default_publication_defer_finalize() -> bool {
+    true
+}
+fn default_parallel_publication() -> bool {
+    true
+}
+fn default_leased_min_batches_per_frame() -> f64 {
+    LeasedSealPolicy::default().min_batches_per_frame
+}
+fn is_default_leased_min_batches_per_frame(value: &f64) -> bool {
+    *value == default_leased_min_batches_per_frame()
+}
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+fn default_tracker_linger_us() -> u64 {
+    200
+}
+fn is_default_tracker_linger_us(value: &u64) -> bool {
+    *value == default_tracker_linger_us()
+}
 fn is_true(value: &bool) -> bool {
     *value
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 fn default_read_cache_bytes() -> usize {
     8 * 1024 * 1024
@@ -245,9 +661,20 @@ impl RemoteDatabaseConfig {
 
     pub const MAX_OWNER_APPEND_OCCUPANCY: usize = super::tcp::APPEND_COMMAND_WINDOW;
     pub const DEFAULT_OWNER_APPEND_OCCUPANCY: usize = DEFAULT_OWNER_APPEND_OCCUPANCY;
-    /// Each lane retains a connection to every owner. Owners must budget for
-    /// an automatic coordinator without knowing that coordinator's CPU count.
-    pub const MAX_AUTO_READ_LANES: usize = 64;
+    /// Upper bound of the automatic read lane count per owner. Each lane
+    /// retains a connection to every owner, one thread and one live read ring,
+    /// so owners must budget for an automatic coordinator without knowing that
+    /// coordinator's CPU count. The automatic count is per owner and does not
+    /// divide by the owner count: keyed skew can send most callers to one
+    /// owner, so a lane must keep serving a single owner's callers.
+    pub const MAX_AUTO_READ_LANES: usize = 16;
+    /// Default number of inline live reads one lane admits at the same time.
+    /// One is the exclusive-lane behavior; more removes the lane-worker
+    /// handoff for the other callers of the same owner.
+    pub const DEFAULT_MAX_INLINE_READS_PER_LANE: usize = 8;
+    /// Upper bound of [`Self::max_inline_reads_per_lane`]. One lane admits at
+    /// most this many read flights, and its ring credit bounds their bytes.
+    pub const MAX_INLINE_READS_PER_LANE: usize = 64;
     /// One session from `transports::connect(..., 1)` is shared by append,
     /// checkpoint and lifecycle control; live pins reuse read/control sessions.
     const APPEND_CONTROL_CONNECTIONS: usize = 1;
@@ -282,11 +709,49 @@ impl RemoteDatabaseConfig {
         Ok(required)
     }
 
+    /// Automatic lanes per owner: half the coordinator host's CPUs, clamped to
+    /// 1..=[`Self::MAX_AUTO_READ_LANES`]. The count is per owner and independent
+    /// of the owner count. An idle lane sleeps in `poll(2)`, its controller is
+    /// shared by target and host identity, and its rings are charged to the
+    /// read allowance, so one lane costs one thread, one control session and
+    /// bounded read memory. Keyed skew can send most callers to one owner, so
+    /// per-owner lanes must not shrink as the fleet grows.
+    fn auto_read_lanes(parallelism: usize) -> usize {
+        (parallelism / 2).clamp(1, Self::MAX_AUTO_READ_LANES)
+    }
+
+    /// Live read buffers charged for one lane: the lane's grant cache holds
+    /// `LIVE_READ_CACHE_CAPACITY` grants, each grant holds one `LiveIo` ring
+    /// bounded by `max_inflight_bytes` (see `LiveIo::new`), and a poll queue
+    /// adds a second ring per grant.
+    fn read_lane_bytes(&self) -> usize {
+        const GRANTS: usize = super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
+        GRANTS
+            .saturating_mul(self.read_rings_per_grant())
+            .saturating_mul(self.live_nvme.max_inflight_bytes)
+    }
+
+    /// Rings one grant opens: the completion ring, and the polled ring when the
+    /// queue geometry asks for poll queues.
+    fn read_rings_per_grant(&self) -> usize {
+        if self.live_nvme.queue_geometry.poll_queues > 0 {
+            2
+        } else {
+            1
+        }
+    }
+
     pub fn effective_read_lanes(&self) -> usize {
         crate::parallelism::resolve_count(
             self.read_lanes,
-            crate::parallelism::available().min(Self::MAX_AUTO_READ_LANES),
+            Self::auto_read_lanes(crate::parallelism::available()),
         )
+    }
+
+    /// The admission wait budget: [`Self::admission_timeout`] when configured,
+    /// else the outcome [`Self::timeout`].
+    pub fn effective_admission_timeout(&self) -> Duration {
+        self.admission_timeout.unwrap_or(self.timeout)
     }
 
     fn validate_read_lane_pinning(&self, read_lanes: usize) -> Result<(), LocalDbError> {
@@ -296,6 +761,54 @@ impl RemoteDatabaseConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Refuse a lane count whose live read buffers do not fit the coordinator
+    /// read memory allowance, so a high count fails at open instead of
+    /// over-committing read memory.
+    fn validate_lane_memory(&self) -> Result<(), LocalDbError> {
+        let lanes = self.effective_read_lanes();
+        let owners = self.endpoints.len();
+        let grants = super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
+        let rings = self.read_rings_per_grant();
+        let ring_bytes = self.live_nvme.max_inflight_bytes;
+        let lane_bytes = self.read_lane_bytes();
+        let needed = lanes
+            .checked_mul(owners)
+            .and_then(|lane_budgets| lane_budgets.checked_mul(lane_bytes))
+            .and_then(|bytes| bytes.checked_add(self.read_cache_bytes))
+            .and_then(|bytes| bytes.checked_add(self.max_pending_read_bytes))
+            .ok_or_else(|| LocalDbError::new("read lane memory charge overflows"))?;
+        if needed > self.read_memory_allowance_bytes {
+            return Err(LocalDbError::new(format!(
+                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {grants} grants per lane x {ring_bytes} bytes per ring x {rings} rings per grant, plus {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                self.read_cache_bytes,
+                self.max_pending_read_bytes,
+                self.read_memory_allowance_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// The seal policy the owner workers apply.
+    pub(crate) const fn leased_seal_policy(&self) -> LeasedSealPolicy {
+        LeasedSealPolicy {
+            target_inflight: self.target_inflight,
+            max_wait_us: self.max_wait_us,
+            min_batches_per_frame: self.leased_min_batches_per_frame,
+            mode: self.leased_seal_mode,
+        }
+    }
+
+    /// Hard bound of an owner's frames in flight, from the transport alone:
+    /// the configured or admitted append window, capped by the request slots.
+    fn leased_in_flight_bound(&self) -> usize {
+        let occupancy = self.effective_owner_append_occupancy();
+        let admitted = self.live_nvme.max_inflight_requests.min(occupancy);
+        self.live_nvme
+            .leased_write_window
+            .unwrap_or(admitted)
+            .min(admitted)
     }
 
     fn effective_owner_append_occupancy(&self) -> usize {
@@ -347,10 +860,19 @@ impl RemoteDatabaseConfig {
     /// network access, so preparation can reject invalid campaigns locally.
     ///
     /// # Errors
-    /// Rejects unsupported live mode, incompatible limits or invalid inventories.
+    /// Rejects unsupported live mode, incompatible limits, a lane count whose
+    /// read buffers exceed `read_memory_allowance_bytes`, or invalid
+    /// inventories.
     pub fn validate(&self) -> Result<(), LocalDbError> {
         self.index.validate()?;
         self.durable_cut.validate().map_err(LocalDbError::new)?;
+        if self.frame_packing.is_pack()
+            && self.live_nvme.leased_durability != DurabilityTier::Native
+        {
+            return Err(LocalDbError::new(
+                "frame_packing=pack requires the native durability tier: its page rewrite is safe under the native page-cache acknowledgement rule, while the synchronous tier's power-fail unit is 512 bytes and cannot rewrite an exported 4 KiB page (design §16.4 fallback (a))",
+            ));
+        }
         if !(1_000..=30_000).contains(&self.coordinator_lease_ms) {
             return Err(LocalDbError::new(format!(
                 "coordinator_lease_ms {} outside 1000..=30000",
@@ -360,6 +882,29 @@ impl RemoteDatabaseConfig {
         {
             let live = &self.live_nvme;
             live.validate().map_err(LocalDbError::new)?;
+            if let Some(target) = self.target_inflight {
+                let in_flight_bound = self.leased_in_flight_bound();
+                if !(1..=in_flight_bound).contains(&target) {
+                    return Err(LocalDbError::new(format!(
+                        "target_inflight {target} outside 1..={in_flight_bound}"
+                    )));
+                }
+            }
+            if self.max_wait_us > 1_000_000 {
+                return Err(LocalDbError::new(format!(
+                    "max_wait_us {} exceeds 1000000",
+                    self.max_wait_us
+                )));
+            }
+            if !self.leased_min_batches_per_frame.is_finite()
+                || self.leased_min_batches_per_frame < 0.0
+                || self.leased_min_batches_per_frame > 1024.0
+            {
+                return Err(LocalDbError::new(format!(
+                    "leased_min_batches_per_frame {} outside 0.0..=1024.0",
+                    self.leased_min_batches_per_frame
+                )));
+            }
             if let Some(read_lanes) = self.read_lanes {
                 self.validate_read_lane_pinning(read_lanes)?;
             }
@@ -401,7 +946,15 @@ impl RemoteDatabaseConfig {
                 let write_bytes = write_frame
                     .checked_add(4095)
                     .ok_or_else(|| LocalDbError::new("live write size overflow"))?;
-                if live.max_inflight_bytes < write_bytes.max(recovery_bytes)
+                // A packed page write reproduces its first page's prefix and
+                // pads its last page, so its buffer can exceed the largest
+                // frame by two pages.
+                let packed_bytes = if self.frame_packing.is_pack() {
+                    write_bytes.saturating_add(2 * 4096)
+                } else {
+                    write_bytes
+                };
+                if live.max_inflight_bytes < write_bytes.max(recovery_bytes).max(packed_bytes)
                     || !self.storage.fragment_bytes.is_multiple_of(4096)
                     || !self.storage.wal_file_bytes.is_multiple_of(4096)
                     || write_frame as u64 > self.storage.fragment_bytes
@@ -410,7 +963,30 @@ impl RemoteDatabaseConfig {
                         "live queue or fragment cannot admit the configured write and recovery limits",
                     ));
                 }
+                // Retention inequality: a resume window must retain every
+                // frame the adaptive cap admits at its largest size. A target
+                // above it would defer every submission once the retained
+                // prefix fills, so open fails instead.
+                if let Some(target) = self.target_inflight {
+                    let retained =
+                        crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
+                            live.max_inflight_bytes,
+                        );
+                    let admitted = write_frame.checked_mul(target);
+                    if admitted.is_none_or(|bytes| bytes > retained) {
+                        return Err(LocalDbError::new(format!(
+                            "target_inflight {target} x {write_frame} write-frame bytes exceed the {retained}-byte resume retention budget"
+                        )));
+                    }
+                }
             }
+        }
+        if !(1..=Self::MAX_INLINE_READS_PER_LANE).contains(&self.max_inline_reads_per_lane) {
+            return Err(LocalDbError::new(format!(
+                "max_inline_reads_per_lane {} outside 1..={}",
+                self.max_inline_reads_per_lane,
+                Self::MAX_INLINE_READS_PER_LANE
+            )));
         }
         validate_owner_occupancy(self.owner_append_occupancy).map_err(LocalDbError::new)?;
         if self
@@ -455,6 +1031,12 @@ impl RemoteDatabaseConfig {
                 .contains(&self.max_pending_read_bytes)
             || self.timeout.is_zero()
             || self.timeout > Duration::from_secs(120)
+            // The linger window bounds staleness; a value above one second is
+            // a misconfiguration, not a tuning choice. Zero disables it.
+            || self.tracker_linger_us > 1_000_000
+            || self
+                .admission_timeout
+                .is_some_and(|timeout| timeout.is_zero() || timeout > Duration::from_secs(120))
         {
             return Err(LocalDbError::new(
                 "invalid static TCP authority configuration",
@@ -465,6 +1047,7 @@ impl RemoteDatabaseConfig {
                 .validate()
                 .map_err(LocalDbError::component)?;
         }
+        self.validate_lane_memory()?;
         self.recovery_page_limit()?;
         Ok(())
     }
@@ -1071,6 +1654,11 @@ impl RemoteDatabase {
         }
         config.validate()?;
         config.validate_read_lane_pinning(config.effective_read_lanes())?;
+        // The request belongs to the process: a close and reopen of this
+        // database keeps it. An enabled request that cannot start fails the open.
+        if config.cpu_dma_latency {
+            super::pm_qos::hold_process_request()?;
+        }
         // Reported once per open and never an error: native batch compression has
         // no meaning on the leased route, which carries whole owner frames.
         if let Some(report) = config.index.unsupported_report(&path.display().to_string()) {
@@ -1119,7 +1707,9 @@ impl RemoteDatabase {
                     super::nvmeof::live_connect::RegistryMode::Adopt,
                     super::nvmeof::live_connect::keep_alive_tmo(config.live_nvme.io_timeout_ms),
                 )
-                .map_err(LocalDbError::component)?;
+                .map_err(|error| {
+                    LocalDbError::with_kind(error.kind(), format!("connection registry: {error}"))
+                })?;
             let clients = config
                 .endpoints
                 .len()
@@ -1130,7 +1720,9 @@ impl RemoteDatabase {
                 .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
             Some(Arc::new(
                 super::nvmeof::live_pool::LiveControllerPool::new(registry, controllers, clients)
-                    .map_err(LocalDbError::component)?,
+                    .map_err(|error| {
+                    LocalDbError::with_kind(error.kind(), format!("controller pool: {error}"))
+                })?,
             ))
         };
         let mut live_open_guard = live_pool
@@ -1139,10 +1731,9 @@ impl RemoteDatabase {
         let live_metrics = Some(super::nvmeof::live_metrics::LiveNvmeMetrics::new());
         let mut recovery_stats = RecoveryStats::default();
         let tls_started = Instant::now();
-        let tls_config = config
-            .tls
-            .client_config_with_identity()
-            .map_err(LocalDbError::component)?;
+        let tls_config = config.tls.client_config_with_identity().map_err(|error| {
+            LocalDbError::with_kind(error.kind(), format!("TLS client config: {error}"))
+        })?;
         recovery_stats.tls_config_ns = elapsed(tls_started);
         // Read transports prepare concurrently, but own no authority/index and
         // cannot issue reads until every node is fenced and recovery completes.
@@ -1172,6 +1763,48 @@ impl RemoteDatabase {
             let status = client.connected_status();
             fencing_generations::check_owner_status(status.partition.partition, status, &manifest)?;
             recovery_stats.add_connection(client.connect_profile());
+        }
+        // Recovery contract, set before anything is replayed. `native` (the
+        // default) is native Tidehunter's rule: the owner's contiguous
+        // CRC-valid prefix is the bound, so an uncertain frame that reached the
+        // WAL is recovered. `committed_witness` additionally opens the
+        // committed-prefix ledgers: the replay of a crashed generation is then
+        // bounded by the coordinator's last durable commit, not by the owner's
+        // scan end, and the worker that later owns each client keeps appending
+        // the same file.
+        //
+        // Only retained fencing generations are ever replayed, so a witness
+        // ledger keeps one record per retained epoch plus the epoch being
+        // opened; an epoch the control region trimmed has no reader.
+        let retain_from = manifest
+            .generations
+            .iter()
+            .map(|generation| generation.generation)
+            .min()
+            .unwrap_or(manifest.next_generation);
+        for (client, endpoint) in clients.iter_mut().zip(&config.endpoints) {
+            client.set_recovery_contract(config.recovery);
+            if config.recovery.is_committed_witness() {
+                client
+                    .set_live_commit_ledger(&durable_cut::live_commit_ledger_path(
+                        &path,
+                        endpoint.partition,
+                    ))
+                    .map_err(|error| {
+                        LocalDbError::with_kind(
+                            error.kind(),
+                            format!("live commit ledger: {error}"),
+                        )
+                    })?;
+                client
+                    .retain_live_commit_ledger(retain_from)
+                    .map_err(|error| {
+                        LocalDbError::with_kind(
+                            error.kind(),
+                            format!("live commit ledger retain: {error}"),
+                        )
+                    })?;
+            }
         }
         // The one place the stream bound is enforced before anything is
         // persisted: a reservation that would take `owners x (retained + 1)
@@ -1203,7 +1836,9 @@ impl RemoteDatabase {
         #[cfg(any(test, feature = "test-utils"))]
         let fence_count = fail_after_fences.unwrap_or(clients.len());
         let fenced = endpoint_map(&mut clients[..fence_count], |node, client| {
-            let status = client.fence_to(epoch).map_err(LocalDbError::component)?;
+            let status = client.fence_to(epoch).map_err(|error| {
+                LocalDbError::with_kind(error.kind(), format!("fence: {error}"))
+            })?;
             if !status.healthy
                 || status.active_epoch != Some(epoch)
                 || status.highest_fenced_generation != epoch
@@ -1216,7 +1851,9 @@ impl RemoteDatabase {
             // One frozen sweep of the complete ledger; no partial sweep is used.
             let entries = client
                 .inventory_sweep(status.incarnation, status.inventory_revision)
-                .map_err(LocalDbError::component)?;
+                .map_err(|error| {
+                    LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
+                })?;
             let history =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
             // The tail of each retained older stream is what its owner reports;
@@ -1227,7 +1864,18 @@ impl RemoteDatabase {
                 .map(|entry| OwnerTail {
                     partition,
                     generation: entry.generation,
-                    durable_end: entry.durable_end,
+                    // I9 (opt-in): the witness bounds every reader, including
+                    // relocation and trim. Under `native` the owner's own
+                    // contiguous-prefix scan end is the bound instead. A
+                    // generation with no commit record keeps the owner's own
+                    // end in either contract (a stream this change never wrote).
+                    durable_end: if config.recovery.is_committed_witness() {
+                        client
+                            .live_committed_end(entry.generation)
+                            .map_or(entry.durable_end, |end| entry.durable_end.min(end))
+                    } else {
+                        entry.durable_end
+                    },
                     // Every older generation was fenced before this sweep, so its
                     // reported tail is final: Sealed and Abandoned are complete.
                     complete: matches!(
@@ -1315,6 +1963,7 @@ impl RemoteDatabase {
             cuts,
             metrics,
             &partitions,
+            config.visibility,
         )?);
         table.validate_partitions(&partitions)?;
         recovery_stats.checkpoint_loaded = table.region_loaded();
@@ -1453,7 +2102,10 @@ impl RemoteDatabase {
                         config.max_pending_batches,
                         config.effective_owner_append_occupancy(),
                         config.leased_submit_redrain,
+                        config.leased_seal_policy(),
                     )?,
+                    #[cfg(test)]
+                    before_submit: None,
                 },
                 completion.clone(),
                 table.allocation().clone(),
@@ -1537,6 +2189,7 @@ impl RemoteDatabase {
         // The durable-cut actor starts only after offline trim maintenance below:
         // trim may rewrite the open-time record, which the actor then owns.
         let durable_cut_config = config.durable_cut;
+        let fragment_bytes = config.storage.fragment_bytes;
         let durable_cut_targets: Option<Vec<durable_cut::PollTarget>> = tracked.then(|| {
             config
                 .endpoints
@@ -1624,7 +2277,7 @@ impl RemoteDatabase {
                 published_next: 0,
                 upper: None,
                 dependents: HashMap::new(),
-                range_barrier: None,
+                pending_extents: std::collections::BTreeMap::new(),
                 latest: None,
                 live_latest: None,
                 manifest,
@@ -1640,11 +2293,8 @@ impl RemoteDatabase {
             },
             concurrent_failure,
             first_failure,
-            stats: write_core::core::CoreStats {
-                recovery: recovery_stats,
-                ..write_core::core::CoreStats::default()
-            },
-        });
+            recovery: recovery_stats,
+        })?;
         completion.bind(&core);
         // The first grant of every owner must succeed before this database
         // accepts a write. Each write worker's client checks its owner's
@@ -1691,9 +2341,11 @@ impl RemoteDatabase {
                 database.core.path.clone(),
                 epoch,
                 durable_cut_config,
+                fragment_bytes,
                 record,
                 targets,
                 database.core.table.cuts().clone(),
+                Some(Arc::clone(&database.core.publisher.shared)),
             )?;
             database
                 .core
@@ -1795,7 +2447,7 @@ impl RemoteDatabase {
     ///
     /// `refill` installs a fetched value into the native per-cell LRU, exactly
     /// what native `Db::get` does and native `DbCheckpoint::get` does not, so a
-    /// latched or checkpoint read passes `false`. A resident answer needs no
+    /// checkpoint or presence read passes `false`. A resident answer needs no
     /// refill: it came from that LRU. A keyspace without a value cache has no
     /// LRU to fill, and the refill then costs nothing.
     pub(super) fn read_value(
@@ -1873,21 +2525,27 @@ impl RemoteDatabase {
         refill: bool,
     ) -> Result<Option<Bytes>, LocalDbError> {
         self.ensure_healthy()?;
-        let resolve_started = Instant::now();
+        // Relaxed: diagnostic time only, never publication authority. The
+        // finite read-profile gate keeps an unarmed or spent sample at one
+        // relaxed load, with no clock and no shared read-modify-write.
+        let timing = self.reader.profile_timing();
+        let resolve_started = timing.then(Instant::now);
         let resolved = self.core.table.get_value(ks, key, cut)?;
-        // Relaxed: diagnostic time only, never publication authority.
-        self.core.read_resolve_ns.fetch_add(
-            elapsed(resolve_started),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        if let Some(started) = resolve_started {
+            self.core
+                .read_resolve_ns
+                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(resolved) = resolved else {
             return Ok(None);
         };
-        let fetch_started = Instant::now();
+        let fetch_started = timing.then(Instant::now);
         let value = self.read_value(ks, key, cut, resolved, refill);
-        self.core
-            .value_read_ns
-            .fetch_add(elapsed(fetch_started), std::sync::atomic::Ordering::Relaxed);
+        if let Some(started) = fetch_started {
+            self.core
+                .value_read_ns
+                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+        }
         self.ensure_healthy()?;
         value
     }
@@ -1903,11 +2561,14 @@ impl RemoteDatabase {
         cut: BatchVersion,
     ) -> Result<bool, LocalDbError> {
         self.ensure_healthy()?;
-        let started = Instant::now();
+        // Relaxed: diagnostic time only, and only while the read profile is armed.
+        let started = self.reader.profile_timing().then(Instant::now);
         let resolved = self.core.table.get_value(ks, key, cut)?;
-        self.core
-            .read_resolve_ns
-            .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+        if let Some(started) = started {
+            self.core
+                .read_resolve_ns
+                .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(resolved) = resolved else {
             return Ok(false);
         };
@@ -1922,7 +2583,8 @@ impl RemoteDatabase {
     /// bound. An invalid key fails only its own slot; a failed owner page fails
     /// the call. A resident value is answered without any owner contact, and a
     /// fetched one refills the native per-cell LRU only when `refill` says this
-    /// is a live read (see [`Self::read_value`]); a latched view passes `false`.
+    /// is a live read (see [`Self::read_value`]); a caller that is not a live
+    /// read passes `false`.
     ///
     /// A keyspace whose index key is a reduction of the full key is fetched the
     /// same way: the member's own key binds each slot, a member naming another
@@ -1951,8 +2613,8 @@ impl RemoteDatabase {
         self.get_many_with(ks, keys, cut, trace, refill, false)
     }
 
-    /// The batch read of the Sui adapter at the current publication cut: the
-    /// keys are resolved at that one cut, a resident value answers inline, and
+    /// The batch read of the Sui adapter at the live cut: the keys are resolved
+    /// at that one cut, a resident value answers inline, and
     /// every miss is fetched in one batched owner read per owner while one
     /// concurrent wave of members fits the pending-read byte credit; a wave
     /// above it is split, so one call can issue several owner reads per owner.
@@ -1965,7 +2627,7 @@ impl RemoteDatabase {
         keys: &[K],
         trace: Option<&pending_read::ReadTraceCallGuard>,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, self.core.table.current(), trace, true, true)
+        self.get_many_with(ks, keys, self.core.table.live_cut(), trace, true, true)
     }
 
     /// Both batch reads. `repair_retired` selects the retired-member contract of
@@ -1990,13 +2652,22 @@ impl RemoteDatabase {
             trace.event("index_resolution_started");
         }
         self.ensure_healthy()?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
         let mut results = Vec::with_capacity(keys.len());
+        // Relaxed: page diagnostic time only, and only while the read profile is
+        // armed; one relaxed load per page otherwise.
+        let timing = self.reader.profile_timing();
         for page in keys.chunks(PAGE_KEYS) {
-            let resolve_started = Instant::now();
-            let mut rows: Vec<(Bytes, VersionPosition)> = Vec::with_capacity(page.len());
-            let mut slots = Vec::with_capacity(page.len());
+            let resolve_started = timing.then(Instant::now);
+            // Allocated on the first position of the page: a page answered
+            // entirely from resident values and empty cells touches no owner,
+            // and pre-sizing these two vectors would allocate for nothing.
+            let mut rows: Vec<(Bytes, VersionPosition)> = Vec::new();
+            let mut slots: Vec<usize> = Vec::new();
             for key in page {
                 let key = key.as_ref();
                 match table.get_value(ks, key, cut) {
@@ -2006,6 +2677,10 @@ impl RemoteDatabase {
                             .then_some(value)));
                     }
                     Ok(Some(ResolvedValue::Position(position))) => {
+                        if rows.is_empty() {
+                            rows.reserve(page.len());
+                            slots.reserve(page.len());
+                        }
                         slots.push(results.len());
                         rows.push((
                             Bytes::copy_from_slice(descriptor.reduce_key(key).as_ref()),
@@ -2017,17 +2692,18 @@ impl RemoteDatabase {
                     Err(error) => results.push(Err(error)),
                 }
             }
-            self.core.read_resolve_ns.fetch_add(
-                elapsed(resolve_started),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            if let Some(started) = resolve_started {
+                self.core
+                    .read_resolve_ns
+                    .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+            }
             if rows.is_empty() {
                 continue;
             }
             if let Some(trace) = trace {
                 trace.event("value_fetch_started");
             }
-            let fetch_started = Instant::now();
+            let fetch_started = timing.then(Instant::now);
             let fetched = if descriptor.need_check_index_key() {
                 // A reduced index entry is shared by every full key with the same
                 // reduction, so the batch must return the member's own key: only
@@ -2105,19 +2781,23 @@ impl RemoteDatabase {
                 }
                 other => other,
             };
-            self.core
-                .value_read_ns
-                .fetch_add(elapsed(fetch_started), std::sync::atomic::Ordering::Relaxed);
+            if let Some(started) = fetch_started {
+                self.core
+                    .value_read_ns
+                    .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+            }
             fetched?;
         }
         self.ensure_healthy()?;
         Ok(results)
     }
 
-    /// The live read: a scalar lookup at the current cut, which may fill the
-    /// native per-cell LRU from the member it fetched.
+    /// The live read: a scalar lookup at the live cut (the publication
+    /// watermark in `global_prefix` visibility, every inserted entry behind the
+    /// batch fence in `native`), which may fill the native per-cell LRU from the
+    /// member it fetched.
     pub fn get(&mut self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>, LocalDbError> {
-        self.get_at_cut(ks, key, self.core.table.current(), true)
+        self.get_at_cut(ks, key, self.core.table.live_cut(), true)
     }
 
     /// The scalar read with its two stage clocks. Benchmark callers must keep
@@ -2129,7 +2809,7 @@ impl RemoteDatabase {
         key: &[u8],
     ) -> Result<(Option<Bytes>, RemoteReadProfile), LocalDbError> {
         self.ensure_healthy()?;
-        let cut = self.core.table.current();
+        let cut = self.core.table.live_cut();
         let started = Instant::now();
         let resolved = self.core.table.get_value(ks, key, cut)?;
         let index_ns = elapsed(started);
@@ -2156,13 +2836,13 @@ impl RemoteDatabase {
         ks: KeySpace,
         keys: &[Vec<u8>],
     ) -> Result<Vec<Option<Bytes>>, LocalDbError> {
-        self.get_many_at_cut(ks, keys, self.core.table.current(), None, true)?
+        self.get_many_at_cut(ks, keys, self.core.table.live_cut(), None, true)?
             .into_iter()
             .collect()
     }
 
     pub fn exists(&mut self, ks: KeySpace, key: &[u8]) -> Result<bool, LocalDbError> {
-        self.exists_at_cut(ks, key, self.core.table.current())
+        self.exists_at_cut(ks, key, self.core.table.live_cut())
     }
 
     /// One native snapshot pass: flushes the cells that are stale by value-byte
@@ -2176,7 +2856,7 @@ impl RemoteDatabase {
         self.core.pipeline_stats()
     }
     pub fn recovery_stats(&self) -> RecoveryStats {
-        self.core.stats.lock().recovery
+        self.core.stats.recovery()
     }
     /// Durable-cut progress of this epoch; `enabled` is false when untracked.
     pub fn durable_cut_stats(&self) -> DurableCutStats {
@@ -2196,7 +2876,7 @@ impl RemoteDatabase {
         self.core.finish_write_profile()
     }
     pub fn shutdown_stats(&self) -> ShutdownStats {
-        self.core.stats.lock().shutdown
+        self.core.stats.shutdown()
     }
     pub fn read_cache_stats(&self) -> ReadCacheStats {
         self.core.read_cache.stats()
@@ -2568,38 +3248,106 @@ impl ControlHandle {
             .map_err(|_| LocalDbError::new("owner timeline control deadline expired"))?
     }
 }
-type LeasedMembers = Vec<(BatchVersion, usize, GroupCompletion)>;
+/// One caller group of a sealed frame. The type is the one the slot ring
+/// stores; the alias keeps the worker's signatures readable.
+type LeasedMembers = crate::distributed::tcp::LeasedMembers;
+/// A submitted frame's reserved slots in its owner's publication inbox, keyed
+/// by frame id and kept in submission order beside `LeasedMembers`.
+type LeasedPermits = VecDeque<(u64, write_core::completion::PublicationPermit)>;
 
 /// Releases leased receipts to their callers in frame order. Each released
 /// frame is one harvested completion: its receipts enter W3
 /// (`HarvestToDurable`) here and leave it in `WriteCore::on_durable`, which
 /// runs on this worker inside `reply.send`, so the handoff never needs a hint.
+///
+/// The frame's publication permit and its caller groups are consumed in the
+/// same prefix order, so a permit authorises exactly the frame at the release
+/// frontier. The hand-off is therefore never refused: the inbox bound was
+/// applied before the seal.
 fn release_leased_replies(
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
-    replies: &mut VecDeque<(u64, LeasedMembers)>,
+    members: Vec<(u64, LeasedMembers)>,
+    permits: &mut LeasedPermits,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
+    let mut members = members.into_iter().peekable();
     for (id, receipts) in released.drain(..) {
-        if replies.front().is_none_or(|entry| entry.0 != id) {
-            return Err(std::io::Error::other("leased receipt release order differs").into());
+        // Exported groups name their frame. A direct client's earlier release
+        // (a warmup before this worker) left entries for frames this walk does
+        // not own, so skip those instead of mispairing them.
+        while members.peek().is_some_and(|(exported, _)| *exported != id) {
+            members.next();
         }
-        let Some((_, mut members)) = replies.pop_front() else {
-            unreachable!();
+        let Some((_, mut frame_members)) = members.next() else {
+            return Err(std::io::Error::other(
+                "leased release exported no caller groups for a frame",
+            )
+            .into());
         };
+        if frame_members.iter().map(|(_, len, _)| len).sum::<usize>() != receipts.len() {
+            return Err(std::io::Error::other(
+                "leased release exported the wrong caller groups for a frame",
+            )
+            .into());
+        }
+        let Some((permit_id, mut permit)) = permits.pop_front() else {
+            return Err(
+                std::io::Error::other("leased publication permit release order differs").into(),
+            );
+        };
+        if permit_id != id {
+            return Err(std::io::Error::other(
+                "leased publication permit belongs to another frame",
+            )
+            .into());
+        }
         write_timeline.wait_enter(WriteWait::HarvestToDurable, receipts.len());
         write_timeline.wait_wake(WriteWait::HarvestToDurable, true);
-        if members.len() == 1 {
-            if let Some((_, _, reply)) = members.pop() {
-                let _ = reply.send(Ok(receipts));
+        if frame_members.len() == 1 {
+            if let Some((_, _, reply)) = frame_members.pop() {
+                hand_off(reply, receipts, &mut permit)?;
             }
         } else {
             let mut receipts = receipts.into_iter();
-            for (_, len, reply) in members {
-                let _ = reply.send(Ok(receipts.by_ref().take(len).collect()));
+            for (_, len, reply) in frame_members {
+                hand_off(reply, receipts.by_ref().take(len).collect(), &mut permit)?;
             }
         }
     }
+    // Exported groups above this walk's ids are left for the shutdown drain:
+    // they belong to frames released by a direct client, not to this worker.
     Ok(())
+}
+
+/// Hands one group's receipts to publication. The frame reserved one inbox
+/// slot per member message before it was sealed, so this hand-off cannot be
+/// refused; a refusal means the permit accounting and the channel disagree,
+/// and the stream fail-stops instead of retaining receipts for a frame that is
+/// already durable.
+fn hand_off(
+    reply: GroupCompletion,
+    receipts: Vec<DurableBatch>,
+    permit: &mut write_core::completion::PublicationPermit,
+) -> Result<(), super::tcp::TcpError> {
+    if !permit.consume() {
+        return Err(
+            std::io::Error::other("publication permit exhausted before the hand-off").into(),
+        );
+    }
+    match reply.send(Ok(receipts)) {
+        Ok(
+            write_core::publisher_actor::Offered::Accepted
+            | write_core::publisher_actor::Offered::Discarded,
+        ) => Ok(()),
+        Ok(write_core::publisher_actor::Offered::Retained(receipts)) => {
+            Err(std::io::Error::other(format!(
+                "publication inbox refused a reserved hand-off of {} receipts",
+                receipts.len()
+            ))
+            .into())
+        }
+        Err(error) => Err(std::io::Error::other(error.message()).into()),
+    }
 }
 
 /// Settles the leased route before a worker-initiated control exchange (the
@@ -2609,14 +3357,15 @@ fn release_leased_replies(
 fn settle_leased_for_control(
     client: &mut Client,
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
-    replies: &mut VecDeque<(u64, LeasedMembers)>,
+    permits: &mut LeasedPermits,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     if !client.live_nvme_configured() {
         return Ok(());
     }
     client.wait_leased_control(released, Some(write_timeline))?;
-    release_leased_replies(released, replies, write_timeline)
+    let members = client.take_released_members();
+    release_leased_replies(released, members, permits, write_timeline)
 }
 
 /// The first unresolved leased version of one owner: the oldest frame in
@@ -2624,15 +3373,12 @@ fn settle_leased_for_control(
 /// leaves the outcome of every such frame unknown, so a failure record names
 /// this version as its uncertain version.
 fn first_unresolved_leased(
-    replies: &VecDeque<(u64, LeasedMembers)>,
+    client: &Client,
     deferred: Option<&LeasedMembers>,
 ) -> Option<BatchVersion> {
-    replies
-        .front()
-        .map(|(_, members)| members)
-        .or(deferred)
-        .and_then(|members| members.first())
-        .map(|(version, _, _)| *version)
+    client
+        .leased_first_unresolved()
+        .or_else(|| deferred.and_then(|members| members.first().map(|(version, _, _)| *version)))
 }
 
 fn signal_worker_wake(fd: &std::os::fd::OwnedFd) -> Result<(), LocalDbError> {
@@ -2671,6 +3417,31 @@ struct ClientWorker {
     #[cfg(test)]
     allocation: Arc<super::hybrid::loader::AllocationView>,
 }
+#[cfg(test)]
+type SubmitAction = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+type SubmitActionCell = Arc<Mutex<Option<SubmitAction>>>;
+
+/// Test-only one-shot action the worker runs inside its frame-submission block,
+/// after the top-of-turn drain and before the pre-submit re-drain. A test arms
+/// it to make a group READY exactly in the window that re-drain exists for; an
+/// unarmed seam is one uncontended lock per submitting turn.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct SubmitSeam(SubmitActionCell);
+
+#[cfg(test)]
+impl SubmitSeam {
+    pub(crate) fn arm(&self, action: impl FnOnce() + Send + 'static) {
+        *self.0.lock() = Some(Box::new(action));
+    }
+
+    /// Take the armed action, so it runs in exactly one submitting turn.
+    pub(crate) fn take(&self) -> Option<SubmitAction> {
+        self.0.lock().take()
+    }
+}
+
 struct WorkerDiagnostics {
     timeout: Duration,
     write_profile_limit: usize,
@@ -2679,6 +3450,9 @@ struct WorkerDiagnostics {
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
     partition: u32,
     policy: WorkerPolicy,
+    /// Test-only seam inside the frame-submission block: see [`SubmitSeam`].
+    #[cfg(test)]
+    before_submit: Option<SubmitSeam>,
 }
 impl ClientWorker {
     /// Test handle on this worker's allocation view (the stream fronts the next
@@ -2724,7 +3498,7 @@ impl ClientWorker {
         }
         let sequence = batch.version().sequence;
         let (owner_sequence, _) = self.queue.reserve(|| sequence);
-        if self.queue.ready(owner_sequence, sequence, batch) {
+        if self.queue.ready(owner_sequence, sequence, batch, false) {
             let sender = self
                 .sender
                 .as_ref()
@@ -2863,6 +3637,18 @@ mod durable_cut_tests;
 mod format_gate_tests;
 
 #[cfg(test)]
+mod frame_packing_tests;
+#[cfg(test)]
+mod admission_timeout_tests;
+#[cfg(test)]
+mod recovery_contract_tests;
+#[cfg(test)]
+mod seal_mode_config_tests;
+
+#[cfg(test)]
+mod visibility_config_tests;
+
+#[cfg(test)]
 mod retained_generation_counter_tests;
 
 #[cfg(test)]
@@ -2889,3 +3675,6 @@ mod value_cache_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;
+
+#[cfg(test)]
+mod sealed_read_pin_tests;

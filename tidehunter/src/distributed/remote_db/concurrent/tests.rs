@@ -149,6 +149,11 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
             .unwrap()
             .is_some()
     );
+    // The cut sample below is the published floor, which a parallel tracker
+    // advances after the acknowledgement: settle so the baseline batch is
+    // covered before capturing it. The held appends stay unpublished, so the
+    // reader equality below still tests that the cut does not advance.
+    original.core.wait_settled().unwrap();
     let old_cut = original.core.table.current();
     let connections: Vec<_> = original
         .core
@@ -216,6 +221,10 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
         writer.join().unwrap();
     }
     reader.join().unwrap();
+    // The per-node reads below sample the published floor, which a parallel
+    // tracker advances after the acknowledgements: settle so every completed
+    // write is covered before the loop reads.
+    db.database.core.wait_settled().unwrap();
     let stats = dispatched.unwrap();
     assert_eq!(stats.concurrent_pending_peak, 2);
     // Exactly the baseline worker group exists: both new owners are held, so
@@ -471,6 +480,9 @@ fn bulk_read_windows_preserve_mixed_duplicate_results_across_cache_chunks_and_cu
         ],
     )
     .unwrap();
+    // `latest` samples the published floor, which a parallel tracker advances
+    // after the acknowledgement: settle so the second write is covered.
+    db.database.core.wait_settled().unwrap();
     let latest = db.published_cut().unwrap();
     let keys: Vec<Vec<u8>> = (0..70)
         .map(|slot| match slot % 4 {
@@ -558,6 +570,11 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
 
     db.write_batch(fixture.operation(0, 90), vec![put(7, 1)])
         .unwrap();
+    // Settle first: a parallel tracker advances the published floor in batches,
+    // so the acknowledged write below may not be covered by the floor yet. The
+    // pinned checkpoint must see it, exactly as in the single-writer mode where
+    // the actor has already crossed.
+    db.database.core.wait_settled().unwrap();
     let (old_cut, old_pin) = db.hybrid_table().pin_checkpoint();
     let old_position = db
         .hybrid_table()
@@ -583,6 +600,9 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
 
     db.write_batch(fixture.operation(1, 91), vec![put(7, 2)])
         .unwrap();
+    // The pinned cut below must cover the acknowledged write: a parallel
+    // tracker advances the floor in batches, so settle before pinning.
+    db.database.core.wait_settled().unwrap();
     let (updated_cut, updated_pin) = db.hybrid_table().pin_checkpoint();
     let updated_position = db
         .hybrid_table()
@@ -598,6 +618,8 @@ fn acknowledged_writes_prime_bounded_cache_for_immutable_cuts() {
         }],
     )
     .unwrap();
+    // Same for the delete: settle so the sampled cut covers it.
+    db.database.core.wait_settled().unwrap();
     let deleted_cut = db.published_cut().unwrap();
     let before_reads = db.live_read_submission_count();
     let old = db
@@ -1047,7 +1069,10 @@ fn duplicate_identity_admits_once() {
 
 fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
     Arc::new(Admission {
-        budget: Mutex::new(WriteBudget::default()),
+        budget: crate::lock_metrics::ProbedMutex::new(
+            WriteBudget::default(),
+            crate::lock_metrics::LockClass::AdmissionBudget,
+        ),
         drained: parking_lot::Condvar::new(),
         max_requests: requests,
         max_bytes: bytes,

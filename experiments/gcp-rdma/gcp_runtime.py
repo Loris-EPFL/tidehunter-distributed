@@ -172,8 +172,9 @@ def owner_host_counts():
     return OWNER_HOST_COUNTS
 
 
-def _fleet(fleet):
-    if not isinstance(fleet, list) or len(fleet) - 1 not in owner_host_counts():
+def _fleet(fleet, *, solo=False):
+    if not isinstance(fleet, list) or (len(fleet) - 1 not in owner_host_counts()
+                                       and not (solo and len(fleet) == 1)):
         raise RuntimeSafetyError('fleet must have one or five owner hosts')
     ids, names, addresses = set(), set(), set()
     for index, host in enumerate(fleet):
@@ -206,7 +207,10 @@ def validate_runtime(config):
     for name in ('project_id', 'bucket'):
         if not isinstance(config.get(name), str) or not config[name]:
             raise RuntimeSafetyError('missing ' + name)
-    _run(config.get('run_id')); _sha(config.get('source_sha256')); _fleet(config.get('fleet'))
+    spec = config.get('spec') if isinstance(config.get('spec'), dict) else {}
+    _run(config.get('run_id')); _sha(config.get('source_sha256'))
+    _fleet(config.get('fleet'), solo=(spec.get('mode') == 'native-twin'
+                                      or spec.get('native_twin') is not None))
     if _deadline(config.get('deadline_utc')) <= time.time():
         raise RuntimeSafetyError('runtime has expired')
     if not time.time() < _deadline(config.get('campaign_deadline_utc')) <= _deadline(config['deadline_utc']) - 60:
@@ -241,9 +245,14 @@ def validate_runtime(config):
         raise RuntimeSafetyError('invalid GCP backend selection')
     sui = suite == 'sui'
     mode = config['spec'].get('mode', 'standard')
-    admitted_modes = {'sui'} if sui else {'standard', 'standard-with-live-nvmeof', 'focused'}
+    admitted_modes = ({'sui'} if sui else
+                      {'standard', 'standard-with-live-nvmeof', 'focused', 'native-twin'})
     if mode not in admitted_modes:
         raise RuntimeSafetyError('invalid matrix mode')
+    if mode == 'native-twin' and (len(config['fleet']) != 1
+                                  or config['spec'].get('owner_hosts') != 0
+                                  or config['spec'].get('backends') != ['native']):
+        raise RuntimeSafetyError('native twin requires its one-host native fleet')
     if sui:
         # The Sui campaign owns its transport admission in its own drivers; this
         # runtime only bounds the mailbox worker, so it must name the owner count.
@@ -359,6 +368,10 @@ def build_runtime_config(launch_config, fleet, package_receipt, spec, deadline_u
     for key in ('poweroff_grace_seconds', 'poweroff_hard_cap_seconds'):
         if key in launch_config:
             config[key] = launch_config[key]
+    if 'skip_case_ids' in launch_config:
+        # A relaunch argument, not a spec field: the reviewed spec and matrix
+        # digests stay unchanged when completed cases are skipped.
+        config['skip_case_ids'] = [str(item) for item in launch_config['skip_case_ids']]
     # The guard runs on every guest, so its window is part of the immutable
     # runtime, not a worker default that could drift from the launch record.
     config['idle_stop_seconds'] = launch_config.get('idle_stop_seconds', IDLE_STOP_SECONDS)
@@ -444,7 +457,8 @@ class RemoteMailbox:
     def __init__(self, api, bucket, run_id, fleet, source_sha256, deadline_utc):
         self.store = api.objects(bucket)
         self.run_id = _run(run_id)
-        self.fleet = _fleet(fleet)
+        # A one-host list is admitted only after the native-twin runtime gate.
+        self.fleet = _fleet(fleet, solo=isinstance(fleet, list) and len(fleet) == 1)
         self.source_sha256 = _sha(source_sha256)
         self.deadline = _deadline(deadline_utc)
         self.deadline_utc = deadline_utc
@@ -644,6 +658,31 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
 def admit_nvmet_fix(runtime, host, package):
     """Load the selected sealed candidate only after local and fleet admission."""
     candidate = package.get('nvmet_fix')
+    rehearsal = runtime.get('rehearsal')
+    if rehearsal is not None:
+        import gcp_api
+        if gcp_api.rehearsal_api() is None:
+            # A runtime carrying the rehearsal profile must come from the
+            # explicit local control plane, never from a cloud launch.
+            raise RuntimeSafetyError(
+                'a rehearsal runtime requires ' + gcp_api.REHEARSAL_API)
+        # The rehearsal kernel already runs its own patched nvmet build. Record
+        # that exact local identity; never load the cloud candidate here.
+        srcversion = Path('/sys/module/nvmet/srcversion').read_text().strip()
+        if srcversion != rehearsal['nvmet_srcversion']:
+            raise RuntimeSafetyError('rehearsal kernel nvmet srcversion differs from the admitted build')
+        if candidate is None:
+            raise RuntimeSafetyError('rehearsal package carries no nvmet candidate')
+        loaded = {'candidate': candidate,
+                  'local_module': True,
+                  'loaded_nvmet': {'srcversion': srcversion,
+                                   'build_id': rehearsal.get('nvmet_build_id')},
+                  'guest': {'instance_name': host['name'], 'instance_id': str(host['id']),
+                            'run_id': runtime['run_id'],
+                            'owner_nonce': rehearsal.get('owner_nonce')},
+                  'policy': {'mode': 'rehearsal: local patched build, candidate recorded only'},
+                  'stock_modules': {}, 'provider_transports': {}, 'already_loaded': True}
+        return {'candidate': candidate, 'loaded': loaded}
     if candidate is None:
         return None
     if package.get('manifest_sha256') != runtime['package']['manifest_sha256']:
@@ -730,6 +769,80 @@ def prepare_transport(config, preparation):
     return result
 
 
+# The PCI sysfs ABI names each entry `<irq>` under msi_irqs and keeps the MSI
+# type (`msi`/`msix`) as the content, so the file name is the IRQ number.
+# irdma action names differ by kernel generation: bare `CEQ`/`AEQCEQ` (5.15),
+# indexed `irdma0-CEQ0`, and current `irdma-<PCI BDF>-CEQ-<n>` /
+# `irdma-<PCI BDF>-AEQCEQ-0`. The LAN driver next to it uses lowercase names, so
+# an uppercase CEQ token with an optional AEQ prefix and an optional `-<n>`
+# suffix is the RDMA completion vector; its admin `AEQ` vector does not match.
+CEQ_ACTION = re.compile(r'(?:^|[-_])(?:AEQ)?CEQ(?:-?\d+)?$')
+
+
+def irq_action_names(text):
+    """Map each IRQ number in /proc/interrupts to its action names."""
+    actions = {}
+    for line in text.splitlines():
+        label, separator, rest = line.partition(':')
+        label = label.strip()
+        if not separator or not label.isdigit():
+            continue
+        actions[int(label)] = [token for token in rest.replace(',', ' ').split()
+                               if not token.isdigit()]
+    return actions
+
+
+def pin_irdma_irqs(device, cpus, *, sysfs=Path('/sys'), proc=Path('/proc')):
+    """Pin every irdma completion vector of `device` to one CPU; return {irq: cpu}.
+
+    Round-robin over `cpus`, so vectors spread over independent CPUs. Only the
+    CEQ/AEQCEQ vectors of the device's PCI function are pinned, never its admin
+    vector or a colocated LAN queue. A missing directory, a device with no
+    completion vector, and a failed affinity write all raise RuntimeSafetyError
+    with the device or IRQ number; there is no fallback.
+    """
+    if not cpus:
+        raise RuntimeSafetyError('IRQ affinity needs at least one CPU')
+    vectors = sysfs / 'class' / 'infiniband' / device / 'device' / 'msi_irqs'
+    try:
+        irqs = sorted(int(entry.name) for entry in vectors.iterdir()
+                      if entry.name.isdigit())
+    except OSError as exc:
+        raise RuntimeSafetyError(f'IRQ discovery failed for RDMA device {device}: {exc}') from exc
+    if not irqs:
+        raise RuntimeSafetyError(f'RDMA device {device} has no MSI-X vector')
+    try:
+        actions = irq_action_names((proc / 'interrupts').read_text())
+    except OSError as exc:
+        raise RuntimeSafetyError(
+            f'IRQ action discovery failed for RDMA device {device}: {exc}') from exc
+    completions = [irq for irq in irqs
+                   if any(CEQ_ACTION.search(name) for name in actions.get(irq, ()))]
+    if not completions:
+        raise RuntimeSafetyError(f'RDMA device {device} has no CEQ completion IRQ')
+    mapping = {}
+    for position, irq in enumerate(completions):
+        cpu = cpus[position % len(cpus)]
+        try:
+            (proc / 'irq' / str(irq) / 'smp_affinity_list').write_text(f'{cpu}\n')
+        except OSError as exc:
+            raise RuntimeSafetyError(f'IRQ {irq} affinity write failed: {exc}') from exc
+        mapping[irq] = cpu
+    return mapping
+
+
+def pin_admitted_irqs(links, interface):
+    """Pin the admitted RDMA device of `interface`; return the evidence record."""
+    pattern = re.compile(r'\blink\s+([^/\s]+)/\d+\s+state\s+ACTIVE\b[^\n]*\bnetdev\s+'
+                         + re.escape(interface) + r'\b')
+    devices = sorted({match.group(1) for match in pattern.finditer(links)})
+    if len(devices) != 1:
+        raise RuntimeSafetyError('IRQ affinity needs one active RDMA device, got ' + repr(devices))
+    pins = pin_irdma_irqs(devices[0], sorted(os.sched_getaffinity(0)))
+    return {'device': devices[0],
+            'pins': [{'irq': irq, 'cpu': cpu} for irq, cpu in sorted(pins.items())]}
+
+
 def admit_fabrics(config, index, clients, root):
     import shutil
     import subprocess
@@ -741,6 +854,9 @@ def admit_fabrics(config, index, clients, root):
     valkey_requested = 'valkey_rdma' in backends
     requested = nvme_requested or valkey_requested or bool(
         backends & {'tidehunter_verbs', 'tidehunter_verbs_native'})
+    irq_affinity = config['spec'].get('irq_affinity', False)
+    if not isinstance(irq_affinity, bool):
+        raise RuntimeSafetyError('irq_affinity must be a boolean')
     evidence = {'provider': 'gcp', 'nvme_rdma_requested': nvme_requested,
                 'nvme_tcp_requested': nvme_tcp_requested,
                 'valkey_rdma_requested': valkey_requested, 'rdma_requested': requested}
@@ -780,6 +896,8 @@ def admit_fabrics(config, index, clients, root):
                            for line in links.splitlines())):
             raise RuntimeSafetyError('active RDMA device is not bound to the admitted IRDMA address')
         evidence.update(rdma_links=links, network_interface=names[0], address=host['rdma_ip'])
+        if irq_affinity:
+            evidence['irq_affinity'] = pin_admitted_irqs(links, names[0])
     return evidence
 
 
@@ -801,7 +919,8 @@ def bootstrap_controller(controller):
     proofs = controller.all_hosts({'action': 'bootstrap'}, timeout=300)
     cloud_controller.validate_physical_proofs(
         [proof['snapshot']['nvme'] for proof in proofs], provider='gcp',
-        expected_instance_ids=[str(host['id']) for host in controller.config['platform']['runtime']['fleet']])
+        expected_instance_ids=[str(host['id']) for host in controller.config['platform']['runtime']['fleet']],
+        solo=cloud_controller.native_twin_fleet(controller.config))
     cloud_controller.dump(controller.root / 'bootstrap-proofs.json', proofs)
     controller.persist('startup.json', {'status': 'admitted', 'identity': identity,
                                         'config': controller.config, 'package': controller.package,
@@ -941,12 +1060,22 @@ def _controller_config(runtime):
     nodes = [{**host(item), 'index': i} for i, item in enumerate(raw_hosts[1:])]
     region = raw_hosts[0]['zone'].rsplit('-', 1)[0]
     cpus = int(runtime['machine_type'].rsplit('-', 1)[-1])
+    # The W4 paper replica caps no host: an owner gets the host RAM minus the
+    # host reserve, not the 16 GiB campaign default. At 16 GiB every owner of
+    # the distributed 64 B fill reached its cap, re-read 24-43 GB from disk,
+    # and a write outcome missed its deadline at 470M of 1.56B entries.
+    server_memory_mib = (MACHINE_RAM_MIB[runtime['machine_type']] - REPLAY_HOST_RESERVE_MIB
+                         if str(runtime['spec'].get('selection', '')).startswith('campaign_b_w4_paper')
+                         else 16384)
     fleet = {'schema_version': 1, 'run_id': runtime['run_id'], 'provider': 'gcp', 'replication_factor': 1,
              'qualification_only': False, 'data_root': RUN_DATA_ROOT + '/' + runtime['run_id'],
              'region': region, 'instance_type': runtime['machine_type'], 'coordinator': host(raw_hosts[0]), 'nodes': nodes,
-             'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': 16384, 'client_memory_mib': 16384}
+             'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
+             'client_memory_mib': 16384}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True
+    if runtime['spec'].get('native_twin') is not None:
+        fleet['native_twin'] = True
     spec = _controller_spec(runtime['spec'])
     return {'fleet': fleet, 'bucket': runtime['bucket'], 'bucket_region': region, 'prefix': runtime['run_id'],
             'account': runtime['project_number'], 'source_revision': manifest['revision'],
@@ -954,8 +1083,8 @@ def _controller_config(runtime):
             'binary_blake2b512': manifest['binary_blake2b512'], 'repository_root': str(root / 'source'),
             'binary': str(root / 'runtime/bin/kv-research'), 'fdb_library_dir': str(root / 'runtime/lib'),
             'deadline_utc': runtime['deadline_utc'], 'spec': spec,
+            'skip_case_ids': tuple(runtime.get('skip_case_ids') or ()),
             'platform': {'name': 'gcp', 'runtime': runtime}}
-
 
 def execute_campaign(runtime_config, *, api=None):
     import gcp_api
@@ -974,6 +1103,8 @@ def execute_campaign(runtime_config, *, api=None):
     clients = make_clients(config, guest=True, api=api)
     report = cloud_controller.Controller(config, clients).run()
     results['kv'] = {key: report[key] for key in ('complete', 'planned_cases', 'completed_cases')}
+    results['kv']['failed_cases'] = report.get('failed_cases') or []
+    results['kv']['skipped_case_ids'] = report.get('skipped_case_ids') or []
     if runtime['spec'].get('valkey_reproduction_profiles'):
         results['kv']['native_valkey_reproduction'] = report['native_valkey_reproduction']
     return results

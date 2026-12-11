@@ -401,7 +401,7 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
 }
 
 #[test]
-fn external_coordinator_cache_requires_explicit_adequate_allowance() {
+fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_value() {
     let guard = tempfile::TempDir::with_prefix("kv-external-cache-budget-").expect("test tree");
     let root = guard.path().to_path_buf();
     let input = root.join("input.json");
@@ -420,12 +420,22 @@ fn external_coordinator_cache_requires_explicit_adequate_allowance() {
         fs::write(&input, serde_json::to_vec(value).unwrap()).unwrap();
     };
     let default_input: ExternalPreparationInput = serde_json::from_value(config.clone()).unwrap();
-    assert_eq!(
-        default_input.coordinator_read_memory_allowance_bytes,
-        512 * 1024 * 1024
-    );
+    assert_eq!(default_input.coordinator_read_memory_allowance_bytes, None);
     write_input(&config);
-    refusal(&input, &root.join("default-large"));
+    let derived_output = root.join("derived");
+    prepare_external_case_file(&input, &derived_output).unwrap();
+    let derived: serde_json::Value =
+        serde_json::from_slice(&fs::read(derived_output.join("remote.json")).unwrap()).unwrap();
+    // Five owners, automatic lanes budget the 16-lane cap, 8 MiB rings: the
+    // grant cache, the cache and the pending window.
+    let per_lane = 8_u64 * 8 * 1024 * 1024;
+    let expected = 5 * 16 * per_lane + 1024 * 1024 * 1024 + 64 * 1024 * 1024;
+    assert_eq!(
+        derived["read_memory_allowance_bytes"], expected,
+        "the derived allowance covers the grant-cache charge"
+    );
+    // A declared allowance that cannot hold the cache and the pending window
+    // is refused before any file is written.
     config["coordinator_read_memory_allowance_bytes"] = serde_json::json!(1024_u64 * 1024 * 1024);
     write_input(&config);
     refusal(&input, &root.join("insufficient"));
@@ -434,7 +444,8 @@ fn external_coordinator_cache_requires_explicit_adequate_allowance() {
     write_input(&config);
     refusal(&input, &root.join("overflow"));
     config["coordinator_cache_bytes"] = serde_json::json!(1024_u64 * 1024 * 1024);
-    let allowance = 1024_u64 * 1024 * 1024 + 64 * 1024 * 1024;
+    // A declared allowance above the charge is kept as declared.
+    let allowance = 8 * 1024_u64 * 1024 * 1024;
     config["coordinator_read_memory_allowance_bytes"] = serde_json::json!(allowance);
     write_input(&config);
     let output = root.join("explicit");
@@ -489,6 +500,11 @@ fn external_coordinator_cache_requires_explicit_adequate_allowance() {
                 Some(4421 + 2 * partition)
             );
         }
+        // The automatic lane count is per owner, so the 16-owner colocated
+        // shape would outgrow the reviewed 8 GiB declaration on a wide
+        // coordinator. Pin it: this loop proves the colocated owner identities
+        // and port bases, not lane sizing.
+        config["read_lanes"] = serde_json::json!(2);
         for count in [1, 2, 4, 16] {
             config["addresses"] = serde_json::json!(
                 (0..count)
@@ -922,4 +938,113 @@ fn a_multi_keyspace_shape_reports_no_marker_without_the_option() {
     let marker = super::marker_keyspace(&declared, true).expect("declared by name");
     assert_eq!(marker, declared.iter_ks().nth(2).unwrap().id());
     assert_eq!(super::marker_keyspace(&declared, false), None);
+}
+
+/// The boundary capture and the runner's exported delta population must not
+/// drift: `counter_delta` rejects the whole coordinator group when one exported
+/// name is absent. The engine fixture lists the read-profile names a real armed
+/// cell published, so this also proves the capture covers the engine, not only
+/// the export list.
+#[test]
+fn boundary_capture_covers_every_published_coordinator_counter() {
+    for name in crate::runner::MEASUREMENT_COORDINATOR_COUNTERS {
+        assert!(
+            captures_boundary_counter(name),
+            "exported coordinator counter {name} is not captured at a boundary"
+        );
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/runner/read_profile_counter_fields.json");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let strings = |name: &str| -> Vec<&str> {
+        fixture[name]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} array in the fixture"))
+            .iter()
+            .map(|value| value.as_str().expect("string fixture entry"))
+            .collect()
+    };
+    let non_delta = strings("non_delta");
+    for name in strings("engine_counters") {
+        if non_delta.contains(&name) {
+            assert!(
+                !captures_boundary_counter(name),
+                "{name} is a setting or gauge and must stay out of the delta population"
+            );
+            continue;
+        }
+        assert!(
+            captures_boundary_counter(name),
+            "the engine published {name} but the boundary capture drops it"
+        );
+    }
+}
+
+/// The prepared coordinator document carries the requested contract modes and
+/// keeps the native default out of the file, so an old document is unchanged.
+#[test]
+fn external_preparation_records_contract_modes_and_omits_native_defaults() {
+    let guard = tempfile::TempDir::with_prefix("kv-contract-modes-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let input = root.join("input.json");
+    let base = serde_json::json!({
+        "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
+        "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
+        "max_admitted_batches": 16384,
+        "coordinator_cache_bytes": 0,
+        "owner_wal_member_read": "async", "polling": "adaptive",
+        "live_nvmeof": test_live_nvmeof(1)
+    });
+
+    fs::write(&input, serde_json::to_vec(&base).unwrap()).unwrap();
+    let default_output = root.join("default");
+    prepare_external_case_file(&input, &default_output).unwrap();
+    let default_remote: RemoteDatabaseConfig =
+        serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
+    assert_eq!(
+        default_remote.visibility,
+        VisibilityMode::Native,
+        "an omitted visibility key must prepare the native mode"
+    );
+    assert_eq!(
+        default_remote.recovery,
+        RecoveryContract::Native,
+        "an omitted recovery key must prepare the native contract"
+    );
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
+    assert!(
+        raw.get("visibility").is_none() && raw.get("recovery").is_none(),
+        "the native defaults must not grow keys in the prepared document: {raw}"
+    );
+
+    let mut opted_in = base.clone();
+    opted_in["visibility"] = serde_json::json!("global_prefix");
+    opted_in["recovery"] = serde_json::json!("committed_witness");
+    fs::write(&input, serde_json::to_vec(&opted_in).unwrap()).unwrap();
+    let opted_in_output = root.join("opt-in");
+    prepare_external_case_file(&input, &opted_in_output).unwrap();
+    let remote: RemoteDatabaseConfig =
+        serde_json::from_slice(&fs::read(opted_in_output.join("remote.json")).unwrap()).unwrap();
+    assert_eq!(
+        remote.visibility,
+        VisibilityMode::GlobalPrefix,
+        "the requested visibility arm must reach the prepared document"
+    );
+    assert_eq!(
+        remote.recovery,
+        RecoveryContract::CommittedWitness,
+        "the requested recovery arm must reach the prepared document"
+    );
+
+    let mut unknown = base;
+    unknown["visibility"] = serde_json::json!("owner_prefix");
+    fs::write(&input, serde_json::to_vec(&unknown).unwrap()).unwrap();
+    let rejected = root.join("rejected");
+    refusal(&input, &rejected);
+    assert!(
+        !rejected.exists(),
+        "an unknown mode must not produce a prepared case"
+    );
 }

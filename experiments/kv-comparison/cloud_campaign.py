@@ -25,6 +25,11 @@ import q0_campaign
 from q0_campaign import SELECTION as Q0_SELECTION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from read_allowance import (DEFAULT_MAX_INLINE_READS_PER_LANE,
+                            LIVE_READ_CACHE_CAPACITY, MAX_AUTO_READ_LANES,
+                            MAX_COORDINATOR_READ_ALLOWANCE_BYTES, READ_PENDING_BYTES,
+                            coordinator_read_allowance_bytes, live_inflight_bytes,
+                            resolved_read_lanes)
 from portable_transport import runtime_backend, transport_for_case, validate_transport, protocol_key, select_backends
 from nvmeof import spdk_measurement
 
@@ -45,8 +50,35 @@ DURABILITY_TIERS = ("native", "synchronous")
 # specs that were generated with the earlier synchronous default name `durability_tier:
 # "synchronous"` explicitly, so their matrices are unchanged.
 DEFAULT_DURABILITY_TIER = "native"
+# Coordinator live-visibility mode and recovery contract of every Tidehunter case. `native`
+# (the default) is single-host Tidehunter's contract: a write is visible when its own batch is
+# inserted, with no cross-owner prefix wait, and recovery replays every CRC-valid owner WAL
+# frame. `global_prefix` and `committed_witness` are opt-in arms; modes are never mixed in a
+# comparison, and both are recorded in the case config and the run manifest.
+VISIBILITY_MODES = ("native", "global_prefix")
+RECOVERY_CONTRACTS = ("native", "committed_witness")
+DEFAULT_VISIBILITY = "native"
+DEFAULT_RECOVERY = "native"
 NVMEOF_PATH_SELECTIONS = ("nvmeof_path_compact", "nvmeof_path_core", "nvmeof_path_fix", "nvmeof_first_put", "nvmeof_contracts", "nvmeof_contracts_crossing", "nvmeof_contracts_crossing2", "nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2")
 REDRAIN_AB_SELECTION = "nvmeof_p16_redrain_ab"
+CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin",
+                         "campaign_b_w3", "campaign_b_w3_rehearsal",
+                         "campaign_b_w4_k", "campaign_b_w4_k_rehearsal",
+                         "campaign_b_w4_k_twin", "campaign_b_w4_k_twin_k3")
+CAMPAIGN_B_ARM_P_OVERRIDES = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
+                              "publication_defer_finalize": True}
+# The D arm is now explicit: the engine defaults to the P arm values
+# (parallel publication, work-conserving seal, deferred finalize), so a D cell
+# must name the earlier single-writer behaviour in its executed document.
+CAMPAIGN_B_ARM_D_OVERRIDES = {"parallel_publication": False, "leased_seal_mode": "adaptive",
+                              "publication_defer_finalize": False}
+CAMPAIGN_B_REHEARSAL_SELECTION = "campaign_b_twin_rehearsal"
+PAPER_SELECTIONS = ("campaign_b_w4_paper_native", "campaign_b_w4_paper_dist",
+                    "campaign_b_w4_paper_rehearsal")
+CAMPAIGN_B_REHEARSAL_KEYS = 81_920
+# Engine limits of the 320 GiB larger-than-memory dataset: a 352 GiB byte
+# bound, 6 million keys and a one-hour case deadline.
+CAMPAIGN_B_CASE_LIMITS = {"max_keys": 6_000_000, "max_bytes": 377_957_122_048, "deadline_seconds": 3600}
 WRITE_ENGINE_ARCHIVE_LIMIT_BYTES = {
     "nvmeof_p13_write_engine": 12_874_071_655,
     REDRAIN_AB_SELECTION: 4_177_736_500,
@@ -59,6 +91,15 @@ M3_OWNER_ADMISSION_TIMEOUT_SECONDS = 95
 M3_OWNER_ADMISSION_MARGIN_SECONDS = 5
 NVMEOF_PATH_SELECTIONS += M3_SELECTIONS
 TOOL_SELECTIONS = ("nvmeof_f9_tools",)
+# The engine caps one live-NVMe boundary snapshot at MAX_ROUTES = MAX_FENCES = 1024
+# (tidehunter/src/distributed/nvmeof/live_metrics.rs), so start plus end hold at most
+# 2048 route entries. That is the harness's worst live-read geometry too: the 16 logical
+# owners of LOGICAL_OWNER_COUNTS times MAX_AUTO_READ_LANES 16 times
+# LIVE_READ_CACHE_CAPACITY 8 grants = 2048 entries. The failed 441,461-byte cell held
+# 213 route entries, 2,073 bytes of file per entry; 2048 entries need 4.05 MiB. A fixed
+# 8 MiB limit gives a 1.97x margin and stays below the 16 MiB monitor and 32 MiB
+# controller JSON read bounds.
+MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES = 8 * 1024 * 1024
 
 
 
@@ -69,6 +110,9 @@ def owner_control_backend(job):
     return TCP_CONTROL
 
 
+READ_TIER_INDEPENDENT = "read-path-tier-independent"
+
+
 def durability_tier(job):
     """Planned tier of a Tidehunter case; other backends have no owner tier."""
     if job["backend"] not in TRANSPORTS:
@@ -77,6 +121,34 @@ def durability_tier(job):
     if tier not in DURABILITY_TIERS:
         raise ValueError("invalid durability_tier")
     return tier
+
+
+def visibility_mode(job):
+    """Planned live-visibility mode of a Tidehunter case; absent means native."""
+    if job.get("backend") not in TRANSPORTS:
+        return None
+    mode = job.get("visibility", DEFAULT_VISIBILITY)
+    if mode not in VISIBILITY_MODES:
+        raise ValueError("invalid visibility")
+    return mode
+
+
+def recovery_contract(job):
+    """Planned recovery contract of a Tidehunter case; absent means native."""
+    if job.get("backend") not in TRANSPORTS:
+        return None
+    contract = job.get("recovery", DEFAULT_RECOVERY)
+    if contract not in RECOVERY_CONTRACTS:
+        raise ValueError("invalid recovery")
+    return contract
+
+
+def reported_durability_tier(job):
+    """The tier a report names. A pure-read cell never touches the durability path,
+    so its rows are labelled read-path-tier-independent instead of one tier."""
+    if job.get("read_tier_independent") is True:
+        return READ_TIER_INDEPENDENT
+    return durability_tier(job)
 
 def active_owner_count(job):
     count = job.get("owner_count", 5)
@@ -224,6 +296,85 @@ def planned_measurement_calls(config):
     return config["phases"]["measurement_operations"]
 
 
+# The observed raw span starts at the first dispatch, so it can trail the phase's
+# wall-clock bound by the client start-up gap. A timed cell must stay inside this
+# fraction of its bound; a shorter span is not a ten-second exposure.
+# The duration-bound rule lives in analyze, the lowest module that the local
+# runner, the controller and this admission all import without a cycle. The
+# cloud plan supplies its own count for the phase-less perpetual replay.
+TIMED_EXPOSURE_TOLERANCE = analyze.TIMED_EXPOSURE_TOLERANCE
+
+
+def measurement_row_accounting(config, manifest, sample_count, elapsed_seconds):
+    """Admit one completed case's raw rows and return its row-completeness evidence."""
+    return analyze.measurement_row_accounting(
+        config, manifest, sample_count, elapsed_seconds,
+        planned=planned_measurement_calls(config))
+
+
+CAPACITY_STEP_REASONS = frozenset((
+    "completed_fraction_below_99_percent", "rejected_arrivals",
+    "timeouts_or_unknown_outcomes", "error_or_wrong_value_outcomes"))
+CAPACITY_STEP_VERDICT_FIELDS = frozenset((
+    "operation", "offered_operations", "completed_terminal_operations", "succeeded_operations",
+    "rejected_arrivals", "timeouts_or_unknown_mutations", "errors_or_wrong_values",
+    "completed_fraction", "sustained", "reasons", "rule", "series_criterion"))
+
+
+def admit_capacity_step(job, manifest, *, completed):
+    """Admit the recorded verdict of an explicit capacity-ladder step, or None.
+
+    A capacity ladder finds its highest sustained step, so an unsustained step's
+    timeouts and rejections are the step's result, not a workload failure. Only
+    error/wrong-value outcomes, a missing verdict for a planned completed step,
+    or a malformed verdict fail the cell.
+    """
+    planned = job.get("capacity_step")
+    run = (manifest.get("run") or {}).get("capacity_step")
+    if planned is None:
+        if run is not None:
+            raise ValueError("capacity step evidence without a planned step")
+        return None
+    if (not isinstance(planned, dict) or set(planned) != {"operation"}
+            or planned["operation"] not in ("read", "write")):
+        raise ValueError("invalid planned capacity step")
+    if run is None:
+        if completed:
+            raise ValueError("completed capacity step lacks its recorded verdict")
+        return None
+    if (not isinstance(run, dict) or set(run) != CAPACITY_STEP_VERDICT_FIELDS
+            or run["operation"] != planned["operation"]):
+        raise ValueError("capacity step verdict differs from the planned step")
+    for name in ("offered_operations", "completed_terminal_operations", "succeeded_operations",
+                 "rejected_arrivals", "timeouts_or_unknown_mutations", "errors_or_wrong_values"):
+        if type(run[name]) is not int or run[name] < 0:
+            raise ValueError("invalid capacity step count")
+    fraction = run["completed_fraction"]
+    if (type(fraction) not in (int, float) or isinstance(fraction, bool)
+            or not 0.0 <= fraction <= 1.0):
+        raise ValueError("invalid capacity step completed fraction")
+    observed = (run["completed_terminal_operations"] / run["offered_operations"]
+                if run["offered_operations"] else 0.0)
+    if abs(fraction - observed) > 1e-9:
+        raise ValueError("capacity step fraction differs from its counts")
+    if run["succeeded_operations"] > run["completed_terminal_operations"]:
+        raise ValueError("capacity step successes exceed its completed calls")
+    reasons = run["reasons"]
+    if (not isinstance(reasons, list) or len(set(reasons)) != len(reasons)
+            or set(reasons) - CAPACITY_STEP_REASONS
+            or type(run["sustained"]) is not bool
+            or run["sustained"] == bool(reasons)):
+        raise ValueError("capacity step verdict and reasons disagree")
+    if run["timeouts_or_unknown_mutations"] > 0 and "timeouts_or_unknown_outcomes" not in reasons:
+        raise ValueError("capacity step timeouts lack their reason")
+    if run["errors_or_wrong_values"] > 0 and "error_or_wrong_value_outcomes" not in reasons:
+        raise ValueError("capacity step errors lack their reason")
+    if completed and run["errors_or_wrong_values"] > 0:
+        raise ValueError("capacity step recorded error/wrong-value outcomes")
+    return {**run, "scope": "measured window only; an unsustained step is the ladder's result",
+            "series_criterion": "api_p99_at_most_4x_c1 is applied when the series is analysed"}
+
+
 def admit_durability_tier(job, options, manifest_path):
     """The executed tier must be the planned one, with explicit evidence for planned tiers.
 
@@ -233,13 +384,44 @@ def admit_durability_tier(job, options, manifest_path):
     """
     if job["backend"] not in TRANSPORTS:
         return
+    manifest_loaded = []
+    def manifest():
+        if not manifest_loaded:
+            path = Path(manifest_path)
+            manifest_loaded.append(json.loads(path.read_text()) if path.is_file() else {})
+        return manifest_loaded[0]
     planned = durability_tier(job)
     if options.get("durability_tier", "native") != planned:
         raise ValueError("Tidehunter durability_tier differs from the planned case")
     if "durability_tier" in job:
-        executed = json.loads(Path(manifest_path).read_text()).get("durability") or {}
+        executed = manifest().get("durability") or {}
         if executed.get("confirmed_by_backend_receipt") != planned:
             raise ValueError("owner receipts did not confirm the planned durability_tier")
+    planned_visibility = visibility_mode(job)
+    planned_recovery = recovery_contract(job)
+    if options.get("visibility", DEFAULT_VISIBILITY) != planned_visibility:
+        raise ValueError("Tidehunter visibility differs from the planned case")
+    if options.get("recovery", DEFAULT_RECOVERY) != planned_recovery:
+        raise ValueError("Tidehunter recovery differs from the planned case")
+    # `remote_config_overrides` can rewrite the prepared document after planning;
+    # the executed document must still name the planned arm.
+    remote = options.get("external_remote_config")
+    if isinstance(remote, dict):
+        if remote.get("visibility", DEFAULT_VISIBILITY) != planned_visibility:
+            raise ValueError("executed remote visibility differs from the planned case")
+        if remote.get("recovery", DEFAULT_RECOVERY) != planned_recovery:
+            raise ValueError("executed remote recovery differs from the planned case")
+    # A planned non-default arm must have its backend receipt; a historical job
+    # (or a native job) carries no mode key and needs none.
+    run = manifest().get("run") or {}
+    for key, planned in (("visibility", planned_visibility), ("recovery", planned_recovery)):
+        if key not in job and planned == (DEFAULT_VISIBILITY if key == "visibility" else DEFAULT_RECOVERY):
+            continue
+        receipt = run.get(key)
+        if not isinstance(receipt, dict) or (
+                receipt.get("mode", receipt.get("contract")) != planned
+                or receipt.get("confirmed_by_backend_receipt") != planned):
+            raise ValueError(f"backend receipt did not confirm the planned {key}")
 
 
 def mix(**values):
@@ -342,8 +524,6 @@ def _expand_cells(jobs, tiers, cache_spec, cache_tiers, shards, presence):
                 cells.append(finish({
                     **job, "durability_tier": tier, "cache": "on",
                     "coordinator_cache_bytes": COORDINATOR_READ_CACHE_BYTES,
-                    "coordinator_read_memory_allowance_bytes":
-                        512 * 1024**2 + COORDINATOR_READ_CACHE_BYTES,
                     "value_cache_size": VALUE_CACHE_ENTRIES}))
     return cells
 
@@ -364,6 +544,8 @@ def _assign_case_ids(jobs, legacy, tiers):
             case_id += "-live-nvmeof"
         if job.get("cache") == "on":
             case_id += CACHE_ON_SUFFIX
+        if job.get("read_lanes") is not None:
+            case_id += f"-lanes{job['read_lanes']}"
         if job.get("oracle_presence") == "legacy":
             case_id += "-legacy-presence"
         job["case_id"] = case_id
@@ -375,7 +557,6 @@ def _assign_case_ids(jobs, legacy, tiers):
 # it. The set is explicit so a reviewed digest binds its exact order, ids and
 # knob values. `perf_diagnostics` adds the guest transport decomposition.
 PERF_VARIANT = "perf-v1"
-PERF_BASE_READ_ALLOWANCE_BYTES = 512 * 1024**2
 PERF_BASE = {
     "profile": "point-read", "value_size": 8192, "keys": 65536, "concurrency": 16,
     "warmup_operations": 65536, "measurement_operations": 131072,
@@ -389,6 +570,108 @@ PERF_PROFILE_MIX = {
 GIB = 1024**3
 MIB = 1024**2
 
+DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS = 32
+PERF_OWNER_COUNT = 5
+# Engine bounds the campaign must respect before a fleet starts. `remote_db.rs`
+# validates `live.max_inflight_bytes >= max(write_bytes, recovery_bytes)`; these
+# mirror `kv-research`'s live owner limits (RESEARCH_BATCH_BYTES 3 MiB,
+# RESEARCH_FRAGMENT_BYTES - 8 as the group byte bound) and
+# `read_allowance.live_inflight_bytes`.
+LIVE_INFLIGHT_REQUEST_BYTES = 512 * 1024
+LIVE_GROUP_MAX_ENCODED_BYTES = 4 * MIB - 8
+ENGINE_BATCH_MAX_ENCODED_BYTES = 3 * MIB
+
+
+def live_inflight_requirement(batch_limits=None):
+    """Bytes one live namespace must admit for a cell's batch limits.
+
+    Mirrors `tidehunter/src/distributed/remote_db.rs:483-508` exactly:
+    `write_frame = (group_max + 8 + 4095) & !4095`, `write_bytes = write_frame
+    + 4095`, `recovery_bytes = 2 * (batch_max + 8) + 3 * 4095`, and the bound is
+    their maximum.
+    """
+    batch_max = ENGINE_BATCH_MAX_ENCODED_BYTES
+    if batch_limits is not None:
+        if not isinstance(batch_limits, dict):
+            raise ValueError("batch limits must be an object")
+        batch_max = batch_limits.get("max_encoded_bytes", batch_max)
+        if type(batch_max) is not int or batch_max <= 0:
+            raise ValueError("batch max_encoded_bytes must be a positive integer")
+    write_frame = (LIVE_GROUP_MAX_ENCODED_BYTES + 8 + 4095) & ~4095
+    write_bytes = write_frame + 4095
+    recovery_bytes = 2 * (batch_max + 8) + 3 * 4095
+    return max(write_bytes, recovery_bytes)
+
+
+GROUP_HEADER_LEN = 16
+
+
+def admitted_group_batch_bytes(group_max_encoded_bytes=LIVE_GROUP_MAX_ENCODED_BYTES):
+    """Largest batch byte bound the prepared group admits.
+
+    Mirrors `tidehunter/src/distributed/storage.rs:154-157`: the group must hold
+    `GROUP_HEADER_LEN + CompleteGroup::encoded_member_len(batch_max)`, and
+    `encoded_member_len` is `align(batch + 8)` with 8-byte alignment
+    (`group.rs:397-403`). `kv-research`'s live prep fixes the group bound at
+    `RESEARCH_FRAGMENT_BYTES - 8 = 4 MiB - 8` (`backends/tidehunter.rs:388-391`).
+    """
+    if type(group_max_encoded_bytes) is not int or group_max_encoded_bytes <= GROUP_HEADER_LEN:
+        raise ValueError("invalid group encoded byte bound")
+    available = group_max_encoded_bytes - GROUP_HEADER_LEN
+    batch = available - 8
+    if ((batch + 8 + 7) & ~7) > available:
+        batch -= 8
+    if batch <= 0:
+        raise ValueError("group encoded byte bound admits no batch")
+    return batch
+
+
+def required_live_inflight_requests(batch_limits=None):
+    """The smallest request count whose live_inflight_bytes covers the bound."""
+    required = live_inflight_requirement(batch_limits)
+    requests = (required + LIVE_INFLIGHT_REQUEST_BYTES - 1) // LIVE_INFLIGHT_REQUEST_BYTES
+    requests = max(1, requests)
+    while live_inflight_bytes(requests) < required:
+        requests += 1
+    if requests > 1024:
+        raise ValueError("live inflight requirement exceeds the engine request bound")
+    return requests
+
+
+def admit_live_inflight(jobs):
+    """Reject a matrix whose live cells cannot admit their write/recovery bytes.
+
+    The engine refuses such a database at prepare time; catching it here makes an
+    impossible cell fail at plan time instead of on a paid fleet.
+    """
+    for job in jobs:
+        if job.get("backend") not in NVME_BACKENDS or job.get("nvmeof_route") != "live":
+            continue
+        limits = job.get("batch_limits")
+        batch_max = (limits or {}).get("max_encoded_bytes", ENGINE_BATCH_MAX_ENCODED_BYTES)
+        if ((batch_max + 8 + 7) & ~7) + GROUP_HEADER_LEN > LIVE_GROUP_MAX_ENCODED_BYTES:
+            raise ValueError(
+                f"live NVMe cell {job.get('case_id')} sets batch max_encoded_bytes "
+                f"{batch_max}, which does not fit the prepared group bound "
+                f"{LIVE_GROUP_MAX_ENCODED_BYTES} (storage.rs:154-157, "
+                f"tidehunter.rs:388-391); the largest admitted batch is "
+                f"{admitted_group_batch_bytes()}")
+        required = live_inflight_requirement(job.get("batch_limits"))
+        requests = job.get("live_max_inflight_requests", DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS)
+        if live_inflight_bytes(requests) < required:
+            raise ValueError(
+                f"live NVMe cell {job.get('case_id')} admits "
+                f"{live_inflight_bytes(requests)} bytes with {requests} requests, "
+                f"below the engine recovery/write requirement {required} "
+                f"(remote_db.rs:483-508)")
+    return jobs
+# The admitted GCP machine types and their vCPU counts. A planner resolves
+# automatic read lanes from the coordinator host of the reviewed layout, never
+# from the machine that prepares the plan.
+MACHINE_VCPUS = {'z4m-highmem-16': 16, 'z4m-highmem-32': 32, 'h4d-highmem-192-lssd': 192}
+PERF_COORDINATOR_MACHINE = 'z4m-highmem-16'
+PERF_COORDINATOR_VCPUS = MACHINE_VCPUS[PERF_COORDINATOR_MACHINE]
+
 
 def _perf_cell(cell_id, family, **changes):
     cell = {**PERF_BASE, "offered_ops_per_second": None, **changes}
@@ -400,21 +683,13 @@ def _perf_cell(cell_id, family, **changes):
 PERF_OFFERED_SECONDS = 8
 
 
-# Item 1: coordinator read cache sizes with the value LRU on and off.
 # Item 2: batched calls against the point base at the same caller count.
 # Item 3: open-loop read and write offered rates up to the knee.
 # Item 5: lane, pin and queue geometry, one variable at a time.
+# Every cell keeps the coordinator read cache and the value LRU disabled: the
+# owner decision is zero for both, so no cell varies them.
 PERF_CELLS_V1 = (
     _perf_cell("base-read-8k-c16", "base"),
-    _perf_cell("read-cache-256m", "read-cache", read_cache_bytes=256 * MIB),
-    _perf_cell("read-cache-1g", "read-cache", read_cache_bytes=GIB),
-    _perf_cell("read-cache-4g", "read-cache", read_cache_bytes=4 * GIB),
-    _perf_cell("value-cache-1000", "value-cache", value_cache_size=1000),
-    _perf_cell("value-cache-1000-1k", "value-cache", value_cache_size=1000, value_size=1024),
-    _perf_cell("value-cache-1000-read-cache-1g", "value-cache",
-               value_cache_size=1000, read_cache_bytes=GIB),
-    _perf_cell("read-cache-1g-1k", "read-cache", read_cache_bytes=GIB, value_size=1024),
-    _perf_cell("read-cache-1g-c4", "read-cache", read_cache_bytes=GIB, concurrency=4),
     _perf_cell("get-many-2", "batching", profile="read-many", batch_size=2,
                warmup_operations=2048, measurement_operations=131072),
     _perf_cell("get-many-8", "batching", profile="read-many", batch_size=8,
@@ -425,8 +700,6 @@ PERF_CELLS_V1 = (
                warmup_operations=2048, measurement_operations=4096),
     _perf_cell("get-many-128", "batching", profile="read-many", batch_size=128,
                warmup_operations=2048, measurement_operations=2048),
-    _perf_cell("get-many-26-read-cache-1g", "batching", profile="read-many", batch_size=26,
-               warmup_operations=4096, measurement_operations=10082, read_cache_bytes=GIB),
     _perf_cell("point-write-8k-c16", "batching", profile="point-write",
                warmup_operations=1024, measurement_operations=8192),
     _perf_cell("put-batch-2", "batching", profile="write-batch", batch_size=2,
@@ -464,13 +737,20 @@ PERF_CELLS_V1 = (
     _perf_cell("closed-read-c32", "offered", concurrency=32),
     _perf_cell("lanes4", "io", read_lanes=4),
     _perf_cell("lanes8", "io", read_lanes=8),
-    _perf_cell("pin-lanes2", "io", pin_read_lanes=True),
+    # The auto arm leaves the cell's `read_lanes` unset. The planner resolves
+    # the reviewed coordinator's automatic count (16 vCPU / 2 = 8 per owner)
+    # so the allowance, the prepared document and the case evidence agree.
+    _perf_cell("lanesauto", "io", read_lanes=None),
+    _perf_cell("lanes16", "io", read_lanes=16),
+    # A pin requires read_lanes <= io_queues; the automatic count is 8 here, so
+    # the pin arms state the count they pin.
+    _perf_cell("pin-lanes2", "io", read_lanes=2, pin_read_lanes=True),
     _perf_cell("pin-lanes4", "io", read_lanes=4, pin_read_lanes=True),
     _perf_cell("io-queues-8", "io", io_queues=8),
     _perf_cell("io-queues-16", "io", io_queues=16),
     _perf_cell("poll-1", "io", poll_queues=1),
     _perf_cell("poll-2", "io", poll_queues=2),
-    _perf_cell("poll-2-pin", "io", poll_queues=2, pin_read_lanes=True),
+    _perf_cell("poll-2-pin", "io", poll_queues=2, read_lanes=2, pin_read_lanes=True),
     _perf_cell("poll-2-lanes4", "io", poll_queues=2, read_lanes=4),
 )
 PERF_CELL_COUNT = len(PERF_CELLS_V1)
@@ -488,9 +768,11 @@ def _perf_knobs(cell):
         "pin_read_lanes": cell["pin_read_lanes"],
         "queue_geometry": {"io_queues": cell["io_queues"], "queue_size": 128,
                            "poll_queues": cell["poll_queues"]},
-        "read_memory_allowance_bytes": (
-            max(PERF_BASE_READ_ALLOWANCE_BYTES,
-                cell["read_cache_bytes"] + 64 * MIB)),
+        "read_memory_allowance_bytes": coordinator_read_allowance_bytes(
+            owners=PERF_OWNER_COUNT, read_lanes=cell["read_lanes"],
+            coordinator_cpus=PERF_COORDINATOR_VCPUS,
+            requests=DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS, poll_queues=cell["poll_queues"],
+            cache_bytes=cell["read_cache_bytes"]),
     }
 
 
@@ -529,11 +811,20 @@ def _validate_perf_variant(spec, cells):
             raise ValueError("perf cells share the 65,536-key dataset")
         if profile in ("point-read", "read-many") and cell["concurrency"] not in (4, 16, 32, 128):
             raise ValueError("perf read cells use 4, 16, 32 or 128 callers")
-        if (cell["read_cache_bytes"] < 0 or cell["value_cache_size"] < 0
-                or cell["read_lanes"] not in (2, 4, 8)
+        lanes = cell["read_lanes"]
+        # Absent lanes are the engine's automatic count; the explicit arms stay
+        # inside the reviewed set. A zero cache and value LRU are fixed.
+        if (cell["read_cache_bytes"] != 0 or cell["value_cache_size"] != 0
+                or (lanes is not None and lanes not in (2, 4, 8, 16))
                 or cell["io_queues"] not in (4, 8, 16) or cell["poll_queues"] not in (0, 1, 2)):
             raise ValueError("perf cell geometry outside the reviewed bounds")
-        if cell["pin_read_lanes"] and cell["read_lanes"] > cell["io_queues"]:
+        # The engine admits a coordinator only when the read cache plus the
+        # 64 MiB in-flight window fits the allowance. A wider lane arm keeps
+        # that same window, so every arm is checked against its allowance.
+        allowance = _perf_knobs(cell)["read_memory_allowance_bytes"]
+        if cell["read_cache_bytes"] + 64 * MIB > allowance:
+            raise ValueError("perf read allowance does not cover the cache and in-flight window")
+        if (cell["pin_read_lanes"] and lanes is not None and lanes > cell["io_queues"]):
             raise ValueError("pinned perf lanes must not exceed the I/O queue count")
         if cell["offered_ops_per_second"] is not None and (
                 cell["offered_ops_per_second"] not in (50_000, 100_000, 200_000, 400_000, 800_000)
@@ -560,7 +851,7 @@ def perf_matrix(spec):
         knobs = _perf_knobs(cell)
         job = {
             "backend": backend, "repeat": 0, "profile": cell["profile"],
-            "cohort": "primary_rf1", "owner_count": 5,
+            "cohort": "primary_rf1", "owner_count": PERF_OWNER_COUNT,
             "value_size": cell["value_size"], "keys": cell["keys"],
             "mix": dict(PERF_PROFILE_MIX[cell["profile"]]),
             "concurrency": cell["concurrency"],
@@ -598,11 +889,20 @@ def perf_matrix(spec):
 
 
 def perf_planned_knobs(job):
-    """The knob rows a perf job must carry into the generated RunConfig."""
+    """The knob rows a perf job must carry into the generated RunConfig.
+
+    `read_lanes` stays as the cell states it, so an automatic arm keeps
+    resolving on the coordinator. `read_lanes_resolved` is the count the
+    reviewed layout yields, and it sizes the allowance and the evidence.
+    """
     return {
         "read_cache_bytes": job["coordinator_cache_bytes"],
         "value_cache_size": job["value_cache_size"],
         "read_lanes": job["read_lanes"],
+        "read_lanes_resolved": resolved_read_lanes(
+            job["read_lanes"], PERF_COORDINATOR_VCPUS, job.get("owner_count", PERF_OWNER_COUNT)),
+        # Engine default; the prepared document pins it only if a cell sets it.
+        "max_inline_reads_per_lane": DEFAULT_MAX_INLINE_READS_PER_LANE,
         "pin_read_lanes": job["live_pin_read_lanes"],
         "queue_geometry": {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"],
                            "poll_queues": job["live_poll_queues"]},
@@ -610,8 +910,126 @@ def perf_planned_knobs(job):
     }
 
 
+# Lower-bound (floor) cells of the five-owner launch matrix. Each floor owns its
+# own cell, runs with no benchmark cell active (the controller stops the owners
+# before it and the next KV cell starts them again), and is bounded by one
+# reviewed timeout. They are lower bounds, not capacity: the network figures are
+# perftest polled round trips (the event-mode ib_write_lat arm failed before and
+# is not used), and nvmeof namespace rows are fio QD1 randread at the coordinator
+# over owner 0's kernel namespace, while owner-0 SSD rows are the same fio on the
+# owner's local SSD. `net_floor` 64 B / 8192 B mirror the two sizes the suite
+# quotes; owner 1 is the spread peer. The native twin has no owners, so it keeps
+# only the local-SSD floor.
+FLOOR_NET_ITERATIONS = 20000
+FLOOR_SIZES = [64, 8192]
+FLOOR_CELLS_V1 = [
+    *[{'suffix': 'floor-' + tool.replace('ib_', '') + '-o' + str(peer),
+       'net': {'tool': tool, 'mode': 'polled', 'interface': 'rdma0', 'provider': None,
+               'endpoint': None, 'sizes': list(FLOOR_SIZES),
+               'iterations': FLOOR_NET_ITERATIONS, 'warmup': 0, 'peer_index': peer}}
+      for peer in (0, 1) for tool in ('ib_send_lat', 'ib_read_lat')],
+    {'suffix': 'floor-tcp-o0',
+     'net': {'tool': 'tcp_rtt', 'mode': 'polled', 'interface': 'tcp', 'provider': None,
+             'endpoint': None, 'sizes': list(FLOOR_SIZES),
+             'iterations': FLOOR_NET_ITERATIONS, 'warmup': 0, 'peer_index': 0}},
+    *[{'suffix': 'floor-fio-ssd-' + str(size),
+       'ssd': {'block_bytes': size, 'region_bytes': 64 * 1024**2, 'state': 'aged',
+               'age_seconds': 0, 'runtime_seconds': 10, 'host': 'owner0'}}
+      for size in (4096, 8192)],
+]
+FLOOR_TWIN_CELLS_V1 = [
+    {'suffix': 'floor-fio-ssd-' + str(size),
+     'ssd': {'block_bytes': size, 'region_bytes': 64 * 1024**2, 'state': 'aged',
+             'age_seconds': 0, 'runtime_seconds': 10, 'host': 'client'}}
+    for size in (4096, 8192)]
+
+
+def floor_cells(entries, *, prefix, backend, owner_count=None):
+    """One reviewed floor cell per entry: no workload phase, bounded runtime."""
+    cells = []
+    for entry in entries:
+        kind = ('net_floor' if 'net' in entry else 'fio_floor' if 'fio' in entry
+                else 'ssd_floor')
+        cell = {'case_id': prefix + entry['suffix'], 'case_kind': kind,
+                'backend': backend, 'profile': 'floor', 'cohort': 'floors',
+                'value_size': entry.get('net', {}).get('sizes', [4096])[0]
+                if 'net' in entry else entry.get('fio', entry.get('ssd'))['block_bytes'],
+                'repeat': 0, 'keys': 4096,
+                'concurrency': 1, 'read_lanes': 0, 'measurement_operations': 0,
+                'warmup_operations': 0, 'offered_ops_per_second': None,
+                'distribution': 'uniform', 'coordinator_cache_bytes': 0,
+                'drop_os_caches': False, 'durability_tier': 'native',
+                'native_durability': 'page_cache', 'nvmeof_route': 'live',
+                'execution': {'queue_capacity': 128},
+                'mix': dict(read=100, put=0, delete=0, missing_read=0,
+                            get_many=0, put_batch=0)}
+        if owner_count is not None:
+            cell['owner_count'] = owner_count
+        if backend not in NVME_BACKENDS:
+            # A native floor has no NVMe-oF path; admitting a route would be
+            # rejected by the controller's real route validator.
+            cell.pop('nvmeof_route', None)
+        cell.update({key: entry[key] for key in ('net', 'fio', 'ssd') if key in entry})
+        cells.append(cell)
+    return cells
+
+
 def make_matrix(spec, *, _allow_live_nvme=False):
+    """Build the reviewed matrix and refuse live cells the engine cannot admit.
+
+    A non-default contract mode is a spec-level arm: every Tidehunter job of
+    the matrix carries it. The native defaults are never written into a job,
+    because the focused, M3, perf, q0 and native-twin matrices are exact
+    reviewed case sets (`_focused_exact` compares their full key set) and the
+    accessors already resolve an absent key to native.
+    """
+    if spec.get("visibility", DEFAULT_VISIBILITY) not in VISIBILITY_MODES:
+        raise ValueError("invalid spec visibility")
+    if spec.get("recovery", DEFAULT_RECOVERY) not in RECOVERY_CONTRACTS:
+        raise ValueError("invalid spec recovery")
+    visibility = spec.get("visibility", DEFAULT_VISIBILITY)
+    recovery = spec.get("recovery", DEFAULT_RECOVERY)
+    reviewed = (spec.get("mode") == NATIVE_TWIN_MODE or spec.get("mode") == "focused"
+                or bool(spec.get("perf_variant")))
+    if reviewed and (visibility != DEFAULT_VISIBILITY or recovery != DEFAULT_RECOVERY):
+        raise ValueError("reviewed focused, M3, perf, q0 and native-twin matrices have no contract-mode arm")
+    jobs = _make_matrix_dispatch(spec, _allow_live_nvme=_allow_live_nvme)
+    suffix = ""
+    if visibility != DEFAULT_VISIBILITY:
+        suffix += "-vis-" + visibility
+    if recovery != DEFAULT_RECOVERY:
+        suffix += "-rec-" + recovery
+    for job in jobs:
+        if job.get("backend") in TRANSPORTS:
+            if visibility != DEFAULT_VISIBILITY:
+                job.setdefault("visibility", visibility)
+            if recovery != DEFAULT_RECOVERY:
+                job.setdefault("recovery", recovery)
+            visibility_mode(job)
+            recovery_contract(job)
+            # One explicit arm must not share a case id (bucket, ledger or
+            # archive key) with its native twin. The combined suffix is also
+            # idempotent across the nested standard-with-live-nvmeof builder.
+            if suffix and not job["case_id"].endswith(suffix):
+                job["case_id"] += suffix
+            if len(job["case_id"]) > 160:
+                raise ValueError("contract-mode case id exceeds 160 characters")
+    return admit_live_inflight(jobs)
+
+
+def _make_matrix_dispatch(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
+    if spec.get("selection") in (*CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION,
+                                 *PAPER_SELECTIONS):
+        # The campaign-B cells are focused matrix selections that run on the
+        # seal's standard-qualified package: the five-owner and native-twin
+        # patterns composed, never a focused-profile package.
+        return make_focused_matrix(spec.get("selection"))
+    if spec.get("mode") == NATIVE_TWIN_MODE:
+        jobs = native_twin_matrix(
+            {key: value for key, value in spec.items() if key not in ("suite", "reservation_hours")})
+        # The twin has no owners, so it keeps only the local-SSD floor.
+        return jobs + floor_cells(FLOOR_TWIN_CELLS_V1, prefix="5n-", backend="native")
     if spec.get("perf_variant"):
         return perf_matrix(spec)
     if spec.get("mode") == "focused":
@@ -626,6 +1044,11 @@ def make_matrix(spec, *, _allow_live_nvme=False):
         if job["backend"] in TRANSPORTS:
             job["durability_tier"] = job.get("durability_tier", spec_tier)
             durability_tier(job)
+    if spec.get("mode") == "standard-with-live-nvmeof" and spec.get("cell_series") is not None:
+        # The reviewed five-owner launch appends its standalone floor cells here,
+        # in the one builder the planner and the controller both call.
+        jobs.extend(floor_cells(FLOOR_CELLS_V1, prefix="5o-",
+                                backend="tidehunter_nvme_rdma", owner_count=5))
     return jobs
 
 
@@ -635,18 +1058,27 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
                 "keys", "max_cases", "offered_rates", "offered_seconds",
                 "case_deadline_seconds", "hard_deadline_seconds", "export_reserve_seconds"}
     optional = {"diagnostics", "mode", "valkey_reproduction_profiles", "native_durability_cohort",
-                "shapes", "arms", "durability_tier", "tiers", "cohorts", "cache",
-                "cache_on_tiers", "client_shards", "oracle_presence", "legacy_case_ids"}
+                "shapes", "arms", "durability_tier", "visibility", "recovery", "tiers",
+                "cohorts", "cache", "cache_on_tiers", "client_shards", "oracle_presence",
+                "legacy_case_ids", "headline_repeats", "queue_cells", "cell_series",
+                "owner_wal_geometry", "drop_synchronous_reads", "capture_block_sizes",
+                "host_setup", "continue_on_case_failure", "max_failed_cases",
+                "case_telemetry"}
     if not required <= set(spec) or set(spec) - required - optional:
         raise ValueError("cloud matrix requires its explicit schema")
     if spec["schema_version"] != 1 or isinstance(spec["seed"], bool) or not isinstance(spec["seed"], int):
         raise ValueError("invalid cloud schema/seed")
+    # The larger-than-memory windows (W2 and its native twin) reserve a full
+    # hour per case; every other spec keeps the historical ten-minute cap.
+    case_deadline_upper = 3600 if spec.get("selection") in ("campaign_b_w2", "campaign_b_twin") else 600
     for name, lower, upper in (("repeats", 1, 10), ("keys", 1024, 65536), ("max_cases", 1, 2000),
-                              ("offered_seconds", 2, 60), ("case_deadline_seconds", 60, 600),
+                              ("offered_seconds", 2, 60), ("case_deadline_seconds", 60, case_deadline_upper),
                               ("hard_deadline_seconds", 3600, 21600), ("export_reserve_seconds", 300, 1800)):
         value = spec[name]
         if isinstance(value, bool) or not isinstance(value, int) or not lower <= value <= upper:
             raise ValueError(f"invalid {name}")
+    if "capture_block_sizes" in spec and type(spec["capture_block_sizes"]) is not bool:
+        raise ValueError("capture_block_sizes must be a boolean")
     if spec["export_reserve_seconds"] >= spec["hard_deadline_seconds"] // 3:
         raise ValueError("export reserve consumes the campaign")
     sizes, backends, rates = spec["value_sizes"], spec["backends"], spec["offered_rates"]
@@ -657,6 +1089,10 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
         raise ValueError("native_durability_cohort must be a boolean")
     if spec.get("durability_tier", DEFAULT_DURABILITY_TIER) not in DURABILITY_TIERS:
         raise ValueError("invalid spec durability_tier")
+    if spec.get("visibility", DEFAULT_VISIBILITY) not in VISIBILITY_MODES:
+        raise ValueError("invalid spec visibility")
+    if spec.get("recovery", DEFAULT_RECOVERY) not in RECOVERY_CONTRACTS:
+        raise ValueError("invalid spec recovery")
     if spec.get("native_durability_cohort") and spec.get("mode") != "standard-with-live-nvmeof":
         raise ValueError("native durability cohort requires the live NVMe-oF campaign")
     profiles = spec.get("valkey_reproduction_profiles", [])
@@ -838,12 +1274,345 @@ def _make_matrix(spec, *, _allow_live_nvme=False):
         if absent:
             raise ValueError("cohorts select no cells: " + ", ".join(sorted(absent)))
         jobs = [job for job in jobs if job["cohort"] in cohorts]
+    # W1 parity: the distributed owner WAL uses the native geometry unless the
+    # reviewed spec names another prepared geometry. The controller validates the
+    # prepared fragment and file bytes against this name.
+    if spec.get("owner_wal_geometry") is not None:
+        geometry = spec["owner_wal_geometry"]
+        if geometry not in ("native_default", "research", "sui_harness", "paper"):
+            raise ValueError("owner_wal_geometry must name a prepared geometry")
+        for job in jobs:
+            if job["backend"] in TRANSPORTS:
+                job["owner_wal_geometry"] = geometry
     jobs = _expand_cells(jobs, tiers, cache_spec, cache_tiers, shards, presence)
-    if len(jobs) > spec["max_cases"]:
-        raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
     if presence == "legacy" and not any(job["mix"]["delete"] for job in jobs):
         raise ValueError("oracle_presence=legacy requires a delete in the mix")
-    return _assign_case_ids(jobs, legacy, tiers)
+    jobs = _assign_case_ids(jobs, legacy, tiers)
+    if spec.get("headline_repeats") is not None:
+        jobs.extend(_headline_repeats(jobs, spec["headline_repeats"]))
+    if spec.get("queue_cells") is not None:
+        jobs.extend(_queue_cells(jobs, spec["queue_cells"]))
+    if spec.get("cell_series") is not None:
+        jobs.extend(_cell_series(list(jobs), spec["cell_series"]))
+    if spec.get("drop_synchronous_reads"):
+        if spec["drop_synchronous_reads"] is not True:
+            raise ValueError("drop_synchronous_reads must be true when present")
+        # Reads never touch the durability path, so a pure-read cell is the same
+        # work at both tiers. One native-tier copy stays and its rows are labelled
+        # read-path-tier-independent; the synchronous copy is dropped. Cells keep
+        # their assigned ids, so surviving rows stay comparable.
+        jobs = [job for job in jobs
+                if (job.get("durability_tier") != "synchronous" or not _pure_read(job)
+                    or job.get("keep_synchronous_tier") is True)]
+        for job in jobs:
+            if _pure_read(job):
+                job["read_tier_independent"] = True
+    if len(jobs) > spec["max_cases"]:
+        raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
+    return jobs
+
+
+HEADLINE_REPEAT_KEYS = frozenset(("profiles", "value_size", "concurrency", "repeats"))
+
+
+def _headline_repeats(jobs, selector):
+    """Append extra repeats of named r0 cells without touching the r0 cells.
+
+    Every clone keeps the reviewed workload and the r0 legacy case number; only
+    the repeat index and the repeat field of the case id change.
+    """
+    if not isinstance(selector, dict) or set(selector) != HEADLINE_REPEAT_KEYS:
+        raise ValueError("headline_repeats requires its exact schema")
+    profiles = selector["profiles"]
+    size, concurrency, repeats = selector["value_size"], selector["concurrency"], selector["repeats"]
+    if (not isinstance(profiles, list) or not profiles or len(set(profiles)) != len(profiles)
+            or any(not isinstance(name, str) for name in profiles)
+            or type(size) is not int or type(concurrency) is not int
+            or not isinstance(repeats, list) or not repeats or len(set(repeats)) != len(repeats)
+            or any(type(index) is not int or not 1 <= index <= 9 for index in repeats)):
+        raise ValueError("headline_repeats requires named profiles, a size, a concurrency and repeat indices")
+    selected = [job for job in jobs if job["profile"] in profiles
+                and job["value_size"] == size and job["concurrency"] == concurrency]
+    if ({job["profile"] for job in selected} != set(profiles)
+            or any(job["repeat"] != 0 for job in selected)
+            or len({(job["profile"], job.get("durability_tier"), job["cohort"]) for job in selected})
+            != len(selected)):
+        raise ValueError("headline_repeats must name distinct r0 cells")
+    clones = []
+    for index in repeats:
+        for job in selected:
+            fields = job["case_id"].split("-")
+            positions = [position for position, field in enumerate(fields)
+                         if field == f"r{job['repeat']}"]
+            if len(positions) != 1:
+                raise ValueError("headline r0 cell carries no unique repeat index")
+            fields[positions[0]] = f"r{index}"
+            clones.append({**copy.deepcopy(job), "repeat": index,
+                           "case_id": "-".join(fields)})
+    return clones
+
+
+QUEUE_CELL_KEYS = frozenset(("profiles", "value_size", "concurrency", "tier", "io_queues"))
+
+
+def _queue_cells(jobs, selector):
+    """Append queue-width probes cloned from their r0 cells.
+
+    Each clone keeps every field of the matching r0 cell and changes only the
+    live NVMe-oF queue count and the case id suffix. The native twin has no
+    NVMe-oF queues, so it never mirrors these cells.
+    """
+    if not isinstance(selector, dict) or set(selector) != QUEUE_CELL_KEYS:
+        raise ValueError("queue_cells requires its exact schema")
+    profiles = selector["profiles"]
+    size, concurrency = selector["value_size"], selector["concurrency"]
+    tier, queues = selector["tier"], selector["io_queues"]
+    if (not isinstance(profiles, list) or not profiles or len(set(profiles)) != len(profiles)
+            or any(not isinstance(name, str) for name in profiles)
+            or type(size) is not int or type(concurrency) is not int
+            or tier not in DURABILITY_TIERS
+            or not isinstance(queues, list) or not queues or len(set(queues)) != len(queues)
+            or any(type(count) is not int or not 1 <= count <= 16 for count in queues)):
+        raise ValueError("queue_cells requires named profiles, a size, a concurrency, a tier and queue counts")
+    selected = [job for job in jobs if job["profile"] in profiles
+                and job["value_size"] == size and job["concurrency"] == concurrency
+                and job["repeat"] == 0 and job.get("durability_tier") == tier]
+    if ({job["profile"] for job in selected} != set(profiles)
+            or any(job["repeat"] != 0 for job in selected)
+            or any(job.get("live_io_queues") is not None for job in selected)
+            or len({(job["profile"], job["cohort"]) for job in selected}) != len(selected)):
+        raise ValueError("queue_cells must name distinct r0 cells at the selected tier")
+    by_profile = {job["profile"]: job for job in selected}
+    clones = []
+    for profile in profiles:
+        source = by_profile[profile]
+        for count in queues:
+            clones.append({**copy.deepcopy(source), "live_io_queues": count,
+                           "case_id": source["case_id"] + f"-q{count}"})
+    return clones
+
+
+CELL_SERIES_KEYS = frozenset(("profiles", "cohort", "value_size", "repeat", "suffix", "overrides"))
+
+
+READ_OPERATIONS = ("read", "get_many", "missing_read")
+MUTATION_OPERATIONS = ("put", "delete", "put_batch")
+
+
+def _pure_read(job):
+    """A cell whose workload never mutates: its result cannot depend on the tier.
+
+    Every read kind counts, not only scalar reads: `read-many32` is a get_many-only
+    batch cell, and a mutation-free batch read never reaches the durability path
+    either.
+    """
+    mix = job.get("mix") or {}
+    return (any(mix.get(kind, 0) for kind in READ_OPERATIONS)
+            and not any(mix.get(kind, 0) for kind in MUTATION_OPERATIONS))
+
+
+def drop_synchronous_reads_spec():
+    """The spec key value of a matrix that keeps one tier-independent read copy."""
+    return True
+# Optional durability-tier filter: a series that must run on one tier only names it.
+CELL_SERIES_OPTIONAL_KEYS = frozenset(("tiers",))
+
+
+def _cell_series(jobs, series):
+    """Append reviewed one-variable probes cloned from named r0 cells.
+
+    Each clone keeps every field of its source cell and changes only the fields in
+    `overrides`. Clones are appended after case-id assignment, so no existing
+    cell moves and its id, derived namespace and bytes stay identical. The
+    `series_suffix` field names the probe for the case id and for the native
+    twin, which re-derives the id from the source cell.
+    """
+    if not isinstance(series, list) or not series:
+        raise ValueError("cell_series requires a reviewed list")
+    appended = []
+    for entry in series:
+        if (not isinstance(entry, dict) or not CELL_SERIES_KEYS <= set(entry)
+                or set(entry) - CELL_SERIES_KEYS - CELL_SERIES_OPTIONAL_KEYS):
+            raise ValueError("cell_series entries require profiles, cohort, value_size, repeat, suffix and overrides")
+        tiers = entry.get("tiers")
+        if tiers is not None and (not isinstance(tiers, list) or not tiers
+                                  or len(set(tiers)) != len(tiers)
+                                  or set(tiers) - set(DURABILITY_TIERS)):
+            raise ValueError("cell_series tiers must name reviewed durability tiers")
+        profiles, cohort = entry["profiles"], entry["cohort"]
+        size, repeat = entry["value_size"], entry["repeat"]
+        suffix, overrides = entry["suffix"], entry["overrides"]
+        if (not isinstance(profiles, list) or not profiles or len(set(profiles)) != len(profiles)
+                or any(not isinstance(name, str) for name in profiles)
+                or not isinstance(cohort, str) or cohort not in MATRIX_COHORTS
+                or type(size) is not int or type(repeat) is not int or repeat < 0
+                or not isinstance(suffix, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]*", suffix) is None
+                or not isinstance(overrides, dict) or not overrides
+                or set(overrides) & {"case_id", "profile", "cohort", "value_size", "repeat", "series_suffix"}):
+            raise ValueError("invalid cell_series entry")
+        selected = [job for job in jobs if job["profile"] in profiles and job["cohort"] == cohort
+                    and job["value_size"] == size and job["repeat"] == repeat
+                    and (tiers is None or job.get("durability_tier") in tiers)
+                    and job.get("live_io_queues") is None
+                    and job.get("live_poll_queues") is None
+                    and job.get("cpu_dma_latency") is None
+                    and "series_suffix" not in job and "diagnostics" not in job]
+        if {job["profile"] for job in selected} != set(profiles):
+            raise ValueError("cell_series names a cell the matrix does not contain")
+        present = {job.get("durability_tier") for job in selected}
+        missing = (set(tiers) - present) if tiers is not None else set()
+        if missing:
+            # A pure-read source keeps only its tier-independent native copy, so
+            # an explicit two-tier series synthesizes the missing tier from the
+            # same source cell; only the tier field and its case-id label change.
+            if len(missing) != 1 or not present:
+                raise ValueError("cell_series can synthesize one missing tier")
+            tier = next(iter(missing))
+            base = [job for job in selected if job.get("durability_tier") in present]
+            for job in base:
+                fields = job["case_id"].split("-")
+                positions = [index for index, field in enumerate(fields)
+                             if field == job.get("durability_tier")]
+                if len(positions) != 1:
+                    raise ValueError("cell_series source case id carries no unique tier")
+                fields[positions[0]] = tier
+                selected.append({**copy.deepcopy(job), "durability_tier": tier,
+                                 "case_id": "-".join(fields)})
+        pairs = {(job["profile"], job.get("durability_tier")) for job in selected}
+        if len(pairs) != len(selected):
+            raise ValueError("cell_series names a repeated cell")
+        present = {tier for _, tier in pairs}
+        if any({tier for profile, tier in pairs if profile == name} != present for name in profiles):
+            raise ValueError("cell_series sources differ in their durability tiers")
+        for job in selected:
+            clone = {**copy.deepcopy(job), **copy.deepcopy(overrides),
+                     "series_suffix": suffix,
+                     "case_id": job["case_id"] + "-" + suffix}
+            # A one-variable probe must measure the engine, never the per-flight
+            # read profile: that profile costs about 56 us on each of its first
+            # 4096 traced calls and would distort the probe's own p99. The knob
+            # stays a job field so the native twin still mirrors the probe.
+            clone.setdefault("read_profile", "off")
+            if tiers is not None and "synchronous" in tiers:
+                # A pure-read cell keeps only its native copy by default; a series
+                # that names both tiers asks for the synchronous copy explicitly.
+                clone["keep_synchronous_tier"] = True
+            appended.append(clone)
+    return appended
+
+
+# Native single-host twin of the five-owner two-tier matrix. Every reviewed
+# distributed cell becomes one native cell on one host with the same workload
+# fields. The durability mapping keeps the comparison fair: the distributed
+# `native` tier acknowledges before its sync, so its native twin uses
+# `page_cache`; the distributed `synchronous` tier persists once per covering
+# group, so its twin uses `value_wal_group_barrier` (one covering persist shared
+# by concurrent callers), never the per-call `value_wal_barrier`.
+NATIVE_TWIN_MODE = "native-twin"
+NATIVE_TWIN_TOPOLOGY = "one-host-in-process-client"
+NATIVE_TWIN_CELLS = 96
+NATIVE_TWIN_MACHINE = "z4m-highmem-16"
+NATIVE_TWIN_CASE_PREFIX = "5n-"
+NATIVE_TWIN_DURABILITY = {"synchronous": "value_wal_group_barrier", "native": "page_cache"}
+NATIVE_TWIN_CASE_LABELS = {"value_wal_group_barrier": "group_barrier", "page_cache": "page_cache"}
+NATIVE_TWIN_WAL_GEOMETRY = "native_default"
+NATIVE_TWIN_SPEC_KEYS = frozenset((
+    "schema_version", "mode", "seed", "repeats", "value_sizes", "backends", "keys",
+    "max_cases", "offered_rates", "offered_seconds", "case_deadline_seconds",
+    "hard_deadline_seconds", "export_reserve_seconds", "owner_hosts", "machine_type",
+    "topology", "capture_block_sizes", "native_twin"))
+NATIVE_TWIN_BLOCK_KEYS = frozenset((
+    "source_spec", "source_matrix_sha256", "matrix_sha256", "case_prefix",
+    "durability", "case_labels", "native_wal_geometry"))
+
+
+def matrix_digest(jobs):
+    return hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def native_twin_jobs(source_jobs, twin):
+    """Map each reviewed distributed cell to its native cell, workload unchanged."""
+    durability, labels = twin["durability"], twin["case_labels"]
+    source_prefix = twin["source_spec"]["legacy_case_ids"]["prefix"]
+    pattern = re.compile(re.escape(source_prefix) + r"(\d{4})-[A-Za-z0-9_-]+$")
+    jobs = []
+    for job in source_jobs:
+        if (job.get("live_io_queues") is not None
+                or job.get("live_poll_queues")
+                or job.get("cpu_dma_latency")
+                or ("diagnostics" in job
+                    and not job["diagnostics"].get("write_profile_limit"))
+                or job.get("read_profile") not in (None, "off")
+                or job.get("case_kind") in FLOOR_CASE_KINDS):
+            # Initiator probes (queue width, polled queues), the PM QoS arm and the
+            # read-profile cells need the distributed fleet; the one-host native
+            # twin has no initiator, no owner, and no remote profile, so it never
+            # mirrors them.
+            continue
+        if job["backend"] not in NVME_BACKENDS:
+            raise ValueError("native twin derives from live NVMe-oF cells only")
+        tier = job.get("durability_tier")
+        if tier not in durability:
+            raise ValueError("distributed cell carries no reviewed durability tier")
+        match = pattern.fullmatch(str(job.get("case_id")))
+        if match is None:
+            raise ValueError("distributed cell does not carry its legacy case number")
+        native = {**job, "backend": "native",
+                  "native_durability": durability[tier],
+                  "native_wal_geometry": twin["native_wal_geometry"]}
+        if job.get("offered_ops_per_second") is None:
+            # The twin is one in-process client: a closed-loop cell keeps its
+            # calls in flight on the caller instead of one worker hop per call
+            # (~concurrency in flight, not 0.3-0.9). Open-loop cells pace by
+            # arrival time and keep the source settings.
+            native["caller_dispatch"] = True
+            native["client_shards"] = job["concurrency"]
+        for name in ("durability_tier", "nvmeof_route", "owner_read_resident_first",
+                     "owner_wal_geometry", "live_max_inflight_requests"):
+            native.pop(name, None)
+        suffix = native.get("series_suffix")
+        native["case_id"] = "-".join((
+            twin["case_prefix"] + match.group(1), "native", str(native["value_size"]),
+            native["profile"], native["cohort"], labels[durability[tier]],
+            "r" + str(native["repeat"]))) + (f"-{suffix}" if suffix else "")
+        jobs.append(native)
+    return jobs
+
+
+def native_twin_matrix(spec):
+    """Build the native twin from the embedded reviewed distributed matrix.
+
+    The spec carries the distributed source so the generator never keeps a
+    second copy of the reviewed matrix. Both digests bind the derivation: the
+    source digest names the five-owner cells, and the matrix digest names the
+    native cells in this exact order.
+    """
+    if not isinstance(spec, dict) or set(spec) != NATIVE_TWIN_SPEC_KEYS:
+        raise ValueError("native twin spec requires its exact schema")
+    twin = spec["native_twin"]
+    if not isinstance(twin, dict) or set(twin) != NATIVE_TWIN_BLOCK_KEYS:
+        raise ValueError("native twin block requires its exact schema")
+    if (spec["schema_version"] != 1 or spec["mode"] != NATIVE_TWIN_MODE
+            or spec["backends"] != ["native"] or spec["owner_hosts"] != 0
+            or spec["machine_type"] != NATIVE_TWIN_MACHINE
+            or spec["topology"] != NATIVE_TWIN_TOPOLOGY
+            or spec["max_cases"] != NATIVE_TWIN_CELLS):
+        raise ValueError("native twin requires its reviewed one-host layout")
+    if (twin["case_prefix"] != NATIVE_TWIN_CASE_PREFIX
+            or twin["durability"] != NATIVE_TWIN_DURABILITY
+            or twin["case_labels"] != NATIVE_TWIN_CASE_LABELS
+            or twin["native_wal_geometry"] != NATIVE_TWIN_WAL_GEOMETRY):
+        raise ValueError("native twin mapping differs from the reviewed mapping")
+    source_spec = dict(twin["source_spec"])
+    if "suite" in source_spec or "native_twin" in source_spec:
+        raise ValueError("native twin source must be the plain distributed matrix")
+    source = make_matrix(source_spec)
+    if matrix_digest(source) != twin["source_matrix_sha256"]:
+        raise ValueError("native twin source differs from the reviewed distributed matrix")
+    jobs = native_twin_jobs(source, twin)
+    if len(jobs) != NATIVE_TWIN_CELLS or matrix_digest(jobs) != twin["matrix_sha256"]:
+        raise ValueError("native twin differs from the reviewed matrix")
+    return jobs
 
 
 def _contract_core_matrix(spec, sources):
@@ -881,8 +1650,9 @@ def _contract_core_matrix(spec, sources):
                 if backend in TRANSPORTS:
                     job["durability_tier"] = arm
                     job["history_persistence"] = "wal_replay"
-                    # Standard one-caller point-mixed uses RemoteDatabaseConfig's default.
-                    job["read_lanes"] = 2
+                    # No cell here names read lanes, so the engine resolves the
+                    # automatic count instead of a pinned 2.
+                    job.pop("read_lanes", None)
                 elif backend == "native":
                     job["native_durability"] = arm
                 elif arm != "synced":
@@ -890,15 +1660,20 @@ def _contract_core_matrix(spec, sources):
                 if backend == "tidehunter_nvme_rdma":
                     job.update(live_settings)
                 route = "-live-nvmeof" if job.get("nvmeof_route") == "live" else ""
+                lanes = job.get("read_lanes")
+                lane_field = ("" if backend not in TRANSPORTS else
+                              "-lanesauto" if lanes is None else f"-lanes{lanes}")
                 job["case_id"] = (f"{len(jobs):04d}-{backend}-{job['value_size']}-{job['profile']}-"
-                                  f"{job['cohort']}-r{job['repeat']}-{arm}{route}")
+                                  f"{job['cohort']}-r{job['repeat']}-{arm}{route}{lane_field}")
                 jobs.append(job)
     if len(jobs) > spec["max_cases"]:
         raise ValueError(f"matrix contains {len(jobs)} cases, exceeding explicit max_cases")
     return jobs
 
 
-FOCUSED_SELECTIONS = ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS)
+FOCUSED_SELECTIONS = ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
+                      "campaign_b_w1", "campaign_b_w2", "campaign_b_w4_k",
+                      "campaign_b_w4_k_rehearsal")
 FOCUSED_COUNTS = {"nvmeof_path_compact": 123, "nvmeof_path_core": 53, "nvmeof_path_fix": 29,
                   "nvmeof_first_put": 12, "nvmeof_contracts": 30, "nvmeof_contracts_crossing": 31,
                   "nvmeof_contracts_crossing2": 32, "nvmeof_parallel_writes": 44, "nvmeof_single_caller": 20, "valkey_rdma_reads": 22,
@@ -912,6 +1687,15 @@ FOCUSED_COUNTS["nvmeof_p9_write_engine"] = 18
 FOCUSED_COUNTS["nvmeof_p13_write_engine"] = 50
 FOCUSED_COUNTS[REDRAIN_AB_SELECTION] = 20
 FOCUSED_COUNTS[Q0_SELECTION] = 60
+FOCUSED_COUNTS["campaign_b_w1"] = 37
+FOCUSED_COUNTS["campaign_b_w2"] = 6
+FOCUSED_COUNTS["campaign_b_twin"] = 4
+FOCUSED_COUNTS["campaign_b_w3"] = 103
+FOCUSED_COUNTS["campaign_b_w3_rehearsal"] = 33
+FOCUSED_COUNTS["campaign_b_w4_k"] = 26
+FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"] = 21
+FOCUSED_COUNTS["campaign_b_w4_k_twin"] = 12
+FOCUSED_COUNTS["campaign_b_w4_k_twin_k3"] = 6
 FOCUSED_COUNTS["nvmeof_f7_highmem32"] = 8
 FOCUSED_COUNTS["nvmeof_f9_tools"] = 34
 NVMEOF_PATH_NATIVE_SETTING_KEYS = ("native_shards", "native_wal_geometry")
@@ -922,7 +1706,7 @@ NVMEOF_PATH_LIVE_SETTING_KEYS = (*NVMEOF_PATH_REMOTE_SETTING_KEYS, "nvmeof_route
                                 "live_lease_ahead", "live_polled_writes")
 NVMEOF_PATH_OPTIONAL_LIVE_SETTING_KEYS = ("live_leased_write_window", "live_max_inflight_requests",
                                         "coordinator_read_memory_allowance_bytes", "live_leased_sync",
-                                        "live_pin_read_lanes", "live_leased_write_lanes",
+                                        "live_pin_read_lanes",
                                         "live_leased_flush_min_frame_bytes")
 NVMEOF_PATH_SETTING_KEYS = {
     "native": NVMEOF_PATH_NATIVE_SETTING_KEYS,
@@ -957,6 +1741,9 @@ _FOCUSED_GROUP_COUNTS = {
     "nvmeof_reads_geometry_rest2": {"G24C": 6, "G24W": 8, "G24N": 4},
     "valkey_rdma_reads": {"G25R": 12, "G25M": 2, "G25A": 8},
     "nvmeof_f9_tools": {"G33F": 8, "G33A": 26},
+    "campaign_b_w1": {"CB1": 30},
+    "campaign_b_w2": {"CB2": 6},
+    "campaign_b_twin": {"CBT": 4},
 }
 
 
@@ -964,6 +1751,17 @@ def selection_owner_hosts(selection):
     """Return the reviewed layout's owner host count."""
     if selection in M3_SELECTIONS:
         return dict(zip(M3_SELECTIONS, (1, 2, 5, 5, 2, 2, 2, 2)))[selection]
+    if selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_w3",
+                     "campaign_b_w3_rehearsal", "campaign_b_w4_k",
+                     "campaign_b_w4_k_rehearsal"):
+        return 5
+    if selection == "campaign_b_w4_paper_native":
+        return 0
+    if selection in ("campaign_b_w4_paper_dist", "campaign_b_w4_paper_rehearsal"):
+        return 5
+    if selection in ("campaign_b_twin", "campaign_b_w4_k_twin",
+                     "campaign_b_w4_k_twin_k3", CAMPAIGN_B_REHEARSAL_SELECTION):
+        return 0
     return 1
 
 
@@ -1360,9 +2158,7 @@ def _nvmeof_reads_geometry(path):
         for cache, distribution in ((8 * 1024**2, "uniform"),
                                     (8 * 1024**2, {"zipf": {"exponent": 0.99}}),
                                     (128 * 1024**2 if size == 1024 else 6 * 1024**3, "uniform")):
-            read("G24C", size, coordinator_cache_bytes=cache, distribution=distribution,
-                 **({"coordinator_read_memory_allowance_bytes": 512 * 1024**2 + cache}
-                    if cache >= size * 65536 else {}))
+            read("G24C", size, coordinator_cache_bytes=cache, distribution=distribution)
     for concurrency in (16, 64):
         source = _clone_source(sources, "G21W", "tidehunter_nvme_rdma", 65536, 16,
                                durability_tier="synchronous", diagnostics=None)
@@ -1826,6 +2622,29 @@ def admit_redrain_arm(job, backend_info):
             raise ValueError("executed leased_submit_redrain differs from the reviewed arm")
 
 
+def admit_publication_arm(job, executed_remote):
+    """Verify the executed remote document, not just the plan, selected the arm."""
+    if job.get("selection") not in CAMPAIGN_B_SELECTIONS:
+        return
+    mismatch = ValueError("executed remote config does not match the planned publication arm")
+    overrides = job.get("remote_config_overrides") or {}
+    if not isinstance(overrides, dict):
+        raise mismatch
+    if overrides:
+        if not isinstance(executed_remote, dict):
+            raise mismatch
+        for key, value in overrides.items():
+            actual = executed_remote.get(key)
+            if type(actual) is not type(value) or actual != value:
+                raise mismatch
+    elif isinstance(executed_remote, dict):
+        # Arm D keeps the single-writer publication: the executed document must
+        # not turn it on. A native case carries no remote document at all.
+        parallel = executed_remote.get("parallel_publication")
+        if parallel is not None and (type(parallel) is not bool or parallel):
+            raise mismatch
+
+
 
 @functools.cache
 def _m3_cases():
@@ -2064,7 +2883,440 @@ def q0_matrix(spec):
     return jobs
 
 
+CAMPAIGN_B_NATIVE_POP = ("arm", "durability_tier", "nvmeof_route", "nvmeof_target", "target_io",
+                         "owner_count", "owner_topology", "owner_polling", "owner_wal_geometry",
+                         "owner_wal_prewrite", "owner_read_resident_first", "live_max_inflight_requests",
+                         "remote_config_overrides", "measurement_sizing", "thread_cpu_sampling",
+                         "device_counters", "history_persistence", "read_lanes",
+                         "live_write_mode", "live_export_mode", "live_inline_reads",
+                         "live_io_queues", "live_io_queue_size", "live_poll_queues",
+                         "live_lease_ahead", "live_polled_writes")
+
+
+def _campaign_b_source():
+    """The first planned redrain job: the reviewed six-host TideHunter cell."""
+    source = copy.deepcopy(make_focused_matrix(REDRAIN_AB_SELECTION)[0])
+    source["owner_count"] = 5
+    # Write-engine planning metadata is not a campaign-B bound.
+    source.pop("measurement_sizing", None)
+    # Guests resolve owner topology only for M3 selections (case_owner_job);
+    # campaign B is not one, so a "separate" topology would prepare owners on
+    # 9400 + index while every guest check expects the default 9400 endpoint.
+    # Five owners on the first five nodes is the default one-owner-per-host path.
+    source.pop("owner_topology", None)
+    return source
+
+
+# A duration-bound cell fails terminal admission when it reaches its operation
+# ceiling before its wall-clock bound (analyze.py). The redrain source carries a
+# 524,288-call ceiling, which a 20 s cell exceeds at 26,215 calls/s; the
+# 2026-11-30 RDMA campaign measured up to about 200,000 calls/s. The ceiling is
+# a bound, not a planned count: the runner streams its rows.
+CAMPAIGN_B_TIMED_CALLS_PER_SECOND = 500_000
+
+
+def _campaign_b_cell(result, source, selection, group, label, arm, repeat=0, **overrides):
+    """One campaign-B cell; its arm binds the remote overrides into the job."""
+    stated = {"arm": arm, "repeat": repeat, "profile": f"{group}-{label}-r{repeat}",
+              "remote_config_overrides": copy.deepcopy(CAMPAIGN_B_ARM_P_OVERRIDES) if arm == "P" else {}}
+    if "measurement_seconds" in overrides:
+        stated["measurement_operations"] = (CAMPAIGN_B_TIMED_CALLS_PER_SECOND
+                                            * overrides["measurement_seconds"])
+    stated.update(copy.deepcopy(overrides))
+    return _clone_job(result, selection, source, group, case_label=label, **stated)
+
+
+def _campaign_b_w1():
+    """Floors, the arm-P smoke, the synchronous tier, the D-P-P-D publication
+    A/B cells, the read cells and the arm-P 64 KiB stall, in execution order.
+
+    The stall cell runs last: a write-core fail-stop is a workload failure that
+    aborts the window, so it must not cost the cells after it."""
+    source = _campaign_b_source()
+    jobs = floor_cells(FLOOR_CELLS_V1, prefix="cb1-", backend="tidehunter_nvme_rdma", owner_count=5)
+    _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", "smoke-p", "P",
+                     value_size=64, concurrency=1, keys=262_144, measurement_seconds=10)
+    for concurrency in (1, 4):
+        _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", f"sync-c{concurrency}", "D",
+                         value_size=64, concurrency=concurrency, keys=262_144,
+                         durability_tier="synchronous", measurement_seconds=20)
+    for label, shape in (
+            ("ab-put64-c1", {"value_size": 64, "concurrency": 1, "keys": 262_144}),
+            ("ab-put64-c4", {"value_size": 64, "concurrency": 4, "keys": 262_144}),
+            ("ab-put64-c8", {"value_size": 64, "concurrency": 8, "keys": 262_144}),
+            ("ab-put64k-c4", {"value_size": 65_536, "concurrency": 4, "keys": 16_384,
+                              "owner_wal_geometry": "research"}),
+            ("ab-mixed1k-c8", {"value_size": 1024, "concurrency": 8, "keys": 1_048_576,
+                               "mix": mix(read=45, put=45, delete=5, missing_read=5)})):
+        for arm, repeat in (("D", 0), ("P", 1), ("P", 2), ("D", 3)):
+            _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", f"{label}-{arm}", arm,
+                             repeat=repeat, measurement_seconds=20, **shape)
+    for label, shape in (
+            ("read-1k-c1", {"mix": mix(read=100), "value_size": 1024, "concurrency": 1,
+                            "keys": 1_048_576}),
+            ("read-1k-c4", {"mix": mix(read=100), "value_size": 1024, "concurrency": 4,
+                            "keys": 1_048_576}),
+            ("read-1k-c8", {"mix": mix(read=100), "value_size": 1024, "concurrency": 8,
+                            "keys": 1_048_576}),
+            ("read-64k-c8", {"mix": mix(read=100), "value_size": 65_536, "concurrency": 8,
+                             "keys": 16_384}),
+            ("read-many64-4k-c8", {"mix": mix(get_many=100), "value_size": 4096, "concurrency": 8,
+                                   "keys": 262_144, "batch_size": 64}),
+            ("read-1k-c8-poll2", {"mix": mix(read=100), "value_size": 1024, "concurrency": 8,
+                                  "keys": 1_048_576, "live_poll_queues": 2})):
+        _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", label, "D",
+                         measurement_seconds=20, case_kind="live_read", **shape)
+    _campaign_b_cell(jobs, source, "campaign_b_w1", "CB1", "stall-64k", "P",
+                     value_size=65_536, concurrency=8, keys=16_384,
+                     owner_wal_geometry="research", owner_wal_prewrite=True,
+                     measurement_operations=98_304)
+    return jobs
+
+
+def _campaign_b_w2():
+    """The 320 GiB larger-than-memory cells; every case gets a fresh fill."""
+    source = _campaign_b_source()
+    jobs = []
+    base = {"keys": 5_242_880, "value_size": 65_536, "measurement_seconds": 60,
+            "owner_wal_geometry": "native_default", "case_limits": dict(CAMPAIGN_B_CASE_LIMITS)}
+    for label, arm, shape in (
+            ("L1", "D", {"mix": mix(read=100), "concurrency": 8, "case_kind": "live_read"}),
+            ("L2", "D", {"mix": mix(read=100), "concurrency": 1, "case_kind": "live_read"}),
+            ("L3", "D", {"mix": mix(read=100), "concurrency": 8, "case_kind": "live_read",
+                         "distribution": {"zipf": {"exponent": 2}}}),
+            ("L4", "D", {"mix": mix(read=50, put=50), "concurrency": 8}),
+            ("L5", "P", {"mix": mix(read=50, put=50), "concurrency": 8}),
+            ("L6", "D", {"mix": mix(get_many=100), "concurrency": 8, "case_kind": "live_read",
+                         "batch_size": 8})):
+        _campaign_b_cell(jobs, source, "campaign_b_w2", "CB2", label, arm, **base, **shape)
+    return jobs
+
+
+def _campaign_b_native(job):
+    """The native-twin conversion of one campaign-B cell (reviewed twin recipe)."""
+    native = {**job, "backend": "native", "native_durability": "page_cache",
+              "native_wal_geometry": "native_default"}
+    for name in CAMPAIGN_B_NATIVE_POP:
+        native.pop(name, None)
+    if job.get("offered_ops_per_second") is None:
+        # One in-process client: a closed-loop cell keeps its calls in flight
+        # on the caller instead of one worker hop per call, as the reviewed
+        # native twin recipe does.
+        native["caller_dispatch"] = True
+        native["client_shards"] = job["concurrency"]
+    return native
+
+
+def _campaign_b_twin():
+    """T1-T4: the native twins of W2's L1-L4 on the same 320 GiB dataset."""
+    w2 = _campaign_b_w2()
+    jobs = []
+    for index, label in enumerate(("T1", "T2", "T3", "T4")):
+        _clone_job(jobs, "campaign_b_twin", _campaign_b_native(w2[index]), "CBT",
+                   case_label=label, profile=f"CBT-{label}-r0", repeat=0)
+    return jobs
+
+
+def _campaign_b_twin_rehearsal():
+    """The scaled rehearsal twin; its second case fails on a 1 s preload deadline."""
+    jobs = []
+    for index, job in enumerate(_campaign_b_twin()):
+        scaled = {**job, "keys": CAMPAIGN_B_REHEARSAL_KEYS, "measurement_seconds": 5,
+                }
+        _clone_job(jobs, CAMPAIGN_B_REHEARSAL_SELECTION, scaled, "CBTR",
+                   case_label=f"T{index + 1}", profile=f"CBTR-T{index + 1}-r0", repeat=0)
+        if index == 0:
+            failed = {**scaled, "case_limits": {**scaled["case_limits"], "deadline_seconds": 1}}
+            _clone_job(jobs, CAMPAIGN_B_REHEARSAL_SELECTION, failed, "CBTR",
+                       case_label="T0-fail", profile="CBTR-T0-fail-r0", repeat=0)
+    return jobs
+
+
+
+# The W3 rehearsal scale: keys at or below 8192, a 5 s bound for timed cells
+# with an operation ceiling that cannot be reached before the bound, and a
+# 2048-operation ceiling for count cells.
+CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS = 5
+CAMPAIGN_B_W3_REHEARSAL_COUNT_OPERATIONS = 2048
+CAMPAIGN_B_W3_REHEARSAL_KEYS = 4096
+CAMPAIGN_B_W3_REHEARSAL_WARMUP = 512
+# The W3 rehearsal series families, in rehearsal order. A family runs one
+# representative: the synchronous tier when the family has one, else native;
+# the lowest concurrency; the first in source order on a tie. Merges and cuts:
+# sui-read-8k merges into sui-read (same profile, tier and size class), the
+# -poll1 probes merge into sui-read (W1 rehearsed the live poll queues on
+# fi15), sui-checkpoint-batch256-catchup merges into sui-checkpoint-batch256
+# (one batch-limit family), and dispatch-write is cut (dispatch-read carries
+# the caller_dispatch mechanism; the write side runs in the plane cells and
+# sui-put).
+CAMPAIGN_B_W3_REHEARSAL_FAMILIES = ("sui-read", "sui-getmany8", "sui-exists-proxy",
+                                    "sui-checkpoint-batch256", "sui-checkpoint-64k",
+                                    "sui-put", "write-diag", "dispatch-read", "sui-diag")
+_CAMPAIGN_B_W3_REPEAT_TOKEN = re.compile(r"-r[0-9]+(?=-|$)")
+_CAMPAIGN_B_W3_CONCURRENCY_TOKEN = re.compile(r"-c[0-9]+(?:-poll1)?$")
+
+
+def _campaign_b_w3_source_jobs():
+    """The sealed five-owner KV cells in source order, digest-bound.
+
+    W3 re-runs the reviewed five-owner launch matrix minus its seven
+    FLOOR_CELLS_V1 cells. The source spec is frozen in campaign_b_w3_source.py
+    and its matrix digest is the reviewed five-owner launch digest, so a drift
+    in the builder or in the frozen spec refuses the window before any fleet.
+    """
+    from campaign_b_w3_source import (CAMPAIGN_B_W3_SOURCE,
+                                      CAMPAIGN_B_W3_SOURCE_MATRIX_SHA256)
+    jobs = make_matrix(copy.deepcopy(CAMPAIGN_B_W3_SOURCE))
+    if matrix_digest(jobs) != CAMPAIGN_B_W3_SOURCE_MATRIX_SHA256:
+        raise ValueError("campaign-B W3 source differs from the reviewed five-owner matrix")
+    return [job for job in jobs if job.get("case_kind") not in FLOOR_CASE_KINDS]
+
+
+def _campaign_b_w3_label(case_id):
+    """The traceable W3 case label of one five-owner case ID."""
+    if not case_id.startswith("5o-"):
+        raise ValueError("campaign-B W3 source cell lacks its five-owner case ID")
+    return _CAMPAIGN_B_W3_REPEAT_TOKEN.sub("", case_id[3:])
+
+
+def _campaign_b_w3_canary(job):
+    """The canary rank of one five-owner cell, or None for the grouped rest.
+
+    The reviewer-listed failure-prone kinds run first on the fi15 harness.
+    Each rank is a distinct (profile, tier, value-size, offered-rate/series-
+    kind) combination; lower sorts first.
+    """
+    profile = job["profile"]
+    synchronous = 0 if job["durability_tier"] == "synchronous" else 1
+    size = job["value_size"]
+    series = job.get("series_suffix", "")
+    base = not series and job["repeat"] == 0 and "live_io_queues" not in job
+    if profile == "write-batch32" and size == 65_536:
+        return (0, synchronous)
+    if profile.startswith("offered-"):
+        return (1, -int(profile.split("-")[1]), synchronous)
+    if profile == "point-mixed":
+        return (2, -size, synchronous)
+    if profile == "read-many32" and size == 65_536:
+        return (3,)
+    if profile == "zipf-read":
+        return (4,)
+    if profile == "write-concurrent" and job["durability_tier"] == "synchronous" and base:
+        return (5, -size)
+    if series.endswith(("-c1", "-c2")):
+        return (6,)
+    return None
+
+
+def _campaign_b_w3():
+    """W3: the sealed five-owner matrix under the campaign-B source fixes.
+
+    Execution order is error-susceptible first:
+
+    1. the canaries of `_campaign_b_w3_canary`, in rank order: write-batch32
+       at 65,536 B (synchronous, then native); the offered-rate cells (rate
+       50000, 10000 and 1000, synchronous then native at each rate); the
+       point-mixed cells (65,536 B down to 64 B, synchronous then native at
+       each size); read-many32 at 65,536 B native; zipf-read at 1024 B
+       native; the synchronous write-concurrent base cells (65,536 B down to
+       64 B); and the series probes whose suffix ends -c1 or -c2, in source
+       order;
+    2. the remaining cells grouped by profile (alphabetical), source order
+       inside each group.
+
+    Every cell keeps its five-owner shape and parameters; the only changes
+    are the campaign-B source fixes `_clone_job` applies (owner_count 5, WAL
+    replay persistence, the live-route lease flags) plus arm D with empty
+    remote overrides and the CB3 case identity. The seven FLOOR_CELLS_V1
+    cells stay excluded: W1 measured them, and the NVMe-oF fio floor branch
+    of run_fio_case is unreachable for any admissible job, so no floor cell
+    runs in this window.
+    """
+    source = _campaign_b_w3_source_jobs()
+
+    def rank(pair):
+        index, job = pair
+        canary = _campaign_b_w3_canary(job)
+        if canary is None:
+            return (1, job["profile"], index)
+        return (0, *canary, index)
+
+    jobs = []
+    for _, job in sorted(enumerate(source), key=rank):
+        _clone_job(jobs, "campaign_b_w3", job, "CB3",
+                   case_label=_campaign_b_w3_label(job["case_id"]),
+                   arm="D", owner_count=5, remote_config_overrides={})
+    return jobs
+
+
+def _campaign_b_w3_rehearsal_family(suffix):
+    """The rehearsal family of one series suffix, or None when cut."""
+    if suffix.startswith("sui-cap-read"):
+        return None  # the capacity ladder rehears as its own group
+    family = _CAMPAIGN_B_W3_CONCURRENCY_TOKEN.sub("", suffix)
+    if family.startswith("sui-read-8k"):
+        family = "sui-read"
+    elif family.startswith("sui-checkpoint-batch256-catchup"):
+        family = "sui-checkpoint-batch256"
+    elif family.startswith("dispatch-write"):
+        return None  # dispatch-read carries the caller_dispatch mechanism
+    elif family.startswith("write-diag"):
+        family = "write-diag"
+    elif family.startswith("dispatch-"):
+        family = family.rsplit("-", 1)[0]
+    return family
+
+
+def _campaign_b_w3_rehearsal_scale(job):
+    """The rehearsal scale of one W3 cell.
+
+    Keys stay at or below 8192 (4096 everywhere: a small preload); the
+    warmup stays small (512 operations, the five-owner base-cell value); a
+    timed cell keeps a 5 s bound with an operation ceiling that cannot be
+    reached before the bound (the cell's own ceiling rate, at least the
+    campaign-B peak assumption, times the bound: an exists-only cell ran at
+    800k calls/s, above the 500k/s assumption); a count cell stops
+    at 2048 operations.
+    """
+    scaled = copy.deepcopy(job)
+    scaled["keys"] = CAMPAIGN_B_W3_REHEARSAL_KEYS
+    scaled["warmup_operations"] = min(scaled.get("warmup_operations", 0),
+                                      CAMPAIGN_B_W3_REHEARSAL_WARMUP)
+    if scaled.get("measurement_seconds") is not None:
+        rate = max(CAMPAIGN_B_TIMED_CALLS_PER_SECOND,
+                   job["measurement_operations"] // job["measurement_seconds"])
+        scaled["measurement_seconds"] = CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS
+        scaled["measurement_operations"] = rate * CAMPAIGN_B_W3_REHEARSAL_TIMED_SECONDS
+    else:
+        scaled["measurement_operations"] = CAMPAIGN_B_W3_REHEARSAL_COUNT_OPERATIONS
+    return scaled
+
+
+def _campaign_b_w3_rehearsal():
+    """The scaled GCP rehearsal of every W3 kind, one cell per kind: 33 cells.
+
+    Order: the plane cells (one per (profile, tier, size class) W3 contains
+    among its base cells, size class <= 8 KiB or 64 KiB; the representative is
+    the largest base cell of its class), the series families (one
+    representative each, see CAMPAIGN_B_W3_REHEARSAL_FAMILIES), one
+    offered-rate cell per tier (the highest rate), one capacity-ladder cell
+    (the gentlest rate), and the four unrehearsed W2 shapes L2, L3, L5 and
+    L6. (read-concurrent, synchronous) has no base cell in W3 - its two
+    synchronous copies are dispatch-read series probes, which the series
+    group rehearses - so those combos are skipped. read-many32 has no
+    synchronous cell at all: drop_synchronous_reads dropped the pure-read
+    synchronous copies and none carries a keep flag. Every cell keeps its W3
+    shape and the campaign-B fixes; the scale is
+    `_campaign_b_w3_rehearsal_scale`.
+    """
+    source = _campaign_b_w3_source_jobs()
+
+    def base(job):
+        return (not job.get("series_suffix") and job["repeat"] == 0
+                and "live_io_queues" not in job)
+
+    def tier_rank(tier):
+        return 0 if tier == "synchronous" else 1
+
+    def size_class(job):
+        return ("le8k", 0) if job["value_size"] <= 8192 else ("64k", 1)
+
+    picks = []
+    planes = {}
+    for index, job in enumerate(source):
+        if not base(job) or job["profile"].startswith("offered-"):
+            continue
+        key = (job["profile"], job["durability_tier"]) + size_class(job)
+        candidate = (job["value_size"], -index)
+        if key not in planes or candidate > planes[key][0]:
+            planes[key] = (candidate, job)
+    for key in sorted(planes, key=lambda item: (item[0], tier_rank(item[1]), item[3])):
+        picks.append((planes[key][1], f"plane-{key[0]}-{key[1]}-{key[2]}"))
+
+    families = {}
+    for index, job in enumerate(source):
+        suffix = job.get("series_suffix")
+        if suffix is None:
+            continue
+        family = _campaign_b_w3_rehearsal_family(suffix)
+        if family is None:
+            continue
+        candidate = (tier_rank(job["durability_tier"]), job["concurrency"], index)
+        if family not in families or candidate < families[family][0]:
+            families[family] = (candidate, job)
+    if set(families) != set(CAMPAIGN_B_W3_REHEARSAL_FAMILIES):
+        raise ValueError("campaign-B W3 rehearsal families differ from the reviewed set")
+    for family in CAMPAIGN_B_W3_REHEARSAL_FAMILIES:
+        picks.append((families[family][1], f"series-{family}"))
+
+    offered = {}
+    for index, job in enumerate(source):
+        if not job["profile"].startswith("offered-"):
+            continue
+        tier = job["durability_tier"]
+        rate = int(job["profile"].split("-")[1])
+        if tier not in offered or (rate, -index) > offered[tier][0]:
+            offered[tier] = ((rate, -index), job)
+    for tier in ("synchronous", "native"):
+        rate = offered[tier][0][0]
+        picks.append((offered[tier][1], f"offered-{rate}-{tier}"))
+
+    capacity = [(job["offered_ops_per_second"], index, job)
+                for index, job in enumerate(source) if "capacity_step" in job]
+    if not capacity:
+        raise ValueError("campaign-B W3 source has no capacity-ladder cell")
+    rate, _, cap_job = min(capacity, key=lambda row: (row[0], row[1]))
+    picks.append((cap_job, f"cap-{rate}"))
+
+    w2 = _campaign_b_w2()
+    for index, label in ((1, "w2-L2"), (2, "w2-L3"), (4, "w2-L5"), (5, "w2-L6")):
+        picks.append((w2[index], label))
+
+    jobs = []
+    for job, label in picks:
+        scaled = _campaign_b_w3_rehearsal_scale(job)
+        # A W2 shape already carries its campaign-B arm and fixes; a
+        # five-owner cell takes the campaign-B arm-D conversion.
+        stated = ({"profile": f"CB3R-{label}-r{scaled['repeat']}"} if "arm" in job
+                  else {"arm": "D", "owner_count": 5, "remote_config_overrides": {},
+                        "profile": f"CB3R-{label}-r{scaled['repeat']}"})
+        _clone_job(jobs, "campaign_b_w3_rehearsal", scaled, "CB3R",
+                   case_label=label, **stated)
+    return jobs
+
+
+def _campaign_b_cases(selection):
+    """The campaign-B cell set of one reviewed selection."""
+    if selection == "campaign_b_w1":
+        jobs = _campaign_b_w1()
+    elif selection == "campaign_b_w2":
+        jobs = _campaign_b_w2()
+    elif selection == "campaign_b_twin":
+        jobs = _campaign_b_twin()
+    elif selection == CAMPAIGN_B_REHEARSAL_SELECTION:
+        jobs = _campaign_b_twin_rehearsal()
+    elif selection == "campaign_b_w3":
+        jobs = _campaign_b_w3()
+    elif selection == "campaign_b_w3_rehearsal":
+        jobs = _campaign_b_w3_rehearsal()
+    elif selection in ("campaign_b_w4_k", "campaign_b_w4_k_rehearsal",
+                       "campaign_b_w4_k_twin", "campaign_b_w4_k_twin_k3"):
+        import w4_campaign
+        jobs = w4_campaign.matrix(selection)
+    else:
+        raise ValueError("unknown campaign-B selection")
+    ids = [job["case_id"] for job in jobs]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate campaign-B case ID")
+    return jobs
+
+
 def make_focused_matrix(selection):
+    if selection in CAMPAIGN_B_SELECTIONS or selection == CAMPAIGN_B_REHEARSAL_SELECTION:
+        return _campaign_b_cases(selection)
+    if selection in PAPER_SELECTIONS:
+        import paper_campaign
+        return paper_campaign.make_jobs(selection)
     if selection not in FOCUSED_SELECTIONS:
         raise ValueError("unknown focused selection")
     if selection in M3_SELECTIONS:
@@ -2178,6 +3430,96 @@ def _focused_exact(actual, expected):
     return actual == expected
 
 
+FLOOR_CASE_KINDS = ("net_floor", "ssd_floor", "fio_floor", "ssd_write_floor")
+NET_FLOOR_TOOLS = ("ib_send_lat", "ib_read_lat", "ib_write_lat", "fi_pingpong", "tcp_rtt",
+                   "ib_read_bw", "ib_send_bw")
+FLOOR_BLOCK_BYTES = (4096, 8192, 65536)
+
+
+def _floor_uint(value, *, maximum=2**63 - 1, minimum=0):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def validate_floor_job(job):
+    """Schema admission for a standalone floor cell in any admitted campaign mode.
+
+    A floor owns its own cell and runs with no benchmark cell active; it shares
+    no workload phase with the KV cells, so this validates only the fields the
+    floor runner and its evidence schema consume.
+    """
+    if not isinstance(job, dict) or job.get("case_kind") not in FLOOR_CASE_KINDS:
+        raise ValueError("floor job requires a floor case_kind")
+    if not isinstance(job.get("case_id"), str) or not job["case_id"]:
+        raise ValueError("floor case_id is required")
+    for name in ("profile", "cohort", "backend"):
+        if not isinstance(job.get(name), str) or not job[name]:
+            raise ValueError("floor job requires its " + name)
+    for name in ("repeat", "value_size"):
+        if not _floor_uint(job.get(name), minimum=0 if name == "repeat" else 1):
+            raise ValueError("floor job requires a valid " + name)
+    owner_count = job.get("owner_count", 5)
+    if not _floor_uint(owner_count, minimum=1, maximum=5):
+        raise ValueError("floor job requires a valid owner_count")
+    kind = job["case_kind"]
+    if kind == "net_floor":
+        net = job.get("net")
+        # The bandwidth tools add one dimension: the queue (QP) count.
+        bandwidth = isinstance(net, dict) and isinstance(net.get("tool"), str) \
+            and net["tool"].endswith("_bw")
+        keys = {"tool", "mode", "interface", "provider", "endpoint", "sizes",
+                "iterations", "warmup", "peer_index"}
+        if bandwidth:
+            keys.add("qps")
+        if not isinstance(net, dict) or set(net) != keys:
+            raise ValueError("net floor requires its exact schema")
+        if (net["tool"] not in NET_FLOOR_TOOLS or net["mode"] not in ("polled", "event")
+                or net["interface"] not in ("rdma0", "tcp")
+                or net["provider"] is not None or net["endpoint"] is not None):
+            raise ValueError("invalid net floor tool, mode or interface")
+        if bandwidth and not _floor_uint(net.get("qps"), minimum=1, maximum=16):
+            raise ValueError("invalid net floor queue count")
+        sizes = net["sizes"]
+        if (not isinstance(sizes, list) or not 1 <= len(sizes) <= 8
+                or any(not _floor_uint(size, minimum=1) for size in sizes)
+                or len(set(sizes)) != len(sizes)
+                or not _floor_uint(net["iterations"], minimum=1, maximum=10**7)
+                or not _floor_uint(net["warmup"], maximum=10**7)
+                or not _floor_uint(net["peer_index"], maximum=owner_count - 1)):
+            raise ValueError("invalid net floor sizes, iterations or peer")
+        return job
+    if kind == "ssd_floor":
+        ssd = job.get("ssd")
+        if (not isinstance(ssd, dict) or ssd.get("block_bytes") not in FLOOR_BLOCK_BYTES
+                or not _floor_uint(ssd.get("region_bytes"), minimum=ssd["block_bytes"])
+                or not _floor_uint(ssd.get("age_seconds"), maximum=600)
+                or not _floor_uint(ssd.get("runtime_seconds"), minimum=1, maximum=60)
+                or ssd.get("state") not in ("fresh", "aged")
+                or ssd.get("host", "owner0") not in ("client", "owner0")):
+            raise ValueError("invalid SSD floor dimensions")
+        return job
+    if kind == "fio_floor":
+        fio = job.get("fio")
+        if (not isinstance(fio, dict) or fio.get("location") not in ("local_file", "nvmeof_namespace")
+                or fio.get("block_bytes") not in FLOOR_BLOCK_BYTES
+                or fio.get("queue_depth") not in (1, 4, 16, 32)
+                or not _floor_uint(fio.get("runtime_seconds"), minimum=1, maximum=60)
+                or fio.get("direct") is not True or fio.get("pattern") != "randread"
+                or not _floor_uint(fio.get("controllers", 1), minimum=1, maximum=4)
+                or fio.get("location") == "local_file" and fio.get("controllers", 1) != 1):
+            raise ValueError("invalid fio floor dimensions")
+        return job
+    if not isinstance(job.get("ssd_write"), dict):
+        raise ValueError("SSD write floor requires its dimensions")
+    return job
+
+
+def validate_case_job(job):
+    """Admit a case by kind: floor cells use their own schema, everything else the focused review."""
+    if isinstance(job, dict) and job.get("case_kind") in FLOOR_CASE_KINDS:
+        return validate_floor_job(job)
+    return validate_focused_job(job)
+
+
 def validate_focused_job(job):
     """Validate an exact case; selection is its minimum included campaign selection.
 
@@ -2190,7 +3532,10 @@ def validate_focused_job(job):
     if not isinstance(case_id, str):
         raise ValueError("focused case_id is required")
     candidates = (make_focused_matrix(job["selection"])
-                  if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS) else _focused_jobs())
+                  if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
+                                              *CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION,
+                                              *PAPER_SELECTIONS)
+                  else _focused_jobs())
     expected = next((item for item in candidates if item["case_id"] == case_id), None)
     if expected is None or not _focused_exact(job, expected):
         raise ValueError("focused job differs from the exact reviewed case")
@@ -2229,10 +3574,30 @@ def make_owner_admission_config(config, owner_count):
             "shutdown_grace_seconds": 20}}
 
 
+def requested_read_profile_limit(job):
+    """The read-profile sample limit a job plans, from either stated form.
+
+    A probe series states it as `read_profile` ("off" or a sample count); the
+    focused and standard specs state it under `diagnostics`. One resolver serves
+    the run config and every admission that compares the executed limit.
+    """
+    stated = job.get("read_profile")
+    if stated is not None and stated != "off":
+        if type(stated) is not int or not 1 <= stated <= 65536:
+            raise ValueError("read_profile must be off or a bounded sample limit")
+        return stated
+    if stated == "off":
+        return 0
+    value = job.get("diagnostics", {}).get("read_profile_limit", 0)
+    if type(value) is not int or not 0 <= value <= 65536:
+        raise ValueError("diagnostics.read_profile_limit must be an integer in 0..65536")
+    return value
+
+
 def make_run_config(job, case_root, options, source_revision, deadline_seconds=180):
     active_owner_count(job)
     if "case_kind" in job:
-        validate_focused_job(job)
+        validate_case_job(job)
     case_root = Path(case_root)
     if not case_root.is_absolute():
         raise ValueError("absolute case root required")
@@ -2243,6 +3608,14 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         if node_options.get("durability_tier", tier) != tier:
             raise ValueError("replay durability_tier differs from the planned case")
         node_options["durability_tier"] = tier
+        # Only an opt-in arm writes the keys: a native document must stay
+        # parseable by an archive binary that predates them.
+        visibility = visibility_mode(job) or DEFAULT_VISIBILITY
+        if visibility != DEFAULT_VISIBILITY:
+            node_options["visibility"] = visibility
+        recovery = recovery_contract(job) or DEFAULT_RECOVERY
+        if recovery != DEFAULT_RECOVERY:
+            node_options["recovery"] = recovery
         node_options["transport"] = CONTROL_TRANSPORTS[owner_control_backend(job)]
         return {
             "schema_version": 1, "case_id": job["case_id"], "source_revision": source_revision,
@@ -2265,6 +3638,12 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
                        "max_operations": 8_000_000, "deadline_seconds": max(600, deadline_seconds),
                        "shutdown_grace_seconds": 20},
         }
+    if job.get("measurement_seconds") is not None and (
+            type(job["measurement_seconds"]) is not int or job["measurement_seconds"] <= 0
+            or job["measurement_operations"] <= 0):
+        # A duration-bound cell stops at its wall-clock bound, and the planned
+        # operation count stays the hard ceiling above that bound.
+        raise ValueError("measurement_seconds requires a positive bound and operation ceiling")
     maximum = job["keys"] + job["warmup_operations"] + job["measurement_operations"] + 4096
     options = dict(options)
     contract = ack_contract.selected(job["backend"], job.get("ack_contract", "synced"))
@@ -2296,12 +3675,27 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         if options.get("durability_tier", tier) != tier:
             raise ValueError("durability_tier differs from the planned case")
         options["durability_tier"] = tier
+        # Only an opt-in arm writes the keys. A native case keeps the config
+        # that an archive binary (`deny_unknown_fields`) already parses, and its
+        # modes still reach manifest.json through the run receipts.
+        visibility = visibility_mode(job)
+        stated = options.get("visibility")
+        if stated is not None and stated != visibility:
+            raise ValueError("visibility differs from the planned case")
+        if visibility != DEFAULT_VISIBILITY:
+            options["visibility"] = visibility
+        recovery = recovery_contract(job)
+        stated = options.get("recovery")
+        if stated is not None and stated != recovery:
+            raise ValueError("recovery differs from the planned case")
+        if recovery != DEFAULT_RECOVERY:
+            options["recovery"] = recovery
         expected = CONTROL_TRANSPORTS[owner_control_backend(job)]
         selected = validate_transport(options.get("transport", expected))
         if protocol_key(selected) != protocol_key(expected):
             raise ValueError("runtime transport differs from research case provider/security")
         options["transport"] = selected
-    if job.get("selection") == REDRAIN_AB_SELECTION and "remote_config_overrides" in job:
+    if job.get("selection") in (REDRAIN_AB_SELECTION, *CAMPAIGN_B_SELECTIONS) and "remote_config_overrides" in job:
         # The exact focused job binds the override. Keep unrelated typed options.
         remote = dict(options["external_remote_config"])
         for key, value in job["remote_config_overrides"].items():
@@ -2359,8 +3753,22 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         "limits": {"max_keys": max(job["keys"], 1000000), "max_bytes": 16 * 1024**3,
             "max_operations": maximum, "deadline_seconds": max(deadline_seconds, 600 if job["keys"] > 65536 else deadline_seconds),
             "shutdown_grace_seconds": 20}}
+    if "case_limits" in job:
+        # A cell may state the engine limits its own dataset needs: the
+        # larger-than-memory cells exceed the default 16 GiB byte bound, and a
+        # rehearsed failure cell shortens the deadline below the built value.
+        stated = job["case_limits"]
+        allowed_limits = {"max_keys", "max_bytes", "max_operations",
+                          "deadline_seconds", "shutdown_grace_seconds"}
+        if (not isinstance(stated, dict) or not stated or set(stated) - allowed_limits
+                or any(type(value) is not int or value <= 0 for value in stated.values())):
+            raise ValueError("case_limits must state positive integer limits")
+        config["limits"].update(stated)
     if job.get("client_shards"):
         config["execution"]["client_shards"] = job["client_shards"]
+    if job.get("caller_dispatch"):
+        # Absent means false: every old cell keeps the worker hop.
+        config["execution"]["caller_dispatch"] = True
     if job.get("oracle_presence"):
         config["workload"]["oracle_presence"] = job["oracle_presence"]
     if "put_key_policy" in job:
@@ -2379,8 +3787,18 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
     if job.get("case_kind") == "hybrid_put":
         config["phases"]["preload"] = True
         config["phases"]["verify_existing_dataset"] = False
+    if job.get("capacity_step"):
+        config["workload"]["capacity_step"] = dict(job["capacity_step"])
+    if job.get("measurement_seconds"):
+        config["phases"]["measurement_seconds"] = job["measurement_seconds"]
     if "diagnostics" in job:
         config["diagnostics"] = job["diagnostics"]
+    elif job.get("write_profile_limit") is not None:
+        config["diagnostics"] = {**config.get("diagnostics", {}),
+                                 "write_profile_limit": job["write_profile_limit"]}
+    if job.get("read_profile") is not None or job.get("diagnostics", {}).get("read_profile_limit"):
+        config["diagnostics"] = {**config.get("diagnostics", {}),
+                                 "read_profile_limit": requested_read_profile_limit(job)}
     if job.get("warmup_key_sweep"):
         config["phases"]["warmup_key_sweep"] = True
     if job.get("measurement_key_sweep"):
@@ -2420,7 +3838,7 @@ def admit_measurement_read_evidence(directory):
         if marker == 1:
             raise ValueError("advertised measurement read evidence artifact is missing")
         return None  # Older source revisions did not advertise this artifact.
-    if path.stat().st_size > 256 * 1024:
+    if path.stat().st_size > MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES:
         raise ValueError("measurement read evidence exceeds bounded artifact size")
     data = json.loads(path.read_text())
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
@@ -2585,7 +4003,11 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
             reasons.append("permanent export made more than one controller connect")
         if any(job.get("mix", {}).get(name, 0) for name in ("read", "get_many")):
             mixed_puts = any(job.get("mix", {}).get(name, 0) for name in ("put", "put_batch"))
-            metadata_bound = job["read_lanes"] + 1
+            # Each read lane opens one grant per owner. A cell without warmup
+            # (a cold-cache row) opens them inside the measurement: 4 lanes x 5
+            # owners = 20 exchanges in the W4-K cold cell. A payload read over
+            # owner RPC would add one request per read, far above this bound.
+            metadata_bound = job["read_lanes"] * job.get("owner_count", 5) + 1
             read_metadata = counters["metadata_requests"]
             if mixed_puts:
                 valid = True
@@ -2598,13 +4020,18 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
                 if valid:
                     metadata_bound += job["read_lanes"] * counters["extents_leased"]
                     read_metadata -= sum(counters[name] for name in WRITE_METADATA_EXCHANGES)
+                # `read_rpc_count` keeps its schema name but, since owner-RPC
+                # payload reads were removed (2d49a9cc, 7955e78d), it counts live
+                # NVMe-oF read submissions, inline and lane alike. Owner requests
+                # for reads are bounded by `metadata_requests` below; this check
+                # only requires a consistent, monotonic boundary delta.
                 coordinator = (data.get("deltas") or {}).get("coordinator") or {}
                 a = ((data.get("start") or {}).get("coordinator") or {}).get("read_rpc_count")
                 b = ((data.get("end") or {}).get("coordinator") or {}).get("read_rpc_count")
                 value = (coordinator.get("counters") or {}).get("read_rpc_count")
                 if (coordinator.get("available") is not True or type(a) is not int
                         or type(b) is not int or type(value) is not int
-                        or a < 0 or b < a or value != b - a or value != 0):
+                        or a < 0 or b < a or value != b - a):
                     reasons.append("mixed workload coordinator read RPC evidence differs")
             if read_metadata < 0 or read_metadata > metadata_bound:
                 reasons.append("permanent export sent owner requests for reads")
@@ -2644,10 +4071,17 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
                     a = first.get("hits") if isinstance(first, dict) else None
                     b = last.get("hits") if isinstance(last, dict) else None
                     count = values.get("hits")
+                    ceiling = int(job.get("measurement_operations") or 0)
+                    # A duration-bound cell's measurement_operations is only its
+                    # safety ceiling, so its hits must cover a measured read and
+                    # cannot exceed the ceiling; a count-bound cell must cover
+                    # every planned call.
+                    hits_cover_reads = (0 < count <= ceiling if job.get("measurement_seconds")
+                                        else count >= ceiling)
                     if (not isinstance(hits, dict) or hits.get("available") is not True
                             or type(a) is not int or type(b) is not int or type(count) is not int
                             or a < 0 or b < a or count != b - a
-                            or count < job.get("measurement_operations", 0)):
+                            or not hits_cover_reads):
                         reasons.append("cache hits do not account for the measured read calls")
     read_sources = {
         "completed_read_ops": counters["completed_read_ops"],
@@ -2676,9 +4110,6 @@ def admit_live_write_contract(job, backend_info):
         raise ValueError("invalid live_leased_flush_min_frame_bytes")
     if "live_pin_read_lanes" in job and type(job["live_pin_read_lanes"]) is not bool:
         raise ValueError("invalid live_pin_read_lanes")
-    if "live_leased_write_lanes" in job and (
-            type(job["live_leased_write_lanes"]) is not int or not 1 <= job["live_leased_write_lanes"] <= 4):
-        raise ValueError("invalid live_leased_write_lanes")
     configuration = backend_info.get("configuration", {})
     for key in ("live_leased_sync", "live_leased_flush_min_frame_bytes"):
         if key in job and configuration.get(key) != job[key]:
@@ -2922,7 +4353,8 @@ def _write_diagnostic_exporter():
 
 def admit_write_diagnostics(directory, job, *, completed):
     path = Path(directory) / "result/write-diagnostics.json"
-    requested = job.get("diagnostics", {}).get("write_profile_limit", 0)
+    requested = job.get("diagnostics", {}).get("write_profile_limit",
+                                               job.get("write_profile_limit", 0))
     if not path.is_file():
         if completed and requested:
             raise ValueError("requested write-stage diagnostics artifact is missing")
@@ -3163,7 +4595,7 @@ def _validate_read_correlation(directory, correlation, requested, completed):
 
 def admit_read_diagnostics(directory, job, *, completed):
     path = Path(directory) / "result/read-diagnostics.json"
-    requested = job.get("diagnostics", {}).get("read_profile_limit", 0)
+    requested = requested_read_profile_limit(job)
     if not path.is_file():
         if completed and requested:
             raise ValueError("requested read-stage diagnostics artifact is missing")
@@ -3540,7 +4972,7 @@ def summarize_case(directory, *, local_mode=False):
         if receipt.get("q0_overhead", {}).get("available") is False:
             value["q0_overhead"] = receipt["q0_overhead"]
     if "case_kind" in job:
-        validate_focused_job(job)
+        validate_case_job(job)
         focused = analyze.admit_focused_artifacts(
             directory, job, receipt, completed=receipt.get("status") == "completed")
         value["focused_evidence"] = focused
@@ -3588,6 +5020,16 @@ def summarize_case(directory, *, local_mode=False):
         value["cold_device_raw_location"] = receipt.get("cold_device_raw_location")
         value["nvmeof_measurement_qualification"] = receipt.get("nvmeof_measurement_qualification")
         value["dataset_source"] = receipt.get("dataset_source")
+    binding = receipt.get("measurement_counter_deltas")
+    if binding is not None:
+        # Device and scheduler deltas over the measured interval; already bounded
+        # to admitted fields at capture, so the summary row carries them directly.
+        if not isinstance(binding, dict) or not isinstance(binding.get("observed"), dict):
+            raise ValueError("invalid measurement counter delta binding")
+        path = directory / binding["path"]
+        if hashlib.sha256(path.read_bytes()).hexdigest() != binding.get("sha256"):
+            raise ValueError("measurement counter deltas differ from their integrity binding")
+        value["measurement_counter_deltas"] = binding["observed"]
     if job.get("nvmeof_target") == "spdk":
         value["spdk_target_measurement"] = receipt.get("spdk_target_measurement")
         if receipt.get("status") == "completed" or receipt.get("raw_artifacts_validated"):
@@ -3694,9 +5136,15 @@ def summarize_case(directory, *, local_mode=False):
         value["read_diagnostics"] = read_diagnostics
     elif receipt.get("read_diagnostics") is not None:
         raise ValueError("read-stage diagnostics artifact missing")
-    names = ("manifest.json", "summary.json", "samples.csv", "metrics.prom")
-    if any(name not in receipt.get("artifacts_sha256", {}) for name in names):
+    names = ("manifest.json", "summary.json", "samples.csv", "metrics.prom",
+             "read-diagnostics.json", "thread-cpu.json", "block-sizes.json")
+    required_raw = ("manifest.json", "summary.json", "samples.csv", "metrics.prom")
+    if any(name not in receipt.get("artifacts_sha256", {}) for name in required_raw):
         raise ValueError("admitted raw artifacts lack their complete integrity binding")
+    for optional in ("read-diagnostics.json", "thread-cpu.json", "block-sizes.json"):
+        bound = optional in receipt.get("artifacts_sha256", {})
+        if bound != (directory / "result" / optional).is_file():
+            raise ValueError(f"{optional} binding differs from the artifact presence")
     result = directory / "result"
     config = json.loads((directory / "config.json").read_text())
     normalized = json.loads((directory / "normalized-config.json").read_text())
@@ -3823,6 +5271,8 @@ def summarize_case(directory, *, local_mode=False):
         raise ValueError("actual executable differs from admitted release binary")
     if manifest.get("backend_info") != summary.get("backend"):
         raise ValueError("manifest and summary disagree about the executed backend")
+    value["capacity_step"] = admit_capacity_step(
+        job, manifest, completed=receipt.get("status") == "completed")
     value["ack_contract"] = analyze.admit_ack_contract(
         job["backend"], summary.get("backend", {}), job.get("ack_contract", "synced"))
     if ack_contract.selected(job["backend"], normalized["backend"].get("options", {}).get(
@@ -3838,8 +5288,19 @@ def summarize_case(directory, *, local_mode=False):
                     or marker["schema_version"] != 1 or marker.get("path") != artifact_name):
                 raise ValueError("focused benchmark artifact manifest marker unavailable")
     for name in names:
-        if hashlib.sha256((result / name).read_bytes()).hexdigest() != receipt["artifacts_sha256"][name]:
-            raise ValueError("raw result checksum differs from its original admission")
+        expected = receipt["artifacts_sha256"].get(name)
+        if expected is None:
+            # Optional result-internal artifacts are bound iff they exist, and the
+            # presence check above already refused a mismatch.
+            continue
+        with (result / name).open("rb") as artifact:
+            # samples.csv reaches several gigabytes in a long cell; hash it in
+            # chunks so admission never allocates the whole file.
+            if hashlib.file_digest(artifact, "sha256").hexdigest() != expected:
+                raise ValueError("raw result checksum differs from its original admission")
+    block_sizes = result / "block-sizes.json"
+    if block_sizes.is_file():
+        value["block_sizes"] = json.loads(block_sizes.read_text())
     if "durability" in manifest and "durability" in summary and manifest["durability"] != summary["durability"]:
         raise ValueError("manifest and summary disagree about durability")
     value["harness_evidence"] = {
@@ -3847,7 +5308,22 @@ def summarize_case(directory, *, local_mode=False):
                      ("durability", "sample_writer_admission", "worker_release") if key in manifest},
         "summary": {key: summary[key] for key in ("durability", "distributions") if key in summary},
     }
-    samples = list(analyze.read_samples(result / "samples.csv"))
+    # Focused kinds consume individual rows (media witnesses, interference streams,
+    # hybrid targets); every launch cell streams once into an exact accumulator so
+    # a 16M-row cell never materialises a list of dicts.
+    focused_samples = (job.get("case_kind") in
+                       ("hybrid_put", "interference", "media_read", "native_media_read",
+                        "sealed_knee")
+                       or (job.get("case_kind") == "live_read"
+                           and isinstance(job.get("media"), dict)))
+    samples = list(analyze.read_samples(result / "samples.csv")) if focused_samples else None
+    stream = analyze.SampleStream()
+    if samples is not None:
+        for row in samples:
+            stream.add(row)
+    else:
+        for row in analyze.read_samples(result / "samples.csv"):
+            stream.add(row)
     if job.get("case_kind") == "hybrid_put":
         binding = receipt.get("nvmeof_target_evidence")
         targets = None
@@ -3869,9 +5345,8 @@ def summarize_case(directory, *, local_mode=False):
             raise ValueError("hybrid put qualification differs from measurement evidence")
         if receipt.get("status") == "completed" and receipt.get("hybrid_put_qualification") is None:
             raise ValueError("completed hybrid put lacks measurement qualification")
-    if not samples:
-        if (job.get("case_kind") in ("interference", "media_read", "native_media_read")
-                or (job.get("case_kind") == "live_read" and isinstance(job.get("media"), dict))) and receipt.get("status") == "completed":
+    if stream.offered == 0:
+        if focused_samples and receipt.get("status") == "completed":
             raise ValueError("completed focused case lacks measurement samples")
         return {**value, "backend": summary["backend"],
                 "metrics_unavailable": "validated execution has no observed measurement calls"}
@@ -3881,11 +5356,25 @@ def summarize_case(directory, *, local_mode=False):
         if media is None:
             raise ValueError("media evidence unavailable")
         validate_media_sample_count(media, samples, config)
-    totals = analyze.aggregate(samples)
+    totals = stream.aggregate()
+    span_ns = stream.end - stream.start if stream.start is not None else 0
+    window_ns = analyze.measurement_window_ns(manifest, span_ns)
+    if window_ns > 0:
+        concurrency = job.get("concurrency")
+        mean_inflight = stream.api_sum / window_ns
+        totals["mean_inflight_calls"] = mean_inflight
+        totals["generator_bound"] = (
+            type(concurrency) is int and concurrency > 0
+            and mean_inflight < 0.5 * concurrency)
+    else:
+        totals["mean_inflight_calls"] = None
+        totals["generator_bound"] = None
+    totals["mean_dispatch_gap_us"] = (
+        stream.dispatch_gap_sum / stream.dispatch_gap_count / 1000
+        if stream.dispatch_gap_count else None)
     if (job.get("case_kind") in ("media_read", "sealed_knee")
             and job.get("backend") in NVME_BACKENDS):
-        successful_reads = sum(row["operation"] == "read" and row["outcome"] in ("ok", "success")
-                               for row in samples)
+        successful_reads = stream.success_reads
         value["sealed_read_accounting"] = analyze.qualify_sealed_read_accounting(
             value.get("nvmeof_measurement_qualification"), successful_reads)
     if job.get("case_kind") == "interference":
@@ -3901,7 +5390,7 @@ def summarize_case(directory, *, local_mode=False):
         interference["qualification"]["qualified"] &= route["qualified"]
         interference["qualification"]["reasons"].extend(route["reasons"])
         interference["qualification"]["notes"] = route["notes"]
-    elapsed_ns = max(row["completed_ns"] for row in samples) - min(row["scheduled_ns"] for row in samples)
+    elapsed_ns = stream.end - stream.start
     elapsed = elapsed_ns / 1e9
     if elapsed <= 0:
         raise ValueError("measurement exposure must be positive")
@@ -3911,19 +5400,20 @@ def summarize_case(directory, *, local_mode=False):
             raise ValueError("Q0 overhead differs from admitted counter boundaries")
         value["q0_overhead"] = {**overhead, "events_per_second": {
             field: count / elapsed for field, count in overhead["counts"].items()}}
-    good = [row for row in samples if row["outcome"] in ("ok", "success")]
-    planned = planned_measurement_calls(config)
+    planned, rows_complete, bound = measurement_row_accounting(
+        config, manifest, stream.offered, elapsed)
     totals.update({"elapsed_seconds": elapsed, "exposure": "observed raw measurement span",
         "planned_measurement_calls": planned,
-        "measurement_rows_complete": len(samples) == planned,
-        "success_calls_per_second": len(good) / elapsed,
-        "success_logical_keys_per_second": sum(row["logical_keys"] for row in good) / elapsed,
-        "success_value_mib_per_second": sum(row["bytes"] for row in good) / elapsed / 1024**2})
+        "measurement_rows_complete": rows_complete,
+        **bound,
+        "success_calls_per_second": stream.success / elapsed,
+        "success_logical_keys_per_second": stream.success_logical_keys / elapsed,
+        "success_value_mib_per_second": stream.success_bytes / elapsed / 1024**2})
     if job.get("case_kind") == "interference":
         totals["planned_measurement_calls"] = None
         totals["measurement_rows_complete"] = interference["measurement_drained"]
         totals["measurement_operation_ceiling"] = config["phases"]["measurement_operations"]
-    totals["measurement_timeline"] = analyze.measurement_timeline(samples)
+    totals["measurement_timeline"] = stream.timeline()
     traces = value.get("nvmeof_trace_evidence")
     if isinstance(traces, list):
         ratios = []
@@ -3941,8 +5431,8 @@ def summarize_case(directory, *, local_mode=False):
                                         ("unmatched_start", "unmatched_completion", "ambiguous")))
                     ratios.append({"owner_index": host.get("index"), "export_uuid": trace.get("export_uuid"),
                         "event": kind, "paired_events": count if type(count) is int else None,
-                        "measurement_api_calls": len(samples),
-                        "events_per_api_call": count / len(samples) if complete and type(count) is int else None,
+                        "measurement_api_calls": stream.offered,
+                        "events_per_api_call": count / stream.offered if complete and type(count) is int else None,
                         "complete": complete,
                         "scope": "collector-window pairs divided by measured API calls; populations differ, "
                                  "block events are device-wide and can be duplicated across export collectors; "
@@ -3960,16 +5450,22 @@ def summarize_case(directory, *, local_mode=False):
                         and observed.get("truncated") is False)
             ratios.append({"owner_index": index, "event": "block_read_issue",
                 "observed_events": count if type(count) is int else None,
-                "measurement_api_calls": len(samples),
-                "events_per_api_call": count / len(samples) if complete and type(count) is int else None,
+                "measurement_api_calls": stream.offered,
+                "events_per_api_call": count / stream.offered if complete and type(count) is int else None,
                 "complete": complete,
                 "scope": "device-wide collector window versus API calls; overlapping gates and background I/O prevent per-call attribution"})
     for population in totals["populations"]:
-        selected = [row for row in samples if row["operation"] == population["operation"]
-                    and row["outcome"] == population["outcome"]
-                    and ("stream" not in population or row.get("stream") == population["stream"])]
+        if samples is not None:
+            selected = [row for row in samples if row["operation"] == population["operation"]
+                        and row["outcome"] == population["outcome"]
+                        and ("stream" not in population or row.get("stream") == population["stream"])]
+            columns = {kind: [row[kind + "_ns"] for row in selected if row[kind + "_ns"] is not None]
+                       for kind in ("api", "response", "scheduling")}
+        else:
+            columns = stream.population_columns(population["operation"], population["outcome"],
+                                                population.get("stream"))
         for kind in ("api", "response", "scheduling"):
-            values = [row[kind + "_ns"] for row in selected if row[kind + "_ns"] is not None]
+            values = columns[kind]
             population[kind + "_mean_ns"] = statistics.mean(values) if values else None
             population[kind + "_min_ns"] = min(values) if values else None
             population[kind + "_stddev_ns"] = statistics.pstdev(values) if values else None
@@ -4045,7 +5541,9 @@ def write_csv_report(root, results):
     fields = ["case_id", "status", "backend", "ack_contract", "durability_tier", "native_durability", "nvmeof_target", "requested_target_cache", "cohort", "profile", "repeat",
               "planned_independent_repetitions", "repetition_mode", "timing_stddev_scope", "value_bytes", "keys",
               "concurrency", "offered_ops_per_second", "observed_calls", "planned_calls",
-              "measurement_rows_complete", "successful_calls", "unsuccessful_calls", "elapsed_seconds",
+              "measurement_rows_complete", "measurement_seconds", "measurement_end",
+              "measurement_operation_ceiling", "successful_calls", "unsuccessful_calls", "elapsed_seconds",
+              "generator_bound", "mean_inflight_calls", "mean_dispatch_gap_us",
               "case_success_calls_per_second", "case_success_logical_keys_per_second", "case_success_value_mib_per_second",
               "operation", "outcome", "population_calls", "population_logical_keys",
               "acknowledgement", "consistency", "replication_factor", "measurement_boundary",
@@ -4068,7 +5566,7 @@ def write_csv_report(root, results):
             job, metrics = result["job"], result.get("metrics", {})
             row = {key: job.get(key) for key in ("backend", "cohort", "profile", "repeat", "keys", "concurrency", "offered_ops_per_second")}
             row["ack_contract"] = ack_contract.selected(job["backend"], job.get("ack_contract", "synced"))
-            row["durability_tier"] = durability_tier(job)
+            row["durability_tier"] = reported_durability_tier(job)
             row["native_durability"] = job.get("native_durability") if job["backend"] == "native" else None
             row["backend"] = comparison_backend(job)
             row["nvmeof_target"] = job.get("nvmeof_target", "kernel" if job["backend"] in NVME_BACKENDS else None)
@@ -4077,6 +5575,9 @@ def write_csv_report(root, results):
                 "direct_file_bdev_no_OS_pagecache" if row["nvmeof_target"] == "spdk" else
                 "buffered_file_page_cache" if row["nvmeof_target"] == "kernel" else None)
             row.update(case_id=result["case_id"], status=result["status"], value_bytes=job["value_size"],
+                       generator_bound=metrics.get("generator_bound"),
+                       mean_inflight_calls=metrics.get("mean_inflight_calls"),
+                       mean_dispatch_gap_us=metrics.get("mean_dispatch_gap_us"),
                        error=result.get("error"), metrics_unavailable=result.get("metrics_unavailable"))
             evidence = result.get("focused_evidence", {})
             media = evidence.get("media_evidence", {})
@@ -4116,7 +5617,11 @@ def write_csv_report(root, results):
             row["resource_evidence"] = analyze.canonical(result.get("resource_evidence"))
             row.update({target: metrics.get(source) for target, source in (
                 ("observed_calls", "offered_calls"), ("planned_calls", "planned_measurement_calls"),
-                ("measurement_rows_complete", "measurement_rows_complete"), ("successful_calls", "success_calls"),
+                ("measurement_rows_complete", "measurement_rows_complete"),
+                ("measurement_seconds", "measurement_seconds"),
+                ("measurement_end", "measurement_end"),
+                ("measurement_operation_ceiling", "measurement_operation_ceiling"),
+                ("successful_calls", "success_calls"),
                 ("unsuccessful_calls", "unsuccessful_calls"), ("elapsed_seconds", "elapsed_seconds"),
                 ("case_success_calls_per_second", "success_calls_per_second"),
                 ("case_success_logical_keys_per_second", "success_logical_keys_per_second"),
@@ -4259,10 +5764,57 @@ def write_diagnostic_report(rows):
     return lines
 
 
+def aborted_report(root):
+    """A bounded report for a campaign that stops on a failed case.
+
+    The full report re-summarizes every completed case (samples, oracle and
+    artifact hashes); with multi-gigabyte duration cells that is not a bounded
+    export. An aborted campaign only needs each case's recorded status, so this
+    reads receipts and never opens samples.csv.
+    """
+    root = Path(root)
+    planned = json.loads((root / "matrix.json").read_text())
+    cases = []
+    completed = 0
+    for job in planned.get("jobs", []):
+        directory = root / "cases" / job["case_id"]
+        receipt_path = directory / "receipt.json"
+        if not receipt_path.exists():
+            cases.append({"case_id": job["case_id"], "job": job, "status": "not_run"})
+            continue
+        try:
+            receipt = json.loads(receipt_path.read_text())
+            status = receipt.get("status")
+            if status not in ("completed", "failed", "not_started", "unknown"):
+                raise ValueError("unexpected receipt status")
+            row = {"case_id": job["case_id"], "job": job, "status": status}
+            if status == "completed":
+                completed += 1
+            if receipt.get("error") is not None:
+                row["error"] = str(receipt["error"])[:2048]
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            row = {"case_id": job["case_id"], "job": job, "status": "failed",
+                   "error": "unreadable case receipt: " + type(exc).__name__ + ": " + str(exc)[:1024]}
+        cases.append(row)
+    return {"schema_version": 1, "complete": False, "aborted": True,
+            "planned_cases": len(cases), "completed_cases": completed,
+            "cases": cases,
+            "interpretation": ["The campaign stopped on a failed case; this bounded report records receipts only and does not re-analyze measurements."]}
+
+
 def report(root):
     root = Path(root)
     planned = json.loads((root / "matrix.json").read_text())
     q0_spec = planned.get("spec", {})
+    if q0_spec.get("selection") in PAPER_SELECTIONS:
+        # A paper case holds the paper client's phases (paper_result.json),
+        # not kv-research samples; summarize_case cannot read it. Its report
+        # is the case receipts.
+        receipts = aborted_report(root)
+        complete = receipts["completed_cases"] == receipts["planned_cases"]
+        return {**receipts, "complete": complete, "aborted": False,
+                "interpretation": ["Each paper case records its phases in paper_result.json; "
+                                   "this report lists the case receipts."]}
     q0_seals = None
     if q0_spec.get("selection") == Q0_SELECTION:
         q0_seals = q0_spec["case_binaries"]
@@ -4272,7 +5824,7 @@ def report(root):
     focused_ids = set()
     for job in planned["jobs"]:
         if "case_kind" in job:
-            validate_focused_job(job)
+            validate_case_job(job)
             if job["case_id"] in focused_ids:
                 raise ValueError("duplicate focused case ID")
             focused_ids.add(job["case_id"])

@@ -41,6 +41,11 @@ struct Case {
     leased: LeasedCase,
     #[serde(default)]
     concurrent: bool,
+    /// Read visibility of the run. `native` is the default; `global_prefix`
+    /// keeps the earlier contract. The recovery oracle is unchanged: it reads
+    /// pinned cut views, which use the global floor in both modes.
+    #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
+    visibility: VisibilityMode,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -60,6 +65,7 @@ impl Case {
             gate_waves: 2 + (seed as usize & 1),
             leased,
             concurrent: false,
+            visibility: VisibilityMode::default(),
         }
     }
     fn value_bytes(&self) -> usize {
@@ -285,6 +291,12 @@ fn workload(case: &Case) -> Vec<Vec<Edit>> {
 /// Capture one protected cut, then compare all point reads AND the entire index
 /// walk to it. Independent scalar latest reads cannot prove batch atomicity.
 fn snapshot(db: &ConcurrentRemoteDatabase) -> Vec<Option<u64>> {
+    // The observation is a checkpoint: in `native` visibility an acknowledged
+    // write can be above the published floor, and a checkpoint must contain
+    // every acknowledged write (native `DbCheckpoint` semantics). Drain first,
+    // as the adapter's `Db::checkpoint` does, so the real-time order rule the
+    // oracle checks is the one both modes provide.
+    db.drain().expect("the observation drains");
     let table = db.hybrid_table();
     let (cut, _pin) = table.pin_checkpoint();
     let page: Vec<_> = pipeline_tests::index_entries(table, KeySpace(0), cut)
@@ -351,9 +363,21 @@ fn write_child(directory: &Path, case: &Case) {
         KeyShape::new_single(4, 8, KeyType::uniform(8)),
         2,
         |config| {
+            config.visibility = case.visibility;
             config.storage.batch_limits.max_operations = 57;
             config.read_cache_bytes = 0;
             leased::configure(config, case.leased);
+            // The bounded matrix reaches sixteen owners at the fixture's two
+            // lanes each; their grant rings alone need 1 GiB, above the
+            // 512 MiB small-fleet default. Charge exactly this shape so the
+            // lane-memory guard is not what the model check measures.
+            let lanes = config.read_lanes.unwrap_or(1);
+            config.read_memory_allowance_bytes = case
+                .owners
+                .saturating_mul(lanes)
+                .saturating_mul(config.read_lane_bytes())
+                .saturating_add(config.read_cache_bytes)
+                .saturating_add(config.max_pending_read_bytes);
         },
         |_| {},
     );
@@ -999,6 +1023,17 @@ fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
 }
 
+/// The soak's read visibility: `TH_MODEL_VISIBILITY=native|global_prefix`,
+/// default `native`. Both modes must pass the same oracle.
+fn model_visibility() -> VisibilityMode {
+    match std::env::var("TH_MODEL_VISIBILITY") {
+        Ok(value) if value == "native" => VisibilityMode::Native,
+        Ok(value) if value == "global_prefix" => VisibilityMode::GlobalPrefix,
+        Ok(value) => panic!("TH_MODEL_VISIBILITY must be native or global_prefix, not {value:?}"),
+        Err(_) => VisibilityMode::default(),
+    }
+}
+
 #[test]
 #[ignore = "long seeded crash sweep; TH_MODEL_SEED=23063 TH_MODEL_ITERATIONS=32"]
 fn write_model_crash_soak() {
@@ -1015,6 +1050,7 @@ fn write_model_crash_soak() {
             env_number("TH_MODEL_HOT", iteration % 2) != 0,
             leased::profile(profile as usize),
         );
+        case.visibility = model_visibility();
         case.gate_waves = env_number("TH_MODEL_GATE_WAVES", case.gate_waves as u64) as usize;
         assert!([2, 3].contains(&case.gate_waves));
         assert!([1, 2, 4].contains(&case.owners));

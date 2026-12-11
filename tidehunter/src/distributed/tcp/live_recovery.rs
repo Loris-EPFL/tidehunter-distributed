@@ -97,6 +97,27 @@ impl Client {
         if limit == 0 || limit > 1024 {
             return Err(TcpError::new("invalid recovery page limit"));
         }
+        // I9, opt-in: under the `committed_witness` contract the replay cut is
+        // the committed-prefix witness, not the owner's CRC-valid scan end. A
+        // frame above it was never acknowledged, so no page may carry it into
+        // the index. A front above the witness is an inconsistency: fail closed
+        // instead of replaying an unbounded suffix. Under the default `native`
+        // contract the cut is absent and replay keeps the owner's contiguous
+        // CRC-valid prefix, exactly as native Tidehunter does.
+        let through = self.live_committed_end(source_epoch);
+        if let Some(end) = through {
+            if require_end > end || from > end {
+                return Err(TcpError::new(format!(
+                    "live replay front {require_end} is above the committed witness {end}"
+                )));
+            }
+            if from == end {
+                return Ok(RecoveryPage {
+                    batches: Vec::new(),
+                    next: None,
+                });
+            }
+        }
         let config = self
             .live_config
             .clone()
@@ -105,18 +126,21 @@ impl Client {
             .live_pool
             .clone()
             .ok_or_else(|| TcpError::new("live controller pool unavailable"))?;
-        // Bound the retained decoded page independently of the number of tiny
-        // batches a peer might return. A single large batch remains admissible.
+        // One batch is the largest retained unit, so its encoded bytes bound a
+        // single frame. The page byte budget itself is the owner's
+        // `max_frame_bytes`: it stops a page at `max_frame_bytes - 32` of frame
+        // bytes, and the client re-checks that total below. Sizing the page by
+        // `max_inflight_bytes / batch_limits.max_encoded_bytes` instead charged
+        // every page for a worst-case batch, which collapsed a page of small
+        // batches to a handful of batches and made replay pay a control round
+        // trip per few kilobytes. Adjacent frames are still read as one SQE:
+        // `LiveIo::plan_reads` merges contiguous ranges.
         let per_batch = self
             .expected
             .batch_limits
             .max_encoded_bytes
             .saturating_add(8);
-        let page_limit = (config.max_inflight_bytes / per_batch.max(1))
-            .max(1)
-            .min(limit)
-            .min(self.page_limit)
-            .min(256);
+        let page_limit = limit.min(self.page_limit).min(256);
         // The owner incarnation this reopen sees. The first page attempt may
         // adopt a leftover controller only when its durable intent was created
         // against this same owner process.
@@ -135,6 +159,7 @@ impl Client {
                 source_epoch,
                 from,
                 require_end,
+                through,
                 page_limit,
                 per_batch,
                 cursor,
@@ -190,6 +215,7 @@ impl Client {
         source_epoch: u64,
         from: u64,
         require_end: u64,
+        through: Option<u64>,
         page_limit: usize,
         per_batch: usize,
         cursor: usize,
@@ -209,6 +235,7 @@ impl Client {
                     from,
                     limit: page_limit,
                     require_end,
+                    through,
                 })
                 .map_err(RecoveryAttemptError::fatal)?;
             self.validate_live_recovery_page(
@@ -263,6 +290,25 @@ impl Client {
         source_epoch: u64,
         adoption: ControllerAdoption,
     ) -> Result<Vec<(CompleteBatch, DurableBatch)>, RecoveryAttemptError> {
+        // The owner stops a page at `max_frame_bytes - 32` of frame bytes, and
+        // returns a first group that exceeds that bound whole, so a legitimate
+        // page holds at most one frame plus one group of frame bytes. Mirror
+        // that rule so a peer cannot hand the merge unbounded retained bytes:
+        // the page count no longer supplies the byte bound.
+        let page_budget = self
+            .frame_limit
+            .saturating_add(self.expected.group_limits.max_encoded_bytes);
+        let mut page_bytes = 0usize;
+        for entry in &page.entries {
+            page_bytes = page_bytes
+                .checked_add(usize::try_from(entry.len).map_err(TcpError::component)?)
+                .ok_or_else(|| TcpError::new("live recovery page exceeds its byte budget"))?;
+        }
+        if page_bytes > page_budget {
+            return Err(RecoveryAttemptError::fatal(TcpError::new(
+                "live recovery page exceeds its byte budget",
+            )));
+        }
         let mut batches = Vec::with_capacity(page.entries.len());
         let mut index = 0;
         while index < page.entries.len() {

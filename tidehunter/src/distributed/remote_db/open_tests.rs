@@ -117,6 +117,20 @@ fn open_write_reopen_read_on_the_synchronous_tier() {
     open_write_reopen_read(Fixture::new().synchronous());
 }
 
+/// The recovered prefix does not depend on the read-visibility mode: a
+/// `global_prefix` deployment recovers exactly what a `native` one does.
+#[test]
+fn open_write_reopen_read_under_global_prefix_visibility() {
+    open_write_reopen_read(Fixture::new().global_prefix());
+}
+
+/// Parallel publication changes when the global state advances, never what
+/// recovery keeps: a reopen replays exactly what the default mode replays.
+#[test]
+fn open_write_reopen_read_under_parallel_publication() {
+    open_write_reopen_read(Fixture::new().parallel());
+}
+
 /// The previous serving generation is still Active at the crash: no shutdown
 /// snapshot, so the reopen has no stored front for it and replays it from its
 /// start. The owner seals it at the new fence; asking for its pages before
@@ -147,6 +161,22 @@ fn a_crash_with_an_active_generation_replays_it_on_the_native_tier() {
 #[test]
 fn a_crash_with_an_active_generation_replays_it_on_the_synchronous_tier() {
     crash_then_reopen(Fixture::new().synchronous());
+}
+
+/// A crash and reopen keep every acknowledged batch under `global_prefix` too:
+/// the visibility mode changes when a live reader can see a batch, never what
+/// recovery keeps.
+#[test]
+fn a_crash_with_an_active_generation_replays_it_under_global_prefix_visibility() {
+    crash_then_reopen(Fixture::new().global_prefix());
+}
+
+/// A crash and reopen keep every acknowledged batch under parallel publication
+/// too: the tracker advances the prefix off the acknowledgement path, and the
+/// recovered state is the same WAL replay the default mode performs.
+#[test]
+fn a_crash_with_an_active_generation_replays_it_under_parallel_publication() {
+    crash_then_reopen(Fixture::new().parallel());
 }
 
 /// An older Sealed generation (a clean close) and an Aborted reservation whose
@@ -231,6 +261,30 @@ fn non_default_native_values_reach_the_table() {
     assert_eq!(
         db.core.config.index.relocation_max_reclaim_pct, 25,
         "the relocation passes read the same single value"
+    );
+}
+
+#[test]
+fn cpu_dma_latency_is_opt_in_and_serializes_only_when_enabled() {
+    let fixture = Fixture::new();
+    let mut value = serde_json::to_value(&fixture.config).expect("config to json");
+    assert!(
+        value.get("cpu_dma_latency").is_none(),
+        "an inactive request stays out of the document"
+    );
+    let parsed: RemoteDatabaseConfig = serde_json::from_value(value.clone()).expect("parse");
+    assert!(!parsed.cpu_dma_latency, "an absent key means off");
+    value["cpu_dma_latency"] = serde_json::json!(true);
+    let parsed: RemoteDatabaseConfig = serde_json::from_value(value).expect("parse");
+    assert!(
+        parsed.cpu_dma_latency,
+        "an explicit true enables the request"
+    );
+    let serialized = serde_json::to_value(&parsed).expect("config to json");
+    assert_eq!(
+        serialized["cpu_dma_latency"],
+        serde_json::json!(true),
+        "an enabled request round-trips"
     );
 }
 

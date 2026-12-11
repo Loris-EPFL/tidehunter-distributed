@@ -1,0 +1,459 @@
+"""Offline gates for the W4 paper replica: the job builder, the client argv,
+the report parser and the dry-run time model. No fleet, no cloud, no binary."""
+import json
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cloud_campaign
+import paper_campaign
+
+
+class JobBuilderTest(unittest.TestCase):
+    def test_make_jobs_counts_match_the_reviewed_counts(self):
+        for selection, count in ((paper_campaign.NATIVE, 3), (paper_campaign.DIST, 3),
+                                 (paper_campaign.REHEARSAL, 7)):
+            jobs = paper_campaign.make_jobs(selection)
+            self.assertEqual(len(jobs), count)
+            # Paper jobs are not kv-research cells (no `mix`), so they stay out
+            # of FOCUSED_COUNTS; the spec job_count derives from the matrix.
+            self.assertNotIn(selection, cloud_campaign.FOCUSED_COUNTS)
+            ids = [job["case_id"] for job in jobs]
+            self.assertEqual(len(ids), len(set(ids)), "duplicate case id")
+
+    def test_make_jobs_is_deterministic(self):
+        for selection in paper_campaign.SELECTIONS:
+            first = paper_campaign.make_jobs(selection)
+            second = paper_campaign.make_jobs(selection)
+            self.assertEqual(json.dumps(first, sort_keys=True),
+                             json.dumps(second, sort_keys=True))
+
+    def test_jobs_pass_the_focused_review(self):
+        for selection in paper_campaign.SELECTIONS:
+            for job in paper_campaign.make_jobs(selection):
+                cloud_campaign.validate_focused_job(job)
+
+    def test_focused_matrix_dispatch_matches_the_builder(self):
+        for selection in paper_campaign.SELECTIONS:
+            dispatched = cloud_campaign.make_focused_matrix(selection)
+            self.assertEqual([job["case_id"] for job in dispatched],
+                             [job["case_id"] for job in paper_campaign.make_jobs(selection)])
+
+    def test_selection_owner_hosts(self):
+        self.assertEqual(cloud_campaign.selection_owner_hosts(paper_campaign.NATIVE), 0)
+        self.assertEqual(cloud_campaign.selection_owner_hosts(paper_campaign.DIST), 5)
+        self.assertEqual(cloud_campaign.selection_owner_hosts(paper_campaign.REHEARSAL), 5)
+
+    def test_dist_job_carries_its_fleet_fields(self):
+        job = paper_campaign.make_jobs(paper_campaign.DIST)[0]
+        self.assertEqual(job["backend"], "tidehunter_nvme_rdma")
+        self.assertEqual(job["owner_count"], 5)
+        self.assertEqual(job["nvmeof_route"], "live")
+        self.assertEqual(job["durability_tier"], "native")
+        self.assertEqual(job["owner_wal_geometry"], "paper")
+        self.assertEqual(job["coordinator_cache_bytes"], paper_campaign.PAPER_COORDINATOR_CACHE_BYTES)
+        self.assertEqual(len(job["paper"]["cache_off_workloads"]), 2)
+        self.assertEqual(job["remote_config_overrides"],
+                         cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
+        # 32-entry queues: the coordinator's RDMA memory-region budget must
+        # hold one controller per owner export across a whole case.
+        self.assertEqual(job["live_io_queue_size"], 32)
+
+    def test_native_job_has_no_owner_fields(self):
+        job = paper_campaign.make_jobs(paper_campaign.NATIVE)[0]
+        self.assertEqual(job["backend"], "native")
+        self.assertNotIn("owner_count", job)
+        self.assertNotIn("nvmeof_route", job)
+        self.assertNotIn("remote_config_overrides", job)
+
+    def test_rehearsal_modes_are_the_error_prone_first_set(self):
+        modes = [job["paper"]["mode"] for job in paper_campaign.make_jobs(paper_campaign.REHEARSAL)]
+        self.assertEqual(modes, ["lifecycle", "digest", "memcap", "fillrate", "fillrate",
+                                 "case", "case"])
+
+
+class ScalePointTest(unittest.TestCase):
+    def test_scale_factor_and_map_cache(self):
+        # s = 117 GiB / 256 GiB; round(100 x 0.457) = 46 one-GiB maps.
+        self.assertEqual(paper_campaign.scale_factor(), 117 / 256)
+        self.assertEqual(paper_campaign.paper_max_maps(), 46)
+
+    def test_every_dataset_exceeds_the_host_ram(self):
+        # Larger than memory on the uncapped native host at every value size.
+        for value_size in paper_campaign.PAPER_VALUE_SIZES:
+            entries = paper_campaign.paper_entries(value_size)
+            self.assertEqual(entries, paper_campaign.PAPER_DATA_BYTES // (32 + value_size))
+            self.assertGreater(entries * (32 + value_size) * 1.1,
+                               paper_campaign.PAPER_HOST_RAM_BYTES)
+
+
+class WorkloadTest(unittest.TestCase):
+    def test_thirteen_workloads_in_order(self):
+        workloads = paper_campaign.paper_workloads()
+        self.assertEqual(len(workloads), 13)
+        names = [w["name"] for w in workloads]
+        self.assertEqual(names[:6], ["read-get-t0", "read-get-t2", "read-exists-t0",
+                                     "read-exists-t2", "read-lt-t0", "read-lt-t2"])
+        self.assertEqual(names[6:12], ["mix50-get-t0", "mix50-get-t2", "mix50-exists-t0",
+                                       "mix50-exists-t2", "mix50-lt-t0", "mix50-lt-t2"])
+        self.assertEqual(names[12], "write")
+
+    def test_write_workload_is_theta_independent(self):
+        # read_percentage 0 makes every mixed operation a write; with the client
+        # defaults delete_ratio = overwrite_ratio = 0 every write is a fresh
+        # insert, which never consults the Zipf draw.
+        write = paper_campaign.paper_workloads()[12]
+        self.assertEqual(write["read_percentage"], 0)
+        self.assertEqual(write["zipf"], 0.0)
+
+    def test_read_percentages_and_modes(self):
+        workloads = paper_campaign.paper_workloads()
+        for w in workloads[:6]:
+            self.assertEqual(w["read_percentage"], 100)
+        for w in workloads[6:12]:
+            self.assertEqual(w["read_percentage"], 50)
+        self.assertEqual(workloads[0]["read_mode"], "get")
+        self.assertEqual(workloads[4]["read_mode"], "lt")
+
+    def test_write_workloads_record_the_offset_reuse_deviation(self):
+        workloads = paper_campaign.paper_workloads()
+        # Read-only workloads (percentage 100) do not write; the mix50 (50) and
+        # write (0) workloads restart at the same offset and carry the note.
+        for w in workloads[:6]:
+            self.assertNotIn("write_offset_reuse", w)
+        for w in workloads[6:]:
+            self.assertIn("write_offset_reuse", w)
+            self.assertIn("overwrites", w["write_offset_reuse"])
+
+
+class ClientArgvTest(unittest.TestCase):
+    PAPER = {"client_backend": "dist", "threads": 36, "writes_per_thread": 10,
+             "value_size": 64, "key_len": 32, "max_maps": 12}
+
+    def test_fill_argv(self):
+        argv = paper_campaign._client_argv("/bin/paper-benchmark", self.PAPER, "fill",
+                                           db_path="/db", config_document="/cfg.json")
+        self.assertIn("--db-path", argv)
+        self.assertEqual(argv[argv.index("--db-path") + 1], "/db")
+        self.assertIn("--distributed-config", argv)
+        self.assertEqual(argv[argv.index("--distributed-config") + 1], "/cfg.json")
+        self.assertEqual(argv[argv.index("--mixed-duration-secs") + 1], "0")
+        self.assertEqual(argv[argv.index("--write-threads") + 1], "36")
+        self.assertEqual(argv[argv.index("--max-maps") + 1], "12")
+        self.assertEqual(argv[argv.index("--snapshot-written-bytes") + 1],
+                         str(paper_campaign.PAPER_SNAPSHOT_WRITTEN_BYTES))
+        self.assertEqual(argv[argv.index("--pause-between-phases-secs") + 1], "0")
+
+    def test_both_clients_bound_dirty_keys(self):
+        # Without the paper's 1024 the native 64 B fill ran out of memory; the
+        # distributed coordinator builds its index from the same parameters.
+        for backend in ("thdb", "dist"):
+            argv = paper_campaign._client_argv("/bin/paper-benchmark",
+                                               dict(self.PAPER, client_backend=backend),
+                                               "fill", db_path="/db")
+            self.assertEqual(argv[argv.index("--max-dirty-keys") + 1], "1024")
+
+    def test_workload_argv_reuses_and_sets_the_read(self):
+        mixed = {"duration": 180, "read_mode": "lt:4", "read_percentage": 50, "zipf": 2.0}
+        argv = paper_campaign._client_argv("/bin/paper-benchmark", self.PAPER, mixed,
+                                           db_path="/db", config_document="/cfg.json",
+                                           mixed=mixed)
+        self.assertIn("--reuse", argv)
+        self.assertEqual(argv[argv.index("--reuse") + 1], "/db")
+        self.assertEqual(argv[argv.index("--read-mode") + 1], "lt:4")
+        self.assertEqual(argv[argv.index("--read-percentage") + 1], "50")
+        self.assertEqual(argv[argv.index("--zipf-exponent") + 1], "2.0")
+        self.assertEqual(argv[argv.index("--mixed-duration-secs") + 1], "180")
+        self.assertEqual(argv[argv.index("--mixed-threads") + 1], "36")
+        self.assertEqual(argv[argv.index("--snapshot-written-bytes") + 1],
+                         str(paper_campaign.PAPER_SNAPSHOT_WRITTEN_BYTES))
+
+    def test_native_argv_has_no_distributed_config(self):
+        paper = dict(self.PAPER, client_backend="thdb")
+        argv = paper_campaign._client_argv("/bin/paper-benchmark", paper, "fill", db_path="/db")
+        self.assertNotIn("--distributed-config", argv)
+        self.assertEqual(argv[argv.index("--backend") + 1], "thdb")
+        self.assertEqual(argv[argv.index("--snapshot-written-bytes") + 1],
+                         str(paper_campaign.PAPER_SNAPSHOT_WRITTEN_BYTES))
+
+    def test_digest_argv(self):
+        argv = paper_campaign._client_argv("/bin/paper-benchmark", self.PAPER, "fill",
+                                           db_path="/db", config_document="/cfg.json",
+                                           digest_dir="/digest")
+        self.assertEqual(argv[argv.index("--digest-dir") + 1], "/digest")
+
+
+class ReportParseTest(unittest.TestCase):
+    def test_parse_throughput_and_latency(self):
+        # A measured-workload invocation reports the mixed phase and its latency.
+        text = ("[124] Mixed test done in 180s: 50.5K ops/s, 1.0Mb/sec\n"
+                "[125] Latency(mcs): p50: 10.0, p90: 20.0, p99: 30.0, p99.9: 40.0, "
+                "p99.99: 50.0, p99.999: 60.0\n")
+        parsed = paper_campaign._parse_report(text)
+        self.assertEqual(parsed["ops_per_second"], 50_500.0)
+        self.assertEqual(parsed["latency_micros"]["p50"], 10.0)
+        self.assertEqual(parsed["latency_micros"]["p99.999"], 60.0)
+
+    def test_parse_without_latency_row(self):
+        parsed = paper_campaign._parse_report("[1] Write test done in 5s: 2.00M writes/s, 0b/sec\n")
+        self.assertEqual(parsed["ops_per_second"], 2_000_000.0)
+        self.assertNotIn("latency_micros", parsed)
+
+    def test_parse_the_client_histogram_bucket_ranges(self):
+        # The exact line the paper client printed on GCP (W4 rehearsal).
+        text = ("[1796864468698] Latency(mcs): p50: 131..=131, p90: 213..=213, "
+                "p99: 328..=328, p99.9: 497..=497, p99.99: 1815..=1815, "
+                "p99.999: 4207..=4223, 3 out of bound\n"
+                "[1796864468698] Write test done in 20.261819527s: 248.00K writes/s, 15Mb/sec\n")
+        parsed = paper_campaign._parse_report(text)
+        self.assertEqual(parsed["ops_per_second"], 248_000.0)
+        self.assertEqual(parsed["latency_micros"]["p50"], 131.0)
+        self.assertEqual(parsed["latency_micros"]["p99.999"], 4223.0)
+        self.assertEqual(parsed["latency_micros_bucket"]["p99.999"], [4207.0, 4223.0])
+
+    def test_scrape_metrics_reads_labelled_histogram_counts(self):
+        # The client's histograms carry a db label, so a sample line reads
+        # bench_writes_count{db="tidehunter"} 1200; only the _count sample of
+        # the requested db counts, and _sum/_bucket lines are ignored.
+        body = (
+            "# HELP bench_writes bench_writes\n"
+            'bench_writes_count{db="tidehunter"} 1200\n'
+            'bench_writes_sum{db="tidehunter"} 99999\n'
+            'bench_writes_bucket{db="tidehunter",le="1"} 5\n'
+            'bench_reads_count{db="tidehunter"} 340\n'
+            'bench_writes_count{db="tidehunter-distributed"} 77\n'
+        ).encode("utf-8")
+        response = mock.MagicMock()
+        response.read.return_value = body
+        response.__enter__.return_value = response
+        with mock.patch.object(paper_campaign.urllib.request, "urlopen",
+                               return_value=response):
+            point = paper_campaign._scrape_metrics("tidehunter")
+        self.assertEqual(point, {"writes": 1200, "reads": 340})
+
+    def test_parse_raw_phase_line_is_the_exact_rate(self):
+        text = "[1733123456789] RAW phase=mixed ops=9060000 elapsed_ns=180000000000\n"
+        raw = paper_campaign._parse_raw(text)
+        self.assertEqual(raw["phase"], "mixed")
+        self.assertEqual(raw["ops"], 9060000)
+        self.assertEqual(raw["elapsed_ns"], 180000000000)
+        self.assertAlmostEqual(raw["ops_per_second"], 9060000 / 180.0)
+        self.assertIsNone(paper_campaign._parse_raw("no raw line here"))
+
+
+class PaperArmGuardTest(unittest.TestCase):
+    """The distributed paper client must execute the P publication arm."""
+
+    def _api(self):
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        return api
+
+    def test_guard_accepts_the_p_document(self):
+        options = {"external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)}
+        paper_campaign._admit_paper_arm(options, self._api())
+
+    def test_guard_refuses_a_wrong_or_missing_arm(self):
+        for bad in ({"external_remote_config": {"parallel_publication": False,
+                                                "leased_seal_mode": "adaptive",
+                                                "publication_defer_finalize": False}},
+                    {"external_remote_config": {"parallel_publication": True}},
+                    {}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                paper_campaign._admit_paper_arm(bad, self._api())
+
+    def test_prepared_document_refuses_a_d_arm_document_without_stopping_owners(self):
+        # A D-arm document must refuse the case. The owners prepare_tide started
+        # are stopped by the case runner's finally, not here, so a cleanup
+        # failure cannot mask the refusal.
+        controller = mock.MagicMock()
+        controller.prepare_tide.return_value = {
+            "external_remote_config": {"parallel_publication": False,
+                                       "leased_seal_mode": "adaptive",
+                                       "publication_defer_finalize": False},
+            "path": "/prepared-db"}
+        with self.assertRaises(ValueError):
+            paper_campaign._prepared_document(controller, {}, Path("/case"), self._api())
+        controller.stop_tide.assert_not_called()
+
+    def test_prepared_document_returns_the_document_for_the_p_arm(self):
+        controller = mock.MagicMock()
+        controller.prepare_tide.return_value = {
+            "external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
+            "path": "/prepared-db"}
+        document, options = paper_campaign._prepared_document(
+            controller, {}, Path("/case"), self._api())
+        controller.stop_tide.assert_not_called()
+        self.assertEqual(options["path"], "/prepared-db")
+
+    def test_prepared_document_applies_the_job_p_arm_overrides(self):
+        # The prepared remote.json carries prepare-process defaults. The job's
+        # P overrides are applied to the client-facing document before the guard.
+        controller = mock.MagicMock()
+        controller.prepare_tide.return_value = {
+            "external_remote_config": {"parallel_publication": False,
+                                       "leased_seal_mode": "adaptive",
+                                       "publication_defer_finalize": False},
+            "path": "/prepared-db"}
+        job = {"remote_config_overrides": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)}
+        _, options = paper_campaign._prepared_document(
+            controller, job, Path("/case"), self._api())
+        remote = options["external_remote_config"]
+        self.assertIs(remote["parallel_publication"], True)
+        self.assertEqual(remote["leased_seal_mode"], "work_conserving")
+        self.assertIs(remote["publication_defer_finalize"], True)
+
+    def test_run_case_refused_case_propagates_the_case_error_not_the_cleanup_error(self):
+        # A refused paper case started the owners. Its cleanup can fail (an owner
+        # that never served a target has no complete live-target shutdown proof).
+        # The case error must still propagate; the cleanup failure is contained so
+        # it cannot abort the window as an infrastructure error.
+        class _Refused(ValueError):
+            pass
+
+        class _CleanupError(Exception):
+            pass
+
+        controller = mock.MagicMock()
+        controller.root = Path("/root")
+        controller.config = {"binary_blake2b512": "x" * 128}
+        controller.active_tide = None
+        controller.active_backend = None
+        controller.shared_tide = None
+
+        def stop_tide():
+            # The quiescent stop (no active tide) is a no-op; the cleanup stop
+            # after the refused case fails the way admit_live_shutdown does.
+            if controller.active_tide is not None:
+                raise _CleanupError("Tidehunter exact unit cleanup incomplete: "
+                                    "live target shutdown unconfirmed")
+
+        controller.stop_tide.side_effect = stop_tide
+        api = mock.MagicMock()
+        api.cloud_campaign = mock.MagicMock()
+        api.SafetyError = _Refused
+        api.InfrastructureError = _CleanupError
+
+        def refuse(ctrl, job, api_):
+            ctrl.active_tide = (job, Path("/root/cases/c1"), [0, 1, 2, 3, 4])
+            raise _Refused("prepared remote document is not the P publication arm")
+
+        job = {"case_id": "CBPD-refused-r0-abc",
+               "backend": "tidehunter_nvme_rdma", "selection": paper_campaign.DIST}
+        with mock.patch.object(paper_campaign, "run_paper_case", refuse):
+            with self.assertRaises(_Refused):
+                paper_campaign.run_case(controller, job, api)
+        # The cleanup was attempted: the quiescent stop plus the finally stop.
+        self.assertGreaterEqual(controller.stop_tide.call_count, 2)
+
+
+class DryRunModelTest(unittest.TestCase):
+    def test_every_case_has_a_positive_estimate(self):
+        for selection in paper_campaign.SELECTIONS:
+            for job in paper_campaign.make_jobs(selection):
+                self.assertGreater(paper_campaign.dry_run_case_minutes(job), 0)
+
+    def test_lifecycle_and_fillrate_use_their_branches(self):
+        rehearsal = paper_campaign.make_jobs(paper_campaign.REHEARSAL)
+        lifecycle = rehearsal[0]["paper"]
+        # lifecycle: cycles x (entries/rate + 60), not the workload formula.
+        expected = lifecycle["cycles"] * (lifecycle["entries"] / paper_campaign.DRY_RUN_DIST_FILL_RATE + 60) / 60
+        self.assertAlmostEqual(paper_campaign.dry_run_case_minutes(rehearsal[0]), round(expected, 1), delta=0.2)
+        sizes = [job["paper"]["value_size"] for job in rehearsal if job["paper"]["mode"] == "fillrate"]
+        self.assertEqual(sizes, [64, 1024])
+
+
+class PaperReportTest(unittest.TestCase):
+    """The final report of a paper window reads receipts, not kv-research samples."""
+
+    def test_report_lists_paper_case_receipts(self):
+        jobs = paper_campaign.make_jobs(paper_campaign.REHEARSAL)[:2]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "matrix.json").write_text(json.dumps(
+                {"schema_version": 1, "jobs": jobs,
+                 "spec": {"selection": paper_campaign.REHEARSAL}}))
+            for job in jobs:
+                case = root / "cases" / job["case_id"]
+                case.mkdir(parents=True)
+                (case / "receipt.json").write_text(json.dumps({"status": "completed"}))
+            report = cloud_campaign.report(root)
+            self.assertEqual((report["complete"], report["planned_cases"],
+                              report["completed_cases"]), (True, 2, 2))
+            (root / "cases" / jobs[1]["case_id"] / "receipt.json").write_text(
+                json.dumps({"status": "failed", "error": "x"}))
+            self.assertIs(cloud_campaign.report(root)["complete"], False)
+
+
+class FabricsReleaseTest(unittest.TestCase):
+    """A distributed client must delete every NVMe-oF controller it connected."""
+
+    def test_released_controllers_report_no_leak(self):
+        scans = iter([{"nvme1", "nvme7"}, {"nvme1"}])
+        with mock.patch.object(paper_campaign, "_fabrics_controllers", lambda: next(scans)), \
+                mock.patch.object(paper_campaign.time, "sleep"):
+            _, leaked = paper_campaign._await_fabrics_release({"nvme1"})
+        self.assertEqual(leaked, [])
+
+    def test_a_controller_left_after_the_bound_is_reported(self):
+        with mock.patch.object(paper_campaign, "_fabrics_controllers",
+                               lambda: {"nvme1", "nvme7"}), \
+                mock.patch.object(paper_campaign.time, "sleep"):
+            _, leaked = paper_campaign._await_fabrics_release({"nvme1"})
+        self.assertEqual(leaked, ["nvme7"])
+
+
+class ReopenProbeTest(unittest.TestCase):
+    """The fillrate reopen probe and its reopen-seconds parsing."""
+
+    def test_reopen_seconds_parses_the_stamped_log_lines(self):
+        text = "[1000] BENCHMARK_START\n[2500] Distributed effective configuration: x\n"
+        self.assertEqual(paper_campaign._reopen_seconds(text), 1.5)
+
+    def test_reopen_seconds_is_none_when_a_marker_is_missing(self):
+        self.assertIsNone(paper_campaign._reopen_seconds("BENCHMARK_START\nno config\n"))
+        self.assertIsNone(paper_campaign._reopen_seconds(""))
+
+    def test_fillrate_prepares_once_and_probes_the_reopen(self):
+        # One size per case: the guest keys prepared owner state by case, so
+        # a second prepare inside one case collides.
+        paper = {"mode": "fillrate", "client_backend": "dist", "threads": 36,
+                 "writes_per_thread": 10, "key_len": 32, "max_maps": 6, "value_size": 64,
+                 "entries": 1000, "fillrate_seconds": 5}
+        controller = mock.MagicMock()
+        def fake_prepare(jb, directory):
+            # Mirror prepare_tide: the coordinator database is directory/"database".
+            return {"external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
+                    "path": str(Path(directory) / "database")}
+
+        controller.prepare_tide.side_effect = fake_prepare
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        job = {"case_id": "CBPR-fillrate-r0-test", "selection": paper_campaign.REHEARSAL,
+               "backend": "tidehunter_nvme_rdma", "owner_count": 5}
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kw):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("[1000] BENCHMARK_START\n"
+                           "[2500] Distributed effective configuration: x\n")
+            return {"clean_exit": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_fillrate(controller, job, paper,
+                                                     "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual(controller.prepare_tide.call_count, 1)
+        self.assertEqual(len(result["fills"]), 1)
+        self.assertEqual(result["fills"][0]["value_size"], 64)
+        self.assertEqual(result["fills"][0]["reopen_seconds_after_rate"], 1.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

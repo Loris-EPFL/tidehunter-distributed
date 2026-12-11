@@ -1,5 +1,6 @@
 //! Linux system interface of the leased live NVMe-oF route: io_uring, eventfd,
-//! CPU affinity, block-device numbers, `O_DIRECT` and file preallocation.
+//! CPU affinity, block-device numbers, `O_DIRECT`, file preallocation and
+//! page-cache dropping.
 //!
 //! This is the only target-specific boundary of the distributed build. Other
 //! targets compile an unsupported stand-in whose operations fail. Every remote
@@ -20,21 +21,36 @@ pub(crate) use imp::*;
     expect(dead_code, reason = "only the Linux ring reads submissions")
 )]
 pub(crate) enum Sqe {
+    /// `fixed_file` sends `fd` as an index into the ring's registered file
+    /// table (`IOSQE_FIXED_FILE`) instead of as a descriptor.
     Read {
         fd: std::os::fd::RawFd,
         buf: *mut u8,
         len: u32,
         offset: u64,
+        fixed_file: bool,
     },
     /// `data_sync` requests `RWF_DSYNC` (FUA on a block namespace).
+    /// `fixed_file` is the same registered-file index as on `Read`.
     Write {
         fd: std::os::fd::RawFd,
         buf: *const u8,
         len: u32,
         offset: u64,
         data_sync: bool,
+        fixed_file: bool,
     },
+    /// `fixed_file` is the same registered-file index as on `Read`.
     DataSync {
         fd: std::os::fd::RawFd,
+        fixed_file: bool,
     },
+    /// Wait until `fd` reports `POLLIN`. The owner uses it on the worker wake
+    /// eventfd, so a producer or committer write posts a CQE and wakes a
+    /// blocked `io_uring_enter`; the eventfd counter is read by the owner when
+    /// the completion is reaped. One-shot: the owner re-arms it.
+    PollAdd { fd: std::os::fd::RawFd },
+    /// Remove the poll request whose user data is `target` (the kernel's
+    /// `IORING_OP_POLL_REMOVE`).
+    PollRemove { target: u64 },
 }

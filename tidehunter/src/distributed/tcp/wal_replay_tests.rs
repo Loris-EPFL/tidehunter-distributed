@@ -319,8 +319,9 @@ const BARRIER_CAP: Duration = Duration::from_millis(500);
 #[test]
 fn replay_page_barrier_names_the_flush_barrier_timeout() {
     let mut source = PageSource::new(PARTITION_BARRIER);
-    // Both readers connect before the flusher is held: a Status handshake is
-    // an exclusive control and would itself wait at the held barrier.
+    // Both readers connect before the flusher is held. The Status handshake no
+    // longer joins the flush barrier; the page request below is the control
+    // that waits at the held barrier.
     let mut blocked = source.client();
     let mut released = source.client();
     let log = source.fixture.node.log_for_test(2);
@@ -368,6 +369,13 @@ fn replay_page_barrier_names_the_flush_barrier_timeout() {
         3,
         "the released page returned {} batches",
         page.batches.len()
+    );
+    let stats = released
+        .partition_stats()
+        .expect("the owner serves diagnostics after a barrier timeout");
+    assert_eq!(
+        stats.control.flush_barrier_expired, 1,
+        "the one timed-out barrier is counted exactly once"
     );
 }
 
@@ -473,7 +481,6 @@ fn replay_page_completes_while_a_stream_request_is_active() {
 #[test]
 fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
     let mut source = PageSource::new(PARTITION_FULL_QUEUE);
-    let mut client = source.client();
     let log = source.fixture.node.log_for_test(2);
     let (_, persist_resume) = log.pause_next_persist();
     // The pending append makes the barrier persist; either the log's syncer or
@@ -484,9 +491,12 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
         .node
         .control
         .set_flush_barrier_cap_for_test(Duration::ZERO);
+    // Status no longer joins the flush barrier: the read-only `Stats` request
+    // is the vehicle that fills the queue with barrier sends.
+    let flush_queue = u64::try_from(control::FLUSH_QUEUE).expect("the queue bound fits");
     let mut rejected = false;
-    for _ in 0..control::FLUSH_QUEUE + 4 {
-        match client.status() {
+    for id in 0..flush_queue + 4 {
+        match source.fixture.node.barrier_control_for_test(id) {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     error.to_string().contains("flush queue is full"),
@@ -510,7 +520,11 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
     );
     // The owner still schedules and answers controls: the next one takes the
     // same typed rejection promptly instead of hanging on the queue lock.
-    let again = client.status().expect_err("the queue is still full");
+    let again = source
+        .fixture
+        .node
+        .barrier_control_for_test(flush_queue + 4)
+        .expect_err("the queue is still full");
     assert_eq!(
         again.kind(),
         std::io::ErrorKind::WouldBlock,
@@ -525,8 +539,9 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
         .set_flush_barrier_cap_for_test(WAIT_CAP);
     let answered_by = Instant::now() + WAIT_CAP;
     let mut answered = false;
+    let mut id = flush_queue + 5;
     while Instant::now() < answered_by {
-        match client.status() {
+        match source.fixture.node.barrier_control_for_test(id) {
             Ok(_) => {
                 answered = true;
                 break;
@@ -541,7 +556,7 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
             }
             Err(error) => panic!("an unexpected control failure while draining: {error}"),
         }
-        std::thread::yield_now();
+        id += 1;
     }
     assert!(
         answered,
@@ -555,7 +570,7 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
 #[test]
 fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
     let mut source = PageSource::new(PARTITION_SHUTDOWN);
-    let mut client = source.client();
+    let flush_queue = u64::try_from(control::FLUSH_QUEUE).expect("the queue bound fits");
     let log = source.fixture.node.log_for_test(2);
     let (_, persist_resume) = log.pause_next_persist();
     // The pending append makes the barrier persist; either the log's syncer or
@@ -568,8 +583,8 @@ fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
         .set_flush_barrier_cap_for_test(Duration::ZERO);
     // Fill the channel with the barriers of timed-out controls.
     let mut full = false;
-    for _ in 0..control::FLUSH_QUEUE + 4 {
-        match client.status() {
+    for id in 0..flush_queue + 4 {
+        match source.fixture.node.barrier_control_for_test(id) {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 full = true;
                 break;

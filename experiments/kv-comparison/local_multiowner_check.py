@@ -135,7 +135,9 @@ def local_config(token, binary, libs, fixture, owners, wal_prewrite,
               'fleet': {'run_id': token, 'data_root': str(fixture),
                         'coordinator': {'instance_id': 'local-client', 'address': '127.0.0.1'},
                         'nodes': [{'index': 0, 'instance_id': 'local-owner-host', 'address': '127.0.0.1'}],
-                        'client_cpus': 4, 'client_memory_mib': 2048,
+                        # The reviewed M3 cells pin four lanes with 64 MiB
+                        # rings, so the read charge needs over 2 GiB.
+                        'client_cpus': 4, 'client_memory_mib': 4096,
                         'server_cpus': 4, 'server_memory_mib': 8192},
               'spec': {'mode': 'standard-with-live-nvmeof', 'selection': 'nvmeof_m3_t1',
                        'backends': list(backends), 'hard_deadline_seconds': 600,

@@ -78,13 +78,59 @@ class QualificationBootstrapTests(unittest.TestCase):
             self.assertIn('TIDEHUNTER_BOOTSTRAP', bootstrap.fleet_startup_script(
                 *args, members=members[:count], rdma_device='irdma0', machine_type='z4m-highmem-16',
                 qualification_profile='focused'))
-        for count in (1, 4):
-            with self.assertRaises(ValueError):
-                bootstrap.fleet_startup_script(*args, members=members[:count],
-                    rdma_device='irdma0', machine_type='z4m-highmem-16')
+        # One host is the native twin's full-profile fleet; four is unreviewed.
+        self.assertIn('TIDEHUNTER_BOOTSTRAP', bootstrap.fleet_startup_script(
+            *args, members=members[:1], rdma_device='irdma0', machine_type='z4m-highmem-16'))
+        with self.assertRaisesRegex(ValueError, 'full qualification profile'):
+            bootstrap.fleet_startup_script(*args, members=members[:1],
+                rdma_device='irdma0', machine_type='z4m-highmem-16',
+                qualification_profile='focused')
+        with self.assertRaises(ValueError):
+            bootstrap.fleet_startup_script(*args, members=members[:4],
+                rdma_device='irdma0', machine_type='z4m-highmem-16')
         with self.assertRaises(ValueError):
             bootstrap.fleet_startup_script(*args, members=[members[0], members[0]],
                 rdma_device='irdma0', machine_type='z4m-highmem-16')
+    def test_one_member_fleet_never_indexes_the_peer(self):
+        def metadata(key):
+            return {'instance/id': '1'}.get(key)
+
+        solo = {'run_id': 'run-1', 'members': [
+            {'name': 'run-1-0', 'id': '1', 'rdma_ip': '10.0.0.1'}]}
+        writes = {}
+        with mock.patch.object(bootstrap, '_fleet_phase',
+                               side_effect=[None, {'kind': 'bake-software-diagnostic'}]), \
+                mock.patch.object(bootstrap, '_put',
+                                  side_effect=lambda store, key, value: writes.__setitem__(key, value)), \
+                mock.patch.object(bootstrap, '_fleet_cleanup'), \
+                mock.patch.object(bootstrap, '_fleet_pair',
+                                  side_effect=AssertionError('single host ran a pair')):
+            proof = bootstrap._fleet_guest(solo, Path('/package'), time.time() + 600, Store(),
+                                           'run-1-0', {'run_id': 'run-1'}, metadata)
+        self.assertEqual(proof, {'kind': 'bake-software-diagnostic'})
+        status = writes['runs/run-1/qualification/run-1-0/status.json']
+        self.assertTrue(status['cleanup_complete'])
+        self.assertIs(status['pair'], False)
+
+    def test_two_member_fleet_keeps_the_pair(self):
+        def metadata(key):
+            return {'instance/id': '2'}.get(key)
+
+        members = [{'name': 'run-1-0', 'id': '1', 'rdma_ip': '10.0.0.1'},
+                   {'name': 'run-1-1', 'id': '2', 'rdma_ip': '10.0.0.2'}]
+        writes = {}
+        with mock.patch.object(bootstrap, '_fleet_phase',
+                               side_effect=[None, {'kind': 'bake-software-diagnostic'}]), \
+                mock.patch.object(bootstrap, '_put',
+                                  side_effect=lambda store, key, value: writes.__setitem__(key, value)), \
+                mock.patch.object(bootstrap, '_fleet_cleanup'), \
+                mock.patch.object(bootstrap, '_fleet_pair') as pair:
+            bootstrap._fleet_guest({'run_id': 'run-1', 'members': members}, Path('/package'),
+                                   time.time() + 600, Store(), 'run-1-1',
+                                   {'run_id': 'run-1'}, metadata)
+        pair.assert_called_once()
+        self.assertIs(writes['runs/run-1/qualification/run-1-1/status.json']['pair'], True)
+
     def test_absolute_deadline_is_enforced(self):
         with self.assertRaises(TimeoutError):
             bootstrap._remaining(time.time() - 1, 60)

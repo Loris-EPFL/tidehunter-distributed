@@ -110,7 +110,7 @@ fn a_read_after_a_forced_connection_failure_replaces_the_session() {
         Some(true),
         "the read installed a usable session"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -222,7 +222,7 @@ fn a_refused_replacement_keeps_its_kind_and_the_next_read_recovers() {
         Some(true),
         "the recovered read installed a usable session"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -269,9 +269,10 @@ fn a_lost_controller_read_reconnects_and_returns_the_same_member() {
     // The kernel cancelled the member with EIO, and the pinned controller is
     // not live: a stopped controller, not a media verdict.
     lane.cache.grants[index].controller_lost = Some(true);
+    let flight = lane.cache.next_flight;
     lane.cache.grants[index]
         .io
-        .override_next_completion_result(-libc::EIO);
+        .override_read_eio_exhausted(flight);
     lane.submit(vec![a]);
     let done = lane.collect(1);
     assert_eq!(
@@ -296,7 +297,7 @@ fn a_lost_controller_read_reconnects_and_returns_the_same_member() {
     // The shutdown contract requires every externally held lease released.
     drop(cached);
     drop(reopened);
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -322,9 +323,10 @@ fn a_live_controller_read_eio_stays_fatal() {
         .find_grant(&a)
         .expect("the first read cached its grant");
     lane.cache.grants[index].controller_lost = Some(false);
+    let flight = lane.cache.next_flight;
     lane.cache.grants[index]
         .io
-        .override_next_completion_result(-libc::EIO);
+        .override_read_eio_exhausted(flight);
     lane.submit(vec![a]);
     let done = lane.collect(1);
     let error = done[0]
@@ -340,7 +342,7 @@ fn a_live_controller_read_eio_stays_fatal() {
         lane.cache.failed_subsystems.contains(&(1, 0)),
         "a media EIO still quarantines the subsystem"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -375,9 +377,10 @@ fn a_lost_controller_inline_read_declines_without_quarantining() {
         .nqn
         .clone();
     lane.cache.grants[index].controller_lost = Some(true);
+    let flight = lane.cache.next_flight;
     lane.cache.grants[index]
         .io
-        .override_next_completion_result(-libc::EIO);
+        .override_read_eio_exhausted(flight);
     let error = lane
         .cache
         .read_inline_cached(
@@ -421,7 +424,7 @@ fn a_lost_controller_inline_read_declines_without_quarantining() {
         &vec![frame],
         "the lane returns the identical member bytes"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -451,7 +454,7 @@ fn a_verify_report_of_a_dead_controller_requeues_the_read() {
         lane.cache.failed_subsystems.is_empty(),
         "a lost open must not quarantine the subsystem"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -485,10 +488,10 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
     let first = lane.cache.next_flight;
     lane.cache.grants[index]
         .io
-        .override_completion_result(first, -libc::EIO);
+        .override_read_eio_exhausted(first);
     lane.cache.grants[index]
         .io
-        .override_completion_result(first + 1, -libc::EIO);
+        .override_read_eio_exhausted(first + 1);
     let (fa, fb) = (
         member_frame(&lane.first, &a),
         member_frame(&lane.second, &b),
@@ -507,7 +510,7 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         lane.cache.failed_subsystems.is_empty(),
         "one loss never quarantines the subsystem"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -551,7 +554,7 @@ fn a_dead_stale_grant_is_dropped_before_the_connect() {
         lane.cache.failed_subsystems.is_empty(),
         "a dead stale grant is not a subsystem failure"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -584,7 +587,7 @@ fn a_lost_acquire_requeues_the_read() {
         lane.cache.failed_subsystems.is_empty(),
         "a lost acquire must not quarantine the subsystem"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -667,7 +670,7 @@ fn a_short_read_on_a_lost_controller_reconnects_and_returns_the_same_member() {
     // The shutdown contract requires every externally held lease released.
     drop(cached);
     drop(reopened);
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -723,7 +726,7 @@ fn a_short_read_on_a_live_controller_stays_fatal() {
         before,
         "an unverified short read is never counted as a resume"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -795,7 +798,7 @@ fn a_second_loss_in_one_request_is_not_retried() {
         "the armed connect loss was consumed by the one reconnect"
     );
     drop(cached);
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -892,7 +895,7 @@ fn a_short_read_inline_declines_without_quarantining() {
         errors_before,
         "the healed read records no data-plane error"
     );
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();

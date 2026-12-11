@@ -21,6 +21,57 @@ The tiers have this crash-loss difference. After an owner kernel crash or power 
 
 Native source of the `native` contract: Tidehunter paper §3.1 and §5 (`papers/parsed/Tidehunter-2026-v2.md`). The writer allocates a WAL position. It copies the data into the mmap WAL (page cache). It updates the index. It completes without a wait for fsync. A tracker advances the highest WAL offset below which every entry is processed. A syncer batches fsyncs. Durability against an application crash is immediate. Durability against a kernel crash needs the fsync. Applications that need more call an explicit flush.
 
+## Visibility is orthogonal to durability
+
+`RemoteDatabaseConfig::visibility` (serde `snake_case`, absent means `native`)
+is a read-visibility setting, not a durability setting. It selects what a live
+point or batch read sees and what the acknowledgement waits for. Both tiers
+support both modes.
+
+| | `native` (default) | `global_prefix` |
+|---|---|---|
+| Acknowledgement | The batch's own slot outcome, installed after its index insert; no wait for another owner or batch | The published prefix covering the batch |
+| Live read cut | All inserted entries, behind the batch fence | Published watermark |
+| Batch atomic for live readers | Yes (fence) | Yes (cut) |
+| Cross-key order between concurrent batches | Insert order | Version order |
+| Snapshots, held checkpoints, durable cut, recovery | Published/durable prefix | Published/durable prefix |
+| Crash-loss set per tier | Unchanged | Unchanged |
+
+The crash-loss table above is unaffected: an acknowledged `native`-tier batch
+can be lost above the owner's synced frontier in both visibility modes, and a
+`synchronous`-tier batch is never lost after its acknowledgement. Native
+visibility makes a batch visible earlier in wall time, so the window in which a
+reader can observe a batch that a later crash removes is longer; the set of
+batches that can be lost is the same.
+
+## Packed frames (`frame_packing`)
+
+`RemoteDatabaseConfig::frame_packing` (serde `snake_case`, absent means `off`)
+selects the leased owner-WAL frame layout. `off` rounds every frame up to one
+4 KiB block and starts it on a block boundary, byte-identical to the earlier
+writer. `pack` writes exact 8-byte-aligned frame lengths back to back and uses
+the 4 KiB block page as the write unit: the coordinator appends frames to an
+open page buffer and rewrites that page as frames arrive. At 64 B a packed frame
+costs about 240 B instead of one 4096 B block.
+
+Packing is refused with `synchronous`: a page rewrite would have to be atomic
+at the 4096-byte write, while the measured power-fail unit of the laptop NVMe
+devices is one 512-byte logical block. The synchronous tier therefore keeps the
+block layout, which writes each block once (design
+`local://ParLeased.md` §16.4 fallback (a)). A packed stream is accepted only at
+`native`, where an acknowledged byte is a page-cache acknowledgement and no
+cross-block atomicity is claimed.
+
+Crash rule. A page write starts at the page boundary and reproduces every byte
+below its fill point identically. A later rewrite can therefore change only
+bytes no acknowledged frame owns. Recovery parses exact frame lengths from the
+durable root and stops at the first shape-invalid or CRC-invalid frame; zero
+bytes are not a frame, so the unwritten tail of the last page terminates the
+scan. The `committed_witness` recovery contract bounds that scan at an exact
+frame end, not at a block boundary. Counters `leased_page_bytes` and
+`leased_pages` report device bytes and page writes next to `leased_bytes`
+(exact file bytes).
+
 ## Frontiers
 
 Positions are byte offsets in the owner WAL. A completed range is `[start, end)`. A frontier is an exclusive end.
@@ -45,7 +96,7 @@ How code enforces it. `Frontier::synced()` is a lock-free `Acquire` read of an o
 
 ## Native recovery: durable prefix
 
-Config: `RemoteDatabaseConfig::durable_cut` (`DurableCutConfig`: `lag_ms` default 1000, `lag_bytes` default 64 MiB; absent means the defaults). Recovery is always the durable prefix with the extend rule. The `per_owner` and `strict` options are removed designs (tag `archive/multi-design-*`).
+Config: `RemoteDatabaseConfig::durable_cut` (`DurableCutConfig`: `lag_ms` default 1000; `lag_bytes` default `owners * storage.fragment_bytes`, summed over all owners, that is one owner WAL fragment per owner, the unsynced span after which native Tidehunter syncs a WAL; an explicit `lag_bytes` overrides it; absent means the defaults). The owner syncer already syncs at each fragment crossing, so the byte trigger adds syncs only for an owner that holds the cut back. Recovery is always the durable prefix with the extend rule. The `per_owner` and `strict` options are removed designs (tag `archive/multi-design-*`).
 
 Problem. One native WAL loses at most a suffix after a power loss (paper §3.1). With one WAL for each owner, each owner can lose a different suffix. Per-owner recovery can keep `{x=2}` (version 1, owner B, synced) and lose `{x=1, y=1}` (version 0, owner A, unsynced). The recovered state is then not a state that the database ever had.
 
@@ -64,6 +115,36 @@ Mechanism.
 * **Scope.** An epoch is tracked when every owner reports the `native` tier at fence time. Synchronous owners are per-batch durable and are never truncated. WAL replay is the only history. The removed `on_disk` receipt history and `per_owner` recovery are archived designs.
 * **Stats.** `RemoteDatabase::durable_cut_stats()`: `enabled`, `persisted_next`, `reports`, `nudges`, `persists`, `persist_failures`, `poll_failures`, `certifications`. `RecoveryStats`: `cut_discarded_batches`, `cut_extended_batches`, `cut_skipped_versions`, `cut_continuity_bound`, `recovered_cut`. A failed record write is counted and retried at the next evaluation. The record then lags, which only makes recovery keep less.
 * **Shutdown.** The service stops after the shutdown checkpoint. Stop signals each poller's stop eventfd. A parked poll then ends immediately without a failed-poll reconnect. The poller closes its session and is joined. Owner shutdown signals the listener's shutdown eventfd before it joins the sessions.
+
+## Owner-stream recovery contract
+
+Config: `RemoteDatabaseConfig::recovery` (`RecoveryContract`, serde `snake_case`). The key is absent from a document that does not name it, and absent means `native`. An unknown value fails at parse. The contract is fixed for the lifetime of a database: it is read at open, before the first replay, and every client of that open keeps it.
+
+`native` (default). This is native Tidehunter's rule (paper §3.1). Recovery replays the owner stream from the replay-from position and keeps the contiguous CRC-valid prefix: every whole, checked frame up to the first missing or invalid one. A frame that reached the owner WAL is recovered even if its writer crashed or got an error before the acknowledgement. An uncertain leased write whose reply was lost is therefore recovered instead of dropped. A hole ends the scan; nothing above a hole is replayed. This is the contract of the native WAL scan (`tidehunter/src/wal`) and its replay driver (`tidehunter/src/wal_replay.rs`), and it is what the append, leased and model-check suites assert.
+
+Why an acknowledged frame is never above a hole. The write path releases (acknowledges) receipts only in frame order, and the owner appends frames in the order it submitted them. So when a frame is released, every earlier frame of the stream is already released, and a released frame's own bytes were written before its receipt. No released frame can sit above a missing or invalid predecessor: the scan keeps it, and it can only drop frames that were never released because an earlier one never completed. The default therefore needs no ledger: the release gate is exactly the tier's acknowledgement condition (appended for `native`, synced for `synchronous`), the same gate as before the witness existed.
+
+`committed_witness` (opt-in). The stricter contract of design I8/I9. A frame is released only after a commit record covering it is on the device, so an acknowledgement also proves the record. Recovery stops at the epoch's highest record instead of at the owner's scan end. A frame whose bytes are CRC-valid on the owner but that no record covers is never replayed: a write whose reply was lost is dropped on reopen. Costs: one ledger append for each release group (`commit-<partition>.log`), one group-committed `fdatasync` before the acknowledgement at the `synchronous` tier, and a committer thread for each owner stream. A contiguous epoch (window 1 at the `synchronous` tier) and a lost ledger both fall back to the native contiguous prefix, because a bound that was not synced must never exclude an acknowledged frame.
+
+The wire protocol is unchanged (38): the witness is declared in the existing `AdoptLiveExtent` request and its absence means the plain adoption. No on-disk format changes. The durable cut above is orthogonal and applies under both contracts.
+
+### Crash-point table, default (`native`)
+
+`Recovered` means the frame is in the contiguous prefix of its owner stream at open. A write is *acknowledged* only after its release, so an unacknowledged frame may or may not be recovered, as in native Tidehunter.
+
+| Crash point | Owner stream | Default recovery |
+|---|---|---|
+| Frame written to the owner page cache, completion not reported | whole frame may be present, torn, or absent | A whole frame is recovered; a torn or absent tail ends the scan there |
+| Frame completion reported, receipt not yet released (no ack) | whole frame | Recovered |
+| Frame released (acknowledged), before any checkpoint | whole frame | Recovered |
+| Owner reported `EIO` on a submission whose bytes did land | whole frame | Recovered; the write is uncertain, not lost |
+| Coordinator crash before it released anything of the epoch | possibly valid frames | Recovered (no witness record can exclude them) |
+| Hole: a frame is missing or corrupt, later frames are valid | hole plus a valid suffix | Prefix up to the hole recovered; the suffix above it dropped |
+| Owner power loss above its synced frontier | suffix may be absent or torn | Scan ends at the first missing frame; acknowledged batches above it can be lost (the `native` acknowledgement contract) |
+| Owner process restart (new incarnation) | page-cache tail survived | Same contiguous-prefix scan; no cut applies |
+| `fsync` error at the `synchronous` tier | sticky failure, stream poisoned | Reopen recovers the contiguous prefix that the device kept |
+| Crash exactly while the scan rewrites an accepted frame | rewrite is idempotent (same bytes, same offset) | Next open accepts the same prefix |
+| Recovery reads a frame whose successor is missing | prefix ends there | Prefix kept; no frame above the hole is published |
 
 ## Failure matrix
 

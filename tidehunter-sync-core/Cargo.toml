@@ -1,0 +1,37 @@
+[package]
+name = "tidehunter-sync-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Lock-free synchronisation cores of the distributed read path, with shuttle models."
+
+[dependencies]
+# Optional because Cargo cannot make a dev-dependency optional: the `shuttle`
+# feature is enabled only by this crate's model tests, never by tidehunter.
+# Apache-2.0; shuttle 0.9.10 is the tested release (survey §6.2).
+shuttle = { version = "=0.9.10", optional = true }
+
+[features]
+default = []
+# Swaps the std atomics for shuttle's measured types and compiles the models.
+shuttle = ["dep:shuttle"]
+# Compiles the floor's observation counters outside this crate's own tests.
+# `tidehunter` enables it from its `[dev-dependencies]` entry only, so the
+# release build never writes a counter (the counters are inert in tests too).
+observation = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "deny"
+pedantic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+mutex_atomic = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+arc_with_non_send_sync = "deny"

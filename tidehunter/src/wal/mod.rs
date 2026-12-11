@@ -72,6 +72,21 @@ pub struct Wal {
     /// single-node `Db` syncs each WAL's current file instead.
     #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
     synced_below: AtomicU64,
+    /// One-shot: this open created the stream's first file, which still holds
+    /// no byte any writer could find stale. Cleared by the first writer that
+    /// starts in that file.
+    first_file_created: std::sync::atomic::AtomicBool,
+    /// Whether maps created for this WAL pre-fault their pages
+    /// (`MAP_POPULATE`). The single-host engine writes through its writer map
+    /// and keeps the lookahead resident, so it populates. A distributed owner
+    /// does not populate at mmap time: live frames are written to the target
+    /// file by the coordinator (the owner writes only skip markers through the
+    /// map), a non-live append faults the pages it writes anyway, and
+    /// populating a freshly allocated WAL would read holes at open for no
+    /// benefit. A synchronous-tier owner instead queues a deferred prefault
+    /// of its open-path maps once `attach_frontier` freezes the tier; a
+    /// native-tier owner never does, so the native write tier is unchanged.
+    populate_maps: bool,
 }
 
 /// Sampled native benchmark barrier work, not isolated device latency.
@@ -108,10 +123,12 @@ pub(crate) struct Map {
     id: MapId,
     pub data: Bytes,
     writeable: bool,
-    /// Whether the pages were pre-faulted at mmap time (`MAP_POPULATE`).
-    /// False only for the read-only historical maps restored by
-    /// `WalIterator::premap_live_fragments`; see `Wal::frame_source` for
-    /// how reads treat them.
+    /// Whether the pages were pre-faulted: `MAP_POPULATE` at mmap time, or
+    /// `MADV_POPULATE_READ` from the deferred owner prefault. False for the
+    /// read-only historical maps restored by `WalIterator::premap_live_fragments`,
+    /// for native-tier owner maps (never prefaulted), and for a synchronous
+    /// owner's maps until its deferred `PrefaultOwnerMaps` trigger runs. See
+    /// `Wal::frame_source` for how reads treat them.
     populated: bool,
 }
 
@@ -420,8 +437,11 @@ impl Wal {
             base_path,
             layout,
             metrics,
+            true,
             #[cfg(feature = "experimental-distributed")]
             Arc::default(),
+            #[cfg(feature = "experimental-distributed")]
+            false,
             #[cfg(feature = "experimental-distributed")]
             false,
             #[cfg(feature = "experimental-distributed")]
@@ -440,7 +460,10 @@ impl Wal {
             base_path,
             layout,
             metrics,
+            true,
             background_health,
+            #[cfg(feature = "experimental-distributed")]
+            false,
             #[cfg(feature = "experimental-distributed")]
             false,
             #[cfg(feature = "experimental-distributed")]
@@ -457,16 +480,32 @@ impl Wal {
         metrics: Arc<Metrics>,
         prewrite: bool,
     ) -> io::Result<Arc<Self>> {
-        Self::open_inner(base_path, layout, metrics, Arc::default(), prewrite, true)
+        // The owner grants fragments to a remote writer: materialize them in
+        // the background preparer before readiness publishes, never at open.
+        Self::open_inner(
+            base_path,
+            layout,
+            metrics,
+            /* populate_maps */ false,
+            Arc::default(),
+            prewrite,
+            /* pin_reads */ true,
+            /* live_owner */ true,
+        )
     }
 
+    // Private constructor behind four public entry points; the distributed
+    // flags are cfg-gated, so the default build passes four arguments.
+    #[allow(clippy::too_many_arguments)]
     fn open_inner(
         base_path: &Path,
         layout: WalLayout,
         metrics: Arc<Metrics>,
+        populate_maps: bool,
         #[cfg(feature = "experimental-distributed")] background_health: Arc<BackgroundHealth>,
         #[cfg(feature = "experimental-distributed")] prewrite: bool,
         #[cfg(feature = "experimental-distributed")] pin_reads: bool,
+        #[cfg(feature = "experimental-distributed")] live_owner: bool,
     ) -> io::Result<Arc<Self>> {
         layout.assert_layout();
         let files = WalFiles::new(
@@ -477,15 +516,34 @@ impl Wal {
         )?;
         #[cfg(feature = "experimental-distributed")]
         let external_preparation = {
-            let preparation = Arc::new(external::ExternalPreparation::new(prewrite));
+            let registry = files.load();
+            // Only files that existed on disk at open can hold stale bytes: a
+            // load that created the directory fresh has none (its file 0 is a
+            // hole or a fallocated extent, and every read inside it sees
+            // zeros). The prewrite knob zeroes reopened files at open; fresh
+            // files are allocated only, and the synchronous tier materializes
+            // their lease fragments one at a time.
+            let prewritten_through = if prewrite && !registry.created {
+                registry.files.keys().next_back().map_or(0, |&id| id.0 + 1)
+            } else {
+                0
+            };
+            let preparation = Arc::new(external::ExternalPreparation::new(
+                prewrite,
+                live_owner,
+                layout.wal_file_size,
+                prewritten_through,
+            ));
             if prewrite {
-                let registry = files.load();
                 for (&id, file) in &registry.files {
                     preparation.prepare(file, id, layout.wal_file_size, &mut Vec::new())?;
                 }
             }
             preparation
         };
+        // Read before `files` moves into the struct: the flag is one shot and
+        // one `Wal` creates each writer once.
+        let first_file_created = std::sync::atomic::AtomicBool::new(files.load().created);
         let wal = Wal {
             files,
             layout,
@@ -498,6 +556,8 @@ impl Wal {
             #[cfg(feature = "experimental-distributed")]
             external_preparation,
             synced_below: AtomicU64::new(0),
+            first_file_created,
+            populate_maps,
         };
         Ok(Arc::new(wal))
     }
@@ -512,6 +572,7 @@ impl Wal {
         metrics: Arc<Metrics>,
     ) -> io::Result<Arc<Self>> {
         layout.assert_layout();
+        let wal_file_size = layout.wal_file_size;
         let files = WalFiles::load_retained(base_path, &layout)?;
         Ok(Arc::new(Self {
             files: Arc::new(ArcSwap::from_pointee(files)),
@@ -522,14 +583,40 @@ impl Wal {
             background_health: Arc::default(),
             retained: true,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: Arc::new(external::ExternalPreparation::new(false)),
+            external_preparation: Arc::new(external::ExternalPreparation::new(
+                false,
+                false,
+                wal_file_size,
+                0,
+            )),
             synced_below: AtomicU64::new(0),
+            first_file_created: std::sync::atomic::AtomicBool::new(false),
+            // A retained stream is sealed and never gets a writer; its maps
+            // are lazy historical maps (`map_readonly`/`create_retained_map`).
+            populate_maps: false,
         }))
     }
 
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn external_prewrite_stats(&self) -> (u64, u64, u64) {
         self.external_preparation.stats()
+    }
+
+    /// Fix whether this stream's leases need a fragment zero fill before they
+    /// are exposed. Called once with the durability tier that `attach_frontier`
+    /// freezes on the owner log.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn set_live_materialize_sync(&self, synchronous: bool) {
+        self.external_preparation.set_materialize_sync(synchronous);
+    }
+
+    /// Takes the one-shot claim that this open created the stream's first
+    /// file. The file then holds no byte a writer could find stale: it is a
+    /// hole or a fallocated extent. Relaxed: the flag only decides whether the
+    /// calling thread clears pages it owns through its own mapping, and no
+    /// other thread reads data through it.
+    fn take_first_file_created(&self) -> bool {
+        self.first_file_created.swap(false, Ordering::Relaxed)
     }
 
     fn is_retained(&self) -> bool {
@@ -701,6 +788,22 @@ impl Wal {
     /// The high bit closes a file to new leases; remaining bits count leases.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) const READ_PIN_CLOSED: usize = 1 << (usize::BITS - 1);
+
+    /// Test-only: WAL file indices registered in the file table together with
+    /// a read-pin counter, in offset order. This is the set a retirement can
+    /// target; a file the mapper preallocated but has not registered yet is
+    /// absent even though it exists on disk.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn registered_file_indices_for_test(&self) -> Vec<u64> {
+        let files = self.files.load();
+        let mut ids: Vec<u64> = files
+            .read_pins
+            .as_ref()
+            .map(|pins| pins.keys().map(|id| id.as_u64()).collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    }
 
     /// Returns the pin counter for the registered inode containing `offset`.
     #[cfg(feature = "experimental-distributed")]
@@ -927,13 +1030,15 @@ impl Wal {
     /// dimension belongs here, not in a caller.
     ///
     /// `whole_frame` says the caller will copy the entire frame. A map whose
-    /// pages were not pre-faulted (see `WalMaps::map_readonly`) is then
-    /// resolved to the file instead: the WAL fd carries `POSIX_FADV_RANDOM`,
-    /// so copying a cold frame through such a map would fault it in one page
-    /// at a time, while a single `pread` fetches the whole range at once.
-    /// Partial reads keep using the map; they touch a handful of pages. The
-    /// file always exists while such a map does: premapping requires it at
-    /// open and `delete_files` skips files that have a map.
+    /// pages were not pre-faulted (a read-only historical map, or an owner
+    /// map the deferred prefault has not populated yet; see `Wal::populate_maps`)
+    /// is then resolved to the file
+    /// instead: the WAL fd carries `POSIX_FADV_RANDOM`, so copying a cold
+    /// frame through such a map would fault it in one page at a time, while a
+    /// single `pread` fetches the whole range at once. Partial reads keep
+    /// using the map; they touch a handful of pages. The file always exists
+    /// while such a map does: premapping requires it at open and
+    /// `delete_files` skips files that have a map.
     fn frame_source(&self, pos: WalPosition, whole_frame: bool) -> Option<FrameSource> {
         assert_ne!(
             pos,
@@ -1268,7 +1373,7 @@ impl WalIterator {
             &mut maps,
             wal.metrics.wal_mmap_bytes.clone(),
             for_writer,
-            wal.is_retained(),
+            &wal,
         )?;
         // A retained WAL is sealed and never extends a short or unlinked
         // file, so a missing first map is the end of its scan.
@@ -1320,7 +1425,7 @@ impl WalIterator {
                 &mut self.maps,
                 self.wal.metrics.wal_mmap_bytes.clone(),
                 self.for_writer,
-                self.wal.is_retained(),
+                &self.wal,
             )?
             else {
                 return Err(WalError::EndOfWal);
@@ -1351,7 +1456,7 @@ impl WalIterator {
         maps: &mut WalMaps,
         wal_mmap_bytes: MetricIntGauge,
         for_writer: bool,
-        retained: bool,
+        wal: &Wal,
     ) -> Result<Option<Map>, WalError> {
         // Check if the file still exists before trying to extend it.
         // GC may have removed the file asynchronously (via the mapper thread)
@@ -1359,19 +1464,23 @@ impl WalIterator {
         let Some(file) = files.get_checked(layout.file_for_map(map_id)) else {
             return Ok(None);
         };
-        if retained {
+        if wal.is_retained() {
             return WalMaps::create_retained_map(file, layout, map_id, wal_mmap_bytes)
                 .map_err(WalError::from);
         }
         Wal::extend_to_map_id(layout, file, map_id)?;
         if for_writer {
-            Ok(Some(maps.map(file, layout, map_id, wal_mmap_bytes).clone()))
+            Ok(Some(
+                maps.map(file, layout, map_id, wal_mmap_bytes, wal.populate_maps)
+                    .clone(),
+            ))
         } else {
             Ok(Some(WalMaps::create_map(
                 file,
                 layout,
                 map_id,
                 wal_mmap_bytes,
+                wal.populate_maps,
             )))
         }
     }
@@ -1478,7 +1587,18 @@ impl WalIterator {
             );
         }
 
-        self.clear_fragment_from_position(position);
+        // A writer that starts in file 0 of a stream this open created has
+        // nothing to clear: the new file reads as zero everywhere. Skipping the
+        // clear avoids faulting and journaling one page per 4 KiB of the first
+        // fragment inside the caller's open. At a 1 GiB fragment that clear
+        // costs seconds per stream and, with one stream per owner opening at
+        // once, exceeds the owner's fencing deadline. Every other writer keeps
+        // the clear, so a stale frame above its start can never replay.
+        let fresh_start = self.wal.layout.locate_file(position) == position::WalFileId(0)
+            && self.wal.take_first_file_created();
+        if !fresh_start {
+            self.clear_fragment_from_position(position);
+        }
 
         let syncer = WalSyncer::start(
             self.wal.metrics.clone(),
@@ -1487,17 +1607,7 @@ impl WalIterator {
             self.wal.background_health.clone(),
         );
         self.wal.maps.store(Arc::new(self.maps));
-        let mapper = WalMapper::start(
-            self.wal.maps.clone(),
-            self.wal.files.clone(),
-            self.wal.layout.clone(),
-            syncer,
-            self.wal.metrics.clone(),
-            #[cfg(feature = "experimental-distributed")]
-            self.wal.background_health.clone(),
-            #[cfg(feature = "experimental-distributed")]
-            self.wal.external_preparation.clone(),
-        );
+        let mapper = WalMapper::start(&self.wal, syncer);
         // The writer doesn't use `self.map` directly — it looks up the
         // correct map via `get_writeable_map` against `self.wal.maps`,
         // creating the file/mapping on demand via the mapper thread if
@@ -1671,6 +1781,10 @@ impl WalFailPoints {
         self.0.load().fp_multi_write_before_write_buf.fp();
     }
 }
+
+#[cfg(test)]
+#[path = "fresh_stream_tests.rs"]
+mod fresh_stream_tests;
 
 #[cfg(test)]
 mod tests {

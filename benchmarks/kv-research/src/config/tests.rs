@@ -45,6 +45,42 @@ fn client_shards_auto_size_and_are_bounded_by_callers() {
     assert_eq!(sharded.execution.effective_client_shards(), 1);
 }
 
+#[test]
+fn measurement_seconds_requires_a_bounded_closed_loop_phase() {
+    let mut valid = config();
+    valid.phases.measurement_seconds = 10;
+    valid.limits.max_operations = 1000;
+    valid.validate().unwrap();
+    let mut open = valid.clone();
+    open.execution.mode = ExecutionMode::OpenLoop;
+    open.execution.offered_ops_per_second = Some(1000.0);
+    assert!(
+        open.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("measurement_seconds"),
+        "an open-loop phase cannot use a wall-clock window"
+    );
+    let mut beyond_deadline = valid.clone();
+    beyond_deadline.phases.measurement_seconds = beyond_deadline.limits.deadline_seconds;
+    assert!(
+        beyond_deadline
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("measurement_seconds"),
+        "the window must end before the run deadline"
+    );
+    let mut serialized = serde_json::to_value(config()).unwrap();
+    assert!(
+        serialized["phases"].get("measurement_seconds").is_none(),
+        "a count-bound config stays byte-identical to an older one"
+    );
+    serialized["phases"]["measurement_seconds"] = serde_json::json!(10);
+    let decoded: RunConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(decoded.phases.measurement_seconds, 10);
+}
+
 use super::*;
 
 fn config() -> RunConfig {
@@ -74,6 +110,7 @@ fn config() -> RunConfig {
             batch_size: 32,
             put_key_policy: PutKeyPolicy::Overwrite,
             oracle_presence: OraclePresence::Strict,
+            capacity_step: None,
         },
         execution: ExecutionConfig {
             mode: ExecutionMode::ClosedLoop,
@@ -82,6 +119,7 @@ fn config() -> RunConfig {
             queue_capacity: 4,
             request_timeout_ms: 1000,
             offered_ops_per_second: None,
+            caller_dispatch: false,
         },
         phases: PhaseConfig {
             preload: true,
@@ -92,6 +130,7 @@ fn config() -> RunConfig {
             measurement_key_sweep: false,
             aging_operations: 0,
             measurement_operations: 2,
+            measurement_seconds: 0,
             relocation: RelocationPhase::Enabled(false),
         },
         qualification_only: false,
@@ -147,6 +186,31 @@ fn oracle_presence_defaults_to_strict_and_keeps_the_serialized_config_unchanged(
     assert!(
         serde_json::from_value::<RunConfig>(unknown).is_err(),
         "an unknown presence rule must be rejected"
+    );
+}
+
+#[test]
+fn capacity_step_is_an_explicit_optional_workload_field() {
+    let strict = config();
+    let serialized = serde_json::to_value(&strict).unwrap();
+    assert!(
+        serialized["workload"].get("capacity_step").is_none(),
+        "a non-ladder config must not carry the field"
+    );
+    let mut ladder = serialized;
+    ladder["workload"]["capacity_step"] = serde_json::json!({"operation": "read"});
+    let decoded: RunConfig = serde_json::from_value(ladder.clone()).unwrap();
+    assert_eq!(
+        decoded.workload.capacity_step,
+        Some(crate::config::CapacityStep {
+            operation: crate::config::CapacityOperation::Read,
+        })
+    );
+    assert!(decoded.validate().is_ok());
+    ladder["workload"]["capacity_step"] = serde_json::json!({"operation": "scan"});
+    assert!(
+        serde_json::from_value::<RunConfig>(ladder).is_err(),
+        "an unknown capacity operation must be rejected"
     );
 }
 
@@ -476,6 +540,64 @@ fn tidehunter_durability_tier_defaults_to_native_and_rejects_other_values() {
 }
 
 #[test]
+fn tidehunter_contract_modes_default_to_native_and_follow_the_prepared_document() {
+    let mut c = config();
+    assert_eq!(c.visibility().unwrap(), None);
+    assert_eq!(c.recovery().unwrap(), None);
+    c.backend.kind = "tidehunter".to_owned();
+    c.backend.options = serde_json::json!({});
+    assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::Native));
+    assert_eq!(c.recovery().unwrap(), Some(RecoveryContract::Native));
+    c.backend.options = serde_json::json!({
+        "visibility": "global_prefix", "recovery": "committed_witness"
+    });
+    assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::GlobalPrefix));
+    assert_eq!(
+        c.recovery().unwrap(),
+        Some(RecoveryContract::CommittedWitness)
+    );
+    assert!(c.validate().is_ok(), "explicit opt-in modes are valid");
+    // A prepared document decides when the run does not override it.
+    c.backend.options = serde_json::json!({
+        "external_remote_config": {"visibility": "global_prefix", "recovery": "committed_witness"}
+    });
+    assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::GlobalPrefix));
+    assert_eq!(
+        c.recovery().unwrap(),
+        Some(RecoveryContract::CommittedWitness)
+    );
+    // An explicit run key is the A/B arm and wins over the document.
+    c.backend.options = serde_json::json!({
+        "visibility": "native", "recovery": "native",
+        "external_remote_config": {"visibility": "global_prefix", "recovery": "committed_witness"}
+    });
+    assert_eq!(c.visibility().unwrap(), Some(VisibilityMode::Native));
+    assert_eq!(c.recovery().unwrap(), Some(RecoveryContract::Native));
+    for bad in [
+        serde_json::json!({"visibility": "owner_prefix"}),
+        serde_json::json!({"visibility": 1}),
+    ] {
+        c.backend.options = bad;
+        assert!(
+            c.validate().is_err(),
+            "an unknown visibility mode must be refused: {:?}",
+            c.backend.options
+        );
+    }
+    for bad in [
+        serde_json::json!({"recovery": "witness"}),
+        serde_json::json!({"recovery": true}),
+    ] {
+        c.backend.options = bad;
+        assert!(
+            c.validate().is_err(),
+            "an unknown recovery contract must be refused: {:?}",
+            c.backend.options
+        );
+    }
+}
+
+#[test]
 fn rejects_unknown_json_configuration_fields() {
     let decoded =
         serde_json::from_str::<BackendSpec>(r#"{"kind":"native","options":{},"secret":"x"}"#);
@@ -484,7 +606,7 @@ fn rejects_unknown_json_configuration_fields() {
 #[test]
 fn admits_only_value_sizes_and_tidehunter_batch_limits_that_fit() {
     let mut config = config();
-    for size in [64, 512, 4096, 16_384, 65_536] {
+    for size in [64, 128, 512, 4096, 16_384, 65_536] {
         config.dataset.value_size = size;
         config.limits.max_bytes = config.dataset.keys * size as u64;
         assert!(config.validate().is_ok(), "value size {size}");
@@ -783,5 +905,44 @@ fn existing_dataset_verification_requires_read_only_owned_namespace() {
     assert!(
         config.validate().is_err(),
         "existing-data checks consume the operation budget"
+    );
+}
+
+/// Caller dispatch is opt-in per cell and only meaningful in closed loop; the
+/// default keeps every earlier cell on the worker path.
+#[test]
+fn caller_dispatch_is_opt_in_closed_loop_only() {
+    let mut config = config();
+    assert!(
+        !config.execution.caller_dispatch,
+        "the absent field must default to the worker path"
+    );
+    config.validate().unwrap();
+    config.execution.caller_dispatch = true;
+    config.validate().unwrap();
+    for mode in [ExecutionMode::OpenLoop, ExecutionMode::Interference] {
+        let mut invalid = config.clone();
+        invalid.execution.mode = mode;
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("execution.caller_dispatch"),
+            "{mode:?} must reject caller dispatch, got: {error}"
+        );
+    }
+    let mut value = serde_json::to_value(config).unwrap();
+    value["execution"]
+        .as_object_mut()
+        .unwrap()
+        .remove("caller_dispatch");
+    let decoded: RunConfig = serde_json::from_value(value.clone()).unwrap();
+    assert!(
+        !decoded.execution.caller_dispatch,
+        "an absent field decodes as false"
+    );
+    value["execution"]["caller_dispatch"] = serde_json::json!(true);
+    let decoded: RunConfig = serde_json::from_value(value).unwrap();
+    assert!(
+        decoded.execution.caller_dispatch,
+        "an explicit field decodes as true"
     );
 }

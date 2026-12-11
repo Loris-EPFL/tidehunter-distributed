@@ -98,7 +98,9 @@ entry on the premise that it holds the latest value. A remove pops it and a
 dropped cell clears it.
 
 Every read is cut-checked: it samples a cut (the live cut is the publication
-watermark) and the index answers the position as of that cut. The LRU is
+watermark in `global_prefix` visibility and the unbounded inserted set in
+`native` visibility, see below) and the index answers the position as of that
+cut. The LRU is
 consulted only when the key's as-of position is also its latest, so a read never
 returns a value a later cut has not published yet. The one path native has and
 the hybrid deliberately drops is native `Db::get`'s LRU-before-index lookup
@@ -150,6 +152,49 @@ does: there is no read-side key-length rule, and the hybrid read path adds
 none. Empty keys stay legal on hashed and variable-length keyspaces. The
 parity row "zero-length and malformed-key reads" records the evidence.
 
+### 4.1 Live visibility: `native` (default) and `global_prefix`
+
+`RemoteDatabaseConfig::visibility` (serde `snake_case`, absent means `native`)
+selects what a live point or batch read sees and what an acknowledgement waits
+for. `native` is the contract of single-host Tidehunter (`db.rs`
+`do_write_batch`: one `Transaction` per batch, committed once). `global_prefix`
+is the earlier contract, unchanged.
+
+| Property | `native` (default) | `global_prefix` |
+|---|---|---|
+| A returned put guarantees | Its own batch is inserted | Its batch is inserted and every earlier batch of every owner is published |
+| Live read cut | All inserted entries (`HybridTable::live_cut`, a maximum epoch and sequence) | Published watermark (`HybridTable::current`) |
+| Batch atomic for live readers | Yes: the batch fence (`TableInner::insert_fence`) makes a resolution inside one member loop resolve again after it | Yes: the cut excludes the whole batch |
+| Same-key versions visible out of order | No: the dependency registry inserts a lower version first | No |
+| Cross-key order between concurrent batches | Insert order (any order) | Version order |
+| Snapshot, held checkpoint, iterator at a held cut, relocation, `DropCells`, durable cut, recovery | Global published floor (unchanged) | Global published floor |
+| Sui `Db::checkpoint()` | Drains, then pins (as `RemoteDatabase::checkpoint`) | Drains, then pins |
+| Acknowledgement waits for another owner or batch | No: the slot outcome is installed after its own insert | Yes, for the published prefix |
+
+The fence is one `AtomicU64` on the table. The publication actor sets bit 0
+before the first member of one batch lands and clears it with a `Release` store
+after the last; the remaining bits are a monotone insert generation. A live
+read samples the word, resolves, and samples it again: an unchanged even value
+proves that no batch insert completed during the resolution, so the answer is
+one whole-batch state. Otherwise it resolves again, and after a bounded number
+of attempts it parks on the insert gate (`RwLock`), which the actor holds for
+exactly one member loop. `global_prefix` takes neither side of the gate.
+Lock order is gate then `LargeTable` row lock; flush, promotion, relocation and
+replay take row locks without the gate, so the two cannot form a cycle. The
+fence needs one publication thread; the engine has one publication actor and no
+insert fan-out setting, so both modes satisfy it.
+
+Native visibility makes a live reader observe a batch before the global
+published floor covers it, and an acknowledgement return before the floor
+covers it. The durable cut, the stored control region and recovery are
+unchanged: recovery keeps a prefix of the version order, and the set of batches
+that can be visible and then lost is the same set, only visible for longer. A
+live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) keeps its previous
+behaviour: it walks the live index with no fence and can observe one member of
+an in-progress batch. The `native` fence covers point and batch reads; a held
+checkpoint never covers an in-progress batch, because the published floor
+advances only after the insert.
+
 ## 5. Recovery
 
 Recovery is native recovery over a remote value WAL. The coordinator loads the
@@ -161,6 +206,18 @@ streams in batch-version order and hands whole batches to the index. A batch at
 or below a stored position applies again with no change (idempotent by
 version). Replay has no length limit, as in native: the suffix is bounded only
 by the snapshot cadence (`snapshot_written_bytes`, 8 GiB in Sui).
+
+`RemoteDatabaseConfig::recovery` (`RecoveryContract`, serde `snake_case`)
+selects how far that owner-stream replay may go. `native` is the default and
+the contract above: every CRC-valid frame from the replay-from position up to
+the first missing or invalid frame is recovered, so an uncertain write whose
+reply was lost is recovered. `committed_witness` is the opt-in stricter bound:
+a frame is released only after a commit record covering it is on the device,
+and recovery stops at that record, so a frame that no record covers is never
+replayed and an uncertain write is dropped on reopen. The key is absent from a
+document that does not name it, absent means `native`, and an unknown value
+fails at parse. The contract is fixed for the lifetime of one open and does not
+change the acknowledgement tier or the crash-loss set.
 
 The stored region names one row per serving stream and one row per retained
 older generation (`hybrid/region.rs` `older_replay_from`). An older row is the
@@ -282,6 +339,16 @@ The open runs these steps in this order:
 The bound check runs before the fence sweep. The trim runs only at open, after
 the reservation (`fencing_generations` `maintain`, one caller). No trim runs
 while the database is open.
+
+The fence sweep is the open step whose work is sized by an owner's WAL
+geometry: each owner creates the new generation's first WAL file and maps its
+first fragment. A stream the open itself created holds no stale byte, so its
+first writer does not clear the fragment tail (`wal/mod.rs`
+`into_writer_with_last_processed`). Only a writer that starts over bytes an
+earlier open could have written clears above its start. Clearing a created
+fragment costs one faulted and journaled page per 4 KiB, seconds at a 1 GiB
+fragment, and it ran per owner inside one fencing request; that work, not the
+request's own bookkeeping, is what the owner's lifecycle deadline must cover.
 
 - An open at bound−1 reserves its generation and trims what is eligible.
 - A coordinator that finds the database at the bound refuses the open with a

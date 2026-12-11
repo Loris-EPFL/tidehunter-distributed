@@ -19,6 +19,61 @@ impl StorageNode {
         self.control.durability()
     }
 
+    /// Test-only: whether the owner's control queue stopped (a failed
+    /// persistence or shutdown), so later requests are answered as terminal.
+    #[cfg(test)]
+    pub(crate) fn owner_control_stopped_for_test(&self) -> bool {
+        self.control.stopped_for_test()
+    }
+
+    /// Test-only: requests answered through the stopped-owner arm.
+    #[cfg(test)]
+    pub(crate) fn owner_failed_answers_for_test(&self) -> u64 {
+        self.control.owner_failed_answers()
+    }
+
+    /// Test-only: one control through the owner's queue that still joins the
+    /// owner-wide flush barrier. The read-only `Stats` request is the vehicle:
+    /// `Status` stopped joining that barrier, and `Stats` leaves no owner state
+    /// behind. A stopped queue answers with an owner-stopped error.
+    #[cfg(test)]
+    pub(crate) fn barrier_control_for_test(&self, id: u64) -> Result<(), TcpError> {
+        let (completed, received) = mpsc::sync_channel(1);
+        let admitted = self.control.try_submit(ControlWork {
+            id,
+            session: 0,
+            request: Request::Stats,
+            limits: TcpLimits::default(),
+            measured: false,
+            queued: None,
+            submitted: None,
+            charge: 1,
+            completed,
+            progress: None,
+        });
+        match admitted {
+            Submit::Accepted => {}
+            Submit::Stopped => {
+                return Err(TcpError::owner_stopped(format!(
+                    "control {id} reached a stopped owner queue"
+                )));
+            }
+            Submit::Full(_) => panic!("control queue rejected barrier control {id}"),
+        }
+        let completion = received
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the barrier control answered");
+        assert_eq!(completion.id, id);
+        completion.response.map(|_| ())
+    }
+
+    /// Test-only: live owner pins, so a shutdown test can prove a release has
+    /// something to release.
+    #[cfg(test)]
+    pub(crate) fn live_pins_for_test(&self) -> usize {
+        self.inventory.lock().live_pins.len()
+    }
+
     /// Test accessor: the owner's log of `epoch`, for frontier assertions.
     #[cfg(test)]
     pub(crate) fn log_for_test(
@@ -72,6 +127,13 @@ impl StorageNode {
     pub(crate) fn coordinator_lease_state_for_test(&self) -> (u64, bool) {
         let lease = &self.control_context.coordinator_lease;
         (lease.grants(), lease.is_lapsed())
+    }
+
+    /// Test hook: parks every admitted live-extent control before its handler.
+    /// The control worker is the owner path that reads the extent for adoption.
+    #[cfg(test)]
+    pub(crate) fn set_adopt_pause_for_test(&self, pause: Option<super::AdoptPause>) {
+        self.control_context.set_adopt_pause_for_test(pause);
     }
 
     /// Test hook: cap of a durable-progress wait for requests submitted from now on.

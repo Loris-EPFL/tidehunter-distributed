@@ -1,8 +1,8 @@
 //! Frozen owner-protocol wire tags. Bincode encodes an enum variant as its
 //! declaration index, so the ordered variant list below *is* the tag table of
-//! protocol 37. Changing it requires a protocol bump.
+//! protocol 39. Changing it requires a protocol bump.
 
-use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, wire_codec};
+use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
 use bincode::Options;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -53,8 +53,8 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 }
 
 #[test]
-fn protocol_37_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 37);
+fn protocol_39_request_tags_are_frozen() {
+    assert_eq!(PROTOCOL, 39);
     assert_eq!(
         variants::<Request>(),
         [
@@ -90,12 +90,13 @@ fn protocol_37_request_tags_are_frozen() {
             "ProvisionDatabase",     // 29
             "DropDatabase",          // 30
             "RenewCoordinatorLease", // 31
+            "SessionProbe",          // 32
         ]
     );
 }
 
 #[test]
-fn protocol_37_response_tags_are_frozen() {
+fn protocol_39_response_tags_are_frozen() {
     assert_eq!(
         variants::<Response>(),
         [
@@ -161,6 +162,13 @@ fn bincode_tag_is_the_declaration_index() {
             },
             31,
         ),
+        (
+            Request::SessionProbe {
+                protocol: PROTOCOL,
+                database: Some([9; 16]),
+            },
+            32,
+        ),
     ] {
         assert_eq!(encode(&request)[..4], tag.to_le_bytes());
     }
@@ -215,5 +223,73 @@ fn resolve_live_records_carries_member_addresses() {
     assert!(matches!(
         decoded,
         Request::ResolveLiveRecords { authority_epoch: 5, members: decoded } if decoded == members
+    ));
+}
+
+/// The owner-failed error class survives the wire as code 8 and nothing else
+/// takes that code: a plain `Other` stays 0, and an unknown future code
+/// decodes as `Other` without the flag.
+#[test]
+fn owner_failed_error_class_round_trips_and_unknown_codes_stay_other() {
+    let stopped = TcpError::owner_stopped("owner stopped");
+    let wire = WireError::from(&stopped);
+    assert_eq!(
+        wire.code, 8,
+        "owner-stopped maps to the frozen owner-failed code: {wire:?}"
+    );
+    let decoded = TcpError::from(wire);
+    assert!(
+        decoded.is_owner_failed(),
+        "code 8 decodes to the owner-failed flag"
+    );
+    assert_eq!(
+        decoded.kind(),
+        std::io::ErrorKind::Other,
+        "code 8 carries no separate ErrorKind"
+    );
+
+    let plain = WireError::from(TcpError::new("other"));
+    assert_eq!(plain.code, 0, "a plain Other error keeps code 0: {plain:?}");
+    assert!(
+        !TcpError::from(plain).is_owner_failed(),
+        "code 0 is not owner-failed"
+    );
+
+    let future = TcpError::from(WireError {
+        code: 9,
+        message: "future".into(),
+    });
+    assert_eq!(
+        future.kind(),
+        std::io::ErrorKind::Other,
+        "an unknown code decodes as Other"
+    );
+    assert!(
+        !future.is_owner_failed(),
+        "an unknown code does not set the owner-failed flag"
+    );
+}
+
+/// The probe is an additive tag: decode it back and keep its fields, so an old
+/// peer can only fail closed and a new peer binds the same database.
+#[test]
+fn session_probe_tag_round_trips() {
+    let probe = Request::SessionProbe {
+        protocol: PROTOCOL,
+        database: Some([3; 16]),
+    };
+    let bytes = wire_codec(HARD_FRAME_LIMIT)
+        .serialize(&probe)
+        .expect("encode session probe");
+    assert_eq!(bytes[..4], 32u32.to_le_bytes(), "the probe appends tag 32");
+    let decoded: Request = wire_codec(HARD_FRAME_LIMIT)
+        .deserialize(&bytes)
+        .expect("decode session probe");
+    assert!(matches!(
+        decoded,
+        Request::SessionProbe {
+            protocol: PROTOCOL,
+            database: Some(database),
+        } if database == [3; 16]
     ));
 }

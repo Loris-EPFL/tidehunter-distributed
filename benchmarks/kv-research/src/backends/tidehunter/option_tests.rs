@@ -164,7 +164,7 @@ fn local_fixture_admits_the_durable_cut_and_local_geometry() {
         let options = parse_options(&value).expect("the fixture admits both rows");
         assert_eq!(
             options.durable_cut.map(|cut| (cut.lag_ms, cut.lag_bytes)),
-            Some((1000, 67_108_864)),
+            Some((1000, Some(67_108_864))),
             "durable_cut must reach the fixture unchanged"
         );
         let geometry = options.local_geometry.expect("local_geometry is parsed");

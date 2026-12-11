@@ -5,11 +5,13 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 import io
 import json
+import os
 import sys
 from pathlib import Path
 import tarfile
 import tempfile
 import threading
+import types
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -77,7 +79,8 @@ class DeadlineBoundaryTests(unittest.TestCase):
             runtime.root = Path(tmp)
             runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
             with patch.object(controller, "platform_module", return_value=None):
-                self.assertEqual(runtime.run(), {"complete": False})
+                self.assertEqual(runtime.run(),
+                                 {"complete": False, "failed_cases": [], "skipped_case_ids": []})
             runtime.run_case.assert_not_called()
             runtime.export.assert_called_once_with(None)
             self.assertEqual(json.loads((runtime.root / "campaign-outcome.json").read_text()),
@@ -118,6 +121,158 @@ class DeadlineBoundaryTests(unittest.TestCase):
             manifest["run"] = {}
             self.assertIn("without an unsuccessful recorded sample",
                           controller.core_workload_failure(result, manifest, {}, False, False))
+
+
+class SsdFloorTests(unittest.TestCase):
+    def test_every_reviewed_ssd_floor_builds_its_fio_command(self):
+        import cloud_campaign
+        jobs = cloud_campaign.floor_cells(cloud_campaign.FLOOR_CELLS_V1, prefix="t-",
+                                          backend="tidehunter_nvme_rdma", owner_count=5)
+        ssd_jobs = [job for job in jobs if job["case_kind"] == "ssd_floor"]
+        self.assertTrue(ssd_jobs)
+        for job in ssd_jobs:
+            with self.subTest(case=job["case_id"]):
+                ssd = job["ssd"]
+                argv = controller.fio_read_command("/usr/bin/fio", "/scratch/file", controller.ssd_floor_fio(ssd),
+                                                   ssd["region_bytes"], runtime_seconds=ssd["runtime_seconds"])
+                self.assertIn("--rw=randread", argv)
+                self.assertIn("--iodepth=1", argv)
+
+    def test_reviewed_ssd_floor_result_completes_on_the_controller(self):
+        import base64
+        import cloud_campaign
+        job = next(job for job in cloud_campaign.floor_cells(
+            cloud_campaign.FLOOR_CELLS_V1, prefix="t-", backend="tidehunter_nvme_rdma", owner_count=5)
+            if job["case_kind"] == "ssd_floor")
+        block = job["ssd"]["block_bytes"]
+        raw = {"jobs": [{"read": {"total_ios": 2, "io_bytes": 2 * block, "runtime": 10000,
+                                  "clat_ns": {"percentile": {"50.000000": 1, "90.000000": 2,
+                                                             "99.000000": 2, "99.900000": 3},
+                                              "mean": 2, "bins": []}},
+                         "write": {"total_ios": 0}, "elapsed": 10, "error": 0, "iodepth_level": {"1": 100.0}}]}
+        log = f"1, 900, 0, {block}, 0\n2, 950, 0, {block}, {block}\n".encode()
+        guest = {"raw_base64": base64.b64encode(json.dumps(raw).encode()).decode(),
+                 "lat_base64": base64.b64encode(log).decode(), "argv": ["fio"],
+                 "device_identity": "259:0", "scratch": {}, "opened_read_only": True,
+                 "actual_direct": True, "host_index": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            run = object.__new__(controller.Controller)
+            run.root = Path(tmp)
+            run.config = {"binary_blake2b512": "0" * 128}
+            run.active_nvme = run.active_tide = run.active_backend = None
+            run.monitoring_attempted, run.monitoring_events = False, []
+            with patch.object(run, "select_monitoring", create=True), \
+                 patch.object(run, "finish_monitoring", create=True), \
+                 patch.object(run, "guard", create=True), patch.object(run, "stop_tide", create=True), \
+                 patch.object(run, "remaining", create=True, return_value=600), \
+                 patch.object(run, "request", create=True, return_value=guest):
+                receipt = run.run_floor_case(job)
+            self.assertEqual(receipt["status"], "completed", receipt.get("error"))
+            self.assertIn("ssd_floor_result", receipt)
+
+
+class CaseTelemetryTests(unittest.TestCase):
+    def test_start_rows_leave_the_case_directory_fresh_and_join_it_at_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = types.SimpleNamespace(
+                config={"spec": {"case_telemetry": True, "export_reserve_seconds": 0},
+                        "fleet": {"nodes": [{}]}},
+                root=root, remaining=lambda: 10_000,
+                request=lambda index, request, case, timeout: {"host": index, "phase": request["phase"]})
+            job = {"case_id": "CASE-1"}
+            case = root / "cases" / "CASE-1"
+            controller.Controller.snapshot_case_telemetry(runtime, job, "start")
+            # run_case creates the case directory with exist_ok=False.
+            case.mkdir(parents=True, exist_ok=False)
+            controller.Controller.snapshot_case_telemetry(runtime, job, "end")
+            self.assertEqual(sorted(path.name for path in case.iterdir()),
+                             ["case-host-0-end.json", "case-host-0-start.json",
+                              "case-host-1-end.json", "case-host-1-start.json"])
+            self.assertFalse((root / "case-telemetry" / "CASE-1").exists())
+
+
+class ContinuedWindowTests(unittest.TestCase):
+    """The continue/skip semantics a campaign-B window runs under."""
+
+    def _runtime(self, config, tmp, outcomes):
+        runtime = controller.Controller(config, clients_fixture(config), clock=lambda: 100)
+        runtime.work_end = 10**9
+        runtime.end = 10**9
+        runtime.bootstrap = Mock()
+        runtime.run_case = Mock(side_effect=outcomes)
+        runtime.stop_tide = Mock()
+        runtime.stop_backend = Mock()
+        runtime.start_backend = Mock()
+        runtime.export = Mock(return_value={"complete": False})
+        runtime.terminate = Mock(return_value={})
+        runtime.root = Path(tmp)
+        runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
+        return runtime
+
+    def _continued_config(self):
+        config = config_fixture()
+        config["spec"].update(continue_on_case_failure=True, max_failed_cases=3)
+        return config
+
+    def test_continued_window_lists_a_failed_case_and_keeps_running(self):
+        config = self._continued_config()
+        jobs = controller.controller_matrix(config["spec"])
+        outcomes = [{"status": "completed"} for _ in jobs]
+        outcomes[1] = ValueError("injected workload failure")
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._runtime(config, tmp, outcomes)
+            with patch.object(controller, "platform_module", return_value=None):
+                report = runtime.run()
+            self.assertEqual(runtime.run_case.call_count, len(jobs))
+            self.assertEqual(report["failed_cases"],
+                             [{"case_id": jobs[1]["case_id"],
+                               "error": "ValueError: injected workload failure"}])
+            self.assertEqual(report["skipped_case_ids"], [])
+            progress = json.loads((Path(tmp) / "progress.json").read_text())
+            self.assertEqual(progress["failed_cases"], report["failed_cases"])
+            self.assertEqual(progress["case_id"], jobs[-1]["case_id"])
+
+    def test_continued_window_aborts_above_the_failure_bound(self):
+        config = self._continued_config()
+        config["spec"]["max_failed_cases"] = 1
+        jobs = controller.controller_matrix(config["spec"])
+        outcomes = [ValueError("injected") for _ in jobs]
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._runtime(config, tmp, outcomes)
+            with patch.object(controller, "platform_module", return_value=None):
+                with self.assertRaises(controller.InfrastructureError):
+                    runtime.run()
+            self.assertEqual(runtime.run_case.call_count, 2)
+            progress = json.loads((Path(tmp) / "progress.json").read_text())
+            self.assertEqual([row["case_id"] for row in progress["failed_cases"]],
+                             [jobs[0]["case_id"], jobs[1]["case_id"]])
+
+    def test_skip_list_must_name_known_cases(self):
+        config = self._continued_config()
+        config["skip_case_ids"] = ["nope"]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(controller, "validate_config", side_effect=lambda value: value):
+            runtime = self._runtime(config, tmp, [])
+            with patch.object(controller, "platform_module", return_value=None):
+                with self.assertRaises(controller.InfrastructureError) as raised:
+                    runtime.run()
+            self.assertIn("skip_case_ids names an unknown case", str(raised.exception))
+
+    def test_skipped_cases_do_not_run(self):
+        config = self._continued_config()
+        jobs = controller.controller_matrix(config["spec"])
+        config["skip_case_ids"] = [jobs[0]["case_id"]]
+        outcomes = [{"status": "completed"} for _ in jobs]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(controller, "validate_config", side_effect=lambda value: value):
+            runtime = self._runtime(config, tmp, outcomes)
+            with patch.object(controller, "platform_module", return_value=None):
+                report = runtime.run()
+            self.assertEqual(report["skipped_case_ids"], [jobs[0]["case_id"]])
+            self.assertEqual(runtime.run_case.call_count, len(jobs) - 1)
+            ran = {call.args[0]["case_id"] for call in runtime.run_case.call_args_list}
+            self.assertNotIn(jobs[0]["case_id"], ran)
 
 
 class F7PackageTests(unittest.TestCase):
@@ -219,6 +374,154 @@ class OwnerCountTests(unittest.TestCase):
             self.assertEqual(list(runtime.root.iterdir()), [])
         runtime.run_floor_case.assert_not_called()
         runtime.run_fio_case.assert_not_called()
+
+    def test_floor_dispatch_paths_are_distinct(self):
+        # fio_floor has its own runner; the generic floor dispatch must not shadow it.
+        config = config_fixture()
+        config["spec"].update(mode="standard-with-live-nvmeof")
+        runtime = controller.Controller(config, clients_fixture(config))
+        runtime.run_floor_case = Mock(return_value="floor")
+        runtime.run_fio_case = Mock(return_value="fio")
+        fio = {"case_id": "fio-cell", "case_kind": "fio_floor", "backend": "tidehunter_nvme_rdma",
+               "owner_count": 5, "profile": "floor", "cohort": "floors", "value_size": 4096,
+               "repeat": 0, "keys": 4096, "concurrency": 1, "mix": {"read": 100},
+               "distribution": "uniform", "durability_tier": "native", "nvmeof_route": "live",
+               "fio": {"location": "nvmeof_namespace", "block_bytes": 8192, "queue_depth": 1,
+                       "runtime_seconds": 10, "direct": True, "pattern": "randread"}}
+        self.assertEqual(runtime.run_case(fio), "fio")
+        runtime.run_fio_case.assert_called_once_with(fio)
+        runtime.run_floor_case.assert_not_called()
+        runtime.run_fio_case.reset_mock()
+        # A twin floor runs as a floor on the single native host, not through the
+        # zero-owner KV branch that rejects owner_count=0.
+        twin_config = config_fixture()
+        twin_config["fleet"]["native_twin"] = True
+        twin_config["fleet"]["provider"] = "gcp"
+        twin_config["fleet"]["nodes"] = []
+        twin_config["spec"].update(mode="standard-with-live-nvmeof")
+        twin = controller.Controller(twin_config, clients_fixture(twin_config))
+        twin.run_floor_case = Mock(return_value="floor")
+        twin.run_fio_case = Mock(return_value="fio")
+        ssd = {"case_id": "5n-floor-fio-ssd-4096", "case_kind": "ssd_floor",
+               "backend": "native", "profile": "floor", "cohort": "floors",
+               "value_size": 4096, "repeat": 0, "keys": 4096, "concurrency": 1,
+               "mix": {"read": 100}, "distribution": "uniform",
+               "durability_tier": "native", "nvmeof_route": "live",
+               "ssd": {"block_bytes": 4096, "region_bytes": 64 * 1024**2,
+                       "state": "aged", "age_seconds": 0, "runtime_seconds": 10,
+                       "host": "client"}}
+        self.assertEqual(twin.run_case(ssd), "floor")
+        twin.run_floor_case.assert_called_once_with(ssd)
+        twin.run_fio_case.assert_not_called()
+        twin.run_floor_case.reset_mock()
+        with self.assertRaisesRegex(ValueError, "zero-owner native case"):
+            twin.run_case({**ssd, "owner_count": 1})
+        twin.run_floor_case.assert_not_called()
+
+    def test_twin_ssd_floor_passes_the_guest_host_gate_in_twin_mode(self):
+        # The twin's config carries mode "native-twin"; its generated SSD floor
+        # on the single host (index -1) must reach the floor body, not the
+        # owned-host refusal.
+        config = config_fixture()
+        config["spec"].update(mode=controller.cloud_campaign.NATIVE_TWIN_MODE)
+        jobs = controller.cloud_campaign.floor_cells(
+            controller.cloud_campaign.FLOOR_TWIN_CELLS_V1, prefix="5n-", backend="native")
+        for job in jobs:
+            request = {"index": -1, "action": "ssd_floor", "case_id": job["case_id"],
+                       "job": job, "quiescent": True, "timeout": 60}
+            with self.subTest(case=job["case_id"]), \
+                    patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded", side_effect=lambda p, *a, **kw: Path(p)), \
+                    patch.object(controller.cloud_campaign, "validate_floor_job",
+                                 side_effect=RuntimeError("floor body reached")):
+                with self.assertRaisesRegex(RuntimeError, "floor body reached"):
+                    controller.guest_operation(config, request, clients_fixture(config))
+
+    def test_host_setup_records_host_state_and_validates_its_request(self):
+        config = config_fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            config["fleet"]["data_root"] = tmp
+            request = {"index": -1, "action": "host_setup", "apply": False,
+                       "dirty_bytes": 2147483648, "dirty_background_bytes": 536870912,
+                       "page_cache_bytes": None}
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *args, **kwargs: Path(path)):
+                record = controller.guest_operation(config, request, clients_fixture(config))
+                setup = json.loads((Path(tmp) / "host-setup.json").read_text())
+                self.assertEqual(setup, record)
+                self.assertFalse(setup["apply"])
+                self.assertIsNone(setup["page_cache_bytes"])
+                # Record-only mode changes nothing and records no post-state.
+                self.assertNotIn("vm_after", setup)
+                self.assertNotIn("meminfo_after", setup)
+                self.assertNotIn("hugepages_requested", setup)
+                self.assertGreater(setup["meminfo"]["MemTotal"], 0)
+                self.assertGreater(setup["cpus"], 0)
+                self.assertTrue(setup["kernel"])
+                self.assertTrue(setup["run_root_fstype"])
+                self.assertIn("dirty_bytes", setup["vm"])
+                for bad in ({**request, "case_id": "x"},
+                            {key: value for key, value in request.items() if key != "apply"}):
+                    with self.assertRaisesRegex(controller.SafetyError, "host_setup request keys"):
+                        controller.guest_operation(config, bad, clients_fixture(config))
+                for bad in ({**request, "apply": "yes"}, {**request, "dirty_bytes": 0},
+                            {**request, "dirty_background_bytes": -1},
+                            {**request, "page_cache_bytes": -5}):
+                    with self.assertRaisesRegex(controller.SafetyError, "host_setup values"):
+                        controller.guest_operation(config, bad, clients_fixture(config))
+
+    def test_host_setup_cap_selects_the_role_cap(self):
+        caps = {"coordinator_page_cache_bytes": 100, "owner_page_cache_bytes": 200,
+                "twin_page_cache_bytes": 300}
+        # A non-twin fleet: index -1 is the coordinator cap, owners the owner cap.
+        self.assertEqual(controller.host_setup_cap(caps, False, -1), 100)
+        self.assertEqual(controller.host_setup_cap(caps, False, 0), 200)
+        self.assertEqual(controller.host_setup_cap(caps, False, 4), 200)
+        # A native twin: index -1 takes the twin cap; the coordinator cap is ignored.
+        self.assertEqual(controller.host_setup_cap(caps, True, -1), 300)
+        self.assertEqual(controller.host_setup_cap(caps, True, 0), 200)
+
+    def test_host_setup_cap_allows_none_and_rejects_bad_values(self):
+        # A missing key and an explicit None both mean unlimited.
+        self.assertIsNone(controller.host_setup_cap({}, False, -1))
+        self.assertIsNone(controller.host_setup_cap({"owner_page_cache_bytes": None}, False, 0))
+        # The rehearsal carries no owner cap.
+        rehearsal = {"coordinator_page_cache_bytes": 100, "owner_page_cache_bytes": None,
+                     "twin_page_cache_bytes": None}
+        self.assertIsNone(controller.host_setup_cap(rehearsal, False, 0))
+        for bad in (0, -5, 1.5, True):
+            with self.subTest(bad=bad), self.assertRaises(controller.SafetyError):
+                controller.host_setup_cap({"coordinator_page_cache_bytes": bad}, False, -1)
+
+    def test_owner_anon_sample_reads_rss_anon_and_meminfo(self):
+        config = config_fixture()
+        request = {"index": 0, "action": "owner_anon_sample", "case_id": "w4case"}
+        with patch.object(controller, "verify_local_identity", return_value={}), \
+                patch.object(controller, "guarded", side_effect=lambda path, *a, **k: Path(path)), \
+                patch.object(controller, "unit_name", return_value="kvcloud-test-storage-0"), \
+                patch.object(controller, "unit_status", return_value={"MainPID": str(os.getpid())}):
+            result = controller.guest_operation(config, request, clients_fixture(config))
+        self.assertEqual(result["case_id"], "w4case")
+        self.assertEqual(result["host_index"], 0)
+        self.assertEqual(result["pid"], os.getpid())
+        self.assertGreater(result["rss_anon_bytes"], 0)
+        self.assertIn("MemTotal", result["meminfo"])
+
+    def test_owner_anon_sample_rejects_bad_requests(self):
+        config = config_fixture()
+        base = {"index": 0, "action": "owner_anon_sample", "case_id": "w4"}
+        with patch.object(controller, "verify_local_identity", return_value={}), \
+                patch.object(controller, "guarded", side_effect=lambda path, *a, **k: Path(path)), \
+                patch.object(controller, "unit_name", return_value="kvcloud-test-storage-0"):
+            for bad, message in (({**base, "extra": 1}, "owner_anon_sample request keys"),
+                                 ({**base, "case_id": ""}, "owner_anon_sample case_id")):
+                with self.subTest(bad=bad), self.assertRaisesRegex(controller.SafetyError, message):
+                    controller.guest_operation(config, bad, clients_fixture(config))
+            # A unit with no main process cannot be sampled.
+            with patch.object(controller, "unit_status", return_value={"MainPID": "0"}), \
+                    self.assertRaisesRegex(controller.SafetyError, "no main process"):
+                controller.guest_operation(config, base, clients_fixture(config))
 
     def test_compact_snapshots_contact_only_two_hosts(self):
         config = config_fixture()
@@ -324,6 +627,7 @@ class OwnerCountTests(unittest.TestCase):
                     "coordinator_read_cache_bytes": 0,
                     "external_remote_config": {"tls": {}, "live_nvme": {},
                         "storage": {"fragment_bytes": 4194304, "wal_file_bytes": 1073741824}}, "durability_tier": "native",
+                    "transport": {"kind": "tcp"},
                     "external_owner_durability_receipts": [
                         str((directory / "owner-durability" / f"node-{i}.durability.json").absolute())
                         for i in range(count)]})
@@ -646,6 +950,17 @@ class NvmeActionAdmissionTests(unittest.TestCase):
         self.assertEqual(target["state_dir"], config["fleet"]["data_root"] + "/cells/case-1/node-2/live-nvmeof")
         with self.assertRaises(controller.SafetyError):
             controller.live_nvme_preparation(config, "case-1", "rdma")
+
+    def test_live_preparation_sizes_targets_for_the_case_owner_count(self):
+        # A standard-with-live-nvmeof campaign has no config jobs; the W4-K
+        # rehearsal one-owner cell must not get every fleet owner's address.
+        config = config_fixture()
+        config["spec"]["mode"] = "standard-with-live-nvmeof"
+        config["spec"]["backends"] = ["tidehunter_nvme_tcp"]
+        one = {"case_id": "case-one-owner", "owner_count": 1}
+        with patch.object(controller, "controller_matrix", return_value=[one]):
+            prep = controller.live_nvme_preparation(config, "case-one-owner", "tcp")
+        self.assertEqual(prep["addresses"], [config["fleet"]["nodes"][0]["address"]])
 
 
     def test_live_spdk_boundary_retains_partial_owner_failures(self):
@@ -1471,7 +1786,11 @@ class CommandSafetyTests(unittest.TestCase):
     def test_q0_unavailable_overhead_fails_one_case_without_stopping_fleet(self):
         self._exercise_live_case_diagnostics(failed=False, q0=True)
 
-    def _exercise_live_case_diagnostics(self, failed, observe=False, cold=False, qualification=False, q0=False):
+    def test_ceiling_exhaustion_fails_one_case_and_confirms_cleanup(self):
+        self._exercise_live_case_diagnostics(failed=False, ceiling=True)
+
+    def _exercise_live_case_diagnostics(self, failed, observe=False, cold=False, qualification=False, q0=False,
+                                        ceiling=False):
         config = config_fixture()
         runtime = controller.Controller(config, clients_fixture(config))
         runtime.config["platform"] = {"name": "gcp", "runtime": {}}
@@ -1518,6 +1837,8 @@ class CommandSafetyTests(unittest.TestCase):
                        durability_tier="native", measurement_sizing={"case_deadline_seconds": 30})
         admitted = {"dataset": {"keys": 2}, "phases": {"preload": True, "warmup_operations": 0,
             "aging_operations": 0, "measurement_operations": 1}, "execution": {"concurrency": 1}}
+        if ceiling:
+            admitted["phases"]["measurement_seconds"] = 5
         run_config = {"backend": {"options": {}}, "limits": {"deadline_seconds": 30}}
         terminal = {"SubState": "exited", "ActiveState": "failed" if failed else "inactive",
                     "Result": "exit-code" if failed else "success", "ExecMainStatus": "1" if failed else "0"}
@@ -1614,6 +1935,16 @@ class CommandSafetyTests(unittest.TestCase):
                     receipt = runtime.run_case(job)
                     self.assertEqual(receipt["status"], "completed")
                     self.assertEqual(receipt["q0_overhead"]["counts"]["durable_cut_nudges"], 0)
+                    return
+                if ceiling:
+                    mock(controller, "admit_measurement_bound",
+                         side_effect=controller.analyze.MeasurementCeilingExceeded(
+                             "timed measurement exhausted its operation ceiling"))
+                    receipt = runtime.run_case(job)
+                    self.assertEqual(receipt["status"], "failed")
+                    self.assertIn("measurement admission refused", receipt["error"])
+                    self.assertIn("MeasurementCeilingExceeded", receipt["raw_admission_error"])
+                    self.assertFalse(runtime.tide_cleanup_forbidden)
                     return
                 if failed:
                     with self.assertRaises(controller.InfrastructureError) as raised:
@@ -2248,3 +2579,613 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeTwinSingleHostTests(unittest.TestCase):
+    """The reviewed native twin reaches the completion gate on one host."""
+
+    def gcp_proof(self):
+        return {"qualification_only": False, "independent_nvme_admitted": True,
+                "host_identity": {"boot_id": "boot-0", "instance_id": "1000"},
+                "block_devices": {"blockdevices": [
+                    {"model": "nvme_card0", "serial": "local-nvme-ssd-0"}]}}
+
+    def test_physical_proofs_admit_one_validated_host(self):
+        proof = self.gcp_proof()
+        self.assertTrue(controller.validate_physical_proofs(
+            [proof], provider="gcp", expected_instance_ids=["1000"], solo=True))
+        with self.assertRaises(controller.SafetyError):
+            controller.validate_physical_proofs([proof], provider="gcp",
+                                               expected_instance_ids=["1000"])
+        wrong = copy.deepcopy(proof)
+        wrong["host_identity"]["instance_id"] = "1001"
+        with self.assertRaises(controller.SafetyError):
+            controller.validate_physical_proofs([wrong], provider="gcp",
+                                               expected_instance_ids=["1000"], solo=True)
+
+    def test_host_cpu_interval_admits_one_snapshot(self):
+        snap = {"nvme": {"host_identity": {"boot_id": "boot-0"}},
+                "host_cpu_hz": 100, "host_cpu_stat": "cpu  1 2 3 4 5 6 7 8\n"}
+        rows = controller.host_cpu_interval([snap], [snap], solo=True)["hosts"]
+        self.assertEqual([row["host_index"] for row in rows], [-1])
+        self.assertTrue(rows[0]["available"])
+        with self.assertRaises(ValueError):
+            controller.host_cpu_interval([snap], [snap])
+
+    def test_run_case_reaches_the_completion_gate_with_zero_owners(self):
+        sys.path.insert(0, str(HERE.parent / "gcp-rdma"))
+        import manual_campaign
+        job = next(job for job in manual_campaign._reviewed_jobs(
+            manual_campaign.native_twin_spec())
+            if job["case_id"].endswith("group_barrier-r0")
+            and job["profile"] == "write-concurrent")
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            case_dir = root / "results" / "cases" / job["case_id"]
+
+            class Mode:
+                def start_client(self, name, executable, budget, seconds):
+                    case = Path(executable[-1]).parent
+                    (case / "measurement.ready").write_text("")
+                    (case / "measurement.complete").write_text("")
+
+                def snapshot_client(self, name, completed=False):
+                    return {"available": False}
+
+                def stop_client(self, name):
+                    return None
+
+                def client_logs(self, name):
+                    return ""
+
+                def guard(self):
+                    return {}
+
+            def status(name):
+                if (case_dir / "measurement.observed").exists():
+                    return {"SubState": "exited", "ActiveState": "inactive",
+                            "MainPID": "0", "ExecMainStatus": "0", "Result": "success"}
+                return {"SubState": "running", "ActiveState": "active",
+                        "MainPID": "1", "ControlGroup": ""}
+
+            def snapshot():
+                return {"nvme": {"host_identity": {"boot_id": "boot-0"}},
+                        "resource_accounting": {"schema_version": 1, "host_index": -1,
+                                                "processes": []}}
+
+            runtime = controller.Controller.__new__(controller.Controller)
+            runtime.config = {
+                "prefix": "reh-twin", "binary": sys.executable,
+                "binary_blake2b512": "d" * 128, "source_revision": "a" * 40,
+                "repository_root": str(HERE.parents[1]),
+                "fdb_library_dir": str(HERE.parents[1]),
+                "deadline_utc": "2099-01-01T02:00:00Z", "source_sha256": "b" * 64,
+                "spec": {"mode": "native-twin", "native_twin": {},
+                         "case_deadline_seconds": 60, "export_reserve_seconds": 60},
+                "fleet": {"native_twin": True, "nodes": [],
+                          "coordinator": {"address": "10.0.0.1"},
+                          "client_cpus": 16, "client_memory_mib": 16384,
+                          "server_cpus": 16, "server_memory_mib": 16384}}
+            runtime.root = root / "results"
+            runtime.root_owned = True
+            runtime.clients = {}
+            runtime.local_mode = Mode()
+            runtime.package = {}
+            runtime.sequence = 0
+            runtime.active_backend = None
+            runtime.active_tide = None
+            runtime.stop_tide = Mock()
+            runtime.stop_backend = Mock()
+            runtime.shared_tide = None
+            runtime.active_nvme = None
+            runtime.perf_trace_case = None
+            runtime.perf_trace_pending = False
+            runtime.perf_fio_attempted = False
+            runtime.tide_cleanup_forbidden = False
+            runtime.resource_io_complete = None
+            runtime.expiry = None
+            runtime.monitoring_attempted = False
+            runtime.monitoring_complete = True
+            runtime.monitoring_events = []
+            runtime.clock = Mock(return_value=0)
+            runtime.remaining = Mock(return_value=600)
+            runtime.end = runtime.work_end = 600
+            runtime.guard = Mock(return_value={})
+            runtime.observe = Mock()
+            runtime.observe_resource_interval = Mock(return_value={})
+            runtime.finish_monitoring = Mock()
+            runtime.select_monitoring = Mock()
+            runtime.all_hosts = Mock(return_value=[snapshot()])
+
+            with patch.object(controller, "unit_status", side_effect=status), \
+                    patch.object(controller.campaign, "admit_config",
+                                 side_effect=lambda binary, path, directory, env, timeout:
+                                 json.loads(Path(path).read_text())), \
+                    patch.object(controller.analyze, "verify_normalization"), \
+                    patch.object(controller, "environment", return_value={}), \
+                    patch.object(controller, "require_supported_nvme_route"), \
+                    patch.object(controller, "host_cpu_interval",
+                                 return_value=[]) as cpu:
+                with self.assertRaises(controller.SafetyError):
+                    runtime.run_case(job)
+            cpu.assert_called_once()
+            self.assertIs(cpu.call_args.kwargs["solo"], True)
+            self.assertTrue((case_dir / "host-cpu-interval.json").is_file())
+            self.assertEqual(json.loads((case_dir / "config.json").read_text())
+                             ["backend"]["options"]["durability"],
+                             "value_wal_group_barrier")
+
+
+class NativeTwinLayoutTests(unittest.TestCase):
+    """A native twin is the only layout without owner nodes."""
+
+    @staticmethod
+    def fleet(**changes):
+        value = {"schema_version": 1, "run_id": "th-0123456789abcdef", "provider": "gcp",
+                 "qualification_only": False, "replication_factor": 1,
+                 "data_root": "/mnt/tidehunter-kv-comparison/th-0123456789abcdef",
+                 "coordinator": {"instance_id": "100", "address": "10.0.0.1"},
+                 "nodes": [], "server_cpus": 16, "client_cpus": 16,
+                 "server_memory_mib": 16384, "client_memory_mib": 16384}
+        value.update(changes)
+        return value
+
+    def test_native_twin_admits_no_owner_nodes(self):
+        import cloud_layout
+        accepted = cloud_layout.validate_fleet(self.fleet(native_twin=True))
+        self.assertEqual(accepted["nodes"], [])
+        self.assertEqual(len([accepted["coordinator"]]), 1)
+
+    def test_distributed_layouts_refuse_no_owner_nodes(self):
+        import cloud_layout
+        with self.assertRaises(ValueError):
+            cloud_layout.validate_fleet(self.fleet())
+
+    def test_native_twin_requires_the_gcp_one_host_layout(self):
+        import cloud_layout
+        for changes in ({"native_twin": "yes"},
+                        {"native_twin": True, "provider": "aws"},
+                        {"native_twin": True, "nodes": [
+                            {"index": 0, "instance_id": "101", "address": "10.0.0.2"}]}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                cloud_layout.validate_fleet(self.fleet(**changes))
+
+    def test_single_host_monitoring_spec_is_admitted(self):
+        config = {"prefix": "bench-0123456789abcdef",
+                  "repository_root": str(HERE.parents[1]),
+                  "deadline_utc": "2099-01-01T02:00:00Z",
+                  "spec": {"mode": "native-twin", "native_twin": {}},
+                  "fleet": {"coordinator": {"address": "10.0.0.1"}, "nodes": []}}
+        monitor = controller.monitor_module(config)
+        spec = controller.monitoring_spec(config, "/mnt/tidehunter/results")
+        self.assertIs(spec["native_twin"], True)
+        self.assertEqual([host["index"] for host in spec["hosts"]], [-1])
+        monitor.validate_spec(spec)
+        distributed = controller.monitoring_spec(
+            {**config, "spec": {"mode": "standard-with-live-nvmeof"},
+             "fleet": {"coordinator": {"address": "10.0.0.1"},
+                       "nodes": [{"address": f"10.0.0.{i + 2}"} for i in range(5)]}},
+            "/mnt/tidehunter/results")
+        self.assertNotIn("native_twin", distributed)
+
+
+class TimedMeasurementBoundTests(unittest.TestCase):
+    """A duration-bound cell's planned rows are its own rows plus bound evidence."""
+
+    def timed_config(self, seconds=10):
+        return {"dataset": {"keys": 1},
+                "phases": {"preload": False, "warmup_operations": 0, "aging_operations": 0,
+                           "measurement_operations": 45_000_000, "measurement_seconds": seconds},
+                "execution": {"concurrency": 1}}
+
+    def completed_manifest(self, end="duration", ended_by_duration=True):
+        return {"status": "completed", "raw_samples_complete": True,
+                "run": {"phase_semantics": {"measurement_end": end,
+                                            "measurement_ended_by_duration": ended_by_duration}}}
+
+    def write_samples(self, directory, spans):
+        result = directory / "result"
+        result.mkdir()
+        header = ("phase,operation,outcome,error_kind,scheduled_ns,dispatched_ns,dispatch_observed,"
+                  "completed_ns,api_ns,response_ns,scheduling_ns,logical_keys,bytes\n")
+        rows = []
+        for scheduled, completed in spans:
+            dispatched = scheduled + 1_000_000
+            rows.append("measurement,get,success,,%d,%d,true,%d,%d,%d,%d,1,8192\n"
+                        % (scheduled, dispatched, completed, completed - dispatched,
+                           completed - scheduled, dispatched - scheduled))
+        (result / "samples.csv").write_text(header + "".join(rows))
+        return result
+
+    def test_window_span_is_min_scheduled_to_max_completed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.write_samples(Path(tmp), [(0, 300_000_000),
+                                                    (5_000_000_000, 5_300_000_000),
+                                                    (10_100_000_000, 10_200_000_000)])
+            windows = {}
+            controller.campaign.verify_timing_result(
+                result, self.timed_config(), allow_partial=True, phase_windows=windows)
+            rows = list(controller.analyze.read_samples(result / "samples.csv"))
+        self.assertEqual(windows["measurement"]["elapsed_ns"],
+                         max(row["completed_ns"] for row in rows)
+                         - min(row["scheduled_ns"] for row in rows))
+        self.assertEqual(windows["measurement"]["elapsed_ns"], 10_200_000_000)
+
+    def test_timed_completed_cell_is_admitted_with_bound_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.write_samples(Path(tmp), [(0, 300_000_000),
+                                                    (5_000_000_000, 5_300_000_000),
+                                                    (10_100_000_000, 10_200_000_000)])
+            windows = {}
+            observed = controller.campaign.verify_timing_result(
+                result, self.timed_config(), allow_partial=True, phase_windows=windows)
+            bound = controller.admit_measurement_bound(
+                self.timed_config(), self.completed_manifest(), observed, windows)
+        self.assertEqual(bound, {"measurement_seconds": 10,
+                                 "measurement_operation_ceiling": 45_000_000,
+                                 "measurement_end": "duration",
+                                 "elapsed_ns": 10_200_000_000,
+                                 "measurement_rows": 3,
+                                 "scope": "raw measurement rows, min scheduled_ns to max completed_ns"})
+
+    def test_timed_override_restores_the_planned_row_equality(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.write_samples(Path(tmp), [(0, 300_000_000),
+                                                    (10_100_000_000, 10_200_000_000)])
+            windows = {}
+            observed = controller.campaign.verify_timing_result(
+                result, self.timed_config(), allow_partial=True, phase_windows=windows)
+        planned = controller.campaign.planned_timing_rows(self.timed_config())
+        self.assertEqual(planned["measurement"], 45_000_000)
+        self.assertNotEqual(observed, planned,
+                            "the operation ceiling must not equal the observed row count")
+        planned["measurement"] = observed["measurement"]
+        self.assertEqual(observed, planned,
+                         "preload, warmup and aging keep their exact planned counts")
+
+    def test_timed_cell_ended_on_its_ceiling_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.write_samples(Path(tmp), [(0, 10_200_000_000)])
+            windows = {}
+            observed = controller.campaign.verify_timing_result(
+                result, self.timed_config(), allow_partial=True, phase_windows=windows)
+            for manifest in (self.completed_manifest(end="ceiling", ended_by_duration=False),
+                             self.completed_manifest(ended_by_duration=False)):
+                with self.assertRaisesRegex(ValueError, "ended on its operation ceiling"):
+                    controller.admit_measurement_bound(
+                        self.timed_config(), manifest, observed, windows)
+
+    def test_timed_cell_with_short_exposure_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.write_samples(Path(tmp), [(0, 9_800_000_000)])
+            windows = {}
+            observed = controller.campaign.verify_timing_result(
+                result, self.timed_config(), allow_partial=True, phase_windows=windows)
+            with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+                controller.admit_measurement_bound(
+                    self.timed_config(), self.completed_manifest(), observed, windows)
+
+    def test_timed_cell_without_raw_rows_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no raw rows"):
+            controller.admit_measurement_bound(
+                self.timed_config(), self.completed_manifest(), {"measurement": 0}, {})
+
+    def test_count_bound_cell_keeps_its_exact_planned_counts(self):
+        config = self.timed_config()
+        del config["phases"]["measurement_seconds"]
+        observed = {"preload": 0, "warmup": 0, "aging": 0, "measurement": 45_000_000}
+        self.assertEqual(controller.campaign.planned_timing_rows(config), observed)
+        planned, rows_complete, bound = controller.cloud_campaign.measurement_row_accounting(
+            config, self.completed_manifest(), 45_000_000, 12.0)
+        self.assertEqual((planned, rows_complete, bound), (45_000_000, True, {}))
+
+    def test_the_override_is_guarded_by_a_completed_timed_cell(self):
+        import inspect
+        source = inspect.getsource(controller.Controller.run_case)
+        self.assertIn('if timed and manifest["status"] == "completed":', source)
+        self.assertIn('receipt["planned_timing_rows_by_phase"]["measurement"] '
+                      '= observed_counts["measurement"]', source)
+        self.assertIn("admit_measurement_bound(", source)
+
+
+class MeasurementCounterDeltaTests(unittest.TestCase):
+    """Device and scheduler counters over the measured interval, never per-call alone."""
+
+    def cgroup_tree(self, root, procs):
+        for role, pids in procs.items():
+            directory = root / "system.slice" / (role + ".service")
+            directory.mkdir(parents=True)
+            (directory / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in pids))
+        return root
+
+    def proc_tree(self, root, values):
+        for pid, (voluntary, nonvoluntary) in values.items():
+            directory = root / str(pid)
+            directory.mkdir(parents=True)
+            (directory / "status").write_text(
+                "Name:\tkv-research\nState:\tS (sleeping)\n"
+                f"voluntary_ctxt_switches:\t{voluntary}\n"
+                f"nonvoluntary_ctxt_switches:\t{nonvoluntary}\n")
+
+    def test_context_switch_snapshot_sums_the_owned_cgroup_pids(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cgroups = self.cgroup_tree(root / "cgroup", {"client": [11, 12]})
+            self.proc_tree(root / "proc", {11: (100, 2), 12: (50, 1)})
+            snapshot = controller.context_switch_snapshot(
+                [{"role": "client", "cgroup": "/system.slice/client.service"}],
+                cgroup_root=cgroups, proc_root=root / "proc")
+        self.assertEqual(len(snapshot["processes"]), 1)
+        row = snapshot["processes"][0]
+        self.assertTrue(row["available"])
+        self.assertEqual((row["voluntary"], row["nonvoluntary"]), (150, 3))
+        self.assertEqual(row["pids"], [11, 12])
+
+    def test_context_switch_delta_requires_the_same_pid_set(self):
+        before = {"schema_version": 1, "processes": [
+            {"process_role": "client", "cgroup": "/system.slice/client.service",
+             "available": True, "pids": [11, 12], "voluntary": 150, "nonvoluntary": 3}]}
+        after = {"schema_version": 1, "processes": [
+            {"process_role": "client", "cgroup": "/system.slice/client.service",
+             "available": True, "pids": [11, 12], "voluntary": 210, "nonvoluntary": 9}]}
+        delta = controller.context_switch_delta(before, after)
+        row = delta["processes"][0]
+        self.assertTrue(row["available"])
+        self.assertEqual((row["voluntary"], row["nonvoluntary"]), (60, 6))
+        changed = {"schema_version": 1, "processes": [
+            {**after["processes"][0], "pids": [11, 13]}]}
+        row = controller.context_switch_delta(before, changed)["processes"][0]
+        self.assertFalse(row["available"])
+        self.assertIn("pids changed", row["reason"])
+        reset = {"schema_version": 1, "processes": [
+            {**after["processes"][0], "voluntary": 10}]}
+        row = controller.context_switch_delta(before, reset)["processes"][0]
+        self.assertIn("reset", row["reason"])
+
+    def test_live_data_address_field_matches_live_preparation(self):
+        rdma = {"backend": "tidehunter_nvme_rdma", "nvmeof_route": "live"}
+        tcp = {"backend": "tidehunter_nvme_tcp", "nvmeof_route": "live"}
+        native = {"backend": "native"}
+        gcp = object()
+        with patch.object(controller, "platform_module", return_value=gcp):
+            self.assertEqual(controller.live_data_address_field(
+                {}, transport="rdma", live=True), "rdma_address")
+            self.assertEqual(controller.live_data_address_field(
+                {}, transport="tcp", live=True), "address")
+            self.assertEqual(controller.live_data_address_field(
+                {}, transport="rdma", live=False), "address")
+        with patch.object(controller, "platform_module", return_value=None):
+            # Off-platform and local runs bind the private address, exactly as
+            # live preparation does outside GCP.
+            self.assertEqual(controller.live_data_address_field(
+                {}, transport="rdma", live=True), "address")
+        self.assertEqual(rdma["backend"], "tidehunter_nvme_rdma")
+        self.assertEqual(tcp["backend"], "tidehunter_nvme_tcp")
+        self.assertEqual(native["backend"], "native")
+
+    def test_nic_snapshot_routes_to_the_rdma_data_address(self):
+        fleet = {"data_root": "/mnt/x",
+                 "coordinator": {"address": "10.0.0.1", "rdma_address": "10.1.0.1"},
+                 "nodes": [{"index": 0, "address": "10.0.0.2", "rdma_address": "10.1.0.2"},
+                           {"index": 1, "address": "10.0.0.3", "rdma_address": "10.1.0.3"}]}
+        config = {"fleet": fleet}
+        live = {"backend": "tidehunter_nvme_rdma", "nvmeof_route": "live"}
+        seen = []
+        def route(argv, **kwargs):
+            seen.append(argv[-1])
+            return json.dumps([{"dev": "irdma0", "type": "unicast"}])
+        def fake_read_text(self):
+            return "42\n"
+        def fake_resolve(self):
+            return types.SimpleNamespace(stat=lambda: types.SimpleNamespace(st_dev=1, st_ino=2))
+        with patch.object(controller, "platform_module", return_value=object()), \
+                patch.object(controller, "command", side_effect=route), \
+                patch.object(controller.Path, "read_text", new=fake_read_text), \
+                patch.object(controller.Path, "resolve", new=fake_resolve):
+            snapshot = controller.nic_counter_snapshot(0, config, live)
+        # A live RDMA worker captures its data peers, not the control network.
+        self.assertEqual(snapshot["address_field"], "rdma_address")
+        self.assertEqual(sorted(seen), ["10.1.0.1", "10.1.0.3"])
+        self.assertEqual(snapshot["interfaces"][0]["peers"], ["10.1.0.1", "10.1.0.3"])
+        # Live NVMe/TCP and an off-platform RDMA run both bind the private address.
+        seen.clear()
+        tcp = {"backend": "tidehunter_nvme_tcp", "nvmeof_route": "live"}
+        with patch.object(controller, "platform_module", return_value=object()), \
+                patch.object(controller, "command", side_effect=route), \
+                patch.object(controller.Path, "read_text", new=fake_read_text), \
+                patch.object(controller.Path, "resolve", new=fake_resolve):
+            tcp_snapshot = controller.nic_counter_snapshot(0, config, tcp)
+        self.assertEqual(tcp_snapshot["address_field"], "address")
+        self.assertEqual(sorted(seen), ["10.0.0.1", "10.0.0.3"])
+        seen.clear()
+        with patch.object(controller, "platform_module", return_value=None), \
+                patch.object(controller, "command", side_effect=route), \
+                patch.object(controller.Path, "read_text", new=fake_read_text), \
+                patch.object(controller.Path, "resolve", new=fake_resolve):
+            local_snapshot = controller.nic_counter_snapshot(0, config, live)
+        self.assertEqual(local_snapshot["address_field"], "address")
+        self.assertEqual(sorted(seen), ["10.0.0.1", "10.0.0.3"])
+        seen.clear()
+        with patch.object(controller, "platform_module", return_value=object()), \
+                patch.object(controller, "command", side_effect=route), \
+                patch.object(controller.Path, "read_text", new=fake_read_text), \
+                patch.object(controller.Path, "resolve", new=fake_resolve):
+            control = controller.nic_counter_snapshot(-1, config, {"backend": "native"})
+        self.assertEqual(control["address_field"], "address")
+        self.assertEqual(sorted(seen), ["10.0.0.2", "10.0.0.3"])
+
+    def test_nic_counter_delta_is_identity_bound(self):
+        before = {"schema_version": 1, "available": True, "interfaces": [
+            {"name": "eth0", "sysfs_path": "/sys/class/net/eth0/statistics",
+             "identity": [1, 2], "peers": ["10.0.0.2"],
+             "tx_bytes": 100, "rx_bytes": 200, "tx_packets": 3, "rx_packets": 4}]}
+        after = {"schema_version": 1, "available": True, "interfaces": [
+            {**before["interfaces"][0], "tx_bytes": 400, "rx_bytes": 900,
+             "tx_packets": 13, "rx_packets": 24}]}
+        row = controller.nic_counter_delta(before, after)["interfaces"][0]
+        self.assertTrue(row["available"])
+        self.assertEqual((row["tx_bytes"], row["rx_bytes"], row["tx_packets"], row["rx_packets"]),
+                         (300, 700, 10, 20))
+        after["interfaces"][0]["identity"] = [1, 3]
+        row = controller.nic_counter_delta(before, after)["interfaces"][0]
+        self.assertIn("identity changed", row["reason"])
+
+    def test_measurement_counter_deltas_bind_every_host(self):
+        def host(boot, nic_tx, voluntary):
+            return {
+                "nvme": {"host_identity": {"boot_id": boot}},
+                "nic": {"schema_version": 1, "available": True, "interfaces": [
+                    {"name": "eth0", "sysfs_path": "/sys/class/net/eth0/statistics",
+                     "identity": [1, 2], "peers": ["10.0.0.2"],
+                     "tx_bytes": nic_tx, "rx_bytes": 0, "tx_packets": 0, "rx_packets": 0}]},
+                "context_switches": {"schema_version": 1, "processes": [
+                    {"process_role": "client", "cgroup": "/system.slice/client.service",
+                     "available": True, "pids": [11], "voluntary": voluntary,
+                     "nonvoluntary": 0}]},
+                "rdma_diagnostics": {"ports": []},
+            }
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            binding = controller.measurement_counter_deltas(
+                directory, [host("boot-1", 1000, 10)], [host("boot-1", 4000, 40)])
+            self.assertEqual(binding["path"], "measurement-counter-deltas.json")
+            stored = json.loads((directory / binding["path"]).read_text())
+            self.assertEqual(stored["hosts"][0]["host_index"], -1)
+            nic = stored["hosts"][0]["nic"]["interfaces"][0]
+            self.assertEqual(nic["tx_bytes"], 3000)
+            self.assertEqual(stored["hosts"][0]["context_switches"]["processes"][0]["voluntary"], 30)
+            with self.assertRaisesRegex(ValueError, "host boot identity changed"):
+                controller.measurement_counter_deltas(
+                    directory, [host("boot-1", 0, 0)], [host("boot-2", 0, 0)])
+
+class FleetBlockSizesTests(unittest.TestCase):
+    artifact = {"schema_version": 1, "scope": "fleet_readiness", "hosts": [
+        {"name": "h0", "index": 0, "role": "coordinator", "available": True,
+         "source": "sysfs_read_only", "devices": []}]}
+
+    def clients(self, artifact):
+        class Objects:
+            def get(self, key, max_bytes=None):
+                if artifact is None:
+                    error = RuntimeError("missing")
+                    error.status = 404
+                    raise error
+                return json.dumps(artifact).encode()
+        return {"objects": Objects()}
+
+    def test_absent_artifact_leaves_the_case_without_one(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            controller.write_block_sizes({"prefix": "runs/1"}, temporary,
+                                              clients=self.clients(None))
+            self.assertFalse((Path(temporary) / "result" / "block-sizes.json").exists())
+
+    def test_present_artifact_is_copied_verbatim_for_the_receipt_binding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            controller.write_block_sizes({"prefix": "runs/1"}, temporary,
+                                              clients=self.clients(self.artifact))
+            stored = json.loads((Path(temporary) / "result" / "block-sizes.json").read_text())
+            self.assertEqual(stored, self.artifact)
+
+    def test_invalid_artifact_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(ValueError, "invalid fleet block-size artifact"):
+                controller.write_block_sizes({"prefix": "runs/1"}, temporary,
+                                                  clients=self.clients({"scope": "wrong"}))
+
+class FloorRouteAdmissionTests(unittest.TestCase):
+    def test_generated_floors_pass_the_real_route_validator(self):
+        engine = controller.cloud_campaign
+        native = engine.floor_cells(engine.FLOOR_TWIN_CELLS_V1, prefix="5n-", backend="native")
+        self.assertEqual(len(native), 2)
+        for job in native:
+            self.assertNotIn("nvmeof_route", job, job["case_id"])
+            controller.require_supported_nvme_route(job)
+            engine.validate_floor_job(job)
+        owners = engine.floor_cells(engine.FLOOR_CELLS_V1, prefix="5o-",
+                                    backend="tidehunter_nvme_rdma", owner_count=5)
+        for job in owners:
+            if job["backend"] in engine.NVME_BACKENDS:
+                self.assertEqual(job.get("nvmeof_route"), "live", job["case_id"])
+                controller.require_supported_nvme_route(job)
+
+class AbortedExportBoundTests(unittest.TestCase):
+    def test_aborted_report_reads_receipts_only(self):
+        import cloud_campaign
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jobs = [{"case_id": "done"}, {"case_id": "failed"}, {"case_id": "later"}]
+            (root / "matrix.json").write_text(json.dumps({"jobs": jobs}))
+            for case_id, status, error in (("done", "completed", None),
+                                           ("failed", "failed", "SafetyError: admission")):
+                directory = root / "cases" / case_id
+                directory.mkdir(parents=True)
+                (directory / "receipt.json").write_text(json.dumps(
+                    {"status": status, "error": error}))
+                # A sample row that would break any full analysis: the bounded
+                # report must never open it.
+                (directory / "result").mkdir()
+                (directory / "result" / "samples.csv").write_text("not,a,valid\nrow")
+            with patch.object(cloud_campaign, "summarize_case",
+                                   side_effect=AssertionError("must not analyze")):
+                report = cloud_campaign.aborted_report(root)
+        self.assertFalse(report["complete"])
+        self.assertTrue(report["aborted"])
+        self.assertEqual(report["planned_cases"], 3)
+        self.assertEqual(report["completed_cases"], 1)
+        self.assertEqual([row["status"] for row in report["cases"]],
+                         ["completed", "failed", "not_run"])
+        self.assertIn("admission", report["cases"][1]["error"])
+
+    def test_failure_archive_bound_omits_payloads_but_keeps_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "matrix.json").write_text("{}")
+            (root / "receipt.json").write_text("{}")
+            (root / "big.csv").write_bytes(b"x" * 4096)
+            omitted = []
+            archive = root.parent / (root.name + ".tar.gz")
+            try:
+                records = controller.archive_results(
+                    root, archive, maximum_bytes=1024, omitted=omitted)
+            finally:
+                archive.unlink(missing_ok=True)
+        self.assertNotIn("big.csv", records)
+        self.assertEqual(omitted, [{"path": "big.csv", "bytes": 4096}])
+        self.assertIn("matrix.json", records)
+        self.assertIn("receipt.json", records)
+
+    def test_failed_export_uses_the_bounded_report(self):
+        instance = controller.Controller.__new__(controller.Controller)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "controller"
+            root.mkdir()
+            (root / "matrix.json").write_text("{}")
+            instance.root = root
+            instance.root_owned = True
+            instance.config = {"spec": {}, "prefix": "p", "source_sha256": "a" * 64,
+                               "binary_blake2b512": "b" * 128}
+            instance.clients = {}
+            instance.monitoring_attempted = False
+            instance.monitoring_complete = False
+            instance.monitoring_events = []
+            instance.remaining = Mock(return_value=100)
+            instance.resource_io_complete = False
+            instance.local_mode = None
+            sentinel = {"complete": False, "aborted": True}
+            with patch.object(controller.cloud_campaign, "report",
+                                   side_effect=AssertionError("full report on failure")), \
+                 patch.object(controller.cloud_campaign, "aborted_report",
+                                   return_value=sentinel) as bounded, \
+                 patch.object(controller, "archive_results",
+                              side_effect=lambda root, archive, **kw: (
+                                  Path(archive).write_bytes(b"archive") and {})), \
+                 patch.object(controller, "upload_object"), \
+                 patch.object(controller, "digest", return_value="d" * 64), \
+                 patch.object(instance, "monitoring_receipt",
+                              return_value={"complete": False}), \
+                 patch.object(controller, "persist_json",
+                              return_value={"generation": "1"}), \
+                 patch.object(instance, "persist", return_value={}):
+                report = instance.export("SafetyError: admission")
+        self.assertIs(report, sentinel)
+        bounded.assert_called_once_with(root)

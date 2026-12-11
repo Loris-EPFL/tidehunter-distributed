@@ -15,6 +15,14 @@ import floors
 import local
 
 
+class MeasurementCeilingExceeded(ValueError):
+    """A timed cell reached its operation ceiling before its wall-clock bound.
+
+    The rows are intact; the cell was sized too small. The controller fails
+    the case, not the campaign.
+    """
+
+
 _FOCUSED_ARTIFACTS = {
     "media_read": "media_evidence", "fio_floor": "fio_result",
     "native_media_read": "media_evidence",
@@ -25,7 +33,7 @@ _FOCUSED_ARTIFACTS = {
     "nvmeof_write_ceiling": "fleet_tools_result", "admission_options": "fleet_tools_result",
 }
 
-_FIO_FIELDS = "schema_version case_id location device_identity namespace_uuid block_bytes requested_depth effective_depth actual_direct read_only elapsed_seconds read_ios read_bytes errors latency_ns fio_sha256 raw_fio_path region_bytes write_ios opened_read_only quiescent target_buffered_io"
+_FIO_FIELDS = "schema_version case_id location device_identity namespace_uuid block_bytes requested_depth effective_depth actual_direct read_only elapsed_seconds read_ios read_bytes errors latency_ns latency_buckets fio_sha256 raw_fio_path region_bytes write_ios opened_read_only quiescent target_buffered_io"
 
 
 def _focused_object(value, fields):
@@ -114,6 +122,17 @@ def _validate_focused_artifact(name, data, job, receipt):
         "ssd_floor_result": _FIO_FIELDS + " state age_seconds lat_log",
         "ssd_write_floor_result": "schema_version case_id mode block_bytes region_bytes location preheat requested_depth actual_direct device_identity elapsed_seconds total_operations logged_operations dropped_operations sampling summary_population write sync total raw lat_log",
     }
+    if name in ("fio_result", "ssd_floor_result") and not (
+            name == "fio_result" and data.get("schema_version") == 2):
+        # Newer optional evidence arrived after the first campaigns: archived
+        # artifacts keep analyzing, and any artifact that carries a field is
+        # validated strictly below.
+        fields = schemas[name].split()
+        optional = {"latency_buckets"} & set(fields)
+        if optional:
+            if not set(fields) - optional <= set(data) <= set(fields):
+                raise ValueError("focused artifact has an unexpected schema")
+            schemas[name] = " ".join(sorted((set(fields) - optional) | (optional & set(data))))
     if name == "media_evidence" and job.get("case_kind") == "native_media_read":
         schemas[name] = schemas[name].replace("owner_devices", "client_devices")
     if name == "media_evidence" and data.get("schema_version") == 2:
@@ -126,9 +145,12 @@ def _validate_focused_artifact(name, data, job, receipt):
             schemas[name] = schemas[name].replace(" preheat", "") + " host_index warmup_operations"
         elif "host" in spec:
             schemas[name] += " host_index"
+    if name == "fio_result" and data.get("schema_version") == 2:
+        # The multi-controller fio floor (E2a) wraps admitted single points.
+        schemas[name] = "schema_version case_id location controllers queue_depth block_bytes points"
     _focused_object(data, schemas[name])
     if (type(data["schema_version"]) is not int
-            or data["schema_version"] not in ((1, 2) if name == "media_evidence" else (1,))
+            or data["schema_version"] not in ((1, 2) if name in ("media_evidence", "fio_result") else (1,))
             or data["case_id"] != job.get("case_id")):
         raise ValueError("focused artifact schema or case identity mismatch")
     if name == "ssd_write_floor_result":
@@ -159,7 +181,7 @@ def _validate_focused_artifact(name, data, job, receipt):
             if (host_index is None or type(data["host_index"]) is not int or data["host_index"] != host_index
                     or type(receipt.get("host_index")) is not int or receipt["host_index"] != host_index):
                 raise ValueError("SSD floor host differs from job or receipt")
-        fio_data = {key: data[key] for key in _FIO_FIELDS.split()}
+        fio_data = {key: data[key] for key in _FIO_FIELDS.split() if key in data}
         fio_job = {**job, "fio": {"location": "local_file", "block_bytes": ssd.get("block_bytes"),
                                   "queue_depth": ssd.get("queue_depth")}}
         _validate_focused_artifact("fio_result", fio_data, fio_job, receipt)
@@ -189,10 +211,22 @@ def _validate_focused_artifact(name, data, job, receipt):
         for run, size in zip(data["runs"], net["sizes"]):
             if not isinstance(run, dict):
                 raise ValueError("invalid network run")
-            _focused_object({key: value for key, value in run.items() if key != "attempts"},
-                            "size_bytes iterations status argv_client argv_server latency_semantics latency_us setsockopt raw_client_output raw_server_output raw_sha256 error")
+            run_fields = ("size_bytes iterations status argv_client argv_server latency_semantics latency_us "
+                          "setsockopt raw_client_output raw_server_output raw_sha256 error")
+            if net.get("tool", "").endswith("_bw"):
+                run_fields += " qps bandwidth"
+            _focused_object({key: value for key, value in run.items() if key != "attempts"}, run_fields)
             if "attempts" in run and (type(run["attempts"]) is not int or not 1 <= run["attempts"] <= 3):
                 raise ValueError("invalid network attempt count")
+            if net.get("tool", "").endswith("_bw"):
+                if type(run["qps"]) is not int or not 1 <= run["qps"] <= 16:
+                    raise ValueError("invalid network floor queue count")
+                _focused_object(run["bandwidth"], "peak_mbps average_mbps msgrate_mps iterations_observed")
+                for key in ("peak_mbps", "average_mbps", "msgrate_mps"):
+                    _focused_number(run["bandwidth"][key])
+                observed = run["bandwidth"]["iterations_observed"]
+                if type(observed) is not int or observed < 1:
+                    raise ValueError("invalid network floor observed iteration count")
             if run["size_bytes"] != size or run["iterations"] != net.get("iterations") or run["status"] not in ("completed", "failed"):
                 raise ValueError("network run dimensions or status mismatch")
             if run["latency_semantics"] not in ("half_round_trip", "round_trip"):
@@ -211,6 +245,17 @@ def _validate_focused_artifact(name, data, job, receipt):
             if hashlib.sha256(run["raw_client_output"].encode("utf-8")).hexdigest() != run["raw_sha256"]:
                 raise ValueError("network raw output hash mismatch")
         return
+    if name == "fio_result" and "latency_buckets" in data:
+        buckets = data["latency_buckets"]
+        if not isinstance(buckets, list) or len(buckets) > 32:
+            raise ValueError("invalid fio latency buckets")
+        previous = -1
+        for row in buckets:
+            if (not isinstance(row, list) or len(row) not in (2, 3)
+                    or any(type(value) is not int or value < 0 for value in row)
+                    or row[1] < row[0] or row[0] < previous):
+                raise ValueError("invalid fio latency bucket interval")
+            previous = row[1]
     if name == "media_evidence":
         if data["expected"] != job.get("media", {}).get("expected") or data["status"] not in ("qualified", "unqualified"):
             raise ValueError("media expectation or status mismatch")
@@ -282,6 +327,55 @@ def _validate_focused_artifact(name, data, job, receipt):
                 raise ValueError("media qualification lacks gate, counter or approved history proof")
         elif not data["reason_codes"]:
             raise ValueError("unqualified media evidence needs a reason")
+    elif name == "fio_result" and data.get("schema_version", 1) == 2:
+        fio = job.get("fio", {})
+        if (data["location"] != fio.get("location") or data["block_bytes"] != fio.get("block_bytes")
+                or data["queue_depth"] != fio.get("queue_depth")):
+            raise ValueError("fio dimensions differ from job")
+        controllers = data["controllers"]
+        points = data["points"]
+        if (type(controllers) is not int or not 2 <= controllers <= 4
+                or not isinstance(points, list) or len(points) != controllers):
+            raise ValueError("invalid fio floor controller count")
+        point_fields = sorted(set(_FIO_FIELDS.split())
+                              - {"schema_version", "case_id", "location", "block_bytes", "requested_depth"}
+                              | {"controller_index"})
+        for index, point in enumerate(points):
+            _focused_object(point, " ".join(point_fields))
+            if type(point["controller_index"]) is not int or point["controller_index"] != index:
+                raise ValueError("fio point identity mismatch")
+            for key in ("effective_depth", "read_ios", "read_bytes", "errors", "region_bytes", "write_ios"):
+                _focused_uint(point[key], nullable=key == "effective_depth")
+            _focused_number(point["elapsed_seconds"])
+            for key in ("actual_direct", "read_only", "opened_read_only", "quiescent"):
+                _focused_bool(point[key])
+            for key in ("device_identity", "namespace_uuid", "raw_fio_path"):
+                _focused_text(point[key])
+            if point["write_ios"] != 0 or point["errors"] != 0:
+                raise ValueError("fio point reported writes or errors")
+            if not re.fullmatch(r"[0-9a-f]{64}", point["fio_sha256"] if isinstance(point["fio_sha256"], str) else ""):
+                raise ValueError("fio point output hash missing")
+            if type(point["target_buffered_io"]) is not int or point["target_buffered_io"] not in (0, 1):
+                raise ValueError("invalid fio point target buffered_io")
+            latency = point["latency_ns"]
+            if (not isinstance(latency, dict)
+                    or not {"p50", "p99", "p999"} <= set(latency) <= {"p50", "p90", "p99", "p999", "mean"}):
+                raise ValueError("invalid fio latency fields")
+            for value in latency.values():
+                _focused_number(value)
+            ordered = [latency[key] for key in ("p50", "p90", "p99", "p999") if key in latency]
+            if ordered != sorted(ordered):
+                raise ValueError("fio latency quantiles out of order")
+            buckets = point["latency_buckets"]
+            if not isinstance(buckets, list) or len(buckets) > 32:
+                raise ValueError("invalid fio latency buckets")
+            previous = -1
+            for row in buckets:
+                if (not isinstance(row, list) or len(row) not in (2, 3)
+                        or any(type(value) is not int or value < 0 for value in row)
+                        or row[1] < row[0] or row[0] < previous):
+                    raise ValueError("invalid fio latency bucket interval")
+                previous = row[1]
     elif name == "fio_result":
         fio = job.get("fio", {})
         if (data["location"] != fio.get("location") or data["block_bytes"] != fio.get("block_bytes")
@@ -306,10 +400,14 @@ def _validate_focused_artifact(name, data, job, receipt):
             raise ValueError("fio reported an error")
         if not re.fullmatch(r"[0-9a-f]{64}", data["fio_sha256"] if isinstance(data["fio_sha256"], str) else ""):
             raise ValueError("fio output hash missing")
-        _focused_object(data["latency_ns"], "p50 p99 p999")
-        for value in data["latency_ns"].values():
+        latency = data["latency_ns"]
+        if (not isinstance(latency, dict)
+                or not {"p50", "p99", "p999"} <= set(latency) <= {"p50", "p90", "p99", "p999", "mean"}):
+            raise ValueError("invalid fio latency fields")
+        for value in latency.values():
             _focused_number(value)
-        if not data["latency_ns"]["p50"] <= data["latency_ns"]["p99"] <= data["latency_ns"]["p999"]:
+        ordered = [latency[key] for key in ("p50", "p90", "p99", "p999") if key in latency]
+        if ordered != sorted(ordered):
             raise ValueError("fio latency quantiles out of order")
     elif name == "block_trace_evidence":
         if data["scope"] != job.get("trace", {}).get("scope"):
@@ -412,19 +510,21 @@ def _verify_fio_command(root, receipt):
         argv = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("fio command unavailable") from exc
-    if not isinstance(argv, list) or any(not isinstance(arg, str) or not arg for arg in argv):
-        raise ValueError("invalid fio command argv")
-    for option in ("--readonly", "--direct=1", "--rw=randread", "--output-format=json", "--numjobs=1"):
-        if argv.count(option) != 1:
-            raise ValueError("fio command lacks required exact option")
-    if len([arg for arg in argv if arg.startswith("--name=") and len(arg) > len("--name=")]) != 1:
-        raise ValueError("fio command requires one named job")
-    if any(arg.startswith("--readonly=") for arg in argv):
-        raise ValueError("conflicting fio readonly option")
-    for prefix, expected in (("--direct", "--direct=1"), ("--rw", "--rw=randread"),
-                             ("--output-format", "--output-format=json"), ("--numjobs", "--numjobs=1")):
-        if any(arg.startswith(prefix + "=") and arg != expected or arg == prefix for arg in argv):
-            raise ValueError("conflicting fio command option")
+    commands = argv if argv and isinstance(argv[0], list) else [argv]
+    for command in commands:
+        if not isinstance(command, list) or any(not isinstance(arg, str) or not arg for arg in command):
+            raise ValueError("invalid fio command argv")
+        for option in ("--readonly", "--direct=1", "--rw=randread", "--output-format=json", "--numjobs=1"):
+            if command.count(option) != 1:
+                raise ValueError("fio command lacks required exact option")
+        if len([arg for arg in command if arg.startswith("--name=") and len(arg) > len("--name=")]) != 1:
+            raise ValueError("fio command requires one named job")
+        if any(arg.startswith("--readonly=") for arg in command):
+            raise ValueError("conflicting fio readonly option")
+        for prefix, expected in (("--direct", "--direct=1"), ("--rw", "--rw=randread"),
+                                 ("--output-format", "--output-format=json"), ("--numjobs", "--numjobs=1")):
+            if any(arg.startswith(prefix + "=") and arg != expected or arg == prefix for arg in command):
+                raise ValueError("conflicting fio command option")
 
 
 def _verify_fio_raw(raw, data):
@@ -456,13 +556,22 @@ def _verify_fio_raw(raw, data):
     if any(data[key] != value for key, value in observed.items()):
         raise ValueError("fio summary differs from raw fio observations")
     latency_count = 0
-    for destination, key in (("p50", "50.000000"), ("p99", "99.000000"), ("p999", "99.900000")):
+    latency = data["latency_ns"]
+    for destination, key in (("p50", "50.000000"), ("p90", "90.000000"),
+                             ("p99", "99.000000"), ("p999", "99.900000")):
         if key in percentiles:
             _focused_number(percentiles[key])
-            if data["latency_ns"][destination] != percentiles[key]:
+            if destination in latency and latency[destination] != percentiles[key]:
                 raise ValueError("fio latency differs from raw fio observations")
+            if destination in latency:
+                latency_count += 1
+    if "mean" in clat:
+        _focused_number(clat["mean"])
+        if "mean" in latency and latency["mean"] != clat["mean"]:
+            raise ValueError("fio mean latency differs from raw fio observations")
+        if "mean" in latency:
             latency_count += 1
-    complete = len(observed) == 5 and latency_count == 3
+    complete = len(observed) == 5 and latency_count == 5
     try:
         percent = fio["iodepth_level"][str(data["requested_depth"])]
     except (KeyError, TypeError):
@@ -479,41 +588,49 @@ def _verify_fio_raw(raw, data):
 def _focused_qualification(name, data, root, receipt):
     reasons = []
     if name in ("fio_result", "ssd_floor_result"):
-        path = data["raw_fio_path"]
-        if Path(path).is_absolute() or any(part in ("", ".", "..") for part in path.split("/")):
-            raise ValueError("invalid raw fio path")
-        candidate = (root / path).resolve()
-        if root not in candidate.parents:
-            raise ValueError("raw fio path escapes case directory")
-        try:
-            raw = candidate.read_bytes()
-        except OSError as exc:
-            raise ValueError("raw fio output unavailable") from exc
-        if hashlib.sha256(raw).hexdigest() != data["fio_sha256"]:
-            raise ValueError("raw fio output hash mismatch")
+        if name == "fio_result" and data.get("schema_version", 1) == 2:
+            points = [{**point, "location": data["location"], "block_bytes": data["block_bytes"],
+                       "requested_depth": data["queue_depth"]} for point in data["points"]]
+        else:
+            points = [data]
+        depth_reasons = []
         _verify_fio_command(root, receipt)
-        raw_complete, depth_confirmed = _verify_fio_raw(raw, data)
-        if not raw_complete:
-            reasons.append("raw_fio_fields_unavailable")
-        if data["read_bytes"] != data["read_ios"] * data["block_bytes"]:
-            raise ValueError("fio read bytes disagree with completed blocks")
-        if not data["elapsed_seconds"] or not data["read_ios"] or not data["read_bytes"]:
-            reasons.append("read_exposure_unavailable")
-        depth_reasons = [] if depth_confirmed else ["effective_depth_unobserved"]
-        if name == "fio_result" and data["location"] == "local_file" and data["region_bytes"] < 1024**3:
-            reasons.append("region_too_small")
-        if data["location"] == "nvmeof_namespace" and data["target_buffered_io"] != 1:
-            reasons.append("target_not_buffered")
-        if not data["actual_direct"]:
-            reasons.append("direct_io_unproven")
-        if not data["read_only"]:
-            reasons.append("read_only_unproven")
-        if not data["opened_read_only"]:
-            reasons.append("read_only_open_unproven")
-        if not data["quiescent"]:
-            reasons.append("quiescence_unproven")
-        if data["errors"]:
-            reasons.append("fio_errors")
+        for point in points:
+            path = point["raw_fio_path"]
+            if Path(path).is_absolute() or any(part in ("", ".", "..") for part in path.split("/")):
+                raise ValueError("invalid raw fio path")
+            candidate = (root / path).resolve()
+            if root not in candidate.parents:
+                raise ValueError("raw fio path escapes case directory")
+            try:
+                raw = candidate.read_bytes()
+            except OSError as exc:
+                raise ValueError("raw fio output unavailable") from exc
+            if hashlib.sha256(raw).hexdigest() != point["fio_sha256"]:
+                raise ValueError("raw fio output hash mismatch")
+            raw_complete, depth_confirmed = _verify_fio_raw(raw, point)
+            if not raw_complete:
+                reasons.append("raw_fio_fields_unavailable")
+            if point["read_bytes"] != point["read_ios"] * point["block_bytes"]:
+                raise ValueError("fio read bytes disagree with completed blocks")
+            if not point["elapsed_seconds"] or not point["read_ios"] or not point["read_bytes"]:
+                reasons.append("read_exposure_unavailable")
+            if not depth_confirmed:
+                depth_reasons.append("effective_depth_unobserved")
+            if name == "fio_result" and point["location"] == "local_file" and point["region_bytes"] < 1024**3:
+                reasons.append("region_too_small")
+            if point["location"] == "nvmeof_namespace" and point["target_buffered_io"] != 1:
+                reasons.append("target_not_buffered")
+            if not point["actual_direct"]:
+                reasons.append("direct_io_unproven")
+            if not point["read_only"]:
+                reasons.append("read_only_unproven")
+            if not point["opened_read_only"]:
+                reasons.append("read_only_open_unproven")
+            if not point["quiescent"]:
+                reasons.append("quiescence_unproven")
+            if point["errors"]:
+                reasons.append("fio_errors")
     elif name == "interference_result":
         windows = [(data[s]["first_dispatch_ns"], data[s]["last_completion_ns"]) for s in ("read", "put")]
         if any(start is None for start, _ in windows):
@@ -764,6 +881,11 @@ def admit_focused_artifacts(directory, job, receipt, *, completed):
             data = json.loads(raw)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("unreadable focused artifact") from exc
+        if name in ("fio_result", "ssd_floor_result") and not (
+                name == "fio_result" and isinstance(data, dict) and data.get("schema_version") == 2):
+            # Artifacts recorded before the histogram existed keep their schema;
+            # an absent histogram is "not recorded", never a fabricated bucket.
+            data = {"latency_buckets": [], **data}
         _validate_focused_artifact(name, data, job, receipt)
         if name == "fleet_tools_result":
             import fleet_tools
@@ -1204,6 +1326,160 @@ def summarize_write_timeline(samples, evidence):
             },
             "slowest_calls": slow,
             "interpretation": "Coordinator-local intervals are nonadditive when populations overlap; quantiles cannot be summed. Multiple, missing, reversed or mismatched events are unavailable. TX queued to completion harvested includes remote work and local processing, not isolated wire time. Server clocks are separate. Checkpoint adopted marks owner observation before live installation; live_install_end marks completion. Checkpoint generations link stages when present; older artifacts lack them. Live-install elapsed time can include interleaved serving work."}
+
+
+from array import array
+
+
+class SampleStream:
+    """Single-pass accumulator with the exact values aggregate() and
+    measurement_timeline() produce from the full row list.
+
+    Timed latencies live in packed u64 arrays (8 B per timed value) and are
+    sorted in place for the nearest-rank quantiles; row dicts are never retained.
+    """
+
+    LIMITS = (1_000_000, 10_000_000, 100_000_000)
+
+    def __init__(self):
+        self.offered = 0
+        self.success = 0
+        self.success_logical_keys = 0
+        self.success_bytes = 0
+        self.success_reads = 0
+        self.start = None
+        self.end = None
+        self.completions = array("Q")
+        self.successful = bytearray()
+        self.dispatched = 0
+        self.api_sum = 0
+        self.dispatch_gap_sum = 0
+        self.dispatch_gap_count = 0
+        self.above = dict.fromkeys(self.LIMITS, 0)
+        self.slowest = []
+        self.groups = {}
+        self.population = {}
+
+    def add(self, row):
+        operation, outcome = row["operation"], row["outcome"]
+        ok = outcome in ("ok", "success")
+        self.offered += 1
+        if ok:
+            self.success += 1
+            self.success_logical_keys += row["logical_keys"]
+            self.success_bytes += row["bytes"]
+            if operation == "read":
+                self.success_reads += 1
+        bucket = self.groups.get((operation, outcome))
+        if bucket is None:
+            bucket = self.groups[(operation, outcome)] = {
+                "count": 0, "logical_keys": 0,
+                "api_ns": array("Q"), "response_ns": array("Q"), "scheduling_ns": array("Q")}
+        bucket["count"] += 1
+        bucket["logical_keys"] += row["logical_keys"]
+        stream_key = row.get("stream")
+        for field in ("api_ns", "response_ns", "scheduling_ns"):
+            value = row[field]
+            if value is not None:
+                bucket[field].append(value)
+                columns = self.population.get((operation, outcome, stream_key))
+                if columns is None:
+                    columns = self.population[(operation, outcome, stream_key)] = {
+                        "api_ns": array("Q"), "response_ns": array("Q"),
+                        "scheduling_ns": array("Q")}
+                columns[field].append(value)
+        scheduled = row["scheduled_ns"]
+        if row.get("dispatched_ns"):
+            # Time the arrival waited for its dispatch slot; a store that falls
+            # behind shows here, so the caller can tell a load-generator bound.
+            self.dispatch_gap_sum += row["dispatched_ns"] - scheduled
+            self.dispatch_gap_count += 1
+        completed = row["completed_ns"]
+        self.start = scheduled if self.start is None else min(self.start, scheduled)
+        self.end = completed if self.end is None else max(self.end, completed)
+        self.completions.append(completed)
+        self.successful.append(1 if ok else 0)
+        api = row["api_ns"]
+        if api is not None:
+            self.dispatched += 1
+            self.api_sum += api
+            for limit in self.LIMITS:
+                if api > limit:
+                    self.above[limit] += 1
+            entry = (api, self.dispatched - 1, operation, outcome,
+                     row["dispatched_ns"], completed)
+            self.slowest.append(entry)
+            self.slowest.sort(key=lambda value: (-value[0], value[1]))
+            del self.slowest[16:]
+
+    def population_columns(self, operation, outcome, stream=None):
+        """Timed values of one population; empty lists when it has none."""
+        columns = self.population.get((operation, outcome, stream))
+        if columns is None:
+            return {kind: [] for kind in ("api", "response", "scheduling")}
+        return {kind: list(columns[kind + "_ns"])
+                for kind in ("api", "response", "scheduling")}
+
+    def aggregate(self):
+        if self.offered == 0:
+            raise ValueError("zero measurement samples are not a successful performance run")
+        result = []
+        for (operation, outcome), bucket in sorted(self.groups.items()):
+            item = {"operation": operation, "outcome": outcome,
+                    "count": bucket["count"], "logical_keys": bucket["logical_keys"]}
+            for field in ("api_ns", "response_ns", "scheduling_ns"):
+                values = bucket[field]
+                values = sorted(values)
+                item[field] = {"sample_count": len(values), "p50": quantile(values, .50),
+                               "p95": quantile(values, .95), "p99": quantile(values, .99),
+                               "p999": quantile(values, .999),
+                               "max": values[-1] if values else None}
+            result.append(item)
+        return {"offered_calls": self.offered, "success_calls": self.success,
+                "unsuccessful_calls": self.offered - self.success,
+                "success_fraction": self.success / self.offered, "populations": result,
+                "tail_caveat": "Quantiles are conditional on operation/outcome and timed samples. Rejected/unknown/timeout calls remain in denominator; no overall successful-tail or HA claim."}
+
+    def timeline(self):
+        if self.offered == 0 or self.start is None or self.end is None:
+            raise ValueError("zero measurement samples are not a successful performance run")
+        span = self.end - self.start
+        if span <= 0:
+            raise ValueError("measurement exposure must be positive")
+        count = min(32, span)
+        windows = [{"start_offset_ns": (index * span + count - 1) // count,
+                    "end_offset_ns": ((index + 1) * span + count - 1) // count,
+                    "completed_calls": 0, "successful_calls": 0}
+                   for index in range(count)]
+        completions = array("Q", self.completions)
+        for position, completed in enumerate(completions):
+            index = min(count - 1, (completed - self.start) * count // span)
+            windows[index]["completed_calls"] += 1
+            windows[index]["successful_calls"] += self.successful[position]
+        ordered = sorted(completions)
+        boundaries = [self.start, *ordered, self.end]
+        gap_start, gap_end = max(zip(boundaries, boundaries[1:]),
+                                 key=lambda pair: pair[1] - pair[0])
+        slowest = [{"operation": entry[2], "outcome": entry[3],
+                    "dispatch_offset_ns": entry[4] - self.start,
+                    "completion_offset_ns": entry[5] - self.start,
+                    "api_ns": entry[0]} for entry in self.slowest]
+        return {
+            "scope": "Recorded measurement clocks, all outcomes; includes initial wait. "
+                     "Not steady-state capacity, CPU time, device time or network RTT.",
+            "duration_ns": span,
+            "exposure_below_one_second": span < 1_000_000_000,
+            "dispatched_calls": self.dispatched,
+            "api_time_sum_ns": self.api_sum if self.dispatched else None,
+            "mean_observed_api_concurrency": (self.api_sum / span if self.dispatched else None),
+            "largest_completion_gap_ns": gap_end - gap_start,
+            "largest_completion_gap_start_offset_ns": gap_start - self.start,
+            "largest_completion_gap_end_offset_ns": gap_end - self.start,
+            "api_calls_above_ns": ({str(limit): self.above[limit] for limit in self.LIMITS}
+                                   if self.dispatched else None),
+            "slowest_calls": slowest,
+            "completion_windows": windows,
+        }
 
 
 def aggregate(samples):
@@ -2141,6 +2417,79 @@ def independent_run_identity(run):
     return identity
 
 
+TIMED_EXPOSURE_TOLERANCE = 0.99
+
+
+def measurement_window_ns(manifest, fallback_ns):
+    """Offered wall window of one measurement phase.
+
+    The runner records the offered window in ``phase_semantics``. A manifest
+    from before that field falls back to the sampled row span. The cloud
+    summary and this analyzer must use this one window: the row span and the
+    offered window differ when rows drain past the bound, so two denominators
+    can give two generator-bound verdicts for the same cell.
+    """
+    semantics = (manifest.get("run") or {}).get("phase_semantics") or {}
+    exposure = semantics.get("measurement_exposure_ns")
+    if type(exposure) is int and exposure > 0:
+        return exposure
+    return fallback_ns
+
+
+def measurement_row_accounting(config, manifest, sample_count, elapsed_seconds, *, planned=None):
+    """Admit one completed case's raw rows and return its row-completeness evidence.
+
+    A count-bound case must hold exactly its planned measurement calls. The
+    perpetual mainnet replay has no `phases`; its planned rows come from its own
+    replay manifest unless the caller supplies the cloud plan's count. A
+    duration-bound case has no planned call count: its `measurement_operations` is
+    only the safety ceiling above the window, so completeness means the runner
+    drained every raw row, ended at the wall-clock bound instead of the ceiling,
+    and observed at least that exposure. A run that reached the ceiling is refused
+    even when the clock crossed the bound while it drained: the bound did not end
+    it.
+    """
+    phases = config.get("phases") or {}
+    timed = phases.get("measurement_seconds") or 0
+    if not timed:
+        if planned is None:
+            planned = phases.get("measurement_operations")
+            if planned is None:
+                # Lazy: campaign imports analyze at import time.
+                import campaign
+                planned = campaign.planned_timing_rows(config)["measurement"]
+        if type(planned) is not int or planned < 0:
+            raise ValueError("count-bound measurement lacks a valid planned call count")
+        return planned, sample_count == planned, {}
+    ceiling = phases.get("measurement_operations")
+    if type(ceiling) is not int or ceiling <= 0:
+        raise ValueError("duration-bound measurement lacks a valid operation ceiling")
+    if manifest.get("raw_samples_complete") is not True or sample_count <= 0:
+        raise ValueError("timed measurement raw rows are incomplete")
+    if sample_count >= ceiling:
+        raise MeasurementCeilingExceeded("timed measurement exhausted its operation ceiling")
+    phases = (manifest.get("run") or {}).get("phase_semantics") or {}
+    end = phases.get("measurement_end")
+    if end != "duration" or phases.get("measurement_ended_by_duration") is not True:
+        raise ValueError("timed measurement ended on its operation ceiling, not its wall-clock bound")
+    # The runner records the wall time it kept offering calls. Raw rows span less
+    # on a slow cell: the first call starts after the epoch and the last completes
+    # after the bound, so a correctly duration-ended window must be admitted on
+    # its recorded exposure, not on first-scheduled to last-completed.
+    recorded = phases.get("measurement_exposure_ns")
+    if recorded is not None:
+        if type(recorded) is not int or recorded <= 0:
+            raise ValueError("invalid timed measurement exposure evidence")
+        exposure = recorded / 1e9
+    else:
+        exposure = elapsed_seconds
+    if exposure < timed * TIMED_EXPOSURE_TOLERANCE:
+        raise ValueError("timed measurement exposure is shorter than its wall-clock bound")
+    return None, True, {"measurement_seconds": timed,
+                        "measurement_operation_ceiling": ceiling,
+                        "measurement_end": end}
+
+
 def analyze(runs):
     if not runs:
         raise ValueError("at least one result directory required")
@@ -2160,19 +2509,47 @@ def analyze(runs):
         if not rows:
             raise ValueError(f"{run}: no measured arrivals")
         config = json.loads((run / "config.json").read_text())
-        requested = config["phases"]["measurement_operations"]
-        if len(rows) != requested:
-            raise ValueError(f"{run}: {len(rows)} raw arrivals do not account for all {requested} requested arrivals")
-        offered_rate = config["execution"].get("offered_ops_per_second") if config["execution"]["mode"] == "open_loop" else None
         start = min(row["scheduled_ns"] for row in rows)
         end = max(row["completed_ns"] or row["scheduled_ns"] for row in rows)
         elapsed = (end - start) / 1e9
-        offered_window = requested / offered_rate if offered_rate else None
+        timed = (config.get("phases") or {}).get("measurement_seconds") or 0
+        manifest = json.loads((run / "result/manifest.json").read_text())
+        planned, rows_complete, bound = measurement_row_accounting(
+            config, manifest, len(rows), elapsed)
+        if not timed:
+            if not rows_complete:
+                raise ValueError(f"{run}: {len(rows)} raw arrivals do not account for all {planned} requested arrivals")
+            requested = planned
+        else:
+            # A duration-bound run has no planned call count: its
+            # measurement_operations is only the safety ceiling, so its offered
+            # calls are the rows it observed and its offered window is its bound.
+            if planned is not None or rows_complete is not True:
+                raise ValueError(f"{run}: duration-bound accounting reported a count bound")
+            requested = len(rows)
+        offered_rate = config["execution"].get("offered_ops_per_second") if config["execution"]["mode"] == "open_loop" else None
+        offered_window = timed if timed else (requested / offered_rate if offered_rate else None)
         exposure = max(elapsed, offered_window or 0)
         success = sum(row["outcome"] in ("ok", "success") for row in rows)
+        # Derived load-shape evidence: mean in-flight API calls over the offered
+        # window. Below half the planned concurrency the generator, not the
+        # store, bounds the rate.
+        window_ns = measurement_window_ns(manifest, end - start)
+        api_sum = sum(row["api_ns"] for row in rows if row["api_ns"] is not None)
+        gaps = [row["dispatched_ns"] - row["scheduled_ns"] for row in rows
+                if row.get("dispatched_ns")]
+        concurrency = (config.get("execution") or {}).get("concurrency")
+        mean_inflight = api_sum / window_ns if window_ns and window_ns > 0 else None
+        generator_bound = (mean_inflight is not None and type(concurrency) is int
+                           and concurrency > 0 and mean_inflight < 0.5 * concurrency)
         per_run.append({"run": str(run), "offered_calls": requested, "success_calls": success,
+                        "mean_inflight_calls": mean_inflight,
+                        "generator_bound": generator_bound,
+                        "mean_dispatch_gap_us": (sum(gaps) / len(gaps) / 1000
+                                                 if gaps else None),
                         "offered_calls_per_second": offered_rate, "offered_window_seconds": offered_window,
-                        "response_window_seconds": elapsed, "achieved_success_calls_per_second": success / exposure if exposure else None})
+                        "response_window_seconds": elapsed, "achieved_success_calls_per_second": success / exposure if exposure else None,
+                        **bound})
         samples.extend(rows)
     return {"schema_version": 1, "runs": [str(x) for x in runs], "boundary_sha256": hashlib.sha256(identity.encode()).hexdigest(),
             "boundary": boundaries[0], "aggregation": "nearest-rank quantiles of pooled raw samples, never average run p99",

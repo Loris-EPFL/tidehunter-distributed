@@ -82,6 +82,29 @@ const ROOT_FORMAT: u32 = 2;
 const MEMBER_MISMATCH: &str = "WAL member differs from the reference";
 pub(super) const FRAME_BOUNDARY: &str = "replay position is not a frame boundary";
 
+/// How a page scan must treat its start offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StartProof {
+    /// A caller-named cursor: the scan proves it by decoding its fragment's
+    /// groups from the fragment's first byte, so a position inside a group is
+    /// refused instead of read as a frame header.
+    Walk,
+    /// [`PartitionLog::replay_start_at_or_below`] resolved the origin to a
+    /// group boundary, or deliberately returned the coarse fragment floor when
+    /// no boundary was known. The scan starts there and applies its own skip
+    /// and tolerance rules.
+    Resolved,
+}
+
+/// One page scan request: the start offset, the exclusive end, and how the
+/// start's boundary is known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ReplayStart {
+    pub(super) at: u64,
+    pub(super) end: u64,
+    pub(super) proof: StartProof,
+}
+
 /// The durable live frontier of this stream, validated the one way recovery
 /// reads it: the record must name this stream and its tail must lie inside the
 /// end. Stream creation installs the frontier before its live registration, so
@@ -100,9 +123,12 @@ pub(super) fn read_live_frontier(
         || frontier.epoch != identity.epoch
         || frontier.generation != identity.generation
         || (frontier.end == 0) != frontier.tail.is_none()
-        || !frontier.end.is_multiple_of(4096)
+        // A packed stream installs an exact frame end, which is 8-aligned but
+        // not necessarily page-aligned; the block layout only ever writes a
+        // page-aligned end.
+        || !frontier.end.is_multiple_of(8)
         || frontier.tail.as_ref().is_some_and(|tail| {
-            !tail.offset.is_multiple_of(4096)
+            !tail.offset.is_multiple_of(8)
                 || tail.offset >= frontier.end
                 || tail.id.database != identity.database
                 || tail.version.epoch != identity.epoch
@@ -337,12 +363,8 @@ impl PartitionLog {
         };
         timing.stage(None);
         #[cfg(test)]
-        {
-            let pause = self.before_persist.lock().take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.send(());
-                let _ = resume.recv();
-            }
+        if let Some(pause) = self.before_persist.take_covering(through) {
+            pause.park();
         }
         #[cfg(test)]
         self.pause_live_at(LivePausePoint::PositionBeforeData);
@@ -720,6 +742,66 @@ impl PartitionLog {
         max_bytes: usize,
         require_end: u64,
     ) -> Result<ReplayPage, StorageError> {
+        self.replay_page_through(from, limit, max_bytes, require_end, None)
+    }
+
+    /// [`Self::replay_page`] bounded by the committed-prefix witness: no group
+    /// ending above `through` is returned, so a frame the coordinator never
+    /// acknowledged cannot reach the recovering index.
+    pub fn replay_page_through(
+        &self,
+        from: u64,
+        limit: usize,
+        max_bytes: usize,
+        require_end: u64,
+        through: Option<u64>,
+    ) -> Result<ReplayPage, StorageError> {
+        self.replay_page_bounded(from, limit, max_bytes, require_end, through, false)
+    }
+
+    /// Replay bounded by the committed-prefix witness, starting at the largest
+    /// group boundary at or below `from`.
+    ///
+    /// A stored stream front is a per-stream lower bound: a member offset, a
+    /// published tail, or a dropped floor. A group frame holds one or more
+    /// batches, so the front can lie inside a group.
+    ///
+    /// The safety claim, stated once here and referred to elsewhere: the
+    /// stored front is at or below the start offset of every batch that the
+    /// stored region's cut does not cover (I3/I4). A start at the largest group
+    /// boundary at or below the front therefore cannot skip an uncovered
+    /// batch. The batches of the straddling group that precede the front are
+    /// covered by the stored blobs, and replay drops them as below the cut.
+    /// Starting a whole fragment below the front, the coarse rule this
+    /// replaces, re-reads up to one fragment of such batches per stream.
+    ///
+    /// Two documented exceptions keep an open from failing when the front
+    /// cannot name a group boundary: a front inside a retired interval resumes
+    /// at the interval's end (retirement proves every batch below it covered,
+    /// so this start is still at or below every uncovered batch), and when the
+    /// fragment floor holds no group the scan falls back to that floor. The
+    /// start-resolution helper below states both; neither skips an uncovered
+    /// batch.
+    pub fn replay_page_from_front(
+        &self,
+        from: u64,
+        limit: usize,
+        max_bytes: usize,
+        require_end: u64,
+        through: Option<u64>,
+    ) -> Result<ReplayPage, StorageError> {
+        self.replay_page_bounded(from, limit, max_bytes, require_end, through, true)
+    }
+
+    fn replay_page_bounded(
+        &self,
+        from: u64,
+        limit: usize,
+        max_bytes: usize,
+        require_end: u64,
+        through: Option<u64>,
+        align_start: bool,
+    ) -> Result<ReplayPage, StorageError> {
         let (end, retired, live, strict_end) = {
             let state = self.state.lock();
             if !state.sealed || state.writer.is_some() {
@@ -739,8 +821,35 @@ impl PartitionLog {
                 "sealed WAL ends below the required position",
             ));
         }
+        // The committed-prefix witness is the replay cut: a group ending above
+        // it is beyond what the coordinator ever acknowledged. It must be a
+        // frame boundary; a witness inside a frame is corruption, never a
+        // silent truncation.
+        let end = match through.filter(|through| *through < end) {
+            Some(through) => {
+                if !through.is_multiple_of(8) || through < from {
+                    return Err(StorageError::Invalid(
+                        "committed witness is not a replay boundary",
+                    ));
+                }
+                through
+            }
+            None => end,
+        };
+        let (from, proof) = if align_start {
+            (
+                self.replay_start_at_or_below(from, end, retired.as_deref())?,
+                StartProof::Resolved,
+            )
+        } else {
+            (from, StartProof::Walk)
+        };
         self.replay_groups(
-            from..end,
+            ReplayStart {
+                at: from,
+                end,
+                proof,
+            },
             end,
             retired.as_deref(),
             (!live).then_some(strict_end),
@@ -749,22 +858,119 @@ impl PartitionLog {
         )
     }
 
-    /// Whole groups that start in `starts`, skipping retired intervals and
-    /// validated skip suffixes. Every group frame must end at or below
-    /// `frame_bound` (at least `starts.end`): a group that starts below
-    /// `starts.end` is read whole. An undecodable group is corruption, except
-    /// at or above `tolerate_from` (a sealed non-live tail beyond its strict
-    /// bound).
+    /// The largest group boundary at or below `from`, within `end`.
+    ///
+    /// `from` is a stored stream front (the invariant is stated on
+    /// [`Self::replay_page_from_front`]), which a group frame may contain. The
+    /// returned start is at or below every batch the stored cut does not
+    /// cover: a batch below the front is covered by the cut, so replay drops
+    /// it, while skipping it could lose the stream's uncovered suffix. The one
+    /// start above the front is the end of a retired interval that contains
+    /// the front: retirement is authorized only by a durable watermark, so
+    /// every batch below that end is covered too.
+    ///
+    /// The found boundary is a proof about immutable bytes and is cached for
+    /// the page scan, so the fragment is walked once. When the walk finds no
+    /// proof (the fragment floor is inside a stream that starts mid-fragment,
+    /// or holds a skip marker) it returns the fragment floor instead of
+    /// failing: the page scan classifies that floor the same way the strict
+    /// reader does.
+    fn replay_start_at_or_below(
+        &self,
+        from: u64,
+        end: u64,
+        retired: Option<&WalRoot>,
+    ) -> Result<u64, StorageError> {
+        if !from.is_multiple_of(8) || from > end {
+            return Err(StorageError::Invalid(FRAME_BOUNDARY));
+        }
+        if from == end {
+            // Nothing to replay; the caller returns an empty page without
+            // treating this offset as a group start.
+            return Ok(from);
+        }
+        // Relaxed is sufficient: this caches a scalar proof about immutable bytes.
+        if self.replay_next.load(Ordering::Relaxed) == from {
+            return Ok(from);
+        }
+        // The walk reads live WAL bytes; retirement must not trim them under
+        // it. The page scan re-acquires admission for itself.
+        let _admission = self.read_admission()?;
+        let fragment = self.config().fragment_bytes;
+        let wal_file = self.config().wal_file_bytes;
+        let mut boundary = from / fragment * fragment;
+        let mut file = None;
+        while boundary < from {
+            // A retired interval holds no replayable group, exactly as the page
+            // scan treats it. Retirement is authorized only by a durable
+            // watermark, so a front inside one has every batch below the
+            // interval end covered by the stored cut: replay resumes at that
+            // end without losing an uncovered batch.
+            if let Some(skip) =
+                retired.and_then(|root| root.retired.skip_end(boundary / wal_file * wal_file))
+            {
+                if skip > from {
+                    return Ok(skip.min(end));
+                }
+                boundary = skip;
+                continue;
+            }
+            let decoded = match self
+                .replay_file(&mut file, boundary)
+                .and_then(|file| self.decode_group_from_file(file, boundary))
+            {
+                Ok(decoded) => decoded,
+                // No group starts at this fragment's first byte: the stream can
+                // begin inside the fragment (a live extent or an adopted
+                // start), or the bytes are a skip marker or zero fill. Neither
+                // proves a boundary, so fall back to the coarse start this walk
+                // replaced: the page scan begins at the fragment floor and
+                // classifies it exactly as the strict reader does. A genuinely
+                // corrupt frame below the front still fails there.
+                Err(error) if frame_missing_or_invalid(&error) => return Ok(boundary),
+                Err(error) => return Err(error),
+            };
+            if decoded.frame_end > end {
+                return Err(StorageError::Invalid(FRAME_BOUNDARY));
+            }
+            let next = decoded
+                .frame_end
+                .checked_add(7)
+                .ok_or(StorageError::Capacity)?
+                & !7;
+            if next > from {
+                // `from` lies inside this group; its start is the boundary.
+                self.replay_next.store(boundary, Ordering::Relaxed);
+                return Ok(boundary);
+            }
+            boundary = next;
+        }
+        self.replay_next.store(from, Ordering::Relaxed);
+        Ok(from)
+    }
+
+    /// Whole groups that start in `start.at..start.end`, skipping retired
+    /// intervals and validated skip suffixes. Every group frame must end at or
+    /// below `frame_bound` (at least `start.end`): a group that starts below
+    /// `start.end` is read whole. An undecodable group is corruption, except at
+    /// or above `tolerate_from` (a sealed non-live tail beyond its strict
+    /// bound). `start.proof` says whether the start still needs its
+    /// fragment-boundary proof, which cannot read a retired or mid-fragment
+    /// floor.
     pub(super) fn replay_groups(
         &self,
-        starts: std::ops::Range<u64>,
+        start: ReplayStart,
         frame_bound: u64,
         retired: Option<&WalRoot>,
         tolerate_from: Option<u64>,
         limit: usize,
         max_bytes: usize,
     ) -> Result<ReplayPage, StorageError> {
-        let std::ops::Range { start: from, end } = starts;
+        let ReplayStart {
+            at: from,
+            end,
+            proof,
+        } = start;
         if limit == 0 || limit > 256 {
             return Err(StorageError::Invalid("receipt page limit must be 1..=256"));
         }
@@ -773,25 +979,27 @@ impl PartitionLog {
         }
         let _admission = self.read_admission()?;
         let mut file = None;
-        // A zero tail is a legal cursor only at a boundary reached from the
-        // fragment's first outer frame, not inside an inner member's zero data.
-        let mut boundary = from / self.config().fragment_bytes * self.config().fragment_bytes;
-        // Relaxed is sufficient: this caches a scalar proof about immutable bytes.
-        if self.replay_next.load(Ordering::Relaxed) == from {
-            boundary = from;
-        }
-        while boundary < from {
-            let decoded = self
-                .replay_file(&mut file, boundary)
-                .and_then(|file| self.decode_group_from_file(file, boundary))
-                .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
-            boundary = decoded
-                .frame_end
-                .checked_add(7)
-                .ok_or(StorageError::Capacity)?
-                & !7;
-            if boundary > from {
-                return Err(StorageError::Invalid(FRAME_BOUNDARY));
+        if proof == StartProof::Walk {
+            // A zero tail is a legal cursor only at a boundary reached from the
+            // fragment's first outer frame, not inside an inner member's zero data.
+            let mut boundary = from / self.config().fragment_bytes * self.config().fragment_bytes;
+            // Relaxed is sufficient: this caches a scalar proof about immutable bytes.
+            if self.replay_next.load(Ordering::Relaxed) == from {
+                boundary = from;
+            }
+            while boundary < from {
+                let decoded = self
+                    .replay_file(&mut file, boundary)
+                    .and_then(|file| self.decode_group_from_file(file, boundary))
+                    .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+                boundary = decoded
+                    .frame_end
+                    .checked_add(7)
+                    .ok_or(StorageError::Capacity)?
+                    & !7;
+                if boundary > from {
+                    return Err(StorageError::Invalid(FRAME_BOUNDARY));
+                }
             }
         }
         let mut cursor = from;
@@ -1033,7 +1241,8 @@ impl PartitionLog {
             serve_unsynced: AtomicBool::new(false),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
-            live_read_pins: std::sync::atomic::AtomicUsize::new(0),
+            serving_retirement: Mutex::new(()),
+            live_read_pins: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             live_stream: live,
             // Set after the scan below.
             recovery_hole: false,
@@ -1051,7 +1260,7 @@ impl PartitionLog {
             #[cfg(test)]
             before_seal_sync: Mutex::new(None),
             #[cfg(test)]
-            before_persist: Mutex::new(None),
+            before_persist: file_seal::PersistPauseSlot::default(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
             #[cfg(test)]
@@ -1128,6 +1337,22 @@ impl PartitionLog {
                 },
                 Err(_) => None,
             };
+            // Live packed extent tail: zeros pad the last page; the marker is
+            // at the next page boundary (design §15.4). Only a live extent has
+            // that page-rounded marker placement: an ordinary stream (live or
+            // not) stops a fragment at the exact append end, so a zero header
+            // there is a lost skip marker and the fragment gap rule below must
+            // advance to `fragment_end`, never to a page boundary past it.
+            // Block-layout live frames end page-aligned and never take this
+            // branch.
+            if live
+                && let Some(next) = header.as_ref().and_then(|header| {
+                    crate::distributed::group::packed::packed_tail_skip(cursor, header)
+                })
+            {
+                cursor = next;
+                continue;
+            }
             if header == Some([0xff; 8]) {
                 if let Err(error) = log.validate_skip_suffix(
                     current_file.as_ref().expect("header read file"),
@@ -1166,9 +1391,11 @@ impl PartitionLog {
                     }
                 };
             if live
-                && (!cursor.is_multiple_of(4096)
-                    || !decoded.position.frame_len().is_multiple_of(4096)
-                    || decoded.group.encoded()[8..12] != [0, 3, 0, 12])
+                && !crate::distributed::group::packed::frame_geometry_is_valid(
+                    cursor,
+                    decoded.position.frame_len(),
+                    &decoded.group.encoded()[8..12],
+                )
             {
                 if cursor < strict_end {
                     return Err(StorageError::Invalid(

@@ -291,7 +291,10 @@ pub(super) fn maintain(
     record: &mut Option<CutRecord>,
     #[cfg(test)] crash: Option<TrimCrash>,
 ) -> Result<(), LocalDbError> {
-    let pending = core.publisher.lock().manifest.trim_pending;
+    let pending = core
+        .publisher
+        .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?
+        .trim_pending;
     if let Some(generation) = pending {
         finish_trim(
             core,
@@ -302,8 +305,10 @@ pub(super) fn maintain(
         )?;
     }
     let candidates: Vec<u64> = {
-        let publisher = core.publisher.lock();
-        retained_below(&publisher.manifest, core.epoch)
+        let manifest = core
+            .publisher
+            .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?;
+        retained_below(&manifest, core.epoch)
             .into_iter()
             .map(|(generation, _)| generation)
             .collect()
@@ -349,11 +354,13 @@ fn coordinator_eligible(core: &WriteCore, record: Option<&CutRecord>, generation
         .iter()
         .map(|endpoint| endpoint.partition)
         .collect();
-    let mut publisher = core.publisher.lock();
-    let state = publisher.checkpoint_state();
+    let Ok(state) = core.capture_publisher() else {
+        // No proof of no live position: never trim on an unavailable view.
+        return false;
+    };
     generation_unused(
-        state.positions,
-        state.callback_starts,
+        &state.positions,
+        &state.callback_starts,
         &fronts,
         generation,
         &partitions,
@@ -421,27 +428,11 @@ fn owners_ready(core: &WriteCore, generation: u64) -> Result<bool, LocalDbError>
 /// a generation any more: the stored index carries addresses, and the
 /// eligibility proof already showed the control region covers the stream.
 fn commit_trim(core: &Arc<WriteCore>, generation: u64) -> Result<(), LocalDbError> {
-    let manifest = {
-        let mut publisher = core.publisher.lock();
-        let state = publisher.checkpoint_state();
-        // Replay planning and the watermark drop the stream now; a crash
-        // before the owners trim repeats `finish_trim` from `trim_pending`.
-        for streams in state.retained_epochs.iter_mut() {
-            streams.retain(|stream| *stream != generation);
-        }
-        state
-            .positions
-            .retain(|(_, stream), _| *stream != generation);
-        state
-            .callback_starts
-            .retain(|(_, stream), _| *stream != generation);
-        state
-            .manifest
-            .generations
-            .retain(|entry| entry.generation != generation);
-        state.manifest.trim_pending = Some(generation);
-        state.manifest.clone()
-    };
+    // Replay planning and the watermark drop the stream on the actor; a crash
+    // before the owners trim repeats `finish_trim` from `trim_pending`.
+    let manifest = core.publisher.request(|reply| {
+        super::write_core::publisher_actor::ControlMsg::TrimCommit { generation, reply }
+    })??;
     persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
 }
 
@@ -477,14 +468,9 @@ fn finish_trim(
     if crash == Some(TrimCrash::BeforeClear) {
         return Err(injected(core, "before trim intent clear"));
     }
-    let manifest = {
-        let mut publisher = core.publisher.lock();
-        if publisher.manifest.trim_pending != Some(generation) {
-            return Err(LocalDbError::new("authority trim intent changed"));
-        }
-        publisher.manifest.trim_pending = None;
-        publisher.manifest.clone()
-    };
+    let manifest = core.publisher.request(|reply| {
+        super::write_core::publisher_actor::ControlMsg::ClearTrimIntent { generation, reply }
+    })??;
     persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
 }
 

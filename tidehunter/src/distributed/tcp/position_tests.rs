@@ -11,7 +11,7 @@ fn ready(fixture: &Fixture) -> (Client, DurableBatch) {
         .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
         .unwrap()[0];
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
     (client, first)
 }
@@ -166,7 +166,7 @@ fn position_deadline_poison_clears_the_slot() {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
-        client.submit_leased_adoption().unwrap();
+        client.submit_leased_adoption(true).unwrap();
         assert!(client.checkpoint_control_pending());
         client.expire_position_for_test();
         let failed = client.progress_session();
@@ -190,7 +190,7 @@ fn prepared_prelease_completes_during_serialized_root_install() {
     let first = client
         .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
         .unwrap()[0];
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
     client.leased_test_enable_ahead();
     // The first grant has already allocated and durably named this file;
@@ -209,7 +209,7 @@ fn prepared_prelease_completes_during_serialized_root_install() {
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
-    client.submit_leased_adoption().unwrap();
+    client.submit_leased_adoption(true).unwrap();
     let completed = loop {
         client.progress_session().unwrap();
         if client.harvest_leased_adoption().unwrap() {

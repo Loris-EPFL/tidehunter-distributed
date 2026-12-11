@@ -66,6 +66,22 @@ class RiskOrderTests(unittest.TestCase):
         first = by_id[order['case_ids'][0]]
         self.assertEqual((first.get('nvmeof_route'), first['cohort']), ('live', 'cold_os_cache'))
         self.assertEqual(len(order['case_ids']), len(jobs))
+
+    def test_five_owner_queue_probes_run_first(self):
+        import manual_campaign
+        jobs = manual_campaign._reviewed_jobs(manual_campaign.two_tier_spec())
+        order = risk_order.generate_order(jobs)
+        self.assertTrue(risk_order.validate_order(jobs, order))
+        by_id = {job['case_id']: job for job in jobs}
+        probes = [by_id[case] for case in order['case_ids'][:4]]
+        self.assertEqual([(job['profile'], job['live_io_queues']) for job in probes],
+                         [('read-concurrent', 8), ('read-concurrent', 16),
+                          ('read-many32', 8), ('read-many32', 16)])
+        self.assertTrue(all(job['durability_tier'] == 'native' for job in probes))
+        after_probes = by_id[order['case_ids'][4]]
+        self.assertEqual((after_probes['profile'], after_probes['cohort']),
+                         ('write-concurrent', 'primary_rf1'))
+
     def test_nvmeof_path_preserves_canaries_and_group_order(self):
         for selection in risk_order.cloud_campaign.NVMEOF_PATH_SELECTIONS:
             expected_count = risk_order.cloud_campaign.FOCUSED_COUNTS[selection]

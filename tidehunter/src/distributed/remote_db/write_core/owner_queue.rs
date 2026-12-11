@@ -1,5 +1,6 @@
 use crate::distributed::codec::CompleteBatch;
-use parking_lot::{Mutex, MutexGuard};
+use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const ALLOCATED: u64 = 1;
@@ -19,7 +20,10 @@ pub(crate) enum HeadStop {
 
 struct OwnerEntry {
     state: AtomicU64,
-    batch: Mutex<Option<(u64, CompleteBatch)>>,
+    /// The sequence, the batch and whether the put that queued it carries an
+    /// armed stage sample. The sample rides the handoff so the frame that ends
+    /// up carrying the batch is the cohort of that put.
+    batch: Mutex<Option<(u64, CompleteBatch, bool)>>,
 }
 
 /// One worker consumes this bounded ring; callers reserve while holding the
@@ -27,14 +31,16 @@ struct OwnerEntry {
 /// subset of admitted sequencer slots, so admission also bounds this queue.
 #[repr(align(64))]
 pub(crate) struct OwnerQueue {
-    order: Mutex<u64>,
+    /// The increasing version of this owner's stream, one acquisition per
+    /// owner per allocation window; charged to `LockClass::OwnerOrder`.
+    order: ProbedMutex<u64>,
     entries: Box<[OwnerEntry]>,
     head: AtomicU64,
     parked: AtomicBool,
 }
 
 pub(super) struct LockedOwnerOrders<'a> {
-    owners: Vec<(usize, &'a OwnerQueue, MutexGuard<'a, u64>)>,
+    owners: Vec<(usize, &'a OwnerQueue, MutexProbe<'a, u64>)>,
 }
 
 impl LockedOwnerOrders<'_> {
@@ -56,7 +62,7 @@ impl OwnerQueue {
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity != 0, "validated nonzero pending capacity");
         Self {
-            order: Mutex::new(1),
+            order: ProbedMutex::new(1, LockClass::OwnerOrder),
             entries: (0..capacity)
                 .map(|_| OwnerEntry {
                     state: AtomicU64::new(0),
@@ -123,9 +129,15 @@ impl OwnerQueue {
         &self.entries[sequence as usize % self.entries.len()]
     }
 
-    pub(crate) fn ready(&self, owner_sequence: u64, sequence: u64, batch: CompleteBatch) -> bool {
+    pub(crate) fn ready(
+        &self,
+        owner_sequence: u64,
+        sequence: u64,
+        batch: CompleteBatch,
+        sampled: bool,
+    ) -> bool {
         let entry = self.entry(owner_sequence);
-        *entry.batch.lock() = Some((sequence, batch));
+        *entry.batch.lock() = Some((sequence, batch, sampled));
         // Batch handoff: the batch mutex orders the payload, and the SeqCst
         // READY store followed by parked.load is the producer's Dekker half.
         entry
@@ -153,7 +165,7 @@ impl OwnerQueue {
     pub(crate) fn take_ready(
         &self,
         fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, CompleteBatch)> {
+    ) -> Option<(u64, CompleteBatch, bool)> {
         self.take_ready_before(u64::MAX, fits)
     }
 
@@ -161,7 +173,7 @@ impl OwnerQueue {
         &self,
         before_owner_seq: u64,
         mut fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, CompleteBatch)> {
+    ) -> Option<(u64, CompleteBatch, bool)> {
         for _ in 0..self.entries.len() {
             // Only this owner worker changes head. Acquire also supports park's
             // independent diagnostic/readiness observation without stale data.
@@ -179,7 +191,7 @@ impl OwnerQueue {
                 continue;
             }
             let mut batch = entry.batch.lock();
-            if !batch.as_ref().is_some_and(|(_, batch)| fits(batch)) {
+            if !batch.as_ref().is_some_and(|(_, batch, _)| fits(batch)) {
                 return None;
             }
             let batch = batch.take();
@@ -255,7 +267,7 @@ impl OwnerQueue {
             let state = entry.state.load(Ordering::Acquire);
             if state == ((owner_sequence << 2) | READY) {
                 let batch = entry.batch.lock();
-                let (sequence, batch) = batch.as_ref().expect("READY owns a complete batch");
+                let (sequence, batch, _) = batch.as_ref().expect("READY owns a complete batch");
                 ready.push((owner_sequence, *sequence, batch.mutations().len()));
             }
         }

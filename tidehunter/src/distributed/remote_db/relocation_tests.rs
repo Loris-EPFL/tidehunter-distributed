@@ -10,7 +10,9 @@
 //! kernel job's to prove.
 #![cfg(feature = "test_methods")]
 
-use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
+use super::pipeline_tests::{
+    open_live_fixture_host, test_parallel_publication, trusted_owner_host_config,
+};
 use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::durability::DurabilityTier;
@@ -181,16 +183,27 @@ impl Fixture {
                 .collect(),
             tls,
             timeout: Duration::from_secs(60),
+            admission_timeout: None,
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             owner_append_occupancy: 16,
             pipelined_writes: true,
             leased_submit_redrain: true,
+            target_inflight: None,
+            max_wait_us: 0,
+            leased_min_batches_per_frame: 2.0,
+            leased_seal_mode: LeasedSealMode::Adaptive,
+            publication_combine_budget_us: 0,
+            publication_defer_finalize: false,
+            parallel_publication: test_parallel_publication(),
+            tracker_linger_us: 200,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
             read_lanes: Some(1),
+            max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
             pin_read_lanes: false,
+            cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
             write_profile_limit: 0,
@@ -214,6 +227,9 @@ impl Fixture {
                 queue_geometry: Default::default(),
             },
             durable_cut: Default::default(),
+            recovery: Default::default(),
+            visibility: Default::default(),
+            frame_packing: Default::default(),
             index: Default::default(),
         };
         let mut node_roots = Vec::new();
@@ -307,8 +323,11 @@ struct BatchAddress {
 /// The owner address of the batch that holds member 0 of `sequence`.
 fn address(db: &Db, keyspace: KeySpace, sequence: u64) -> BatchAddress {
     let table = db.remote_for_test().hybrid_table();
+    // Live cut, not the published floor: a parallel tracker advances the floor
+    // in batches, so the floor can lag an acknowledged write whose member is
+    // already inserted; `live_cut` sees every inserted member in both modes.
     let member = table
-        .get(keyspace, &key(sequence, 0), table.current())
+        .get(keyspace, &key(sequence, 0), table.live_cut())
         .unwrap()
         .expect("the written batch is indexed");
     assert_eq!(member.operation_index, 0, "member 0 was requested");
@@ -1017,7 +1036,7 @@ fn no_stop_matches_native_and_leaves_every_key() {
     let mut tries = 0u32;
     loop {
         let q = core.table.last_processed();
-        let published = core.publisher.lock().published_next;
+        let published = core.published_next();
         if q.epoch == core.epoch && q.sequence == published {
             break;
         }

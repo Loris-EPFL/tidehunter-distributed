@@ -13,8 +13,9 @@ fn command(
     charge: usize,
     completed: &mpsc::SyncSender<reactor::WorkCompletion>,
 ) -> Result<(), ControlWork> {
-    node.control.try_submit(ControlWork {
+    match node.control.try_submit(ControlWork {
         id,
+        session: 0,
         request,
         charge,
         limits: TcpLimits::default(),
@@ -23,7 +24,11 @@ fn command(
         submitted: Some(Instant::now()),
         completed: completed.clone(),
         progress: None,
-    })
+    }) {
+        Submit::Accepted => Ok(()),
+        Submit::Full(work) => Err(work),
+        Submit::Stopped => panic!("control owner stopped in a test that expects a live owner"),
+    }
 }
 fn receive(
     completions: &mpsc::Receiver<reactor::WorkCompletion>,
@@ -277,6 +282,105 @@ fn unknown_live_pin_release_is_not_acknowledged() {
     assert!(node.status().is_ok());
 }
 
+/// A live pin release removes one inventory entry and moves no WAL byte: it
+/// must not take the owner-wide flush barrier. A failed flusher answers a
+/// barrier by stopping the control workers and poisoning the readers, so a
+/// read lane's bookkeeping release must never reach the flusher.
+///
+/// The barrier decision precedes the handler, so an unknown token exercises
+/// the scheduling this test guards without a live target or WAL file.
+#[test]
+fn a_live_pin_release_takes_no_owner_flush_barrier() {
+    let temp = tempdir::TempDir::new("live-pin-release-barrier").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let barriers = node.flush_barriers_sent();
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            1,
+            Request::ReleaseLiveEpochPin {
+                epoch: 1,
+                token: [0x5b; 16],
+            },
+            1,
+            &completed
+        )
+        .is_ok()
+    );
+    assert!(receive(&completions, 1).response.is_err());
+    assert_eq!(
+        node.flush_barriers_sent(),
+        barriers,
+        "a live pin release took the owner-wide flush barrier"
+    );
+}
+
+/// A live pin release overlaps stream work. As an exclusive control it waited
+/// for `active_appends == 0`, so an idle read lane's release at the queue front
+/// blocked every later request behind a parked stream operation; that is the
+/// 65 s `DurableProgress` queueing this test rules out.
+#[test]
+fn a_live_pin_release_does_not_wait_for_active_stream_work() {
+    let temp = tempdir::TempDir::new("live-pin-release-stream").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let log = node.inventory.lock().active(1).unwrap();
+    log.append_complete_batch(
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        &batch(&config, 1, 0),
+    )
+    .unwrap();
+    // The position proof is a stream request: it holds the append ticket for
+    // as long as it is parked here.
+    let (entered, resume) = node.control.pause_next_stream_request();
+    let (proof, proof_result) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let prover = node.clone();
+        scope.spawn(move || {
+            let response = live_fencing::extent_exchange(
+                &prover,
+                Request::CheckpointPosition {
+                    authority_epoch: 1,
+                    epoch: 1,
+                    through: 0,
+                },
+            );
+            proof.send(response).unwrap();
+        });
+        entered
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the position proof parked");
+        // The parked proof holds the append ticket. The concurrent release must
+        // still complete instead of queueing behind it.
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &node,
+                2,
+                Request::ReleaseLiveEpochPin {
+                    epoch: 1,
+                    token: [0x5c; 16],
+                },
+                1,
+                &completed
+            )
+            .is_ok()
+        );
+        assert!(
+            receive(&completions, 2).response.is_err(),
+            "the fixture token is unknown; the exchange itself completes"
+        );
+        resume.send(()).unwrap();
+        proof_result
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the parked proof completes after its release");
+    });
+}
+
 #[test]
 fn native_tier_controls_flush_the_appended_frontier_first() {
     let temp = tempdir::TempDir::new("control-native-tier").unwrap();
@@ -511,7 +615,7 @@ pub(super) mod live_fencing {
     // FIEMAP is Linux only.
     #[cfg(target_os = "linux")]
     #[test]
-    fn default_owner_grants_prewritten_files_without_unwritten_extents() {
+    fn default_owner_grants_fallocated_files_and_materializes_the_sync_fragment() {
         let temp = tempdir::TempDir::new("default-owner-prewrite").unwrap();
         // An owner launch that omits the key gets the default.
         let mut value = serde_yaml::to_value(config(&temp.path().join("node"))).unwrap();
@@ -519,47 +623,108 @@ pub(super) mod live_fencing {
         let default = serde_yaml::from_value(value).unwrap();
         let (config, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, default);
         assert!(config.wal_prewrite);
-        let (file, bytes) = leased_wal_file(&node);
-        crate::wal::fiemap::assert_written_extents(&file, bytes);
-        assert!(node.wal_prewrite_stats().0 >= bytes);
+        // The fix: the default (knob-on) owner opens a fresh epoch fallocated,
+        // with no whole-file zero fill at open.
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a fresh epoch opens fallocated, no whole-file zero fill"
+        );
+        // The synchronous tier materializes the granted fragment before the
+        // lease exposes it. Later fragments may be filled by the background
+        // preparer, so the granted fragment is the only extent guaranteed here.
+        let (file, _bytes) = leased_wal_file(&node);
+        crate::wal::fiemap::assert_written_extents(&file, config.partition.fragment_bytes);
     }
 
+    /// `wal_prewrite: false` moves the zero fill off the owner open, not out
+    /// of the write path: a synchronous owner materializes the granted
+    /// fragment before the lease exposes it, and only that fragment.
     #[cfg(target_os = "linux")]
     #[test]
-    fn explicit_false_owner_grants_files_with_unwritten_extents() {
+    fn explicit_false_owner_materializes_the_granted_fragment() {
         let temp = tempdir::TempDir::new("explicit-false-owner-prewrite").unwrap();
         let mut explicit = config(&temp.path().join("node"));
         explicit.wal_prewrite = false;
-        let (_, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, explicit);
-        let (file, bytes) = leased_wal_file(&node);
-        assert!(
-            crate::wal::fiemap::extents(&file, bytes)
-                .iter()
-                .any(|&(_, _, unwritten)| unwritten),
-            "an opted-out owner must keep fallocated extents unwritten"
+        let (config, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, explicit);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "the owner open itself writes no file bytes"
         );
-        assert_eq!(node.wal_prewrite_stats(), (0, 0, 0));
+        let (file, _bytes) = leased_wal_file(&node);
+        let fragment = config.partition.fragment_bytes;
+        crate::wal::fiemap::assert_written_extents(&file, fragment);
+        assert!(
+            node.wal_prewrite_stats().0 >= fragment,
+            "the grant path filled the granted fragment, not the whole file"
+        );
     }
 
+    /// The native tier acknowledges at the page cache: its grants must not pay
+    /// a fragment fill, unlike the synchronous tier above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_tier_grants_the_fragment_unwritten() {
+        let temp = tempdir::TempDir::new("native-owner-no-fill").unwrap();
+        let mut native = config(&temp.path().join("node"));
+        native.wal_prewrite = false;
+        let (config, node) = open_live_with(temp.path(), DurabilityTier::Native, native);
+        let (file, _bytes) = leased_wal_file(&node);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a native-tier owner writes no fill bytes"
+        );
+        let extents = crate::wal::fiemap::extents(&file, config.partition.fragment_bytes);
+        assert!(
+            extents.iter().all(|&(_, _, unwritten)| unwritten),
+            "native-tier fallocation stays unwritten, extents: {extents:?}"
+        );
+    }
+
+    /// Preparation diagnostics survive fencing: the synchronous tier
+    /// materializes a lease's fragment, and retiring the stream by fence keeps
+    /// that cost in the owner receipt. A fresh epoch itself allocates without
+    /// zero fill.
     #[test]
     fn prewrite_shutdown_diagnostics_include_fenced_streams() {
         let temp = tempdir::TempDir::new("prewrite-shutdown-diagnostics").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
-        assert_eq!(node.wal_prewrite_stats(), (0, 0, 0));
-        node.inventory.lock().config.wal_prewrite = true;
-        fence(&node, 2).unwrap();
-        let first = node.wal_prewrite_stats();
-        assert!(first.0 >= config.partition.wal_file_bytes);
-        assert!(first.1 > 0);
-        assert!(first.2 > 0);
+        let (config, node) = open_live(temp.path(), DurabilityTier::Synchronous);
+        assert_eq!(
+            node.wal_prewrite_stats(),
+            (0, 0, 0),
+            "a fresh epoch allocates without zero fill"
+        );
+        // The first lease materializes its fragment: the only prewrite work a
+        // fallocated fresh epoch pays.
+        let Response::LiveLeased(_) =
+            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected lease")
+        };
+        let leased = node.wal_prewrite_stats();
+        assert!(
+            leased.0 >= config.partition.fragment_bytes,
+            "the first lease materialized its fragment: {leased:?}"
+        );
         // Fencing drops the original log and recovers a new sealed handle.
         // Costs from that original handle must remain in the owner receipt.
+        fence(&node, 2).unwrap();
+        let after_fence = node.wal_prewrite_stats();
+        assert!(
+            after_fence.0 >= leased.0,
+            "the retired stream's fill survives the fence: {after_fence:?} >= {leased:?}"
+        );
+        assert!(after_fence.1 > 0, "the fragment fill timed its data barrier");
+        assert!(after_fence.2 >= 1, "the fragment fill completed once");
         fence(&node, 3).unwrap();
         node.finish_live_target_shutdown().unwrap();
         let final_stats = node.wal_prewrite_stats();
-        assert!(final_stats.0 >= first.0 + config.partition.wal_file_bytes);
-        assert!(final_stats.1 > first.1);
-        assert!(final_stats.2 > first.2);
+        assert!(
+            final_stats.0 >= after_fence.0,
+            "shutdown keeps the fenced totals: {final_stats:?} >= {after_fence:?}"
+        );
         assert_eq!(node.wal_prewrite_stats(), final_stats);
     }
 
@@ -663,6 +828,7 @@ pub(super) mod live_fencing {
                     through: extent.start,
                     close: true,
                     lease_next: false,
+                    witness: None,
                 },
             );
         }
@@ -997,6 +1163,7 @@ pub(super) mod live_fencing {
                 through: leased.extent.start + frame.len() as u64,
                 close: true,
                 lease_next: false,
+                witness: None,
             },
         );
         let receipt = log.receipt_page(0, 1).unwrap()[0];
@@ -1011,7 +1178,14 @@ pub(super) mod live_fencing {
             let lease = log.resolve_live_record(&reference).unwrap();
             let token = [7; 16];
             node.with_lifecycle(|inventory, slot| {
-                inventory.live_pins.insert(token, (1, vec![lease]));
+                inventory.live_pins.insert(
+                    token,
+                    crate::distributed::nvmeof::live_storage::LiveEpochPin {
+                        epoch: 1,
+                        session: 1,
+                        files: vec![lease.into_read_pin()],
+                    },
+                );
                 NodeInventory::release_live_pin(inventory, slot.as_mut(), 1, token).unwrap();
                 assert!(!inventory.live_pins.contains_key(&token));
                 let target = slot.as_mut().unwrap();
@@ -1065,6 +1239,7 @@ pub(super) mod live_fencing {
                             through: current.extent.start,
                             close: true,
                             lease_next: true,
+                            witness: None,
                         },
                     ) else {
                         panic!("expected next lease")
@@ -1127,8 +1302,9 @@ pub(super) mod live_fencing {
     /// A fenced epoch starts with no file and no published namespace. The
     /// owner prepares the first file (allocation, file sync, directory
     /// witness, permanent export) in the background after the fence, so the
-    /// epoch's first lease is memory work instead of two syncs under its
-    /// deadline.
+    /// first lease does not run that persistence itself. This observes file
+    /// preparation only: fragment materialization starts when the tier is
+    /// frozen, so it may still be in flight when the lease lands.
     #[test]
     fn fence_prepares_the_first_live_file_in_the_background() {
         for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
@@ -1246,6 +1422,7 @@ pub(super) mod live_fencing {
                             through,
                             close: false,
                             lease_next: false,
+                            witness: None,
                         },
                     );
                     adopted.send(response).expect("test receiver dropped");
@@ -1358,6 +1535,86 @@ pub(super) mod live_fencing {
         }
     }
 
+    /// A stream request that waits behind an exclusive control logs one slow
+    /// line naming the control that gated the FIFO while it waited: the
+    /// head-of-line blocker is the evidence a stalled owner FIFO is measured
+    /// with. The fence is held with the existing before-fence hook, and the
+    /// line is observed through the test log sink.
+    #[test]
+    fn a_slow_stream_request_names_its_head_of_line_blocker() {
+        let temp = tempdir::TempDir::new("control-slow-blocker").unwrap();
+        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        // Every request is slow at this threshold: the test observes the line,
+        // not the production threshold.
+        node.control.set_slow_request_threshold_ms_for_test(0);
+        let (lines, captured) = mpsc::sync_channel(16);
+        node.control
+            .set_control_log_sink_for_test(Some(Arc::new(move |line: &str| {
+                // A full channel means the test stopped reading: drop the line.
+                let _ = lines.try_send(line.to_owned());
+            })));
+        // Hold the exclusive fence inside its handler.
+        let (entered, parked) = mpsc::sync_channel(1);
+        let (release, resumed) = mpsc::sync_channel(1);
+        *node.control_context.before_fence.lock() = Some(Box::new(move || {
+            // Runs on an owner control thread, which must not panic: a test
+            // that failed early dropped its ends, and that means "do not park".
+            if entered.send(()).is_ok() {
+                let _ = resumed.recv_timeout(PROGRESS_CAP);
+            }
+        }));
+        let (completed, completions) = mpsc::sync_channel(4);
+        assert!(command(&node, 1, Request::Fence { epoch: 2 }, 1, &completed).is_ok());
+        parked.recv_timeout(PROGRESS_CAP).unwrap();
+        // The stream request queues behind the held fence. It is served after
+        // the fence, so it names the epoch the fence installed.
+        assert!(
+            command(
+                &node,
+                2,
+                Request::CheckpointPosition {
+                    authority_epoch: 2,
+                    epoch: 2,
+                    through: 0,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        // The stream request may not be served while the fence holds the
+        // owner: no completion at all may arrive before the fence returns.
+        // This is a negative check, so a slow machine only makes it certain.
+        assert!(
+            matches!(
+                completions.recv_timeout(Duration::from_millis(500)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "the stream request completed while the fence held the owner"
+        );
+        release.send(()).unwrap();
+        receive(&completions, 1).response.unwrap();
+        receive(&completions, 2).response.unwrap();
+        // The report runs inside `complete`, before the reply is delivered, so
+        // both lines are captured once the two completions arrived.
+        let lines = captured.try_iter().collect::<Vec<_>>();
+        let slow = lines
+            .iter()
+            .find(|line| line.contains("request=checkpoint_position"))
+            .unwrap_or_else(|| panic!("no slow line for the stream request: {lines:?}"));
+        assert!(
+            slow.contains("blocker=fence"),
+            "the slow line must name the blocking control: {slow}"
+        );
+        assert!(
+            slow.contains("queue_wait_ms=")
+                && slow.contains("handle_ms=")
+                && slow.contains("fifo_depth="),
+            "the slow line must carry the wait, the handling and the depth: {slow}"
+        );
+        shutdown(&node, 2);
+    }
+
     /// The other direction of the same exclusion: a serving retirement must
     /// not start while an export is installing bindings, because the export
     /// could republish a victim the retirement is about to tombstone.
@@ -1442,17 +1699,26 @@ pub(super) mod live_fencing {
     }
 
     #[test]
-    fn permanent_owner_rejects_active_record_resolution() {
+    fn permanent_owner_resolves_active_record_resolution() {
         let temp = tempdir::TempDir::new("permanent-controls").unwrap();
         let (config, node) = open_live(temp.path(), DurabilityTier::Native);
-        // The refusal precedes address validation: naming the active generation suffices.
-        let member = PhysicalValueAddress {
-            partition: config.partition.partition,
-            segment_generation: 1,
-            offset: 0,
-            len: 64,
-        };
-        let error = node
+        // A serving-generation member of a written frame resolves and pins;
+        // a frame-less offset would be a NotFound, not a resolution.
+        let leased = lease(&node, 1);
+        let receipt = adopt_leased_frame(&node, &config, &leased, 0, 0);
+        let batch = batch(&config, 1, 0);
+        let descriptor = batch.record_descriptors()[0];
+        let entry = &batch.encoded()
+            [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
+        let member = crate::distributed::hybrid::position::VersionPosition::member(
+            batch.version(),
+            receipt.address,
+            0,
+            descriptor,
+            crc32fast::hash(entry),
+        )
+        .address;
+        let Response::LiveRecords(locations) = node
             .handle(
                 Request::ResolveLiveRecords {
                     authority_epoch: 1,
@@ -1460,11 +1726,20 @@ pub(super) mod live_fencing {
                 },
                 TcpLimits::default(),
             )
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.to_string(),
-            "live record resolution is disabled for the active epoch in permanent export mode"
+            .expect("the serving generation resolves")
+        else {
+            panic!("expected live locations")
+        };
+        assert_ne!(
+            locations.epoch_pin_token, [0; 16],
+            "a successful resolution carries a pin"
+        );
+        extent_exchange(
+            &node,
+            Request::ReleaseLiveEpochPin {
+                epoch: 1,
+                token: locations.epoch_pin_token,
+            },
         );
         shutdown(&node, 1);
     }
@@ -1501,6 +1776,7 @@ pub(super) mod live_fencing {
                 through: offset + frame.len() as u64,
                 close: false,
                 lease_next: false,
+                witness: None,
             },
         ) else {
             panic!("expected adoption")
@@ -1587,6 +1863,7 @@ pub(super) mod live_fencing {
                     through: leased.extent.start + frame.len() as u64,
                     close: true,
                     lease_next: sequence + 1 < extents,
+                    witness: None,
                 },
             ) else {
                 panic!("expected adopted history")
@@ -1628,6 +1905,7 @@ pub(super) mod live_fencing {
                 from,
                 limit: 1,
                 require_end: end,
+                through: None,
             },
         ) else {
             panic!("expected WAL history page")
@@ -1997,6 +2275,7 @@ pub(super) mod live_fencing {
                     through: leased.extent.start + 2 * 4096,
                     close: true,
                     lease_next: false,
+                    witness: None,
                 },
                 4096,
                 &completed,
@@ -2104,6 +2383,7 @@ pub(super) mod live_fencing {
                 through: leased.extent.start + frame.len() as u64,
                 close: false,
                 lease_next: false,
+                witness: None,
             };
             assert!(is_stream_request(&request));
             let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
@@ -2138,6 +2418,7 @@ pub(super) mod live_fencing {
                 through: frame.len() as u64,
                 close: true,
                 lease_next: true,
+                witness: None,
             };
             assert!(command(&node, 3, request, 4096, &completed).is_ok());
             let Response::LiveAdopted(closed) = receive(&completions, 3).response.unwrap() else {
@@ -2190,6 +2471,7 @@ pub(super) mod live_fencing {
                     through: (sequence + 1) * 4096,
                     close: false,
                     lease_next: false,
+                    witness: None,
                 },
             ) else {
                 panic!("expected native adoption")
@@ -2212,6 +2494,7 @@ pub(super) mod live_fencing {
                 through: 3 * 4096,
                 close: true,
                 lease_next: false,
+                witness: None,
             },
         ) else {
             panic!("expected native close")
@@ -2280,6 +2563,7 @@ pub(super) mod live_fencing {
                         through: frame.len() as u64,
                         close: false,
                         lease_next: false,
+                        witness: None,
                     },
                     4096,
                     &completed
@@ -2331,6 +2615,7 @@ pub(super) mod live_fencing {
                         through: frame.len() as u64,
                         close: false,
                         lease_next: false,
+                        witness: None,
                     },
                     4096,
                     &completed
@@ -2484,6 +2769,7 @@ pub(super) mod live_fencing {
                 through: leased.extent.start,
                 close: true,
                 lease_next: true,
+                witness: None,
             },
         ) else {
             panic!("expected next lease policy")
@@ -2559,6 +2845,7 @@ pub(super) mod live_fencing {
                 through: first.extent.start + 4096,
                 close: true,
                 lease_next: true,
+                witness: None,
             },
         ) else {
             panic!("expected current writer's next extent")
@@ -2590,6 +2877,7 @@ pub(super) mod live_fencing {
                 through: next.extent.start + 4096,
                 close: false,
                 lease_next: false,
+                witness: None,
             },
         ) else {
             panic!("current writer must remain valid")
@@ -2672,7 +2960,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 37);
+    assert_eq!(PROTOCOL, 39);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -2776,3 +3064,42 @@ fn max_reads_and_live_resolution_bound_are_unchanged() {
 
 #[path = "control_tests/lifetime_export_tests.rs"]
 mod lifetime_export_tests;
+
+/// Releasing a read pin drops in-memory file counters and appends no data, so
+/// it must not join the owner-wide flush barrier. With the syncer parked the
+/// flusher wedges on `wait_flush`, and a barrier timeout there turned the read
+/// lane's idle close into a permanent read-authority poison (the copy_durable
+/// failures this repairs). The barrier counter is the deterministic witness
+/// that this excluded request enqueues no owner-wide flush.
+#[test]
+fn release_live_epoch_pin_takes_no_owner_wide_flush_barrier() {
+    let temp = tempdir::TempDir::new("release-pin-no-flush").unwrap();
+    let (_config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let token = [42; 16];
+    let pin = crate::distributed::nvmeof::live_storage::LiveEpochPin {
+        epoch: 1,
+        session: 0,
+        files: Vec::new(),
+    };
+    node.inventory.lock().live_pins.insert(token, pin);
+    let barriers_before = node.flush_barriers_sent();
+    let (completed, completions) = mpsc::sync_channel(1);
+    let request = Request::ReleaseLiveEpochPin { epoch: 1, token };
+    let admitted = command(&node, 1, request, 1, &completed);
+    assert!(admitted.is_ok(), "the release request was not admitted");
+    let completion = completions.recv_timeout(PROGRESS_CAP).unwrap();
+    assert_eq!(completion.id, 1, "the completion is for the wrong request");
+    let released = matches!(completion.response, Ok(Response::NvmeofEpochReleased));
+    assert!(
+        released,
+        "the pin release did not reply NvmeofEpochReleased"
+    );
+    let barriers_after = node.flush_barriers_sent();
+    assert_eq!(
+        barriers_after, barriers_before,
+        "release enqueued an owner-wide flush barrier"
+    );
+    let held = node.inventory.lock().live_pins.contains_key(&token);
+    assert!(!held, "the released pin is still held");
+    live_fencing::shutdown(&node, 1);
+}

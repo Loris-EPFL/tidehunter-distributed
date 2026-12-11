@@ -40,35 +40,38 @@ fn a_receipt_the_window_pushed_out_reapplies() {
     // generation advanced and `wait_retry` cannot answer from the slot.
     assert_eq!(core.sequencer.generation(0), Some(2));
     {
-        let mut publisher = core.publisher.lock();
-        assert!(
-            publisher.recent.get(&published).is_some(),
-            "the receipt must be live before the pushes",
-        );
         let database = fixture.config.storage.database;
-        for sequence in 0..WAL_REPLAY_WINDOW_BATCHES as u64 {
-            // The fixture's operation ids only ever set bytes 0..8, so a marker in
-            // the last byte keeps every synthetic id distinct from a real one: a
-            // collision would replace the published entry in place instead of
-            // pushing it out.
-            let mut operation = [0xA5u8; 16];
-            operation[..8].copy_from_slice(&sequence.to_be_bytes());
-            publisher.recent.push(RecentReceipt {
-                id: BatchId {
-                    database,
-                    operation,
-                },
-                version: BatchVersion {
-                    epoch: core.epoch,
-                    sequence: sequence + 100,
-                },
-                digest: PayloadDigest([1; 32]),
-            });
-        }
-        assert!(
-            publisher.recent.get(&published).is_none(),
-            "the window must have pushed the published receipt out",
-        );
+        let epoch = core.epoch;
+        core.with_publisher(move |publisher| {
+            assert!(
+                publisher.recent.get(&published).is_some(),
+                "the receipt must be live before the pushes",
+            );
+            for sequence in 0..WAL_REPLAY_WINDOW_BATCHES as u64 {
+                // The fixture's operation ids only ever set bytes 0..8, so a marker in
+                // the last byte keeps every synthetic id distinct from a real one: a
+                // collision would replace the published entry in place instead of
+                // pushing it out.
+                let mut operation = [0xA5u8; 16];
+                operation[..8].copy_from_slice(&sequence.to_be_bytes());
+                publisher.recent.push(RecentReceipt {
+                    id: BatchId {
+                        database,
+                        operation,
+                    },
+                    version: BatchVersion {
+                        epoch,
+                        sequence: sequence + 100,
+                    },
+                    digest: PayloadDigest([1; 32]),
+                });
+            }
+            assert!(
+                publisher.recent.get(&published).is_none(),
+                "the window must have pushed the published receipt out",
+            );
+        })
+        .unwrap();
     }
     assert_eq!(
         core.wait_retry(published, version(&core, 0), Instant::now() + WAIT)
@@ -134,6 +137,10 @@ fn an_allocated_but_unpublished_batch_stays_in_the_recorded_replay_window() {
         .control_handle()
         .drain_to(version(&core, 1))
         .unwrap();
+    // Parallel publication crosses the published floor on tracker passes after
+    // the acknowledgement: settle so the drained batch is crossed before the
+    // paused write below freezes the frontier.
+    core.wait_settled().unwrap();
     let stored = replay_start(&core, owner, partition);
     assert!(
         stored > 0,
@@ -201,6 +208,8 @@ fn an_allocated_but_unpublished_batch_stays_in_the_recorded_replay_window() {
     // Counter-control: publication makes the same two reads answer the new values.
     assert_eq!(value(&mut db, 2), Some(vec![22; 32]));
     assert_eq!(value(&mut db, 3), Some(vec![33; 32]));
+    // Native visibility lets the write return before the publication watermark advances.
+    core.wait_settled().unwrap();
     // The replay start recorded while the batch was unpublished lies at or
     // below the member frames the index now names: a store taken then would
     // have replayed them. (Negative control: the end of the frame, which is

@@ -11,6 +11,7 @@ use super::super::native_publication::member_positions;
 #[allow(clippy::wildcard_imports)]
 // Private implementation shares its parent's internal types.
 use super::*;
+use crate::lock_metrics::ProbedMutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 mod reads;
@@ -86,7 +87,10 @@ pub(in crate::distributed::remote_db) struct AdmissionCharges {
 }
 
 pub(super) struct Admission {
-    budget: Mutex<WriteBudget>,
+    /// The global request/byte/slot/partition ledger. Every write acquires it
+    /// at least twice, so it is charged to `LockClass::AdmissionBudget`: its
+    /// wait is the admission queue and its hold the ledger update.
+    budget: ProbedMutex<WriteBudget>,
     // Cold shutdown/diagnostic wait paired with budget. Reuse completers notify
     // under this existing mutex, so shutdown needs no new hot-path lock.
     drained: parking_lot::Condvar,
@@ -94,6 +98,8 @@ pub(super) struct Admission {
     max_bytes: usize,
     partition_batches: usize,
     reference_bytes: usize,
+    /// How long a write may park waiting for admission credit. The configured
+    /// admission budget; absent config means the outcome timeout.
     timeout: Duration,
     first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
 }
@@ -182,19 +188,22 @@ fn wake_granted(granted: SmallVec<[Arc<AdmissionWaiter>; 4]>) {
 impl Admission {
     pub(super) fn for_open(database: &super::write_core::core::OpenState) -> Arc<Self> {
         Arc::new(Self {
-            budget: Mutex::new(WriteBudget {
-                checkpoint: CheckpointBudget {
-                    partition_batches: vec![0; database.clients.len()],
-                    partition_records: vec![0; database.clients.len()],
+            budget: ProbedMutex::new(
+                WriteBudget {
+                    checkpoint: CheckpointBudget {
+                        partition_batches: vec![0; database.clients.len()],
+                        partition_records: vec![0; database.clients.len()],
+                    },
+                    ..WriteBudget::default()
                 },
-                ..WriteBudget::default()
-            }),
+                crate::lock_metrics::LockClass::AdmissionBudget,
+            ),
             drained: parking_lot::Condvar::new(),
             max_requests: database.config.max_pending_batches,
             max_bytes: database.config.max_pending_bytes,
             partition_batches: database.config.storage.max_batches_per_partition.min(1024),
             reference_bytes: database.config.storage.max_reference_metadata_bytes,
-            timeout: database.config.timeout,
+            timeout: database.config.effective_admission_timeout(),
             first_failure: Arc::clone(&database.first_failure),
         })
     }
@@ -238,7 +247,7 @@ impl Admission {
         deadline: Instant,
         done: impl Fn(AdmissionCharges) -> bool,
     ) -> bool {
-        let mut budget = self.budget.lock();
+        let mut budget = self.budget.lock_parking();
         loop {
             if done(Self::charges_of(&budget)) {
                 return true;
@@ -552,7 +561,7 @@ impl Admission {
         done: impl Fn() -> bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
-        let mut budget = self.budget.lock();
+        let mut budget = self.budget.lock_parking();
         loop {
             if done() {
                 return Ok(());
@@ -684,11 +693,24 @@ impl ConcurrentRemoteDatabase {
         &self,
     ) -> Result<Option<crate::distributed::types::MutationVersion>, LocalDbError> {
         self.ensure_healthy()?;
-        Ok(self.database.core.publisher.lock().latest)
+        self.database.core.publisher.request(|reply| {
+            crate::distributed::remote_db::write_core::publisher_actor::ControlMsg::Frontier {
+                reply,
+            }
+        })
     }
 
     pub fn live_nvmeof_stats(&self) -> Option<super::super::nvmeof::live_metrics::LiveNvmeStats> {
         self.live_metrics.as_ref().map(|metrics| metrics.snapshot())
+    }
+
+    /// Test observation: the shared write engine, for the hooks a crash or
+    /// checkpoint test installs before it drives the adapter.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn core_for_test(
+        &self,
+    ) -> &Arc<super::write_core::core::WriteCore> {
+        &self.database.core
     }
 
     pub(crate) fn arm_write_timeline(
@@ -932,6 +954,18 @@ impl ConcurrentRemoteDatabase {
     /// fetches it, verifies the native CRC and decodes the entry.
     pub(crate) fn value_reader(&self) -> &ValueReader {
         &self.reader
+    }
+
+    /// Wait for the published prefix to cover every submitted write, exactly
+    /// as [`RemoteDatabase::drain`]. A held checkpoint calls this before it
+    /// pins: in `native` visibility an acknowledgement does not wait for the
+    /// global floor, so only a drain makes the pinned cut include every
+    /// acknowledged write.
+    ///
+    /// # Errors
+    /// Returns the first failure context or the prefix-wait deadline error.
+    pub(crate) fn drain(&self) -> Result<(), LocalDbError> {
+        self.database.drain()
     }
 
     /// The publication watermark: every batch below it is visible.
@@ -1206,14 +1240,14 @@ impl ConcurrentRemoteDatabase {
     /// Bounded metrics snapshot; lock contention makes the whole snapshot unavailable.
     pub fn try_visit_write_metrics(&self, visit: impl FnOnce(WriteMetricsSnapshot)) -> Option<()> {
         // Copy each domain separately; metrics must not introduce a reverse
-        // stats/Admission→publisher lock order.
-        let stored = *self.database.core.stats.try_lock()?;
+        // stats/Admission→slot lock order.
+        let stored = self.database.core.stats.write();
+        let mut pipeline = self.database.core.stats.pipeline();
         let (requests, bytes) = {
             let budget = self.admission.budget.try_lock()?;
             (budget.peak_requests, budget.peak_bytes)
         };
         let profile = *self.write_profile.try_lock()?;
-        let mut pipeline = stored.pipeline;
         pipeline.concurrent_pending_peak = requests;
         pipeline.concurrent_queue_bytes_peak = bytes;
         pipeline.concurrent_queued_peak = requests;
@@ -1225,12 +1259,7 @@ impl ConcurrentRemoteDatabase {
             .map(|worker| worker.accounting.formed.load(Ordering::Relaxed))
             .sum();
         let snapshot = WriteMetricsSnapshot {
-            authority: AuthorityWriteStats {
-                storage_wait_ns: stored.database.storage_wait_ns,
-                publication_ns: stored.database.publication_ns,
-                dispatch_ns: stored.database.dispatch_ns,
-                ..stored.write
-            },
+            authority: stored,
             pipeline,
             read_cache: self.cache.stats(),
             write_profile: profile,
@@ -1246,7 +1275,7 @@ impl ConcurrentRemoteDatabase {
     }
     pub fn try_stats(&self) -> Option<LocalDbStats> {
         let core = &self.database.core;
-        let mut stats = core.stats.try_lock()?.database;
+        let mut stats = core.stats.database();
         // Relaxed diagnostic counters; see WriteCore::database_stats.
         stats.read_resolve_ns += core.read_resolve_ns.load(Ordering::Relaxed)
             + self.read_resolve_ns.load(Ordering::Relaxed);
@@ -1292,7 +1321,7 @@ impl ConcurrentRemoteDatabase {
         // The reply can wake its caller just before the owner drops its credit.
         // Wait for that bounded retirement rather than spuriously failing.
         let deadline = Instant::now() + self.config.timeout;
-        let mut budget = self.admission.budget.lock();
+        let mut budget = self.admission.budget.lock_parking();
         while budget.requests != 0 {
             let now = Instant::now();
             if now >= deadline {
@@ -1380,6 +1409,9 @@ impl Drop for ConcurrentRemoteDatabase {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod get_many_geometry_tests;
 
 #[cfg(test)]
 mod trace_tests;

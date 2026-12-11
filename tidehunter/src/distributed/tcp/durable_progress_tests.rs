@@ -1,6 +1,8 @@
 use super::super::tests::{batch, certificates, config, metrics};
 use super::*;
+use crate::distributed::durability::frontier::FrontierError;
 use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
+use crate::distributed::storage::LivePausePoint;
 use std::collections::HashMap;
 
 fn submit(
@@ -11,6 +13,7 @@ fn submit(
 ) {
     let admitted = node.control.try_submit(control::ControlWork {
         id,
+        session: 0,
         request,
         limits: TcpLimits::default(),
         measured: false,
@@ -20,7 +23,10 @@ fn submit(
         completed: completed.clone(),
         progress: None,
     });
-    assert!(admitted.is_ok(), "control queue rejected request {id}");
+    assert!(
+        matches!(admitted, control::Submit::Accepted),
+        "control queue rejected request {id}"
+    );
 }
 
 /// Appends one batch to stream 1 with its frontier and syncer attached, as an
@@ -313,8 +319,10 @@ fn every_owner_open_is_a_new_incarnation() {
 }
 
 /// A failed syncer fsync can drop acknowledged dirty pages without a hole and without a
-/// reboot. The incarnation never reports a clean recovery again, its next control
-/// barrier fails and stops it (no in-process fence), and only a restarted owner (a new
+/// reboot. The incarnation never reports a clean recovery again. The status reply is
+/// an in-memory snapshot: it answers and reports the unclean recovery without joining
+/// the flush queue. The next lifecycle control's flush barrier meets the failed
+/// frontier and stops the owner (no in-process fence), and only a restarted owner (a new
 /// incarnation) is clean.
 #[test]
 fn failed_sync_is_unclean_until_the_owner_restarts() {
@@ -327,18 +335,33 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
     assert!(node.status().unwrap().recovery_clean);
     log.fail_next_persist();
     submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
-    assert!(receive(&completions, 2).is_err());
+    assert!(
+        receive(&completions, 2).is_err(),
+        "the failed barrier must answer the parked nudge"
+    );
     drop(log);
     let status = node.status().unwrap();
     assert_eq!(status.incarnation, incarnation);
     assert!(!status.recovery_clean);
-    // The barrier before the status meets the failed frontier: the owner stops.
-    let status = Request::Status {
-        protocol: PROTOCOL,
-        database: Some(node.database()),
+    // The status takes no owner-wide flush: it answers from the in-memory
+    // snapshot and reports the unclean recovery.
+    submit(
+        &node,
+        3,
+        Request::Status {
+            protocol: PROTOCOL,
+            database: Some(node.database()),
+        },
+        &completed,
+    );
+    let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, 3) else {
+        panic!("the status must answer from the in-memory snapshot");
     };
-    submit(&node, 3, status, &completed);
-    assert!(receive(&completions, 3).is_err());
+    assert!(!status.recovery_clean);
+    // A lifecycle control still drains the flush queue: its barrier meets the
+    // failed frontier and stops the owner.
+    submit(&node, 4, Request::Fence { epoch: 2 }, &completed);
+    assert!(receive(&completions, 4).is_err());
     assert!(
         node.control_context
             .persistence_failed
@@ -378,8 +401,8 @@ fn client_polls_over_a_dedicated_connection() {
     let status = writer.fence_to(1).unwrap();
     assert_eq!(status.durability_tier, DurabilityTier::Native);
     append(&node, &config, 0);
-    // The Status handshake of this session flushes the owner's logs, so the nudge
-    // finds nothing to sync and answers at once.
+    // The nudge syncs the appended batch itself: it raises the barrier demand,
+    // the serving round publishes it, and the reply covers the append.
     let mut progress =
         Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape).unwrap();
     let synced = progress
@@ -428,9 +451,9 @@ fn leased_owner_reports_the_adopted_and_synced_prefix() {
         .unwrap();
     assert_eq!((first.authority_epoch, first.epoch), (1, 1));
     drop(progress);
-    // The nudge self-adopts any frames the writer has not had adopted yet, then
-    // syncs them and installs the strict root over them; with the long cap no
-    // deadline can answer it first.
+    // The nudge raises a barrier demand; the syncer's round adopts the frames
+    // the writer has not had adopted yet, syncs them, and installs the strict
+    // root over them; with the long cap no deadline can answer it first.
     fixture.node.set_durable_progress_cap_for_test(LONG_CAP);
     let (completed, completions) = mpsc::sync_channel(1);
     submit(&fixture.node, 1, poll(1, 1, 0, WAIT_MS, true), &completed);
@@ -440,8 +463,8 @@ fn leased_owner_reports_the_adopted_and_synced_prefix() {
         (Some(version(1)), Some(version(1)), true)
     );
     // A later group: the bounded syncer may defer its root within the fragment,
-    // and only a root install reports it. A nudge without its own barrier would
-    // park until the long cap unless the syncer happened to cross a fragment.
+    // and only a root install reports it. The nudge's raised demand runs a
+    // barrier round, so the reply cannot park until the long cap.
     writer
         .submit_and_drain_leased_group(1, vec![fixture.batch(2)], &WriteTimeline::default(), 2)
         .unwrap();
@@ -458,4 +481,206 @@ fn leased_owner_reports_the_adopted_and_synced_prefix() {
     );
     assert!(rooted.generation > synced.generation);
     writer.close_leased_extent(&mut Vec::new(), None).unwrap();
+}
+
+/// A nudge whose barrier outlives its capped wait: the hub answers at the cap
+/// with the current report, while the syncer still holds the barrier. The reply
+/// cannot be the barrier's: the barrier is held until the test releases it.
+#[test]
+fn nudge_whose_barrier_outlives_its_cap_replies_with_the_current_report() {
+    let temp = tempdir::TempDir::new("progress-nudge-cap").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.log_for_test(1);
+    let (completed, completions) = mpsc::sync_channel(4);
+    append(&node, &config, 0);
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    // A short capped wait: the held barrier outlives it by construction.
+    submit(&node, 2, poll(1, 1, 0, 500, true), &completed);
+    entered
+        .recv_timeout(RECEIVE)
+        .expect("the nudge barrier reached the syncer");
+    let capped = report(receive(&completions, 2));
+    // The cap reply: the held barrier published nothing, so the report still
+    // lags the appended tail.
+    assert_eq!(
+        capped.synced, None,
+        "the cap reply must precede the barrier"
+    );
+    assert_eq!(capped.appended, Some(version(0)));
+    assert_eq!(capped.generation, 0);
+    assert!(!capped.idle);
+    release.send(()).unwrap();
+    assert_eq!(node.control.pending_requests_for_test(), 0);
+}
+
+/// The parked poll releases the control slot: a `status` request dequeues and
+/// answers during the held barrier. Status takes no owner-wide flush; it
+/// reports the in-memory snapshot, so the wedged syncer behind the held
+/// barrier cannot delay it. Releasing the barrier answers the parked poll
+/// with the synced target.
+#[test]
+fn parked_nudge_releases_the_control_slot_during_its_barrier() {
+    let temp = tempdir::TempDir::new("progress-nudge-slot").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.log_for_test(1);
+    let (completed, completions) = mpsc::sync_channel(4);
+    append(&node, &config, 0);
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
+    entered
+        .recv_timeout(RECEIVE)
+        .expect("the nudge barrier reached the syncer");
+    assert!(
+        completions.try_recv().is_err(),
+        "the nudge answered before the status"
+    );
+    submit(
+        &node,
+        3,
+        Request::Status {
+            protocol: PROTOCOL,
+            database: Some(node.database()),
+        },
+        &completed,
+    );
+    let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, 3) else {
+        panic!("the status must not wait for the held barrier");
+    };
+    assert!(status.recovery_clean);
+    release.send(()).unwrap();
+    let nudged = report(receive(&completions, 2));
+    assert_eq!(nudged.synced, Some(version(0)));
+    assert_eq!(nudged.generation, 1);
+    assert_eq!(node.control.pending_requests_for_test(), 0);
+}
+
+/// A barrier failure after the nudge queued it: the syncer's round fails, the
+/// frontier is poisoned, and the parked poll answers with the failed class. The
+/// synced tail never advances, exactly as with the old inline barrier.
+#[test]
+fn queued_barrier_failure_answers_the_parked_poll() {
+    let temp = tempdir::TempDir::new("progress-queued-failure").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.log_for_test(1);
+    let (completed, completions) = mpsc::sync_channel(4);
+    append(&node, &config, 0);
+    let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
+    log.fail_next_persist();
+    submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
+    entered
+        .recv_timeout(RECEIVE)
+        .expect("the nudge barrier reached the syncer");
+    assert!(
+        completions.try_recv().is_err(),
+        "the nudge answered before its barrier failed"
+    );
+    release.send(()).unwrap();
+    assert!(
+        receive(&completions, 2).is_err(),
+        "the failed barrier must answer the parked poll with an error"
+    );
+    let progress = log.durable_progress();
+    assert_eq!(
+        (progress.synced, progress.generation),
+        (None, 0),
+        "a failed barrier must not advance the synced tail"
+    );
+    assert!(
+        log.frontier()
+            .is_some_and(|frontier| frontier.failure().is_some()),
+        "the failed barrier must poison the frontier"
+    );
+}
+
+/// A poll parked on a barrier the syncer can never run: with the syncer ended,
+/// the hub answers it with the retryable stopped class instead of waiting for a
+/// publication that cannot come.
+#[test]
+fn parked_nudge_on_an_ended_syncer_answers_with_the_stopped_class() {
+    let temp = tempdir::TempDir::new("progress-syncer-ended").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.stream_log_for_test(1);
+    let frontier = log.frontier().unwrap().clone();
+    // End the syncer: the stop drains and the thread exits. A `wait_synced` on
+    // an unreachable target is the handshake: it returns Stopped exactly when
+    // the syncer ended.
+    frontier.stop();
+    let unreachable = frontier.appended() + 1;
+    assert_eq!(
+        frontier.wait_synced(unreachable, None),
+        Err(FrontierError::Stopped),
+        "the syncer must end before the test parks its poll"
+    );
+    let (completed, _completions) = mpsc::sync_channel(1);
+    let waiter = Waiter {
+        id: 1,
+        completed,
+        profile: ConnectionProfile::default(),
+        measured: false,
+        began: None,
+        identity: PollIdentity {
+            database: config.partition.inventory.database,
+            partition: config.partition.partition,
+            authority_epoch: 1,
+            epoch: 1,
+            incarnation: node.inventory.lock().incarnation(),
+        },
+        log: Arc::downgrade(&log),
+        wake: Wake::Synced(unreachable),
+        deadline: std::time::Instant::now() + LONG_CAP,
+        progress: None,
+    };
+    assert!(
+        matches!(
+            waiter.outcome(std::time::Instant::now()),
+            Some(Err(error)) if error.to_string().contains("stopped")
+        ),
+        "the parked poll must answer with the stopped class"
+    );
+}
+
+/// A nudge that raised its barrier demand never answers from the report while
+/// the serving round is outstanding: only the frontier's served high-water
+/// reaching the raise epoch completes it. The report alone cannot show a
+/// round that has not run yet, and answering from it would miss bytes written
+/// before the raise that the round has not adopted.
+#[test]
+fn barrier_wake_waits_for_the_served_round_not_the_report() {
+    let temp = tempdir::TempDir::new("progress-barrier-wake").unwrap();
+    let (config, node) = native_node(&temp);
+    let log = node.log_for_test(1);
+    // No syncer is spawned: the demand can only be served by the test itself,
+    // so the assertions below are deterministic.
+    let frontier = log
+        .attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+        .unwrap();
+    let (_, epoch) = frontier.request_barrier_sync().unwrap();
+    let (completed, _completions) = mpsc::sync_channel(1);
+    let waiter = Waiter {
+        id: 1,
+        completed,
+        profile: ConnectionProfile::default(),
+        measured: false,
+        began: None,
+        identity: PollIdentity {
+            database: config.partition.inventory.database,
+            partition: config.partition.partition,
+            authority_epoch: 1,
+            epoch: 1,
+            incarnation: node.inventory.lock().incarnation(),
+        },
+        log: Arc::downgrade(&log),
+        wake: Wake::Barrier(epoch),
+        deadline: std::time::Instant::now() + LONG_CAP,
+        progress: None,
+    };
+    assert!(
+        waiter.outcome(std::time::Instant::now()).is_none(),
+        "the nudge must not answer from the report before its round is served"
+    );
+    frontier.note_barrier_served(epoch);
+    assert!(
+        matches!(waiter.outcome(std::time::Instant::now()), Some(Ok(_))),
+        "the served round must complete the nudge"
+    );
 }

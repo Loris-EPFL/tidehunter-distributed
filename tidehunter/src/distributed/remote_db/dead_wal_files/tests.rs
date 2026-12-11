@@ -33,7 +33,7 @@ fn stored() -> (Fixture, super::super::RemoteDatabase) {
 #[test]
 fn a_stream_with_proof_gets_a_watermark() {
     let (_fixture, db) = stored();
-    let snapshot = take_snapshot(&db.core);
+    let snapshot = take_snapshot(&db.core).expect("snapshot capture");
     assert!(
         !snapshot.watermark.is_empty(),
         "a stream with a position and a stored front is covered"
@@ -49,12 +49,9 @@ fn a_stream_with_proof_gets_a_watermark() {
 fn a_stream_without_a_position_gets_no_watermark() {
     let (_fixture, db) = stored();
     db.core
-        .publisher
-        .lock()
-        .checkpoint_state()
-        .positions
-        .clear();
-    let snapshot = take_snapshot(&db.core);
+        .with_publisher(|state| state.positions.clear())
+        .unwrap();
+    let snapshot = take_snapshot(&db.core).expect("snapshot capture");
     assert!(
         snapshot.watermark.is_empty() && snapshot.durable_end.is_empty(),
         "no position is no proof: nothing may be proven dead"
@@ -242,7 +239,7 @@ fn a_generation_closed_before_any_region_store_gets_no_watermark_and_raises_no_a
         fronts.iter().all(|front| front.generation != first),
         "premise: no region names generation {first}: {fronts:?}"
     );
-    let snapshot = take_snapshot(&db.core);
+    let snapshot = take_snapshot(&db.core).expect("snapshot capture");
     eprintln!(
         "snapshot: watermark {:?} durable_end {:?}",
         snapshot.watermark, snapshot.durable_end
@@ -295,7 +292,7 @@ fn after_the_first_store_every_retained_generation_has_a_watermark() {
         fronts.iter().any(|front| front.generation == db.epoch()),
         "premise: the stored region names the serving generation: {fronts:?}"
     );
-    let snapshot = take_snapshot(&db.core);
+    let snapshot = take_snapshot(&db.core).expect("snapshot capture");
     eprintln!(
         "after the first store: fronts {fronts:?} watermark {:?}",
         snapshot.watermark

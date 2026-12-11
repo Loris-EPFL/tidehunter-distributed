@@ -45,6 +45,30 @@ pub(super) fn answer_renewal(
     Ok(true)
 }
 
+/// Answer a storage-free session probe inline, ahead of the control queue.
+///
+/// A write resume uses the probe for its session rebuild: it reads the latched
+/// inventory snapshot and the session limits, touches no log, grants nothing
+/// and takes no flush barrier, so the handshake survives a stalled owner
+/// storage path. It performs the same protocol and database binding checks as
+/// `Status`. Returns true when the request was a probe and its reply is queued.
+pub(super) fn answer_session_probe(
+    pending: &mut HashMap<u64, ServerPending>,
+    envelope: &Envelope<Request>,
+    control: &super::super::control::ControlContext,
+    limits: TcpLimits,
+) -> Result<bool, TcpError> {
+    let Request::SessionProbe { protocol, database } = &envelope.body else {
+        return Ok(false);
+    };
+    let response = match control.session_status(*protocol, *database, limits) {
+        Ok(status) => Response::Status(StatusReply::Database(status)),
+        Err(error) => Response::Error(error.into()),
+    };
+    queue_response(pending, envelope.id, response)?;
+    Ok(true)
+}
+
 /// Removes the front output frame once its completion fence has retired.
 /// Check and removal share one borrow, so no unreachable `pop_front` result exists.
 pub(super) fn pop_retired(output: &mut VecDeque<Output>, completed: u64) -> Option<Output> {
@@ -57,42 +81,64 @@ pub(super) fn pop_retired(output: &mut VecDeque<Output>, completed: u64) -> Opti
 
 // Stable diagnostic codes, independent of bincode enum discriminants and
 // features; codes of removed requests are never reused. The table is
-// documented in owner_events.rs.
-pub(super) fn request_kind_code(request: &Request) -> u64 {
-    match request {
-        Request::RetirementFiles { .. } => 2,
-        Request::Status { .. } => 5,
-        Request::Fence { .. } => 6,
-        Request::Seal { .. } => 10,
-        Request::Stats => 11,
-        Request::StatsDetailed => 13,
-        Request::ConnectionProfile { .. } => 14,
-        Request::OwnerTimelineArm { .. } => 16,
-        Request::OwnerTimelineFetch { .. } => 17,
-        Request::CheckpointPosition { .. } => 18,
-        Request::RetireWalFiles { .. } => 20,
-        Request::ReleaseLiveEpochPin { .. } => 26,
-        Request::ResolveLiveRecords { .. } => 29,
-        Request::LiveTargetStats => 31,
-        Request::ShutdownLiveTarget { .. } => 32,
-        Request::LeaseLiveExtent { .. } => 33,
-        Request::AdoptLiveExtent { .. } => 34,
-        Request::OpenLiveExports { .. } => 35,
-        Request::PreleaseLiveExtent { .. } => 36,
-        Request::ReplayLiveWal { .. } => 37,
-        Request::ReadEvidence { .. } => 38,
-        Request::ProcessResources { .. } => 39,
-        Request::DurableProgress { .. } => 44,
-        Request::PartitionStats => 45,
-        Request::InventoryPage(_) => 46,
-        Request::CheckTrimGeneration(_) => 47,
-        Request::TrimGeneration(_) => 48,
-        Request::FileInventoryPage { .. } => 49,
-        Request::RelocationPage { .. } => 50,
-        Request::ProvisionDatabase { .. } => 51,
-        Request::DropDatabase { .. } => 52,
-        Request::RenewCoordinatorLease { .. } => 53,
-    }
+// documented in owner_events.rs. The macro defines the match, the code list
+// and the diagnostic names from one source, so a test can check every slot
+// of the owner's deadline-close array against it.
+macro_rules! request_kind_codes {
+    ($($pattern:pat => ($code:expr, $name:literal)),+ $(,)?) => {
+        pub(super) fn request_kind_code(request: &Request) -> u64 {
+            match request {
+                $($pattern => $code,)+
+            }
+        }
+
+        /// Stable diagnostic name of a request kind, for the owner's control
+        /// request log. The names match the `owner_events.rs` code table.
+        pub(in crate::distributed::tcp) fn request_kind_name(request: &Request) -> &'static str {
+            match request {
+                $($pattern => $name,)+
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) const REQUEST_KIND_CODES: &[u64] = &[$($code),+];
+    };
+}
+
+request_kind_codes! {
+    Request::RetirementFiles { .. } => (2, "retirement_files"),
+    Request::Status { .. } => (5, "status"),
+    Request::Fence { .. } => (6, "fence"),
+    Request::Seal { .. } => (10, "seal"),
+    Request::Stats => (11, "stats"),
+    Request::StatsDetailed => (13, "stats_detailed"),
+    Request::ConnectionProfile { .. } => (14, "connection_profile"),
+    Request::OwnerTimelineArm { .. } => (16, "owner_timeline_arm"),
+    Request::OwnerTimelineFetch { .. } => (17, "owner_timeline_fetch"),
+    Request::CheckpointPosition { .. } => (18, "checkpoint_position"),
+    Request::RetireWalFiles { .. } => (20, "retire_wal_files"),
+    Request::ReleaseLiveEpochPin { .. } => (26, "release_live_epoch_pin"),
+    Request::ResolveLiveRecords { .. } => (29, "resolve_live_records"),
+    Request::LiveTargetStats => (31, "live_target_stats"),
+    Request::ShutdownLiveTarget { .. } => (32, "shutdown_live_target"),
+    Request::LeaseLiveExtent { .. } => (33, "lease_live_extent"),
+    Request::AdoptLiveExtent { .. } => (34, "adopt_live_extent"),
+    Request::OpenLiveExports { .. } => (35, "open_live_exports"),
+    Request::PreleaseLiveExtent { .. } => (36, "prelease_live_extent"),
+    Request::ReplayLiveWal { .. } => (37, "replay_live_wal"),
+    Request::ReadEvidence { .. } => (38, "read_evidence"),
+    Request::ProcessResources { .. } => (39, "process_resources"),
+    Request::DurableProgress { .. } => (44, "durable_progress"),
+    Request::PartitionStats => (45, "partition_stats"),
+    Request::InventoryPage(_) => (46, "inventory_page"),
+    Request::CheckTrimGeneration(_) => (47, "check_trim_generation"),
+    Request::TrimGeneration(_) => (48, "trim_generation"),
+    Request::FileInventoryPage { .. } => (49, "file_inventory_page"),
+    Request::RelocationPage { .. } => (50, "relocation_page"),
+    Request::ProvisionDatabase { .. } => (51, "provision_database"),
+    Request::DropDatabase { .. } => (52, "drop_database"),
+    Request::RenewCoordinatorLease { .. } => (53, "renew_coordinator_lease"),
+    Request::SessionProbe { .. } => (54, "session_probe"),
 }
 
 pub(super) fn queue_response(
@@ -122,6 +168,7 @@ pub(super) fn flush_responses(
     limits: TcpLimits,
     mut diagnostics: Option<&mut ConnectionProfile>,
     replay_stages: &super::replay_page::ReplayStages,
+    control: Option<&super::super::control::ControlContext>,
 ) -> Result<bool, TcpError> {
     let mut progressed = false;
     for (&id, request) in pending.iter_mut() {
@@ -131,6 +178,7 @@ pub(super) fn flush_responses(
             let now = Instant::now();
             if now >= request.deadline {
                 return Err(request.deadline_error(
+                    control,
                     id,
                     "had a response ready to send",
                     now,

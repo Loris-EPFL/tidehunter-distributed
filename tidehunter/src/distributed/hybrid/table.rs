@@ -36,9 +36,12 @@
 //!
 //! `region` is taken alone and only by the snapshot pass, after both flush
 //! passes completed; a cell row lock is taken inside `LargeTable` and never
-//! with the region held. Nothing here runs on a put or a get: publication calls
-//! `insert_published`/`advance_applied`/`drop_cells`, which touch `LargeTable`
-//! row locks and the lock-free cut cells only.
+//! with the region held. `insert_published` (publication only) touches
+//! `LargeTable` row locks and the lock-free cut cells; in `native` visibility
+//! it also holds the insert gate across one batch's member loop, and a live
+//! read that races it takes the shared side for its index resolution. Lock
+//! order is gate then row lock; a row lock is never held while taking the
+//! gate.
 
 use super::config::HybridIndexConfig;
 use super::loader::{AllocationView, CutLatch, CutSources, HybridLoader, next_stored_target};
@@ -55,7 +58,8 @@ use crate::context::KsContext;
 use crate::db::{CONTROL_REGION_FILE, DbError};
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::loader::KsContextVec;
-use crate::distributed::remote_db::StreamControls;
+use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
+use crate::distributed::remote_db::{StreamControls, VisibilityMode};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, RecordKind};
 use crate::flusher::{FlusherHost, IndexFlusher};
@@ -72,7 +76,7 @@ use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition, WalPosition}
 use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{Wal, WalRandomRead};
 use minibytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
@@ -81,6 +85,42 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
+
+/// The live-read cut of `native` visibility: above every real version, in
+/// every epoch. A position's epoch is its fencing generation, and the sequencer
+/// refuses a sequence at or above `u64::MAX >> 5`, so no batch can name this
+/// cut. It admits every inserted entry, which is what a live read resolves
+/// against; the batch fence, not the cut, keeps a partly inserted batch
+/// invisible.
+const LIVE_CUT: BatchVersion = BatchVersion {
+    epoch: u64::MAX,
+    sequence: u64::MAX,
+};
+
+/// Fence retries a live read makes before it parks on the insert gate. An
+/// insert is one bounded member loop, so parking is a bounded wait.
+const LIVE_FENCE_ATTEMPTS: usize = 8;
+
+/// Bounded spin on the batch fence before a live read parks on the insert
+/// gate. A hold is one member loop, so its tail is often shorter than a futex
+/// round trip; 20 µs bounds what a reader can waste when it is not.
+const LIVE_FENCE_SPIN_BUDGET_NS: u64 = 20_000;
+
+/// Spin iterations between two clock reads in [`TableInner::get_value_live`].
+/// `Instant::now` dominates a tight `spin_loop`, and the odd-to-even
+/// transition is visible in the loaded value.
+const LIVE_FENCE_SPIN_CLOCK_EVERY: u32 = 1024;
+
+/// A duration as nanoseconds, saturating instead of panicking on a clock that
+/// outlived the `u64` range.
+fn nanos_since(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// One-shot test pause inside a published batch's member loop: the member
+/// index, the entered signal and the resume channel.
+#[cfg(test)]
+type InsertMemberPause = (usize, mpsc::SyncSender<()>, mpsc::Receiver<()>);
 
 /// One published member: what the write path inserts, and where its value is.
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +196,20 @@ pub(crate) struct TableInner {
     /// end, so a concurrent caller waits and then runs its own pass on the
     /// fresh stored cut. Lock order: `pass` -> cut latch -> `region`. Cold path.
     pass: Mutex<()>,
+    /// Test-only: the bounded fence spin budget of [`Self::get_value_live`].
+    /// A test that must observe the spin settle raises it above its own
+    /// handshake so the reader cannot fall through to the gate first.
+    #[cfg(test)]
+    spin_budget_ns: AtomicU64,
+    /// Test-only: live reads that entered the bounded fence spin, and those
+    /// whose spin observed the fence settle to even.
+    #[cfg(test)]
+    fence_spin_entries: AtomicU64,
+    #[cfg(test)]
+    fence_spin_settles: AtomicU64,
+    /// Test-only: live reads whose fence-bracketed resolve skipped the gate.
+    #[cfg(test)]
+    fence_gate_skips: AtomicU64,
     /// Test hook: park a pass after it chose its head, to prove single-flight.
     #[cfg(test)]
     pass_pause: Mutex<
@@ -166,6 +220,29 @@ pub(crate) struct TableInner {
     >,
     cuts: CutSources,
     allocation: Arc<AllocationView>,
+    /// Live-read visibility of the database that owns this table
+    /// (`RemoteDatabaseConfig::visibility`).
+    visibility: VisibilityMode,
+    /// The native-mode batch fence. Bit 0 set means one `insert_published`
+    /// member loop is in progress; the remaining bits are a monotone insert
+    /// generation, so a reader that sampled an even value knows whether an
+    /// insert completed while it resolved. The actor stores it with
+    /// `Acquire`/`Release`, and the Release store that clears bit 0 publishes
+    /// every member inserted by that batch.
+    insert_fence: AtomicU64,
+    /// The native-mode insert gate. `insert_published` takes `write()` across
+    /// one batch's member loop (`global_prefix` takes neither side: its cut
+    /// already excludes an in-progress batch), and a live resolution that
+    /// races the fence takes `read()` to guarantee that no insert is in
+    /// progress. Lock order: this gate first, then a `LargeTable` row lock.
+    /// Flush, promotion, relocation and replay take row locks without the
+    /// gate, so no path can form a cycle. A row lock is never held while
+    /// taking the gate.
+    insert_gate: RwLock<()>,
+    /// The live NVMe-oF counters of the owning database, attached once the
+    /// write core exists. Evidence only: an unattached table (unit tests, a
+    /// refused producer) counts nothing.
+    publication_counters: OnceLock<Arc<LiveNvmeCounters>>,
     health: Arc<BackgroundHealth>,
     /// Owner drain lanes, attached once the coordinator's worker control
     /// handles exist. Unset for an index-only table (unit tests), which has no
@@ -190,6 +267,9 @@ pub(crate) struct TableInner {
     /// See [`HybridTable::set_naive_pin`].
     #[cfg(test)]
     naive_pin: AtomicBool,
+    /// See [`HybridTable::pause_after_member`].
+    #[cfg(test)]
+    insert_member_pause: Mutex<Option<InsertMemberPause>>,
 }
 
 impl HybridTable {
@@ -213,6 +293,7 @@ impl HybridTable {
         cuts: CutSources,
         metrics: Arc<Metrics>,
         partitions: &[u32],
+        visibility: VisibilityMode,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
         let native_config = Arc::new(config.to_native_config());
@@ -319,9 +400,21 @@ impl HybridTable {
             region_load_ns,
             pass: Mutex::new(()),
             #[cfg(test)]
+            spin_budget_ns: AtomicU64::new(LIVE_FENCE_SPIN_BUDGET_NS),
+            #[cfg(test)]
+            fence_spin_entries: AtomicU64::new(0),
+            #[cfg(test)]
+            fence_spin_settles: AtomicU64::new(0),
+            #[cfg(test)]
+            fence_gate_skips: AtomicU64::new(0),
+            #[cfg(test)]
             pass_pause: Mutex::new(None),
             cuts,
             allocation,
+            visibility,
+            insert_fence: AtomicU64::new(0),
+            insert_gate: RwLock::new(()),
+            publication_counters: OnceLock::new(),
             health,
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
@@ -333,6 +426,8 @@ impl HybridTable {
             after_pin_sample: Mutex::new(None),
             #[cfg(test)]
             naive_pin: AtomicBool::new(false),
+            #[cfg(test)]
+            insert_member_pause: Mutex::new(None),
         });
         inner.seed_cell_bytes(&stored_cell_bytes);
         // The threads hold only a `Weak`; dropping the handles detaches them and
@@ -365,7 +460,15 @@ impl HybridTable {
         cuts: CutSources,
         metrics: Arc<Metrics>,
     ) -> Result<Self, LocalDbError> {
-        Self::open_with_partitions(dir, shape, config, cuts, metrics, &[])
+        Self::open_with_partitions(
+            dir,
+            shape,
+            config,
+            cuts,
+            metrics,
+            &[],
+            VisibilityMode::Native,
+        )
     }
 
     /// One native snapshot pass (the cadence thread's call). `older` names every
@@ -490,6 +593,36 @@ impl TableInner {
         (started, resume)
     }
 
+    /// Test-only: park the batch insert after member `member`, to force a
+    /// reader onto a half-inserted batch. Returns the entered and resume
+    /// channels; dropping `resume` unblocks the insert.
+    #[cfg(test)]
+    pub(crate) fn pause_after_member(
+        &self,
+        member: usize,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered, started) = mpsc::sync_channel(1);
+        let (resume, released) = mpsc::sync_channel(1);
+        *self.insert_member_pause.lock() = Some((member, entered, released));
+        (started, resume)
+    }
+
+    #[cfg(test)]
+    fn run_insert_member_pause(&self, member: usize) {
+        let pause = {
+            let mut slot = self.insert_member_pause.lock();
+            if slot.as_ref().is_some_and(|(at, _, _)| *at == member) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, entered, resume)) = pause {
+            let _ = entered.send(());
+            let _ = resume.recv_timeout(std::time::Duration::from_secs(120));
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn run_pass_pause(&self) {
         let pause = self.pass_pause.lock().take();
@@ -525,6 +658,207 @@ impl TableInner {
     /// The publication watermark, native `current`.
     pub(crate) fn current(&self) -> BatchVersion {
         self.loader.current()
+    }
+
+    /// The cut a live point or batch read resolves at, and that
+    /// [`Self::get_value`] recognizes as the live read.
+    ///
+    /// `native` uses [`LIVE_CUT`], which admits every inserted entry of every
+    /// epoch (a position's epoch is its fencing generation, far below the
+    /// maximum). The batch fence, not the cut, keeps a partially inserted batch
+    /// invisible. `global_prefix` is the published watermark, unchanged.
+    pub(crate) fn live_cut(&self) -> BatchVersion {
+        match self.visibility {
+            VisibilityMode::Native => LIVE_CUT,
+            VisibilityMode::GlobalPrefix => self.current(),
+        }
+    }
+
+    /// Whether `cut` asks for the native live view (see [`Self::live_cut`]).
+    fn is_live_cut(&self, cut: BatchVersion) -> bool {
+        self.visibility.is_native() && cut == LIVE_CUT
+    }
+
+    /// Attaches the owning database's live counters for the fence evidence.
+    /// Called once, after the write core exists; the first attachment wins.
+    pub(crate) fn attach_publication_counters(&self, counters: Arc<LiveNvmeCounters>) {
+        let _ = self.publication_counters.set(counters);
+    }
+
+    /// One native-mode live resolution behind the batch fence.
+    ///
+    /// The actor sets bit 0 of the fence for one batch's member loop and clears
+    /// it after the last member. A reader that resolves inside that loop could
+    /// return one member of a half-inserted batch (a position, a resident
+    /// value, a tombstone or a miss: every variant is affected), so it resolves
+    /// again after the insert. The loop is bounded; a persistent overlap spins
+    /// briefly on the fence, then retries once bracketed by two even, equal
+    /// fence samples. An unchanged fence across that retry proves it saw a
+    /// whole-batch state and skips the gate; a fence that moved under it parks
+    /// on the insert gate, which the actor holds for exactly one member loop.
+    /// The read cannot spin forever and cannot return a partial batch: the
+    /// value returned is always one resolved under a frozen fence or the gate.
+    fn get_value_live(
+        &self,
+        ks: KeySpace,
+        key: &[u8],
+    ) -> Result<Option<ResolvedValue>, LocalDbError> {
+        let cut = LIVE_CUT;
+        for _ in 0..LIVE_FENCE_ATTEMPTS {
+            // Acquire pairs with the actor's Release clear: an even value here
+            // means no member loop is in progress at this instant.
+            let before = self.insert_fence.load(Ordering::Acquire);
+            if (before & 1) != 0 {
+                self.count_fence_reresolve();
+                break;
+            }
+            let resolved = self.resolve_value(ks, key, cut)?;
+            // An unchanged fence proves that no member loop completed between
+            // the two samples, so the resolution saw one whole-batch state.
+            if self.insert_fence.load(Ordering::Acquire) == before {
+                return Ok(resolved);
+            }
+            self.count_fence_reresolve();
+        }
+        // Spin on the same Acquire load before paying a futex round trip: the
+        // remaining hold is often a few microseconds, and an even sample ends
+        // the wait. The clock is read every `CLOCK_EVERY` iterations and the
+        // budget bounds a reader whose batch is genuinely still running.
+        #[cfg(test)]
+        let spin_budget_ns = self.spin_budget_ns.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let spin_budget_ns = LIVE_FENCE_SPIN_BUDGET_NS;
+        let spin_started = std::time::Instant::now();
+        let mut polls = 0u32;
+        #[cfg(test)]
+        let mut spin_entered = false;
+        loop {
+            if self.insert_fence.load(Ordering::Acquire) & 1 == 0 {
+                #[cfg(test)]
+                if spin_entered {
+                    // The spin saw the hold end; the test observes that the
+                    // bounded spin path, not only the park, covered the tail.
+                    self.fence_spin_settles.fetch_add(1, Ordering::Relaxed);
+                }
+                break;
+            }
+            #[cfg(test)]
+            if !spin_entered {
+                spin_entered = true;
+                self.fence_spin_entries.fetch_add(1, Ordering::Relaxed);
+            }
+            polls = polls.wrapping_add(1);
+            if polls.is_multiple_of(LIVE_FENCE_SPIN_CLOCK_EVERY)
+                && nanos_since(spin_started) >= spin_budget_ns
+            {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        // One resolution attempt bounded by two even, equal fence samples,
+        // taken before any park. The fence only ever rises, so an even value
+        // that is unchanged across the attempt proves no member loop opened or
+        // completed inside it: the resolution saw one whole-batch state, and
+        // the gate and its second resolve are skipped. A moving fence falls
+        // through to the gate, which is the only place a park can happen.
+        let pre_park = self.insert_fence.load(Ordering::Acquire);
+        if (pre_park & 1) == 0 {
+            let resolved = self.resolve_value(ks, key, cut)?;
+            // Acquire pairs with the actor's Release: an unchanged even fence
+            // means the resolution above ran without any member loop in it.
+            if self.insert_fence.load(Ordering::Acquire) == pre_park {
+                #[cfg(test)]
+                self.fence_gate_skips.fetch_add(1, Ordering::Relaxed);
+                return Ok(resolved);
+            }
+            self.count_fence_reresolve();
+        }
+        let _gate = match self.insert_gate.try_read() {
+            Some(gate) => gate,
+            // A failed fast path is the only place a park can happen, so the
+            // duration histogram never touches an uncontended read.
+            None => {
+                self.note_fence_park_start();
+                let parked = std::time::Instant::now();
+                let gate = self.insert_gate.read();
+                self.note_fence_park_wait(nanos_since(parked));
+                gate
+            }
+        };
+        // The actor holds the write side for one bounded member loop, so this
+        // waits only for that loop. Reading under the shared side guarantees
+        // that no insert is in progress for the whole resolution.
+        self.resolve_value(ks, key, cut)
+    }
+
+    /// Test observation: live resolutions that observed an in-progress batch
+    /// insert. Zero without attached counters.
+    #[cfg(test)]
+    pub(crate) fn fence_reresolve_count(&self) -> u64 {
+        self.publication_counters
+            .get()
+            .map_or(0, |counters| counters.native_fence_reresolve_count())
+    }
+
+    /// Test observation: live reads that entered the bounded fence spin, those
+    /// whose spin observed the fence settle, and those whose bracketed resolve
+    /// skipped the insert gate entirely.
+    #[cfg(test)]
+    pub(crate) fn fence_spin_counts(&self) -> (u64, u64, u64) {
+        (
+            self.fence_spin_entries.load(Ordering::Relaxed),
+            self.fence_spin_settles.load(Ordering::Relaxed),
+            self.fence_gate_skips.load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fence_spin_budget_for_test(&self, budget: std::time::Duration) {
+        self.spin_budget_ns.store(
+            u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn count_fence_reresolve(&self) {
+        if let Some(counters) = self.publication_counters.get() {
+            counters.record_native_fence_reresolve();
+        }
+    }
+
+    fn note_fence_park_start(&self) {
+        if let Some(counters) = self.publication_counters.get() {
+            counters.record_native_insert_park_start();
+        }
+    }
+
+    fn note_fence_park_wait(&self, waited_ns: u64) {
+        if let Some(counters) = self.publication_counters.get() {
+            counters.record_native_insert_park_wait(waited_ns);
+        }
+    }
+
+    /// The index lookup behind [`Self::get_value`], without the live fence.
+    fn resolve_value(
+        &self,
+        ks: KeySpace,
+        key: &[u8],
+        cut: BatchVersion,
+    ) -> Result<Option<ResolvedValue>, LocalDbError> {
+        let context = self.contexts.ks_context(ks);
+        let reduced = context.ks_config.reduce_key(key);
+        match self
+            .table
+            .get_checkpoint(context, reduced.as_ref(), cut, self.loader.as_ref())?
+        {
+            GetResult::WalPosition(position) => Ok(position
+                .is_valid()
+                .then_some(ResolvedValue::Position(position))),
+            GetResult::NotFound => Ok(None),
+            GetResult::Value(full_key, value) => {
+                Ok(Some(ResolvedValue::Resident { full_key, value }))
+            }
+        }
     }
 
     /// Pins the current publication cut as a read view (native `DbCheckpoint`).
@@ -759,26 +1093,22 @@ impl TableInner {
     /// sparse publication installed above the published prefix, and so could
     /// answer later than a key the caller already saw. Every read therefore goes
     /// through the cut-checked lookup, at the watermark a live read samples.
+    ///
+    /// A live read in `native` visibility (the cut [`Self::live_cut`] returns)
+    /// resolves behind the batch fence, so it sees a batch whole or not at all,
+    /// as native `Transaction::commit` makes it. A cut-read (a held checkpoint,
+    /// a snapshot walk, a relocation view) never covers an in-progress batch:
+    /// the published floor advances only after the insert, so it needs no fence.
     pub(crate) fn get_value(
         &self,
         ks: KeySpace,
         key: &[u8],
         cut: BatchVersion,
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
-        let context = self.contexts.ks_context(ks);
-        let reduced = context.ks_config.reduce_key(key);
-        match self
-            .table
-            .get_checkpoint(context, reduced.as_ref(), cut, self.loader.as_ref())?
-        {
-            GetResult::WalPosition(position) => Ok(position
-                .is_valid()
-                .then_some(ResolvedValue::Position(position))),
-            GetResult::NotFound => Ok(None),
-            GetResult::Value(full_key, value) => {
-                Ok(Some(ResolvedValue::Resident { full_key, value }))
-            }
+        if self.is_live_cut(cut) {
+            return self.get_value_live(ks, key);
         }
+        self.resolve_value(ks, key, cut)
     }
 
     /// Installs a value the coordinator just fetched from its owner into the
@@ -1108,9 +1438,13 @@ impl TableInner {
 
     /// Inserts one published batch's members and charges its bytes.
     ///
-    /// Publication calls this once per batch under its own ordering, and a reader
-    /// may only ask at a cut the applied front has reached, so no reader observes
-    /// a partially inserted batch even though members land one at a time.
+    /// Publication calls this once per batch under its own ordering. In
+    /// `global_prefix` visibility a reader's cut is the applied front, which
+    /// this batch reaches only after the whole loop, so no reader observes a
+    /// partially inserted batch even though members land one at a time. In
+    /// `native` visibility the live cut admits the members as they land, and
+    /// the member loop runs behind the batch fence (`insert_fence`) and the
+    /// insert gate, so a live resolution sees the batch whole or not at all.
     ///
     /// A `Put` carries the value the batch wrote, so the native per-cell LRU is
     /// filled at the visibility point and only there: a batch that never
@@ -1133,10 +1467,52 @@ impl TableInner {
                 self.contexts.ks_context(missing.keyspace).name()
             )));
         }
+        if !self.visibility.is_native() {
+            // `global_prefix` reads exclude this batch until the whole insert
+            // moved the published floor, so no reader can see it half inserted
+            // and the fence costs nothing here.
+            return self.insert_members(mutations, value_bytes);
+        }
+        // Native visibility: one batch is visible as a unit at the moment this
+        // loop finishes, as native `Transaction::commit` makes it. Hold the
+        // gate across the loop only, and set the fence before the first member:
+        // a reader that samples the fence around its resolution either sees the
+        // pre-batch state (an unchanged even value) or resolves again.
+        let _gate = self.insert_gate.write();
+        let before = self.insert_fence.fetch_add(1, Ordering::AcqRel);
+        debug_assert_eq!(before & 1, 0, "one native batch insert at a time");
+        // One clock pair per batch, never per member: the hold is the member
+        // loop the live readers wait for, and it is off the read fast path.
+        let hold_started = std::time::Instant::now();
+        let result = self.insert_members(mutations, value_bytes);
+        // Release pairs with the reader's Acquire: the even value publishes
+        // every member inserted above. Release the gate before the evidence
+        // update so a reader parked on it wakes on the publication, not on a
+        // counter.
+        self.insert_fence.fetch_add(1, Ordering::Release);
+        drop(_gate);
+        if let Some(counters) = self.publication_counters.get() {
+            counters.record_native_insert_hold(nanos_since(hold_started));
+        }
+        result
+    }
+
+    /// The member loop of [`Self::insert_published`], under the caller's fence.
+    fn insert_members(
+        &self,
+        mutations: &[PublishedMutation<'_>],
+        value_bytes: u64,
+    ) -> Result<(), LocalDbError> {
         self.cuts.add_bytes(value_bytes);
         let shards = self.pending_promotion_threads.len();
         let mut wake = vec![false; shards];
-        for mutation in mutations {
+        // The index is consumed by the test-only member pause; a production
+        // build has no use for it.
+        #[allow(
+            clippy::unused_enumerate_index,
+            reason = "the index feeds the cfg(test) member pause only"
+        )]
+        for (_member, mutation) in mutations.iter().enumerate() {
             let context = self.contexts.ks_context(mutation.keyspace);
             let key = Bytes::copy_from_slice(mutation.key);
             let reduced = context.ks_config.reduced_key_bytes(key.clone());
@@ -1165,6 +1541,8 @@ impl TableInner {
             }
             let mutex = self.table.mark_pending_dirty_for(context, &reduced);
             wake[mutex % shards] = true;
+            #[cfg(test)]
+            self.run_insert_member_pause(_member);
         }
         // Native unparks the shards its batch's mutex shards hash to; the hybrid
         // publishes cell by cell, so it does the same for every touched shard.

@@ -43,9 +43,11 @@ pub struct PhysicalValueAddress {
     pub len: u32,
 }
 
-/// BLAKE2b-256 of the complete canonical authority record, excluding this field.
-/// This binds stable identity, original order and mutations. It authenticates
-/// neither a caller nor its current fencing authority.
+/// IEEE CRC-32 of the complete canonical authority record, excluding this field,
+/// in the first four bytes (big endian); the other bytes are zero. It detects
+/// accidental corruption of the whole batch. Identity comes from the batch id,
+/// version and address that every comparison of this value also checks. It
+/// authenticates neither a caller nor its current fencing authority.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct PayloadDigest(pub [u8; 32]);
 

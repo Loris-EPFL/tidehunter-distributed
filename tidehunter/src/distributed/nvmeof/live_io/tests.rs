@@ -2,6 +2,214 @@
 
 use super::*;
 use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
+
+fn signal_wake(fd: std::os::fd::RawFd) {
+    let value = 1u64;
+    // SAFETY: value is readable for eight bytes and fd is an open eventfd.
+    let written = unsafe { libc::write(fd, (&value as *const u64).cast(), 8) };
+    assert_eq!(
+        written,
+        8,
+        "the test wrote the wake eventfd: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+fn take_wake(fd: std::os::fd::RawFd) -> Option<u64> {
+    let mut value = 0u64;
+    // SAFETY: value is writable for eight bytes and fd is an open eventfd.
+    let read = unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) };
+    if read < 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the test read the wake eventfd: {error}"
+        );
+        None
+    } else {
+        Some(value)
+    }
+}
+
+#[test]
+fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
+    let (_dir, mut io) = fixture();
+    let wake = crate::distributed::sys::eventfd().expect("a wake eventfd");
+    io.register_worker_wake(wake.as_raw_fd())
+        .expect("the ring watches the wake");
+    assert!(
+        io.wake_poll_active(),
+        "the ring refused the wake poll on this host"
+    );
+    // A held write leaves no frame CQE in the ring, so only the wake can end
+    // the enter below.
+    io.hold_completions(&[1]);
+    io.submit_write(
+        1,
+        0,
+        &[0x5a; 4096],
+        LiveWriteSync::None,
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while io.held_completions.is_empty() {
+        assert!(Instant::now() < deadline, "the write CQE was not held");
+        let _ = io.wait(Duration::from_millis(10));
+        let _ = io.progress().unwrap();
+    }
+    assert!(
+        io.operations.is_empty(),
+        "the held write still owns a ring operation"
+    );
+    signal_wake(wake.as_raw_fd());
+    let started = Instant::now();
+    assert!(
+        io.wait(Duration::from_secs(5)).unwrap(),
+        "the wake CQE did not end the enter"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "the wake entered through the clamp: waited {:?}",
+        started.elapsed()
+    );
+    let completions = io.progress().unwrap();
+    assert!(
+        completions.is_empty(),
+        "the wake was delivered as {} frame completions",
+        completions.len()
+    );
+    assert_eq!(
+        io.wake_poll_completions(),
+        1,
+        "the wake poll CQE was not reaped exactly once"
+    );
+    assert_eq!(
+        take_wake(wake.as_raw_fd()),
+        None,
+        "the wake handler did not drain the eventfd once"
+    );
+    io.release_held();
+    let completions = io.progress().unwrap();
+    assert_eq!(
+        completions.len(),
+        1,
+        "the held write did not retire after the wake"
+    );
+    io.clear_worker_wake();
+    assert!(!io.wake_poll_active(), "the wake poll stayed active");
+    assert!(io.shutdown().unwrap().is_empty());
+}
+
+/// A seeded alternation of silence, a data CQE, a wake and both: the one-shot
+/// poll must be re-armed after every wake, so no signal is lost across 1000
+/// steps.
+#[test]
+fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
+    let (_dir, mut io) = fixture();
+    let wake = crate::distributed::sys::eventfd().expect("a wake eventfd");
+    io.register_worker_wake(wake.as_raw_fd())
+        .expect("the ring watches the wake");
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut signals = 0u64;
+    let mut writes = 0u64;
+    let mut completed = 0u64;
+    for step in 0..1000u64 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let id = step + 1;
+        let offset = (step % 2) * 4096;
+        match seed % 4 {
+            0 => {
+                assert!(
+                    !io.wait(Duration::from_millis(2)).unwrap(),
+                    "the silent ring returned a completion at step {step}"
+                );
+            }
+            1 => {
+                io.submit_write(
+                    id,
+                    offset,
+                    &[step as u8; 4096],
+                    LiveWriteSync::None,
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .unwrap();
+                writes += 1;
+                assert!(
+                    io.wait(Duration::from_secs(5)).unwrap(),
+                    "the write CQE did not end the wait at step {step}"
+                );
+            }
+            2 => {
+                signal_wake(wake.as_raw_fd());
+                signals += 1;
+                assert!(
+                    io.wait(Duration::from_secs(5)).unwrap(),
+                    "the wake CQE did not end the wait at step {step}"
+                );
+            }
+            _ => {
+                if seed & 8 == 0 {
+                    io.submit_write(
+                        id,
+                        offset,
+                        &[step as u8; 4096],
+                        LiveWriteSync::None,
+                        Instant::now() + Duration::from_secs(10),
+                    )
+                    .unwrap();
+                    writes += 1;
+                    signal_wake(wake.as_raw_fd());
+                    signals += 1;
+                } else {
+                    signal_wake(wake.as_raw_fd());
+                    signals += 1;
+                    io.submit_write(
+                        id,
+                        offset,
+                        &[step as u8; 4096],
+                        LiveWriteSync::None,
+                        Instant::now() + Duration::from_secs(10),
+                    )
+                    .unwrap();
+                    writes += 1;
+                }
+                assert!(
+                    io.wait(Duration::from_secs(5)).unwrap(),
+                    "the write and wake CQEs did not end the wait at step {step}"
+                );
+            }
+        }
+        completed += io.progress().unwrap().len() as u64;
+        // A wake and a write can be posted together; the wake CQE may end the
+        // wait first, and either CQE may still be in flight. Retire both before
+        // the step is counted; a lost wake then trips the deadline.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while completed < writes || io.wake_poll_completions() < signals {
+            assert!(
+                Instant::now() < deadline,
+                "step {step}: a write or wake completion did not retire"
+            );
+            let _ = io.wait(Duration::from_millis(100));
+            completed += io.progress().unwrap().len() as u64;
+        }
+        assert_eq!(
+            io.wake_poll_completions(),
+            signals,
+            "step {step}: a wake signal was lost"
+        );
+        assert_eq!(
+            completed, writes,
+            "step {step}: a write completion was lost"
+        );
+    }
+    io.clear_worker_wake();
+    assert!(io.shutdown().unwrap().is_empty());
+}
 
 fn fixture() -> (tempdir::TempDir, LiveIo) {
     fixture_limits(8192, 4, 4 * (4096 + 4095))
@@ -149,8 +357,8 @@ fn owned_write_buffer_recycles_on_drop_success_and_failed_cqe() {
         buffer.as_ptr()
     };
     assert_eq!(io.credit(), initial);
-    assert_eq!(io.allocated_bytes, 8191);
-    assert_eq!(io.pool.len(), 1);
+    assert_eq!(io.write_pool.created_buffers(), 1);
+    assert_eq!(io.write_pool.free_buffers(), 1);
     let deadline = Instant::now() + Duration::from_secs(10);
     for (id, result) in [(1, None), (2, Some(-libc::EIO)), (3, Some(2048))] {
         if let Some(result) = result {
@@ -163,7 +371,7 @@ fn owned_write_buffer_recycles_on_drop_success_and_failed_cqe() {
         }
         assert_eq!(
             buffer
-                .submit_write_buffer(id, 0, LiveWriteSync::Data, deadline)
+                .submit_write_buffer(&mut io, id, 0, LiveWriteSync::Data, deadline)
                 .unwrap(),
             LiveSubmitOutcome::Submitted
         );
@@ -176,8 +384,8 @@ fn owned_write_buffer_recycles_on_drop_success_and_failed_cqe() {
             assert!(matches!(result, Err(LiveIoError::UnknownWrite)));
         }
         assert_eq!(io.credit(), initial);
-        assert_eq!(io.pool.len(), 1);
-        assert_eq!(io.allocated_bytes, 8191);
+        assert_eq!(io.write_pool.free_buffers(), 1);
+        assert_eq!(io.write_pool.created_buffers(), 1);
     }
     io.submit_reads(4, &[(0, 4096)], deadline).unwrap();
     let LiveIoResult::Reads(records) = completion(&mut io).result.unwrap() else {
@@ -205,16 +413,244 @@ fn owned_write_buffer_rejects_unaligned_geometry_and_restores_credit() {
         Err(LiveIoError::Invalid(_))
     ));
     let deadline = Instant::now() + Duration::from_secs(10);
+    let buffer = io.write_buffer(4096).unwrap();
     assert!(matches!(
-        io.write_buffer(4096)
-            .unwrap()
-            .submit_write_buffer(1, 1, LiveWriteSync::None, deadline),
+        buffer.submit_write_buffer(&mut io, 1, 1, LiveWriteSync::None, deadline),
         Err(LiveIoError::Invalid(_))
     ));
     assert_eq!(io.credit(), initial);
-    assert_eq!(io.pool.len(), 1);
+    assert_eq!(io.write_pool.free_buffers(), 1);
     assert!(io.operations.is_empty());
     assert!(io.requests.is_empty());
+}
+
+#[test]
+fn write_pool_configuration_is_fixed_at_open() {
+    let (_dir, mut io) = fixture_limits(8192, 2, 2 * (4096 + 4095));
+    assert!(matches!(
+        io.configure_write_pool(3, 4096),
+        Err(LiveIoError::Invalid(_))
+    ));
+    assert!(matches!(
+        io.configure_write_pool(1, 4095),
+        Err(LiveIoError::Invalid(_))
+    ));
+    io.configure_write_pool(1, 4096).unwrap();
+    assert!(matches!(
+        io.configure_write_pool(2, 4096),
+        Err(LiveIoError::Invalid(_))
+    ));
+    assert!(io.shutdown().unwrap().is_empty());
+}
+
+#[test]
+fn write_pool_capacity_is_bounded_and_reports_full_without_blocking() {
+    let (_dir, mut io) = fixture_limits(8192, 4, 4 * (4096 + 4095));
+    io.configure_write_pool(2, 4096).unwrap();
+    let first = io.write_buffer(4096).unwrap();
+    let second = io.write_buffer(4096).unwrap();
+    // The configured capacity bounds the loans, not the ring budget: a third
+    // request reports Full at once and creates no buffer.
+    assert!(matches!(io.write_buffer(4096), Err(LiveIoError::Full)));
+    assert_eq!(io.write_pool.created_buffers(), 2);
+    assert_eq!(io.write_pool.free_buffers(), 0);
+    drop(first);
+    assert_eq!(io.write_pool.free_buffers(), 1);
+    let third = io.write_buffer(4096).unwrap();
+    assert_eq!(io.write_pool.created_buffers(), 2);
+    drop((second, third));
+    assert_eq!(io.write_pool.free_buffers(), 2);
+    assert!(io.shutdown().unwrap().is_empty());
+}
+
+#[test]
+fn owned_write_buffer_returns_to_the_pool_only_after_its_cqe() {
+    let (_dir, mut io) = fixture_limits(8192, 2, 2 * (4096 + 4095));
+    io.configure_write_pool(1, 4096).unwrap();
+    let mut buffer = io.write_buffer(4096).unwrap();
+    let pointer = buffer.as_ptr();
+    buffer.fill(0x3c);
+    assert_eq!(
+        io.write_pool.free_buffers(),
+        0,
+        "a filling buffer is not free"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert_eq!(
+        buffer
+            .submit_write_buffer(&mut io, 1, 0, LiveWriteSync::Data, deadline)
+            .unwrap(),
+        LiveSubmitOutcome::Submitted
+    );
+    // Submitted: the device may DMA from the allocation, so the pool reports
+    // exhaustion instead of handing the same bytes out again.
+    assert_eq!(io.write_pool.free_buffers(), 0);
+    assert!(matches!(io.write_buffer(4096), Err(LiveIoError::Full)));
+    // The CQE harvest is the only transition back to the free list.
+    assert!(matches!(
+        completion(&mut io).result,
+        Ok(LiveIoResult::Written)
+    ));
+    assert_eq!(io.write_pool.free_buffers(), 1);
+    let reused = io.write_buffer(4096).unwrap();
+    assert_eq!(reused.as_ptr(), pointer, "the completed buffer is reused");
+    drop(reused);
+    assert!(io.shutdown().unwrap().is_empty());
+}
+
+#[test]
+fn write_buffer_filled_on_another_thread_writes_the_same_bytes() {
+    let (dir, mut io) = fixture_limits(8192, 2, 2 * (4096 + 4095));
+    io.configure_write_pool(1, 4096).unwrap();
+    let expected: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+    let pattern = expected.clone();
+    let (to_filler, filler) = std::sync::mpsc::sync_channel::<LiveWriteBuffer>(1);
+    let (to_queue, filled) = std::sync::mpsc::sync_channel::<LiveWriteBuffer>(1);
+    let buffer = io.write_buffer(4096).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut buffer = filler.recv().unwrap();
+            buffer.copy_from_slice(&pattern);
+            to_queue.send(buffer).unwrap();
+        });
+        to_filler.send(buffer).unwrap();
+        let buffer = filled.recv().unwrap();
+        assert_eq!(
+            buffer
+                .submit_write_buffer(&mut io, 1, 0, LiveWriteSync::Data, deadline)
+                .unwrap(),
+            LiveSubmitOutcome::Submitted
+        );
+    });
+    assert!(matches!(
+        completion(&mut io).result,
+        Ok(LiveIoResult::Written)
+    ));
+    let mut actual = vec![0; 4096];
+    std::os::unix::fs::FileExt::read_exact_at(
+        &std::fs::File::open(dir.path().join("wal")).unwrap(),
+        &mut actual,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        actual, expected,
+        "the bytes filled on the filler thread were written"
+    );
+}
+
+#[test]
+fn failed_write_buffer_submission_returns_the_buffer_exactly_once() {
+    let (_dir, mut io) = fixture_limits(8192, 2, 2 * (4096 + 4095));
+    io.configure_write_pool(2, 4096).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // A refused geometry never names the buffer in an SQE.
+    let buffer = io.write_buffer(4096).unwrap();
+    assert!(matches!(
+        buffer.submit_write_buffer(&mut io, 1, 1, LiveWriteSync::None, deadline),
+        Err(LiveIoError::Invalid(_))
+    ));
+    assert_eq!(io.write_pool.free_buffers(), 1);
+    assert_eq!(io.write_pool.created_buffers(), 1);
+    // A duplicate request id is refused after admission: the second buffer
+    // returns, the first stays in flight.
+    let first = io.write_buffer(4096).unwrap();
+    assert_eq!(
+        first
+            .submit_write_buffer(&mut io, 2, 0, LiveWriteSync::None, deadline)
+            .unwrap(),
+        LiveSubmitOutcome::Submitted
+    );
+    let second = io.write_buffer(4096).unwrap();
+    assert!(matches!(
+        second.submit_write_buffer(&mut io, 2, 4096, LiveWriteSync::None, deadline),
+        Err(LiveIoError::Invalid(_))
+    ));
+    assert_eq!(
+        io.write_pool.free_buffers(),
+        1,
+        "only the refused buffer returned"
+    );
+    assert!(matches!(
+        completion(&mut io).result,
+        Ok(LiveIoResult::Written)
+    ));
+    assert_eq!(io.write_pool.free_buffers(), 2);
+    assert!(io.shutdown().unwrap().is_empty());
+}
+
+#[test]
+fn write_buffer_cannot_be_submitted_to_another_queue() {
+    let (_dir_a, mut a) = fixture_limits(8192, 2, 2 * (4096 + 4095));
+    let (_dir_b, mut b) = fixture_limits(8192, 2, 2 * (4096 + 4095));
+    let (_dir_c, mut c) = fixture_limits(16384, 2, 2 * (8192 + 4095));
+    a.configure_write_pool(1, 4096).unwrap();
+    // B uses the same frame size, so its pool would silently accept A's
+    // allocation; C uses a larger one, so it would discard it.
+    b.configure_write_pool(1, 4096).unwrap();
+    c.configure_write_pool(1, 8192).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for other in [&mut b, &mut c] {
+        let buffer = a.write_buffer(4096).unwrap();
+        assert!(matches!(
+            buffer.submit_write_buffer(&mut *other, 1, 0, LiveWriteSync::None, deadline),
+            Err(LiveIoError::Invalid(_))
+        ));
+        assert_eq!(a.write_pool.free_buffers(), 1, "queue A regained its slot");
+        assert_eq!(a.write_pool.created_buffers(), 1);
+        assert_eq!(other.write_pool.created_buffers(), 0);
+        assert_eq!(other.write_pool.free_buffers(), 0);
+        assert!(other.operations.is_empty());
+    }
+    // The refused allocation is still the one queue A hands out and writes.
+    let buffer = a.write_buffer(4096).unwrap();
+    assert_eq!(
+        buffer
+            .submit_write_buffer(&mut a, 2, 0, LiveWriteSync::None, deadline)
+            .unwrap(),
+        LiveSubmitOutcome::Submitted
+    );
+    assert!(matches!(
+        completion(&mut a).result,
+        Ok(LiveIoResult::Written)
+    ));
+    assert_eq!(a.write_pool.free_buffers(), 1);
+    assert!(a.shutdown().unwrap().is_empty());
+    assert!(b.shutdown().unwrap().is_empty());
+    assert!(c.shutdown().unwrap().is_empty());
+}
+
+#[test]
+fn shutdown_with_in_flight_write_buffers_waits_for_every_completion() {
+    let (_dir, mut io) = fixture_limits(8192, 2, 2 * (4096 + 4095));
+    io.configure_write_pool(2, 4096).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for id in 1..=2u64 {
+        let mut buffer = io.write_buffer(4096).unwrap();
+        buffer.fill(id as u8);
+        assert_eq!(
+            buffer
+                .submit_write_buffer(&mut io, id, (id - 1) * 4096, LiveWriteSync::Data, deadline)
+                .unwrap(),
+            LiveSubmitOutcome::Submitted
+        );
+    }
+    assert_eq!(io.write_pool.free_buffers(), 0);
+    let mut completed = io.shutdown().unwrap();
+    completed.sort_by_key(|completion| completion.id);
+    assert_eq!(completed.len(), 2, "shutdown drained both frames");
+    assert!(
+        completed
+            .iter()
+            .all(|completion| matches!(completion.result, Ok(LiveIoResult::Written)))
+    );
+    assert_eq!(
+        io.write_pool.free_buffers(),
+        2,
+        "every DMA buffer returned after the drain"
+    );
+    assert_eq!(io.operations.len(), 0);
 }
 fn fixture_limits(bytes: u64, slots: usize, budget: usize) -> (tempdir::TempDir, LiveIo) {
     let dir = tempdir::TempDir::new("live-namespace").unwrap();
@@ -257,9 +693,21 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
         );
         slots.push(io.attach(namespace).unwrap());
     }
+    // The ring's file table covers the base namespace and every attachment,
+    // in index order. On this host registration succeeds; a kernel that
+    // refuses it leaves the count zero and the reads below still pass on plain
+    // descriptors, so the assertion is on the index mapping, not on the probe.
+    if io.stats().file_ring_registered {
+        assert_eq!(
+            io.registered_files,
+            1 + slots.len(),
+            "every attached descriptor is in the file table"
+        );
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     for (index, value) in [11u8, 22].into_iter().enumerate() {
-        io.submit_reads_at(index as u64, slots[index], &[(17, 13)], deadline, None)
+        let plan = io.plan_read_request_at(slots[index], &[(17, 13)]).unwrap();
+        io.submit_planned_reads_at(index as u64, slots[index], plan, deadline, None)
             .unwrap();
         let LiveIoResult::Reads(records) = completion(&mut io).result.unwrap() else {
             panic!("expected reads")
@@ -304,7 +752,8 @@ fn scalar_plans_and_member_metadata_stay_inline() {
     assert!(!plan.spilled());
     assert_eq!(plan.len(), 1);
     assert!(!plan[0].members.spilled());
-    assert_eq!(io.read_request_charge(&[(20, 8)]).unwrap(), (1, 8191));
+    let plan = io.plan_read_request(&[(20, 8)]).unwrap();
+    assert_eq!((plan.slots(), plan.bytes()), (1, 8191));
     let deadline = Instant::now() + Duration::from_secs(10);
     io.submit_write(1, 0, &[7; 4096], LiveWriteSync::Data, deadline)
         .unwrap();
@@ -614,15 +1063,7 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
         .plan_reads(io.namespace.bytes, &[(20, 4), (40, 4)])
         .unwrap();
     assert_eq!(
-        io.submit(
-            io.namespace.file.as_raw_fd(),
-            1,
-            reads,
-            None,
-            deadline,
-            None
-        )
-        .unwrap(),
+        io.submit(0, 1, reads, None, deadline, None).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert_eq!(io.stats().submissions, 0);
@@ -643,6 +1084,119 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
     assert_eq!(completion(&mut io).id, 2);
 }
 
+/// The inline read leaves its SQE queued and its waiting enter posts the SQE
+/// and waits for the CQE in one `io_uring_enter`. A separate submit enter first
+/// would be two enters for one read.
+#[test]
+fn deferred_read_wait_carries_its_submission_in_one_enter() {
+    let (_dir, mut io) = fixture();
+    let expected = write_pattern(&mut io, 0, 21);
+    let before = io.stats();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let plan = io.plan_read_request(&[(20, 16)]).unwrap();
+    assert_eq!(
+        io.submit_planned_reads_traced_deferred(1, plan, deadline, None)
+            .unwrap(),
+        LiveSubmitOutcome::Submitted
+    );
+    assert_eq!(
+        (io.stats().enters, io.stats().submissions),
+        (before.enters, before.submissions),
+        "a deferred submission leaves the SQE queued without an enter"
+    );
+    assert!(io.wait(Duration::from_secs(10)).unwrap());
+    assert_eq!(
+        io.stats().enters - before.enters,
+        1,
+        "one enter posts the SQE and waits for its CQE"
+    );
+    assert_eq!(io.stats().submissions - before.submissions, 1);
+    assert_eq!(io.stats().submit_calls - before.submit_calls, 1);
+    let mut completions = io.progress().unwrap();
+    assert_eq!(completions.len(), 1, "the read retires exactly once");
+    let LiveIoResult::Reads(records) = completions.remove(0).result.unwrap() else {
+        panic!("expected a read completion")
+    };
+    assert_eq!(&records[0][..], &expected[20..36]);
+    assert_eq!(
+        io.stats().enters - before.enters,
+        1,
+        "harvesting a posted CQE enters nothing"
+    );
+    assert!(io.shutdown().unwrap().is_empty());
+}
+
+/// A zero-timeout wait that carries a submission reports a timeout as
+/// `Ok(false)`, never as a submission error: the SQE was consumed and the
+/// request stays open.
+#[test]
+fn deferred_read_wait_timeout_is_not_a_submission_error() {
+    let (_dir, mut io) = fixture();
+    let _ = write_pattern(&mut io, 0, 22);
+    let before = io.stats();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let plan = io.plan_read_request(&[(0, 8)]).unwrap();
+    io.submit_planned_reads_traced_deferred(1, plan, deadline, None)
+        .unwrap();
+    assert!(io.wait(Duration::ZERO).is_ok());
+    assert_eq!(io.stats().enters - before.enters, 1);
+    assert_eq!(io.stats().submissions - before.submissions, 1);
+    assert_eq!(io.stats().errors, before.errors);
+    assert_eq!(io.stats().timeouts, before.timeouts);
+    let drained = io.shutdown().unwrap();
+    assert_eq!(
+        drained
+            .iter()
+            .filter(|completion| completion.result.is_err())
+            .count(),
+        0,
+        "a wait timeout is not a verdict on the read"
+    );
+}
+
+/// An enter that the kernel refuses while it carries a submission is a
+/// submission error. The queued SQE stays queued and the request keeps that
+/// error, rather than the failure passing as a wait timeout.
+#[test]
+fn refused_merged_enter_is_a_submission_error() {
+    let (_dir, mut io) = fixture();
+    let _ = write_pattern(&mut io, 0, 23);
+    let before = io.stats();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let plan = io.plan_read_request(&[(0, 8)]).unwrap();
+    io.submit_planned_reads_traced_deferred(7, plan, deadline, None)
+        .unwrap();
+    io.override_enter_result(libc::EIO);
+    let error = io
+        .wait(Duration::from_secs(10))
+        .expect_err("a refused submit must not pass as a wait timeout");
+    assert!(
+        matches!(&error, LiveIoError::Io(error) if error.raw_os_error() == Some(libc::EIO)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(io.stats().errors, before.errors + 1);
+    assert_eq!(
+        io.stats().timeouts,
+        before.timeouts,
+        "a refused submit is not a deadline expiry"
+    );
+    assert_eq!(io.stats().enters - before.enters, 1);
+    assert_eq!(
+        io.stats().submissions,
+        before.submissions,
+        "the refused enter consumed no SQE"
+    );
+    // The next progress call still submits the queued SQE, and the request
+    // reports the submission error it was marked with.
+    let drained = io.shutdown().unwrap();
+    assert_eq!(drained.len(), 1, "the queued read still retires");
+    assert!(
+        matches!(&drained[0].result, Err(LiveIoError::Io(_))),
+        "the request keeps its submission error: {:?}",
+        drained[0].result
+    );
+}
+
 #[test]
 fn merged_reads_preserve_order_duplicates_touching_and_gaps() {
     let (_dir, mut io) = fixture_limits(16384, 4, 4 * (4096 + 4095));
@@ -651,7 +1205,8 @@ fn merged_reads_preserve_order_duplicates_touching_and_gaps() {
     let fourth = write_pattern(&mut io, 12288, 3);
     // Out of order, duplicate, overlapping, touching and separated by a gap.
     let ranges = [(4098, 6), (20, 8), (4090, 12), (20, 8), (12290, 4)];
-    let (sqes, bytes) = io.read_request_charge(&ranges).unwrap();
+    let plan = io.plan_read_request(&ranges).unwrap();
+    let (sqes, bytes) = (plan.slots(), plan.bytes());
     assert_eq!((sqes, bytes), (2, 8192 + 4095 + 4096 + 4095));
     let upper: usize = ranges
         .iter()
@@ -707,7 +1262,10 @@ fn thirty_three_same_block_members_split_at_thirty_two() {
     let data = write_pattern(&mut io, 0, 4);
     let ranges: Vec<_> = (0..33).map(|index| (index * 7, 3)).collect();
     assert_eq!(
-        io.read_request_charge(&ranges).unwrap(),
+        {
+            let plan = io.plan_read_request(&ranges).unwrap();
+            (plan.slots(), plan.bytes())
+        },
         (2, 2 * (4096 + 4095))
     );
     io.submit_reads(1, &ranges, Instant::now() + Duration::from_secs(10))
@@ -908,6 +1466,9 @@ fn failed_and_expired_data_sync_writes_remain_unknown() {
     // A read-only file descriptor forces a real failing write CQE.
     Arc::get_mut(&mut failed.namespace).unwrap().file =
         std::fs::File::open(dir.path().join("wal")).unwrap();
+    // A registered table names the descriptor it was built from, so refresh it
+    // after the swap; production never swaps a namespace descriptor.
+    failed.register_files();
     failed
         .submit_write(2, 0, &[9; 4096], LiveWriteSync::Data, deadline)
         .unwrap();
@@ -1035,4 +1596,235 @@ fn a_retained_read_is_never_overwritten_and_its_block_returns_after_the_drop() {
     assert_eq!(&c[..], &first[..64]);
     drop(c);
     assert!(io.shutdown().unwrap().is_empty());
+}
+
+/// A plan carries exactly the credit and the blocks that submission uses.
+///
+/// The lane path plans before it checks ring credit and then submits that same
+/// plan, so the ranges are validated, sorted and merged once per request.
+#[test]
+fn a_planned_read_carries_the_credit_and_submits_its_blocks() {
+    let (_dir, mut io) = fixture_limits(16384, 4, 4 * (4096 + 4095));
+    let first = write_pattern(&mut io, 0, 1);
+    let second = write_pattern(&mut io, 4096, 2);
+    // The two blocks touch, so they merge into one SQE with two members.
+    let ranges = [(20, 8), (4100, 8)];
+    let plan = io.plan_read_request(&ranges).unwrap();
+    assert_eq!(plan.slots(), 1, "touching blocks share one SQE");
+    assert_eq!(
+        plan.bytes(),
+        2 * 4096 + 4095,
+        "the merged block charges its span plus alignment slack"
+    );
+    let (slots, bytes) = (plan.slots(), plan.bytes());
+    io.submit_planned_reads_traced(1, plan, Instant::now() + Duration::from_secs(10), None)
+        .unwrap();
+    assert_eq!(
+        io.outstanding(),
+        slots,
+        "the plan submits exactly its blocks"
+    );
+    assert_eq!(io.used_bytes, bytes, "the plan charges exactly its blocks");
+    let LiveIoResult::Reads(records) = completion(&mut io).result.unwrap() else {
+        panic!("expected reads")
+    };
+    assert_eq!(records.len(), 2, "one member per range, in request order");
+    assert_eq!(&records[0][..], &first[20..28]);
+    assert_eq!(&records[1][..], &second[4..12]);
+}
+
+/// S3: each write CQE keeps its own errno.
+///
+/// A pass can reap several write CQEs, and the queue-level `last_write_errno`
+/// then names the latest write only. Here a failed frame and a successful
+/// frame are held, a later successful write clears the queue-level record,
+/// and both held completions are delivered together: the failed frame must
+/// still carry its own `EIO`.
+#[test]
+fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
+    fn wait_until(io: &mut LiveIo, mut ready: impl FnMut(&LiveIo) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(io) {
+            assert!(
+                Instant::now() < deadline,
+                "the local-file queue did not reach the expected state"
+            );
+            io.wait(Duration::from_millis(10)).unwrap();
+            let _ = io.progress().unwrap();
+        }
+    }
+
+    let (_dir, mut io) = fixture_limits(16384, 4, 4 * (4096 + 4095));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.hold_completions(&[1, 2]);
+    io.override_completion_result(1, -libc::EIO);
+    io.submit_write(1, 0, &[7; 4096], LiveWriteSync::None, deadline)
+        .unwrap();
+    io.submit_write(2, 4096, &[9; 4096], LiveWriteSync::None, deadline)
+        .unwrap();
+    wait_until(&mut io, |io| io.held_completions.len() == 2);
+    // A later successful CQE clears the queue-level errno. The two held
+    // completions still name their own outcomes.
+    io.submit_write(3, 8192, &[5; 4096], LiveWriteSync::None, deadline)
+        .unwrap();
+    wait_until(&mut io, |io| {
+        io.stats().completed_write_ops == 2 && io.held_completions.len() == 2
+    });
+    assert_eq!(
+        io.last_write_errno(),
+        None,
+        "the later success must clear the queue-level errno before the held batch is delivered"
+    );
+    io.release_held();
+    let completions = io.progress().unwrap();
+    assert_eq!(
+        completions.len(),
+        2,
+        "both held write CQEs must be delivered in one pass"
+    );
+    let failed = completions
+        .iter()
+        .find(|completion| completion.id == 1)
+        .expect("the failed frame is delivered");
+    assert!(
+        matches!(failed.result, Err(LiveIoError::UnknownWrite)),
+        "a failed write CQE is an unknown write: {:?}",
+        failed.result
+    );
+    assert_eq!(
+        failed.errno,
+        Some(libc::EIO),
+        "the failed frame lost its own errno to the later success"
+    );
+    let succeeded = completions
+        .iter()
+        .find(|completion| completion.id == 2)
+        .expect("the successful frame is delivered");
+    assert!(
+        matches!(succeeded.result, Ok(LiveIoResult::Written)),
+        "the second frame succeeded: {:?}",
+        succeeded.result
+    );
+    assert_eq!(succeeded.errno, None, "a successful frame names no errno");
+}
+
+/// nvmet buffered namespaces can fail a partially cached read with `EIO`
+/// (see `READ_RETRY_PAGE`): the operation re-reads its range one page per
+/// command and returns the stored bytes.
+#[test]
+fn read_eio_is_resubmitted_and_returns_the_data() {
+    let (_dir, mut io) = fixture();
+    let expected = write_pattern(&mut io, 0, 23);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.override_completion_result(7, -libc::EIO);
+    assert_eq!(
+        io.submit_reads(7, &[(0, 4096)], deadline).unwrap(),
+        LiveSubmitOutcome::Submitted
+    );
+    let done = completion(&mut io);
+    let Ok(LiveIoResult::Reads(records)) = done.result else {
+        panic!("a retried read must succeed: {:?}", done.result);
+    };
+    assert_eq!(records[0].as_ref(), &expected[..], "retried read bytes");
+    let stats = io.stats();
+    assert_eq!(
+        (
+            stats.read_eio_retries,
+            stats.read_eio_exhausted,
+            stats.errors
+        ),
+        (1, 0, 0),
+        "one retry, nothing exhausted, no terminal error"
+    );
+    assert_eq!(io.credit(), io.capacity(), "credit returns after the retry");
+}
+
+/// A read that keeps failing gives up after the bound with the existing error.
+#[test]
+fn persistent_read_eio_fails_after_the_bound() {
+    let (_dir, mut io) = fixture();
+    write_pattern(&mut io, 0, 29);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let allocated = io.allocated_bytes;
+    io.override_read_eio_exhausted(8);
+    io.submit_reads(8, &[(0, 4096)], deadline).unwrap();
+    let done = completion(&mut io);
+    let Err(LiveIoError::Io(error)) = done.result else {
+        panic!("an exhausted read must fail with EIO: {:?}", done.result);
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EIO), "error class");
+    let stats = io.stats();
+    assert_eq!(
+        (stats.read_eio_retries, stats.read_eio_exhausted),
+        (1, 1),
+        "one re-read started, and its failed page ended it"
+    );
+    assert_eq!(io.credit(), io.capacity(), "credit returns after failure");
+    assert_eq!(
+        io.allocated_bytes, allocated,
+        "the read block returned to the pool"
+    );
+}
+
+/// Writes are never resubmitted: a write's outcome is unknown after a failed CQE.
+#[test]
+fn write_eio_is_not_resubmitted() {
+    let (_dir, mut io) = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.override_completion_result(9, -libc::EIO);
+    io.submit_write(9, 0, &[3; 4096], LiveWriteSync::None, deadline)
+        .unwrap();
+    assert!(matches!(
+        completion(&mut io).result,
+        Err(LiveIoError::UnknownWrite)
+    ));
+    assert_eq!(
+        (io.stats().read_eio_retries, io.stats().failed_write_ops),
+        (0, 1),
+        "the write failed once and was not retried"
+    );
+}
+
+/// A re-read spanning several pages issues one command per page, in order,
+/// into the same buffer, and returns the whole range.
+#[test]
+fn a_multi_page_read_eio_is_re_read_page_by_page() {
+    let (_dir, mut io) = fixture();
+    let mut expected = write_pattern(&mut io, 0, 37);
+    expected.extend(write_pattern(&mut io, 4096, 41));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    io.override_completion_result(12, -libc::EIO);
+    io.submit_reads(12, &[(0, 8192)], deadline).unwrap();
+    let done = completion(&mut io);
+    let Ok(LiveIoResult::Reads(records)) = done.result else {
+        panic!("a paged re-read must succeed: {:?}", done.result);
+    };
+    assert_eq!(records[0].as_ref(), &expected[..], "both pages in order");
+    let stats = io.stats();
+    assert_eq!(
+        (
+            stats.read_eio_retries,
+            stats.read_eio_exhausted,
+            stats.errors
+        ),
+        (1, 0, 0),
+        "one re-read, no failed page, no terminal error"
+    );
+}
+
+/// The one-page commands of a re-read never cross a page boundary.
+#[test]
+fn re_read_pages_stop_at_page_boundaries() {
+    let retry = ReadRetry {
+        target: FileTarget {
+            file: 0,
+            fixed_file: false,
+        },
+        offset: 4096 + 512,
+        len: 9000,
+        paged: Some(0),
+    };
+    assert_eq!(retry.next_page(0), (0, 3584), "first page ends at 8192");
+    assert_eq!(retry.next_page(3584), (3584, 4096), "a whole middle page");
+    assert_eq!(retry.next_page(7680), (7680, 1320), "the tail of the range");
 }

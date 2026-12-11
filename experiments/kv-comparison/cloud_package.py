@@ -45,6 +45,13 @@ VALKEY_COMMIT = "fe8d406c0b5a64ec897f6455e4de684629883764"
 VALKEY_ARTIFACTS = ("src/valkey-server", "src/valkey-cli", "src/valkey-benchmark",
                     "deps/libvalkey/lib/libvalkey.a", "deps/libvalkey/lib/libvalkey_rdma.a")
 TARGET = "x86_64-unknown-linux-gnu"
+# Measured campaign codegen. Both arms build with this profile and CPU, and every
+# package manifest names them, so a campaign row states its codegen.
+BUILD_PROFILE = "bench-release"
+BUILD_LTO = "fat"
+TARGET_CPU = "x86-64-v3"
+CODEGEN = {"cargo_profile": BUILD_PROFILE, "lto": BUILD_LTO, "target_cpu": TARGET_CPU,
+           "panic": "abort"}
 MAX_GLIBC = (2, 39)  # Ubuntu 24.04, not the build host's version.
 MAX_GLIBCXX = (3, 4, 33)  # Ubuntu 24.04 libstdc++6 (GCC 14).
 MAX_SOURCE = 256 * 1024 * 1024
@@ -476,14 +483,37 @@ def admit_admission_options(receipt, build_command, binary):
     return expected
 
 
+def paper_benchmark_command(build_command):
+    """Keep the sealed generic target/CPU flags; the paper stress client builds
+    with its default features: no engine, fabric or rocks features."""
+    return build_command[:build_command.index("-p")] + [
+        "-p", "paper-benchmark", "--bin", "paper-benchmark"]
+
+
+def admit_paper_client(receipt, build_command, binary):
+    if receipt is None:
+        if binary.exists():
+            raise ValueError("unbound paper-benchmark executable")
+        return None
+    expected = elf_identity(binary)
+    if (not isinstance(receipt, dict) or set(receipt) != {"build_command", "binary"}
+            or receipt["build_command"] != paper_benchmark_command(build_command)
+            or receipt["binary"] != expected or not binary.stat().st_mode & 0o111
+            or any(name.startswith(("libfabric", "libfdb")) for name in expected["needed"])):
+        raise ValueError("paper-benchmark build command, ELF or dependency binding differs")
+    return expected
+
+
 def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_source=None, target_dir=None,
-          *, focused=False, focused_valkey=False, admission_options=False):
+          *, focused=False, focused_valkey=False, admission_options=False, paper_client=False):
     if platform.machine() != "x86_64" or version_tuple(command(["getconf", "GNU_LIBC_VERSION"]).split()[-1]) > MAX_GLIBC:
         raise ValueError("build host must be x86_64 and glibc<=2.39; use Dockerfile.cloud-build")
     if not 1 <= timeout <= 7200:
         raise ValueError("build timeout must be 1..7200 seconds")
     if type(admission_options) is not bool:
         raise ValueError("admission_options must be a boolean")
+    if type(paper_client) is not bool:
+        raise ValueError("paper_client must be a boolean")
     if (type(focused) is not bool or type(focused_valkey) is not bool
             or focused and focused_valkey
             or focused and (valkey_source is not None or fdb_prefix is not None)
@@ -530,10 +560,12 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
         raise ValueError("pkg-config selected a different libfabric prefix")
     fabric_library = (libdir / "libfabric.so.1").resolve(strict=True)
     fabric = {"version": fabric_version, "path": str(fabric_library), **elf_identity(fabric_library)}
-    # Fixed generic CPU, frozen lockfile/cache, explicit target; never inherit target-cpu=native.
-    flags = ["-C", "target-cpu=x86-64", f"--remap-path-prefix={source}=/tidehunter-src"]
+    # Fixed x86-64-v3 CPU (AVX2/BMI2; Z4M Emerald Rapids supports it), frozen
+    # lockfile/cache, explicit target; never inherit target-cpu=native.
+    flags = ["-C", f"target-cpu={TARGET_CPU}", f"--remap-path-prefix={source}=/tidehunter-src"]
     argv = ["cargo", "--config", "build.rustflags=" + json.dumps(flags),
-            "--config", f"target.{TARGET}.rustflags=" + json.dumps(flags), "build", "--release", "--frozen",
+            "--config", f"target.{TARGET}.rustflags=" + json.dumps(flags), "build",
+            "--profile", BUILD_PROFILE, "--frozen",
             "--target", TARGET, "-p", "kv-research", "--bin", "kv-research",
             "--no-default-features", "--features", ",".join(features)]
     rustc = command(["rustc", "-vV"], cwd=source, env=environment)
@@ -542,6 +574,7 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
     if identity(Path(__file__).resolve())["sha256"] != metadata["sha256"]["experiments/kv-comparison/cloud_package.py"]:
         raise ValueError("executing packager differs from frozen source")
     admission = None
+    paper = None
     deadline = time.monotonic() + timeout
     with (output / "build.log").open("xb") as log:
         subprocess.run(argv, cwd=source, env=environment, stdout=log, stderr=subprocess.STDOUT,
@@ -551,17 +584,28 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
             subprocess.run(admission_argv, cwd=source, env=environment,
                            stdout=log, stderr=subprocess.STDOUT,
                            timeout=max(1, deadline - time.monotonic()), check=True)
-            shutil.copyfile(target / TARGET / "release/examples/admission_options", output / "admission-options")
+            shutil.copyfile(target / TARGET / BUILD_PROFILE / "examples/admission_options", output / "admission-options")
             (output / "admission-options").chmod(0o755)
             admission = {"build_command": admission_argv, "binary": elf_identity(output / "admission-options")}
             admit_admission_options(admission, argv, output / "admission-options")
+        if paper_client:
+            paper_argv = paper_benchmark_command(argv)
+            subprocess.run(paper_argv, cwd=source, env=environment,
+                           stdout=log, stderr=subprocess.STDOUT,
+                           timeout=max(1, deadline - time.monotonic()), check=True)
+            shutil.copyfile(target / TARGET / BUILD_PROFILE / "paper-benchmark",
+                            output / "paper-benchmark")
+            (output / "paper-benchmark").chmod(0o755)
+            paper = {"build_command": paper_argv,
+                     "binary": elf_identity(output / "paper-benchmark")}
+            admit_paper_client(paper, argv, output / "paper-benchmark")
     admit_source(snapshot_dir, source)
     if ((not focused and fdb_identity(fdb_prefix) != fdb)
             or elf_identity(fabric_library) != {k: v for k, v in fabric.items() if k not in {"version", "path"}}):
         raise ValueError("native build dependency changed during compilation")
     if valkey and valkey_source_identity(valkey_source) != valkey:
         raise ValueError("Valkey build dependency changed during compilation")
-    shutil.copyfile(target / TARGET / "release/kv-research", output / "kv-research")
+    shutil.copyfile(target / TARGET / BUILD_PROFILE / "kv-research", output / "kv-research")
     (output / "kv-research").chmod(0o755)
     binary = elf_identity(output / "kv-research")
     linkage = linked_libraries(output / "kv-research", environment)
@@ -574,7 +618,9 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
     elif str((fdb_prefix / "lib/libfdb_c.so").resolve()) not in resolved or str(fabric_library) not in resolved:
         raise ValueError("executable did not link the admitted FDB and libfabric libraries")
     receipt = {"schema_version": 1, "source_sha256": metadata["snapshot_sha256"], "source_tree_sha256": metadata["tree_sha256"],
-               "features": features, "valkey_rdma": valkey, "target": TARGET, "cpu": "x86-64", "build_command": argv, "rustc": rustc,
+               "features": features, "valkey_rdma": valkey, "target": TARGET,
+               "cpu": TARGET_CPU, "codegen": dict(CODEGEN),
+               "build_command": argv, "rustc": rustc,
                "cargo_target_directory": str(target),
                "cargo": command(["cargo", "--version"], cwd=source, env=environment), "glibc": command(["getconf", "GNU_LIBC_VERSION"]),
                "binary": binary, "fdb": fdb, "fabric_build": fabric, "linkage": linkage,
@@ -586,6 +632,8 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
         receipt["build_profile"] = profile
     if admission is not None:
         receipt["admission_options"] = admission
+    if paper is not None:
+        receipt["paper_client"] = paper
     dump(output / "build.json", receipt)
     return receipt
 
@@ -605,7 +653,8 @@ def admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source=None, *, focu
     if (receipt.get("schema_version") != 1 or receipt.get("source_sha256") != source["snapshot_sha256"]
             or receipt.get("source_tree_sha256") != source["tree_sha256"] or receipt.get("features") != features
             or receipt.get("valkey_rdma") != valkey
-            or receipt.get("target") != TARGET or receipt.get("cpu") != "x86-64" or receipt.get("runtime_efa") != EFA
+            or receipt.get("target") != TARGET or receipt.get("cpu") != TARGET_CPU
+            or receipt.get("codegen") != CODEGEN or receipt.get("runtime_efa") != EFA
             or receipt.get("binary") != elf_identity(build_dir / "kv-research")
             or receipt.get("fdb") != (None if focused else fdb_identity(fdb_prefix))
             or receipt.get("build_log") != identity(build_dir / "build.log")):
@@ -619,6 +668,8 @@ def admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source=None, *, focu
     elif "build_profile" in receipt:
         raise ValueError("unexpected focused build profile")
     admit_admission_options(receipt.get("admission_options"), receipt.get("build_command", []), build_dir / "admission-options")
+    admit_paper_client(receipt.get("paper_client"), receipt.get("build_command", []),
+                       build_dir / "paper-benchmark")
     admit_source(snapshot_dir, build_dir / "source")
     return source, receipt
 
@@ -760,6 +811,9 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
     if receipt.get("admission_options") is not None:
         shutil.copyfile(build_dir / "admission-options", output / "runtime/bin/admission-options")
         (output / "runtime/bin/admission-options").chmod(0o755)
+    if receipt.get("paper_client") is not None:
+        shutil.copyfile(build_dir / "paper-benchmark", output / "runtime/bin/paper-benchmark")
+        (output / "runtime/bin/paper-benchmark").chmod(0o755)
     if not focused:
         shutil.copyfile(fdb_prefix / "lib/libfdb_c.so", output / "runtime/lib/libfdb_c.so")
         dump(output / "runtime/fdb-client.json", receipt["fdb"])
@@ -801,7 +855,8 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
                 "binary_sha256": receipt["binary"]["identity"]["sha256"],
                 "binary_blake2b512": receipt["binary"]["identity"]["blake2b512"], "features": receipt["features"],
                 "paths": {"repository_root": "source", "binary": "runtime/bin/kv-research", "fdb_library_dir": "runtime/lib"},
-                "runtime_efa": EFA, "files": {name: identity(path) for name, path in sorted(files.items())}}
+                "runtime_efa": EFA, "codegen": dict(receipt["codegen"]),
+                "files": {name: identity(path) for name, path in sorted(files.items())}}
     if focused:
         manifest["build_profile"] = profile
     if case_binaries is not None:
@@ -830,6 +885,8 @@ def verify_directory(directory, runtime=False, provider="aws"):
     focused = profile in {"focused", "focused_valkey"}
     if "build_profile" in manifest and not focused:
         raise ValueError("unknown runtime build profile")
+    if manifest.get("codegen") != CODEGEN:
+        raise ValueError("runtime codegen differs from the admitted profile")
     if focused and runtime and provider != "gcp":
         raise ValueError("focused runtime is only admitted for GCP")
     if (manifest.get("schema_version") != 1
@@ -879,7 +936,8 @@ def verify_directory(directory, runtime=False, provider="aws"):
     if (manifest["source_sha256"] != source["snapshot_sha256"] or manifest["source_tree_sha256"] != source["tree_sha256"]
             or build_receipt["source_sha256"] != manifest["source_sha256"] or build_receipt["features"] != manifest["features"]
             or build_receipt["source_tree_sha256"] != manifest["source_tree_sha256"]
-            or build_receipt.get("target") != TARGET or build_receipt.get("cpu") != "x86-64"
+            or build_receipt.get("target") != TARGET or build_receipt.get("cpu") != TARGET_CPU
+            or build_receipt.get("codegen") != CODEGEN
             or build_receipt.get("runtime_efa") != EFA or build_receipt.get("schema_version") != 1
             or build_receipt["binary"]["identity"] != identity(binary) or native != build_receipt["fdb"]
             or manifest["binary_sha256"] != identity(binary)["sha256"]
@@ -1018,6 +1076,8 @@ def main():
     compile_parser.add_argument("--focused-valkey", action="store_true")
     compile_parser.add_argument("--admission-options", action="store_true",
                                 help="seal the standalone pinned admission-model example")
+    compile_parser.add_argument("--paper-client", action="store_true",
+                                help="seal the paper stress client binary for the W4 paper windows")
     compile_parser.add_argument("--fabric-prefix", type=Path, required=True)
     compile_parser.add_argument("--timeout", type=int, default=5400)
     compile_parser.add_argument("--valkey-source", type=Path)
@@ -1049,7 +1109,7 @@ def main():
             parser.error("--fdb-prefix is required for a full build")
         result = build(args.snapshot, args.output, args.fdb_prefix, args.fabric_prefix, args.timeout,
                        args.valkey_source, args.target_dir, focused=args.focused, focused_valkey=args.focused_valkey,
-                       admission_options=args.admission_options)
+                       admission_options=args.admission_options, paper_client=args.paper_client)
     elif args.action == "stage":
         if not (args.focused or args.focused_valkey) and args.fdb_prefix is None:
             parser.error("--fdb-prefix is required for a full package")

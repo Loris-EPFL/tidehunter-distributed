@@ -546,7 +546,18 @@ def serve(config, *, api=None, poll_seconds=1):
                     state.save(key)
                     del active[key]
             if len(active) < MAX_ACTIVE:
-                for item in store.list(prefix):
+                # A transient listing failure (a metadata-token or GCS timeout
+                # on a saturated host) must not end the worker: systemd would
+                # restart it, kill the running campaign with it, and the
+                # redelivered request would then fail on its started marker
+                # (native paper windows, seals 280d550c and dba7eae4). The next
+                # poll lists again; safety errors below still end the worker.
+                try:
+                    listed = list(store.list(prefix))
+                except gcp_api.ApiError as exc:
+                    print(f'mailbox listing deferred: {exc}', file=sys.stderr, flush=True)
+                    listed = []
+                for item in listed:
                     if time.time() >= deadline or len(active) >= MAX_ACTIVE:
                         break
                     key = item.get('name')

@@ -738,3 +738,46 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
         "the completed fence activates its epoch without a lapse"
     );
 }
+
+/// A spent control deadline names the request that spent it: the fence
+/// exchange expires with its kind in the error text.
+#[test]
+fn correlated_deadline_error_names_the_fence_request() {
+    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let mut client = server.client();
+    client.timeout = Duration::from_secs(5);
+    let request = Request::Fence { epoch: 1 };
+    let deadline = Instant::now() + request.timeout(client.timeout);
+    assert!(client.submit_control(&request, deadline).unwrap());
+    let inventory = server.node.inventory.lock();
+    let result = client.progress_correlated_at(deadline + Duration::from_nanos(1));
+    drop(inventory);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("remote operation deadline expired (fence)"),
+        "the deadline error names the request: {error}"
+    );
+}
+
+/// The position slot names its request in a spent deadline too.
+#[test]
+fn position_deadline_error_names_the_checkpoint_request() {
+    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let mut client = server.client();
+    client.timeout = Duration::from_secs(5);
+    let request = Request::CheckpointPosition {
+        authority_epoch: 1,
+        epoch: 1,
+        through: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(client.submit_position(&request, deadline).unwrap());
+    let inventory = server.node.inventory.lock();
+    let result = client.progress_correlated_at(deadline + Duration::from_nanos(1));
+    drop(inventory);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("remote operation deadline expired (checkpoint_position)"),
+        "the deadline error names the request: {error}"
+    );
+}

@@ -8,6 +8,11 @@ use crate::backend::BackendResult;
 /// `value_wal_group_barrier` and Valkey `appendfsync always`;
 /// `Native` matches only the native `page_cache` cohort.
 pub use tidehunter::distributed::durability::DurabilityTier;
+/// Coordinator live-visibility mode and recovery contract, re-used so the
+/// harness cannot drift from the engine. Both default to the native contract
+/// of single-host Tidehunter; `global_prefix` and `committed_witness` are the
+/// explicit opt-in arms and are never mixed in one comparison.
+pub use tidehunter::distributed::remote_db::{RecoveryContract, VisibilityMode};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +103,35 @@ impl OraclePresence {
     }
 }
 
+/// Operation one capacity-ladder step drives.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityOperation {
+    Read,
+    Write,
+}
+
+impl CapacityOperation {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// Explicit capacity-ladder step. A ladder offers an open-loop rate for a fixed
+/// window to find the highest sustained step, so one step's timeout and
+/// rejection outcomes are measurement data. The runner reports whether the step
+/// was sustained instead of failing the run; only error/wrong-value outcomes,
+/// missing evidence and harness faults fail it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityStep {
+    pub operation: CapacityOperation,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadConfig {
@@ -111,6 +145,9 @@ pub struct WorkloadConfig {
     /// Absent reads are strict unless a cell opts into the legacy mixed rule.
     #[serde(default, skip_serializing_if = "OraclePresence::is_strict")]
     pub oracle_presence: OraclePresence,
+    /// Absent for every cell that is not a capacity-ladder step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_step: Option<CapacityStep>,
 }
 fn default_batch_size() -> usize {
     32
@@ -147,6 +184,13 @@ pub struct ExecutionConfig {
     /// Independent arrival rate for open-loop only; operations per second.
     #[serde(default)]
     pub offered_ops_per_second: Option<f64>,
+    /// Opt-in caller dispatch. When true, a closed-loop shard that holds one
+    /// in-flight call issues it on its own dispatch thread instead of handing
+    /// it to a worker, but only for an adapter that completes a call on its
+    /// caller. Default false keeps the worker hop in every earlier cell, so
+    /// old and new comparison results stay on the same dispatch path.
+    #[serde(default)]
+    pub caller_dispatch: bool,
 }
 
 impl ExecutionConfig {
@@ -212,6 +256,11 @@ pub struct PhaseConfig {
     pub aging_operations: u64,
     /// Zero is allowed only when `qualification_only` is true.
     pub measurement_operations: u64,
+    /// Wall-clock bound of the measurement phase. Zero keeps the phase count-bound.
+    /// The bound applies to a closed-loop cell only; `measurement_operations` stays
+    /// the hard ceiling and must exceed the calls the window can offer.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub measurement_seconds: u64,
     /// Request one relocation pass after the measurement boundary and before
     /// the completion gate. The worker publishes no non-test completion
     /// signal, so the gate is the bound and the driver releases it only after
@@ -380,6 +429,11 @@ fn default_write_timeline_sample_every() -> usize {
     1
 }
 
+/// Keeps a config without a measurement bound byte-identical to an older one.
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 impl Default for DiagnosticsConfig {
     fn default() -> Self {
         Self {
@@ -447,6 +501,49 @@ impl RunConfig {
         }
     }
 
+    /// Requested live-visibility mode. The explicit `backend.options.visibility`
+    /// key wins; otherwise the prepared `external_remote_config.visibility`
+    /// decides, and an absent key is the engine's `native` default. `None` for
+    /// other backends, whose visibility contract is fixed by their own options.
+    pub fn visibility(&self) -> BackendResult<Option<VisibilityMode>> {
+        if self.backend.kind != "tidehunter" {
+            return Ok(None);
+        }
+        match self.requested_mode("visibility")? {
+            Some(value) => Ok(Some(VisibilityMode::deserialize(&value)?)),
+            None => Ok(Some(VisibilityMode::Native)),
+        }
+    }
+
+    /// Requested recovery contract of a crashed owner stream. The explicit
+    /// `backend.options.recovery` key wins; otherwise the prepared
+    /// `external_remote_config.recovery` decides, and an absent key is the
+    /// engine's `native` default. `None` for other backends.
+    pub fn recovery(&self) -> BackendResult<Option<RecoveryContract>> {
+        if self.backend.kind != "tidehunter" {
+            return Ok(None);
+        }
+        match self.requested_mode("recovery")? {
+            Some(value) => Ok(Some(RecoveryContract::deserialize(&value)?)),
+            None => Ok(Some(RecoveryContract::Native)),
+        }
+    }
+
+    /// The raw value of a mode key: the run option first, else the prepared
+    /// external config document. A prepared config is authoritative only for
+    /// keys the run does not override.
+    fn requested_mode(&self, key: &str) -> BackendResult<Option<serde_json::Value>> {
+        if let Some(value) = self.backend.options.get(key) {
+            return Ok(Some(value.clone()));
+        }
+        Ok(self
+            .backend
+            .options
+            .get("external_remote_config")
+            .and_then(|remote| remote.get(key))
+            .cloned())
+    }
+
     // Keep all admission bounds together so their cross-field constraints remain visible.
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> BackendResult<()> {
@@ -466,6 +563,12 @@ impl RunConfig {
             return invalid(
                 "backend.options.durability_tier must be \"native\" or \"synchronous\"",
             );
+        }
+        if self.visibility().is_err() {
+            return invalid("backend.options.visibility must be \"native\" or \"global_prefix\"");
+        }
+        if self.recovery().is_err() {
+            return invalid("backend.options.recovery must be \"native\" or \"committed_witness\"");
         }
         if let Some(namespace) = &self.key_namespace_hex
             && (namespace.len() != 32
@@ -604,10 +707,10 @@ impl RunConfig {
         }
         if !matches!(
             self.dataset.value_size,
-            64 | 256 | 512 | 1024 | 4096 | 8192 | 16_384 | 65_536
+            64 | 128 | 256 | 512 | 1024 | 4096 | 8192 | 16_384 | 65_536
         ) {
             return invalid(
-                "dataset.value_size must be 64, 256, 512, 1024, 4096, 8192, 16384, or 65536 bytes",
+                "dataset.value_size must be 64, 128, 256, 512, 1024, 4096, 8192, 16384, or 65536 bytes",
             );
         }
         if self.backend.kind == "tidehunter" {
@@ -775,6 +878,9 @@ impl RunConfig {
         {
             return invalid("interference mode requires execution.client_shards=1");
         }
+        if self.execution.caller_dispatch && self.execution.mode != ExecutionMode::ClosedLoop {
+            return invalid("execution.caller_dispatch requires closed_loop mode");
+        }
         if self.execution.mode == ExecutionMode::Interference {
             let Some(interference) = &self.interference else {
                 return invalid("interference mode requires explicit interference settings");
@@ -843,6 +949,16 @@ impl RunConfig {
         if !self.qualification_only && self.phases.measurement_operations == 0 {
             return invalid(
                 "measurement_operations must be positive unless qualification_only is true",
+            );
+        }
+        if self.phases.measurement_seconds > 0
+            && (self.execution.mode != ExecutionMode::ClosedLoop
+                || self.qualification_only
+                || self.phases.measurement_seconds >= self.limits.deadline_seconds
+                || self.phases.measurement_seconds > 86_400)
+        {
+            return invalid(
+                "measurement_seconds requires a closed-loop measured phase with a bound below the run deadline",
             );
         }
         let operations = self

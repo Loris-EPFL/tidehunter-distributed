@@ -49,6 +49,89 @@ pub(super) type TestPause = Mutex<
     )>,
 >;
 
+/// One armed persist pause. A persist can cover less than the appended end a
+/// test is waiting for (a root-only catch-up, a lease namespace sync that runs
+/// before any bytes are granted, or another writer's earlier persist), so a
+/// covering pause names the captured appended end at which it fires and stays
+/// armed below it.
+#[cfg(test)]
+pub(super) struct PersistPause {
+    entered: std::sync::mpsc::SyncSender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+    covering_appended: u64,
+}
+
+#[cfg(test)]
+impl PersistPause {
+    /// Signals entry and waits for the test, exactly like [`TestPause`].
+    pub(super) fn park(self) {
+        let _ = self.entered.send(());
+        let _ = self.resume.recv();
+    }
+}
+
+/// The persist-scope pause slot: one armed [`PersistPause`] at a time.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct PersistPauseSlot(Mutex<Option<PersistPause>>);
+
+#[cfg(test)]
+impl PersistPauseSlot {
+    /// Arms a pause that fires only for a persist whose captured appended end
+    /// is at least `covering_appended`; `0` pauses the next persist.
+    pub(super) fn arm(
+        &self,
+        covering_appended: u64,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, started) = std::sync::mpsc::sync_channel(1);
+        let (resume, released) = std::sync::mpsc::sync_channel(1);
+        *self.0.lock() = Some(PersistPause {
+            entered,
+            resume: released,
+            covering_appended,
+        });
+        (started, resume)
+    }
+
+    /// Arms a pause from a caller-owned pair, as a "next persist" pause.
+    /// Test callers that build the channels themselves use this instead of
+    /// reaching into the slot.
+    pub(super) fn arm_raw(
+        &self,
+        entered: std::sync::mpsc::SyncSender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.0.lock() = Some(PersistPause {
+            entered,
+            resume,
+            covering_appended: 0,
+        });
+    }
+
+    /// Takes the pause when this persist captured `appended_end`. A persist
+    /// below the armed bound leaves it armed for the covering one.
+    pub(super) fn take_covering(&self, appended_end: u64) -> Option<PersistPause> {
+        let mut slot = self.0.lock();
+        match slot.as_ref() {
+            Some(pause) if pause.covering_appended <= appended_end => slot.take(),
+            _ => None,
+        }
+    }
+
+    /// Takes the pause on a path with no captured appended end, which never
+    /// covers appended bytes: only a "next persist" (`0`) pause matches.
+    pub(super) fn take_uncovering(&self) -> Option<PersistPause> {
+        let mut slot = self.0.lock();
+        match slot.as_ref() {
+            Some(pause) if pause.covering_appended == 0 => slot.take(),
+            _ => None,
+        }
+    }
+}
+
 /// Files sealed per maintenance kick; bounds one kick's scan and root work.
 const SEALS_PER_KICK: usize = 4;
 
@@ -187,13 +270,23 @@ impl PartitionLog {
                         .map_err(|error| self.seal_scan_failure(error))?;
                     break;
                 }
+                // A packed extent ends at an exact frame end; zeros pad the
+                // rest of its last page and the marker sits at the next page
+                // boundary (design §15.4).
+                if let Some(next) =
+                    crate::distributed::group::packed::packed_tail_skip(cursor, &header)
+                {
+                    cursor = next;
+                    continue;
+                }
                 let decoded = self
                     .decode_group_from_file(&candidate.file, cursor)
                     .map_err(|error| self.seal_scan_failure(error))?;
-                if !cursor.is_multiple_of(4096)
-                    || !decoded.position.frame_len().is_multiple_of(4096)
-                    || decoded.group.encoded()[8..12] != [0, 3, 0, 12]
-                {
+                if !crate::distributed::group::packed::frame_geometry_is_valid(
+                    cursor,
+                    decoded.position.frame_len(),
+                    &decoded.group.encoded()[8..12],
+                ) {
                     return Err(self.seal_scan_failure(StorageError::Invalid(
                         "invalid live frame geometry below the durable position",
                     )));

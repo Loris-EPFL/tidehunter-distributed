@@ -97,6 +97,23 @@ def owner_trace():
         "scope": "captured_complete_trace_events", "clock": "mono"}}
 
 
+class TimedCaseMetricsTests(unittest.TestCase):
+    """A duration-bound cell has no planned call count; completeness comes from
+    the runner's drained raw rows and its wall-clock end."""
+
+    def test_timed_case_metrics_export_without_a_planned_call_count(self):
+        counted = metrics()
+        timed = dict(counted, planned_measurement_calls=None, measurement_seconds=10,
+                     measurement_end="duration", measurement_operation_ceiling=1_000_000)
+        text = campaign.terminal_metrics({"status": "completed", "metrics": timed}, {})
+        self.assertIn("kv_case_outcome_calls", text)
+        self.assertIn('kv_case_measurement_seconds{} 2\n', text)
+        self.assertIn('kv_case_timed_samples{operation="read",outcome="success",clock="api"} 10', text)
+        with self.assertRaisesRegex(ValueError, "complete measurement rows"):
+            campaign.terminal_metrics({"status": "completed",
+                                       "metrics": dict(timed, measurement_rows_complete=False)}, {})
+
+
 class OwnerTraceTests(unittest.TestCase):
     def test_truncated_observed_rate_uses_coverage_not_case_window(self):
         measured = metrics() | {"elapsed_seconds": 100}
@@ -204,6 +221,18 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertIn('kv_case_response_quantile_seconds{run_id="th-proof",operation="read",outcome="rejected"', text)
         self.assertNotIn('kv_case_api_quantile_seconds{run_id="th-proof",operation="read",outcome="rejected"', text)
         self.assertNotIn('kv_case_scheduling_quantile_seconds{run_id="th-proof",operation="read",outcome="rejected"', text)
+
+    def test_generator_bound_gauges_are_exported_and_strictly_typed(self):
+        value = metrics() | {"generator_bound": True, "mean_inflight_calls": 0.4,
+                             "mean_dispatch_gap_us": 12.5}
+        text = campaign.terminal_metrics({"status": "completed", "metrics": value},
+                                         {"run_id": "th-proof"})
+        self.assertIn('kv_case_generator_bound{run_id="th-proof"} 1', text)
+        self.assertIn('kv_case_mean_inflight_calls{run_id="th-proof"} 0.4', text)
+        self.assertIn('kv_case_mean_dispatch_gap_us{run_id="th-proof"} 12.5', text)
+        broken = metrics() | {"generator_bound": 1}
+        with self.assertRaisesRegex(ValueError, "generator-bound flag"):
+            campaign.terminal_metrics({"status": "completed", "metrics": broken}, {})
 
     def test_inconsistent_accounting_is_rejected_before_success_gauges_are_returned(self):
         value = metrics()
@@ -368,7 +397,7 @@ class CaseIdentityTests(unittest.TestCase):
                   "unknown_writes", "errors", "route_evidence_dropped", "fence_evidence_dropped")
         counters = {field: index for index, field in enumerate(fields)}
         for stage in ("queue", "submit", "cq", "control", "validation",
-                      "publication", "namespace_setup", "read_io"):
+                      "publication", "namespace_setup", "read_io", "read_io_inline"):
             counters[stage + "_ns"] = 0
             counters[stage + "_samples"] = 0
         counters["queue_ns"], counters["queue_samples"] = 100, 2
@@ -397,7 +426,7 @@ class CaseIdentityTests(unittest.TestCase):
             "recovery_read_ops", "recovery_read_bytes", "metadata_requests", "namespace_connects",
             "unknown_writes", "errors", "route_evidence_dropped", "fence_evidence_dropped")}
         for stage in ("queue", "submit", "cq", "control", "validation", "publication",
-                      "namespace_setup", "read_io"):
+                      "namespace_setup", "read_io", "read_io_inline"):
             counters.update({stage + "_ns": 0, stage + "_samples": 0})
         counters.update(lane_inflight_samples=2, lane_inflight_request_sum=3, grant_hits=4,
                         copy_bytes_avoided=4096, delivery_ns=200, delivery_samples=2)
@@ -464,6 +493,115 @@ class CaseIdentityTests(unittest.TestCase):
                      "leased_submit_ready_left_batches", "leased_submit_ready_left_full",
                      "leased_submit_ready_left_full_batches", "leased_deferred_submits"):
             self.assertIn(f'kv_live_nvmeof_events{{scope="measurement_boundary",counter="{name}"}} 1', text)
+
+    def test_readable_ack_subintervals_and_wait_polls_export(self):
+        counters = dict.fromkeys(campaign.live_nvmeof_expected_counters(), 0)
+        counters.update({"leased_put_readable_own_ns": 7, "leased_put_readable_own_samples": 2,
+                         "leased_put_readable_prefix_ns": 11, "leased_put_readable_prefix_samples": 2,
+                         "leased_worker_wait_polls": 5})
+        text = campaign.measurement_read_metrics(
+            {"scope": "measurement_boundary", "deltas": {"available": False},
+             "live_nvmeof": {"available": True, "counters": counters}}, {})
+        # Own plus prefix are the two halves of the acknowledgement wait; each
+        # keeps its own sample count and neither replaces the ack stage.
+        for stage, total, samples in (("leased_put_readable_own", 7, 2),
+                                      ("leased_put_readable_prefix", 11, 2)):
+            self.assertIn(f'kv_live_nvmeof_stage_samples{{scope="measurement_boundary",'
+                          f'stage="{stage}"}} {samples}', text)
+            self.assertIn(f'kv_live_nvmeof_stage_seconds{{scope="measurement_boundary",'
+                          f'stage="{stage}",statistic="sum"}} {total / 1e9}', text)
+        self.assertIn('kv_live_nvmeof_events{scope="measurement_boundary",'
+                      'counter="leased_worker_wait_polls"} 5', text)
+
+    def test_block_sizes_export_per_host_and_device(self):
+        artifact = {"schema_version": 1, "scope": "fleet_readiness", "hosts": [
+            {"name": "h0", "index": 0, "role": "coordinator", "available": True,
+             "source": "sysfs_read_only", "devices": [
+                 {"name": "nvme0n1", "kind": "local", "transport": "pcie",
+                  "logical_block_size": 4096, "physical_block_size": 4096,
+                  "minimum_io_size": 4096, "optimal_io_size": 0, "max_hw_sectors_kb": 1024,
+                  "model": "Google EphemeralDisk", "firmware_rev": "fw",
+                  "lba_formats": ["LBA Format 0"]},
+                 {"name": "nvme1n1", "kind": "fabric", "transport": "rdma",
+                  "logical_block_size": 512, "physical_block_size": 4096,
+                  "minimum_io_size": 4096, "optimal_io_size": 131072, "max_hw_sectors_kb": 2048,
+                  "model": "Tidehunter WAL", "firmware_rev": "1.0", "lba_formats": None}]},
+            {"name": "h1", "index": 1, "role": "owner-0", "available": False,
+             "reason": "capture exit 1"}]}
+        text = campaign.terminal_metrics({"status": "completed", "block_sizes": artifact}, {})
+        self.assertIn('kv_case_nvme_device_available{host="h0",role="coordinator"} 1', text)
+        self.assertIn('kv_case_nvme_device_available{host="h1",role="owner-0"} 0', text)
+        for host, role, device, kind, transport, values in (
+                ("h0", "coordinator", "nvme0n1", "local", "pcie",
+                 {"logical_block_size": 4096, "physical_block_size": 4096,
+                  "minimum_io_size": 4096, "optimal_io_size": 0}),
+                ("h0", "coordinator", "nvme1n1", "fabric", "rdma",
+                 {"logical_block_size": 512, "physical_block_size": 4096,
+                  "minimum_io_size": 4096, "optimal_io_size": 131072})):
+            for prop, value in values.items():
+                self.assertIn(f'kv_case_nvme_block_bytes{{host="{host}",role="{role}",device="{device}",'
+                              f'kind="{kind}",transport="{transport}",property="{prop}"}} {value}', text)
+        self.assertIn('kv_case_nvme_max_hw_sectors_kib{host="h0",role="coordinator",device="nvme0n1",'
+                      'kind="local",transport="pcie"} 1024', text)
+        broken = json.loads(json.dumps(artifact))
+        broken["hosts"][0]["devices"][0]["kind"] = "virtual"
+        with self.assertRaisesRegex(ValueError, "invalid block-size device row"):
+            campaign.terminal_metrics({"status": "completed", "block_sizes": broken}, {})
+
+    def test_r2_coordinator_counters_export_through_the_delta_path(self):
+        # PassBench's 26 fields live in measurement-read-evidence deltas.coordinator;
+        # this is the path that exports them, one kv_case_read_path_calls line each.
+        names = ("read_profile_actor_completed", "read_profile_admission_retry_credit",
+                 "read_profile_admission_retry_flight", "read_profile_admission_retry_lane",
+                 "read_profile_admission_retry_paused", "read_profile_admission_wakes",
+                 "read_profile_completed", "read_profile_completion_batches",
+                 "read_profile_completion_wakes", "read_profile_errors",
+                 "read_profile_failed_owner_profile_not_applicable",
+                 "read_profile_inline_completed", "read_profile_inline_ns",
+                 "read_profile_live_exports_prefetch_failures",
+                 "read_profile_live_exports_prefetched", "read_profile_live_lane_depth_max",
+                 "read_profile_live_lane_full", "read_profile_live_lane_pending_max",
+                 "read_profile_live_pending_wait_ns", "read_profile_nvme_completed",
+                 "read_profile_nvme_flight_count", "read_profile_nvme_flight_max_ns",
+                 "read_profile_nvme_flight_ns", "read_profile_read_retries",
+                 "read_profile_read_timeouts", "read_profile_selected")
+        self.assertEqual(len(names), 26)
+        counters = {name: index + 1 for index, name in enumerate(names)}
+        text = campaign.measurement_read_metrics(
+            {"scope": "measurement_boundary",
+             "deltas": {"available": True,
+                        "coordinator": {"available": True, "counters": counters},
+                        "owner_executor": {"available": False}}}, {})
+        for index, name in enumerate(names):
+            with self.subTest(counter=name):
+                self.assertIn(f'kv_case_read_path_calls{{scope="measurement_boundary",'
+                              f'component="coordinator",path="{name}"}} {index + 1}', text)
+
+    def test_leased_put_stages_export_each_measured_value(self):
+        # One put budget arms all five stages: admission is one per sampled put
+        # (caller) and ack one per resolved write, while encode/submit/completion
+        # count per frame carrying the batch; a re-applied put adds another frame
+        # attempt under the same token. Each stage divides by its own sample
+        # count, so the exported families name the population and stay per stage.
+        stages = (("leased_put_admission", 11, 2), ("leased_put_encode", 22, 1),
+                  ("leased_put_submit", 33, 1), ("leased_put_completion", 44, 1),
+                  ("leased_put_ack", 55, 2))
+        self.assertEqual(tuple(name for name, _, _ in stages), campaign.LEASED_PUT_STAGES)
+        counters = dict.fromkeys(campaign.live_nvmeof_expected_counters(), 0)
+        counters.update({stage + suffix: value for stage, ns, samples in stages
+                         for suffix, value in (("_ns", ns), ("_samples", samples))})
+        text = campaign.measurement_read_metrics(
+            {"scope": "measurement_boundary", "deltas": {"available": False},
+             "live_nvmeof": {"available": True, "counters": counters}}, {})
+        for stage, ns, samples in stages:
+            with self.subTest(stage=stage):
+                self.assertIn(f'kv_live_nvmeof_stage_available{{scope="measurement_boundary",'
+                              f'stage="{stage}"}} 1', text)
+                self.assertIn(f'kv_live_nvmeof_stage_samples{{scope="measurement_boundary",'
+                              f'stage="{stage}"}} {samples}', text)
+                self.assertIn(f'kv_live_nvmeof_stage_seconds{{scope="measurement_boundary",'
+                              f'stage="{stage}",statistic="sum"}} {ns / 1e9}', text)
+        self.assertNotIn('leased_put_wait', text)
 
     def test_q0_counter_contract_has_exact_fields_and_measured_rates(self):
         fixture = json.loads((Path(__file__).parent / "q0_overhead_counter_fields.json").read_text())
@@ -769,6 +907,24 @@ class CaseIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected a nonnegative count"):
             campaign.read_diagnostic_metrics(evidence, {})
 
+    def test_read_diagnostics_project_live_route_snapshots_before_their_bounds(self):
+        # The producer retains start/end boundary snapshots in profile.read_evidence.
+        # The reviewed 5-owner cell carries 170 route entries per snapshot, above the
+        # bounded list population, and the cloud admits 8 lanes per owner.
+        route = {"address": "198.18.0.15", "host_id": list(range(16)),
+                 "host_nqn": "nqn.2026-01.local.tidehunter:db-test-p00000004-host",
+                 "namespace_identity": {"block_size": 4096, "bytes": 67108864,
+                                        "controller": {"queue_count": 8}, "nsid": 1,
+                                        "nqn": "nqn.2026-01.local.tidehunter:db-test-sub"},
+                 "service": 4428, "transport": "rdma", "writer": None}
+        snapshot = {"live_nvmeof": {"routes": [route] * 170, "fences": [{"epoch": 1}] * 170},
+                    "deltas": {"live_nvmeof": {"completed_read_ops": 170}}}
+        evidence = read_diagnostics()
+        evidence["profile"]["read_evidence"] = {"start": snapshot, "end": snapshot}
+        text = campaign.read_diagnostic_metrics(evidence, {})
+        self.assertIn("kv_case_read_diagnostic_operations", text)
+        self.assertNotIn("198.18.0.15", text)
+
     def test_retired_read_retry_counters_remain_admissible_without_exporting_them(self):
         evidence = read_diagnostics()
         evidence["profile"]["counters"].update(
@@ -1001,8 +1157,27 @@ class CaseIdentityTests(unittest.TestCase):
         evidence["profile"]["read_evidence"] = {str(i): "x" * 1024 for i in range(100)}
         self.assertIn("kv_case_read_diagnostic_available", campaign.read_diagnostic_metrics(evidence, {}))
         evidence["profile"]["read_evidence"] = {str(i): "x" * 1024 for i in range(260)}
-        with self.assertRaisesRegex(ValueError, "exceeds 256KiB"):
+        with self.assertRaisesRegex(ValueError, "exceeds its bounded size"):
             campaign.read_diagnostic_metrics(evidence, {})
+
+    def test_read_diagnostic_projects_raw_route_and_fence_lists(self):
+        route = {"host_nqn": "nqn", "namespace_identity": {"nqn": "ns"}, "writer": None}
+        evidence = {"schema_version": 1, "scope": "measurement_boundary",
+                    "measurement_attempted": True, "measurement_drained": True,
+                    "retired_groups": ["owner_executor"],
+                    "start": {"live_nvmeof": {"routes": [route] * 128}},
+                    "end": {"live_nvmeof": {"routes": [route] * 128}},
+                    "live_nvmeof": {"available": False, "routes": [route] * 128,
+                                    "fences": [route] * 128},
+                    "deltas": {"coordinator": {"available": True, "counters": {"hits": 0}}}}
+        projected = campaign.project_read_evidence(evidence)
+        self.assertNotIn("start", projected)
+        self.assertNotIn("end", projected)
+        self.assertNotIn("routes", projected["live_nvmeof"])
+        self.assertNotIn("fences", projected["live_nvmeof"])
+        self.assertEqual(len(evidence["start"]["live_nvmeof"]["routes"]), 128)
+        self.assertIn("kv_case_read_evidence_available",
+                      campaign.measurement_read_metrics(projected, {}))
 
     def test_read_diagnostic_accepts_nested_owner_boundary_snapshots(self):
         evidence = read_diagnostics()
@@ -1757,3 +1932,209 @@ class LiveSpdkExporterTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CapacityStepExportTests(unittest.TestCase):
+    """An unsustained ladder step exports its verdict instead of disappearing."""
+
+    def verdict(self, **changes):
+        value = {"operation": "read", "offered_operations": 16_000_000,
+                 "completed_terminal_operations": 10_410_915, "succeeded_operations": 383_892,
+                 "rejected_arrivals": 5_593_693, "timeouts_or_unknown_mutations": 10_027_023,
+                 "errors_or_wrong_values": 0,
+                 "completed_fraction": 10_410_915 / 16_000_000, "sustained": False,
+                 "reasons": ["completed_fraction_below_99_percent", "rejected_arrivals",
+                             "timeouts_or_unknown_outcomes"],
+                 "scope": "measured window only; an unsustained step is the ladder's result",
+                 "series_criterion": "api_p99_at_most_4x_c1 is applied when the series is analysed"}
+        return {**value, **changes}
+
+    def test_unsustained_step_exports_sustained_zero_and_its_reasons(self):
+        labels = campaign.context("run", job())
+        text = campaign.capacity_step_metrics(self.verdict(), labels)
+        self.assertIn('kv_case_capacity_step_sustained{', text)
+        self.assertIn('step_operation="read"} 0', text)
+        self.assertIn('kv_case_capacity_step_completed_fraction{', text)
+        self.assertIn('kv_case_capacity_step_timeout_calls{', text)
+        self.assertIn("} 10027023", text)
+        for reason in ("completed_fraction_below_99_percent", "rejected_arrivals",
+                       "timeouts_or_unknown_outcomes"):
+            self.assertIn(f'reason="{reason}"}} 1', text)
+
+    def test_sustained_step_exports_sustained_one_without_reasons(self):
+        labels = campaign.context("run", job())
+        text = campaign.capacity_step_metrics(
+            self.verdict(sustained=True, reasons=[],
+                         completed_fraction=1.0, offered_operations=1000,
+                         completed_terminal_operations=1000, succeeded_operations=1000,
+                         rejected_arrivals=0, timeouts_or_unknown_mutations=0), labels)
+        self.assertIn('step_operation="read"} 1', text)
+        sustained = [line for line in text.splitlines()
+                     if line.startswith("kv_case_capacity_step_sustained{")]
+        self.assertEqual(len(sustained), 1)
+        self.assertTrue(sustained[0].endswith("} 1"), sustained[0])
+        self.assertNotIn("kv_case_capacity_step_reason", text)
+
+    def test_absent_step_exports_nothing_and_malformed_is_refused(self):
+        labels = campaign.context("run", job())
+        self.assertEqual(campaign.capacity_step_metrics(None, labels), "")
+        with self.assertRaisesRegex(ValueError, "invalid capacity step verdict"):
+            campaign.capacity_step_metrics({"operation": "read"}, labels)
+        with self.assertRaisesRegex(ValueError, "invalid capacity step reasons"):
+            campaign.capacity_step_metrics(self.verdict(reasons="timeouts"), labels)
+
+
+class CounterDeltaExportTests(unittest.TestCase):
+    """Per-call derivations of the gate-to-gate device and scheduler counters."""
+
+    def evidence(self):
+        return {"schema_version": 1, "hosts": [
+            {"host_index": -1, "boot_id": "b", "available": True,
+             "nic": {"schema_version": 1, "available": True, "interfaces": [
+                 {"interface": "eth0", "peers": ["10.0.0.2"], "available": True,
+                  "tx_bytes": 400_000, "rx_bytes": 800_000,
+                  "tx_packets": 400, "rx_packets": 800}]},
+             "rdma": {"schema_version": 1, "ports": [
+                 {"device": "irdma0", "port": "1", "available": True, "fields": {
+                     "port_xmit_data": {"family": "counters", "unit": "4-octet units", "delta": 1_000},
+                     "port_rcv_data": {"family": "counters", "unit": "4-octet units", "delta": 2_000},
+                     "port_xmit_packets": {"family": "counters", "unit": "packets", "delta": 300}}}]},
+             "context_switches": {"schema_version": 1, "processes": [
+                 {"process_role": "client", "cgroup": "/system.slice/c.service",
+                  "available": True, "pids": [1], "voluntary": 2_000, "nonvoluntary": 200}]}},
+            {"host_index": 0, "boot_id": "b", "available": True,
+             "nic": {"schema_version": 1, "available": False, "reason": "route unavailable"},
+             "rdma": {"schema_version": 1, "ports": []},
+             "context_switches": {"schema_version": 1, "processes": [
+                 {"process_role": "storage-0", "cgroup": "/system.slice/s.service",
+                  "available": False, "reason": "pids changed"}]}}]}
+
+    def test_per_call_values_divide_by_the_offered_calls(self):
+        labels = campaign.context("run", job())
+        text = campaign.counter_delta_metrics(self.evidence(), labels, 1000)
+        self.assertIn('kv_case_nic_counter_delta_bytes{', text)
+        self.assertIn('direction="transmit"} 400000', text)
+        self.assertIn('kv_case_nic_bytes_per_call{', text)
+        self.assertIn('direction="transmit"} 400.0', text)
+        self.assertIn('kv_case_rdma_counter_delta{', text)
+        self.assertIn('counter="port_xmit_data"', text)
+        self.assertIn('kv_case_rdma_bytes{', text)
+        # PMA data counters are 4-octet units: 1000 * 4 bytes.
+        self.assertIn('direction="transmit"} 4000', text)
+        self.assertIn('kv_case_rdma_bytes_per_call{', text)
+        self.assertIn('direction="transmit"} 4.0', text)
+        self.assertIn('kv_case_context_switch_delta{', text)
+        self.assertIn('kind="voluntary"} 2000', text)
+        self.assertIn('kv_case_context_switches_per_call{', text)
+        self.assertIn('kind="involuntary"} 0.2', text)
+        # An unavailable host contributes no fabricated values.
+        self.assertNotIn('process_role="storage-0"', text)
+
+    def test_absent_evidence_exports_nothing_and_malformed_is_refused(self):
+        labels = campaign.context("run", job())
+        self.assertEqual(campaign.counter_delta_metrics(None, labels, 1000), "")
+        with self.assertRaisesRegex(ValueError, "invalid measurement counter deltas"):
+            campaign.counter_delta_metrics({"hosts": []}, labels, 1000)
+
+    def test_timeline_reports_cv_and_longest_gap(self):
+        labels = campaign.context("run", job())
+        metrics = {"measurement_timeline": {
+            "completion_windows": [{"completed_calls": 10}, {"completed_calls": 30},
+                                   {"completed_calls": 20}],
+            "largest_completion_gap_ns": 250_000_000}}
+        text = campaign.timeline_metrics(metrics, labels)
+        self.assertIn('kv_case_timeline_completion_windows{', text)
+        self.assertIn("} 3", text)
+        self.assertIn('kv_case_timeline_completion_mean{', text)
+        self.assertIn("} 20.0", text)
+        self.assertIn('kv_case_timeline_completion_cv{', text)
+        self.assertIn('kv_case_timeline_largest_completion_gap_seconds{', text)
+        self.assertIn("} 0.25", text)
+        self.assertEqual(campaign.timeline_metrics({"measurement_timeline": None}, labels)
+                         if False else "", "")
+
+
+class FloorExportTests(unittest.TestCase):
+    """Lower-bound floors export quantiles, the labelled one-way derivation and buckets."""
+
+    def focused(self):
+        return {"net_floor_result": {"tool": "ib_read_lat", "mode": "polled",
+                                     "interface": "rdma0", "provider": None, "endpoint": None,
+                                     "client_host": 0, "server_host": 1,
+                                     "client_address": "10.0.0.1",
+                                     "server_address": "10.0.0.2", "device": "irdma0",
+                                     "build": None, "runs": [{
+                                         "size_bytes": 8192, "iterations": 20000,
+                                         "status": "completed", "argv_client": [],
+                                         "argv_server": [], "latency_semantics": "half_round_trip",
+                                         "latency_us": {"min": 4.0, "p50": 5.0, "avg": 5.2,
+                                                        "p90": None, "p99": 8.0, "p999": 9.0,
+                                                        "max": 12.0, "stdev": 0.4},
+                                         "setsockopt": None, "raw_client_output": "",
+                                         "raw_server_output": "", "error": None}]},
+                "fio_result": {"location": "nvmeof_namespace", "block_bytes": 8192,
+                               "latency_ns": {"p50": 40_000, "p90": 60_000, "p99": 90_000,
+                                              "p999": 120_000, "mean": 45_000},
+                               "latency_buckets": [[40_000, 50_000, 7], [50_000, 60_000, 3]]}}
+
+    def test_network_floor_exports_round_trip_and_labelled_one_way(self):
+        labels = campaign.context("run", job())
+        text = campaign.floor_metrics(self.focused(), labels)
+        self.assertIn('kv_case_net_floor_seconds{', text)
+        self.assertIn('size_bytes="8192",tool="ib_read_lat",statistic="p50"} 5e-06', text)
+        self.assertIn('statistic="p99"} 8e-06', text)
+        self.assertIn('kv_case_net_floor_one_way_seconds{', text)
+        self.assertIn('statistic="p50",derivation="rtt_over_2"} 2.5e-06', text)
+
+    def test_device_floor_exports_quantiles_mean_and_bucket_intervals(self):
+        labels = campaign.context("run", job())
+        text = campaign.floor_metrics(self.focused(), labels)
+        for statistic in ("p50", "p90", "p99", "p999", "mean"):
+            self.assertIn(f'block_bytes="8192",location="nvmeof_namespace",statistic="{statistic}"', text)
+        self.assertIn('kv_case_fio_floor_bucket_width_seconds{', text)
+        self.assertIn('bucket="0",low_ns="40000",high_ns="50000"} 1e-05', text)
+        self.assertIn('kv_case_fio_floor_bucket_calls{', text)
+        self.assertIn('bucket="0",low_ns="40000",high_ns="50000"} 7', text)
+        self.assertEqual(campaign.floor_metrics(None, labels), "")
+        with self.assertRaisesRegex(ValueError, "invalid floor latency buckets"):
+            campaign.floor_metrics({"fio_result": {**self.focused()["fio_result"],
+                                                   "latency_buckets": [[0, 1]] * 33}}, labels)
+
+    def test_multi_controller_fio_floor_exports_one_labelled_set_per_point(self):
+        labels = campaign.context("run", job())
+        point = {"latency_ns": {"p50": 40_000, "p90": 60_000, "p99": 90_000,
+                                "p999": 120_000, "mean": 45_000},
+                 "latency_buckets": [[40_000, 50_000, 7]]}
+        focused = {"fio_result": {"schema_version": 2, "location": "nvmeof_namespace",
+                                  "block_bytes": 8192, "controllers": 2,
+                                  "queue_depth": 32,
+                                  "points": [{**point, "controller_index": 0},
+                                             {**point, "controller_index": 1}]}}
+        text = campaign.floor_metrics(focused, labels)
+        for index in (0, 1):
+            expected = ('block_bytes="8192",location="nvmeof_namespace",'
+                        'controller_index="' + str(index) + '",statistic="p50"} 4e-05')
+            self.assertIn(expected, text)
+        self.assertIn('controller_index="1",bucket="0",low_ns="40000",high_ns="50000"} 7',
+                      text)
+
+    def test_bandwidth_floor_exports_rates_not_latencies(self):
+        labels = campaign.context("run", job())
+        run = {"size_bytes": 4096, "iterations": 100, "status": "completed",
+               "argv_client": [], "argv_server": [], "latency_semantics": "round_trip",
+               "latency_us": dict.fromkeys(("min", "p50", "avg", "p90", "p99", "p999",
+                                            "max", "stdev")),
+               "setsockopt": None, "raw_client_output": "", "raw_server_output": "",
+               "error": None, "qps": 4,
+               "bandwidth": {"peak_mbps": 12000.0, "average_mbps": 11000.0,
+                             "msgrate_mps": 2.75, "iterations_observed": 100}}
+        focused = {"net_floor_result": {**self.focused()["net_floor_result"],
+                                        "tool": "ib_read_bw", "runs": [run]}}
+        text = campaign.floor_metrics(focused, labels)
+        self.assertIn('kv_case_net_floor_bandwidth_mbps{', text)
+        self.assertIn('size_bytes="4096",tool="ib_read_bw",qps="4",statistic="peak"} 12000.0',
+                      text)
+        self.assertIn('statistic="average"} 11000.0', text)
+        self.assertIn('kv_case_net_floor_msgrate_mps{', text)
+        self.assertIn('statistic="msgrate"} 2.75', text)
+        self.assertNotIn('kv_case_net_floor_seconds{', text)

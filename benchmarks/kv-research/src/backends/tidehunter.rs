@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
 use tidehunter::distributed::nvmeof::NvmeofTransport;
-use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
+use tidehunter::distributed::remote_db::{RecoveryContract, RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::storage::{
     LocalInventoryConfig, NATIVE_FRAGMENT_BYTES, NATIVE_WAL_FILE_BYTES,
 };
@@ -53,6 +53,12 @@ use tidehunter::minibytes::Bytes;
 const RESEARCH_BATCH_BYTES: usize = 3 * 1024 * 1024;
 pub(super) const RESEARCH_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const RESEARCH_WAL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// The paper's owner WAL geometry (1 GiB fragments, ten fragments per file).
+/// Leased live extents must be smaller than 1 GiB, so the fragment is the
+/// largest 4 KiB-aligned value below it, as the Sui runs use. The file stays
+/// ten fragments so the fragment/file ratio is the paper's.
+pub(super) const PAPER_FRAGMENT_BYTES: u64 = 1024 * 1024 * 1024 - 4096;
+pub(super) const PAPER_WAL_FILE_BYTES: u64 = 10 * PAPER_FRAGMENT_BYTES;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,16 +67,22 @@ pub(super) enum OwnerWalGeometry {
     NativeDefault,
     Research,
     SuiHarness,
+    Paper,
 }
 
 impl OwnerWalGeometry {
     fn from_layout(fragment_bytes: u64, wal_file_bytes: u64) -> Option<Self> {
-        [Self::NativeDefault, Self::Research, Self::SuiHarness]
-            .into_iter()
-            .find(|geometry| {
-                geometry.fragment_bytes() == fragment_bytes
-                    && geometry.wal_file_bytes() == wal_file_bytes
-            })
+        [
+            Self::NativeDefault,
+            Self::Research,
+            Self::SuiHarness,
+            Self::Paper,
+        ]
+        .into_iter()
+        .find(|geometry| {
+            geometry.fragment_bytes() == fragment_bytes
+                && geometry.wal_file_bytes() == wal_file_bytes
+        })
     }
 
     const fn fragment_bytes(self) -> u64 {
@@ -78,6 +90,7 @@ impl OwnerWalGeometry {
             Self::NativeDefault => NATIVE_FRAGMENT_BYTES,
             Self::Research => RESEARCH_FRAGMENT_BYTES as u64,
             Self::SuiHarness => 16 * 1024 * 1024,
+            Self::Paper => PAPER_FRAGMENT_BYTES,
         }
     }
 
@@ -86,6 +99,7 @@ impl OwnerWalGeometry {
             Self::NativeDefault => NATIVE_WAL_FILE_BYTES,
             Self::Research => RESEARCH_WAL_FILE_BYTES,
             Self::SuiHarness => 256 * 1024 * 1024,
+            Self::Paper => PAPER_WAL_FILE_BYTES,
         }
     }
 }
@@ -149,8 +163,10 @@ struct ExternalPreparationInput {
     owner_wal_file_bytes: Option<u64>,
     max_admitted_batches: usize,
     coordinator_cache_bytes: usize,
-    #[serde(default = "default_coordinator_read_memory_allowance_bytes")]
-    coordinator_read_memory_allowance_bytes: usize,
+    /// Absent resolves to the worst-case live read lane charge for this owner
+    /// count, so a prepared document opens on any coordinator host.
+    #[serde(default)]
+    coordinator_read_memory_allowance_bytes: Option<usize>,
     #[serde(default)]
     read_lanes: Option<usize>,
     #[serde(default)]
@@ -159,15 +175,53 @@ struct ExternalPreparationInput {
     /// Tier written into every owner launch file; absent means the native tier.
     #[serde(default)]
     durability_tier: DurabilityTier,
+    /// Coordinator live-visibility mode written into `remote.yaml`; absent means
+    /// `native`, the single-host contract.
+    #[serde(default)]
+    visibility: VisibilityMode,
+    /// Coordinator recovery contract written into `remote.yaml`; absent means
+    /// `native`.
+    #[serde(default)]
+    recovery: RecoveryContract,
     polling: PollingPolicy,
+    /// Arm the PM QoS zero-latency request on the coordinator and every owner.
+    #[serde(default)]
+    cpu_dma_latency: bool,
 }
 
 fn default_resident_first() -> bool {
     true
 }
 
-fn default_coordinator_read_memory_allowance_bytes() -> usize {
-    512 * 1024 * 1024
+/// Engine live read constants: `remote_db.rs` `validate_lane_memory` charges
+/// `LIVE_READ_CACHE_CAPACITY` grant rings, `tcp/live_read.rs` sets the capacity,
+/// and an omitted `read_lanes` never exceeds `MAX_AUTO_READ_LANES` per owner.
+const LIVE_READ_CACHE_CAPACITY: usize = 8;
+const MAX_AUTO_READ_LANES: usize = 16;
+const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
+const MIN_COORDINATOR_READ_ALLOWANCE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Worst-case coordinator read memory of the prepared live configuration: every
+/// lane of every owner holds its full grant cache, plus the cache and the
+/// pending window. The coordinator resolves its automatic lanes at open, so the
+/// automatic case budget the maximum. An explicit smaller input value fails the
+/// admission below instead of being raised silently.
+fn coordinator_read_allowance(input: &ExternalPreparationInput) -> usize {
+    let lanes = input.read_lanes.unwrap_or(MAX_AUTO_READ_LANES);
+    let rings = if input.live_nvmeof.queue_geometry.poll_queues > 0 {
+        2
+    } else {
+        1
+    };
+    let per_lane = LIVE_READ_CACHE_CAPACITY
+        .saturating_mul(rings)
+        .saturating_mul(input.live_nvmeof.max_inflight_bytes);
+    lanes
+        .saturating_mul(input.addresses.len())
+        .saturating_mul(per_lane)
+        .saturating_add(input.coordinator_cache_bytes)
+        .saturating_add(READ_PENDING_BYTES)
+        .max(MIN_COORDINATOR_READ_ALLOWANCE_BYTES)
 }
 
 fn default_owner_max_databases() -> usize {
@@ -285,6 +339,9 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             max_encoded_bytes: RESEARCH_BATCH_BYTES,
         });
     batch_limits.validate()?;
+    let coordinator_allowance = input
+        .coordinator_read_memory_allowance_bytes
+        .unwrap_or_else(|| coordinator_read_allowance(&input));
     if !input.guest_root.is_absolute()
         || !matches!(input.addresses.len(), 1 | 2 | 4 | 5 | 16)
         || input.max_batches_per_partition == 0
@@ -296,8 +353,8 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             .is_some_and(|lanes| !(1..=1024).contains(&lanes))
         || input
             .coordinator_cache_bytes
-            .checked_add(64 * 1024 * 1024)
-            .is_none_or(|bytes| bytes > input.coordinator_read_memory_allowance_bytes)
+            .checked_add(READ_PENDING_BYTES)
+            .is_none_or(|bytes| bytes > coordinator_allowance)
     {
         return Err("external case requires one, two, four, five or sixteen owners, absolute guest_root, supported positive limits, and budgets including the 64MiB in-flight allowance".into());
     }
@@ -451,7 +508,10 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     remote.pin_read_lanes = input.pin_read_lanes;
     remote.read_lanes = input.read_lanes;
     remote.read_cache_bytes = input.coordinator_cache_bytes;
-    remote.read_memory_allowance_bytes = input.coordinator_read_memory_allowance_bytes;
+    remote.read_memory_allowance_bytes = coordinator_allowance;
+    remote.cpu_dma_latency = input.cpu_dma_latency;
+    remote.visibility = input.visibility;
+    remote.recovery = input.recovery;
     if remote
         .read_cache_bytes
         .checked_add(remote.max_pending_read_bytes)
@@ -476,6 +536,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         launch["host"]["max_databases"] = serde_yaml::to_value(live.max_databases)?;
         launch["host"]["live_target_pool"] =
             serde_yaml::to_value(owner_target_pool(live, partition)?)?;
+        launch["cpu_dma_latency"] = serde_yaml::to_value(input.cpu_dma_latency)?;
         fs::write(&launch_path, serde_yaml::to_string(&launch)?)?;
     }
     fs::rename(&prepared, output)?;
@@ -486,6 +547,8 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             "transport": input.transport.label(),
             "remote_config_yaml": output.join("remote.yaml"),
             "remote_config_json": output.join("remote.json"),
+            "visibility": remote.visibility.as_str(),
+            "recovery": remote.recovery.as_str(),
             "coordinator_read_memory_allowance_bytes": remote.read_memory_allowance_bytes,
             "owner_launch_files": (0..addresses.len()).map(|partition| output.join(format!("node-{partition}/launch.yaml"))).collect::<Vec<_>>()
         }))?
@@ -786,12 +849,42 @@ async fn open_for(
     .await
 }
 
+/// Opens the prepared distributed case with the caller's key shape and the
+/// index rows of the caller's native `Config`
+/// (`RemoteDatabaseConfig::with_native_index`).
+///
+/// The paper stress client measures the distributed database with its own
+/// native-sized keyspace (key length, mutex count, cells per mutex) and its
+/// own `db_parameters`; the research route's synthetic shape and default index
+/// rows would make the two sides incomparable. Everything else, including the
+/// owner receipts, the durability tier and the prepared `remote.json`, is the
+/// reviewed open path.
+pub async fn open_with_native_index(
+    value: &serde_json::Value,
+    registry: &prometheus::Registry,
+    shape: KeyShape,
+    native_index: &tidehunter::config::Config,
+) -> BackendResult<TidehunterBackend> {
+    open_with_shape_and_index(value, registry, shape, Some(native_index.clone())).await
+}
+
 #[allow(clippy::unused_async)]
 #[allow(clippy::too_many_lines)]
 async fn open_with_shape(
     value: &serde_json::Value,
     registry: &prometheus::Registry,
     shape: KeyShape,
+) -> BackendResult<TidehunterBackend> {
+    open_with_shape_and_index(value, registry, shape, None).await
+}
+
+#[allow(clippy::unused_async)]
+#[allow(clippy::too_many_lines)]
+async fn open_with_shape_and_index(
+    value: &serde_json::Value,
+    registry: &prometheus::Registry,
+    shape: KeyShape,
+    index_override: Option<tidehunter::config::Config>,
 ) -> BackendResult<TidehunterBackend> {
     let options = parse_options(value)?;
     let transport = options.transport;
@@ -831,6 +924,17 @@ async fn open_with_shape(
             )
         }
     };
+    if let Some(native) = index_override {
+        remote_config = remote_config.with_native_index(&native);
+    }
+    // An explicit run option is the A/B arm; otherwise the prepared document's
+    // own key decides, and an absent key stays the engine's `native` default.
+    if let Some(visibility) = options.visibility {
+        remote_config.visibility = visibility;
+    }
+    if let Some(recovery) = options.recovery {
+        remote_config.recovery = recovery;
+    }
     if !remote_config.tls.transport.same_protocol(&transport) {
         return Err(format!(
             "{} requires transport {}",
@@ -967,6 +1071,9 @@ async fn open_with_shape(
             "owner_append_occupancy": remote_config.owner_append_occupancy,
             "pipelined_writes": remote_config.pipelined_writes,
             "leased_submit_redrain": remote_config.leased_submit_redrain,
+            "target_inflight": remote_config.target_inflight,
+            "max_wait_us": remote_config.max_wait_us,
+            "leased_min_batches_per_frame": remote_config.leased_min_batches_per_frame,
             "read_cache_bytes": remote_config.read_cache_bytes,
             "read_memory_allowance_bytes": remote_config.read_memory_allowance_bytes,
             "read_lanes": remote_config.effective_read_lanes(),
@@ -983,6 +1090,15 @@ async fn open_with_shape(
             .max(tidehunter::distributed::tcp::LIFECYCLE_TIMEOUT)
             .as_millis()
     );
+    // Recorded outside the configuration macro: its expansion already sits
+    // at serde_json's recursion limit, and one more key inside it exceeds
+    // the limit. The index assignment mirrors the lifecycle timeout above.
+    effective_configuration["client"]["leased_seal_mode"] =
+        serde_json::json!(remote_config.leased_seal_mode.as_str());
+    effective_configuration["client"]["publication_combine_budget_us"] =
+        serde_json::json!(remote_config.publication_combine_budget_us);
+    effective_configuration["client"]["publication_defer_finalize"] =
+        serde_json::json!(remote_config.publication_defer_finalize);
     let live = &remote_config.live_nvme;
     effective_configuration["live_leased_write_window"] =
         serde_json::json!(live.leased_write_window);
@@ -1012,6 +1128,9 @@ async fn open_with_shape(
     };
     let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
     let metrics_enabled = remote_config.index.metrics_enabled;
+    // The open consumes the document; keep the modes it opened with for the receipt.
+    let opened_visibility = remote_config.visibility;
+    let opened_recovery = remote_config.recovery;
     let (db, isolated_registry) = if local {
         #[cfg(all(feature = "test-utils", target_os = "linux"))]
         {
@@ -1091,6 +1210,23 @@ async fn open_with_shape(
     });
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
+    // The contract the coordinator actually opened with: an explicit run key,
+    // else the prepared document, else the engine's native default. Both modes
+    // are recorded even when they are the default, so a report never guesses.
+    effective_configuration["visibility"] = serde_json::json!(opened_visibility.as_str());
+    effective_configuration["recovery"] = serde_json::json!(opened_recovery.as_str());
+    effective_configuration["contract_modes"] = serde_json::json!({
+        "visibility": {
+            "mode": opened_visibility.as_str(),
+            "native_default": opened_visibility.is_native(),
+            "rule": "native: a write is visible when its own batch is inserted, no cross-owner prefix; global_prefix is opt-in",
+        },
+        "recovery": {
+            "contract": opened_recovery.as_str(),
+            "native_default": opened_recovery.is_default(),
+            "rule": "native: recovery replays every CRC-valid owner WAL frame; committed_witness is opt-in",
+        },
+    });
     effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();
@@ -1273,7 +1409,7 @@ impl TidehunterBackend {
             consistency: "single coordinator native index (LargeTable over the index WAL) with complete-batch owner allocation; RF1; no replication, serializable multi-key transaction, or failover".to_owned(),
             replication_factor: 1,
             measurement_boundary: format!(
-                "coordinator API on a dedicated benchmark worker through {} owner processing and the {} durability tier",
+                "coordinator API on the phase dispatch thread with one call in flight, or on a dedicated benchmark worker when the shard admits more than one, through {} owner processing and the {} durability tier",
                 self.backend_name.strip_prefix("tidehunter_").unwrap_or("transport"),
                 self.durability_tier
             ),
@@ -1285,9 +1421,32 @@ impl TidehunterBackend {
     }
 }
 
+/// Coordinator counters captured at a read-measurement boundary.
+///
+/// `crate::runner::MEASUREMENT_COORDINATOR_COUNTERS` is the source of truth: the
+/// boundary delta rejects the whole coordinator group when one exported name is
+/// absent, so the capture must be a superset of that list. `read_observation`
+/// also records a few counters that the delta does not export.
+fn captures_boundary_counter(name: &str) -> bool {
+    name == "read_singleflight_metadata_bytes"
+        || crate::runner::MEASUREMENT_COORDINATOR_COUNTERS.contains(&name)
+}
+
 impl KvBackend for TidehunterBackend {
     fn info(&self) -> BackendInfo {
         self.info()
+    }
+
+    // Every adapter call below completes inside the calling thread: the engine
+    // API is synchronous (`Db::get`, `Db::insert`, `commit`) and blocks for its
+    // io_uring flight, so the runner can issue it on the dispatch thread with
+    // one call in flight instead of waking a worker for the same wait.
+    fn dispatches_on_caller(&self) -> bool {
+        true
+    }
+
+    fn supports_read_profile(&self) -> bool {
+        true
     }
 
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -1328,21 +1487,7 @@ impl KvBackend for TidehunterBackend {
             .and_then(serde_json::Value::as_object_mut)
         {
             db.visit_timing_metrics(|name, value| {
-                if matches!(
-                    name,
-                    "read_singleflight_metadata_bytes"
-                        | "read_profile_live_inline"
-                        | "write_authority_prepare_ns"
-                        | "write_authority_admit_ns"
-                        | "write_authority_windows"
-                        | "write_authority_batches"
-                        | "read_profile_live_inline_fallback_drain"
-                        | "read_profile_live_inline_fallback_busy"
-                        | "read_profile_live_inline_fallback_grant"
-                        | "read_profile_live_inline_fallback_credit"
-                        | "read_profile_live_inline_fallback_paused"
-                        | "read_profile_live_inline_fallback_coalesced"
-                ) {
+                if captures_boundary_counter(name) {
                     coordinator.insert(name.to_owned(), serde_json::json!(value));
                 }
             });
@@ -1959,7 +2104,21 @@ impl KvBackend for TidehunterBackend {
 }
 
 impl TidehunterBackend {
-    fn close(&mut self) -> BackendResult<()> {
+    /// The distributed database this backend opened, while it is live.
+    pub fn distributed_database(&self) -> Option<&std::sync::Arc<sui::Db>> {
+        self.db.as_ref()
+    }
+
+    /// The configuration rows the open resolved and reported as evidence.
+    pub fn effective_configuration(&self) -> &serde_json::Value {
+        &self.effective_configuration
+    }
+
+    /// Graceful close: write the read evidence, drain the coordinator and
+    /// stop the leased fixture owners. Public so a paper stress client can
+    /// close at a known point and surface a failed close; `Drop` calls the
+    /// same close and records its errors in the evidence directory.
+    pub fn close(&mut self) -> BackendResult<()> {
         let mut errors = Vec::new();
         if let Err(error) = self.write_read_evidence() {
             errors.push(format!("read evidence export failed: {error}"));

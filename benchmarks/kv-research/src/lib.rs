@@ -24,11 +24,14 @@ pub mod config;
 pub mod relocation_fuel;
 pub mod report;
 pub mod runner;
+pub(crate) mod thread_cpu;
 pub mod workload;
 
 pub(crate) fn duration_ns(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
+#[cfg(all(feature = "test-utils", target_os = "linux"))]
+pub mod adoption_crash;
 pub(crate) mod leased_fixture;
 pub mod mainnet_replay;
 pub mod mainnet_trace;

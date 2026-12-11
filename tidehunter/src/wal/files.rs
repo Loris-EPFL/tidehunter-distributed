@@ -19,6 +19,10 @@ use std::sync::atomic::AtomicUsize;
 pub(crate) struct WalFiles {
     pub(crate) base_path: PathBuf,
     pub(crate) files: BTreeMap<WalFileId, Arc<File>>,
+    /// This load created file 0 because the directory held no WAL file. Every
+    /// byte of that file is a hole or a fallocated extent, so a writer starting
+    /// in it has nothing to clear; a reopened file may hold stale bytes.
+    pub(crate) created: bool,
     #[cfg(feature = "experimental-distributed")]
     pub(crate) read_pins: Option<BTreeMap<WalFileId, Arc<AtomicUsize>>>,
 }
@@ -62,12 +66,14 @@ impl WalFiles {
                 files.insert(WalFileId(id), Arc::new(file));
             }
         }
-        if files.is_empty() {
+        let created = files.is_empty();
+        if created {
             let file = Wal::open_file(&layout.wal_file_name(base_path, WalFileId(0)), layout)?;
             files.insert(WalFileId(0), Arc::new(file));
         }
         Ok(Self {
             base_path: base_path.to_path_buf(),
+            created,
             #[cfg(feature = "experimental-distributed")]
             read_pins: None,
             files,
@@ -111,6 +117,7 @@ impl WalFiles {
         );
         Ok(Self {
             base_path: base_path.to_path_buf(),
+            created: false,
             read_pins,
             files,
         })
@@ -168,6 +175,7 @@ impl WalFiles {
         (
             Self {
                 base_path: self.base_path.clone(),
+                created: self.created,
                 #[cfg(feature = "experimental-distributed")]
                 read_pins,
                 files,
@@ -193,6 +201,7 @@ impl WalFiles {
         }
         Self {
             base_path: self.base_path.clone(),
+            created: self.created,
             #[cfg(feature = "experimental-distributed")]
             read_pins,
             files,

@@ -251,7 +251,35 @@ fn an_open_live_exports_deadline_does_not_quarantine_the_subsystem() {
         "a deadline must not cache the subsystem as failed"
     );
     // The deadline poisoned nothing: the fixture grants still serve the member.
+    // A control exchange may have replaced the session, so the local fixtures
+    // adopt the current session (the owner would have issued new pins).
     lane.client.reactor.control_cap = None;
+    // Restore a covered export list: the fixture grants stand in for the
+    // owner's, so the serving read needs no control exchange after the
+    // deadline (this test measures the deadline classification alone).
+    lane.client.live_exports = Some((
+        1,
+        crate::distributed::tcp::LiveExportInfo {
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+            wal_file_bytes: 8192,
+            block_size: 4096,
+            exported_files: 2,
+        },
+        2,
+    ));
+    // Replace the session the zero-budget exchange broke, then bind the
+    // fixture grants to it: the serving read needs no further owner call.
+    let _ = lane
+        .client
+        .replace_read_session(Instant::now() + Duration::from_secs(1));
+    lane.cache.sync_client_session(&lane.client);
+    let session = lane.client.read_session();
+    let mut grants = grants;
+    for grant in &mut grants {
+        grant.session = session;
+    }
     lane.cache.grants = grants;
     let a = lane.a;
     let frame = member_frame(&lane.first, &a);

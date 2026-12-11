@@ -229,5 +229,51 @@ class RehearsalEndpoint(unittest.TestCase):
                     gcp_api.rehearsal_endpoint()
 
 
+class PermissionQuotaRetry(unittest.TestCase):
+    def opener(self, statuses):
+        import io
+        import urllib.error
+        calls = []
+        def open_(req, timeout):
+            calls.append(req.full_url)
+            status = statuses.pop(0)
+            if status != 200:
+                raise urllib.error.HTTPError(req.full_url, status, 'quota', {}, io.BytesIO(b'{}'))
+            return mock.MagicMock(__enter__=lambda s: io.BytesIO(
+                json.dumps({'permissions': ['compute.instances.create']}).encode()),
+                __exit__=lambda *a: False)
+        return open_, calls
+
+    def test_a_project_permission_check_outlasts_a_per_minute_quota(self):
+        open_, calls = self.opener([429, 429, 429, 200])
+        api = gcp_api.GoogleApi('mysten-research', token_provider=lambda: 't', opener=open_)
+        with mock.patch.object(gcp_api.time, 'sleep') as sleep:
+            self.assertEqual(api.project_permissions(['compute.instances.create']), ['compute.instances.create'])
+        self.assertEqual(len(calls), 4)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4])
+
+    def test_a_mutating_post_is_not_retried(self):
+        open_, calls = self.opener([429])
+        api = gcp_api.GoogleApi('mysten-research', token_provider=lambda: 't', opener=open_)
+        with self.assertRaises(gcp_api.ApiError):
+            api._request('POST', 'https://compute.googleapis.com/x', b'{}')
+        self.assertEqual(len(calls), 1)
+
+    def test_a_token_timeout_is_retried_like_the_request(self):
+        # On a saturated guest the metadata-server token fetch times out once.
+        import urllib.error
+        open_, calls = self.opener([200])
+        tokens = iter([urllib.error.URLError(TimeoutError('timed out')), 't'])
+        def token():
+            value = next(tokens)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        api = gcp_api.GoogleApi('mysten-research', token_provider=token, opener=open_)
+        with mock.patch.object(gcp_api.time, 'sleep'):
+            api._request('GET', 'https://storage.googleapis.com/x')
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

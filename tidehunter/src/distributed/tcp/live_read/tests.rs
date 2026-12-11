@@ -12,6 +12,9 @@ mod subsystem_tests;
 #[path = "reconnect_tests.rs"]
 mod reconnect_tests;
 
+#[path = "pin_table_tests.rs"]
+mod pin_table_tests;
+
 #[test]
 fn namespace_device_is_owned_before_the_cached_grant_is_retired() {
     let mut lane = lane(4);
@@ -158,13 +161,17 @@ pub(crate) fn register_permanent_local(
 /// lease, and register that controller's fixture namespace so the lane retry
 /// reconnects it. Drives the inline route and its controller verdict without a
 /// kernel controller and without depending on a warm lane read.
+///
+/// `token` is this lane's owner pin: the inventory keeps one live pin per
+/// token, so two lanes of one owner pass two tokens.
 pub(crate) fn install_owner_local_leased(
     cache: &mut LiveReadCache,
     client: &Client,
     node: &super::super::StorageNode,
     position: VersionPosition,
+    token: [u8; 16],
 ) -> bool {
-    let path = install_owner_local(cache, node, position);
+    let path = install_owner_local_token(cache, node, position, token);
     register_permanent_local(client, &position, &path);
     let config = client
         .live_config
@@ -213,12 +220,32 @@ pub(crate) fn arm_inline_short_read_loss(
     true
 }
 
+/// The owner pin token `install_owner_local` inserts. A test outside this
+/// module can check that the lane releases the real pin, not only its grant.
+pub(crate) const OWNER_LOCAL_PIN: [u8; 16] = [42; 16];
+
+/// Whether the owner's inventory still holds this live pin token.
+pub(crate) fn owner_holds_live_pin(node: &super::super::StorageNode, token: [u8; 16]) -> bool {
+    node.inventory.lock().live_pins.contains_key(&token)
+}
+
 /// Pin the owner's real WAL inode and open it as a local namespace. Only
 /// target/controller setup is replaced; validation and pin release are real.
 pub(crate) fn install_owner_local(
     cache: &mut LiveReadCache,
     node: &super::super::StorageNode,
     position: VersionPosition,
+) -> std::path::PathBuf {
+    install_owner_local_token(cache, node, position, OWNER_LOCAL_PIN)
+}
+
+/// [`install_owner_local`] with an explicit owner pin token. The inventory
+/// keeps one live pin per token, so two lanes of one owner need two tokens.
+pub(crate) fn install_owner_local_token(
+    cache: &mut LiveReadCache,
+    node: &super::super::StorageNode,
+    position: VersionPosition,
+    token: [u8; 16],
 ) -> std::path::PathBuf {
     use crate::distributed::nvmeof::live_storage::LiveTargetBinding;
     // The position names the member frame itself: no descriptor to derive it from.
@@ -245,14 +272,18 @@ pub(crate) fn install_owner_local(
         },
         segment,
     };
-    let token = [42; 16];
     let mut inventory = node.inventory.lock();
-    assert!(
-        inventory
-            .live_pins
-            .insert(token, (generation, vec![lease]))
-            .is_none()
-    );
+    // A repeated install is legal: the lane keeps an owner pin past its idle
+    // close, so the token of an earlier install may still be live here. The
+    // fixture guarantees one live pin per token, which `insert` replaces.
+    drop(inventory.live_pins.insert(
+        token,
+        crate::distributed::nvmeof::live_storage::LiveEpochPin {
+            epoch: generation,
+            session: 0,
+            files: vec![lease.into_read_pin()],
+        },
+    ));
     drop(inventory);
     install_existing_local(cache, location, token);
     path
@@ -273,10 +304,39 @@ pub(crate) fn install_existing_local(
     .unwrap();
     let io = LiveIo::new(namespace, 4, 65536, false).unwrap();
     let recorded = io.stats();
+    let authority = location.segment.epoch;
+    // The grant no longer owns the pin: the lane table does, so this fixture
+    // puts the token a resolve would have returned in the table too. The
+    // session is the lane's adopted one; a fresh cache starts at 1
+    // (`connect_shared` starts there).
+    let session = if cache.client_session == 0 {
+        1
+    } else {
+        cache.client_session
+    };
+    let generation = segment.generation;
+    let file = segment.file_index;
+    cache.clock += 1;
+    match cache.pin_index(authority, session, generation, file) {
+        // The lane kept the pin of an earlier install across its idle close.
+        Some(index) => {
+            cache.pins[index].token = token;
+            cache.pins[index].last_used = cache.clock;
+        }
+        None => cache.pins.push(LanePin {
+            authority,
+            session,
+            generation,
+            file,
+            token,
+            last_used: cache.clock,
+        }),
+    }
     cache.grants.push(Grant {
         id: cache.next_grant,
         scope: GrantScope::File(location),
-        token: Some(token),
+        authority,
+        session,
         io,
         inline_io: None,
         inline_recorded: LiveIoStats::default(),
@@ -349,6 +409,42 @@ fn cached_scalar_uses_separate_inline_queue_and_folds_stats() {
     let grant = &lane.cache.grants[0];
     assert_eq!(grant.recorded.read_requests, 1);
     assert_eq!(grant.inline_recorded.read_requests, 1);
+}
+
+#[test]
+fn cached_scalar_inline_read_uses_a_single_ring_enter() {
+    let mut lane = lane(4);
+    let namespace = LiveNamespace::open_local_file(
+        &lane._dir.path().join("wal-0"),
+        8192,
+        4096,
+        LiveNamespaceAccess::ReadOnly,
+    )
+    .unwrap();
+    // The interrupt fixture is the one every host can run: no IOPOLL probe.
+    lane.cache.grants[0].inline_io = Some(LiveIo::new(namespace, 1, 8191, false).unwrap());
+    assert!(lane.cache.inline_ready(&lane.a));
+    let before = lane.cache.grants[0].inline_io.as_ref().unwrap().stats();
+    let inline = lane
+        .cache
+        .read_inline_cached(
+            &lane.client,
+            &lane.a,
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    let after = lane.cache.grants[0].inline_io.as_ref().unwrap().stats();
+    assert_eq!(
+        after.enters - before.enters,
+        1,
+        "one inline read must issue exactly one io_uring enter"
+    );
+    assert_eq!(after.submissions - before.submissions, 1);
+    assert_eq!(after.submit_calls - before.submit_calls, 1);
+    lane.submit(vec![lane.a]);
+    let mut done = lane.collect(1);
+    assert_eq!(done.pop().unwrap().result.unwrap(), inline);
 }
 
 #[test]
@@ -576,9 +672,12 @@ fn idle_wait_blocks_without_spinning_and_a_waker_ends_it() {
 }
 
 struct Lane {
-    _dir: tempdir::TempDir,
-    client: Client,
+    // Fields drop in declaration order, so the cache goes before the client.
+    // A cached grant holds a controller lease; the pool is owned by the client
+    // and aborts in `Drop` while a lease user exists. Production stops every
+    // lane (`LiveReadCache::shutdown`) before its clients and pool go.
     cache: LiveReadCache,
+    client: Client,
     metrics: Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>,
     first: CompleteBatch,
     second: CompleteBatch,
@@ -586,6 +685,9 @@ struct Lane {
     b: VersionPosition,
     // Keeps the node behind the client alive.
     _running: super::super::tests::multiplexed::Running,
+    // Last: the controller pool's fixture controllers unlink their files from
+    // this directory in `Drop`.
+    _dir: tempdir::TempDir,
 }
 
 /// The member position of a fixture batch's first record at `batch_address`.
@@ -712,7 +814,8 @@ fn lane(slots: usize) -> Lane {
                 offset: 0,
                 len: 0,
             }),
-            token: Some([file as u8; 16]),
+            authority: 1,
+            session: 1,
             io,
             inline_io: None,
             inline_recorded: LiveIoStats::default(),
@@ -782,9 +885,9 @@ fn subsystem_timeout_cancel_and_decode_errors_do_not_quarantine() {
 fn subsystem_io_errors_quarantine_inline_and_lane_reads() {
     for inline in [false, true] {
         let mut lane = subsystem_lane();
-        lane.cache.grants[0]
-            .io
-            .override_next_completion_result(-libc::EIO);
+        // Both routes number this request with the next flight id.
+        let flight = lane.cache.next_flight;
+        lane.cache.grants[0].io.override_read_eio_exhausted(flight);
         let a = lane.a;
         if inline {
             assert!(
@@ -837,7 +940,8 @@ fn subsystem_lane() -> Lane {
             file_bytes: 8192,
             slots,
         },
-        token: None,
+        authority: 1,
+        session: 1,
         io,
         inline_io: None,
         inline_recorded: LiveIoStats::default(),
@@ -850,6 +954,9 @@ fn subsystem_lane() -> Lane {
         lease: None,
     });
     lane.client.expected.wal_file_bytes = 8192;
+    // This fixture fakes the owner's permanent export with a local pool; there
+    // is no live target to grant a real pin.
+    lane.client.synthetic_permanent_pin = true;
     lane
 }
 
@@ -909,7 +1016,6 @@ fn shared_grant_route_names_the_opened_member() {
             file_bytes: 8192,
             slots: vec![None; 1024],
         },
-        None,
         7,
         LiveNamespaceAccess::ReadShared,
         Instant::now() + Duration::from_secs(1),
@@ -959,7 +1065,8 @@ fn subsystem_grant_reads_two_files_as_two_flights_and_checks_generation() {
     let mut second = Grant {
         id: lane.cache.grants[0].id + 100,
         scope: second_generation,
-        token: None,
+        authority: 1,
+        session: 1,
         io: LiveIo::new(
             LiveNamespace::open_local_file(
                 &lane._dir.path().join("wal-0"),
@@ -1005,7 +1112,7 @@ fn subsystem_grant_reads_two_files_as_two_flights_and_checks_generation() {
     );
     assert_eq!(lane.metrics.snapshot().counts.completed_read_ops, 2);
     assert_eq!(lane.metrics.snapshot().counts.metadata_requests, 0);
-    lane.cache.close(&mut lane.client, 1).unwrap();
+    lane.cache.close(&mut lane.client).unwrap();
     assert!(lane.cache.unreleased.is_empty());
 }
 
@@ -1013,7 +1120,7 @@ fn subsystem_grant_reads_two_files_as_two_flights_and_checks_generation() {
 fn failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures() {
     let mut lane = subsystem_lane();
     lane.cache.fail_grant(&lane.client, 0, &"test I/O failure");
-    lane.cache.retire_broken(&mut lane.client, 1);
+    lane.cache.retire_broken(&mut lane.client);
     assert!(lane.cache.grants.is_empty());
     assert!(lane.cache.failed_subsystems.contains(&(1, 0)));
     let before = lane.metrics.snapshot().counts;
@@ -1062,7 +1169,7 @@ fn failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures() {
 #[test]
 fn healthy_subsystem_retirement_does_not_block_later_use() {
     let mut lane = subsystem_lane();
-    lane.cache.retire(&mut lane.client, 1, 0).unwrap();
+    lane.cache.retire(&mut lane.client, 0).unwrap();
     assert!(lane.cache.failed_subsystems.is_empty());
     assert!(lane.cache.unreleased.is_empty());
     use crate::distributed::nvmeof::{
@@ -1130,7 +1237,7 @@ fn healthy_subsystem_retirement_does_not_block_later_use() {
         let done = lane.collect(1);
         assert_eq!(done[0].result.as_ref().unwrap(), &vec![frame]);
         assert!(lane.cache.inline_ready(&lane.b));
-        lane.cache.retire(&mut lane.client, 1, 0).unwrap();
+        lane.cache.retire(&mut lane.client, 0).unwrap();
         assert!(lane.cache.failed_subsystems.is_empty());
     }
     let counts = lane.metrics.snapshot().counts;
@@ -1389,7 +1496,7 @@ fn drain_cancels_in_flight_requests_and_waits_for_every_cqe() {
     assert_eq!(lane.cache.in_flight(), 0);
     // Closing with requests in flight is refused.
     lane.submit(vec![a]);
-    assert!(lane.cache.close(&mut lane.client, 1).is_err());
+    assert!(lane.cache.close(&mut lane.client).is_err());
     lane.collect(1);
 }
 
@@ -1413,10 +1520,14 @@ fn owner_release_control_retires_real_file_pin_and_rejects_wrong_epoch() {
     log.persist_through(appended).unwrap();
     let lease = log.resolve_live_record(&reference).unwrap();
     let token = [42; 16];
-    node.inventory
-        .lock()
-        .live_pins
-        .insert(token, (1, vec![lease]));
+    node.inventory.lock().live_pins.insert(
+        token,
+        crate::distributed::nvmeof::live_storage::LiveEpochPin {
+            epoch: 1,
+            session: 0,
+            files: vec![lease.into_read_pin()],
+        },
+    );
     assert!(
         node.handle(
             Request::ReleaseLiveEpochPin { epoch: 2, token },
@@ -1477,18 +1588,35 @@ fn failed_release_retains_token_for_later_cleanup() {
         }
     };
     let token = [43; 16];
-    running
-        .node
-        .inventory
-        .lock()
-        .live_pins
-        .insert(token, (1, vec![lease]));
+    running.node.inventory.lock().live_pins.insert(
+        token,
+        crate::distributed::nvmeof::live_storage::LiveEpochPin {
+            epoch: 1,
+            session: 0,
+            files: vec![lease.into_read_pin()],
+        },
+    );
     let mut cache = LiveReadCache::default();
-    cache.unreleased.push(token);
-    assert!(cache.close(&mut client, 2).is_err());
-    assert_eq!(cache.unreleased, vec![token]);
+    // The token is recorded under the wrong authority: the owner refuses the
+    // release and the lane retains the token for a later attempt.
+    cache.unreleased.push(UnreleasedPin {
+        authority: 2,
+        session: 1,
+        token,
+    });
+    assert!(cache.close(&mut client).is_err());
+    assert_eq!(
+        cache.unreleased,
+        vec![UnreleasedPin {
+            authority: 2,
+            session: 1,
+            token,
+        }]
+    );
     assert!(running.node.inventory.lock().live_pins.contains_key(&token));
-    cache.close(&mut client, 1).unwrap();
+    // A later attempt that names the authority the owner stored succeeds.
+    cache.unreleased[0].authority = 1;
+    cache.close(&mut client).unwrap();
     assert!(cache.unreleased.is_empty());
     assert!(!running.node.inventory.lock().live_pins.contains_key(&token));
 }
@@ -1615,7 +1743,6 @@ fn pooled_file_grants() -> (
             1,
             target,
             GrantScope::File(location),
-            None,
             file + 1,
             LiveNamespaceAccess::ReadOnly,
             deadline,
@@ -1644,7 +1771,7 @@ fn idle_sibling_grant_of_the_victim_subsystem_does_not_defer_retirement() {
         "both idle grants still pin the shared subsystem lease"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &[0])
         .unwrap();
     let ids: Vec<u64> = lane.cache.grants.iter().map(|grant| grant.id).collect();
     assert!(
@@ -1677,7 +1804,7 @@ fn in_flight_victim_read_still_defers_retirement() {
         "the victim read is in flight"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &[0])
         .unwrap();
     let ids: Vec<u64> = lane.cache.grants.iter().map(|grant| grant.id).collect();
     assert_eq!(
@@ -1694,11 +1821,981 @@ fn in_flight_victim_read_still_defers_retirement() {
     // The read drains: retirement then completes on the next pass.
     lane.cache
         .fail_grant(&lane.client, 0, &TcpError::new("test drain"));
-    lane.cache.retire_broken(&mut lane.client, 1);
+    lane.cache.retire_broken(&mut lane.client);
     assert_eq!(
         pool.evict_files(partition, 1, 8192, &[0], deadline)
             .unwrap(),
         RetirementResult::Completed,
         "retirement completes once the victim read is drained"
     );
+}
+
+/// Reap an abandoned inline operation with observed progress, bounded by the
+/// module's one patience constant.
+fn wait_for_inline_residue(lane: &mut Lane, id: u64) {
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        let mut done = Vec::new();
+        lane.cache
+            .poll(&mut lane.client, 1, &mut done)
+            .expect("the residue poll succeeds");
+        if !lane.cache.inline_pending_ids.contains(&id) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned inline CQE did not arrive within the test bound"
+        );
+        lane.cache
+            .wait(Duration::from_millis(10))
+            .expect("the residue wait succeeds");
+    }
+}
+
+/// A3: a registered inline flight keeps the lane from draining or closing.
+#[test]
+fn drain_and_close_refuse_while_an_inline_flight_is_registered() {
+    let mut lane = lane(4);
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let mut done = Vec::new();
+    let error = lane
+        .cache
+        .drain(&mut lane.client, 1, &mut done)
+        .expect_err("a registered inline flight blocks the drain");
+    assert!(
+        error.to_string().contains("inline reads in flight"),
+        "the drain names the inline flight: {error}"
+    );
+    let before_close = lane.cache.grants.len();
+    lane.cache
+        .close(&mut lane.client)
+        .expect("a close that races an inline flight defers its grant release");
+    assert_eq!(
+        lane.cache.grants.len(),
+        before_close,
+        "the deferred close keeps the grant the inline flight reads"
+    );
+    let (stored, handed) = lane.cache.finish_inline(&handle);
+    assert!(stored.is_none(), "the flight had no terminal result");
+    assert!(!handed, "the only flight has no successor");
+    lane.cache
+        .drain(&mut lane.client, 1, &mut done)
+        .expect("the drained lane retires the abandoned ring operation");
+}
+
+/// A3: retiring a grant waits until no inline flight references it.
+#[test]
+fn grant_retirement_waits_for_the_inline_refcount() {
+    let mut lane = lane(4);
+    let grant_id = lane.cache.grants[0].id;
+    let index = |lane: &Lane| {
+        lane.cache
+            .grants
+            .iter()
+            .position(|grant| grant.id == grant_id)
+            .expect("the inline grant is cached")
+    };
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let at = index(&lane);
+    let error = lane
+        .cache
+        .retire(&mut lane.client, at)
+        .expect_err("a grant with a registered inline flight stays pinned");
+    assert!(
+        error.to_string().contains("I/O in flight"),
+        "the refusal names the in-flight read: {error}"
+    );
+    assert!(
+        lane.cache.grants.iter().any(|grant| grant.id == grant_id),
+        "the grant with an inline flight keeps its pin"
+    );
+    let (stored, handed) = lane.cache.finish_inline(&handle);
+    assert!(stored.is_none(), "the flight had no terminal result");
+    assert!(!handed, "the only flight has no successor");
+    let id = handle.flight.id();
+    wait_for_inline_residue(&mut lane, id);
+    // The refcount gate now passes. This fixture's synthetic pin token has no
+    // owner-side pin, so the release itself may fail; the gate must not.
+    let at = index(&lane);
+    match lane.cache.retire(&mut lane.client, at) {
+        Ok(()) => {}
+        Err(error) => assert!(
+            !error.to_string().contains("I/O in flight"),
+            "the refcount gate refused after the flight retired: {error}"
+        ),
+    }
+    assert!(
+        !lane.cache.grants.iter().any(|grant| grant.id == grant_id),
+        "the grant retires once no inline flight references it"
+    );
+}
+
+/// A3: a caller that leaves before its CQE keeps the ring operation and its
+/// buffer charged; a later progress call discards the result and returns the
+/// credit. A deadline never frees or reuses the DMA buffer.
+#[test]
+fn abandoned_inline_flight_keeps_its_credit_until_the_cqe() {
+    let mut lane = lane(4);
+    let before = lane.cache.grants[0].inline_io().credit();
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let charged = lane.cache.grants[0].inline_io().credit();
+    assert!(
+        charged.0 < before.0 || charged.1 < before.1,
+        "the submitted flight takes ring credit: before {before:?}, after {charged:?}"
+    );
+    let id = handle.flight.id();
+    let (stored, _) = lane.cache.finish_inline(&handle);
+    assert!(stored.is_none(), "the caller left before its CQE");
+    assert!(
+        lane.cache.inline_pending_ids.contains(&id),
+        "the abandoned id stays reserved so its late CQE is not a lane flight"
+    );
+    let still_charged = lane.cache.grants[0].inline_io().credit();
+    assert_eq!(
+        still_charged, charged,
+        "the terminal CQE has not retired, so the credit stays charged"
+    );
+    wait_for_inline_residue(&mut lane, id);
+    assert!(
+        !lane.cache.inline_pending_ids.contains(&id),
+        "the observed CQE releases the abandoned id"
+    );
+    assert_eq!(
+        lane.cache.grants[0].inline_io().credit(),
+        before,
+        "the ring credit returns after the terminal CQE"
+    );
+}
+
+/// Install a dedicated inline ring on one cached file grant, as a lane with
+/// `poll_queues > 0` does. Inline flights then no longer share the lane ring.
+fn dedicated_inline_ring(lane: &mut Lane, file: usize) {
+    let path = lane._dir.path().join(format!("wal-{file}"));
+    let namespace =
+        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
+            .expect("the grant file opens as a read namespace");
+    let io = LiveIo::new(namespace, 4, 16 * (4096 + 4095), false).expect("the inline ring builds");
+    assert_eq!(
+        lane.cache.grants[file].id,
+        file as u64 + 1,
+        "grants are cached in file order"
+    );
+    lane.cache.grants[file].inline_io = Some(io);
+}
+
+/// A3: one failed inline completion must not poison the lane through another
+/// flight's late CQE. The failed leader force-completes every flight of its
+/// grant, but a CQE that has not been harvested keeps its id reserved, so the
+/// lane discards it instead of reporting an unknown completion.
+#[test]
+fn a_force_failed_inline_flight_keeps_its_id_until_the_cqe() {
+    let mut lane = lane(4);
+    let position = lane.a;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first_id = lane.cache.next_inline_id();
+    // Hold the second flight's terminal completion: the ring retired it, but
+    // the cache has not harvested it, like a CQE still in the queue.
+    lane.cache.grants[0].io.hold_completions(&[first_id + 1]);
+    let first = lane
+        .cache
+        .begin_inline(&position, deadline, None)
+        .expect("the cached grant starts the first inline flight");
+    let second = lane
+        .cache
+        .begin_inline(&position, deadline, None)
+        .expect("the cached grant starts the second inline flight");
+    assert_eq!(
+        (first.flight.id(), second.flight.id()),
+        (first_id, first_id + 1),
+        "the flights take consecutive inline ids"
+    );
+    lane.cache.grants[0]
+        .io
+        .override_read_eio_exhausted(first_id);
+    // The first caller is the leader. Drive its ring until the failing CQE is
+    // harvested, which force-completes the second flight.
+    let bound = Instant::now() + PROGRESS_CAP;
+    loop {
+        let _ = lane.cache.inline_progress(&first, None);
+        if first.flight.is_done() {
+            break;
+        }
+        assert!(
+            Instant::now() < bound,
+            "the injected failing completion did not arrive"
+        );
+        let _ = lane.cache.wait(Duration::from_millis(10));
+    }
+    assert!(
+        second.flight.is_done(),
+        "one failed completion force-completes every flight of the grant"
+    );
+    // Harvest the second operation into the held slot, so the release below
+    // delivers a completion the cache has not seen, exactly like a late CQE.
+    let bound = Instant::now() + PROGRESS_CAP;
+    while lane.cache.grants[0].io.outstanding() != 0 {
+        let _ = lane.cache.inline_progress(&second, None);
+        assert!(
+            Instant::now() < bound,
+            "the second completion did not retire into its held slot"
+        );
+        let _ = lane.cache.wait(Duration::from_millis(10));
+    }
+    let (first_result, _) = lane.cache.finish_inline(&first);
+    let (second_result, _) = lane.cache.finish_inline(&second);
+    assert!(
+        first_result
+            .expect("the first flight carries a result")
+            .is_err(),
+        "the injected EIO fails the first flight"
+    );
+    assert!(
+        second_result
+            .expect("the second flight carries a result")
+            .is_err(),
+        "the second flight fails with the grant"
+    );
+    assert!(
+        lane.cache.inline_pending_ids.contains(&(first_id + 1)),
+        "the unharvested CQE keeps its id reserved"
+    );
+    // Harvest the held CQE with a lane request outstanding, so `poll` runs
+    // its main loop exactly as the worker does.
+    lane.cache.grants[0].io.release_held();
+    lane.submit(vec![lane.b]);
+    let done = lane.collect(1);
+    assert!(
+        !lane.cache.inline_pending_ids.contains(&(first_id + 1)),
+        "the harvested late CQE releases its id"
+    );
+    assert!(
+        done[0].result.is_ok(),
+        "the lane request is served, not poisoned by the late inline CQE"
+    );
+}
+
+/// A3: an abandoned inline flight on one dedicated ring is reaped while a live
+/// flight exists on another ring. Only the grant with a live flight defers to
+/// its leader; without this, the abandoned ring keeps its slot, DMA buffer and
+/// owner pin until every inline flight of the lane ends.
+///
+/// The lane worker does not poll while an inline flight holds the lane, so the
+/// live flight's leader turn is the only reaper. This test drives that turn.
+#[test]
+fn abandoned_inline_residue_is_reaped_beside_a_live_flight() {
+    let mut lane = lane(4);
+    dedicated_inline_ring(&mut lane, 0);
+    dedicated_inline_ring(&mut lane, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let abandoned = lane
+        .cache
+        .begin_inline(&lane.a, deadline, None)
+        .expect("the first grant starts an inline flight");
+    let abandoned_id = abandoned.flight.id();
+    let (stored, _) = lane.cache.finish_inline(&abandoned);
+    assert!(stored.is_none(), "the abandoned caller left before its CQE");
+    assert!(
+        lane.cache.inline_pending_ids.contains(&abandoned_id),
+        "the abandoned id stays reserved until its CQE"
+    );
+    let live = lane
+        .cache
+        .begin_inline(&lane.b, deadline, None)
+        .expect("the second grant starts a live inline flight");
+    let live_id = live.flight.id();
+    // Keep the live flight pending, so its leader turn cannot finish it and
+    // the lane stays in the inline-active epoch.
+    lane.cache.hold_inline_completions(&[live_id]);
+    assert!(
+        !lane.cache.inline_grants.is_empty(),
+        "the live flight is registered while the residue is reaped"
+    );
+    let bound = Instant::now() + PROGRESS_CAP;
+    loop {
+        let _ = lane.cache.inline_progress(&live, None);
+        if !lane.cache.inline_pending_ids.contains(&abandoned_id) {
+            break;
+        }
+        assert!(
+            Instant::now() < bound,
+            "the abandoned ring was not reaped on the leader turn"
+        );
+        let _ = lane.cache.wait(Duration::from_millis(10));
+    }
+    assert!(
+        !lane.cache.inline_pending_ids.contains(&abandoned_id),
+        "the abandoned ring is reaped"
+    );
+    assert_eq!(
+        lane.cache.grants[0]
+            .inline_io
+            .as_ref()
+            .expect("the first grant keeps its inline ring")
+            .outstanding(),
+        0,
+        "the abandoned ring owns no operation after the reap"
+    );
+    assert!(
+        lane.cache.inline_pending_ids.contains(&live_id),
+        "the live flight's completion is left to its leader"
+    );
+    assert!(
+        !live.flight.is_done(),
+        "the reap did not complete the live flight"
+    );
+    match lane.cache.retire(&mut lane.client, 0) {
+        Ok(()) => {}
+        Err(error) => assert!(
+            !error.to_string().contains("I/O in flight"),
+            "the reaped grant retires beside the live flight: {error}"
+        ),
+    }
+    assert!(
+        lane.cache.grants.iter().all(|grant| grant.id != 1),
+        "the abandoned grant is released"
+    );
+    // Harvest the live flight so the cache owns no DMA at drop.
+    lane.cache.release_inline_held();
+    let bound = Instant::now() + PROGRESS_CAP;
+    loop {
+        let _ = lane.cache.inline_progress(&live, None);
+        if live.flight.is_done() {
+            break;
+        }
+        assert!(
+            Instant::now() < bound,
+            "the live inline completion did not arrive"
+        );
+        let _ = lane.cache.wait(Duration::from_millis(10));
+    }
+    let (live_result, _) = lane.cache.finish_inline(&live);
+    assert_eq!(
+        live_result
+            .expect("the live flight carries a result")
+            .expect("the live flight succeeds")
+            .len(),
+        1,
+        "the live flight returns its member"
+    );
+}
+
+/// A3: an inline submission records the grant hit and the lane occupancy, as
+/// the exclusive route did, so the multi-flight route stays observable.
+#[test]
+fn inline_submission_records_the_grant_hit_and_lane_occupancy() {
+    let mut lane = lane(4);
+    let counters = lane
+        .metrics
+        .register()
+        .expect("the lane registers counters");
+    lane.cache.set_lane_context(
+        Some(Arc::clone(&counters)),
+        Some(Duration::from_secs(10)),
+        None,
+        0,
+    );
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let counts = lane.metrics.snapshot().counts;
+    assert_eq!(counts.grant_hits, 1, "the inline submission is a grant hit");
+    assert_eq!(
+        counts.lane_inflight_samples, 1,
+        "the inline submission samples the lane occupancy"
+    );
+    assert_eq!(
+        counts.lane_inflight_request_max, 1,
+        "one inline flight is in flight on the lane"
+    );
+    assert_eq!(
+        counts.lane_inflight_op_max, 1,
+        "the inline flight owns one ring operation"
+    );
+    // Harvest and retire the flight so the cache owns no DMA at drop.
+    let bound = Instant::now() + PROGRESS_CAP;
+    loop {
+        let _ = lane.cache.inline_progress(&handle, None);
+        if handle.flight.is_done() {
+            break;
+        }
+        assert!(
+            Instant::now() < bound,
+            "the inline completion did not arrive"
+        );
+        let _ = lane.cache.wait(Duration::from_millis(10));
+    }
+    let (result, _) = lane.cache.finish_inline(&handle);
+    assert!(
+        result.expect("the flight carries a result").is_ok(),
+        "the inline read succeeds"
+    );
+}
+
+/// Whether `poll(2)` reports `fd` readable now.
+fn readable(fd: RawFd) -> bool {
+    let mut entry = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized pollfd for a descriptor that stays open for the
+    // call; a zero timeout does not block.
+    let ready = unsafe { libc::poll(&mut entry, 1, 0) };
+    ready > 0 && entry.revents != 0
+}
+
+/// Harvest and retire one inline flight so the cache owns no DMA at drop.
+fn retire_inline(lane: &mut Lane, handle: &InlineHandle) -> Vec<Bytes> {
+    let bound = Instant::now() + PROGRESS_CAP;
+    loop {
+        let _ = lane.cache.inline_progress(handle, None);
+        if handle.flight.is_done() {
+            break;
+        }
+        assert!(
+            Instant::now() < bound,
+            "the inline completion did not arrive"
+        );
+        let _ = lane.cache.wait(Duration::from_millis(10));
+    }
+    let (result, _) = lane.cache.finish_inline(handle);
+    result
+        .expect("the flight carries a result")
+        .expect("the inline read succeeds")
+}
+
+/// C4: a wake with no registered sleeper must not write the eventfd, and a
+/// registered sleeper must be woken through it.
+#[test]
+fn a_wake_writes_the_eventfd_only_for_a_registered_sleeper() {
+    let mut lane = lane(4);
+    let _ = lane.cache.waker().expect("the lane creates its waker");
+    let fd = lane
+        .cache
+        .inline_waker_fd()
+        .expect("the lane has an eventfd");
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    handle.flight.wake();
+    assert!(
+        !readable(fd),
+        "a wake with no poll sleeper writes no eventfd"
+    );
+    handle.flight.begin_poll_wait();
+    handle.flight.wake();
+    assert!(
+        readable(fd),
+        "a registered sleeper is woken through the eventfd"
+    );
+    handle.flight.end_poll_wait();
+    super::drain_eventfd(fd).expect("the test drains the wake it caused");
+    assert_eq!(
+        retire_inline(&mut lane, &handle),
+        vec![member_frame(&lane.first, &lane.a)],
+        "the flight still completes with its member"
+    );
+}
+
+/// C4: the waker can read the sleeper count before the registration becomes
+/// visible. The sleeper's final epoch check must then see the wake, so no
+/// wake is lost. The order is forced here, not slept for.
+#[test]
+fn a_wake_before_the_sleeper_registers_is_seen_by_its_final_check() {
+    let mut lane = lane(4);
+    let _ = lane.cache.waker().expect("the lane creates its waker");
+    let handle = lane
+        .cache
+        .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)
+        .expect("the cached grant starts an inline flight");
+    let observed = handle.flight.wake_epoch();
+    // The wake runs before the registration: it reads a zero count and writes
+    // no eventfd.
+    handle.flight.wake();
+    handle.flight.begin_poll_wait();
+    assert_ne!(
+        handle.flight.wake_epoch(),
+        observed,
+        "the final check observes a wake the sleeper count missed"
+    );
+    handle.flight.end_poll_wait();
+    assert_eq!(
+        retire_inline(&mut lane, &handle),
+        vec![member_frame(&lane.first, &lane.a)],
+        "the flight still completes with its member"
+    );
+}
+
+/// A CQE the kernel posts ends the lane wait with `Ready`; the wait never
+/// reports a timeout while the request it waits for is outstanding.
+#[test]
+fn wait_ready_returns_ready_for_a_posted_completion() {
+    let mut lane = lane(4);
+    lane.submit(vec![lane.a]);
+    let waited = super::wait_ready(
+        std::iter::once(&mut lane.cache.grants[0].io),
+        None,
+        Duration::from_millis(50),
+    )
+    .expect("the wait returns without an error");
+    assert_eq!(
+        waited,
+        LiveReadWait::Ready,
+        "the posted CQE must end the wait"
+    );
+    // Harvest before the grant drops: `LiveIo::drop` aborts on an unretired
+    // operation, and the wait must never leave one behind.
+    let done = lane.collect(1);
+    assert_eq!(
+        done.len(),
+        1,
+        "the waited-on completion is harvested by the normal poll"
+    );
+}
+
+/// A wake that fired before the wait is drained instead of slept through; the
+/// waker check also runs before the enter, so a queued request is admitted
+/// without waiting for a completion.
+#[test]
+fn wait_ready_returns_woken_for_a_pending_lane_wake() {
+    let mut lane = lane(4);
+    let waker = lane.cache.waker().expect("the lane creates its waker");
+    let waker_fd = waker.0.as_raw_fd();
+    waker.wake().expect("the test fires the waker");
+    let waited = super::wait_ready(
+        std::iter::once(&mut lane.cache.grants[0].io),
+        Some(&waker),
+        Duration::from_millis(20),
+    )
+    .expect("the waker wait returns without an error");
+    assert_eq!(
+        waited,
+        LiveReadWait::Woken,
+        "a pending wake must end the wait"
+    );
+    assert!(
+        !readable(waker_fd),
+        "the wait must drain the wake it observed"
+    );
+}
+
+/// Without a completion or a wake the wait sleeps for its timeout and reports
+/// it, so the lane does not spin.
+#[test]
+fn wait_ready_times_out_when_nothing_completes() {
+    let mut lane = lane(4);
+    let timeout = Duration::from_micros(50);
+    let started = Instant::now();
+    let waited = super::wait_ready(std::iter::once(&mut lane.cache.grants[0].io), None, timeout)
+        .expect("the wait times out without an error");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        waited,
+        LiveReadWait::TimedOut,
+        "an idle ring must report its timeout"
+    );
+    assert!(
+        elapsed >= timeout,
+        "the wait must sleep for its timeout: {elapsed:?} < {timeout:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the wait must stop at its timeout: {elapsed:?}"
+    );
+}
+
+/// C4: `inline_wait_ready` drains the lane eventfd only when `poll(2)` reports
+/// it readable, so a wait the ring ends costs no eventfd read.
+#[test]
+fn inline_wait_ready_drains_only_a_reported_waker() {
+    let waker = LiveReadWaker::new().expect("the test creates an eventfd");
+    let ring = crate::distributed::sys::eventfd().expect("the test creates a ring eventfd");
+    let ring_fd = ring.as_raw_fd();
+    let waker_fd = waker.0.as_raw_fd();
+    // The ring fires and the waker is silent: the wait returns and no eventfd
+    // read happens.
+    waker.wake().expect("the test fires the waker");
+    super::drain_eventfd(waker_fd).expect("the test drains its own wake");
+    super::drain_eventfd(ring_fd).expect("the ring eventfd starts empty");
+    let one = 1u64;
+    // SAFETY: the descriptor is a live eventfd owned by `ring`; the buffer is
+    // eight readable bytes.
+    let written = unsafe { libc::write(ring_fd, (&raw const one).cast(), 8) };
+    assert_eq!(written, 8, "the test writes one ring wake");
+    super::inline_wait_ready(ring_fd, Some(waker_fd), Duration::from_millis(10))
+        .expect("the ring wake returns without an error");
+    assert!(
+        !readable(waker_fd),
+        "a waker poll did not report stays drained"
+    );
+    // The waker fires: the wait returns and drains exactly that wake.
+    waker.wake().expect("the test fires the waker");
+    super::inline_wait_ready(ring_fd, Some(waker_fd), Duration::from_secs(5))
+        .expect("the waker wake returns without an error");
+    assert!(
+        !readable(waker_fd),
+        "a reported waker is drained by the wait"
+    );
+    super::drain_eventfd(ring_fd).expect("the test drains the ring wake");
+}
+
+/// Whether this filesystem or kernel refuses polled I/O.
+fn iopoll_refused(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS))
+}
+
+/// Install a dedicated inline ring on one cached file grant, as a lane with
+/// `poll_queues > 0` does. `None` means this filesystem or kernel refuses
+/// polled I/O: the caller reports the skip instead of falling back silently.
+fn polled_inline_ring(lane: &mut Lane, file: usize) -> Option<()> {
+    let path = lane._dir.path().join(format!("wal-{file}"));
+    let namespace =
+        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
+            .expect("the grant file opens as a read namespace");
+    let mut io = match LiveIo::new(namespace, 4, 16 * (4096 + 4095), true) {
+        Ok(io) => io,
+        Err(LiveIoError::Io(error)) if iopoll_refused(error.raw_os_error()) => {
+            eprintln!("local filesystem or kernel rejects polled I/O: {error}");
+            return None;
+        }
+        Err(error) => panic!("polled inline ring setup failed: {error}"),
+    };
+    // Probe one polled read before the ring serves flights: a filesystem can
+    // accept the ring and refuse the operation.
+    io.submit_reads(1, &[(0, 64)], Instant::now() + Duration::from_secs(10))
+        .expect("the probe read is accepted");
+    let mut completions = match io.progress() {
+        Ok(completions) => completions,
+        Err(LiveIoError::Io(error)) if iopoll_refused(error.raw_os_error()) => {
+            eprintln!("local filesystem or kernel rejects polled I/O: {error}");
+            return None;
+        }
+        Err(error) => panic!("polled inline probe failed: {error}"),
+    };
+    let mut done = false;
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        if let Some(completion) = completions.pop() {
+            match completion.result {
+                Ok(LiveIoResult::Reads(_)) => done = true,
+                Err(LiveIoError::Io(error)) if iopoll_refused(error.raw_os_error()) => {
+                    eprintln!("local filesystem or kernel rejects polled I/O: {error}");
+                    return None;
+                }
+                result => panic!("unexpected polled inline probe result: {result:?}"),
+            }
+            break;
+        }
+        // The wait follows observed progress up to the module's patience
+        // bound. One empty 1 ms slice is not a failure: a loaded host can post
+        // a polled completion after several slices, and the next pass enters
+        // and harvests again.
+        if Instant::now() >= deadline {
+            break;
+        }
+        let _ = io
+            .wait(Duration::from_millis(1))
+            .expect("the probe wait runs");
+        completions = io.progress().expect("the probe completion is harvested");
+    }
+    assert!(done, "the polled probe read completed");
+    assert_eq!(io.outstanding(), 0, "the probe ring is clean");
+    assert_eq!(
+        lane.cache.grants[file].id,
+        file as u64 + 1,
+        "grants are cached in file order"
+    );
+    lane.cache.grants[file].inline_io = Some(io);
+    Some(())
+}
+
+/// M2: the inline I/O stage reaches a scrape under its own names, beside the
+/// lane route's `read_io` and never merged with it.
+#[test]
+fn the_inline_io_stage_is_exported_beside_read_io() {
+    use crate::distributed::nvmeof::live_metrics::{LiveNvmeMetrics, LiveTimingStage};
+    let metrics = LiveNvmeMetrics::new();
+    let counters = metrics.register().expect("the test registers a producer");
+    counters.record_timing(LiveTimingStage::ReadIo, 7_000, 1);
+    counters.record_timing(LiveTimingStage::ReadIoInline, 11_000, 3);
+    let registry = prometheus::Registry::new();
+    crate::distributed::nvmeof::live_prometheus::register(&registry, Arc::clone(&metrics))
+        .expect("the test registers the collector");
+    let families = registry.gather();
+    let value = |name: &str| {
+        families
+            .iter()
+            .find(|family| family.name() == name)
+            .map(|family| family.metric[0].counter.as_ref().unwrap().value())
+    };
+    let lane = value("tidehunter_nvmeof_live_read_io_seconds_total")
+        .expect("the lane route keeps its own stage");
+    let inline = value("tidehunter_nvmeof_live_read_io_inline_seconds_total")
+        .expect("the inline stage is exported");
+    assert!(
+        (lane - 7e-6).abs() < 1e-12,
+        "the lane stage keeps its own sum: {lane}"
+    );
+    assert!(
+        (inline - 11e-6).abs() < 1e-12,
+        "the inline stage carries its own sum: {inline}"
+    );
+    assert_eq!(
+        value("tidehunter_nvmeof_live_read_io_inline_samples_total"),
+        Some(3.0),
+        "the inline stage counts its own samples"
+    );
+}
+
+/// Start four inline flights on the grant's dedicated ring and reap them the
+/// way `wait_inline_flight` does: one leader, one non-blocking reap pass per
+/// loop, every flight finished before the caller's deadline.
+fn start_and_reap_four_inline_flights(lane: &mut Lane) -> (bool, Vec<Vec<Bytes>>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        match lane.cache.begin_inline(&lane.a, deadline, None) {
+            Ok(handle) => handles.push(handle),
+            Err(InlineBeginError::Credit) => break,
+            Err(InlineBeginError::Busy | InlineBeginError::Grant | InlineBeginError::Io(_)) => {
+                panic!("the dedicated inline ring refused a flight")
+            }
+        }
+    }
+    assert_eq!(
+        handles.len(),
+        4,
+        "four concurrent inline flights fit the ring credit"
+    );
+    let polled = lane.cache.inline_grant_polled(&handles[0]);
+    let bound = Instant::now() + PROGRESS_CAP;
+    let leader = &handles[0];
+    while handles.iter().any(|handle| !handle.flight.is_done()) {
+        assert!(
+            Instant::now() < bound,
+            "the dedicated ring did not complete every flight"
+        );
+        match lane.cache.inline_progress(leader, None) {
+            Ok(()) | Err(InlineProgressError::Flights(_)) => {}
+            Err(InlineProgressError::Ring(_)) => {
+                panic!("the dedicated ring reaps without a ring error")
+            }
+        }
+        if handles.iter().all(|handle| handle.flight.is_done()) {
+            break;
+        }
+        // A polled ring's reap pass already entered the kernel; a stuck
+        // operation must never hold the leader past its deadline, so each
+        // pass returns and the loop re-checks the bound.
+        std::hint::spin_loop();
+    }
+    let mut frames = Vec::with_capacity(handles.len());
+    for handle in &handles {
+        let (result, _) = lane.cache.finish_inline(handle);
+        frames.push(
+            result
+                .expect("the flight carries a result")
+                .expect("the inline read succeeds"),
+        );
+    }
+    (polled, frames)
+}
+
+/// A3 + L1: the leader's reap loop completes every flight of several
+/// concurrent inline callers on a dedicated ring, so no flight waits for its
+/// deadline.
+#[test]
+fn a_dedicated_inline_ring_reaps_every_concurrent_flight() {
+    let mut lane = lane(4);
+    dedicated_inline_ring(&mut lane, 0);
+    let (polled, frames) = start_and_reap_four_inline_flights(&mut lane);
+    assert!(!polled, "this grant owns an interrupt inline ring");
+    let expected = member_frame(&lane.first, &lane.a);
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            *frame,
+            vec![expected.clone()],
+            "flight {index} returns its member"
+        );
+    }
+}
+
+/// L1: the same reap on the polled ring a lane with `poll_queues > 0` uses.
+/// Each pass enters with `GETEVENTS, min_complete=0`, so a stuck operation
+/// cannot hold the leader past its deadline. Polled I/O needs a pollable block
+/// device; a filesystem that refuses it reports the skip instead of falling
+/// back.
+#[test]
+fn a_polled_inline_ring_reaps_every_concurrent_flight() {
+    let mut lane = lane(4);
+    let Some(()) = polled_inline_ring(&mut lane, 0) else {
+        return;
+    };
+    let (polled, frames) = start_and_reap_four_inline_flights(&mut lane);
+    assert!(polled, "the grant owns a polled inline ring");
+    let expected = member_frame(&lane.first, &lane.a);
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            *frame,
+            vec![expected.clone()],
+            "flight {index} returns its member"
+        );
+    }
+}
+
+/// The 4 us spin budget and its clock chunk, copied from the leased write
+/// wait (`live_client.rs`) so these measurements of a candidate read-path spin
+/// stay independent of production code that does not use one.
+const BENCH_SPIN_BUDGET: Duration = Duration::from_micros(4);
+const BENCH_SPIN_CHUNK: u32 = 64;
+
+/// Spin until `ready` or `budget`, as the candidate read-path wait would.
+fn bench_spin_until(budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    let mut spins = 0u32;
+    loop {
+        if ready() {
+            return true;
+        }
+        if spins == BENCH_SPIN_CHUNK {
+            if started.elapsed() >= budget {
+                return false;
+            }
+            spins = 0;
+        }
+        spins += 1;
+        std::hint::spin_loop();
+    }
+}
+
+/// In-process measurement of item 5: the `poll(2)` the lane wait uses and the
+/// timed `io_uring_enter(GETEVENTS)` it could use, on one real ring, plus what
+/// a spin miss costs. The enter measured 7-8x the poll call, which is why the
+/// lane wait keeps `poll`. Ignored: it prints numbers instead of asserting a
+/// threshold, so it never runs in the suite.
+///
+/// Run with `cargo test -p tidehunter --features experimental-distributed,test-utils
+/// --lib -- --exact distributed::tcp::live_read::tests::bench_lane_wait_enter_versus_poll
+/// --ignored --nocapture`.
+///
+/// Limits: a local-file ring, one thread, no coordinator, no fabric, dev
+/// profile. It measures the per-wait syscall cost, not the end-to-end read
+/// latency of a c1/c16 cell.
+#[test]
+#[ignore]
+fn bench_lane_wait_enter_versus_poll() {
+    let mut lane = lane(4);
+    const N: u64 = 20_000;
+    let fd = lane.cache.grants[0].io.ring_fd();
+    let started = Instant::now();
+    for _ in 0..N {
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd for a descriptor the grant owns, with
+        // a zero timeout so poll does not wait.
+        let _ = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    }
+    let poll_ns = started.elapsed().as_nanos() as f64 / N as f64;
+    let started = Instant::now();
+    for _ in 0..N {
+        lane.cache.grants[0]
+            .io
+            .wait(Duration::ZERO)
+            .expect("a zero-timeout enter on an idle ring");
+    }
+    let enter_ns = started.elapsed().as_nanos() as f64 / N as f64;
+    const SPINS: u64 = 2_000;
+    let started = Instant::now();
+    for _ in 0..SPINS {
+        assert!(
+            !bench_spin_until(BENCH_SPIN_BUDGET, || false),
+            "an unready spin must report no completion"
+        );
+    }
+    let spin_miss_ns = started.elapsed().as_nanos() as f64 / SPINS as f64;
+    println!(
+        "lane wait bench: poll(0) {poll_ns:.0} ns, enter(0) {enter_ns:.0} ns, \
+         spin miss {spin_miss_ns:.0} ns (budget {} ns)",
+        BENCH_SPIN_BUDGET.as_nanos()
+    );
+}
+
+/// In-process value of the pre-park spin on a real lane.
+///
+/// A spin only pays where the old wait would have parked: the CQE must become
+/// ready *inside* the budget, not already be posted when the check starts (the
+/// existing `wait_ready` readiness check covers that). This bench separates
+/// the two and reports the spin time of the genuine hits. Ignored: it prints
+/// numbers, and a dev profile makes the spin time pessimistic.
+///
+/// Run with `cargo test -p tidehunter --features experimental-distributed,test-utils
+/// --lib -- --exact distributed::tcp::live_read::tests::bench_wait_spin_hit_rate
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_wait_spin_hit_rate() {
+    let mut lane = lane(4);
+    // What the worker's pre-park spin would test: a lane ring that still owes
+    // an operation and already holds its CQE.
+    let ready = |cache: &mut LiveReadCache| {
+        cache
+            .grants
+            .iter_mut()
+            .any(|grant| ring_outstanding(&grant.io) > 0 && grant.io.completion_ready())
+    };
+    for depth in [1usize, 4] {
+        const ROUNDS: usize = 200;
+        let mut attempts = 0u64;
+        let mut ready_at_entry = 0u64;
+        let mut during = Vec::new();
+        for _ in 0..ROUNDS {
+            for _ in 0..depth {
+                lane.submit(vec![lane.a]);
+            }
+            let mut done = Vec::new();
+            lane.cache
+                .poll(&mut lane.client, 1, &mut done)
+                .expect("poll");
+            if done.is_empty() {
+                attempts += 1;
+                let spun = Instant::now();
+                if ready(&mut lane.cache) {
+                    ready_at_entry += 1;
+                } else if bench_spin_until(BENCH_SPIN_BUDGET, || ready(&mut lane.cache)) {
+                    during.push(spun.elapsed().as_nanos());
+                }
+            }
+            while done.len() < depth {
+                lane.cache
+                    .wait(Duration::from_secs(1))
+                    .expect("the lane wait");
+                lane.cache
+                    .poll(&mut lane.client, 1, &mut done)
+                    .expect("poll");
+            }
+        }
+        during.sort_unstable();
+        let p50 = during.get(during.len() / 2).copied().unwrap_or(0);
+        let max = during.last().copied().unwrap_or(0);
+        println!(
+            "lane spin depth {depth}: waits {attempts}, ready before the spin {ready_at_entry}, \
+             completed during the spin {} (spin p50 {p50} ns, max {max} ns, budget {} ns)",
+            during.len(),
+            BENCH_SPIN_BUDGET.as_nanos()
+        );
+    }
 }

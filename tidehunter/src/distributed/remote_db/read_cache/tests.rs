@@ -687,7 +687,7 @@ fn finishes_within_deadline<R: Send + 'static>(work: impl FnOnce() -> R + Send +
 }
 
 #[test]
-fn disabled_cache_takes_no_lock_and_counts_with_atomics() {
+fn disabled_cache_takes_no_lock_and_records_no_counter() {
     let cache = Arc::new(ReadCache::new(0));
     assert!(!cache.is_enabled());
     assert_eq!(ReadCache::metadata_bytes(0), 0);
@@ -728,22 +728,25 @@ fn disabled_cache_takes_no_lock_and_counts_with_atomics() {
         );
     }
     let stats = cache.stats();
-    assert_eq!(stats.misses, operations);
-    assert_eq!(stats.bypass_disabled, 2 * operations);
+    assert_eq!(stats.misses, 0, "a disabled cache records no miss");
+    assert_eq!(
+        stats.bypass_disabled, 0,
+        "a disabled cache records no bypass"
+    );
     assert_eq!(stats.retained_bytes, 0);
     assert_eq!(
         cache.per_keyspace_stats()[0].misses,
-        operations,
-        "per-keyspace misses are summed across stripes"
+        0,
+        "a disabled cache touches no per-keyspace counter"
     );
-    // Disabled misses spread over several stripes, not one hot counter.
-    let loaded = cache
-        .shard_stats()
-        .shards
-        .iter()
-        .filter(|shard| shard.misses != 0)
-        .count();
-    assert!(loaded > 1);
+    assert!(
+        cache
+            .shard_stats()
+            .shards
+            .iter()
+            .all(|shard| shard.misses == 0),
+        "a disabled cache touches no shard counter"
+    );
 }
 
 #[test]

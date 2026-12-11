@@ -1,0 +1,9 @@
+{
+  "duration": {"secs": 300, "nanos": 0},
+  "num_error_txes": 3,
+  "num_expected_error_txes": 0,
+  "num_success_txes": 74951,
+  "num_success_cmds": 74951,
+  "total_gas_used": 123456789,
+  "latency_ms": {"buckets": [], "count": 74951}
+}

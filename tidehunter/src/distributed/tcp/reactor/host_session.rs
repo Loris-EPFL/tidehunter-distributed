@@ -1,10 +1,12 @@
 //! Host session routing (server) and the host-scope client.
 //!
 //! The first request of every owner-host session decides its binding:
-//! `Status { database: Some(id) }` hands the session, with that first request,
-//! to the database's ordinary loop; `Status { database: None }` keeps it at host scope.
-//! only Status, ProvisionDatabase and DropDatabase are served, one at a
-//! time. The binding never changes afterwards.
+//! `Status { database: Some(id) }` or a bound `SessionProbe { database:
+//! Some(id) }` hands the session, with that first request, to the database's
+//! ordinary loop; `Status { database: None }` keeps it at host scope, where
+//! only Status, ProvisionDatabase and DropDatabase are served, one at a time.
+//! A `SessionProbe` is never host-scoped: the write resume always binds one
+//! database. The binding never changes afterwards.
 
 use super::super::host::actor::{ActorHandle, DropRequest, ProvisionRequest};
 use super::super::host::{DatabaseProvisionSpec, HostCore, HostStatus};
@@ -83,9 +85,33 @@ fn send_response(
     Ok(())
 }
 
+/// The database a first owner-host request binds, or the handshake refusal.
+///
+/// `Status` keeps its two scopes; `SessionProbe` is bindable only to one
+/// database, and both carry the protocol check. Everything else is refused
+/// before the session can route anywhere.
+fn first_request_binding(request: &Request) -> Result<Option<[u8; 16]>, TcpError> {
+    match request {
+        Request::Status {
+            protocol: PROTOCOL,
+            database,
+        } => Ok(*database),
+        Request::SessionProbe {
+            protocol: PROTOCOL,
+            database: Some(database),
+        } => Ok(Some(*database)),
+        _ => Err(TcpError::new("status/protocol handshake required")),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the host session context is one connection's fixed inputs; a struct only renames them"
+)]
 pub(in super::super) fn serve_host_session(
     core: &Arc<HostCore>,
     actor: &ActorHandle,
+    session_id: u64,
     mut stream: Session,
     limits: TcpLimits,
     shutdown: &AtomicBool,
@@ -106,17 +132,7 @@ pub(in super::super) fn serve_host_session(
             "invalid, duplicate or nonmonotonic request ID",
         ));
     }
-    let bound = match &first.body {
-        Request::Status {
-            protocol: PROTOCOL,
-            database: Some(database),
-        } => Some(*database),
-        Request::Status {
-            protocol: PROTOCOL,
-            database: None,
-        } => None,
-        _ => return Err(TcpError::new("status/protocol handshake required")),
-    };
+    let bound = first_request_binding(&first.body)?;
     if let Some(database) = bound {
         let Some(node) = core.route(&database) else {
             // Typed absence for the coordinator, then close the session.
@@ -134,6 +150,7 @@ pub(in super::super) fn serve_host_session(
         let deadline = Instant::now() + first.body.timeout(limits.io_timeout);
         return serve_session(
             &node,
+            session_id,
             stream,
             limits,
             shutdown,
@@ -448,3 +465,7 @@ impl HostClient {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "host_session_tests.rs"]
+mod tests;

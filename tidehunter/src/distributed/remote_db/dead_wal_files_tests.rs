@@ -14,7 +14,9 @@
 //!
 //! Ordinary files never qualify the Linux target; kernel namespace drain is
 //! the CI kernel job's to prove.
-use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
+use super::pipeline_tests::{
+    open_live_fixture_host, test_parallel_publication, trusted_owner_host_config,
+};
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
@@ -236,16 +238,27 @@ impl Fixture {
             }],
             tls,
             timeout: Duration::from_secs(60),
+            admission_timeout: None,
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             owner_append_occupancy: 16,
             pipelined_writes: true,
             leased_submit_redrain: true,
+            target_inflight: None,
+            max_wait_us: 0,
+            leased_min_batches_per_frame: 2.0,
+            leased_seal_mode: LeasedSealMode::Adaptive,
+            publication_combine_budget_us: 0,
+            publication_defer_finalize: false,
+            parallel_publication: test_parallel_publication(),
+            tracker_linger_us: 200,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
             read_lanes: Some(1),
+            max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
             pin_read_lanes: false,
+            cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
             write_profile_limit: 0,
@@ -269,6 +282,9 @@ impl Fixture {
                 queue_geometry: Default::default(),
             },
             durable_cut: Default::default(),
+            recovery: Default::default(),
+            visibility: Default::default(),
+            frame_packing: Default::default(),
             index: Default::default(),
         };
         let host_config = trusted_owner_host_config(root.path().join("owner"));
@@ -383,6 +399,17 @@ impl Fixture {
     }
 
     /// Sorted WAL file indexes of `generation` on the owner.
+    /// The owner's live, registered serving files of `generation`: in the WAL
+    /// file table with a read-pin counter, final geometry and an open counter.
+    /// This is the set a retirement can target. `wal_files` is a directory
+    /// view instead and also names a preallocated file the mapper has not
+    /// extended or registered yet, which cannot be pinned.
+    fn live_serving_files(&self, generation: u64) -> Vec<u64> {
+        self.node()
+            .log_for_test(generation)
+            .live_serving_files_for_test()
+    }
+
     fn wal_files(&self, generation: u64) -> Vec<u64> {
         let directory = self
             .database_root()
@@ -502,6 +529,8 @@ fn a_force_unlinked_live_file_cannot_pass_the_logical_state_check() {
         files.len() >= 3,
         "the fixture must seal several files: {files:?}"
     );
+    // Native visibility returns before the watermark advances.
+    db.write_core().wait_settled().unwrap();
     assert_eq!(
         logical_state(&db),
         model(INITIAL_WRITES),
@@ -576,6 +605,8 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         assert_eq!(db.epoch, generation, "no authority restart");
         // A checkpoint adopts the newest writes before reading them back.
         retire(&db).unwrap();
+        // Native visibility returns before the watermark advances.
+        db.write_core().wait_settled().unwrap();
         let state = logical_state(&db);
         assert_eq!(state, model(written), "{tier:?}");
         // Crash equivalence with the no-GC control after the same writes.
@@ -588,9 +619,322 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         // The reopened authority keeps serving after the retirement.
         churn(&db, written, ROUND_WRITES);
         retire(&db).unwrap();
+        // Native visibility returns before the watermark advances.
+        db.write_core().wait_settled().unwrap();
         assert_eq!(logical_state(&db), model(written + ROUND_WRITES));
         db.shutdown().unwrap();
     }
+}
+
+/// A live read pin on a serving-generation file defers that file's
+/// retirement: the pass asks `victims_pinned`, gets `Busy`, and unlinks
+/// nothing. When the owning session closes, its pins drop and the next passes
+/// retire the file. This is the zombie bound: a pin lives only while its
+/// control session does.
+#[test]
+fn a_pinned_serving_file_is_retired_only_after_its_session_closes() {
+    let fixture = Fixture::new(DurabilityTier::Native);
+    let db = fixture.open();
+    let generation = db.epoch;
+    churn(&db, 0, INITIAL_WRITES);
+    stop_marker(&db);
+    // A synthetic session no real control connection can reuse: a real
+    // session id releases its pins when it closes, including this test's.
+    let session = u64::MAX - 1;
+    // File allocation follows the writes asynchronously, and the WAL mapper
+    // preallocates a file before it extends and registers it. `wal_files()` is
+    // a directory view, so it can name a file that is not yet pinnable; the
+    // live serving set is the one a retirement can target. Churn until that
+    // set exists (observed progress, bounded), never a timing premise.
+    let mut written = INITIAL_WRITES;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut files = fixture.live_serving_files(generation);
+    while files.is_empty() {
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+        stop_marker(&db);
+        files = fixture.live_serving_files(generation);
+        assert!(
+            Instant::now() < deadline,
+            "the writes never created a live serving file"
+        );
+    }
+    // Pin on the owner, not on the directory listing: a file can be retired
+    // or not yet registered between `wal_files` and this loop, so pin every
+    // file that is still live and require at least one. The claim is that a
+    // pinned file stays; a file that was already gone was never pinned. If a
+    // whole listing loses that race, create newer serving files and retry.
+    let mut pinned = Vec::new();
+    for _ in 0..ROUNDS {
+        files = fixture.wal_files(generation);
+        pinned.clear();
+        for (index, &file) in files.iter().enumerate() {
+            if fixture
+                .node()
+                .pin_file_for_test([0x30 + index as u8; 16], generation, session, file)
+            {
+                pinned.push(file);
+            }
+        }
+        if !pinned.is_empty() {
+            break;
+        }
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+        stop_marker(&db);
+    }
+    assert!(
+        !pinned.is_empty(),
+        "no listed serving file was still pinnable: {files:?}"
+    );
+    let before = fixture.node().file_maintenance_stats().retired_files;
+    let busy_before = fixture.node().file_maintenance_stats().busy_retirements;
+    // The first pass may find no dead target. Churn until one exists: every
+    // proposal then names a pinned file and answers Busy.
+    for _ in 0..ROUNDS {
+        retire(&db).unwrap();
+        if fixture.node().file_maintenance_stats().busy_retirements > busy_before {
+            break;
+        }
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+    }
+    assert_eq!(
+        fixture.node().file_maintenance_stats().retired_files,
+        before,
+        "a pinned serving file is not retired"
+    );
+    assert!(
+        fixture.node().file_maintenance_stats().busy_retirements > busy_before,
+        "the pass proposed a pinned file and answered Busy"
+    );
+    let current = fixture.wal_files(generation);
+    for file in &pinned {
+        assert!(
+            current.contains(file),
+            "pinned file {file} is unlinked: {current:?}"
+        );
+    }
+    // The session closes: the owner drops every pin it owned.
+    fixture.node().release_session_pins(session);
+    for _ in 0..ROUNDS {
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+        retire(&db).unwrap();
+        if fixture.node().file_maintenance_stats().retired_files > before {
+            break;
+        }
+    }
+    assert!(
+        fixture.node().file_maintenance_stats().retired_files > before,
+        "the retirement proceeds once the pins are released"
+    );
+    assert!(
+        !fixture.wal_files(generation).contains(&files[0]),
+        "the first serving file is unlinked after the release"
+    );
+    db.shutdown().unwrap();
+}
+
+/// The resolve-vs-retire race, resolve first: the owner has resolved the
+/// member's leases (its file counter is incremented) but has not published the
+/// pin. A serving retirement must close the counter, see the unpublished
+/// holder, and answer Busy instead of revoking the file under the read.
+/// Without the reservation's close, `victims_pinned` cannot see the read and
+/// the pass revokes and unlinks the victim.
+#[test]
+fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
+    let mut fixture = Fixture::new(DurabilityTier::Native);
+    fixture.config.live_nvme.inline_reads = false;
+    let db = fixture.open();
+    let generation = db.epoch;
+    churn(&db, 0, KEYS);
+    let (cut, pin) = db.hybrid_table().pin_checkpoint();
+    let stale = db
+        .hybrid_table()
+        .get(KeySpace(0), &key(0), cut)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stale.address.offset / FILE_BYTES,
+        0,
+        "premise: the pinned cut names WAL file 0"
+    );
+    // Rewrite every key so file 0 is dead and the pass proposes it.
+    churn(&db, KEYS, 7 * KEYS);
+    let busy_before = fixture.node().file_maintenance_stats().busy_retirements;
+    let mut written = 8 * KEYS;
+    let mut checked = false;
+    for _ in 0..ROUNDS {
+        let (pass_entered, pass_resume) = fixture.node().pause_retirement_before_reserve();
+        let parked = thread::scope(|scope| -> bool {
+            let retirement = scope.spawn(|| retire(&db));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut pass_parked = false;
+            while !retirement.is_finished() {
+                if pass_entered.recv_timeout(Duration::from_millis(10)).is_ok() {
+                    pass_parked = true;
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the retirement pass did not finish"
+                );
+            }
+            if !pass_parked {
+                // No serving victim this pass: the hook stays armed for the
+                // next one.
+                retirement.join().unwrap().unwrap();
+                return false;
+            }
+            // The retirement is parked before it closes the counters. Now
+            // resolve a victim and park before its pin is published.
+            let (read_entered, read_resume) = fixture.node().pause_before_publish_live_leases();
+            let read = scope.spawn(|| pipeline_tests::read_at_cut(&db, KeySpace(0), &key(0), cut));
+            read_entered
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the resolve never reached its publish pause");
+            // The close must see the read's counter and answer Busy.
+            pass_resume.send(()).unwrap();
+            retirement.join().unwrap().unwrap();
+            assert!(
+                fixture.node().file_maintenance_stats().busy_retirements > busy_before,
+                "the retirement did not answer Busy for the unpublished pin"
+            );
+            assert!(
+                fixture.wal_files(generation).contains(&0),
+                "the victim was retired under an unpublished pin"
+            );
+            read_resume.send(()).unwrap();
+            let fetched = read
+                .join()
+                .unwrap()
+                .unwrap()
+                .expect("the resumed read still holds its lease");
+            assert_eq!(
+                fetched.to_vec(),
+                value(0),
+                "the resumed read returns the write its cut names"
+            );
+            true
+        });
+        if parked {
+            checked = true;
+            break;
+        }
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+    }
+    assert!(
+        checked,
+        "no serving retirement reached its pre-reserve pause (wrote {written})"
+    );
+    drop(pin);
+    db.shutdown().unwrap();
+}
+
+/// The resolve-vs-retire race, retirement first: the pass has closed the
+/// victim's counter and has not revoked its binding. A read of the old
+/// position fails with NotFound and the value path re-resolves the live index
+/// to the relocated copy.
+#[test]
+fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
+    let mut fixture = Fixture::new(DurabilityTier::Native);
+    fixture.config.live_nvme.inline_reads = false;
+    let db = fixture.open();
+    let generation = db.epoch;
+    churn(&db, 0, KEYS);
+    let stale = db
+        .hybrid_table()
+        .get(KeySpace(0), &key(0), db.hybrid_table().live_cut())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stale.address.offset / FILE_BYTES,
+        0,
+        "premise: key 0's first write is in WAL file 0"
+    );
+    // Rewrite every key; key 0's live position moves to the last write.
+    churn(&db, KEYS, 7 * KEYS);
+    let mut written = 8 * KEYS;
+    let mut checked = false;
+    for _ in 0..ROUNDS {
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+        // Key 0's newest write is the last multiple of KEYS below `written`.
+        let expected = ((written - 1) / KEYS) * KEYS;
+        // Warm the live export and grant: an export request waits for an
+        // active retirement, so the retried live read must not need one while
+        // the pass is parked.
+        assert_eq!(
+            db.get(KeySpace(0), &key(0)).unwrap().map(|b| b.to_vec()),
+            Some(value(expected)),
+            "the live route is warm before the retirement is parked"
+        );
+        let covered = thread::scope(|scope| -> bool {
+            let (entered, resume) = fixture.node().pause_retirement_after_reserve();
+            let retirement = scope.spawn(|| retire(&db));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut parked = false;
+            while !retirement.is_finished() {
+                if entered.recv_timeout(Duration::from_millis(10)).is_ok() {
+                    parked = true;
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the retirement pass did not finish"
+                );
+            }
+            if !parked {
+                retirement.join().unwrap().unwrap();
+                return false;
+            }
+            // The pass closed the counters of its victims. Only a pass that
+            // covers the stale position's file makes the read retry.
+            if !fixture.node().file_pin_closed_for_test(generation, 0) {
+                resume.send(()).unwrap();
+                retirement.join().unwrap().unwrap();
+                return false;
+            }
+            // The counter is closed and the file is still fully mapped: the
+            // stale position resolves as NotFound, so the value path must
+            // re-resolve the live index to the relocated copy.
+            let table = db.hybrid_table();
+            let resolved = db
+                .value_reader()
+                .read_with_resolve(
+                    KeySpace(0),
+                    &key(0),
+                    stale,
+                    || {
+                        Ok(table
+                            .get(KeySpace(0), &key(0), table.live_cut())?
+                            .map(crate::distributed::hybrid::table::ResolvedValue::Position))
+                    },
+                    false,
+                )
+                .unwrap()
+                .expect("the re-resolve names the relocated value");
+            assert_eq!(
+                resolved.to_vec(),
+                value(expected),
+                "the closed counter must not serve the stale position; the retry returns the live value"
+            );
+            resume.send(()).unwrap();
+            retirement.join().unwrap().unwrap();
+            true
+        });
+        if covered {
+            checked = true;
+            break;
+        }
+    }
+    assert!(
+        checked,
+        "no serving retirement closed the stale file's counter (wrote {written})"
+    );
+    db.shutdown().unwrap();
 }
 
 /// A crash at every owner-side retirement boundary of a coordinator pass
@@ -772,17 +1116,35 @@ fn a_held_read_cut_naming_later_files_does_not_block_retirement() {
         );
     };
     // A newer write per key after the pin, so the pass's compare-and-set is
-    // shadowed: the pinned positions keep their addresses.
+    // shadowed: the pinned positions keep their addresses. A checkpoint cut is
+    // not a read pin, so files it names but no reader holds may retire; a
+    // retired file answers absent (the latched contract), a surviving one its
+    // own value. At least one cut file must survive, or the test is vacuous.
     churn(&db, written, 4 * KEYS);
+    written += 4 * KEYS;
     retire(&db).unwrap();
     assert!(
         !fixture.wal_files(generation).contains(&0),
         "file 0 holds no position the pinned cut can resolve: it must retire"
     );
+    let mut surviving = 0;
     for sequence in 0..KEYS {
-        let pinned_value = pipeline_tests::read_at_cut(&db, KeySpace(0), &key(sequence), cut)
+        let position = db
+            .hybrid_table()
+            .get(KeySpace(0), &key(sequence), cut)
             .unwrap()
-            .expect("the pinned cut still sees its own value");
+            .expect("the pinned cut names a position");
+        let file = position.address.offset / FILE_BYTES;
+        let pinned = pipeline_tests::read_at_cut(&db, KeySpace(0), &key(sequence), cut).unwrap();
+        if !fixture.wal_files(generation).contains(&file) {
+            assert!(
+                pinned.is_none(),
+                "key {sequence}: a retired file answers absent"
+            );
+            continue;
+        }
+        surviving += 1;
+        let pinned_value = pinned.expect("a surviving file answers its pinned position");
         let bytes = pinned_value.to_vec();
         let written_at = u64::from_be_bytes(
             bytes[..8]
@@ -799,6 +1161,10 @@ fn a_held_read_cut_naming_later_files_does_not_block_retirement() {
             "key {sequence}: the pinned cut resolves a write below the pin"
         );
     }
+    assert!(
+        surviving > 0,
+        "at least one cut file survives the pass; otherwise the test is vacuous"
+    );
     drop(pin);
     db.shutdown().unwrap();
 }
@@ -1141,6 +1507,8 @@ fn writes_roll_into_a_later_file_while_a_retirement_is_parked_before_unlink() {
         }
         assert!(parked, "{tier:?}: no retirement reached the pause");
         retire(&db).unwrap();
+        // Native visibility returns before the watermark advances.
+        db.write_core().wait_settled().unwrap();
         assert_eq!(logical_state(&db), model(written), "{tier:?}");
         db.shutdown().unwrap();
     }

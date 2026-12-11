@@ -324,12 +324,18 @@ class CampaignModeTests(unittest.TestCase):
             value = 554 if name == 'adoption_async_exchanges' else 0
             current['end']['live_nvmeof'][name] = value
             current['live_nvmeof']['counters'][name] = value
+        # The current engine counts every live read submission under read_rpc_count.
         current['start']['coordinator']['read_rpc_count'] = 0
-        current['end']['coordinator']['read_rpc_count'] = 0
-        current['deltas']['coordinator']['counters']['read_rpc_count'] = 0
+        current['end']['coordinator']['read_rpc_count'] = 1
+        current['deltas']['coordinator']['counters']['read_rpc_count'] = 1
         self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(current, mixed, self.exported(mixed))['qualified'])
+        bad = copy.deepcopy(current)
+        bad['deltas']['coordinator']['counters']['read_rpc_count'] = 2
+        self.assertIn('mixed workload coordinator read RPC evidence differs',
+                      cloud_campaign.qualify_live_nvme_measurement(bad, mixed, self.exported(mixed))['reasons'])
         for name, value, reason in (
-                ('metadata_requests', 554 + mixed['read_lanes'] + 2, 'permanent export sent owner requests for reads'),
+                ('metadata_requests', 554 + mixed['read_lanes'] * mixed.get('owner_count', 5) + 2,
+                 'permanent export sent owner requests for reads'),
                 ('unknown_writes', 1, 'live NVMe errors or unknown writes observed')):
             bad = copy.deepcopy(current)
             bad['end']['live_nvmeof'][name] = bad['start']['live_nvmeof'][name] + value
@@ -358,7 +364,8 @@ class CampaignModeTests(unittest.TestCase):
                           cloud_campaign.qualify_live_nvme_measurement(current, job, self.exported(job))['reasons'])
         for field, value, reason in (
                 ('namespace_connects', job.get('owner_count', 1) + 1, 'permanent export made more than one controller connect'),
-                ('metadata_requests', job['read_lanes'] + 2, 'permanent export sent owner requests for reads')):
+                ('metadata_requests', job['read_lanes'] * job.get('owner_count', 5) + 2,
+                 'permanent export sent owner requests for reads')):
             bad = copy.deepcopy(evidence)
             bad['end']['live_nvmeof'][field] = value
             bad['live_nvmeof']['counters'][field] = value
@@ -830,7 +837,9 @@ class ControllerBoundaryTests(unittest.TestCase):
 
     def test_shared_tcp_source_reuses_prepared_owner_dataset(self):
         options = {'external_remote_config': {'read_lanes': 1}, 'evidence': 'old'}
-        self.c.shared_tide = {'identity': ('source', 'tcp', 'synchronous', 'adaptive'), 'options': copy.deepcopy(options)}
+        self.c.shared_tide = {'identity': ('source', 'tcp', 'synchronous',
+                                          ('native', 'native'), 'adaptive'),
+                              'options': copy.deepcopy(options)}
         job = {'backend': 'tidehunter_nvme_tcp', 'sealed_dataset': {'source_id': 'source'}, 'read_lanes': 4,
                'durability_tier': 'synchronous'}
         self.c.prepare_tide = Mock(side_effect=AssertionError('must reuse prepared dataset'))

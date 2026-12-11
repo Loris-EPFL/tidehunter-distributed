@@ -97,12 +97,23 @@ Disabling dynamic polling
     def test_ssd_fio_command_uses_job_runtime(self):
         job = ssd_floor_job()
         ssd = job['ssd']
-        argv = cloud_controller.fio_read_command('fio', '/scratch', {**ssd, 'location': 'local_file'},
+        argv = cloud_controller.fio_read_command('fio', '/scratch', cloud_controller.ssd_floor_fio(ssd),
                                                 ssd['region_bytes'], runtime_seconds=ssd['runtime_seconds'])
         self.assertIn('--runtime=' + str(ssd['runtime_seconds']), argv)
         with self.assertRaises(ValueError):
-            cloud_controller.fio_read_command('fio', '/scratch', {**ssd, 'location': 'local_file'},
+            cloud_controller.fio_read_command('fio', '/scratch', cloud_controller.ssd_floor_fio(ssd),
                                               ssd['region_bytes'])
+
+    def test_tcp_floor_passes_a_wait_mode_the_binary_accepts(self):
+        net = {'tool': 'tcp_rtt', 'mode': 'polled', 'interface': 'tcp', 'provider': None,
+               'endpoint': None, 'sizes': [64], 'iterations': 20000, 'warmup': 0}
+        source = (Path(cloud_controller.__file__).with_name('floors_tcp_rtt.c')).read_text()
+        for mode, wait in (('polled', 'spin'), ('event', 'block')):
+            net['mode'] = mode
+            server = floors.server_argv(net, 64, 18901, '10.0.0.1', '/bin/tcp_rtt')
+            self.assertEqual(server[4], wait)
+            self.assertIn('"' + wait + '"', source)
+            self.assertEqual(floors.client_argv(net, 64, 18901, '10.0.0.2', '10.0.0.1', '/bin/tcp_rtt')[4], wait)
 
     def test_ports_and_fixed_argv(self):
         net = {'tool': 'ib_send_lat', 'mode': 'event', 'interface': 'rdma0', 'provider': None,

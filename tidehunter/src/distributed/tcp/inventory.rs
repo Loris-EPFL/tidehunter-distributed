@@ -304,6 +304,14 @@ pub struct NodeInventory {
     /// the window in which a victim's binding is gone but its file still exists.
     #[cfg(test)]
     after_revoke: Option<RevokeParkOwner>,
+    /// Test hook: parks a serving retirement after its proofs are validated and
+    /// before it closes the victims' counters.
+    #[cfg(test)]
+    before_serving_reserve: Option<RevokeParkOwner>,
+    /// Test hook: parks a serving retirement after it closes the victims'
+    /// counters and before it checks pins and revokes their bindings.
+    #[cfg(test)]
+    after_serving_reserve: Option<RevokeParkOwner>,
     /// Value WAL files passed to a successful retirement unlink step by this
     /// process. Read by the R0 inventory page; R0 asserts it does not move.
     value_wal_unlinks: u64,
@@ -338,13 +346,7 @@ pub struct NodeInventory {
     /// itself runs: a live file without a binding breaks `OpenLiveExports`.
     #[cfg(test)]
     retirement_revoke_report_skips: Vec<(u64, u64)>,
-    pub(super) live_pins: BTreeMap<
-        [u8; 16],
-        (
-            u64,
-            Vec<super::super::nvmeof::live_storage::LiveRecordLease>,
-        ),
-    >,
+    pub(super) live_pins: BTreeMap<[u8; 16], super::super::nvmeof::live_storage::LiveEpochPin>,
     lock: Arc<DbLock>,
 }
 
@@ -700,6 +702,10 @@ impl NodeInventory {
             trim_delete_pause: None,
             #[cfg(test)]
             after_revoke: None,
+            #[cfg(test)]
+            before_serving_reserve: None,
+            #[cfg(test)]
+            after_serving_reserve: None,
             value_wal_unlinks: 0,
             file_maintenance: FileMaintenanceStats::default(),
             r1_events: None,
@@ -881,19 +887,12 @@ impl NodeInventory {
             if let Some(sealing) = sealing {
                 Self::protect_live_targets(inventory, target, sealing)?;
             }
-            let inventory = &mut **inventory;
-            let record_pins: Vec<_> = inventory
-                .live_pins
-                .iter()
-                .map(|(token, (_, leases))| (*token, r1_events::lease_files(leases)))
-                .collect();
-            // Dropping the record leases releases their inode/read pins.
-            inventory.live_pins.clear();
-            if let Some(events) = inventory.r1_events.as_mut() {
-                for (token, files) in record_pins {
-                    events.pin("pin_released", "record", token, files, "fence");
-                }
-            }
+            // The new authority keeps every live pin. A pin holds only the
+            // file's read-pin counters, never the old log, so the old stream
+            // can be sealed and reopened below while `victims_pinned` still
+            // defers its retirement. A pin of the fenced incarnation lives
+            // until that session releases it or its control connection closes
+            // (`release_session_pins`).
         }
         if let Some(old) = inventory
             .manifest
@@ -1179,6 +1178,92 @@ impl NodeInventory {
         Ok(())
     }
 
+    /// Release every pin a closed control session owned. A session that ends
+    /// can no longer send `ReleaseLiveEpochPin`, so its pins must not defer a
+    /// retirement forever. The caller holds the live-control gate where a fence
+    /// could race.
+    ///
+    /// Fault contract: the session is the incarnation's liveness. A read still
+    /// in flight on a grant of this session becomes unpinned with this call, so
+    /// a concurrent retirement revoke may fail-stop it. RF1 has no failover;
+    /// only the coordinator's own I/O deadline and controller-loss probe bound
+    /// that window.
+    pub(super) fn release_session_pins(&mut self, session: u64) {
+        let tokens: Vec<[u8; 16]> = self
+            .live_pins
+            .iter()
+            .filter(|(_, pin)| pin.session == session)
+            .map(|(token, _)| *token)
+            .collect();
+        self.release_pins(tokens, "session_closed");
+    }
+
+    /// Drop every remaining pin at owner shutdown. The target is going away,
+    /// so no later retirement depends on these counters.
+    pub(super) fn release_all_pins(&mut self, reason: &'static str) {
+        let tokens: Vec<[u8; 16]> = self.live_pins.keys().copied().collect();
+        self.release_pins(tokens, reason);
+    }
+
+    fn release_pins(&mut self, tokens: Vec<[u8; 16]>, reason: &'static str) {
+        for token in tokens {
+            let Some(pin) = self.live_pins.remove(&token) else {
+                continue;
+            };
+            if let Some(events) = self.r1_events.as_mut() {
+                events.pin(
+                    "pin_released",
+                    "record",
+                    token,
+                    r1_events::lease_files(&pin.files),
+                    reason,
+                );
+            }
+            // Dropping the pin releases its file counters.
+            drop(pin);
+        }
+    }
+
+    /// Test-only: whether `file_index`'s read-pin counter in `epoch` is closed.
+    #[cfg(test)]
+    pub(in crate::distributed::tcp) fn file_pin_closed_for_test(
+        &self,
+        epoch: u64,
+        file_index: u64,
+    ) -> bool {
+        self.logs
+            .get(&epoch)
+            .is_some_and(|log| log.file_pin_closed_for_test(file_index))
+    }
+
+    /// Test-only: take one owner read pin on `file_index` of `epoch` under
+    /// `session`, through the file's real read-pin counters.
+    #[cfg(test)]
+    pub(in crate::distributed::tcp) fn pin_file_for_test(
+        &mut self,
+        token: [u8; 16],
+        epoch: u64,
+        session: u64,
+        file_index: u64,
+    ) -> bool {
+        let Some(log) = self.logs.get(&epoch).cloned() else {
+            return false;
+        };
+        let Some(file) = log.pin_file_for_test(file_index) else {
+            return false;
+        };
+        self.live_pins
+            .insert(
+                token,
+                super::super::nvmeof::live_storage::LiveEpochPin {
+                    epoch,
+                    session,
+                    files: vec![file],
+                },
+            )
+            .is_none()
+    }
+
     /// The caller holds the lifecycle gate; `target` is its content.
     pub(super) fn release_live_pin<H: InventoryAccess>(
         inventory: &mut H,
@@ -1186,24 +1271,23 @@ impl NodeInventory {
         epoch: u64,
         token: [u8; 16],
     ) -> Result<(), TcpError> {
-        let Some((owner, _)) = inventory.live_pins.get(&token) else {
+        let Some(pin) = inventory.live_pins.get(&token) else {
             return Ok(());
         };
-        if *owner != epoch {
+        if pin.epoch != epoch {
             return Err(TcpError::new("live pin belongs to another authority epoch"));
         }
-        let (_, leases) = inventory
-            .live_pins
-            .remove(&token)
-            .ok_or_else(|| TcpError::new("live pin disappeared"))?;
+        let Some(pin) = inventory.live_pins.remove(&token) else {
+            return Err(TcpError::new("live pin disappeared"));
+        };
         // Only an enabled stream pays for the file list (read release path).
         let files = inventory
             .r1_events
             .is_some()
-            .then(|| r1_events::lease_files(&leases));
-        // Dropping the record leases releases their inode/read pins. The
-        // permanent export stays for the life of its file.
-        drop(leases);
+            .then(|| r1_events::lease_files(&pin.files));
+        // Dropping the pin releases its file counters. The permanent export
+        // stays for the life of its file.
+        drop(pin);
         if let (Some(events), Some(files)) = (inventory.r1_events.as_mut(), files) {
             events.pin("pin_released", "record", token, files, "release");
         }
@@ -1232,7 +1316,11 @@ impl NodeInventory {
         drain_log: impl FnOnce(&Arc<PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<(), TcpError> {
         inventory.ensure_healthy()?;
-        if !inventory.live_pins.is_empty() {
+        // Only pins of the generation being sealed hold it: a pin of an older,
+        // fenced generation defers only that generation's retirement/trim
+        // (`victims_pinned`, `trim_blocker`) and must not block the new
+        // authority's seal. Owner shutdown releases every pin.
+        if inventory.live_pins.values().any(|pin| pin.epoch == epoch) {
             return Err(TcpError::new("live NVMe-oF pins must drain before sealing"));
         }
         if inventory.manifest.epochs.iter().any(|e| {
@@ -1274,11 +1362,9 @@ impl NodeInventory {
         epoch: u64,
     ) -> Result<super::super::nvmeof::LiveTargetStats, TcpError> {
         inventory.ensure_healthy()?;
-        if !inventory.live_pins.is_empty() {
-            return Err(TcpError::new(
-                "live NVMe-oF pins must drain before shutdown",
-            ));
-        }
+        // Shutdown ends every read route: no later retirement depends on these
+        // counters, so a zombie coordinator's pins must not block it.
+        inventory.release_all_pins("shutdown");
         if !inventory
             .manifest
             .epochs
@@ -1298,11 +1384,8 @@ impl NodeInventory {
         slot: &mut LifecycleSlot,
     ) -> Result<super::super::nvmeof::LiveTargetStats, TcpError> {
         inventory.ensure_healthy()?;
-        if !inventory.live_pins.is_empty() {
-            return Err(TcpError::new(
-                "live NVMe-oF pins must drain before shutdown",
-            ));
-        }
+        // Final teardown releases every pin; a zombie session cannot block it.
+        inventory.release_all_pins("shutdown");
         if let Some(epoch) = inventory
             .manifest
             .epochs

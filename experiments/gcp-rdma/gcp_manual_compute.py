@@ -554,7 +554,11 @@ class Compute:
             raise ValueError('invalid persisted fleet role')
         from gcp_runtime import owner_host_counts
         count = state.get('host_count', 6)
-        if type(count) is not int or count - 1 not in owner_host_counts():
+        native_twin = state.get('native_twin', False)
+        if type(native_twin) is not bool or (native_twin and count != 1):
+            raise ValueError('invalid persisted native twin flag')
+        if (type(count) is not int
+                or (count - 1 not in owner_host_counts() and not native_twin)):
             raise ValueError('invalid persisted fleet host count')
         self.host_count = count
         state['host_count'] = count

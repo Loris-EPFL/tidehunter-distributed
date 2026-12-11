@@ -11,6 +11,7 @@ use super::super::durability::DurabilityTier;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::storage::LogDurableProgress;
 use super::durable_progress::{self, HubSender, PollIdentity, Wake};
+use super::reactor::reply::request_kind_name;
 use super::*;
 use durable_poll::{DurablePoll, durable_progress_poll};
 use parking_lot::Condvar;
@@ -64,6 +65,17 @@ const CONTROL_WORKERS: usize = 4;
 // nothing is poisoned, and the flusher may still complete the barrier.
 const FLUSH_BARRIER_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A control request whose queue wait plus handling passed this many
+/// milliseconds logs one timestamped line: the diagnostic evidence a stalled
+/// owner FIFO is measured with. Slow events are rare, so the line volume
+/// stays bounded by the completions themselves.
+const SLOW_REQUEST_LOG_MS: u64 = 250;
+/// Pacing of the resume-probe lines. Ordinary adoptions share the probe's
+/// wire kind (`AdoptLiveExtent { close: false }`), so at most one probe line
+/// per second keeps a healthy run's log bounded. A probe that is slow never
+/// relies on this slot: the slow clause logs it unconditionally.
+const PROBE_LOG_INTERVAL_MS: u64 = 1_000;
+
 type PublishedLiveLeases = (
     [u8; 16],
     Vec<(
@@ -73,6 +85,15 @@ type PublishedLiveLeases = (
         u64,
     )>,
 );
+
+/// Test-only pause on an admitted live-extent control, with its request kind.
+#[cfg(test)]
+pub(super) type AdoptPause = std::sync::Arc<dyn Fn(u8) + Send + Sync>;
+
+/// Test-only sink of the control request log lines, called once per logged
+/// line so a test observes the lines without reading stderr.
+#[cfg(test)]
+pub(super) type ControlLogSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(super) struct ControlContext {
     pub(super) partition: PartitionConfig,
@@ -109,11 +130,40 @@ pub(super) struct ControlContext {
     /// The coordinator lease of the current authority epoch. A leaf lock: the
     /// reactor renews it and the lapse watchdog takes it, never with I/O.
     pub(super) coordinator_lease: Arc<coordinator_lease::CoordinatorLeaseCell>,
+    /// Owner control liveness counters, reported by `PartitionStats` and read
+    /// by the reactor and the control workers. Relaxed: evidence only, never
+    /// publication of owner state.
+    pub(super) flush_barrier_expired: std::sync::atomic::AtomicU64,
+    /// Control requests whose queue wait plus handling passed the slow-log
+    /// threshold; each one logs a line. Relaxed: evidence only, never
+    /// publication of owner state.
+    pub(super) control_slow_requests: std::sync::atomic::AtomicU64,
+    /// Largest control queue wait (enqueue to dequeue), in nanoseconds, over
+    /// every request this owner admitted. Relaxed: evidence only.
+    pub(super) control_queue_wait_max_ns: std::sync::atomic::AtomicU64,
+    /// Sessions closed on a request deadline, indexed by the stable request
+    /// kind code. Index 0 is an undecoded frame or a session that sent no
+    /// `Status`.
+    pub(super) deadline_closes: [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
+    /// The configured write tier, as a lock-free code for the status and probe
+    /// replies. `set_durability` is the only mutator and runs before the first
+    /// stream frontier; a reply never takes the durability mutex, which
+    /// `frontier_for` may hold across storage I/O.
+    pub(super) durability_tier: std::sync::atomic::AtomicU8,
+    /// Test hook: parks every admitted live-extent control (lease, prelease,
+    /// adoption) before its handler reads the extent. The control worker is the
+    /// owner path the design names as the stalled storage reader.
+    #[cfg(test)]
+    pub(super) adopt_pause: Mutex<Option<AdoptPause>>,
     #[cfg(test)]
     pub(super) before_fence: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_exports: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: parks a `ResolveLiveRecords` after its file leases exist
+    /// (counters incremented) and before the token is published.
+    #[cfg(test)]
+    pub(super) before_publish_live_leases: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only: `OpenLiveExports` requests this owner began serving, so a
     /// test can prove a read sent its own export exchange instead of reusing
     /// a covering reply (see `StorageNode::live_exports_served`).
@@ -123,6 +173,9 @@ pub(super) struct ControlContext {
 
 pub(super) struct ControlWork {
     pub(super) id: u64,
+    /// The accepted control connection that sent this request. Pins it creates
+    /// are released when that session ends.
+    pub(super) session: u64,
     pub(super) request: Request,
     pub(super) limits: TcpLimits,
     pub(super) measured: bool,
@@ -134,6 +187,21 @@ pub(super) struct ControlWork {
     /// published. Drops after `complete`/`deliver` on every path of `run`, or
     /// moves into the parked hub waiter.
     pub(super) progress: Option<super::progress_wait::CompletionNotify>,
+}
+
+/// Admission answer for one control request.
+// `Full` hands the caller's request back by value for a retry, as the earlier
+// `Result<(), ControlWork>` did. Boxing it would allocate on the backpressure
+// path, and the enum only lives on the stack between admission and the reply.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Submit {
+    /// Queued for the control workers.
+    Accepted,
+    /// The queue is full; the session retries this same request later.
+    Full(ControlWork),
+    /// The owner stopped (a failed persistence or shutdown) and its workers
+    /// have exited. The request can never run on this owner; it was dropped.
+    Stopped,
 }
 
 struct Queue {
@@ -151,6 +219,15 @@ struct Queue {
     active_retirements: usize,
     // An exclusive control is executing; nothing else may start.
     control_active: bool,
+    /// Diagnostic: the request kind name of the exclusive control executing
+    /// now. Set when a `WorkClass::Control` is dequeued and cleared when its
+    /// slot leaves, paired with `control_active`.
+    active_control: Option<&'static str>,
+    /// Diagnostic: what gated the FIFO at the last park — the executing
+    /// exclusive control, or the front request every later request waits
+    /// behind. Taken by the next dequeue, so a slow request can name its
+    /// head-of-line blocker.
+    last_blocker: Option<&'static str>,
 }
 struct Shared {
     queue: Mutex<Queue>,
@@ -194,10 +271,45 @@ struct Shared {
     /// see that a request took no flush instead of inferring it from a timing.
     #[cfg(test)]
     flush_barriers_sent: std::sync::atomic::AtomicU64,
+    /// Test-only: requests answered by the `Submit::Stopped` arm, so a test
+    /// can prove a read-lane pin release reached a stopped owner.
+    #[cfg(test)]
+    owner_failed_answers: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     grant_profiles: Mutex<(Vec<TestGrantProfile>, u64)>,
     #[cfg(test)]
     before_target_shutdown: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+    /// A control request logs one line when its queue wait plus handling
+    /// passed this many milliseconds. Default `SLOW_REQUEST_LOG_MS`; a test
+    /// may lower it.
+    slow_log_threshold_ms: std::sync::atomic::AtomicU64,
+    /// Epoch-ms of the last rate-limited resume-probe line. Relaxed: pacing
+    /// of one diagnostic line per second, never a coordination value.
+    probe_log_last_ms: std::sync::atomic::AtomicU64,
+    /// Test-only sink of the control request log lines, so a test observes
+    /// the slow-request and probe lines without reading stderr.
+    #[cfg(test)]
+    control_log_sink: Mutex<Option<ControlLogSink>>,
+}
+
+/// Highest request kind code plus one, so every recorded close has a slot.
+pub(super) const DEADLINE_CLOSE_KINDS: usize = 64;
+
+/// Stable code of a write tier for [`ControlContext::durability_tier`].
+pub(super) const fn tier_code(tier: super::super::durability::DurabilityTier) -> u8 {
+    match tier {
+        super::super::durability::DurabilityTier::Native => 0,
+        super::super::durability::DurabilityTier::Synchronous => 1,
+    }
+}
+
+fn tier_from_code(code: u8) -> super::super::durability::DurabilityTier {
+    use super::super::durability::DurabilityTier;
+    if code == tier_code(DurabilityTier::Synchronous) {
+        DurabilityTier::Synchronous
+    } else {
+        DurabilityTier::Native
+    }
 }
 
 struct DurabilityState {
@@ -248,6 +360,18 @@ impl Shared {
         let mut queue = self.queue.lock();
         queue.stopped = true;
         self.ready.notify_all();
+    }
+
+    /// Claim the once-per-second slot for a resume-probe line. Relaxed: a
+    /// lost race only drops or duplicates one diagnostic line.
+    fn claim_probe_log_slot(&self) -> bool {
+        let now = super::wall_clock_ms();
+        let last = self.probe_log_last_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < PROBE_LOG_INTERVAL_MS {
+            return false;
+        }
+        self.probe_log_last_ms.store(now, Ordering::Relaxed);
+        true
     }
 
     /// Prepare the first live file of a fenced epoch in the background, as the
@@ -387,6 +511,15 @@ impl Shared {
             syncer,
         });
         durability.started = true;
+        let synchronous = durability.config.tier == DurabilityTier::Synchronous;
+        // Release the control locks before the preparer can run: the lookahead
+        // starts exactly when the tier is frozen, and the trigger must not park
+        // control work behind a fragment fill.
+        drop(slots);
+        drop(durability);
+        if synchronous {
+            self.trigger_file_preparation(log);
+        }
         Ok(frontier)
     }
 
@@ -490,6 +623,8 @@ impl ControlOwner {
                 active_exports: 0,
                 active_retirements: 0,
                 control_active: false,
+                active_control: None,
+                last_blocker: None,
             }),
             ready: Condvar::new(),
             context,
@@ -515,10 +650,16 @@ impl ControlOwner {
             grant_profiles: Mutex::new((Vec::new(), 0)),
             #[cfg(test)]
             before_target_shutdown: Mutex::new(None),
+            slow_log_threshold_ms: std::sync::atomic::AtomicU64::new(SLOW_REQUEST_LOG_MS),
+            probe_log_last_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            control_log_sink: Mutex::new(None),
             #[cfg(test)]
             session_barrier_waits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             flush_barriers_sent: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            owner_failed_answers: std::sync::atomic::AtomicU64::new(0),
         });
         let flush_shared = shared.clone();
         let flush_thread = thread::Builder::new()
@@ -602,6 +743,12 @@ impl ControlOwner {
             };
         }
         current.config = config;
+        // Release pairs with the Acquire load of a status or probe reply. The
+        // tier is frozen once a frontier starts, so this is the last write.
+        self.shared
+            .context
+            .durability_tier
+            .store(tier_code(config.tier), Ordering::Release);
         Ok(())
     }
 
@@ -651,6 +798,19 @@ impl ControlOwner {
         self.shared.queue.lock().stopped
     }
 
+    /// Test-only: count a request the session answered through `Submit::Stopped`.
+    #[cfg(test)]
+    pub(super) fn note_owner_failed(&self) {
+        self.shared
+            .owner_failed_answers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn owner_failed_answers(&self) -> u64 {
+        self.shared.owner_failed_answers.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub(super) fn pending_requests_for_test(&self) -> usize {
         self.shared.queue.lock().requests
@@ -666,23 +826,49 @@ impl ControlOwner {
                 .is_some_and(|work| !is_stream_request(&work.request))
     }
 
+    /// Test-only: lower the slow-request log threshold, so a test can observe
+    /// the slow line without waiting the production threshold.
+    #[cfg(test)]
+    pub(super) fn set_slow_request_threshold_ms_for_test(&self, ms: u64) {
+        // Relaxed: a test observes the value through the lines it produces.
+        self.shared
+            .slow_log_threshold_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    /// Test-only: install a sink of the control request log lines, or clear
+    /// it with `None`.
+    #[cfg(test)]
+    pub(super) fn set_control_log_sink_for_test(&self, sink: Option<ControlLogSink>) {
+        *self.shared.control_log_sink.lock() = sink;
+    }
+
     /// Full admission returns ownership unchanged; the session retains its
     /// original deadline and credits and retries without blocking progress.
-    // Returning the owned request avoids a heap allocation on every retry.
-    #[allow(clippy::result_large_err)]
-    pub(super) fn try_submit(&self, work: ControlWork) -> Result<(), ControlWork> {
+    /// A stopped owner returns `Stopped` instead: its workers already exited
+    /// (a failed persistence or shutdown), so a retry could only wait out the
+    /// request deadline on a lane that will never answer.
+    pub(super) fn try_submit(&self, mut work: ControlWork) -> Submit {
         let mut queue = self.shared.queue.lock();
-        if queue.stopped
-            || queue.requests == MAX_COMMANDS
+        if queue.stopped {
+            return Submit::Stopped;
+        }
+        if queue.requests == MAX_COMMANDS
             || work.charge > MAX_COMMAND_BYTES.saturating_sub(queue.bytes)
         {
-            return Err(work);
+            return Submit::Full(work);
+        }
+        // Stamp the enqueue of every admitted request, not only a measured
+        // one: the queue wait is diagnostic evidence for every request, and
+        // the measured admission stamp above stays the earlier of the two.
+        if work.queued.is_none() {
+            work.queued = Some(Instant::now());
         }
         queue.requests += 1;
         queue.bytes += work.charge;
         queue.work.push_back(work);
         self.shared.ready.notify_one();
-        Ok(())
+        Submit::Accepted
     }
     /// Final process teardown: prevent new controls only after the session
     /// owner and all admitted work have quiesced.
@@ -695,11 +881,9 @@ impl ControlOwner {
         // expose a capability after teardown starts. The inventory is taken
         // only to check and, at the end, to install the shutdown state.
         let mut lifecycle = context.lifecycle.lock();
-        if !context.inventory.lock().live_pins.is_empty() {
-            return Err(TcpError::new(
-                "live NVMe-oF pins must drain before shutdown",
-            ));
-        }
+        // Final process teardown releases every pin: no retirement follows it,
+        // so a zombie coordinator's pins must not block shutdown.
+        context.inventory.lock().release_all_pins("shutdown");
         let (done, completed) = mpsc::sync_channel(0);
         {
             let mut queue = self.shared.queue.lock();
@@ -835,6 +1019,13 @@ impl Drop for Slot<'_> {
 // including an unlocked close scan. Direct storage callers use `sealing`.
 // A durable-progress poll overlaps writes like a position proof: it takes no
 // append ticket and no flush barrier, and leaves its slot before it parks.
+// A live pin release removes one inventory entry under the live-control gate
+// and moves no bytes. As an exclusive control it waited for every active
+// stream operation, so a read lane's release at the queue front blocked every
+// later progress, adoption and resolve request while a parked proof held the
+// append ticket (observed: a `DurableProgress` poll queued 65 s). It has no
+// ordering dependency on those operations, so it overlaps them; the
+// live-control gate still orders it against fence, seal and retirement.
 pub(super) fn is_stream_request(request: &Request) -> bool {
     matches!(
         request,
@@ -844,6 +1035,7 @@ pub(super) fn is_stream_request(request: &Request) -> bool {
             | Request::PreleaseLiveExtent { .. }
             | Request::AdoptLiveExtent { .. }
             | Request::ResolveLiveRecords { .. }
+            | Request::ReleaseLiveEpochPin { .. }
     )
 }
 
@@ -930,7 +1122,10 @@ impl WorkClass {
                 queue.active_appends -= 1;
                 queue.active_exports -= 1;
             }
-            Self::Control => queue.control_active = false,
+            Self::Control => {
+                queue.control_active = false;
+                queue.active_control = None;
+            }
         }
         debug_assert!(queue.active_exports + queue.active_retirements <= queue.active_appends);
     }
@@ -946,13 +1141,114 @@ pub(super) fn is_sealed_replay_page(request: &Request) -> bool {
     matches!(request, Request::ReplayLiveWal { .. })
 }
 
+/// Bounded milliseconds of a duration for a diagnostic line.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One request's control diagnostic, captured at dequeue under the queue lock
+/// and reported once at completion. The blocker names the control that gated
+/// the FIFO at the last park before this request was dequeued: a request
+/// waits only behind the FIFO front or an executing exclusive control, so
+/// that gate is its head-of-line blocker.
+struct ControlDiag {
+    id: u64,
+    kind: &'static str,
+    detail: &'static str,
+    queue_wait: Duration,
+    depth: usize,
+    blocker: Option<&'static str>,
+    probe: bool,
+}
+
+impl ControlDiag {
+    /// Capture the diagnostic of one request the queue is about to dequeue.
+    /// Lock: the queue lock, held by [`next_work`].
+    fn capture(work: &ControlWork, depth: usize, blocker: Option<&'static str>) -> Self {
+        let queue_wait = work
+            .queued
+            .map_or(Duration::ZERO, |queued| queued.elapsed());
+        let (kind, detail) = match &work.request {
+            Request::AdoptLiveExtent { close, .. } => (
+                request_kind_name(&work.request),
+                if *close {
+                    " close=true"
+                } else {
+                    " close=false"
+                },
+            ),
+            request => (request_kind_name(request), ""),
+        };
+        Self {
+            id: work.id,
+            kind,
+            detail,
+            queue_wait,
+            depth,
+            blocker,
+            probe: matches!(&work.request, Request::AdoptLiveExtent { close: false, .. }),
+        }
+    }
+
+    /// Report this request once, when it completes: one timestamped line if
+    /// its queue wait plus handling passed the slow threshold, or if it is a
+    /// write-resume probe and the per-second pacing slot is free. The slow
+    /// count rises with every request that passed the threshold, logged or
+    /// not. A parked durable-progress poll is excluded: it leaves the FIFO at
+    /// park time and its wait is the sync it asks for.
+    fn report(self, shared: &Shared, handling: Duration) {
+        // Relaxed: evidence only, never publication of owner state.
+        let total = self.queue_wait.saturating_add(handling);
+        let threshold = Duration::from_millis(shared.slow_log_threshold_ms.load(Ordering::Relaxed));
+        let slow = total > threshold;
+        if slow {
+            shared
+                .context
+                .control_slow_requests
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let probe = self.probe;
+        // A slow request always logs; a probe logs when its pacing slot is
+        // free. The short-circuit order matters: a slow probe never spends a
+        // pacing slot.
+        let line_wanted = slow || (probe && shared.claim_probe_log_slot());
+        if !line_wanted {
+            return;
+        }
+        let line = format!(
+            "control {}: t={} partition={} request={}{} id={} queue_wait_ms={} handle_ms={} total_ms={} fifo_depth={} blocker={}",
+            if slow { "slow" } else { "probe" },
+            super::wall_clock_ms(),
+            shared.context.partition.partition,
+            self.kind,
+            self.detail,
+            self.id,
+            millis(self.queue_wait),
+            millis(handling),
+            millis(total),
+            self.depth,
+            self.blocker.unwrap_or("none"),
+        );
+        #[cfg(test)]
+        {
+            // Clone the sink off its lock: a test closure runs off-lock, and
+            // a cold path must not hold a mutex across user code.
+            let sink = shared.control_log_sink.lock().clone();
+            if let Some(sink) = sink {
+                sink(&line);
+            }
+        }
+        eprintln!("{line}");
+    }
+}
+
 /// Stream requests overlap; the log orders their state changes. Exports
 /// overlap stream work and read-only file pages, but not a serving retirement,
 /// and that retirement waits for an export that has not started. Exclusive
 /// controls wait for all earlier stream, maintenance and export operations,
 /// including position proofs, and block later work until completion. Returns
 /// `None` once stopped and empty.
-fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>)> {
+fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
     let mut queue = shared.queue.lock();
     loop {
         let runnable = match queue.work.front() {
@@ -974,21 +1270,54 @@ fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>)> {
             Some(_) => (queue.active_appends == 0).then_some(WorkClass::Control),
         };
         let Some(class) = runnable else {
+            // Diagnostic: name what gates the FIFO — the executing exclusive
+            // control, or the front request every later request waits behind —
+            // so a slow request can report its head-of-line blocker.
+            let blocker = queue.active_control.or_else(|| {
+                queue
+                    .work
+                    .front()
+                    .map(|front| request_kind_name(&front.request))
+            });
+            if let Some(blocker) = blocker {
+                queue.last_blocker = Some(blocker);
+            }
             shared.ready.wait(&mut queue);
             continue;
         };
+        // Diagnostic capture under the same lock: the FIFO depth, inclusive,
+        // at dequeue, and the gate last recorded before this dequeue. A
+        // drained FIFO clears the record, so the next gate starts fresh.
+        let depth = queue.work.len();
+        let blocker = queue.last_blocker;
         let work = queue.work.pop_front()?;
+        if queue.work.is_empty() {
+            queue.last_blocker = None;
+        }
+        if matches!(class, WorkClass::Control) {
+            queue.active_control = Some(request_kind_name(&work.request));
+        }
+        // Relaxed: evidence only, never publication of owner state.
+        if let Some(queued) = work.queued {
+            let wait_ns = queued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            shared
+                .context
+                .control_queue_wait_max_ns
+                .fetch_max(wait_ns, Ordering::Relaxed);
+        }
+        let diag = ControlDiag::capture(&work, depth, blocker);
         class.enter(&mut queue);
-        return Some((work, Slot { shared, class }));
+        return Some((work, Slot { shared, class }, diag));
     }
 }
 
 fn run(shared: &Shared) {
     // CONTROL_WORKERS identical workers drain one FIFO. Stream requests run in
     // parallel; controls are exclusive barriers (see `next_work`).
-    while let Some((work, _slot)) = next_work(shared) {
+    while let Some((work, _slot, diag)) = next_work(shared) {
         let ControlWork {
             id,
+            session,
             request,
             limits,
             measured,
@@ -999,8 +1328,10 @@ fn run(shared: &Shared) {
             progress,
         } = work;
         let mut profile = ConnectionProfile::default();
-        let began = measured.then(Instant::now);
-        if let (Some(queued), Some(began)) = (queued, began) {
+        // Every request is stamped at dequeue, not only a measured one: the
+        // completion diagnostic reports the handling time of all requests.
+        let began = Some(Instant::now());
+        if measured && let (Some(queued), Some(began)) = (queued, began) {
             profile.control_queue_ns = queued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             if let Some(submitted) = submitted {
                 profile.session_admission_wait_ns = submitted
@@ -1049,6 +1380,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -1056,6 +1388,18 @@ fn run(shared: &Shared) {
             request @ (Request::LeaseLiveExtent { .. }
             | Request::PreleaseLiveExtent { .. }
             | Request::AdoptLiveExtent { .. }) => {
+                #[cfg(test)]
+                {
+                    // The stable request-kind codes of owner_events.rs: 33
+                    // lease, 34 adoption, 36 prelease.
+                    let kind = match &request {
+                        Request::LeaseLiveExtent { .. } => 33,
+                        Request::AdoptLiveExtent { .. } => 34,
+                        Request::PreleaseLiveExtent { .. } => 36,
+                        _ => 0,
+                    };
+                    shared.context.pause_adopt_for_test(kind);
+                }
                 let epoch = match &request {
                     Request::LeaseLiveExtent { epoch }
                     | Request::PreleaseLiveExtent { epoch, .. }
@@ -1076,9 +1420,11 @@ fn run(shared: &Shared) {
                     let frontier = shared.frontier_for(&log)?;
                     #[cfg(test)]
                     let prelog_frontier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let adoption = matches!(&request, Request::AdoptLiveExtent { .. });
+                    let adoption = matches!(&request, Request::AdoptLiveExtent { ..
+});
                     let closes_extent =
-                        matches!(&request, Request::AdoptLiveExtent { close: true, .. });
+                        matches!(&request, Request::AdoptLiveExtent { close: true, ..
+});
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
                     #[cfg(test)]
@@ -1144,7 +1490,7 @@ fn run(shared: &Shared) {
                     ))
                 });
                 complete(
-                    shared, id, charge, completed, response, profile, measured, began,
+                    shared, id, charge, completed, response, profile, measured, began, diag,
                 );
                 continue;
             }
@@ -1197,6 +1543,7 @@ fn run(shared: &Shared) {
                         profile,
                         measured,
                         began,
+                        diag,
                     ),
                     Err(error) => complete(
                         shared,
@@ -1207,6 +1554,7 @@ fn run(shared: &Shared) {
                         profile,
                         measured,
                         began,
+                        diag,
                     ),
                 }
                 continue;
@@ -1217,16 +1565,26 @@ fn run(shared: &Shared) {
         // Position proofs and cold record grants establish their own covering
         // data barriers. A grant must not join the flusher: that barrier may
         // self-adopt an unrelated predecessor or wait for durable metadata.
-        // Lifecycle controls still drain the ordered flush queue.
+        // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
         // covered by the durable position root.
         // Live export creation reads file names and inodes and grants no
         // bytes: an owner-wide flush would only delay a read. So despite its
         // name, `read_owned_barrier` means "takes no owner-wide flush".
+        // A pin release removes one inventory entry and touches no WAL byte:
+        // an owner-wide flush would only couple read-side bookkeeping to the
+        // flusher, and a parked persist would hold the release (and, with it,
+        // the lane's control turn) for as long as the flush barrier stalls.
+        // Status reports the in-memory inventory and session snapshot; health
+        // is a snapshot either way. An owner-wide flush would only couple the
+        // status reply to the flusher's health: a wedged syncer turned every
+        // status into a 20 s exclusive-control FIFO blockage.
         let read_owned_barrier = match &request {
             Request::CheckpointPosition { .. }
             | Request::ResolveLiveRecords { .. }
-            | Request::OpenLiveExports { .. } => true,
+            | Request::OpenLiveExports { .. }
+            | Request::ReleaseLiveEpochPin { .. }
+            | Request::Status { .. } => true,
             request => is_maintenance_request(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {
@@ -1270,6 +1628,7 @@ fn run(shared: &Shared) {
                     profile,
                     measured,
                     began,
+                    diag,
                 );
                 continue;
             }
@@ -1293,6 +1652,10 @@ fn run(shared: &Shared) {
             // The flusher did not answer this barrier in time; it may still be
             // running. Nothing was touched, so only this control fails with its
             // named stage and the authority stays live.
+            shared
+                .context
+                .flush_barrier_expired
+                .fetch_add(1, Ordering::Relaxed);
             complete(
                 shared,
                 id,
@@ -1305,6 +1668,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -1324,6 +1688,7 @@ fn run(shared: &Shared) {
                 profile,
                 measured,
                 began,
+                diag,
             );
             continue;
         }
@@ -1339,6 +1704,7 @@ fn run(shared: &Shared) {
         };
         let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shared.context.handle_profiled_draining(
+                session,
                 request,
                 limits,
                 measured.then_some(&mut profile),
@@ -1369,7 +1735,7 @@ fn run(shared: &Shared) {
             response => response,
         });
         complete(
-            shared, id, charge, completed, response, profile, measured, began,
+            shared, id, charge, completed, response, profile, measured, began, diag,
         );
     }
 }
@@ -1395,6 +1761,46 @@ pub(super) fn deliver(
 }
 
 impl ControlContext {
+    /// Test-only: install or clear the live-extent control pause.
+    #[cfg(test)]
+    pub(super) fn set_adopt_pause_for_test(&self, pause: Option<AdoptPause>) {
+        *self.adopt_pause.lock() = pause;
+    }
+
+    /// Run the installed live-extent pause, if any, without holding its lock.
+    #[cfg(test)]
+    fn pause_adopt_for_test(&self, kind: u8) {
+        let pause = self.adopt_pause.lock().clone();
+        if let Some(pause) = pause {
+            pause(kind);
+        }
+    }
+
+    /// Record one session the owner closed on `kind`'s request deadline.
+    pub(super) fn record_deadline_close(&self, kind: u64) {
+        if let Some(counter) = usize::try_from(kind)
+            .ok()
+            .and_then(|kind| self.deadline_closes.get(kind))
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The owner control counters a `PartitionStats` reply reports.
+    fn control_stats(&self) -> super::ControlStats {
+        super::ControlStats {
+            flush_barrier_expired: self.flush_barrier_expired.load(Ordering::Relaxed),
+            deadline_closes: self
+                .deadline_closes
+                .iter()
+                .map(|counter| counter.load(Ordering::Relaxed))
+                .collect(),
+            // Relaxed: evidence only, never publication of owner state.
+            control_slow_requests: self.control_slow_requests.load(Ordering::Relaxed),
+            control_queue_wait_max_ns: self.control_queue_wait_max_ns.load(Ordering::Relaxed),
+        }
+    }
+
     fn status(&self) -> Result<NodeStatus, TcpError> {
         if self.poison_pending.load(Ordering::Acquire)
             && self.recoverable_live_failure.load(Ordering::Acquire)
@@ -1402,6 +1808,34 @@ impl ControlContext {
             return self.inventory.lock().recoverable_status();
         }
         self.inventory.lock().status()
+    }
+
+    /// The authenticated session status: the inventory snapshot plus the
+    /// session's negotiated limits. `Status` and the inline `SessionProbe` share
+    /// these checks and fields, so a probe's decision state is the same.
+    pub(super) fn session_status(
+        &self,
+        protocol: u32,
+        database: Option<[u8; 16]>,
+        limits: TcpLimits,
+    ) -> Result<NodeStatus, TcpError> {
+        if protocol != PROTOCOL {
+            return Err(TcpError::new("unsupported wire protocol"));
+        }
+        // A database session is bound to exactly this database.
+        if database != Some(self.partition.inventory.database) {
+            return Err(TcpError::with_kind(
+                std::io::ErrorKind::InvalidInput,
+                "status scope differs from the bound database",
+            ));
+        }
+        let mut status = self.status()?;
+        status.durability_tier = tier_from_code(self.durability_tier.load(Ordering::Acquire));
+        status.max_frame_bytes = limits.max_frame_bytes;
+        status.max_reads = self.effective_max_reads(limits);
+        status.recovery_page_batches = limits.recovery_page_batches;
+        status.polling = limits.polling;
+        Ok(status)
     }
     pub(super) fn effective_max_reads(&self, limits: TcpLimits) -> usize {
         if self.wal_member_read_policy == super::super::storage::WalMemberReadPolicy::Async {
@@ -1786,13 +2220,20 @@ impl ControlContext {
                 through,
                 close,
                 lease_next,
+                witness,
             } => {
                 if lease_next && !close {
                     return Err(TcpError::new("next live extent requires close"));
                 }
                 let log = self.inventory.lock().active(epoch)?;
                 let (adoption, profile) = log
-                    .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
+                    .adopt_live_extent_witnessed(
+                        RequestAuthority { epoch },
+                        token,
+                        through,
+                        close,
+                        witness.as_ref(),
+                    )
                     .map_err(|error| {
                         // A close is executing for this extent and its reply is
                         // not readable yet. It changed nothing, so the caller
@@ -1839,11 +2280,12 @@ impl ControlContext {
         limits: TcpLimits,
         profile: Option<&mut ConnectionProfile>,
     ) -> Result<Response, TcpError> {
-        self.handle_profiled_draining(request, limits, profile, |_| Ok(()))
+        self.handle_profiled_draining(0, request, limits, profile, |_| Ok(()))
     }
 
     fn handle_profiled_draining(
         &self,
+        session: u64,
         request: Request,
         limits: TcpLimits,
         profile: Option<&mut ConnectionProfile>,
@@ -1955,15 +2397,10 @@ impl ControlContext {
                 authority_epoch,
                 members,
             } => {
-                if members
-                    .iter()
-                    .any(|member| member.segment_generation == authority_epoch)
-                    && self.inventory.lock().live_target_configured
-                {
-                    return Err(TcpError::new(
-                        "live record resolution is disabled for the active epoch in permanent export mode",
-                    ));
-                }
+                // A serving-generation member resolves like any other: the
+                // grant pins it, so a sealed file of that generation cannot be
+                // retired under the read. The permanent export is the transport,
+                // never a pin-free bypass.
                 if members.is_empty() || members.len() > self.effective_max_reads(limits).min(256) {
                     return Err(TcpError::new("live record count exceeds negotiated bound"));
                 }
@@ -1979,8 +2416,15 @@ impl ControlContext {
                         TcpError::with_kind(error.wire_kind(), error.to_string())
                     })?);
                 }
+                #[cfg(test)]
+                let before = self.before_publish_live_leases.lock().take();
+                #[cfg(test)]
+                if let Some(before) = before {
+                    before();
+                }
                 let (token, locations) = self.publish_live_leases(
                     authority_epoch,
+                    session,
                     plans,
                     super::inventory::InlineExport::Resolve,
                 )?;
@@ -2013,6 +2457,7 @@ impl ControlContext {
                 from,
                 limit,
                 require_end,
+                through,
             } => {
                 let log = self
                     .inventory
@@ -2022,12 +2467,17 @@ impl ControlContext {
                     return Err(TcpError::new("live recovery page count exceeds bound"));
                 }
                 let (receipts, plans, next) = if let Some(log) = log {
+                    // The coordinator replays from a stored stream front (a
+                    // member offset or a batch end) that can lie inside a
+                    // group frame: start at the group boundary at or below it
+                    // instead of flooring the whole fragment.
                     let page = log
-                        .replay_page(
+                        .replay_page_from_front(
                             from,
                             limit,
                             limits.max_frame_bytes.saturating_sub(32),
                             require_end,
+                            through,
                         )
                         .map_err(TcpError::component)?;
                     let mut receipts = Vec::new();
@@ -2060,6 +2510,7 @@ impl ControlContext {
                 };
                 let (token, locations) = self.publish_live_leases(
                     authority_epoch,
+                    session,
                     plans,
                     super::inventory::InlineExport::Replay,
                 )?;
@@ -2240,24 +2691,9 @@ impl ControlContext {
                 )
                 .map(Response::Retired)
             }
-            Request::Status { protocol, database } => {
-                if protocol != PROTOCOL {
-                    return Err(TcpError::new("unsupported wire protocol"));
-                }
-                // A database session is bound to exactly this database.
-                if database != Some(self.partition.inventory.database) {
-                    return Err(TcpError::with_kind(
-                        std::io::ErrorKind::InvalidInput,
-                        "status scope differs from the bound database",
-                    ));
-                }
-                let mut status = self.status()?;
-                status.max_frame_bytes = limits.max_frame_bytes;
-                status.max_reads = self.effective_max_reads(limits);
-                status.recovery_page_batches = limits.recovery_page_batches;
-                status.polling = limits.polling;
-                Ok(Response::Status(StatusReply::Database(status)))
-            }
+            Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
+                self.session_status(protocol, database, limits)?,
+            ))),
             Request::Fence { epoch } => {
                 #[cfg(test)]
                 {
@@ -2341,6 +2777,7 @@ impl ControlContext {
                 Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
                     partition: self.inventory.lock().stats()?,
                     transport: self.transport.snapshot(),
+                    control: self.control_stats(),
                 })))
             }
             Request::Stats => {
@@ -2416,10 +2853,14 @@ impl ControlContext {
                     "provision and drop require a host-scope session",
                 ))
             }
-            // The reactor answers a renewal inline, ahead of this queue, so an
-            // exclusive control can never delay it.
+            // The reactor answers a renewal and a session probe inline, ahead
+            // of this queue, so an exclusive control or a flush barrier can
+            // never delay the resume's handshake.
             Request::RenewCoordinatorLease { .. } => {
                 Err(TcpError::new("lease renewal requires the session reactor"))
+            }
+            Request::SessionProbe { .. } => {
+                Err(TcpError::new("session probe requires the session reactor"))
             }
         }
     }

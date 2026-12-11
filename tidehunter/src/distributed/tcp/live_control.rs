@@ -1,7 +1,9 @@
 //! Authenticated, metadata-only control for direct live WAL access.
 
 use super::*;
-use crate::distributed::nvmeof::live_storage::{LiveTargetBinding, LiveWalSegment};
+use crate::distributed::nvmeof::live_storage::{
+    LiveCommitWitness, LiveTargetBinding, LiveWalSegment,
+};
 
 pub struct LiveRecoveryEntry {
     pub receipt: DurableBatch,
@@ -150,12 +152,27 @@ impl Client {
         close: bool,
         lease_next: bool,
     ) -> Result<LiveAdopted, TcpError> {
+        self.adopt_live_extent_witnessed(epoch, token, through, close, lease_next, None)
+    }
+
+    /// `adopt_live_extent` with the coordinator's committed-prefix witness, so
+    /// the owner adopts and verifies only the committed prefix.
+    pub(crate) fn adopt_live_extent_witnessed(
+        &mut self,
+        epoch: u64,
+        token: [u8; 16],
+        through: u64,
+        close: bool,
+        lease_next: bool,
+        witness: Option<LiveCommitWitness>,
+    ) -> Result<LiveAdopted, TcpError> {
         let response = self.request(Request::AdoptLiveExtent {
             epoch,
             token,
             through,
             close,
             lease_next,
+            witness,
         })?;
         self.validate_live_adoption(response, epoch, token, through, close, lease_next, false)
     }
@@ -181,6 +198,7 @@ impl Client {
             through,
             close: false,
             lease_next: false,
+            witness: None,
         })?;
         self.validate_live_adoption(response, epoch, token, through, false, false, true)
     }
@@ -192,6 +210,7 @@ impl Client {
         through: u64,
         close: bool,
         lease_next: bool,
+        witness: Option<LiveCommitWitness>,
     ) -> Result<bool, TcpError> {
         let request = Request::AdoptLiveExtent {
             epoch,
@@ -199,6 +218,7 @@ impl Client {
             through,
             close,
             lease_next,
+            witness,
         };
         self.submit_control(&request, Instant::now() + request.timeout(self.timeout))
     }
@@ -238,7 +258,7 @@ impl Client {
             Response::LiveAdopted(reply)
                 if reply.adoption.token == token
                     && reply.adoption.adopted_end >= through
-                    && reply.adoption.adopted_end.is_multiple_of(4096)
+                    && reply.adoption.adopted_end.is_multiple_of(8)
                     && (!close || reply.adoption.adopted_end == through)
                     && (reply.adoption.closed == close || (allow_closed && reply.adoption.closed))
                     && reply.next.is_some() == lease_next
@@ -474,18 +494,20 @@ impl Client {
         }
     }
 
-    /// Replace an aborted read-lane session before the read lane issues its next
-    /// control RPC. A healthy client is left unchanged.
+    /// Replace an aborted session before the next control RPC: the read lane
+    /// calls it before its next read, and the client's lifecycle retry
+    /// ([`Client::exchange_lifecycle`]) calls it after a typed timeout on a
+    /// retry-safe request. A healthy client is left unchanged.
     ///
-    /// The read lane aborts the session when a control exchange fails, so its
-    /// next read would otherwise find no session. The fresh session reuses the
-    /// client's authenticated route, counters, pool and export evidence, so the
-    /// read keeps its owner. One absolute deadline, the caller's read deadline,
-    /// bounds the TCP connect, the transport handshake and the Status reply;
-    /// each stage derives its budget from it, so a spent deadline is `TimedOut`
-    /// and installs no session. Every error keeps its kind, so the caller
-    /// decides; in particular a failed replacement is not a failed subsystem
-    /// and must not enter `failed_subsystems`.
+    /// The aborted session leaves no session behind, so the next control RPC
+    /// would otherwise find none. The fresh session reuses the client's
+    /// authenticated route, counters, pool and export evidence, so the work
+    /// keeps its owner. One absolute deadline, the caller's deadline, bounds
+    /// the TCP connect, the transport handshake and the Status reply; each
+    /// stage derives its budget from it, so a spent deadline is `TimedOut` and
+    /// installs no session. Every error keeps its kind, so the caller decides;
+    /// in particular a failed replacement is not a failed subsystem and must
+    /// not enter `failed_subsystems`.
     ///
     /// Refused while a live writer or an outstanding exchange exists: an
     /// outcome that is unknown must fail stop, not continue on another session.
@@ -528,12 +550,16 @@ impl Client {
         fresh.live_counters = self.live_counters.clone();
         fresh.live_metrics = self.live_metrics.clone();
         fresh.live_exports = self.live_exports.clone();
+        // A new control session: every pin of the old one is gone on the
+        // owner, so grants of the old session must not be reused.
+        fresh.read_session = self.read_session.saturating_add(1);
         fresh.diagnostics = self.diagnostics;
         fresh.page_limit = self.page_limit;
         fresh.max_reads = self.max_reads;
         fresh.polling = self.polling;
         #[cfg(test)]
         {
+            fresh.synthetic_permanent_pin = self.synthetic_permanent_pin;
             fresh.reactor.control_cap = self.reactor.control_cap.take();
         }
         #[cfg(any(test, feature = "test-utils"))]
