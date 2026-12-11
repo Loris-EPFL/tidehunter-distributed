@@ -3918,6 +3918,10 @@ def write_space_evidence(job, evidence, directory):
         result["leased_frames"] = frames
         if type(batches) is int and batches >= 0:
             result["frame_batches_per_frame"] = batches / frames
+        overlapped = live.get("leased_packed_overlapped_writes")
+        if type(overlapped) is int and overlapped >= 0:
+            result["leased_packed_overlapped_writes"] = overlapped
+            result["packed_overlap_share"] = overlapped / frames
         members_total = live.get("leased_seal_members")
         member_samples = live.get("leased_seal_samples")
         if type(members_total) is int and type(member_samples) is int and member_samples > 0:
@@ -5692,6 +5696,7 @@ def apply_write_space_columns(row, space):
         "leased_frames", "frame_encoded_bytes", "block_padding_share",
         "leased_payload_bytes", "total_amplification", "frame_members_mean",
         "frame_batches_per_frame", "frame_inflight_mean",
+        "leased_packed_overlapped_writes", "packed_overlap_share",
         "space_amplification", "space_amplification_gap")})
     for name in ("leased_frame_member_buckets", "leased_frame_batch_buckets",
                  "leased_frame_last_block_buckets"):
@@ -5719,7 +5724,8 @@ def write_csv_report(root, results):
                "leased_bytes", "leased_frames",
                "frame_encoded_bytes", "block_padding_share", "leased_payload_bytes",
                "total_amplification", "frame_members_mean", "frame_batches_per_frame",
-               "frame_inflight_mean", "leased_frame_member_buckets",
+               "frame_inflight_mean", "leased_packed_overlapped_writes",
+               "packed_overlap_share", "leased_frame_member_buckets",
                "leased_frame_batch_buckets", "leased_frame_last_block_buckets",
                "native_logical_wal_bytes", "native_wal_file_bytes", "space_amplification",
                "space_amplification_gap", "relocation"]
