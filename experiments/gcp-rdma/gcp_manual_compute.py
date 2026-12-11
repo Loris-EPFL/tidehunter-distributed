@@ -459,12 +459,21 @@ def launch_spec(config, candidate, state, index, image, startup, disk_token, pol
     return command, body
 
 
-def policy_body(state):
+def policy_body(state, max_distance=3):
     """Return the reviewed placement-policy body of one fleet."""
     description = json.dumps({'run': state['run_id'], 'source': state['source_sha256'],
                               'expiry': state['deadline'], 'owner': state['owner_nonce']}, sort_keys=True)
     return {'name': state['run_id'] + '-placement', 'description': description,
-            'groupPlacementPolicy': {'collocation': 'COLLOCATED', 'maxDistance': 3}}
+            'groupPlacementPolicy': {'collocation': 'COLLOCATED', 'maxDistance': max_distance}}
+
+
+def placement_evidence(vm):
+    """Physical placement fields GCP reports for one created instance."""
+    status = vm.get('resourceStatus') if isinstance(vm, dict) else None
+    status = status if isinstance(status, dict) else {}
+    return {'instance_id': str(vm.get('id')) if isinstance(vm, dict) and vm.get('id') is not None else None,
+            'physical_host': status.get('physicalHost'),
+            'physical_host_topology': status.get('physicalHostTopology')}
 
 
 def admit_ready_image(config, image, api=None):
@@ -541,7 +550,7 @@ class Compute:
         self.config, self.state, self.state_path, self.execute = config, state, state_path, execute
         self._cleanup_until = None
         if (config.get('project_id') != PROJECT or config.get('service_account') != GUEST_SERVICE_ACCOUNT
-                or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'} or config.get('max_distance') != 3):
+                or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'} or config.get('max_distance') not in (1, 2, 3)):
             raise ValueError('unreviewed Compute configuration')
         if not re.fullmatch(r'bench-[0-9a-f]{16}', state.get('run_id', '')):
             raise ValueError('invalid run identity')
@@ -689,7 +698,7 @@ class Compute:
                                   'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']}, sort_keys=True)
         return (obj.get('name') == rec['name'] and _end(obj.get('region'), REGION)
                 and rec.get('description') == description and obj.get('description') == description
-                and group.get('collocation') == 'COLLOCATED' and group.get('maxDistance') == 3
+                and group.get('collocation') == 'COLLOCATED' and group.get('maxDistance') == self.config['max_distance']
                 and (not require_id or _id(obj.get('id')) == _id(rec.get('id'))))
 
     async def create_policy(self):
@@ -706,7 +715,7 @@ class Compute:
         self.state['policy'] = rec
         self._save()
         command = ['beta', 'compute', 'resource-policies', 'create', 'group-placement', name,
-                   '--region=' + REGION, '--collocation=collocated', '--max-distance=3',
+                   '--region=' + REGION, '--collocation=collocated', '--max-distance=' + str(self.config['max_distance']),
                    '--description=' + rec['description']]
         error = None
         try:
@@ -906,6 +915,10 @@ class Compute:
         expected_policy = 'projects/' + PROJECT + '/regions/' + REGION + '/resourcePolicies/' + spec['policy']
         if len(vm.get('resourcePolicies', [])) != 1 or not _end(vm['resourcePolicies'][0], expected_policy):
             raise ComputeError('placement policy attachment mismatch')
+        placements = self.state.setdefault('placement_instances', {})
+        placements[rec['name']] = placement_evidence(vm)
+        self.state['placement_max_distance'] = self.config['max_distance']
+        self._save()
         index = int(rec['name'].rsplit('-', 1)[1])
         return {'index': index, 'role': 'coordinator' if index == 0 else 'owner', 'name': rec['name'],
                 'id': _id(rec['id']), 'zone': ZONE, 'internal_ip': ips[0], 'rdma_ip': ips[1]}
@@ -1304,7 +1317,7 @@ async def create(config, args):
         Compute(config, state, args.state, gcloud)
     image_path = args.image or config.get('image')
     if args.dry_run:
-        policy = policy_body(state)
+        policy = policy_body(state, config['max_distance'])
         preview = dict(state, policy={'name': policy['name']})
         bodies = [launch_spec(config, candidate(config), preview, index, image_path,
                               startup_script(config, state), '0' * 32, policy['name'])[1]
@@ -1351,7 +1364,7 @@ async def create(config, args):
         gcp_budget.reserve_window(store, state['run_id'], args.stage,
                                   window, state['host_count'])
     gate = startup_script(config, state)
-    policy = policy_body(state)
+    policy = policy_body(state, config['max_distance'])
     if not state.get('policy'):
         save(args.state, state)
         await compute.create_policy()

@@ -64,7 +64,7 @@ async def infrastructure_preflight(config, base_image, execute):
     """Read the exact reviewed image, machine, subnets and Falcon profile."""
     if (config.get('project_id') != 'mysten-research'
             or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'}
-            or config.get('max_distance') != 3):
+            or config.get('max_distance') not in (1, 2, 3)):
         raise ValueError('unreviewed infrastructure configuration')
     candidate = {'zone': 'us-central1-a',
                  'ordinary_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/default',

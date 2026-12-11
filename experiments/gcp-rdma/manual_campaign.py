@@ -1192,7 +1192,7 @@ def _check_config(config, spec, surcharge_cents):
             or config.get('bucket') != 'mysten-research-bench-artifacts'
             or config.get('service_account') != campaign.GUEST_SERVICE_ACCOUNT
             or config.get('machine_type', 'z4m-highmem-16') not in MACHINE_RATE_NANODOLLARS
-            or config.get('max_distance') != 3
+            or config.get('max_distance') not in (1, 2, 3)
             or len(config.get('candidates', [])) != 1
             or config['candidates'][0].get('zone') != 'us-central1-a'):
         raise ValueError('manual campaign requires the reviewed single zonal configuration')
@@ -2266,6 +2266,13 @@ def _fleet_runtime(config, fleet, package, spec, state):
         placement_policy={'name': state['policy']['name'], 'id': state['policy']['id']})
     if state.get('rehearsal') is not None:
         runtime['rehearsal'] = {**state['rehearsal'], 'owner_nonce': state['owner_nonce']}
+    child = state.get('children', {}).get('fleet', {})
+    policy = child.get('policy') or {}
+    runtime['placement'] = {
+        'max_distance': child.get('placement_max_distance', config.get('max_distance')),
+        'policy': {'name': policy.get('name'), 'id': policy.get('id')},
+        'instances': child.get('placement_instances', {}),
+    }
     return runtime
 
 

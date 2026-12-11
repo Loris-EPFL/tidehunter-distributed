@@ -1088,6 +1088,7 @@ def _controller_config(runtime, *, package_root=None):
             'binary': str(installed / 'runtime/bin/kv-research'), 'fdb_library_dir': str(installed / 'runtime/lib'),
             'deadline_utc': runtime['deadline_utc'], 'spec': spec,
             'skip_case_ids': tuple(runtime.get('skip_case_ids') or ()),
+            'placement': runtime.get('placement'),
             'platform': {'name': 'gcp', 'runtime': runtime}}
 
 def execute_campaign(runtime_config, *, api=None):

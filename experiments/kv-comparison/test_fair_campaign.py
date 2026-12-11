@@ -37,6 +37,30 @@ class FairMatrix(unittest.TestCase):
                          - fair_campaign.TWIN_OPTIONAL)
                 self.assertEqual(extra, set(), profile)
 
+    def test_emitted_go_pins_compact_placement(self):
+        template = {
+            "repo": "/repo", "package_dir": "/package", "revision": "a" * 40,
+            "wheels": [], "base_image": "projects/p/global/images/i",
+            "base_image_id": "1", "rdma_device": "irdma0",
+            "qualified_package": {"sha256": "b" * 64, "manifest_sha256": "c" * 64,
+                                  "source_sha256": "d" * 64, "binary_sha256": "e" * 64},
+            "source_tree_sha256": "f" * 64, "output_root": "/out",
+            "config": {"project_id": "mysten-research",
+                       "bucket": "mysten-research-bench-artifacts",
+                       "service_account": "bench-guest@mysten-research.iam.gserviceaccount.com",
+                       "machine_type": "z4m-highmem-16", "max_distance": 3,
+                       "candidates": [{"zone": "us-central1-a",
+                                       "ordinary_subnet": "o", "rdma_subnet": "r",
+                                       "network_profile": "n"}]},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = fair_campaign.emit_launch(Path(tmp) / "launch", "cloud-fit", template)
+            self.assertEqual(len(paths), 8)
+            for path in paths:
+                go = json.loads(Path(path).read_text())
+                self.assertEqual(go["execution_status"], "DRAFT")
+                self.assertEqual(go["arguments"]["config"]["max_distance"], 1)
+
     def test_a_twin_that_changes_a_matched_field_is_refused(self):
         jobs = fair_campaign.matrix("desktop")
         tampered = copy.deepcopy(jobs)

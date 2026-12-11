@@ -177,6 +177,9 @@ class FakeMcp:
                           'resourcePolicies': ['projects/mysten-research/regions/us-central1/resourcePolicies/' + flag(argv, '--resource-policies')],
                           'serviceAccounts': [{'email': flag(argv, '--service-account'),
                                                'scopes': ['https://www.googleapis.com/auth/' + flag(argv, '--scopes')]}],
+                          'resourceStatus': {'physicalHost': 'physical-' + name,
+                                             'physicalHostTopology': {'block': 'block-0',
+                                                                      'subBlock': 'sub-1'}},
                           'scheduling': {'onHostMaintenance': flag(argv, '--maintenance-policy'),
                                          'automaticRestart': '--no-restart-on-failure' not in argv,
                                          'terminationTime': flag(argv, '--termination-time'),
@@ -898,6 +901,34 @@ class OperatorFleetTests(unittest.TestCase):
     def live(self, state):
         api = FakeMcp(state, self.config, self.state_path)
         return api
+
+    def test_policy_body_threads_the_configured_max_distance(self):
+        state = {'run_id': 'bench-0123456789abcdef', 'source_sha256': 'a' * 64,
+                 'deadline': (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat(),
+                 'owner_nonce': 'b' * 32}
+        for distance in (1, 2, 3):
+            policy = gcp_manual_compute.policy_body(state, distance)
+            self.assertEqual(policy['groupPlacementPolicy'],
+                             {'collocation': 'COLLOCATED', 'maxDistance': distance})
+
+    def test_placement_evidence_reads_the_fake_instance_topology(self):
+        evidence = gcp_manual_compute.placement_evidence({
+            'id': '200', 'resourceStatus': {'physicalHost': 'physical-run-0',
+                                            'physicalHostTopology': {'block': 'block-0', 'subBlock': 'sub-1'}}})
+        self.assertEqual(evidence, {'instance_id': '200', 'physical_host': 'physical-run-0',
+                                    'physical_host_topology': {'block': 'block-0', 'subBlock': 'sub-1'}})
+
+    async def test_compact_placement_distance_one_is_created_and_recorded(self):
+        self.config['max_distance'] = 1
+        self.compute = Compute(self.config, self.state, self.path, self.api)
+        fleet = await self.make_vm()
+        name = self.state['policy']['name']
+        self.assertEqual(self.api.resources['policy'][name]['groupPlacementPolicy']['maxDistance'], 1)
+        self.assertEqual(self.state['placement_max_distance'], 1)
+        self.assertEqual(self.state['placement_instances'][fleet['name']]['physical_host'],
+                         'physical-' + fleet['name'])
+        self.assertEqual(self.state['placement_instances'][fleet['name']]['physical_host_topology'],
+                         {'block': 'block-0', 'subBlock': 'sub-1'})
 
     def test_dry_run_prints_the_three_bodies_and_the_policy(self):
         report = self.output(self.cli(

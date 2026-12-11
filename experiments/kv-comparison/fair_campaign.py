@@ -1770,6 +1770,9 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0):
         budget_path.write_text(json.dumps({"campaign": budget}, indent=2, sort_keys=True) + "\n")
         costs = quote(window)
         config = copy.deepcopy(template["config"])
+        # Compact placement is the reviewed default; an operator may raise it to
+        # 2, then 3, only after GCP refuses capacity at create time.
+        config["max_distance"] = 1
         if window["native"]:
             # The one-host window boots the same image and pins the full receipt
             # minted by the first distributed window; the operator fills the

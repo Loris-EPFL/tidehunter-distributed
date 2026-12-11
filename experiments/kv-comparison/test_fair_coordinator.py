@@ -21,6 +21,18 @@ import cloud_campaign
 import cloud_controller
 import fair_campaign
 import gcp_runtime
+import manual_campaign
+
+CONFIG = {
+    "project_id": "mysten-research", "bucket": "mysten-research-bench-artifacts",
+    "service_account": "bench-guest@mysten-research.iam.gserviceaccount.com",
+    "machine_type": "z4m-highmem-16", "max_distance": 1,
+    "candidates": [{
+        "zone": "us-central1-a",
+        "ordinary_subnet": "projects/mysten-research/regions/us-central1/subnetworks/default",
+        "rdma_subnet": "projects/mysten-research/regions/us-central1/subnetworks/falcon-rdma-us-central1-a",
+        "network_profile": "projects/mysten-research/global/networkProfiles/us-central1-a-vpc-falcon"}],
+}
 
 REVISION = "9" * 40
 SOURCE = "a" * 64
@@ -98,6 +110,15 @@ class FairControllerAdmission(unittest.TestCase):
                 runtime = runtime_config(stage, spec)
                 config = gcp_runtime._controller_config(runtime, package_root=stage)
                 cloud_controller.validate_config(config)
+                costs = fair_campaign.quote(window)
+                for distance in (1, 2, 3):
+                    manual_campaign._check_config(
+                        {**CONFIG, "max_distance": distance}, spec,
+                        costs["ceiling_cents"] - costs["compute_cents"])
+                with self.assertRaisesRegex(ValueError, "single zonal"):
+                    manual_campaign._check_config(
+                        {**CONFIG, "max_distance": 4}, spec,
+                        costs["ceiling_cents"] - costs["compute_cents"])
                 jobs = cloud_campaign.make_matrix({key: value for key, value in spec.items()
                                                    if key not in ("suite", "reservation_hours")})
                 self.assertEqual(len(jobs), spec["job_count"])
