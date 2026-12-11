@@ -38,8 +38,8 @@ fn an_absent_admission_timeout_means_the_effective_outcome_timeout() {
     assert_eq!(config.admission_timeout, None, "the fixture omits the key");
     assert_eq!(
         config.effective_outcome_timeout(),
-        Duration::from_secs(31),
-        "the outcome deadline covers one live frame timeout plus one second"
+        Duration::from_secs(61),
+        "the outcome deadline covers two live frame timeouts plus one second"
     );
     assert_eq!(
         config.effective_admission_timeout(),
@@ -57,19 +57,37 @@ fn an_absent_admission_timeout_means_the_effective_outcome_timeout() {
 }
 
 #[test]
-fn a_configured_timeout_above_the_transport_budget_keeps_its_value() {
+fn the_derived_deadline_is_two_frame_timeouts_plus_one_second() {
+    let mut config = document();
+    config.timeout = Duration::from_secs(1);
+    config.live_nvme.io_timeout_ms = 5_000;
+    assert_eq!(
+        config.effective_outcome_timeout(),
+        Duration::from_secs(11),
+        "two 5 s frame windows and the one-second margin"
+    );
+}
+
+#[test]
+fn a_configured_timeout_above_the_resume_budget_keeps_its_value() {
     let mut config = document();
     config.timeout = Duration::from_secs(60);
     config.live_nvme.io_timeout_ms = 30_000;
     assert_eq!(
         config.effective_outcome_timeout(),
-        Duration::from_secs(60),
-        "a transport budget below the configured timeout changes nothing"
+        Duration::from_secs(61),
+        "two 30 s frame windows plus one second exceed a 60 s configured timeout"
     );
     assert_eq!(
         config.effective_admission_timeout(),
-        Duration::from_secs(60),
+        Duration::from_secs(61),
         "the admission default follows the outcome timeout"
+    );
+    config.timeout = Duration::from_secs(90);
+    assert_eq!(
+        config.effective_outcome_timeout(),
+        Duration::from_secs(90),
+        "a configured timeout above the resume budget wins"
     );
 }
 

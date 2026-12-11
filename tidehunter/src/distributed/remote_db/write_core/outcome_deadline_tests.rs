@@ -65,8 +65,8 @@ fn a_frame_slower_than_the_configured_timeout_resolves_before_the_frame_deadline
     let core = Arc::clone(&db.core);
     assert_eq!(
         core.outcome_timeout,
-        Duration::from_millis(FRAME_TIMEOUT_MS) + Duration::from_secs(1),
-        "the caller deadline covers one live frame timeout plus the margin"
+        Duration::from_millis(FRAME_TIMEOUT_MS) * 2 + Duration::from_secs(1),
+        "the caller deadline covers two live frame timeouts plus the margin"
     );
     let operation = fixture.operation(0, 1);
     let (entered, entering) = mpsc::sync_channel(1);

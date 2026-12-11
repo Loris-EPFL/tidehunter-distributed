@@ -374,10 +374,10 @@ pub struct RemoteDatabaseConfig {
     pub tls: TlsFiles,
     /// Configured outcome timeout, and the floor of the effective one: a
     /// caller's write outcome and readable wait is never shorter than this and
-    /// never shorter than one live frame timeout plus one second (see
+    /// never shorter than two live frame timeouts plus one second (see
     /// [`Self::effective_outcome_timeout`]). Validated non-zero and at most
     /// 120 s; the derived effective value is not validated, so a live frame
-    /// budget above 119 s raises it past that ceiling.
+    /// budget above 59.5 s raises it past that ceiling.
     pub timeout: Duration,
     /// Admission wait budget: how long a write may park waiting for admission
     /// credit (the admission queue and the segment retry loop) before it fails.
@@ -765,16 +765,13 @@ impl RemoteDatabaseConfig {
     /// default admission budget.
     ///
     /// A caller must not declare an outcome unknown while the live transport
-    /// still owns the I/O, so the deadline is at least one live frame timeout
-    /// plus one second. A frame that is slow but alive between [`Self::timeout`]
-    /// and its frame deadline now resolves for its caller instead of returning
-    /// a false unknown. A real hang still ends in the existing fail-stop, which
-    /// sweeps every unresolved slot to an `Unknown` outcome.
-    ///
-    /// A session resume retimes the outstanding frames by one more frame window
-    /// (`tcp::live_client::resume`), so a resumed frame can outlive this deadline
-    /// by up to one frame timeout; the caller then reports an unknown that the
-    /// late completion still resolves.
+    /// still owns the I/O. A frame is transport-owned for one live frame
+    /// timeout, and a session resume retimes an outstanding frame by one more
+    /// window (`live_client::resume`), so the deadline covers two live frame
+    /// timeouts plus one second. A frame that is slow but alive between
+    /// [`Self::timeout`] and that deadline now resolves for its caller instead
+    /// of returning a false unknown. A real hang still ends in the existing
+    /// fail-stop, which sweeps every unresolved slot to an `Unknown` outcome.
     ///
     /// Without a live route the value is [`Self::timeout`]. This document
     /// requires `live_nvme`, so the configured timeout still shows through
@@ -782,7 +779,8 @@ impl RemoteDatabaseConfig {
     pub fn effective_outcome_timeout(&self) -> Duration {
         const TRANSPORT_MARGIN: Duration = Duration::from_secs(1);
         self.timeout.max(
-            Duration::from_millis(self.live_nvme.io_timeout_ms).saturating_add(TRANSPORT_MARGIN),
+            Duration::from_millis(self.live_nvme.io_timeout_ms.saturating_mul(2))
+                .saturating_add(TRANSPORT_MARGIN),
         )
     }
 
