@@ -1236,3 +1236,96 @@ fn a_range_clear_below_the_cut_is_skipped_and_resurrects_no_key() {
     assert_eq!(report.below_cut_skipped, 1);
     assert_eq!(report.tail_batches, 0);
 }
+
+/// A one-cell shape whose dirty bound is two batch versions, so replay spills
+/// after every two-member batch.
+fn spill_shape() -> KeyShape {
+    KeyShape::new_single_config(
+        4,
+        1,
+        KeyType::uniform(1),
+        crate::key_shape::KeySpaceConfig::default().with_max_dirty_keys(2),
+    )
+}
+
+#[test]
+fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
+    use crate::distributed::durability::DurabilityTier;
+    use crate::wal_replay::hooks;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shape = Arc::new(spill_shape());
+    let dir = tempdir::TempDir::new("hybrid-replay-spill").expect("scratch directory");
+    let cuts = super::loader::CutSources::new(1, DurabilityTier::Native);
+    let table = HybridTable::open(
+        dir.path(),
+        shape.clone(),
+        &super::config::HybridIndexConfig::default(),
+        cuts,
+        crate::metrics::Metrics::new(),
+    )
+    .expect("open table");
+
+    // Ten two-member batches: with a budget of two entries, the driver buffers
+    // one batch and spills at the next boundary. The last batch of each key
+    // wins, and every batch lands in version order.
+    const BATCHES: u64 = 8;
+    let mut pages = ScriptedPages::new();
+    let mut written = Vec::new();
+    let mut batches = Vec::new();
+    for sequence in 1..=BATCHES {
+        let key = [sequence as u8, 0, 0, 0];
+        let second = [0, sequence as u8, 0, 0];
+        written.push((key, sequence));
+        written.push((second, sequence));
+        batches.push((
+            batch(
+                sequence,
+                &[
+                    (key, format!("v{sequence}").as_bytes()),
+                    (second, format!("w{sequence}").as_bytes()),
+                ],
+            ),
+            (sequence - 1) * 128,
+        ));
+    }
+    pages = pages.page(0, 1, 0, batches, None);
+    let fronts = [front(0, 1, 0)];
+
+    let spills = Rc::new(RefCell::new(Vec::new()));
+    let log = spills.clone();
+    let hook = hooks::install(move |spill| log.borrow_mut().push(*spill));
+    let report =
+        replay_pages(&table, pages, |_| true, &fronts, &live_of(&fronts), 8, 64).expect("replay");
+    drop(hook);
+
+    let logged = spills.borrow();
+    assert!(
+        !logged.is_empty(),
+        "the replay buffered more than its budget of {} entries without spilling",
+        table.large_table().replay_buffer_budget()
+    );
+    for spill in logged.iter() {
+        assert!(
+            spill.buffered <= spill.budget,
+            "spill {} buffered {} entries, above its budget of {}",
+            spill.ordinal,
+            spill.buffered,
+            spill.budget
+        );
+    }
+    assert_eq!(
+        report.tail_batches, BATCHES,
+        "every batch is a replayed tail batch"
+    );
+    for (key, sequence) in written {
+        let position = indexed(&table, key)
+            .unwrap_or_else(|| panic!("key {key:?} written at version {sequence} is not indexed"));
+        assert_eq!(
+            position.batch,
+            version(sequence),
+            "key {key:?} must keep its newest version"
+        );
+    }
+}

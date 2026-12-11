@@ -203,6 +203,23 @@ impl Db {
             last_processed.clone(),
             indexes.as_ref(),
         );
+        let last_index_position = control_region.last_index_wal_position();
+        // Restore the mapped window over the fragments holding live index
+        // blobs; see `WalIterator::premap_live_fragments` for why. Created
+        // before replay because a spill flushes index blobs through it: replay
+        // bounds its buffer by writing what it has applied, and the blobs land
+        // above every position this control region names, so a crash before the
+        // next store leaves them unreferenced (see `wal_replay`).
+        let index_writer = indexes.writer_after_premapped(
+            last_index_position,
+            control_region.snapshot().iter_valid_val_positions(),
+        )?;
+        let replay_host = ReplayIndexHost {
+            table: &large_table,
+            indexes: &indexes,
+            writer: &index_writer,
+            wal: &wal,
+        };
         let wal_iterator = wal.wal_iterator_for_writer(control_region.last_position().as_u64())?;
         let wal_writer = crate::wal_replay::replay_wal(
             &large_table,
@@ -212,16 +229,9 @@ impl Db {
                 last_processed,
             },
             &metrics,
-            indexes.as_ref(),
+            &replay_host,
         )
         .map_err(crate::wal_replay::ReplayError::into_db_error)?;
-        let last_index_position = control_region.last_index_wal_position();
-        // Restore the mapped window over the fragments holding live index
-        // blobs; see `WalIterator::premap_live_fragments` for why.
-        let index_writer = indexes.writer_after_premapped(
-            last_index_position,
-            control_region.snapshot().iter_valid_val_positions(),
-        )?;
         let control_region_store = Mutex::new(control_region_store);
 
         let commit_pool = if config.commit_pool_size > 0 {
@@ -1779,26 +1789,7 @@ impl Db {
     }
 
     fn write_index(&self, ks: KeySpace, index: &IndexTable) -> DbResult<WalPosition> {
-        let context = self.ks_context(ks);
-        self.metrics
-            .flush_count
-            .with_label_values(&[context.name()])
-            .inc();
-        self.metrics
-            .flushed_keys
-            .with_label_values(&[context.name()])
-            .inc_by(index.len() as u64);
-        let index = context
-            .ks_config
-            .index_format()
-            .serialize_index(index, &context.ks_config);
-        self.metrics
-            .flushed_bytes
-            .with_label_values(&[context.name()])
-            .inc_by(index.len() as u64);
-        let w = PreparedWalWrite::new(&WalEntry::Index(ks, index));
-        context.inc_wal_written(WalEntryKind::Index, w.len() as u64);
-        Ok(*self.index_writer.write(&w)?.wal_position())
+        write_index_blob(&self.index_writer, self.ks_context(ks), ks, index)
     }
 
     fn read_entry(wal: &Wal, position: WalPosition) -> DbResult<(ReadType, Option<WalEntry>)> {
@@ -2217,6 +2208,103 @@ impl Loader for Wal {
     fn flushed_at_bytes(&self, cut: LastProcessed) -> u64 {
         cut.byte_position()
     }
+}
+
+/// The index reader and writer replay flushes through, before a `Db` exists.
+///
+/// Everything but the frontier is the live behaviour applied to the index WAL:
+/// [`Loader::load`]/[`Loader::index_reader`] read a blob exactly as
+/// `Db::load`/`Db::index_reader` do (there is no index blob cache yet, so the
+/// cached paths cannot apply), and [`Loader::flush`] is `Db::write_index`.
+/// `last_processed`, `current` and `current_position` are answered by
+/// `wal_replay::ReplayLoader`, which always wraps this host: no WAL tracker
+/// exists while replay runs, so there is no live frontier to report.
+struct ReplayIndexHost<'a> {
+    table: &'a LargeTable<WalPosition>,
+    indexes: &'a Wal,
+    writer: &'a WalWriter,
+    /// The value WAL, for the relocation floor a flush drops entries below:
+    /// a replayed entry's position is a value-WAL offset, so the floor is the
+    /// value WAL's, exactly as the live `Db` reports it. The index WAL's own
+    /// floor addresses index blobs and would delete live entries.
+    wal: &'a Wal,
+}
+
+impl Loader for ReplayIndexHost<'_> {
+    type Position = WalPosition;
+    type Error = DbError;
+
+    fn load(&self, ks: &KeySpaceDesc, position: WalPosition) -> DbResult<IndexTable> {
+        // The index WAL's own `Loader`: a blob is read exactly as the live
+        // read path reads it, and a missing frame is as loud as it is there.
+        Loader::load(self.indexes, ks, position)
+    }
+
+    fn index_reader(&self, position: WalPosition) -> DbResult<WalRandomRead> {
+        Loader::index_reader(self.indexes, position)
+    }
+
+    fn flush_supported(&self) -> bool {
+        true
+    }
+
+    fn flush(&self, ks: KeySpace, data: &IndexTable<WalPosition>) -> DbResult<WalPosition> {
+        write_index_blob(self.writer, self.table.ks_context(ks), ks, data)
+    }
+
+    fn last_processed(&self) -> LastProcessed {
+        unimplemented!("replay supplies the frontier; see wal_replay::ReplayLoader")
+    }
+
+    fn current(&self) -> LastProcessed {
+        unimplemented!("replay supplies the frontier; see wal_replay::ReplayLoader")
+    }
+
+    fn min_position(&self) -> LastProcessed {
+        LastProcessed::new(self.wal.min_wal_position())
+    }
+
+    fn current_position(&self) -> WalPosition {
+        unimplemented!("replay supplies the frontier; see wal_replay::ReplayLoader")
+    }
+
+    fn flushed_at_bytes(&self, cut: LastProcessed) -> u64 {
+        cut.byte_position()
+    }
+}
+
+/// Serialize `index` as a keyspace's index blob and append it to the index WAL
+/// at `writer`. Shared by `Db::write_index` and the replay host, so a blob
+/// written during replay carries the same counters and encoding as a live
+/// flush.
+fn write_index_blob(
+    writer: &WalWriter,
+    context: &KsContext,
+    ks: KeySpace,
+    index: &IndexTable,
+) -> DbResult<WalPosition> {
+    context
+        .metrics
+        .flush_count
+        .with_label_values(&[context.name()])
+        .inc();
+    context
+        .metrics
+        .flushed_keys
+        .with_label_values(&[context.name()])
+        .inc_by(index.len() as u64);
+    let index = context
+        .ks_config
+        .index_format()
+        .serialize_index(index, &context.ks_config);
+    context
+        .metrics
+        .flushed_bytes
+        .with_label_values(&[context.name()])
+        .inc_by(index.len() as u64);
+    let w = PreparedWalWrite::new(&WalEntry::Index(ks, index));
+    context.inc_wal_written(WalEntryKind::Index, w.len() as u64);
+    Ok(*writer.write(&w)?.wal_position())
 }
 
 impl Loader for Db {
