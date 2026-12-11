@@ -7,7 +7,7 @@ correctness evidence only.
 
 ## Binary
 
-The rehearsal runs the sealed cloud package, not a local build:
+The 418-cell run uses the cloud package sealed from `0441c4bd`:
 
 - binary `~/th/fl/package/package/runtime/bin/kv-research`,
   sha256 `569b49fa579f9dcaf9ee545a8e5bfa53eded82d31ea7807a79213db91dbf9d85`
@@ -20,6 +20,19 @@ The rehearsal runs the sealed cloud package, not a local build:
 - the package runtime carries `libfdb_c.so` only, so the run library path is a
   local directory with the package libraries plus `libfabric.so.1` from the
   sealed fabric prefix the binary was built against.
+
+The package was re-sealed after the run from `eb592a4b`
+(`eb592a4bde4ffee7af86b24d9eee79df55e2c45e`) at the same path: binary sha256
+`5d3f8dc1d8c0b4a9f43b78888f4ff460ea645d4f3526a65043405d0f0c13e03e`, source tree
+`c1fa806b283432a64d4c8f52acc595b20f4d9a6f85a78f5094b697c0ddaa052d`, bundle
+`f0e81a2d3ad09313f0dfb4572adeb5761916d7dfa3670800ee88b5224d0fa992`, manifest
+`f0b806b6abdce1b09375225040350abb607839c801f620ce1d1f8cd95d3be695`. The digest
+changed only because the build path is embedded in panic-location strings;
+`git diff 0441c4bd eb592a4b -- tidehunter benchmarks` is empty (0 lines,
+verified), so the engine is identical and these measurements apply to the new
+package. A post-run acceptance ran one distributed rehearsal chunk (tag `p1`,
+`put-new-s64-c1-o1` and its pack arm) with the new binary: `exit 0, 2 of 2
+cells checkpointed`.
 
 ## Matrix
 
