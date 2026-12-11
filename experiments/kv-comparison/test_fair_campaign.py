@@ -345,7 +345,8 @@ class FairMatrix(unittest.TestCase):
         job = {"backend": "tidehunter_nvme_rdma", "measurement_operations": 100,
                "value_size": 1024, "mix": {"put": 100}}
         evidence = {"live_nvmeof": {"counters": {
-                        "leased_bytes": 200000, "leased_frames": 10}},
+                        "leased_bytes": 200000, "leased_frames": 10,
+                        "leased_packed_overlapped_writes": 4}},
                     "live_nvmeof_histograms": {"buckets": {
                         "leased_frame_member_buckets": [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0],
                         "leased_frame_batch_buckets": [1, 0, 0, 0, 0, 0],
@@ -361,6 +362,8 @@ class FairMatrix(unittest.TestCase):
                          evidence["live_nvmeof_histograms"]["buckets"]["leased_frame_member_buckets"])
         self.assertEqual(json.loads(back["leased_frame_last_block_buckets"]),
                          [0, 0, 0, 0, 0, 0, 0, 0, 1])
+        self.assertEqual(back["leased_packed_overlapped_writes"], "4")
+        self.assertAlmostEqual(float(back["packed_overlap_share"]), 0.4)
 
     def test_native_wal_evidence_sets_the_logical_ratio(self):
         job = {"backend": "native", "measurement_operations": 100,
