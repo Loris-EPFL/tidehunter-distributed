@@ -2420,6 +2420,14 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if limits is not None:
         prep["batch_limits"] = copy.deepcopy(limits)
     prep["durability_tier"] = cloud_campaign.durability_tier(job)
+    # The frame layout travels in the prepared document too. Only the pack arm
+    # writes a key: absent is the block layout, and a prepare binary predating
+    # the key still parses a default input.
+    packing = job.get("frame_packing", "off")
+    if packing not in ("off", "pack"):
+        raise ValueError("frame_packing must be off or pack")
+    if packing != "off":
+        prep["frame_packing"] = packing
     # Coordinator contract modes travel in the prepared document, so the engine
     # opens exactly the arm the plan names. Only an opt-in arm writes a key:
     # absent is the native default, and an archive prepare binary predating the
@@ -4979,6 +4987,8 @@ class Controller:
             raise SafetyError("prepared coordinator visibility differs from the planned case")
         if remote.get("recovery", "native") != cloud_campaign.recovery_contract(job):
             raise SafetyError("prepared coordinator recovery differs from the planned case")
+        if remote.get("frame_packing", "off") != job.get("frame_packing", "off"):
+            raise SafetyError("prepared coordinator frame packing differs from the planned case")
         if job.get("nvmeof_route") == "live":
             host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"], tier)
             owner_identities = remote["live_nvme"].get("owner_identities", {})

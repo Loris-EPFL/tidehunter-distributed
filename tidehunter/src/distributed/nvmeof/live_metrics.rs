@@ -3,6 +3,7 @@
 //! Only connection setup and evidence collection take registry locks.
 use super::LiveTargetStats;
 use super::NvmeofTransport;
+use crate::distributed::group::LIVE_BLOCK_SIZE;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -12,6 +13,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAX_PRODUCERS: usize = 1 << 20;
 const MAX_ROUTES: usize = 1024;
 const MAX_FENCES: usize = 1024;
+
+/// Buckets of `LiveNvmeCounts::leased_frame_member_buckets`: 1, 2, 3-4, 5-8,
+/// 9-16, 17-32, 33-64, 65-128, 129-256, 257-512, >512 members.
+pub(crate) const FRAME_MEMBER_BUCKETS: usize = 11;
+/// Buckets of `LiveNvmeCounts::leased_frame_batch_buckets`: 1, 2, 3-4, 5-8,
+/// 9-16, >16 batches.
+pub(crate) const FRAME_BATCH_BUCKETS: usize = 6;
+/// Buckets of `LiveNvmeCounts::leased_frame_last_block_buckets`: the exact
+/// multiple, then 1..=512, 513..=1024, ..., 3585..=4095 bytes.
+pub(crate) const FRAME_LAST_BLOCK_BUCKETS: usize = 9;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveNamespaceIdentity {
@@ -74,16 +85,21 @@ pub struct LiveFenceEvidence {
 // `sum` fields add across producers; `max` fields keep the largest value (a
 // gauge peak, not an additive count).
 macro_rules! counter_fields {
-    (sum: $($(#[$attr:meta])* $name:ident),+ $(,)?; max: $($peak:ident),+ $(,)?) => {
+    (sum: $($(#[$attr:meta])* $name:ident),+ $(,)?; max: $($peak:ident),+ $(,)?; hist: $($(#[$hattr:meta])* $hist:ident [$buckets:expr]),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
         #[serde(default)]
-        pub struct LiveNvmeCounts { $($(#[$attr])* pub $name: u64,)+ $(pub $peak: u64,)+ }
+        pub struct LiveNvmeCounts {
+            $($(#[$attr])* pub $name: u64,)+
+            $(pub $peak: u64,)+
+            $($(#[$hattr])* pub $hist: [u64; $buckets],)+
+        }
 
         #[repr(align(64))]
         #[derive(Default)]
         pub struct LiveNvmeCounters {
             $($(#[$attr])* $name: AtomicU64,)+
             $($peak: AtomicU64,)+
+            $($(#[$hattr])* $hist: [AtomicU64; $buckets],)+
             pub(crate) write_stages: Arc<WriteStageGate>,
         }
 
@@ -98,6 +114,7 @@ macro_rules! counter_fields {
                 LiveNvmeCounts {
                     $($name: self.$name.load(Ordering::Relaxed),)+
                     $($peak: self.$peak.load(Ordering::Relaxed),)+
+                    $($hist: self.$hist.each_ref().map(|cell| cell.load(Ordering::Relaxed)),)+
                 }
             }
         }
@@ -106,6 +123,9 @@ macro_rules! counter_fields {
             fn add(&mut self, other: Self) {
                 $(self.$name = self.$name.saturating_add(other.$name);)+
                 $(self.$peak = self.$peak.max(other.$peak);)+
+                $(for (into, from) in self.$hist.iter_mut().zip(other.$hist.iter()) {
+                    *into = into.saturating_add(*from);
+                })+
             }
         }
     };
@@ -182,6 +202,13 @@ counter_fields!(
     /// or an inline decline handed to the lane).
     read_controller_resumes,
     leased_bytes,
+    /// Exact encoded length of released leased frames before block rounding:
+    /// `leased_bytes` minus this is the block padding the layout added.
+    leased_frame_encoded_bytes,
+    /// Sum of user key and value bytes carried by the members of released
+    /// leased frames. Framing overhead is `leased_frame_encoded_bytes` minus
+    /// this, and total amplification is `leased_bytes` over this.
+    leased_payload_bytes,
     /// Device bytes of packed page writes: the write amplification numerator,
     /// distinct from `leased_bytes` (exact file bytes of released frames).
     leased_page_bytes,
@@ -461,7 +488,19 @@ counter_fields!(
     lane_inflight_op_max,
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
-    max_parallel_dependents,
+    max_parallel_dependents;
+    hist:
+    // Shape of released leased frames, one increment per frame (no allocation,
+    // fixed buckets). Bucket boundaries are documented on the mapping
+    // functions below.
+    /// Members per released leased frame.
+    leased_frame_member_buckets [FRAME_MEMBER_BUCKETS],
+    /// Batches per released leased frame.
+    leased_frame_batch_buckets [FRAME_BATCH_BUCKETS],
+    /// Fill of the last 4 KiB block of a released frame in the block layout:
+    /// exact multiple, then 1..=512, ..., 3585..=4095. Packed frames keep no
+    /// such fill, so they do not increment this histogram.
+    leased_frame_last_block_buckets [FRAME_LAST_BLOCK_BUCKETS],
 );
 
 /// A zero event count is a real count. A timing with zero samples is unavailable,
@@ -602,6 +641,74 @@ impl LiveNvmeCounters {
         self.leased_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.leased_frame_batches
             .fetch_add(batches, Ordering::Relaxed);
+    }
+    /// One released leased frame's shape: its exact encoded length, the user
+    /// bytes its members carry, its member and batch counts, and, in the block
+    /// layout, the fill of its last block. `last_block_fill` is `None` for a
+    /// packed frame, which has no block-rounded tail.
+    pub(crate) fn record_leased_frame_evidence(
+        &self,
+        encoded_bytes: u64,
+        payload_bytes: u64,
+        members: u64,
+        batches: u64,
+        last_block_fill: Option<u64>,
+    ) {
+        // Relaxed: these independent evidence counters publish no stream state.
+        self.leased_frame_encoded_bytes
+            .fetch_add(encoded_bytes, Ordering::Relaxed);
+        self.leased_payload_bytes
+            .fetch_add(payload_bytes, Ordering::Relaxed);
+        self.leased_frame_member_buckets[Self::frame_member_bucket(members)]
+            .fetch_add(1, Ordering::Relaxed);
+        self.leased_frame_batch_buckets[Self::frame_batch_bucket(batches)]
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(fill) = last_block_fill {
+            self.leased_frame_last_block_buckets[Self::frame_last_block_bucket(fill)]
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    /// Bucket of `members` in [`FRAME_MEMBER_BUCKETS`]. A frame always carries
+    /// at least one member (a batch is never empty), so zero names the first
+    /// bucket for a misuse that the constructor already rejects.
+    pub(crate) fn frame_member_bucket(members: u64) -> usize {
+        match members.max(1) {
+            1 => 0,
+            2 => 1,
+            3..=4 => 2,
+            5..=8 => 3,
+            9..=16 => 4,
+            17..=32 => 5,
+            33..=64 => 6,
+            65..=128 => 7,
+            129..=256 => 8,
+            257..=512 => 9,
+            _ => 10,
+        }
+    }
+    /// Bucket of `batches` in [`FRAME_BATCH_BUCKETS`].
+    pub(crate) fn frame_batch_bucket(batches: u64) -> usize {
+        match batches.max(1) {
+            1 => 0,
+            2 => 1,
+            3..=4 => 2,
+            5..=8 => 3,
+            9..=16 => 4,
+            _ => 5,
+        }
+    }
+    /// Bucket of the last-block fill in [`FRAME_LAST_BLOCK_BUCKETS`]: zero is
+    /// the exact multiple, otherwise the 512-byte bucket that holds it.
+    pub(crate) fn frame_last_block_bucket(fill: u64) -> usize {
+        debug_assert!(
+            fill < LIVE_BLOCK_SIZE as u64,
+            "a last-block fill is below one block: {fill}"
+        );
+        if fill == 0 {
+            0
+        } else {
+            ((fill - 1) / 512) as usize + 1
+        }
     }
     pub(crate) fn record_write_submit_calls(&self, calls: u64) {
         // Relaxed: syscall evidence, not SQE ownership publication.

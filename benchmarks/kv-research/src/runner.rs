@@ -1083,6 +1083,50 @@ fn nvmeof_counter_delta(
     counter_delta(start, end, fields)
 }
 
+/// Element-wise difference of the fixed-bucket histograms at two boundaries.
+fn nvmeof_histogram_delta(
+    start: &serde_json::Value,
+    end: &serde_json::Value,
+    fields: &[&str],
+) -> serde_json::Value {
+    let mut delta = serde_json::Map::new();
+    for field in fields {
+        let (Some(before), Some(after)) = (
+            counter_at(start, field).and_then(serde_json::Value::as_array),
+            counter_at(end, field).and_then(serde_json::Value::as_array),
+        ) else {
+            return serde_json::json!({"available": false, "error": format!("missing histogram {field}")});
+        };
+        if before.len() != after.len() {
+            return serde_json::json!({"available": false, "error": format!("histogram shape changed: {field}")});
+        }
+        let mut buckets = Vec::with_capacity(before.len());
+        for (prior, current) in before.iter().zip(after.iter()) {
+            let (Some(prior), Some(current)) = (prior.as_u64(), current.as_u64()) else {
+                return serde_json::json!({"available": false, "error": format!("invalid histogram bucket: {field}")});
+            };
+            let Some(value) = current.checked_sub(prior) else {
+                return serde_json::json!({"available": false, "error": format!("histogram decreased: {field}")});
+            };
+            buckets.push(value);
+        }
+        delta.insert(
+            (*field).to_owned(),
+            serde_json::Value::Array(buckets.into_iter().map(Into::into).collect()),
+        );
+    }
+    serde_json::json!({"available": true, "buckets": delta})
+}
+
+/// Live NVMe-oF fixed-bucket histograms whose measurement-window delta is
+/// exported element-wise. A bucket is an additive counter, so a window delta is
+/// the difference of the same bucket at both boundaries.
+const LIVE_NVMEOF_HISTOGRAM_FIELDS: &[&str] = &[
+    "leased_frame_member_buckets",
+    "leased_frame_batch_buckets",
+    "leased_frame_last_block_buckets",
+];
+
 /// Live NVMe-oF counters whose measurement-window delta is exported: every `sum`
 /// field of `LiveNvmeCounts` plus the two evidence-drop counters of `LiveNvmeStats`.
 /// The observer exporter admits exactly this set; both sides are pinned to
@@ -1179,6 +1223,8 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_copy_inline",
     "read_lane_pin_failures",
     "leased_bytes",
+    "leased_frame_encoded_bytes",
+    "leased_payload_bytes",
     "leased_skip_markers",
     "extents_leased",
     "adoption_async_exchanges",
@@ -1530,6 +1576,15 @@ pub(crate) fn measurement_read_evidence(
     };
     // Lifetime maxima are not monotonic counters: a delta would be meaningless, so both
     // boundary values are recorded and the maximum is not attributed to the measurement window.
+    let live_histograms = if attempted && drained {
+        nvmeof_histogram_delta(
+            &start["live_nvmeof"],
+            &end["live_nvmeof"],
+            LIVE_NVMEOF_HISTOGRAM_FIELDS,
+        )
+    } else {
+        serde_json::json!({"available": false, "error": "measurement not attempted or not drained"})
+    };
     let live_peaks = LIVE_NVMEOF_PEAK_FIELDS
         .iter()
         .map(|field| {
@@ -1554,6 +1609,7 @@ pub(crate) fn measurement_read_evidence(
         "snapshot_semantics": "sequential component and owner samples, not a globally atomic cut; raw snapshots include gauges and lifetime peaks",
         "limitations": "logical WAL reads, NOWAIT successes and async submissions are not physical IOPS or per-operation NAND evidence",
         "start": start, "end": end, "deltas": deltas, "live_nvmeof":live_nvmeof,
+        "live_nvmeof_histograms": live_histograms,
         "live_nvmeof_peaks": live_peaks,
         "client_pool": client_pool
     })
