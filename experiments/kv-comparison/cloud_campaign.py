@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import random
 import statistics
@@ -154,6 +155,10 @@ def active_owner_count(job):
     count = job.get("owner_count", 5)
     if type(count) is not int or count not in LOGICAL_OWNER_COUNTS:
         raise ValueError("unsupported logical owner_count")
+    if os.environ.get("TH_LOCAL_UNREVIEWED_CELLS") == "1" and count in (1, 2, 5):
+        # Local single-host rehearsal only: the operator states that this cell
+        # is not a reviewed fleet case (the paid-fleet guard is unchanged).
+        return count
     if count not in (1, 5) or job.get("selection") in WRITE_ENGINE_SELECTIONS:
         expected = _m3_cases().get(job.get("case_id"))
         if expected is None or not _focused_exact(job, expected):
@@ -3531,6 +3536,11 @@ def validate_focused_job(job):
     case_id = job.get("case_id")
     if not isinstance(case_id, str):
         raise ValueError("focused case_id is required")
+    if os.environ.get("TH_LOCAL_UNREVIEWED_CELLS") == "1":
+        # Local single-host rehearsal only: the operator states that this cell
+        # is not a reviewed fleet case (the guard protects paid-fleet
+        # admission). The owner count still passed the check above.
+        return job
     candidates = (make_focused_matrix(job["selection"])
                   if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
                                               *CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION,
