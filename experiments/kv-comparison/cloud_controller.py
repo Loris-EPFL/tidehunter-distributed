@@ -7538,6 +7538,8 @@ class Controller:
         max_failed_cases = self.config["spec"].get("max_failed_cases", 0)
         try:
             self.bootstrap()
+            if isinstance(self.config.get("placement"), dict):
+                dump(self.root / "placement.json", self.config["placement"])
             jobs = controller_matrix(self.config["spec"])
             archive_limit = cloud_campaign.WRITE_ENGINE_ARCHIVE_LIMIT_BYTES.get(
                 self.config["spec"].get("selection"))

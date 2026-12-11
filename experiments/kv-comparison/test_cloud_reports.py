@@ -1156,6 +1156,24 @@ class CloudReports(unittest.TestCase):
             row = list(csv.DictReader((root / "comparison.csv").open()))[0]
             self.assertEqual(row["generator_bound"], "True")
 
+    def test_placement_evidence_reaches_the_report_csv(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            (root / "placement.json").write_text(json.dumps({
+                "max_distance": 1,
+                "policy": {"name": "bench-0123456789abcdef-placement", "id": "100"},
+                "instances": {"bench-0123456789abcdef-0": {
+                    "instance_id": "200", "physical_host": "physical-0",
+                    "physical_host_topology": {"block": "block-0", "subBlock": "sub-1"}}},
+            }))
+            cloud.write_csv_report(root, [cloud.summarize_case(directory)])
+            row = list(csv.DictReader((root / "comparison.csv").open()))[0]
+            self.assertEqual(row["placement_max_distance"], "1")
+            self.assertEqual(row["placement_policy_name"], "bench-0123456789abcdef-placement")
+            self.assertEqual(row["placement_policy_id"], "100")
+            self.assertIn("physical_host", row["placement_instances"])
+
     def test_timed_receipt_reports_duration_bound_rows_and_exports(self):
         import sys
         observer = str(Path(cloud.__file__).parent / "observability")

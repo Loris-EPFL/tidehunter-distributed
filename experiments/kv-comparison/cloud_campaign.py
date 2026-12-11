@@ -5743,13 +5743,25 @@ def write_csv_report(root, results):
                for stat in ("mean", "min", "stddev")]
     fields += [f"{kind}_{stat}_us" for kind in ("api", "response", "scheduling")
                for stat in ("p50", "p95", "p99", "p999", "max")]
+    fields += ["placement_max_distance", "placement_policy_name", "placement_policy_id",
+               "placement_instances"]
     fields += ["error", "metrics_unavailable"]
+    placement = None
+    placement_file = root / "placement.json"
+    if placement_file.is_file():
+        placement = json.loads(placement_file.read_text())
     with (root / "comparison.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for result in results:
             job, metrics = result["job"], result.get("metrics", {})
             row = {key: job.get(key) for key in ("backend", "cohort", "profile", "repeat", "keys", "concurrency", "offered_ops_per_second")}
+            if placement is not None:
+                policy = placement.get("policy") or {}
+                row["placement_max_distance"] = placement.get("max_distance")
+                row["placement_policy_name"] = policy.get("name")
+                row["placement_policy_id"] = policy.get("id")
+                row["placement_instances"] = json.dumps(placement.get("instances"), sort_keys=True)
             row["ack_contract"] = ack_contract.selected(job["backend"], job.get("ack_contract", "synced"))
             row["durability_tier"] = reported_durability_tier(job)
             row["native_durability"] = job.get("native_durability") if job["backend"] == "native" else None

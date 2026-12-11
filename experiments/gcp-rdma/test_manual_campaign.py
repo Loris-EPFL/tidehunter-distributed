@@ -367,8 +367,10 @@ class ManualCampaignTest(unittest.TestCase):
             manual._check_config(CONFIG, spec, manual.CEILING_CENTS - manual.COMPUTE_CENTS)
             with self.assertRaisesRegex(ValueError, 'ceiling'):
                 manual._check_config(CONFIG, spec, manual.CEILING_CENTS - manual.COMPUTE_CENTS + 1)
+            for distance in (1, 2, 3):
+                manual._check_config(dict(CONFIG, max_distance=distance), spec, 0)
             with self.assertRaises(ValueError):
-                manual._check_config(dict(CONFIG, max_distance=2), spec, 0)
+                manual._check_config(dict(CONFIG, max_distance=4), spec, 0)
             with self.assertRaisesRegex(ValueError, 'specification'):
                 manual._check_config(CONFIG, dict(spec, backends=['native', 'valkey_rdma']), 0)
         host_seconds = 6 * manual.FLEET_SECONDS
