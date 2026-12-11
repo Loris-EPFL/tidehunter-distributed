@@ -3847,6 +3847,8 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "copy_bytes_avoided",
         "read_enters",
         "leased_frame_batches",
+        "leased_frame_encoded_bytes",
+        "leased_payload_bytes",
         "write_submit_calls",
         "owner_drains",
         "owner_drain_batches",
@@ -4014,10 +4016,13 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "lock_owner_queue_wait_ns",
         "lock_owner_queue_hold_ns",
         "lock_owner_queue_hold_samples",
-        // The read-eio and resume failed-step classes, and the parallel
-        // publication tracker: every one is a required delta field.
+        // The read-eio and write-eio classes, the resume failed-step classes,
+        // and the parallel publication tracker: every one is a required delta
+        // field.
         "read_eio_retries",
         "read_eio_exhausted",
+        "write_eio_retries",
+        "write_eio_exhausted",
         "resume_failed_step_session",
         "resume_failed_step_probe",
         "resume_failed_step_declare",

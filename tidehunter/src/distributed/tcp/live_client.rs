@@ -285,6 +285,10 @@ pub(crate) struct LiveWriteQueue {
     // Only a failed, admitted leased write owns this snapshot. Detachment moves
     // it with the DMA queue; terminal counts are published once, without timing.
     failed_accounting: Option<FailedWriteAccounting>,
+    /// Write-EIO counters of `io` already published to `live_counters`. A page
+    /// rewrite spans harvest passes and may end in a drained queue, so the
+    /// baseline outlives one pass and every increment is published once.
+    write_eio_published: (u64, u64),
     /// Test override for the controller-lost probe: a local-file fixture has no
     /// kernel controller to inspect.
     #[cfg(test)]
@@ -330,6 +334,15 @@ impl LiveWriteQueue {
             return;
         };
         let after = self.io.stats();
+        accounting.counters.record_write_eio(
+            after
+                .write_eio_retries
+                .saturating_sub(self.write_eio_published.0),
+            after
+                .write_eio_exhausted
+                .saturating_sub(self.write_eio_published.1),
+        );
+        self.write_eio_published = (after.write_eio_retries, after.write_eio_exhausted);
         let before = &accounting.before;
         accounting.counters.record_write(
             after
@@ -1069,6 +1082,10 @@ pub(super) struct LeasedWriter {
     submitted_ids: Vec<u64>,
     #[cfg(test)]
     next_write_result: Option<i32>,
+    /// Report this result on the next frame write's first CQE only, even when
+    /// it is negative. Test only: a transient CQE result whose rewrite runs.
+    #[cfg(test)]
+    next_write_result_once: Option<i32>,
     /// Fail the next queue open with the typed lost-controller error, which is
     /// what a verify of a deleting controller returns before any EIO exists.
     #[cfg(test)]
@@ -2557,6 +2574,7 @@ impl super::Client {
                 io,
                 lease: None,
                 failed_accounting: None,
+                write_eio_published: (0, 0),
                 #[cfg(test)]
                 controller_lost: None,
                 #[cfg(test)]
@@ -2673,6 +2691,7 @@ impl super::Client {
             io,
             lease: Some(lease),
             failed_accounting: None,
+            write_eio_published: (0, 0),
             #[cfg(test)]
             controller_lost: None,
             #[cfg(test)]
@@ -2950,10 +2969,6 @@ impl super::Client {
                 .as_mut()
                 .ok_or_else(|| super::TcpError::new("live queue missing"))?;
             #[cfg(test)]
-            if let Some(result) = self.live_leased.next_write_result.take() {
-                writer.io.override_completion_result(id, result);
-            }
-            #[cfg(test)]
             if let Some(errno) = std::mem::take(&mut self.live_leased.next_submit_result) {
                 writer.io.override_submit_result(errno);
             }
@@ -3036,6 +3051,21 @@ impl super::Client {
             .live_writer
             .as_mut()
             .ok_or_else(|| super::TcpError::new("live queue missing"))?;
+        #[cfg(test)]
+        if let Some(result) = self.live_leased.next_write_result.take() {
+            if result < 0 {
+                // A negative errno is the device's verdict on this request, so
+                // it keeps failing the page commands of its rewrite too.
+                writer.io.fail_write_completions_forever(id, result);
+            } else {
+                writer.io.override_completion_result(id, result);
+            }
+        }
+        #[cfg(test)]
+        if let Some(result) = self.live_leased.next_write_result_once.take() {
+            // One CQE only: the device reports this once and the rewrite runs.
+            writer.io.override_completion_result(id, result);
+        }
         let outcome = buffer.submit_write_buffer(&mut writer.io, id, offset, sync, deadline);
         match outcome {
             Ok(LiveSubmitOutcome::Submitted) => {}
@@ -3376,6 +3406,25 @@ impl super::Client {
             .map_or_else(|| writer.io.stats(), |accounting| accounting.before);
         self.live_leased.completions.clear();
         let progress = writer.io.progress_into(&mut self.live_leased.completions);
+        // Publish a rewrite that spanned this pass now. The failed CQE of the
+        // first pass delivers no completion, so a per-pass statistics delta
+        // would lose the increment; the queue's own baseline cannot.
+        if let Some(counters) = &self.live_counters {
+            let stats = writer.io.stats();
+            if stats.write_eio_retries != writer.write_eio_published.0
+                || stats.write_eio_exhausted != writer.write_eio_published.1
+            {
+                counters.record_write_eio(
+                    stats
+                        .write_eio_retries
+                        .saturating_sub(writer.write_eio_published.0),
+                    stats
+                        .write_eio_exhausted
+                        .saturating_sub(writer.write_eio_published.1),
+                );
+                writer.write_eio_published = (stats.write_eio_retries, stats.write_eio_exhausted);
+            }
+        }
         if let Err(error) = progress {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::Failed);
@@ -5346,15 +5395,27 @@ impl super::Client {
             .as_ref()
             .map_or(0, |writer| writer.io.stats().completed_write_ops)
     }
+    /// A negative result is the device's verdict on flight `id`, so it keeps
+    /// failing the page commands of its `EIO` rewrite too; a short positive
+    /// result is reported once.
     pub(crate) fn leased_test_fail_flight(&mut self, id: u64, result: i32) {
-        self.live_writer
-            .as_mut()
-            .unwrap()
-            .io
-            .override_completion_result(id, result);
+        let io = &mut self.live_writer.as_mut().unwrap().io;
+        if result < 0 {
+            io.fail_write_completions_forever(id, result);
+        } else {
+            io.override_completion_result(id, result);
+        }
     }
+    /// Report `result` on the next frame write's CQE. A negative result is the
+    /// device's verdict, so the frame's `EIO` rewrite fails too; a short
+    /// positive result is reported once.
     pub(crate) fn leased_test_fail_write(&mut self, result: i32) {
         self.live_leased.next_write_result = Some(result);
+    }
+    /// Report `result` on the next frame write's first CQE only, as a
+    /// transient device answer: a negative result starts the rewrite.
+    pub(crate) fn leased_test_fail_write_once(&mut self, result: i32) {
+        self.live_leased.next_write_result_once = Some(result);
     }
     /// Make the next queue open report a controller the kernel stopped, as the
     /// namespace verify does when it reads a `deleting` state.
