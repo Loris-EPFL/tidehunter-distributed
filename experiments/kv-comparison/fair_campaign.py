@@ -377,6 +377,10 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
         job["measurement_operations"] = closed_loop_calls(profile)
     else:
         job["dataset_kind"] = "in_memory"
+        if backend in ("tidehunter_nvme_rdma", "tidehunter_nvme_tcp"):
+            # The coordinator requires the leased live route for these backends.
+            job["nvmeof_route"] = "live"
+            job["nvmeof_target"] = "kernel"
         # `members` is the member operations one call carries: a put_batch call
         # carries its batch, so the call budget divides by it and the total
         # written work stays matched across widths.
@@ -676,6 +680,9 @@ def q6_jobs(profile):
             # replay cell (cloud `_clone_write_engine_replay` states it).
             job["measurement_sizing"] = {"case_deadline_seconds": 600}
             job["cohort"] = "q6"
+            if backend in ("tidehunter_nvme_rdma", "tidehunter_nvme_tcp"):
+                job["nvmeof_route"] = "live"
+                job["nvmeof_target"] = "kernel"
             job["fair_question"] = "q6"
             job["fair_label"] = label
             job["fair_role"] = "source"
@@ -743,6 +750,9 @@ def five_owner_jobs(profile):
     job["replay_node_db_id"] = 0
     job["measurement_sizing"] = {"case_deadline_seconds": 600}
     job["cohort"] = "q6"
+    if distributed_backend(profile) in ("tidehunter_nvme_rdma", "tidehunter_nvme_tcp"):
+        job["nvmeof_route"] = "live"
+        job["nvmeof_target"] = "kernel"
     job["fair_question"] = "q6"
     job["fair_label"] = "subset-replay-k4-o5"
     job["fair_role"] = "source"

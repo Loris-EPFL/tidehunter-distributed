@@ -1030,8 +1030,9 @@ def _controller_spec(spec):
             if k not in ('suite', 'reservation_hours')}
 
 
-def _controller_config(runtime):
-    root = Path(runtime['package_root'])
+def _controller_config(runtime, *, package_root=None):
+    installed = Path(runtime['package_root'])
+    root = Path(package_root) if package_root is not None else installed
     manifest = json.loads((root / 'manifest.json').read_text())
     package = runtime['package']
     if manifest['source_sha256'] != runtime['source_sha256'] or manifest['revision'] != package['source_revision']:
@@ -1083,8 +1084,8 @@ def _controller_config(runtime):
     return {'fleet': fleet, 'bucket': runtime['bucket'], 'bucket_region': region, 'prefix': runtime['run_id'],
             'account': runtime['project_number'], 'source_revision': manifest['revision'],
             'source_sha256': runtime['source_sha256'], 'binary_sha256': manifest['binary_sha256'],
-            'binary_blake2b512': manifest['binary_blake2b512'], 'repository_root': str(root / 'source'),
-            'binary': str(root / 'runtime/bin/kv-research'), 'fdb_library_dir': str(root / 'runtime/lib'),
+            'binary_blake2b512': manifest['binary_blake2b512'], 'repository_root': str(installed / 'source'),
+            'binary': str(installed / 'runtime/bin/kv-research'), 'fdb_library_dir': str(installed / 'runtime/lib'),
             'deadline_utc': runtime['deadline_utc'], 'spec': spec,
             'skip_case_ids': tuple(runtime.get('skip_case_ids') or ()),
             'platform': {'name': 'gcp', 'runtime': runtime}}
