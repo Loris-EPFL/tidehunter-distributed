@@ -87,7 +87,10 @@ DESKTOP_CLOSED_LOOP_CALLS = 200_000
 CLOSED_LOOP_WARMUP_OPERATIONS = 262_144
 DESKTOP_CLOSED_LOOP_WARMUP_OPERATIONS = 32_768
 REPLAY_REPETITIONS = 4_096
-DESKTOP_REPLAY_REPETITIONS = 512
+# The measured native replay ran 512 repetitions in 3.2 s (111k calls/s). The
+# campaign's replay builder states 4096 repetitions and a 15 s minimum, so the
+# desktop uses the same values and its native twin matches field for field.
+DESKTOP_REPLAY_REPETITIONS = 4096
 REPLAY_DIRECTORY = "sui-mainnet/fixture/manifest.json"
 
 # Documented native-twin conversion (existing mechanism). `TWIN_DROPPED` fields
@@ -96,8 +99,10 @@ TWIN_DROPPED = frozenset(cloud_campaign.CAMPAIGN_B_NATIVE_POP)
 TWIN_REPLACED = {
     "backend": "native",
     "native_durability": "page_cache",
-    "native_wal_geometry": "native_default",
 }
+# The native WAL geometry is a matched field when the cell states one (the
+# replay fixture needs the small geometry); otherwise the twin default applies.
+TWIN_OPTIONAL = frozenset({"native_wal_geometry"})
 # Identity and matrix markers are expected to differ between a cell and its twin.
 TWIN_IDENTITY = frozenset({"case_id", "profile", "fair_role", "fair_twin_source"})
 
@@ -144,15 +149,18 @@ PROFILES = {
         "ladder_warmup_seconds": 2,
         "replay_depths": (1, 4),
         "replay_repetitions": DESKTOP_REPLAY_REPETITIONS,
-        "replay_seconds": 10,
+        "replay_seconds": 15,
         "in_memory_bytes": DESKTOP_IN_MEMORY_BYTES,
         "in_memory_keys_max": DESKTOP_IN_MEMORY_KEYS_MAX,
         "closed_loop_calls": DESKTOP_CLOSED_LOOP_CALLS,
         "closed_loop_warmup": DESKTOP_CLOSED_LOOP_WARMUP_OPERATIONS,
         "ladder_rates": DESKTOP_LADDER_RATES,
         "windows": {"default": None},
-        "desktop_replay_scope": "native only: the distributed replay needs a live "
-                                "NVMe-oF external remote configuration",
+        # A distributed replay config carries the live NVMe-oF external remote
+        # configuration the campaign controller prepares; it cannot be emitted
+        # as a standalone file (`--emit-configs` records it as not emitted).
+        "desktop_replay_scope": "distributed and native: the rehearsal route "
+                                "prepares the live NVMe-oF remote configuration",
     },
 }
 
@@ -222,7 +230,7 @@ def _base(backend, owners):
 
 
 def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
-          seconds=0, warmup_seconds=0, sealed=None):
+          seconds=0, warmup_seconds=0, sealed=None, members=1):
     job = _base(backend, owners)
     job.update(copy.deepcopy(shape))
     job["offered_ops_per_second"] = shape.get("offered_ops_per_second")
@@ -240,10 +248,16 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
         job["measurement_operations"] = closed_loop_calls(profile)
     else:
         job["dataset_kind"] = "in_memory"
-        job["warmup_operations"] = closed_loop_warmup(profile)
-        job["measurement_operations"] = closed_loop_calls(profile)
-    job["measurement_seconds"] = seconds
-    job["warmup_seconds"] = warmup_seconds
+        # `members` is the member operations one call carries: a put_batch call
+        # carries its batch, so the call budget divides by it and the total
+        # written work stays matched across widths.
+        job["warmup_operations"] = max(1, closed_loop_warmup(profile) // members)
+        job["measurement_operations"] = max(1, closed_loop_calls(profile) // members)
+    # A count-bound cell states no wall-clock window: the campaign builder
+    # refuses an explicit zero, and a stray zero would also defeat the
+    # time-bound warm-up admission.
+    job["measurement_seconds"] = seconds or None
+    job["warmup_seconds"] = warmup_seconds or None
     job["fair_question"] = question
     job["fair_label"] = label
     job["fair_role"] = "source"
@@ -257,6 +271,7 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
 def _twin(jobs, source):
     """Native twin of one cell, through the existing twin mechanism."""
     twin = cloud_campaign._campaign_b_native(source)
+    twin["native_wal_geometry"] = source.get("native_wal_geometry", "native_default")
     twin["fair_role"] = "native_twin"
     twin["fair_twin_source"] = source["case_id"]
     return cloud_campaign._clone_job(
@@ -430,10 +445,18 @@ def q5_jobs(profile):
                 "batch_size": batch_size,
                 "distribution": "uniform",
                 "mix": cloud_campaign.mix(put_batch=100),
+                # The owner's complete-batch admission defaults to 32
+                # operations; a wider put_batch must raise the prepared owner
+                # and coordinator limit or the case is refused at admission.
+                "batch_limits": {
+                    "max_operations": batch_size,
+                    "max_encoded_bytes": max(3 * 1024**2,
+                                             (1024 + 64) * batch_size + 4096)},
             }
             source = _cell(
                 jobs, profile, "q5", label, owners=profile["owners"][0],
-                backend=distributed_backend(profile), shape=shape)
+                backend=distributed_backend(profile), shape=shape,
+                members=batch_size)
             _twin(jobs, source)
     return jobs
 
@@ -445,9 +468,12 @@ def q6_jobs(profile):
         owners_list = (1,) if profile["name"] == "desktop" else profile["owners"]
         for owners in owners_list:
             label = f"replay-k{depth}-o{owners}"
-            backend = "native" if profile["name"] == "desktop" else distributed_backend(profile)
+            backend = distributed_backend(profile)
             job = _base(backend, owners)
             job["case_kind"] = "mainnet_replay"
+            # The replay fixture is tiny; the small native geometry keeps its
+            # WAL files bounded on a laptop and in the cloud twin.
+            job["native_wal_geometry"] = "small"
             job["checkpoint_pipeline_depth"] = depth
             # One caller keeps the twin conversion's client_shards at 1,
             # which is the replay's only admitted caller shape.
@@ -458,8 +484,14 @@ def q6_jobs(profile):
             job["warmup_operations"] = 0
             job["measurement_seconds"] = 0
             job["warmup_seconds"] = 0
-            job["replay_repetitions"] = profile["replay_repetitions"]
-            job["replay_seconds"] = profile["replay_seconds"]
+            # The campaign's replay job schema (cloud `_clone_write_engine_replay`)
+            # names the population and the minimum window on the job itself.
+            job["repetitions"] = profile["replay_repetitions"]
+            job["minimum_measurement_seconds"] = profile["replay_seconds"]
+            job["replay_node_db_id"] = 0
+            # The controller sizes the owner lifetime from this bound on a
+            # replay cell (cloud `_clone_write_engine_replay` states it).
+            job["measurement_sizing"] = {"case_deadline_seconds": 600}
             job["fair_question"] = "q6"
             job["fair_label"] = label
             job["fair_role"] = "source"
@@ -563,6 +595,12 @@ def _validate_cell(profile, job):
         raise ValueError("caller dispatch needs explicit client shards")
     if job.get("put_key_policy") == "new" and mix.get("put", 0) + mix.get("put_batch", 0) == 0:
         raise ValueError("put_key_policy=new without puts")
+    if mix.get("put_batch"):
+        limits = job.get("batch_limits")
+        if (not isinstance(limits, dict)
+                or limits.get("max_operations", 0) < job.get("batch_size", 32)
+                or limits.get("max_encoded_bytes", 0) <= 0):
+            raise ValueError("a put_batch cell must admit its batch in the owner limits")
 
 
 def _validate_twins(jobs):
@@ -597,7 +635,7 @@ def _admit_twin_equality(source, twin):
             continue
         if twin.get(field) != source[field]:
             raise ValueError(f"native twin differs in a matched field: {field}")
-    extra = set(twin) - set(source) - set(TWIN_REPLACED) - TWIN_IDENTITY
+    extra = set(twin) - set(source) - set(TWIN_REPLACED) - TWIN_IDENTITY - TWIN_OPTIONAL
     if extra:
         raise ValueError("native twin added fields: " + ", ".join(sorted(extra)))
     if (twin["fair_question"] != source["fair_question"]
@@ -621,9 +659,7 @@ def _validate_profile(profile, jobs):
         owners = {job["owner_count"] for job in jobs if "owner_count" in job}
         if owners - set(profile["owners"]):
             raise ValueError("desktop matrix owner count is outside the profile")
-        if any(job.get("case_kind") == "mainnet_replay" and job["backend"] != "native"
-               for job in jobs):
-            raise ValueError("the desktop rehearsal cannot run the distributed replay")
+
     rows = {job["case_id"]: cell_rows(job) for job in jobs}
     if max(rows.values()) > RAW_SAMPLE_ROWS:
         raise ValueError("fair cell exceeds the raw-sample row budget")
@@ -643,7 +679,7 @@ def backend_options(job, case_root):
         return {"path": str(case_root / "database"),
                 "key_count": job["keys"],
                 "durability": "page_cache",
-                "native_wal_geometry": "small",
+                "native_wal_geometry": job.get("native_wal_geometry", "native_default"),
                 "value_cache_size": 0}
     if job["backend"] == "tidehunter":
         return {"transport": {"kind": "tcp-trusted"},
@@ -717,20 +753,26 @@ def synthetic_run_config(job, case_root):
     return config
 
 
-def replay_run_config(job, case_root):
-    """kv-research ReplayConfig of one native Sui replay cell."""
+def replay_run_config(job, case_root, source_revision=None):
+    """kv-research ReplayConfig of one native Sui replay cell.
+
+    The limits and the repetitions match `cloud_campaign.make_run_config`'s
+    replay branch, so a distributed replay cell and this native twin differ
+    only in the documented backend fields.
+    """
+    if job["backend"] != "native":
+        raise ValueError("a distributed replay is prepared by the campaign controller")
     case_root = Path(case_root)
     fixture = replay_fixture()
     config = {
         "schema_version": 1,
         "case_id": job["case_id"],
-        "backend": {"kind": "native", "options": backend_options(job, case_root)},
         "workload": {"kind": "sui_mainnet_replay",
                      "manifest_path": str(fixture),
                      "manifest_sha256": hashlib.sha256(fixture.read_bytes()).hexdigest(),
                      "node_databases": [0],
-                     "repetitions": job["replay_repetitions"],
-                     "minimum_measurement_seconds": job["replay_seconds"],
+                     "repetitions": job["repetitions"],
+                     "minimum_measurement_seconds": job["minimum_measurement_seconds"],
                      "checkpoint_pipeline_depth": job["checkpoint_pipeline_depth"]},
         "execution": {"mode": "closed_loop",
                       "concurrency": job["concurrency"],
@@ -740,10 +782,14 @@ def replay_run_config(job, case_root):
                       "offered_ops_per_second": None},
         "limits": {"max_keys": 8_000_000,
                    "max_bytes": 16 * GIB,
-                   "max_operations": 32_000_000,
-                   "deadline_seconds": 1800,
+                   "max_operations": 8_000_000,
+                   "deadline_seconds": max(600, 300),
                    "shutdown_grace_seconds": 20},
     }
+    config["backend"] = {"kind": "native",
+                         "options": backend_options(job, case_root)}
+    if source_revision is not None:
+        config["source_revision"] = source_revision
     return config
 
 
@@ -759,6 +805,17 @@ def emit_desktop_configs(directory):
     for job in matrix("desktop"):
         case_root = directory / job["case_id"]
         case_root.mkdir(parents=True, exist_ok=False)
+        if job.get("case_kind") == "mainnet_replay" and job["backend"] != "native":
+            # The controller prepares the live owner targets; there is no
+            # standalone config file to validate here.
+            cells.append({"case_id": job["case_id"],
+                          "question": job["fair_question"],
+                          "backend": job["backend"],
+                          "dataset_bytes": job["keys"] * job["value_size"],
+                          "config": None,
+                          "reason": "prepared by the campaign controller"})
+            case_root.rmdir()
+            continue
         config = (replay_run_config(job, case_root)
                   if job.get("case_kind") == "mainnet_replay"
                   else synthetic_run_config(job, case_root))

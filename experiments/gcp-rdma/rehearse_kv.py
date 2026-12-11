@@ -111,6 +111,10 @@ FAMILIES = ("point-mixed", "read-concurrent", "write-concurrent", "read-many32",
             "write-batch32", "offered", "zipf-read", "cold-os-large")
 TIERS = ("synchronous", "native")
 CASE_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
+# The local route keeps the five-owner fleet, but a cell may address one or two
+# logical owners inside it. The reviewed fleet path still admits only exact
+# reviewed cases; see TH_LOCAL_UNREVIEWED_CELLS.
+LOCAL_OWNER_COUNTS = (1, 2, OWNER_COUNT)
 TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,11}")
 
 
@@ -390,6 +394,25 @@ def rehearsal_case_id(job, tag):
     return value
 
 
+def rehearsal_owner_count(job):
+    """The logical owners a cell addresses on the local route.
+
+    The reviewed fleet admits only exact reviewed cases (cloud_campaign.
+    active_owner_count). A local rehearsal cell that names one or two owners is
+    not a reviewed case, so the operator states that with
+    TH_LOCAL_UNREVIEWED_CELLS=1; the paid-fleet guard is unchanged.
+    """
+    count = job.get("owner_count", OWNER_COUNT)
+    if count == OWNER_COUNT:
+        return count
+    if os.environ.get("TH_LOCAL_UNREVIEWED_CELLS") != "1":
+        raise RehearsalError(
+            "a cell with a non-default owner count needs TH_LOCAL_UNREVIEWED_CELLS=1")
+    if count not in LOCAL_OWNER_COUNTS:
+        raise RehearsalError("the local rehearsal admits 1, 2 or 5 owners")
+    return count
+
+
 def prepare_cell(job, tag, max_keys):
     """Bind a selected campaign cell to the TCP live route and the local budget."""
     cell = copy.deepcopy(job)
@@ -397,7 +420,7 @@ def prepare_cell(job, tag, max_keys):
     cell["nvmeof_route"] = "live"
     cell["nvmeof_target"] = cell.get("nvmeof_target", "kernel")
     cell["target_io"] = cell.get("target_io", "buffered")
-    cell["owner_count"] = OWNER_COUNT
+    cell["owner_count"] = rehearsal_owner_count(job)
     cell.setdefault("drop_os_caches", False)
     cell.setdefault("coordinator_cache_bytes", 0)
     # 64 MiB owner WAL files bound laptop disk use and exercise file rollover;
@@ -1534,10 +1557,27 @@ class ContainerFleet:
             # 64 MiB pending window = 2624 MiB, or the replay client's ~4.2 GiB.
             memory = (f"{self.coordinator_memory_mib}m"
                       if role == COORDINATOR else "900m")
+            # This host is shared: keep the reserved CPUs free and cap the
+            # lab's disk writes when the operator names them. The coordinator
+            # quota can be lifted to measure the engine instead of the cgroup
+            # (TH_REHEARSAL_COORDINATOR_CPUS: a number, or "none").
+            quota = ["--cpus", "2"]
+            if role == COORDINATOR:
+                stated = os.environ.get("TH_REHEARSAL_COORDINATOR_CPUS")
+                if stated == "none":
+                    quota = []
+                elif stated:
+                    quota = ["--cpus", stated]
+            limits = []
+            if os.environ.get("TH_REHEARSAL_CPUSET"):
+                limits += ["--cpuset-cpus", os.environ["TH_REHEARSAL_CPUSET"]]
+            if os.environ.get("TH_REHEARSAL_WRITE_BPS"):
+                limits += ["--device-write-bps",
+                           "/dev/nvme0n1:" + os.environ["TH_REHEARSAL_WRITE_BPS"]]
             argv = ["run", "-d", "--name", self.name(role),
                     "--privileged", "--network", "host", "--pid", "host",
                     "--cgroupns", "host", "--memory", memory,
-                    "--memory-swap", memory, "--cpus", "2",
+                    "--memory-swap", memory, *quota, *limits,
                     "--tmpfs", "/run/lock:rw,mode=1777,size=16m",
                     "--ulimit", "nofile=1048576:1048576",
                     "-v", str(self.fixture) + ":" + str(self.fixture),
@@ -2328,12 +2368,13 @@ def apply_contract_arm(cells, args):
     return cells
 
 
-def run_qualification(controller, mode, job, transport="tcp"):
-    """Start all five owners and run a tiny real client through the live route."""
-    import analyze
-    import campaign
-    import cloud_campaign
-    import cloud_controller
+def qualification_cell(job):
+    """The tiny synthetic read probe of the live route.
+
+    The probe is independent of the cell that occupies the first position: a
+    replay or sealed cell must not bind the probe owners to its layout, and a
+    count-bound probe states no wall-clock window.
+    """
     small = copy.deepcopy(job)
     small["case_id"] = job["case_id"] + "-qualify"
     small["keys"] = 16
@@ -2346,6 +2387,25 @@ def run_qualification(controller, mode, job, transport="tcp"):
     small["mix"] = {"read": 100, "put": 0, "delete": 0, "missing_read": 0,
                     "get_many": 0, "put_batch": 0}
     small.pop("sealed_dataset", None)
+    small.pop("case_kind", None)
+    small.pop("measurement_sizing", None)
+    small.pop("repetitions", None)
+    small.pop("minimum_measurement_seconds", None)
+    small.pop("checkpoint_pipeline_depth", None)
+    small.pop("replay_node_db_id", None)
+    small["measurement_seconds"] = None
+    small["warmup_seconds"] = None
+    small["offered_ops_per_second"] = None
+    return small
+
+
+def run_qualification(controller, mode, job, transport="tcp"):
+    """Start all five owners and run a tiny real client through the live route."""
+    import analyze
+    import campaign
+    import cloud_campaign
+    import cloud_controller
+    small = qualification_cell(job)
     directory = Path(controller.root) / "cases" / small["case_id"]
     directory.mkdir(parents=True, exist_ok=False)
     controller.config["jobs"] = [*controller.config["jobs"], small]
@@ -2428,7 +2488,13 @@ def run_qualification(controller, mode, job, transport="tcp"):
         raise
     finally:
         if not stopping and (options is not None or controller.active_tide):
-            controller.stop_tide()
+            try:
+                controller.stop_tide()
+            except Exception as error:
+                # Do not mask the failure that brought us here; the run's own
+                # teardown still reaps the owners and reports its result.
+                print("qualification cleanup: " + repr(error), file=sys.stderr,
+                      flush=True)
         controller.config["jobs"] = [job for job in controller.config["jobs"]
                                      if job["case_id"] != small["case_id"]]
 
@@ -2742,8 +2808,17 @@ OWNER_WORK = DRIVER_WORK + "/ext4"
 
 def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
     name = CONTAINER_PREFIX + sanitize_tag(tag) + "-driver"
+    limits = []
+    if os.environ.get("TH_REHEARSAL_CPUSET"):
+        limits += ["--cpuset-cpus", os.environ["TH_REHEARSAL_CPUSET"]]
+    forwarded = []
+    for key in ("TH_REHEARSAL_CPUSET", "TH_REHEARSAL_WRITE_BPS",
+                "TH_REHEARSAL_COORDINATOR_CPUS", "TH_LOCAL_UNREVIEWED_CELLS"):
+        if os.environ.get(key):
+            forwarded += ["-e", f"{key}={os.environ[key]}"]
     argv = ["docker", "run", "--rm", "-i", "--name", name,
             "--privileged", "--network", "host", "--pid", "host", "--cgroupns", "host",
+            *limits, *forwarded,
             "-v", f"{NVMET.parent}:/sys/kernel/config",
             "-v", "/sys/class/nvme:/sys/class/nvme",
             "-v", "/dev:/dev",
@@ -2800,8 +2875,10 @@ def run_driver_container(args, argv):
     engine = Path(ENGINE).resolve(strict=True)
     binary = Path(args.binary).resolve(strict=True)
     libs = Path(args.libs).resolve(strict=True)
-    revision = host(["git", "-C", str(engine), "rev-parse", "HEAD"]).stdout.strip()
-    source = source_digest(engine, revision, args.source_sha256)
+    revision = (args.source_revision or os.environ.get("TH_SOURCE_REVISION")
+                or host(["git", "-C", str(engine), "rev-parse", "HEAD"]).stdout.strip())
+    source = source_digest(engine, revision,
+                           args.source_sha256 or os.environ.get("TH_SOURCE_SHA256"))
     inner += ["--source-revision", revision, "--source-sha256", source]
     image = args.driver_image or args.image
     docker("image", "inspect", image)

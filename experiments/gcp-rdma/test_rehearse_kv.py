@@ -1343,7 +1343,7 @@ class DriverLaunchTests(unittest.TestCase):
             tag="t1", binary=Path(sys.executable),
             libs=Path(sys.executable).parent, spec=None, jobs=None,
             image="rehearsal:test", driver_image=None,
-            source_sha256="ab" * 32)
+            source_revision=None, source_sha256="ab" * 32)
         with mock.patch.object(rehearse_kv, "host") as host, \
                 mock.patch.object(rehearse_kv, "source_digest", return_value="ab" * 32), \
                 mock.patch.object(rehearse_kv, "docker") as docker, \
