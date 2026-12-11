@@ -217,6 +217,10 @@ pub struct RunSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oracle_presence: Option<crate::config::OraclePresence>,
     pub distributions: serde_json::Value,
+    /// First-half against second-half completion rate of a time-bound measured
+    /// window, with the steady verdict. Absent for a count-bound phase.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_state: Option<serde_json::Value>,
     pub limitations: Vec<String>,
 }
 
@@ -364,6 +368,244 @@ pub struct PhaseTotals {
     pub error: u64,
 }
 
+/// Bounded per-second trace of the measured window. The plan needs evidence
+/// for the steady-state verdict, not a second copy of `samples.csv`, so the
+/// trace keeps one fixed histogram per second and drops (and flags) the tail
+/// beyond the bound instead of growing with the run.
+const RATE_TRACE_MAX_SECONDS: u64 = 3_600;
+
+/// Completion and latency counts of one measured second.
+#[derive(Default)]
+struct SecondBucket {
+    success: u64,
+    timeout: u64,
+    error: u64,
+    rejected: u64,
+    api: LatencyAccumulator,
+    response: LatencyAccumulator,
+}
+
+impl SecondBucket {
+    fn completed(&self) -> u64 {
+        self.success + self.timeout + self.error
+    }
+}
+
+/// Per-second completion counts and latency quantiles of one measured window.
+struct RateTrace {
+    /// Measurement-epoch offset on the run origin clock, in nanoseconds.
+    epoch_ns: u64,
+    window_seconds: u64,
+    buckets: std::collections::BTreeMap<u64, SecondBucket>,
+    truncated: bool,
+}
+
+impl RateTrace {
+    fn new(epoch_ns: u64, window_seconds: u64) -> Self {
+        Self {
+            epoch_ns,
+            window_seconds,
+            buckets: std::collections::BTreeMap::default(),
+            truncated: false,
+        }
+    }
+
+    /// Second of one sample, or `None` before the window opened. Samples past
+    /// the retention bound stay out of the artifact and mark it truncated.
+    fn second(&mut self, completed_ns: u64) -> Option<u64> {
+        let second = completed_ns.saturating_sub(self.epoch_ns) / 1_000_000_000;
+        if second >= RATE_TRACE_MAX_SECONDS {
+            self.truncated = true;
+            return None;
+        }
+        Some(second)
+    }
+
+    fn observe_completion(&mut self, sample: &Sample) {
+        if sample.phase != "measurement" {
+            return;
+        }
+        let Some(second) = self.second(sample.completed_ns) else {
+            return;
+        };
+        let bucket = self.buckets.entry(second).or_default();
+        match sample.outcome {
+            "success" => bucket.success += 1,
+            "timeout" | "unknown_mutation" => bucket.timeout += 1,
+            "error" | "wrong_value" | "unexpected_present" => bucket.error += 1,
+            _ => {}
+        }
+        if sample.dispatch_observed {
+            bucket.api.observe(sample.api_ns);
+        }
+        bucket.response.observe(sample.response_ns);
+    }
+
+    fn observe_rejection(&mut self, sample: &Sample) {
+        if sample.phase != "measurement" {
+            return;
+        }
+        let Some(second) = self.second(sample.completed_ns) else {
+            return;
+        };
+        self.buckets.entry(second).or_default().rejected += 1;
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.epoch_ns != self.epoch_ns || other.window_seconds != self.window_seconds {
+            // Client shards share one phase epoch; a mismatch would make the
+            // merged trace meaningless, so keep only the earlier trace.
+            return;
+        }
+        self.truncated |= other.truncated;
+        for (second, bucket) in other.buckets {
+            let target = self.buckets.entry(second).or_default();
+            target.success += bucket.success;
+            target.timeout += bucket.timeout;
+            target.error += bucket.error;
+            target.rejected += bucket.rejected;
+            target.api.merge(bucket.api);
+            target.response.merge(bucket.response);
+        }
+    }
+
+    /// First-half against second-half completion rate over the measured window.
+    ///
+    /// Only whole seconds inside `[0, window_seconds)` enter either half, so a
+    /// drain that completes after the bound cannot bias the verdict.
+    #[allow(clippy::cast_precision_loss)]
+    fn steady_state(&self) -> Option<serde_json::Value> {
+        if self.window_seconds < 2 {
+            return None;
+        }
+        let first_seconds = self.window_seconds / 2;
+        let second_seconds = self.window_seconds - first_seconds;
+        let mut first = 0_u64;
+        let mut second = 0_u64;
+        let mut drain = 0_u64;
+        for (offset, bucket) in &self.buckets {
+            if *offset >= self.window_seconds {
+                drain += bucket.completed();
+            } else if *offset < first_seconds {
+                first += bucket.completed();
+            } else {
+                second += bucket.completed();
+            }
+        }
+        let first_rate = first as f64 / first_seconds as f64;
+        let second_rate = second as f64 / second_seconds as f64;
+        let mut reasons = Vec::new();
+        let ratio = if second_rate > 0.0 {
+            Some(first_rate / second_rate)
+        } else {
+            reasons.push("second_half_without_completions");
+            None
+        };
+        if first == 0 {
+            reasons.push("first_half_without_completions");
+        }
+        if self.truncated {
+            reasons.push("per_second_trace_truncated");
+        }
+        if let Some(ratio) = ratio
+            && (ratio - 1.0).abs() > 0.2
+        {
+            reasons.push("half_rate_ratio_exceeds_20_percent");
+        }
+        let steady = reasons.is_empty();
+        // The measured window's per-second completions stay in the summary as
+        // well as the bounded trace, so one artifact answers the plan's
+        // steady-state question without a second CSV join.
+        let per_second_completions = (0..self.window_seconds)
+            .map(|second| self.buckets.get(&second).map_or(0, SecondBucket::completed))
+            .collect::<Vec<_>>();
+        Some(serde_json::json!({
+            "window_seconds": self.window_seconds,
+            "per_second_completions": per_second_completions,
+            "first_half_seconds": first_seconds,
+            "second_half_seconds": second_seconds,
+            "first_half_completions": first,
+            "second_half_completions": second,
+            "drain_completions": drain,
+            "first_half_rate_per_second": first_rate,
+            "second_half_rate_per_second": second_rate,
+            "ratio": ratio,
+            "tolerance": 0.2,
+            "steady": steady,
+            "reasons": reasons,
+            "truncated": self.truncated,
+            "rule": "steady when the second-half completion rate stays within 20 percent of the first-half rate over the measured window; completions after the window are drain and are excluded",
+        }))
+    }
+
+    /// Rows of `rate-trace.csv`, one per second from 0 through the last second
+    /// that has a completion or rejection. Empty seconds are zero rows so a
+    /// stalled second is visible instead of missing.
+    #[allow(clippy::cast_possible_truncation)]
+    fn rows(&self) -> Vec<RateTraceRow> {
+        let last = self.buckets.keys().next_back().copied().unwrap_or(0);
+        // A count-bound trace can be shorter than its configured window; the
+        // configured window is a bound, so no rows are invented past the data.
+        let end = last.min(RATE_TRACE_MAX_SECONDS - 1);
+        let mut rows = Vec::with_capacity(usize::try_from(end).unwrap_or(0) + 1);
+        for second in 0..=end {
+            let bucket = self.buckets.get(&second);
+            rows.push(RateTraceRow {
+                second,
+                success: bucket.map_or(0, |bucket| bucket.success),
+                timeout: bucket.map_or(0, |bucket| bucket.timeout),
+                error: bucket.map_or(0, |bucket| bucket.error),
+                rejected: bucket.map_or(0, |bucket| bucket.rejected),
+                completed: bucket.map_or(0, SecondBucket::completed),
+                api_p50_ns: bucket.and_then(|bucket| bucket.api.quantile_upper_bound(50, 100)),
+                api_p99_ns: bucket.and_then(|bucket| bucket.api.quantile_upper_bound(99, 100)),
+                response_p50_ns: bucket
+                    .and_then(|bucket| bucket.response.quantile_upper_bound(50, 100)),
+                response_p99_ns: bucket
+                    .and_then(|bucket| bucket.response.quantile_upper_bound(99, 100)),
+            });
+        }
+        rows
+    }
+}
+
+struct RateTraceRow {
+    second: u64,
+    success: u64,
+    timeout: u64,
+    error: u64,
+    rejected: u64,
+    completed: u64,
+    api_p50_ns: Option<u64>,
+    api_p99_ns: Option<u64>,
+    response_p50_ns: Option<u64>,
+    response_p99_ns: Option<u64>,
+}
+
+impl RateTraceRow {
+    fn write<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
+        let field = |value: Option<u64>| -> String {
+            value.map_or_else(String::new, |value| value.to_string())
+        };
+        writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{}",
+            self.second,
+            self.success,
+            self.timeout,
+            self.error,
+            self.rejected,
+            self.completed,
+            field(self.api_p50_ns),
+            field(self.api_p99_ns),
+            field(self.response_p50_ns),
+            field(self.response_p99_ns),
+        )
+    }
+}
+
+const RATE_TRACE_HEADER: &str = "second,success,timeout,error,rejected,completed,api_p50_ns,api_p99_ns,response_p50_ns,response_p99_ns";
+
 pub struct Reporter {
     output: PathBuf,
     samples: Option<mpsc::Sender<WriterMessage>>,
@@ -415,6 +657,8 @@ pub struct Reporter {
         ),
         LatencyAccumulator,
     >,
+    /// Per-second trace of the measured window; `None` outside a measurement.
+    rate_trace: Option<RateTrace>,
 }
 
 impl Reporter {
@@ -611,6 +855,7 @@ impl Reporter {
             handles: std::collections::HashMap::default(),
             distributions: std::collections::BTreeMap::default(),
             phase_totals: std::collections::BTreeMap::default(),
+            rate_trace: None,
         })
     }
 
@@ -658,6 +903,7 @@ impl Reporter {
             handles: std::collections::HashMap::default(),
             distributions: std::collections::BTreeMap::default(),
             phase_totals: std::collections::BTreeMap::default(),
+            rate_trace: None,
         }
     }
 
@@ -695,6 +941,12 @@ impl Reporter {
                 .or_default()
                 .merge(values);
         }
+        if let Some(trace) = client.rate_trace {
+            match &mut self.rate_trace {
+                Some(current) => current.merge(trace),
+                None => self.rate_trace = Some(trace),
+            }
+        }
     }
 
     pub fn set_phase(&self, phase: &str) {
@@ -710,6 +962,20 @@ impl Reporter {
             "drain" => 6,
             _ => 0,
         });
+    }
+
+    /// Start the per-second trace of the measured window. `epoch_ns` is the
+    /// window opening on the run origin clock that every sample uses.
+    pub(crate) fn begin_rate_trace(&mut self, epoch_ns: u64, window_seconds: u64) {
+        self.rate_trace = Some(RateTrace::new(epoch_ns, window_seconds));
+    }
+
+    /// First-half against second-half rate verdict of the measured window.
+    /// A count-bound phase, or a window shorter than two seconds, has no
+    /// steady-state verdict.
+    #[must_use]
+    pub fn steady_state(&self) -> Option<serde_json::Value> {
+        self.rate_trace.as_ref().and_then(RateTrace::steady_state)
     }
 
     #[cfg(test)]
@@ -796,6 +1062,9 @@ impl Reporter {
             ))
             .or_default()
             .observe(sample.response_ns);
+        if let Some(trace) = self.rate_trace.as_mut() {
+            trace.observe_rejection(&sample);
+        }
         self.write_sample(sample).await
     }
 
@@ -959,6 +1228,9 @@ impl Reporter {
                 .or_default()
                 .observe(oracle_ns);
         }
+        if let Some(trace) = self.rate_trace.as_mut() {
+            trace.observe_completion(sample);
+        }
     }
 
     async fn write_sample(&mut self, sample: Sample) -> BackendResult<()> {
@@ -1067,6 +1339,15 @@ impl Reporter {
         self.snapshot_timestamp.set(unix_seconds());
         let mut encoded = Vec::new();
         TextEncoder::new().encode(&self.registry.gather(), &mut encoded)?;
+        if let Some(trace) = &self.rate_trace {
+            let mut rows = Vec::with_capacity(64 * 1024);
+            rows.extend_from_slice(RATE_TRACE_HEADER.as_bytes());
+            rows.push(b'\n');
+            for row in trace.rows() {
+                row.write(&mut rows)?;
+            }
+            atomic_write(&self.output.join("rate-trace.csv"), &rows)?;
+        }
         let mut summary_value = serde_json::to_value(summary)?;
         summary_value["status"] = serde_json::json!(if failed { "failed" } else { "completed" });
         atomic_write(
@@ -1092,6 +1373,16 @@ impl Reporter {
             "logical_keys_offered": self.keys_offered_total,
             "logical_keys_completed": self.keys_completed_total,
             "logical_keys_rejected": self.keys_rejected_total,
+            "rate_trace": self.rate_trace.as_ref().map(|trace| {
+                serde_json::json!({
+                    "path": "rate-trace.csv",
+                    "columns": RATE_TRACE_HEADER,
+                    "max_seconds": RATE_TRACE_MAX_SECONDS,
+                    "window_seconds": trace.window_seconds,
+                    "truncated": trace.truncated,
+                    "clock": "second offsets from the measurement epoch on the run origin clock",
+                })
+            }),
             "raw_samples_complete": raw_samples_complete,
             "raw_sample_writer_error": sample_error,
             "sample_writer_backpressure_ns": self.sample_backpressure_ns,

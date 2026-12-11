@@ -491,6 +491,69 @@ impl KvBackend for NativeBackend {
         Ok(serde_json::json!({"backend":"native", "shards":evidence}))
     }
 
+    /// Page-cache residency of the open Value-WAL files at a measurement
+    /// boundary. `mincore` inspects mapping metadata and never faults file
+    /// pages in or evicts them, so the start and end samples bracket the
+    /// measured window without changing it. A native cell therefore states
+    /// resident or cold instead of assuming either.
+    #[cfg(all(target_os = "linux", feature = "test-utils"))]
+    fn read_observation(&self) -> BackendResult<serde_json::Value> {
+        let mut shards = Vec::with_capacity(self.shards.len());
+        let mut files = 0_u64;
+        let mut file_bytes = 0_u64;
+        let mut resident_bytes = 0_u64;
+        // Process counters are process-wide, not per shard; one sample is the
+        // honest record, and the other boundaries carry their own.
+        let mut process = serde_json::Value::Null;
+        for (index, shard) in self.shards.iter().enumerate() {
+            let (registered_files, logical_bytes) = shard.db.value_wal_inventory_for_benchmark()?;
+            let evidence = shard
+                .db
+                .read_evidence_for_benchmark(false)
+                .map_err(|error| format!("native WAL residency failed: {error}"))?;
+            files += registered_files as u64;
+            file_bytes += evidence.file_bytes;
+            resident_bytes += evidence.resident_bytes;
+            if process.is_null() {
+                process = serde_json::json!({
+                    "read_bytes": evidence.read_bytes,
+                    "minor_faults": evidence.minor_faults,
+                    "major_faults": evidence.major_faults,
+                    "scope": "process-wide cumulative counters; compare boundaries as deltas",
+                });
+            }
+            shards.push(serde_json::json!({
+                "shard": index,
+                "registered_files": registered_files,
+                "logical_file_length_bytes": logical_bytes,
+                "file_bytes": evidence.file_bytes,
+                "resident_bytes": evidence.resident_bytes,
+                "resident_fraction": if evidence.file_bytes == 0 {
+                    None
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    Some(evidence.resident_bytes as f64 / evidence.file_bytes as f64)
+                },
+            }));
+        }
+        Ok(serde_json::json!({
+            "available": true,
+            "backend": "native",
+            "scope": "registered Value-WAL files, sampled without eviction",
+            "wal_files": files,
+            "file_bytes": file_bytes,
+            "resident_bytes": resident_bytes,
+            "resident_fraction": if file_bytes == 0 {
+                None
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                Some(resident_bytes as f64 / file_bytes as f64)
+            },
+            "process": process,
+            "shards": shards,
+        }))
+    }
+
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
         let shard = self.shard(key);
         shard.db.get(shard.keyspace, key).map_err(native_error)

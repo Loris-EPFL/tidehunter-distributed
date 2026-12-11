@@ -245,6 +245,11 @@ pub struct PhaseConfig {
     pub evict_mapped_wal_before_measurement: bool,
     #[serde(default)]
     pub warmup_operations: u64,
+    /// Wall-clock bound of the warm-up phase. Zero keeps the phase count-bound.
+    /// The bound applies to the warm-up of either loop mode; `warmup_operations`
+    /// stays the hard ceiling and must exceed the calls the window can offer.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub warmup_seconds: u64,
     /// Visit the full unchanged working set during a labelled read-only warm-up.
     /// Measurement continues to use the configured random key distribution.
     #[serde(default)]
@@ -901,6 +906,7 @@ impl RunConfig {
                 || self.qualification_only
                 || !(self.phases.preload || self.phases.verify_existing_dataset)
                 || self.phases.warmup_operations != 0
+                || self.phases.warmup_seconds != 0
                 || self.phases.aging_operations != 0
                 || self.phases.warmup_key_sweep
                 || self.phases.measurement_key_sweep
@@ -952,13 +958,45 @@ impl RunConfig {
             );
         }
         if self.phases.measurement_seconds > 0
-            && (self.execution.mode != ExecutionMode::ClosedLoop
-                || self.qualification_only
+            && (!matches!(
+                self.execution.mode,
+                ExecutionMode::ClosedLoop | ExecutionMode::OpenLoop
+            ) || self.qualification_only
                 || self.phases.measurement_seconds >= self.limits.deadline_seconds
                 || self.phases.measurement_seconds > 86_400)
         {
             return invalid(
-                "measurement_seconds requires a closed-loop measured phase with a bound below the run deadline",
+                "measurement_seconds requires a closed-loop or open-loop measured phase with a bound below the run deadline",
+            );
+        }
+        if self.phases.measurement_seconds > 0
+            && self.execution.mode == ExecutionMode::OpenLoop
+            && self.execution.offered_ops_per_second.is_some_and(|rate| {
+                rate * self.phases.measurement_seconds as f64
+                    >= self.phases.measurement_operations as f64
+            })
+        {
+            return invalid(
+                "open-loop measurement_seconds requires measurement_operations to exceed the calls the window offers",
+            );
+        }
+        if self.phases.warmup_seconds > 0
+            && (self.phases.warmup_operations == 0
+                || self.phases.warmup_seconds >= self.limits.deadline_seconds
+                || self.phases.warmup_seconds > 86_400)
+        {
+            return invalid(
+                "warmup_seconds requires a positive warm-up operation ceiling and a bound below the run deadline",
+            );
+        }
+        if self.phases.warmup_seconds > 0
+            && self.execution.mode == ExecutionMode::OpenLoop
+            && self.execution.offered_ops_per_second.is_some_and(|rate| {
+                rate * self.phases.warmup_seconds as f64 >= self.phases.warmup_operations as f64
+            })
+        {
+            return invalid(
+                "open-loop warmup_seconds requires warmup_operations to exceed the calls the window offers",
             );
         }
         let operations = self

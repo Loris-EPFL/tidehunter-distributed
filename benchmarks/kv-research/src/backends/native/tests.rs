@@ -400,3 +400,55 @@ async fn value_cache_option_is_admitted_recorded_and_bounded() {
     .expect("an oversized value cache must be rejected");
     assert!(error.to_string().contains("value_cache_size"), "{error}");
 }
+
+#[cfg(all(target_os = "linux", feature = "test-utils"))]
+#[tokio::test]
+async fn read_observation_reports_the_page_cache_residency_of_the_open_wal() {
+    let guard = tempfile::TempDir::with_prefix("kv-research-native-residency-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let backend = open(
+        &serde_json::json!({"path": root, "durability": "page_cache",
+                            "native_wal_geometry": "small"}),
+        &prometheus::Registry::new(),
+    )
+    .await
+    .unwrap();
+    const KEY: [u8; 32] = [9; 32];
+    backend
+        .put(
+            Bytes::from_static(&KEY),
+            Bytes::from_static(b"resident value"),
+        )
+        .await
+        .unwrap();
+    let observation = backend.read_observation().unwrap();
+    assert_eq!(observation["available"], true);
+    assert_eq!(observation["backend"], "native");
+    let files = observation["wal_files"].as_u64().unwrap();
+    let bytes = observation["file_bytes"].as_u64().unwrap();
+    let resident = observation["resident_bytes"].as_u64().unwrap();
+    assert!(
+        files >= 1,
+        "an open native database has a registered Value WAL"
+    );
+    assert!(bytes > 0, "the WAL file has a length");
+    assert!(resident <= bytes, "residency is a whole-file bound");
+    assert!(
+        resident > 0,
+        "a value written through the mapping is resident at the boundary"
+    );
+    let fraction = observation["resident_fraction"].as_f64().unwrap();
+    assert!(
+        (0.0..=1.0).contains(&fraction),
+        "invalid residency fraction"
+    );
+    let shard = &observation["shards"][0];
+    assert_eq!(shard["registered_files"], files);
+    assert_eq!(shard["resident_bytes"], resident);
+    assert!(observation["process"]["read_bytes"].as_u64().is_some());
+    // Observation is non-destructive: a second sample sees the same file bytes.
+    let again = backend.read_observation().unwrap();
+    assert_eq!(again["file_bytes"], observation["file_bytes"]);
+    assert_eq!(again["wal_files"], observation["wal_files"]);
+    backend.shutdown().await.unwrap();
+}
