@@ -1085,8 +1085,8 @@ async fn open_with_shape_and_index(
         "coordinator_path": coordinator_path
     });
     // The lifecycle bound is the longest a put may stay inside the engine, so
-    // it must cover the outcome deadline: a live frame budget above the 34.5 s
-    // lifecycle floor raises the caller deadline above it.
+    // it must cover the outcome deadline: two live frame timeouts plus the
+    // margin can exceed the 34.5 s lifecycle floor.
     effective_configuration["client"]["lifecycle_timeout_ms"] = serde_json::json!(
         remote_config
             .effective_outcome_timeout()
