@@ -468,6 +468,8 @@ class ManualCampaignTest(unittest.TestCase):
             root.mkdir()
             (root / 'bundle.tar.gz').write_bytes(b'archive')
             files = ('source/experiments/kv-comparison/nvme_campaign_owner.py',
+                     'runtime/bin/kv-research', 'runtime/bin/valkey-server',
+                     'runtime/bin/valkey-cli',
                      'runtime/bin/valkey-benchmark', 'runtime/valkey-rdma.json',
                      'source/experiments/kv-comparison/valkey_cloud.py',
                      'source/experiments/kv-comparison/valkey_reproduction.py',
@@ -490,6 +492,19 @@ class ManualCampaignTest(unittest.TestCase):
                 self.assertEqual(snapshot_check.call_count, 2)
                 archive_check.assert_called_once()
                 qualify_check.assert_called_once()
+            without_server = {name: {} for name in files
+                              if name != 'runtime/bin/valkey-server'}
+            (root / 'manifest.json').write_text(json.dumps({
+                'features': ['valkey-rdma', 'tikv', 'cassandra', 'foundationdb',
+                             'garnet', 'kvrocks'],
+                'files': without_server}))
+            with patch.object(package, 'verify_directory', return_value=verified), \
+                 patch.object(package, 'admit_source', return_value=source), \
+                 patch.object(package, 'verify_archive', return_value=verified), \
+                 patch.object(manual, '_check_snapshot'), \
+                 patch.object(manual.prepare.ci_prepare, 'admit_qualification'):
+                with self.assertRaisesRegex(ValueError, 'full-profile runtime'):
+                    manual._admit_package(tmp, revision, manual.REVIEWED_SPEC)
             focused_verified = {**verified, 'build_profile': 'focused'}
             with patch.object(package, 'verify_directory', return_value=focused_verified), \
                  patch.object(package, 'admit_source', return_value=source), \

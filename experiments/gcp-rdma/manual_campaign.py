@@ -1527,6 +1527,15 @@ def _admit_package(package_dir, revision, spec):
             or proof.get('binary_blake2b512') != verified['binary_blake2b512']):
         raise ValueError('qualification does not bind the sealed executable')
     manifest = json.loads((root / 'manifest.json').read_text())
+    if verified.get('build_profile') is None:
+        # The standard package boots the `full` guest qualification, which
+        # starts Valkey beside the benchmark; refuse a package that lacks them
+        # before any lease or VM exists.
+        import gcp_qualify_bootstrap
+        missing = gcp_qualify_bootstrap.missing_full_profile_files(manifest)
+        if missing:
+            raise ValueError('standard package lacks full-profile runtime files: '
+                             + ', '.join(missing))
     if (spec.get('selection') == 'nvmeof_f9_tools'
             and 'runtime/bin/admission-options' not in manifest.get('files', {})):
         raise ValueError('F9 tools require sealed runtime/bin/admission-options')
