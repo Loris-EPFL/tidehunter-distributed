@@ -1,8 +1,8 @@
 # Fair benchmark cloud launch plan
 
-Status 2026-12-11. Branch `feat/fair-cloud` on `abd22565` (plus the uncommitted
-changes of this branch). No GCP resource was created. `gcloud` auth is expired
-(see "Blockers").
+Status 2026-12-11. Update branch `feat/fair-launch` on `eb592a4b` (PR #289);
+the launch checkout is `scratch/W4/e2a-measurement` at clean `eb592a4b`. No GCP
+resource was created. `gcloud` auth is active (read-only checks only).
 
 ## 1. What is ready
 
@@ -134,23 +134,23 @@ control logs record.
 
 Prerequisites (all must be true):
 
-1. `w4/e2a-measurement` is at `0441c4bd` (write EIO retry, frame counters and
+1. `w4/e2a-measurement` is at `eb592a4b` (write EIO retry, frame counters and
    `frame_packing`, the fair matrix, the pack fixes); the launch checkout is
    clean at that commit.
 2. `gcloud auth` is valid on the launching host (checked: `loris.tran@epfl.ch`,
    project `mysten-research`).
 3. The guest image is READY and its ID matches the GO (checked below).
-4. The sealed package for `0441c4bd` is on the launching host (built below).
+4. The sealed package for `eb592a4b` is on the launching host (built below).
 
 Build the package on the desktop from a clean checkout of the merged branch
-(`0441c4bd`), then copy it to the launching host. The launch checkout is
-`scratch/W4/e2a-measurement` at clean `0441c4bd` on branch
+(`eb592a4b`), then copy it to the launching host. The launch checkout is
+`scratch/W4/e2a-measurement` at clean `eb592a4b` on branch
 `w4/e2a-measurement`: `_check_snapshot` compares its HEAD, branch and inventory
 with the package source admission.
 
 ```sh
-# desktop, clean clone at 0441c4bd on branch w4/e2a-measurement
-python3 experiments/gcp-rdma/prepare.py --engine "$PWD" --revision 0441c4bdcfffee94869ff5b6ae0e5a8f64a38e9f \
+# desktop, clean clone at eb592a4b on branch w4/e2a-measurement
+python3 experiments/gcp-rdma/prepare.py --engine "$PWD" --revision eb592a4bde4ffee7af86b24d9eee79df55e2c45e \
   --output "$HOME/th/fc/package" --spec /tmp/fair-window-01-spec.json \
   --deadline 7200 --build-container tidehunter-gcp-build \
   --nvmet-fix-prefix "$HOME/th/seal/inputs/nvmet-fix-prefix"
@@ -179,7 +179,7 @@ The template is built from the receipt (`/home/hybr1d/th/fl/template.json`):
   "max_distance": 3, "project_id": "mysten-research", "project_number": "514867804006",
   "service_account": "bench-guest@mysten-research.iam.gserviceaccount.com", "version": 1},
  "package_dir": "/home/hybr1d/th/fl/package",
- "revision": "0441c4bdcfffee94869ff5b6ae0e5a8f64a38e9f",
+ "revision": "eb592a4bde4ffee7af86b24d9eee79df55e2c45e",
  "wheels": [
   {"path": "/home/hybr1d/th/seal/seal-9a577802/preparation-assets/PyYAML-6.0.2-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
    "sha256": "ec031d5d2feb36d1d1a24380e4db6d43695f3748343d99434e6f5f9156aaa2ed"},
@@ -191,11 +191,11 @@ The template is built from the receipt (`/home/hybr1d/th/fl/template.json`):
  "base_image_id": "1937849582956621267",
  "rdma_device": "irdma0",
  "qualified_package": {
-  "sha256": "6312b0f9f29e28f5332d9fb4d6589e261a64b0912c928dc8cfafd7177c155513",
-  "manifest_sha256": "e09c3fc67eb8ecc3e466b1b2029fdce011b2ef5e996497a0d64032b4ffb703bd",
-  "source_sha256": "08081c4dc474443b06bcde2658e2e9609e94c8b5d8c1b607d070385a5e95410a",
-  "binary_sha256": "569b49fa579f9dcaf9ee545a8e5bfa53eded82d31ea7807a79213db91dbf9d85"},
- "source_tree_sha256": "cdf3b1a2ab720412d09971ddd73e959cf090f24c841634455eae87e453885622",
+  "sha256": "f0e81a2d3ad09313f0dfb4572adeb5761916d7dfa3670800ee88b5224d0fa992",
+  "manifest_sha256": "f0b806b6abdce1b09375225040350abb607839c801f620ce1d1f8cd95d3be695",
+  "source_sha256": "cdb2b575ff817e5e418a7803a7ad62872c374ee59b4eb317482bd21be004970c",
+  "binary_sha256": "5d3f8dc1d8c0b4a9f43b78888f4ff460ea645d4f3526a65043405d0f0c13e03e"},
+ "source_tree_sha256": "c1fa806b283432a64d4c8f52acc595b20f4d9a6f85a78f5094b697c0ddaa052d",
  "output_root": "/home/hybr1d/th/fl/out"}
 ```
 
@@ -210,7 +210,7 @@ python3 experiments/kv-comparison/fair_campaign.py --profile cloud-fit \
 
 The template holds `repo` (`scratch/W4/e2a-measurement`), `config` (the
 reviewed campaign-B configuration below), `package_dir`,
-`revision 0441c4bdcfffee94869ff5b6ae0e5a8f64a38e9f`, `wheels` (the three
+`revision eb592a4bde4ffee7af86b24d9eee79df55e2c45e`, `wheels` (the three
 PyYAML wheels with full digests),
 `base_image`, `base_image_id`, `rdma_device irdma0`,
 `qualified_package` and `source_tree_sha256` from the package receipt, and
@@ -220,7 +220,7 @@ and one `NN-<fleet>-go.json` per window. The GO stays `"DRAFT"`; only the
 owner changes it to `"AUTHORIZED"`.
 
 Per window, make the exact package root and launch **from the launch checkout**
-(`scratch/W4/e2a-measurement`, clean at `0441c4bd`):
+(`scratch/W4/e2a-measurement`, clean at `eb592a4b`):
 
 ```sh
 mkdir -p /home/hybr1d/th/fl/launch/package-roots
@@ -369,20 +369,26 @@ Live read-only checks on 2026-12-11 (project `mysten-research`, account
   receipt is stale. The first distributed window mints
   a fresh `full` receipt with the current recipes; the native windows pin it.
 
-Final package built from clean `0441c4bd` on branch `w4/e2a-measurement`
+Final package built from clean `eb592a4b` on branch `w4/e2a-measurement`
 (2026-12-11; standard profile, all seven backends qualified):
 
-- revision `0441c4bdcfffee94869ff5b6ae0e5a8f64a38e9f`
-- source inventory `source_sha256` `08081c4dc474443b06bcde2658e2e9609e94c8b5d8c1b607d070385a5e95410a`
-- source tree `source_tree_sha256` `cdf3b1a2ab720412d09971ddd73e959cf090f24c841634455eae87e453885622`
+- revision `eb592a4bde4ffee7af86b24d9eee79df55e2c45e`
+- source inventory `source_sha256` `cdb2b575ff817e5e418a7803a7ad62872c374ee59b4eb317482bd21be004970c`
+- source tree `source_tree_sha256` `c1fa806b283432a64d4c8f52acc595b20f4d9a6f85a78f5094b697c0ddaa052d`
 - binary `package/runtime/bin/kv-research` SHA-256
-  `569b49fa579f9dcaf9ee545a8e5bfa53eded82d31ea7807a79213db91dbf9d85`,
-  BLAKE2b-512 `780d41992d0f95d67fc64715e5f6c220a5410e69113506cc16267175fbf7a51e795f54588877ea2f96ac2911c4157350d59b141244d678a984d2c0cc85fa6670`
-- manifest `manifest_sha256` `e09c3fc67eb8ecc3e466b1b2029fdce011b2ef5e996497a0d64032b4ffb703bd`
-- `bundle.tar.gz` SHA-256 `6312b0f9f29e28f5332d9fb4d6589e261a64b0912c928dc8cfafd7177c155513`
-  (36,598,623 bytes; the guest download bound is 512 MiB)
+  `5d3f8dc1d8c0b4a9f43b78888f4ff460ea645d4f3526a65043405d0f0c13e03e`,
+  BLAKE2b-512 `25da8d3a3e3bebe614f83881355c36e3c9b3df176eb9075c3f71297ccec7f8403ed7d0e0c7caf93fffb85705d6d81053495efcd0f8abfc7616cc5fc6a672c1be`
+- manifest `manifest_sha256` `f0b806b6abdce1b09375225040350abb607839c801f620ce1d1f8cd95d3be695`
+- `bundle.tar.gz` SHA-256 `f0e81a2d3ad09313f0dfb4572adeb5761916d7dfa3670800ee88b5224d0fa992`
+  (36,622,401 bytes; the guest download bound is 512 MiB)
 - ABI: GLIBC requirements end at 2.34, no GLIBCXX requirement, `libfdb_c.so`
   and `libfabric.so.1` present; the EFA section is unchanged.
+- The binary digest differs from the `0441c4bd` build (`569b49fa...`) even
+  though `git diff 0441c4bd eb592a4b -- tidehunter benchmarks Cargo.toml
+  Cargo.lock` is empty: panic-location strings embed the build output path
+  (`~/th/fc/package2/container-home/...`), so the bytes are path-dependent.
+  Behaviour and engine source are identical; this digest is the eb592a4b
+  build.
 - nvmet fix module `5ba7b96c3b232e7fc0d1200b674d6210324d87ed406f8b51f4b323609ccc233a`;
   the package records its scope as offline ABI admission only. The guest
   fleet qualification checks the loaded module before the suite.
@@ -392,10 +398,14 @@ Final package built from clean `0441c4bd` on branch `w4/e2a-measurement`
   a watcher after start (the container's blkio write cap is a run-only flag and
   could not be applied to the running container; `CARGO_BUILD_JOBS=2` bounds
   the compile).
-- **All 8 window specs admit the package** from the clean launch checkout:
+- **All 8 window specs admit the package** from a clean `eb592a4b` checkout.
+  The earlier `0441c4bd` package was refused first for every window
+  (`sealed source snapshot differs from the executing checkout`) because #288
+  changed the experiment source closure; the package above was rebuilt from
+  `eb592a4b` and re-admitted:
   `manual_campaign._admit_package` returned the source tree
-  `cdf3b1a2ab720412d09971ddd73e959cf090f24c841634455eae87e453885622` for every window (package roots under
-  `/home/hybr1d/th/fc/admit/NN-<fleet>` on the desktop). The final dry run from
+  `c1fa806b283432a64d4c8f52acc595b20f4d9a6f85a78f5094b697c0ddaa052d` for every window (package roots under
+  `/home/hybr1d/th/fc/admit2/NN-<fleet>` on the desktop). The final dry run from
   the same checkout reports 328 cells, 8 windows, 83.0 reserved host-hours,
   USD 262.85 estimated, USD 334.38 worst-case ceiling, `fits: True`, pack
   12 cells / 4.0 host-hours / USD 14.84, and no cell carries `frame_packing`
