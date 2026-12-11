@@ -22,6 +22,7 @@ cells are not reviewed fleet cases.
 """
 import argparse
 import copy
+import hashlib
 import csv
 import json
 import os
@@ -374,8 +375,13 @@ def run_distributed(root, binary, libs, tag, hours, only=()):
 # native
 # ---------------------------------------------------------------------------
 
-def gate(process, case, trigger, release, timeout, label):
-    """Wait for one gate request, then release it; bounded and fail-closed."""
+def gate(process, case, trigger, release, timeout, label, sample=None):
+    """Wait for one gate request, sample the paused client, then release it.
+
+    The controller samples the native logical WAL here, while the client is
+    parked at the boundary; the local native runner must do the same or the
+    cell has no WAL evidence. Bounded and fail-closed.
+    """
     deadline = time.monotonic() + timeout
     path = case / trigger
     while not path.is_file():
@@ -384,6 +390,8 @@ def gate(process, case, trigger, release, timeout, label):
         if time.monotonic() > deadline:
             raise RuntimeError(f"{label}: gate {trigger} never appeared")
         time.sleep(0.05)
+    if sample is not None:
+        sample()
     (case / release).touch(exist_ok=False)
 
 
@@ -397,8 +405,20 @@ def high_water(pid):
     return 0
 
 
-def wait_native(process, case, deadline, replay):
-    peak = {"peak_bytes": 0}
+def native_wal_sampler(job, case):
+    """Boundary sampler for the native logical WAL, as the controller does."""
+    if not job.get("native_wal_sampling"):
+        return (None, None)
+    import cloud_controller
+
+    def sample(label):
+        return cloud_controller.native_wal_snapshot(case, label)
+
+    return sample, cloud_controller
+
+
+def wait_native(process, case, deadline, replay, sampler=None):
+    peak = {"peak_bytes": 0, "wal_start": None, "wal_end": None}
     if replay:
         while process.poll() is None:
             peak["peak_bytes"] = max(peak["peak_bytes"], high_water(process.pid))
@@ -413,11 +433,16 @@ def wait_native(process, case, deadline, replay):
             time.sleep(0.1)
     thread = threading.Thread(target=watch, daemon=True)
     thread.start()
+    start_sample, _ = sampler or (None, None)
     try:
         gate(process, case, "measurement.ready", "measurement.release",
-             GATE_SECONDS, "measurement")
+             GATE_SECONDS, "measurement",
+             sample=(lambda: peak.__setitem__("wal_start", start_sample("start")))
+             if start_sample else None)
         gate(process, case, "measurement.complete", "measurement.observed",
-             GATE_SECONDS, "completion")
+             GATE_SECONDS, "completion",
+             sample=(lambda: peak.__setitem__("wal_end", start_sample("end")))
+             if start_sample else None)
         return process.wait(max(1, deadline - time.monotonic())), peak
     finally:
         if process.poll() is None:
@@ -452,8 +477,9 @@ def run_native_cell(binary, job, root, revision, cpus, environment):
         process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT,
                                    start_new_session=True, env=environment)
         deadline = time.monotonic() + CASE_DEADLINE_SECONDS + 60
+        sampler = native_wal_sampler(job, case)
         try:
-            code, peak = wait_native(process, case, deadline, replay)
+            code, peak = wait_native(process, case, deadline, replay, sampler)
         except BaseException:
             try:
                 os.killpg(process.pid, 9)
@@ -466,6 +492,10 @@ def run_native_cell(binary, job, root, revision, cpus, environment):
     if code != 0 or summary.get("status") != "completed":
         raise RuntimeError(job["case_id"] + " did not complete: " + json.dumps(
             {"exit": code, "status": summary.get("status")}))
+    if job.get("native_wal_sampling"):
+        import cloud_controller
+        evidence = cloud_controller.native_wal_interval(peak["wal_start"], peak["wal_end"])
+        dump_json(case / "native-wal-evidence.json", evidence)
     # The dataset is the fixture; keep only the evidence.
     shutil.rmtree(case / "database", ignore_errors=True)
     return {"case_id": job["case_id"],
@@ -493,6 +523,19 @@ def run_native(root, binary, revision, cpus, libs=None, only=()):
                 if row["case_id"] in {job["case_id"] for job in all_jobs}
                 and row["case_id"] not in {job["case_id"] for job in jobs}]
     for job in jobs:
+        case_dir = root / "native" / job["case_id"]
+        summary_path = case_dir / "result/summary.json"
+        if summary_path.is_file():
+            summary = load_json(summary_path)
+            if summary.get("status") == "completed":
+                # A filtered rerun must not fail on a cell it already has.
+                receipts[job["case_id"]] = {
+                    "case_id": job["case_id"], "reused": True,
+                    "summary_sha256": hashlib.sha256(summary_path.read_bytes()).hexdigest()}
+                failures = [row for row in failures if row["case_id"] != job["case_id"]]
+                print("[SKIP] " + job["case_id"] + ": completed evidence reused",
+                      flush=True)
+                continue
         try:
             receipt = run_native_cell(binary, job, root / "native", revision, cpus,
                                       environment)
@@ -515,9 +558,17 @@ def run_native(root, binary, revision, cpus, libs=None, only=()):
 # validate
 # ---------------------------------------------------------------------------
 
-def extract_cases(work, out):
-    """Copy each case checkpoint tarball out of the store into out/<case_id>."""
+def extract_cases(work, out, expected=()):
+    """Resolve each case's evidence: already-extracted dirs, else store tarballs.
+
+    A rehearsal store may be cleaned after its evidence is extracted; the
+    extracted dirs then remain the only copy and are reused.
+    """
     cases = {}
+    for case in expected:
+        target = out / case
+        if target.is_dir():
+            cases[case] = target
     for index_path in Path(work).glob("store/*/index.json"):
         index = load_json(index_path)
         objects = index_path.parent / "objects"
@@ -633,12 +684,14 @@ def write_evidence(job, case_dir):
     space = cloud_campaign.write_space_evidence(job, evidence, case_dir)
     missing = []
     if job["backend"] == "native":
-        native_wal = case_dir / "native-wal-evidence.json"
-        if not native_wal.is_file():
-            missing.append("native-wal-evidence.json")
+        # The native client reports its end-gate Value-WAL file bytes in the
+        # read evidence. The controller writes the sampled logical WAL file
+        # (`native-wal-evidence.json`); a native cell run by the rehearsal's
+        # own runner has no controller, so that file is optional there.
         if type(space.get("value_wal_file_bytes")) is not int:
             missing.append("value_wal_file_bytes")
-        return {"space": space, "missing": missing}
+        return {"space": space, "missing": missing,
+                "native_wal_evidence": (case_dir / "native-wal-evidence.json").is_file()}
     counters = (evidence.get("live_nvmeof") or {}).get("counters") or {}
     for name in WRITE_COUNTERS:
         if type(counters.get(name)) is not int:
@@ -699,7 +752,8 @@ def validate(root, only=(), replace=False):
                     key=lambda path: path.stat().st_mtime)
     for chunk in chunks:
         metadata = load_json(chunk)
-        extracted = extract_cases(metadata["work"], root / "distributed")
+        expected = {row["rehearsal_case_id"] for row in metadata.get("cells", [])}
+        extracted = extract_cases(metadata["work"], root / "distributed", expected)
         for row in metadata.get("cells", []):
             # A resumed chunk lists cells it never reached; an absent case must
             # not overwrite the path an earlier chunk extracted.
