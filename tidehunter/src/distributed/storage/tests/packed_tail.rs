@@ -169,3 +169,82 @@ fn packed_torn_page_rewrite_stops_replay_at_the_gap() {
         "the landed page above the gap is not part of the recovered prefix"
     );
 }
+
+/// Fill one extent's fragment with packed frames up to the last frame that still
+/// fits, so the final page has no room for a tail marker. Returns the exact
+/// end of the last frame.
+fn write_full_packed_extent(
+    log: &PartitionLog,
+    config: &PartitionConfig,
+) -> (u64, u64) {
+    let extent = log.lease_live_extent(authority(config)).unwrap().0;
+    let bytes = extent.segment.bytes;
+    let mut data = vec![0u8; (extent.end - extent.start) as usize];
+    let mut fill = 0usize;
+    let mut sequence = 0u64;
+    loop {
+        let frame = LiveFrame::new_exact(
+            &shape(),
+            vec![batch(config, sequence)],
+            config.batch_limits,
+            config.group_limits,
+        )
+        .unwrap();
+        let Some(next) = fill.checked_add(frame.len()) else {
+            break;
+        };
+        if next > data.len() {
+            break;
+        }
+        frame.encode_into_at(&mut data, fill).unwrap();
+        fill = next;
+        sequence += 1;
+    }
+    assert!(fill > 0, "at least one frame fits the fragment");
+    assert!(
+        crate::distributed::group::packed::page_ceil(fill as u64) == extent.end - extent.start,
+        "the last frame ends inside the fragment's final page: {fill}"
+    );
+    write_at(&extent.segment.path, extent.start % bytes, &data);
+    let end = extent.start + fill as u64;
+    log.adopt_live_extent(authority(config), extent.token, end, true)
+        .unwrap();
+    (extent.end, end)
+}
+
+#[test]
+fn packed_extent_with_a_full_last_page_replays_into_its_successor() {
+    // A full last page leaves no room for the tail marker, so the successor's
+    // frames start exactly at the page boundary. Replay must cross that padding
+    // at the fragment end instead of reading the successor's frame as a missing
+    // marker.
+    let temp = tempdir::TempDir::new("packed-full-last-page").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let (full_extent_end, first_end) = write_full_packed_extent(&log, &config);
+    let (_, second_end) = write_packed_extent(&log, &config, &[1000, 1001]);
+    assert_eq!(
+        crate::distributed::group::packed::page_ceil(first_end),
+        full_extent_end,
+        "the extent ends in the padding of its full last page"
+    );
+    assert!(
+        second_end > first_end,
+        "the successor's frames lie above the full extent"
+    );
+    log.persist_wal_through(log.appended_frontier()).unwrap();
+    log.seal_ready_files().unwrap();
+    drop(log);
+
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        second_end,
+        "replay crosses the full last page and keeps the successor's frames"
+    );
+    assert!(
+        !recovered.recovery_found_hole(),
+        "a full last page is tail padding, not a hole"
+    );
+}
