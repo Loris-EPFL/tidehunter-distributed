@@ -248,6 +248,8 @@
         "validation_samples",
         "wait_readable_ns",
         "wait_readable_samples",
+        "write_eio_exhausted",
+        "write_eio_retries",
         "write_submit_calls"
     ],
     "peak": [

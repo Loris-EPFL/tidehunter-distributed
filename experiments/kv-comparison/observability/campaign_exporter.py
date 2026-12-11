@@ -134,6 +134,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Read EIO retries (e75ed0a0) and resume step failures (c36810af): kv-research
     # LIVE_NVMEOF_DELTA_FIELDS emits them on every live NVMe-oF run.
     "read_eio_retries", "read_eio_exhausted",
+    # Write EIO retries mirror the read side; the write path reuses one frame
+    # page by page, so exhaustion is a terminal write failure, not a retry.
+    "write_eio_retries", "write_eio_exhausted",
     "resume_failed_step_session", "resume_failed_step_probe", "resume_failed_step_declare",
     "resume_failed_step_reopen", "resume_failed_step_data", "resume_failed_step_bound",
     # Parallel publication tracker and flat-combining evidence: the

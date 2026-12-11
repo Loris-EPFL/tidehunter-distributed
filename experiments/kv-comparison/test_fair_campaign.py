@@ -1,4 +1,6 @@
 import copy
+import csv
+import io
 import json
 import tempfile
 import unittest
@@ -74,21 +76,114 @@ class FairMatrix(unittest.TestCase):
                                    job["offered_ops_per_second"]
                                    * job["measurement_seconds"])
 
-    def test_cloud_matrix_covers_every_question_and_is_not_launchable(self):
+    def test_cloud_matrix_covers_every_question_and_is_launchable(self):
         jobs = fair_campaign.matrix("cloud")
         self.assertEqual({job["fair_question"] for job in jobs},
                          {"q1", "q2", "q3", "q4", "q5", "q6"})
-        self.assertFalse(fair_campaign.PROFILES["cloud"]["launchable"])
-        sealed = [job for job in jobs if job.get("dataset_kind") == "sealed_image"]
+        self.assertTrue(fair_campaign.PROFILES["cloud"]["launchable"])
+        sealed = [job for job in jobs if job.get("dataset_kind") == "sealed"]
         self.assertTrue(sealed)
         for job in sealed:
-            self.assertIn("prepared_image", job)
+            self.assertIn("sealed_dataset", job)
+            self.assertIn("source_id", job["sealed_dataset"])
         self.assertFalse(hasattr(fair_campaign, "SELECTION"))
 
-    def test_cloud_profile_is_not_registered_in_the_launcher(self):
+    def test_fair_selections_resolve_through_the_one_matrix_builder(self):
+        selections = {job["selection"] for job in fair_campaign.matrix("cloud")}
+        for selection in selections:
+            self.assertTrue(selection.startswith("fair_"))
+            cells = cloud_campaign.make_focused_matrix(selection)
+            self.assertEqual(cells, fair_campaign.fleet_cells(selection))
         for name in ("CAMPAIGN_B_SELECTIONS", "FOCUSED_SELECTIONS"):
-            self.assertNotIn("fair_benchmark", getattr(cloud_campaign, name))
-        self.assertNotIn("fair", " ".join(cloud_campaign.CAMPAIGN_B_SELECTIONS))
+            self.assertNotIn("fair", " ".join(getattr(cloud_campaign, name)))
+
+    def test_cloud_plan_fits_the_budget_without_the_cut_and_reports_the_cut(self):
+        cut = fair_campaign.plan("cloud-fit")
+        self.assertTrue(cut["budget"]["fits"])
+        self.assertLessEqual(cut["estimated_cents"], cut["budget"]["stop_usd"] * 100)
+        full = fair_campaign.plan("cloud")
+        self.assertFalse(full["budget"]["fits"])
+        self.assertGreater(full["estimated_cents"], cut["estimated_cents"])
+        self.assertIsNotNone(full["first_refused_window"])
+        self.assertEqual(sum(entry["cells"] for entry in full["per_question"].values()),
+                         full["cells"])
+
+    def test_a_plan_window_crossing_the_stop_is_refused(self):
+        window = fair_campaign.fleet_plan(
+            fair_campaign.ordered_fleets("cloud-fit")[0])[0]
+        with self.assertRaisesRegex(ValueError, "stop"):
+            fair_campaign.admit_window(window, spent_cents=290 * 100 - 1)
+
+    def test_fair_budget_admission_is_mandatory_and_exact(self):
+        window = fair_campaign.fleet_plan(
+            fair_campaign.ordered_fleets("cloud-fit")[0])[0]
+        spec = window["spec"]
+        skips = window["skip_case_ids"]
+        fair = fair_campaign.fair_budget_document()
+        with self.assertRaisesRegex(ValueError, "own budget"):
+            fair_campaign.admit_window_budget(spec, skips, None, 290.0)
+        with self.assertRaisesRegex(ValueError, "watch stop"):
+            fair_campaign.admit_window_budget(spec, skips, fair, 495.0)
+        admitted = fair_campaign.admit_window_budget(spec, skips, fair, 290.0)
+        self.assertEqual(admitted["watch_stop_usd"], 290.0)
+        second = fair_campaign.plan("cloud-fit")["windows"][1]
+        low = {"campaign": {**fair["campaign"], "spent_usd": 0.0}}
+        if second["budget"]["spent_cents"] > 0:
+            with self.assertRaisesRegex(ValueError, "below the plan"):
+                fair_campaign.admit_window_budget(
+                    second["spec"], second["skip_case_ids"], low, 290.0)
+        tampered = json.loads(json.dumps(spec))
+        tampered["seed"] = 1776
+        with self.assertRaisesRegex(ValueError, "reviewed plan"):
+            fair_campaign.admit_window_budget(tampered, skips, fair, 290.0)
+
+    def test_fair_budget_forgery_is_refused(self):
+        window = fair_campaign.fleet_plan(
+            fair_campaign.ordered_fleets("cloud-fit")[0])[0]
+        spec, skips = window["spec"], window["skip_case_ids"]
+        fair = fair_campaign.fair_budget_document()
+        for key, value in (("cap_usd", 99999.0),
+                           ("nanodollars_per_host_hour", 1),
+                           ("ceiling_numer", 1)):
+            forged = {"campaign": {**fair["campaign"], key: value}}
+            with self.assertRaisesRegex(ValueError, "reviewed budget"):
+                fair_campaign.admit_window_budget(spec, skips, forged, 290.0)
+
+    def test_a_fair_window_spec_is_pinned(self):
+        window = fair_campaign.fleet_plan(
+            fair_campaign.ordered_fleets("cloud-fit")[0])[0]
+        spec = window["spec"]
+        self.assertEqual(len(fair_campaign.admit_spec(spec)), spec["job_count"])
+        tampered = json.loads(json.dumps(spec))
+        tampered["seed"] = 1776
+        with self.assertRaisesRegex(ValueError, "exact reviewed"):
+            fair_campaign.admit_spec(tampered)
+        self.assertEqual(fair_campaign.admit_window(window)["ceiling_cents"],
+                         fair_campaign.quote(window)["ceiling_cents"])
+
+    def test_native_twins_share_the_owner_host_type_and_workload(self):
+        self.assertEqual(fair_campaign.twin_parity("cloud-fit"), {})
+        for fleet in fair_campaign.ordered_fleets("cloud-fit"):
+            spec = fair_campaign.cloud_spec(fleet["selection"])
+            self.assertEqual(spec["machine_type"], fair_campaign.CLOUD_MACHINE)
+            if fleet["native"]:
+                self.assertEqual(spec["backends"], ["native"])
+            else:
+                self.assertEqual(spec["backends"], ["tidehunter_nvme_rdma"])
+
+    def test_replay_builder_takes_the_profile_window(self):
+        cloud = [job for job in fair_campaign.matrix("cloud")
+                 if job.get("case_kind") == "mainnet_replay"]
+        desktop = [job for job in fair_campaign.matrix("desktop")
+                   if job.get("case_kind") == "mainnet_replay"]
+        self.assertTrue(cloud and desktop)
+        for job in cloud:
+            config = cloud_campaign.make_run_config(job, Path("/tmp/replay"), {}, "revision")
+            self.assertEqual(config["workload"]["minimum_measurement_seconds"], 60)
+            self.assertEqual(config["workload"]["repetitions"], 4096)
+        for job in desktop:
+            config = cloud_campaign.make_run_config(job, Path("/tmp/replay"), {}, "revision")
+            self.assertEqual(config["workload"]["minimum_measurement_seconds"], 15)
 
     def test_desktop_configs_are_emitted_for_every_cell(self):
         jobs = fair_campaign.matrix("desktop")
@@ -161,6 +256,170 @@ class FairMatrix(unittest.TestCase):
         self.assertEqual(fair_campaign.backend_options(twin, "/tmp/x")["native_wal_geometry"],
                          twin["native_wal_geometry"])
 
+
+    def test_pack_arm_differs_only_in_frame_packing_and_has_no_twin(self):
+        jobs = fair_campaign.matrix("cloud-fit")
+        packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
+        self.assertTrue(packs)
+        by_id = {job["case_id"]: job for job in jobs}
+        twins = {job["fair_twin_source"] for job in jobs
+                 if job.get("fair_role") == "native_twin"}
+        for pack in packs:
+            self.assertEqual(pack["frame_packing"], "pack")
+            self.assertIn(pack["fair_question"], ("q1", "q2"))
+            self.assertEqual(pack["mix"], {"read": 0, "put": 100, "delete": 0,
+                                           "missing_read": 0, "get_many": 0, "put_batch": 0})
+            control = by_id[pack["fair_control_case"]]
+            self.assertNotIn("frame_packing", control)
+            self.assertIn(control["case_id"], twins)
+            self.assertNotIn(pack["case_id"], twins)
+            for name, value in control.items():
+                if name in fair_campaign.PACK_IDENTITY:
+                    continue
+                self.assertEqual(pack[name], value, name)
+        self.assertEqual(fair_campaign.pack_parity("cloud-fit"), {})
+        for job in jobs:
+            if job.get("fair_role") != "pack_arm":
+                self.assertNotIn("frame_packing", job)
+        tampered = copy.deepcopy(packs[0])
+        tampered["concurrency"] += 1
+        broken = [job for job in jobs if job["case_id"] != packs[0]["case_id"]] + [tampered]
+        with self.assertRaisesRegex(ValueError, "matched field"):
+            fair_campaign.validate_matrix("cloud-fit", broken)
+
+    def test_write_space_evidence_reports_amplification_and_frames(self):
+        job = {"backend": "tidehunter_nvme_rdma", "measurement_operations": 1000,
+               "value_size": 1024, "mix": {"put": 100}, "batch_size": 32}
+        evidence = {"live_nvmeof": {"counters": {
+            "leased_bytes": 2_000_000, "leased_frames": 100,
+            "leased_frame_batches": 400, "leased_seal_members": 1000,
+            "leased_seal_samples": 100, "leased_slots_in_flight": 750,
+            "leased_slots_in_flight_samples": 100}}}
+        space = cloud_campaign.write_space_evidence(job, evidence, "/tmp")
+        self.assertEqual(space["payload_bytes"], 1000 * 1024)
+        self.assertAlmostEqual(space["write_amplification"], 2_000_000 / (1000 * 1024))
+        self.assertAlmostEqual(space["frame_batches_per_frame"], 4.0)
+        self.assertAlmostEqual(space["frame_members_mean"], 10.0)
+        self.assertAlmostEqual(space["frame_inflight_mean"], 7.5)
+        self.assertIn("space_amplification_gap", space)
+
+    def test_native_write_space_uses_value_wal_file_bytes(self):
+        job = {"backend": "native", "measurement_operations": 100,
+               "value_size": 1024, "mix": {"put": 100}}
+        evidence = {"end": {"file_bytes": 204800}}
+        space = cloud_campaign.write_space_evidence(job, evidence, "/tmp")
+        self.assertAlmostEqual(space["space_amplification"], 2.0)
+        self.assertEqual(space["value_wal_file_bytes"], 204800)
+
+    def test_emit_launch_writes_one_draft_go_per_window(self):
+        template = {"repo": "/repo", "config": {"machine_type": "z4m-highmem-16"},
+                    "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
+                    "base_image": "projects/x/global/images/y", "base_image_id": "1",
+                    "rdma_device": "irdma0",
+                    "qualified_package": {"sha256": "b" * 64},
+                    "source_tree_sha256": "c" * 64, "output_root": "/out"}
+        with tempfile.TemporaryDirectory() as directory:
+            paths = fair_campaign.emit_launch(Path(directory) / "launch", "cloud-fit",
+                                              template, spent_cents=1000)
+            self.assertTrue(paths)
+            go = json.loads(Path(paths[0]).read_text())
+            self.assertEqual(go["execution_status"], "DRAFT")
+            budget = json.loads(Path(go["budget_document"]).read_text())
+            self.assertEqual(budget["campaign"]["spent_usd"], 10.0)
+            self.assertLess(go["arguments"]["surcharge_cents"],
+                            fair_campaign.quote(fair_campaign.plan("cloud-fit")["windows"][0])["ceiling_cents"])
+
+    def test_write_share_scales_the_payload(self):
+        base = {"backend": "tidehunter_nvme_rdma", "measurement_operations": 1000,
+                "value_size": 1024}
+        fifty = dict(base, mix={"read": 50, "put": 50})
+        space = cloud_campaign.write_space_evidence(fifty, {}, "/tmp")
+        self.assertEqual(space["payload_bytes"], 1000 * 0.5 * 1024)
+        batch = dict(base, mix={"put_batch": 100}, batch_size=32)
+        space = cloud_campaign.write_space_evidence(batch, {}, "/tmp")
+        self.assertEqual(space["payload_bytes"], 1000 * 32 * 1024)
+        read = dict(base, mix={"read": 100})
+        self.assertEqual(cloud_campaign.write_space_evidence(read, {}, "/tmp")["payload_bytes"], 0)
+
+    def test_histograms_and_csv_round_trip(self):
+        job = {"backend": "tidehunter_nvme_rdma", "measurement_operations": 100,
+               "value_size": 1024, "mix": {"put": 100}}
+        evidence = {"live_nvmeof": {"counters": {
+                        "leased_bytes": 200000, "leased_frames": 10}},
+                    "live_nvmeof_histograms": {"buckets": {
+                        "leased_frame_member_buckets": [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+                        "leased_frame_batch_buckets": [1, 0, 0, 0, 0, 0],
+                        "leased_frame_last_block_buckets": [0, 0, 0, 0, 0, 0, 0, 0, 1]}}}
+        space = cloud_campaign.write_space_evidence(job, evidence, "/tmp")
+        row = cloud_campaign.apply_write_space_columns({"case_id": "c"}, space)
+        stream = io.StringIO()
+        writer = csv.DictWriter(stream, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerow(row)
+        back = next(csv.DictReader(io.StringIO(stream.getvalue())))
+        self.assertEqual(json.loads(back["leased_frame_member_buckets"]),
+                         evidence["live_nvmeof_histograms"]["buckets"]["leased_frame_member_buckets"])
+        self.assertEqual(json.loads(back["leased_frame_last_block_buckets"]),
+                         [0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+    def test_native_wal_evidence_sets_the_logical_ratio(self):
+        job = {"backend": "native", "measurement_operations": 100,
+               "value_size": 1024, "mix": {"put": 100}}
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "native-wal-evidence.json").write_text(
+                json.dumps({"logical_wal_bytes": 200 * 1024}))
+            space = cloud_campaign.write_space_evidence(
+                job, {"end": {"file_bytes": 300 * 1024}}, directory)
+        self.assertEqual(space["logical_wal_bytes"], 200 * 1024)
+        self.assertAlmostEqual(space["write_amplification"], 2.0)
+        self.assertAlmostEqual(space["space_amplification"], 3.0)
+
+    def test_no_pack_plan_keeps_the_same_non_pack_cells_and_delta_is_positive(self):
+        with_pack = fair_campaign.plan("cloud-fit")
+        without = fair_campaign.plan("cloud-fit", include_pack=False)
+        self.assertIsNone(without["pack_delta"])
+        self.assertGreater(with_pack["pack_delta"]["estimated_cents"], 0)
+        self.assertGreater(with_pack["pack_delta"]["host_hours"], 0)
+        self.assertFalse(any(job.get("fair_role") == "pack_arm"
+                             for job in fair_campaign.matrix("cloud-fit", include_pack=False)))
+        self.assertEqual(
+            {job["case_id"] for job in fair_campaign.matrix("cloud-fit", include_pack=False)},
+            {job["case_id"] for job in fair_campaign.matrix("cloud-fit")
+             if job.get("fair_role") != "pack_arm"})
+
+    def test_active_owner_count_refuses_a_tampered_fair_cell(self):
+        job = next(job for job in fair_campaign.matrix("cloud-fit")
+                   if job["backend"] != "native")
+        cloud_campaign.active_owner_count(job)
+        tampered = copy.deepcopy(job)
+        tampered["keys"] += 1
+        with self.assertRaisesRegex(ValueError, "reviewed fair fleet"):
+            cloud_campaign.active_owner_count(tampered)
+
+    def test_standard_mode_resolves_the_fleet_without_a_focused_arm(self):
+        window = next(row for row in fair_campaign.plan("cloud-fit")["windows"]
+                      if not row["native"])
+        self.assertEqual(window["spec"]["mode"], "standard-with-live-nvmeof")
+        jobs = cloud_campaign.make_matrix(
+            {key: value for key, value in window["spec"].items() if key != "suite"})
+        self.assertEqual(len(jobs), window["spec"]["job_count"])
+
+    def test_emit_launch_native_config_pins_the_image_and_full_profile(self):
+        window = next(row for row in fair_campaign.plan("cloud-fit")["windows"]
+                      if row["native"])
+        template = {"repo": "/repo", "config": {"image": "", "qualification_profile": None},
+                    "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
+                    "base_image": "projects/x/global/images/y", "base_image_id": "1",
+                    "rdma_device": "irdma0", "qualified_package": {"sha256": "b" * 64},
+                    "source_tree_sha256": "c" * 64, "output_root": "/out"}
+        with tempfile.TemporaryDirectory() as directory:
+            paths = fair_campaign.emit_launch(Path(directory) / "launch", "cloud-fit", template)
+            native = next(path for path in paths
+                          if "native" in Path(path).name)
+            go = json.loads(Path(native).read_text())
+        self.assertEqual(go["arguments"]["config"]["image"], template["base_image"])
+        self.assertEqual(go["arguments"]["config"]["qualification_profile"], "full")
+        self.assertIsNone(go["arguments"]["config"]["image_qualification"])
 
     def test_emit_refuses_a_dirty_directory(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -3575,5 +3575,53 @@ class SyntheticOwnerHostPairTest(unittest.TestCase):
                 manual._admit_live_pair(build(), self.HOSTS, self.SPEC, 'irdma0')
 
 
+class FairCampaignRoute(unittest.TestCase):
+    """The fair matrix reaches the one route through its own reviewed windows."""
+
+    @classmethod
+    def setUpClass(cls):
+        import fair_campaign
+        cls.fair = fair_campaign
+        cls.plan = fair_campaign.plan("cloud-fit")
+
+    def test_fair_window_spec_is_exact_and_returns_the_fleet(self):
+        window = self.plan["windows"][0]
+        jobs = manual._reviewed_jobs(window["spec"])
+        self.assertEqual(len(jobs), window["spec"]["job_count"])
+        tampered = copy.deepcopy(window["spec"])
+        tampered["seed"] = 1776
+        with self.assertRaisesRegex(ValueError, "exact reviewed"):
+            manual._reviewed_jobs(tampered)
+
+    def test_fair_native_window_buys_only_its_own_fleet(self):
+        window = next(row for row in self.plan["windows"] if row["native"])
+        budget = self.fair.fair_budget_document()
+        result = manual.admit_planned_cap(window["spec"], self.fair.FLEET_MACHINE,
+                                          value=budget)
+        self.assertEqual(result["ceilings_cents"],
+                         [self.fair.quote(window)["ceiling_cents"]])
+
+    def test_fair_window_crossing_the_stop_is_refused(self):
+        window = self.plan["windows"][-1]
+        budget = self.fair.fair_budget_document()
+        budget["campaign"]["spent_usd"] = 289.0
+        with self.assertRaisesRegex(ValueError, "290.00"):
+            manual.admit_campaign_cap(self.fair.quote(window)["ceiling_cents"],
+                                      watch_stop_usd=290.0, value=budget)
+
+    def test_fair_native_window_counts_its_fleet(self):
+        native = next(row for row in self.plan["windows"] if row["native"])
+        self.assertEqual(manual.expected_case_count(native["spec"]),
+                         native["spec"]["job_count"])
+        self.assertGreaterEqual(len(native["skip_case_ids"]), 0)
+
+    def test_fair_live_mode_is_distributed_only(self):
+        import gcp_runtime
+        distributed = next(row for row in self.plan["windows"] if not row["native"])
+        native = next(row for row in self.plan["windows"] if row["native"])
+        self.assertTrue(gcp_runtime.live_mode(distributed["spec"]))
+        self.assertFalse(gcp_runtime.live_mode(native["spec"]))
+
+
 if __name__ == '__main__':
     unittest.main()

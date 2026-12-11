@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build and admit the fair-benchmark matrix (plan: FAIR-BENCHMARK-PLAN.md).
 
-This module only builds the Q1-Q6 cell list and validates it. It does not run
-anything: there is no launcher selection, no GO file and no fleet request. The
-cloud profile is deliberately not launchable until the plan is approved and the
-desktop rehearsal has passed.
+This module builds the Q1-Q6 cell list, validates it, and prices the cloud
+fleets through the one existing campaign route (a dry run only; it never
+allocates). The cloud profile is launchable only as a set of fleet windows
+that `manual_campaign.run` admits; `plan` prints them with their order, cells
+and money.
 
 Every distributed cell has one native twin built by the existing twin
 conversion (`cloud_campaign._campaign_b_native`) from the same job, so the
@@ -16,17 +17,21 @@ Run: python3 fair_campaign.py --profile desktop --emit-configs DIR
 """
 import argparse
 import copy
+import functools
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import cloud_campaign
+
+# The cloud plan quotes through the route's own budget and price code.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gcp-rdma"))
 
 GIB = 1024 ** 3
 
 # Matched contract: the native acknowledgement tier on both backends.
 DURABILITY_TIER = "native"
-GROUP = "FB"
 
 # Value sizes of the plan: Sui index rows, objects, transactions, checkpoints.
 VALUE_SIZES = (64, 512, 1024, 8192)
@@ -89,8 +94,22 @@ DESKTOP_CLOSED_LOOP_WARMUP_OPERATIONS = 32_768
 REPLAY_REPETITIONS = 4_096
 # The measured native replay ran 512 repetitions in 3.2 s (111k calls/s). The
 # campaign's replay builder states 4096 repetitions and a 15 s minimum, so the
-# desktop uses the same values and its native twin matches field for field.
+# desktop uses the same values and its native twin matches field for field. The
+# cloud profile states its own 60 s window; the cell carries both values into
+# the controller's replay builder.
 DESKTOP_REPLAY_REPETITIONS = 4096
+# Cloud launch route. Every fleet is one `manual_campaign.run` window on the
+# reviewed z4m-highmem-16 SKU (one local SSD); the dry run prices each window
+# from `budget.json`. The route admits at most six hours per window, so a fleet
+# whose cells need more is split into consecutive windows of the same layout.
+CLOUD_MACHINE = "z4m-highmem-16"
+CLOUD_LOCAL_SSDS = 1
+CLOUD_LOCAL_SSD_GIB = 14_000
+WINDOW_MAX_SECONDS = 5 * 3600
+WINDOW_TARGET_SECONDS = 4 * 3600
+WINDOW_MIN_HOURS = 2
+WINDOW_MAX_HOURS = 6
+EXPORT_RESERVE_SECONDS = 900
 REPLAY_DIRECTORY = "sui-mainnet/fixture/manifest.json"
 
 # Documented native-twin conversion (existing mechanism). `TWIN_DROPPED` fields
@@ -102,14 +121,15 @@ TWIN_REPLACED = {
 }
 # The native WAL geometry is a matched field when the cell states one (the
 # replay fixture needs the small geometry); otherwise the twin default applies.
-TWIN_OPTIONAL = frozenset({"native_wal_geometry"})
+TWIN_OPTIONAL = frozenset({"native_wal_geometry", "native_wal_sampling"})
 # Identity and matrix markers are expected to differ between a cell and its twin.
-TWIN_IDENTITY = frozenset({"case_id", "profile", "fair_role", "fair_twin_source"})
+TWIN_IDENTITY = frozenset({"case_id", "profile", "selection", "group",
+                           "fair_role", "fair_twin_source"})
 
 PROFILES = {
     "cloud": {
         "name": "cloud",
-        "launchable": False,
+        "launchable": True,
         "repetitions": 3,
         "sealed_repetitions": 2,
         "owners": (1, 2, 5),
@@ -136,6 +156,33 @@ PROFILES = {
                 "twin_page_cache_bytes": Q4_TOTAL_CACHE_BYTES,
             },
         },
+    },
+    # The approved plan does not fit the USD 300 cap; this profile states the
+    # cut explicitly instead of trimming the plan silently. It removes the
+    # sealed large-dataset family (Q3, which the controller cannot run without
+    # a new sealed-dataset route) and keeps one fewer closed-loop fan-out point.
+    # Every difference is reported by `plan`, never applied to `cloud`.
+    "cloud-fit": {
+        "name": "cloud-fit",
+        "launchable": True,
+        "repetitions": 1,
+        "sealed_repetitions": 1,
+        "owners": (1, 2, 5),
+        "measurement_seconds": 0,
+        "warmup_seconds": 0,
+        "ladder_measurement_seconds": 60,
+        "ladder_warmup_seconds": 30,
+        "replay_depths": (1, 2, 4, 8),
+        "replay_repetitions": REPLAY_REPETITIONS,
+        "replay_seconds": 60,
+        "in_memory_bytes": CLOUD_IN_MEMORY_BYTES,
+        "in_memory_keys_max": CLOUD_IN_MEMORY_KEYS_MAX,
+        "closed_loop_calls": CLOSED_LOOP_CALLS,
+        "closed_loop_warmup": CLOSED_LOOP_WARMUP_OPERATIONS,
+        "ladder_rates": CLOUD_LADDER_RATES,
+        "omit_questions": ("q3",),
+        "q1_concurrencies": (1, 8),
+        "windows": {"default": None},
     },
     "desktop": {
         "name": "desktop",
@@ -178,6 +225,16 @@ Q1_MIXES = (
                      "mix": cloud_campaign.mix(get_many=100), "batch_size": 32}),
 )
 BATCH_SIZES = (32, 256)
+# Frame-packing arm: a distributed-only A/B of the block layout (off) against
+# packed exact-length frames. Native has no such setting, so the native twin of
+# the Off cell is the comparison and the pack cell gets no twin of its own.
+PACK_ARM = "pack"
+PACK_SIZES = (64, 1024)
+PACK_OWNERS = (1, 5)
+PACK_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
+                           "fair_role", "fair_arm", "fair_label",
+                           "fair_twin_source", "fair_control_case",
+                           "frame_packing", "remote_config_overrides"})
 
 
 def profile_for(name):
@@ -205,6 +262,21 @@ def closed_loop_calls(profile):
 
 def closed_loop_warmup(profile):
     return profile["closed_loop_warmup"]
+
+
+def cell_selection(profile, question, owners, backend):
+    """The launch selection of one cell: its fleet and the plan family.
+
+    `make_focused_matrix` resolves a fair selection back to this cell list, so
+    the selection must name the profile, the family (Q4 has its own host
+    caps, Q3 is sealed) and the role (owner count or the native twin).
+    """
+    if profile["name"] == "desktop":
+        return "fair_desktop"
+    tag = profile["name"].replace("-", "")
+    family = "q4" if question == "q4" else "q3" if question == "q3" else "mem"
+    role = "native" if backend == "native" else str(owners)
+    return f"fair_{tag}_{family}_{role}"
 
 
 def _base(backend, owners):
@@ -240,10 +312,30 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
     else:
         job["client_shards"] = 1
     if sealed is not None:
-        # A sealed image has no in-process preload; its measured call budget
-        # stays the same bound so a cell cannot outgrow the evidence.
-        job["dataset_kind"] = "sealed_image"
-        job["prepared_image"] = sealed
+        # A sealed dataset has no in-process preload; the controller prepares
+        # it once per `source_id` and every cell of the group reopens it. The
+        # measured call budget stays the same bound so a cell cannot outgrow
+        # the evidence.
+        job["dataset_kind"] = "sealed"
+        job["sealed_dataset"] = {
+            "source_id": sealed["source"],
+            "data_id": sealed["source"],
+            "seed": 1775,
+            "tier": "repeat_read",
+            "profiled": False,
+            "instrumentation": "none",
+            "page_cache_policy": "not_dropped",
+            "mapped_wal_eviction": "not_requested",
+            "directness": "buffered_WAL_pagecache_or_device",
+            "cold_claim": "a reopened prepared dataset, not a first-touch claim",
+            "target_cache": "not_applicable",
+        }
+        if backend in ("tidehunter_nvme_rdma", "tidehunter_nvme_tcp"):
+            # The live route cannot own a sealed dataset (cloud_controller
+            # refuses it); a read-only cell takes the sealed route.
+            job["nvmeof_route"] = "sealed_read"
+            job["nvmeof_target"] = "kernel"
+            job["target_io"] = "buffered"
         job["warmup_operations"] = 0
         job["measurement_operations"] = closed_loop_calls(profile)
     else:
@@ -261,30 +353,61 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
     job["fair_question"] = question
     job["fair_label"] = label
     job["fair_role"] = "source"
+    selection = cell_selection(profile, question, owners, backend)
     return cloud_campaign._clone_job(
-        jobs, "fair_benchmark", job, GROUP,
+        jobs, selection, job, selection,
         case_label=f"{question}-{label}",
-        profile=f"{GROUP}-{question}-{label}-{backend}-r{repeat}",
+        profile=f"{selection}-{question}-{label}-{backend}-r{repeat}",
         repeat=repeat)
 
 
-def _twin(jobs, source):
+def _twin(jobs, source, profile):
     """Native twin of one cell, through the existing twin mechanism."""
     twin = cloud_campaign._campaign_b_native(source)
     twin["native_wal_geometry"] = source.get("native_wal_geometry", "native_default")
     twin["fair_role"] = "native_twin"
     twin["fair_twin_source"] = source["case_id"]
+    mix = source.get("mix") or {}
+    if (mix.get("put", 0) or 0) + (mix.get("put_batch", 0) or 0) > 0:
+        # The native logical-WAL counter interval gives WAL bytes / payload for
+        # write cells, the native side of the space evidence.
+        twin["native_wal_sampling"] = True
+    owners = source.get("owner_count", profile["owners"][0])
+    selection = cell_selection(profile, source["fair_question"], owners, "native")
     return cloud_campaign._clone_job(
-        jobs, "fair_benchmark", twin, GROUP,
+        jobs, selection, twin, selection,
         case_label=f"{source['fair_question']}-{source['fair_label']}-native",
-        profile=f"{GROUP}-{source['fair_question']}-{source['fair_label']}-native-r{source['repeat']}",
+        profile=f"{selection}-{source['fair_question']}-{source['fair_label']}-native-r{source['repeat']}",
         repeat=source["repeat"])
 
 
-def _paired(jobs, sources):
+def _paired(jobs, sources, profile):
     """Append the native twin of every source cell."""
     for source in sources:
-        _twin(jobs, source)
+        _twin(jobs, source, profile)
+
+
+def _arm_cell(jobs, control, question):
+    """One frame-packing cell that differs from its Off control only in the arm.
+
+    The whole control document is copied, so every workload, dataset and limit
+    field is identical by construction; only the arm switch and the identity
+    change. The control's native twin is the comparison.
+    """
+    if control.get("fair_role") != "source" or control["backend"] == "native":
+        raise ValueError("a frame-packing arm needs a distributed source control")
+    pack = {key: copy.deepcopy(value) for key, value in control.items()
+            if key not in PACK_IDENTITY}
+    pack.update(fair_role="pack_arm", fair_arm=PACK_ARM,
+                fair_label=control["fair_label"] + "-" + PACK_ARM,
+                fair_control_case=control["case_id"],
+                frame_packing=PACK_ARM)
+    return cloud_campaign._clone_job(
+        jobs, control["selection"], pack, control["group"],
+        case_label=f"{question}-{pack['fair_label']}",
+        profile=(f"{control['selection']}-{question}-{pack['fair_label']}-"
+                 f"{control['backend']}-r{control['repeat']}"),
+        repeat=control["repeat"])
 
 
 def q1_jobs(profile):
@@ -293,7 +416,7 @@ def q1_jobs(profile):
     for value_size in VALUE_SIZES:
         keys = in_memory_keys(profile, value_size)
         for mix_name, mix in Q1_MIXES:
-            for concurrency in CONCURRENCY:
+            for concurrency in profile.get("q1_concurrencies", CONCURRENCY):
                 label = f"{mix_name}-s{value_size}-c{concurrency}"
                 shape = {
                     "keys": keys,
@@ -310,7 +433,11 @@ def q1_jobs(profile):
                             owners=owners, backend=distributed_backend(profile),
                             shape=shape, repeat=repeat)
                         sources.append(source)
-                    _paired(jobs, sources)
+                    _paired(jobs, sources, profile)
+                    if mix_name == "put-new" and value_size in PACK_SIZES:
+                        for control in sources:
+                            if control.get("owner_count") in PACK_OWNERS:
+                                _arm_cell(jobs, control, "q1")
     return jobs
 
 
@@ -350,7 +477,9 @@ def q2_jobs(profile):
                     seconds=seconds, warmup_seconds=warmup_seconds)
                 source["measurement_operations"] = ladder_ceiling(rate, seconds)
                 source["warmup_operations"] = ladder_ceiling(rate, warmup_seconds)
-                _twin(jobs, source)
+                _twin(jobs, source, profile)
+                if name == "put-new-64" and owners in PACK_OWNERS:
+                    _arm_cell(jobs, source, "q2")
     return jobs
 
 
@@ -378,18 +507,23 @@ def q3_jobs(profile):
             "distribution": "uniform",
             "mix": cloud_campaign.mix(read=100),
         }
+        # One source per dataset and transport: the controller prepares it once
+        # and every cell of the group reopens it (the plan's reopen rule).
+        limits = {"max_keys": keys,
+                  "max_bytes": keys * value_size * 2 + 16 * GIB}
         for owners in profile["owners"]:
             for concurrency in (1, 8):
                 closed = copy.deepcopy(shape)
                 closed["concurrency"] = concurrency
-                sealed = {"source": f"fair-q3-{label}-o{owners}-c{concurrency}",
+                sealed = {"source": f"fair-q3-{label}",
                           "reuse": "one reopen; open time and memory recorded separately"}
                 source = _cell(
                     jobs, profile, "q3",
                     f"{label}-c{concurrency}-o{owners}", owners=owners,
                     backend=distributed_backend(profile), shape=closed,
                     sealed=sealed)
-                _twin(jobs, source)
+                source["case_limits"] = dict(limits)
+                _twin(jobs, source, profile)
         # One representative open-loop step per large dataset.
         rate = profile["ladder_rates"][-1]
         shape_open = copy.deepcopy(shape)
@@ -399,12 +533,13 @@ def q3_jobs(profile):
             backend=distributed_backend(profile), shape=shape_open,
             seconds=profile["ladder_measurement_seconds"],
             warmup_seconds=profile["ladder_warmup_seconds"],
-            sealed={"source": f"fair-q3-{label}-open"})
+            sealed={"source": f"fair-q3-{label}"})
         source["measurement_operations"] = ladder_ceiling(
             rate, profile["ladder_measurement_seconds"])
         source["warmup_operations"] = ladder_ceiling(
             rate, profile["ladder_warmup_seconds"])
-        _twin(jobs, source)
+        source["case_limits"] = dict(limits)
+        _twin(jobs, source, profile)
     return jobs
 
 
@@ -427,7 +562,7 @@ def q4_jobs(profile):
             owners=Q4_OWNERS, backend=distributed_backend(profile),
             shape=shape)
         source["window"] = "q4_memory_matched"
-        _twin(jobs, source)
+        _twin(jobs, source, profile)
     return jobs
 
 
@@ -457,7 +592,7 @@ def q5_jobs(profile):
                 jobs, profile, "q5", label, owners=profile["owners"][0],
                 backend=distributed_backend(profile), shape=shape,
                 members=batch_size)
-            _twin(jobs, source)
+            _twin(jobs, source, profile)
     return jobs
 
 
@@ -495,22 +630,31 @@ def q6_jobs(profile):
             job["fair_question"] = "q6"
             job["fair_label"] = label
             job["fair_role"] = "source"
+            selection = cell_selection(profile, "q6", owners, backend)
             cloned = cloud_campaign._clone_job(
-                jobs, "fair_benchmark", job, GROUP,
+                jobs, selection, job, selection,
                 case_label=f"q6-{label}",
-                profile=f"{GROUP}-q6-{label}-{backend}",
+                profile=f"{selection}-q6-{label}-{backend}",
                 repeat=0)
             if backend != "native":
-                _twin(jobs, cloned)
+                _twin(jobs, cloned, profile)
     return jobs
 
 
-def matrix(profile_name):
-    """The exact cell list of one profile, sources and native twins."""
+def matrix(profile_name, *, include_pack=True):
+    """The exact cell list of one profile, sources and native twins.
+
+    `include_pack=False` prices the campaign without its frame-packing arm; the
+    arm's delta is then exact rather than an estimate.
+    """
     profile = profile_for(profile_name)
+    omitted = set(profile.get("omit_questions", ()))
     jobs = []
     for builder in (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs):
-        jobs.extend(builder(profile))
+        jobs.extend(job for job in builder(profile)
+                    if job["fair_question"] not in omitted)
+    if not include_pack:
+        jobs = [job for job in jobs if job.get("fair_role") != "pack_arm"]
     return jobs
 
 
@@ -527,12 +671,13 @@ def validate_matrix(profile_name, jobs=None):
         _validate_cell(profile, job)
     _validate_twins(jobs)
     _validate_profile(profile, jobs)
-    return {"profile": profile_name, "launchable": False, "cells": len(jobs)}
+    return {"profile": profile_name, "launchable": profile["launchable"],
+            "cells": len(jobs)}
 
 
 def cell_rows(job):
-    """Rows one cell can write: a sealed image has no preload rows."""
-    preload = 0 if job.get("dataset_kind") == "sealed_image" else job.get("keys", 0)
+    """Rows one cell can write: a sealed dataset has no preload rows."""
+    preload = 0 if job.get("dataset_kind") == "sealed" else job.get("keys", 0)
     return (preload + job.get("warmup_operations", 0)
             + job.get("measurement_operations", 0))
 
@@ -549,6 +694,13 @@ def _validate_cell(profile, job):
     mix = job.get("mix") or {}
     if sum(mix.values()) <= 0:
         raise ValueError("fair cell mix is empty")
+    if job.get("frame_packing") is not None:
+        if job["frame_packing"] != PACK_ARM or job.get("fair_role") != "pack_arm":
+            raise ValueError("frame packing is admitted only on a pack arm")
+        if job.get("fair_question") not in ("q1", "q2") or mix.get("put") != 100:
+            raise ValueError("the pack arm covers single-put Q1 and Q2 cells only")
+    if job.get("fair_role") == "pack_arm" and "frame_packing" not in job:
+        raise ValueError("a pack arm must state frame_packing")
     if job.get("case_kind") == "mainnet_replay":
         if job.get("checkpoint_pipeline_depth") not in profile["replay_depths"]:
             raise ValueError("replay depth is outside the profile")
@@ -587,9 +739,9 @@ def _validate_cell(profile, job):
     else:
         if job.get("owner_count", profile["owners"][0]) not in profile["owners"]:
             raise ValueError("cloud owner count is outside the plan")
-        if job.get("dataset_kind") == "sealed_image" and "prepared_image" not in job:
-            raise ValueError("a sealed dataset needs an image identity")
-        if job.get("dataset_kind") not in ("in_memory", "sealed_image"):
+        if job.get("dataset_kind") == "sealed" and not isinstance(job.get("sealed_dataset"), dict):
+            raise ValueError("a sealed dataset needs its controller identity")
+        if job.get("dataset_kind") not in ("in_memory", "sealed"):
             raise ValueError("cloud cell dataset kind is outside the plan")
     if job.get("caller_dispatch") and not job.get("client_shards"):
         raise ValueError("caller dispatch needs explicit client shards")
@@ -620,6 +772,32 @@ def _validate_twins(jobs):
         if source is None:
             raise ValueError("native twin names an unknown source cell")
         _admit_twin_equality(source, twin)
+    packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
+    if twin_sources & {job["case_id"] for job in packs}:
+        raise ValueError("a frame-packing arm must not carry a native twin")
+    for pack in packs:
+        control = by_id.get(pack.get("fair_control_case"))
+        if control is None or control.get("fair_role") != "source":
+            raise ValueError("frame-packing arm names an unknown Off control")
+        if control["case_id"] not in twin_sources:
+            raise ValueError("frame-packing control lacks its native twin")
+        _admit_pack_equality(control, pack)
+
+
+def _admit_pack_equality(control, pack):
+    """Only the frame-packing switch and the identity may differ from Off."""
+    if pack.get("frame_packing") != PACK_ARM:
+        raise ValueError("frame-packing arm does not request pack")
+    if "frame_packing" in control:
+        raise ValueError("Off control already names a frame packing")
+    for field, value in control.items():
+        if field in PACK_IDENTITY:
+            continue
+        if pack.get(field) != value:
+            raise ValueError(f"frame-packing arm differs in a matched field: {field}")
+    extra = set(pack) - set(control) - PACK_IDENTITY
+    if extra:
+        raise ValueError("frame-packing arm added fields: " + ", ".join(sorted(extra)))
 
 
 def _admit_twin_equality(source, twin):
@@ -644,14 +822,25 @@ def _admit_twin_equality(source, twin):
 
 
 def _validate_profile(profile, jobs):
-    if profile["launchable"] is not False:
-        raise ValueError("the cloud fair profile is not launchable yet")
     questions = {job["fair_question"] for job in jobs}
-    expected = {"q1", "q2", "q5", "q6"}
-    if profile["name"] == "cloud":
-        expected |= {"q3", "q4"}
+    omitted = set(profile.get("omit_questions", ()))
+    expected = {"q1", "q2", "q5", "q6"} - omitted
+    if profile["name"] in ("cloud", "cloud-fit"):
+        expected |= {"q3", "q4"} - omitted
     if not expected <= questions:
         raise ValueError("fair matrix is missing a plan question")
+    if questions & omitted:
+        raise ValueError("fair matrix kept an omitted plan question")
+    if profile["name"] == "cloud-fit":
+        # A cut may only remove cells from the approved matrix. The full
+        # cloud matrix is the reference, never the other way round.
+        def identity(job):
+            return (job["fair_question"], job["fair_label"], job["backend"],
+                    job.get("owner_count"), job["repeat"])
+        approved = {identity(job) for job in matrix("cloud")}
+        extra = [job["case_id"] for job in jobs if identity(job) not in approved]
+        if extra:
+            raise ValueError("a trimmed fair profile adds cells outside the approved matrix")
     if profile["name"] == "desktop":
         if any(job["keys"] * job["value_size"] > DESKTOP_IN_MEMORY_BYTES
                for job in jobs if job.get("case_kind") != "mainnet_replay"):
@@ -832,13 +1021,763 @@ def emit_desktop_configs(directory):
     return cells
 
 
+# ---------------------------------------------------------------------------
+# Cloud fleet planning
+#
+# One fleet is one host layout: a one-host native twin or a coordinator plus
+# 1, 2 or 5 owners. The existing campaign route serves one fleet per run, so a
+# fleet is split into consecutive windows of at most five hours; each window
+# reserves its own budget receipt and lease. The rates below are planning
+# bounds from the campaign-B measurements (local://GcpCampaignB-report.md):
+# native fill 1.33M puts/s at 64 B and 0.74M/s at 1 KiB; distributed fill
+# 119k puts/s at 1 KiB; closed-loop reads 610k/s native and 98k/s distributed
+# at 1 KiB. They are not results; the dry run uses them to bound fleet-hours.
+FLEET_MACHINE = CLOUD_MACHINE
+FLEET_OVERHEAD_SECONDS = 45 * 60
+IN_MEMORY_CELL_OVERHEAD_SECONDS = 120
+SEALED_CELL_OVERHEAD_SECONDS = 300
+REPLAY_CELL_SECONDS = 660
+SEALED_PREPARE_BYTES_PER_SECOND = 120 * 1024**2
+SEALED_NATIVE_PREPARE_BYTES_PER_SECOND = 400 * 1024**2
+PLAN_PUT_RATE = {
+    ("native", 64): 1_200_000, ("native", 512): 1_000_000,
+    ("native", 1024): 740_000, ("native", 8192): 100_000,
+    ("distributed", 64): 140_000, ("distributed", 512): 120_000,
+    ("distributed", 1024): 119_000, ("distributed", 8192): 30_000,
+}
+PLAN_READ_RATE = {
+    ("native", 64): 610_000, ("native", 512): 550_000,
+    ("native", 1024): 610_000, ("native", 8192): 300_000,
+    ("distributed", 64): 100_000, ("distributed", 512): 98_000,
+    ("distributed", 1024): 98_000, ("distributed", 8192): 50_000,
+}
+PLAN_GET_MANY_RATE = {("native", 1024): 286_000, ("distributed", 1024): 55_000}
+PLAN_BATCH_RATE = {
+    ("native", 32): 150_000, ("native", 256): 50_000,
+    ("distributed", 32): 60_000, ("distributed", 256): 20_000,
+}
+# The distributed index keeps its own default: 5 % value-WAL reclaim on both
+# backends, 100 % for the coordinator index only. No fair cell requests a
+# post-measurement relocation pass, so both backends run with the same request
+# (none) and the same engine defaults (`tidehunter/src/config.rs`).
+RELOCATION = cloud_campaign.RELOCATION_EVIDENCE
+FAMILY_ORDER = {"mem": 0, "q4": 1, "q3": 2}
+
+
+def is_fair_selection(selection):
+    return isinstance(selection, str) and selection.startswith("fair_")
+
+
+def selection_profile(selection):
+    """The profile one fair selection names."""
+    if not is_fair_selection(selection):
+        raise ValueError("not a fair selection: " + str(selection))
+    if selection == "fair_desktop":
+        return "desktop"
+    for name in sorted(PROFILES, key=lambda value: -len(value)):
+        if selection.startswith("fair_" + name.replace("-", "") + "_"):
+            return name
+    raise ValueError("fair selection names no profile: " + selection)
+
+
+def fleet_cells(selection):
+    """The exact ordered cells of one fleet, from the profile matrix."""
+    profile_name = selection_profile(selection)
+    jobs = [job for job in matrix(profile_name) if job["selection"] == selection]
+    if not jobs:
+        raise ValueError("fair selection has no cells: " + selection)
+    return jobs
+
+
+@functools.lru_cache(maxsize=None)
+def _reviewed_index(profile_name):
+    """Canonical job documents by case ID, built once per profile.
+
+    `active_owner_count` and `validate_focused_job` run for every case config;
+    rebuilding the whole matrix there would be quadratic in the window size.
+    """
+    return {job["case_id"]: _canonical(job) for job in matrix(profile_name)}
+
+
+def admit_reviewed_case(job):
+    """Admit one job against its fleet's exact reviewed document."""
+    if not is_fair_selection(job.get("selection")):
+        raise ValueError("not a fair cell")
+    profile_name = selection_profile(job["selection"])
+    if _reviewed_index(profile_name).get(job["case_id"]) != _canonical(job):
+        raise ValueError("fair cell differs from the reviewed fair fleet")
+    return job.get("owner_count", PROFILES[profile_name]["owners"][0])
+
+
+def fleet_role(job):
+    """(family, owner count) of a cell; the native twin has no owner count."""
+    family = ("q4" if job["fair_question"] == "q4"
+              else "q3" if job["fair_question"] == "q3" else "mem")
+    if job["backend"] == "native":
+        return family, 0
+    return family, job["owner_count"]
+
+
+def ordered_fleets(profile_name, *, include_pack=True):
+    """Every fleet of one profile, in launch order, with its cells.
+
+    Distributed fleets run before the native twins: the first distributed
+    window mints the focused image receipt that the one-host native windows
+    pin, so a native window never starts without its package-bound receipt.
+    """
+    groups = {}
+    for job in matrix(profile_name, include_pack=include_pack):
+        groups.setdefault(fleet_role(job), []).append(job)
+    order = sorted(groups, key=lambda key: (0 if key[1] else 1,
+                                           FAMILY_ORDER[key[0]], key[1]))
+    return [{"family": key[0], "owners": key[1],
+             "selection": cells[0]["selection"],
+             "native": cells[0]["backend"] == "native",
+             "hosts": 1 if key[1] == 0 else key[1] + 1,
+             "cells": cells}
+            for key in order for cells in [groups[key]]]
+
+
+def host_setup(family):
+    """Per-host page-cache caps of one family (Q4 caps the owners)."""
+    setup = {"apply": True, "dirty_bytes": 2 * GIB,
+             "dirty_background_bytes": 512 * 1024**2,
+             "owner_page_cache_bytes": None,
+             "coordinator_page_cache_bytes": None,
+             "twin_page_cache_bytes": None}
+    if family == "q4":
+        setup["owner_page_cache_bytes"] = Q4_OWNER_PAGE_CACHE_BYTES
+        setup["twin_page_cache_bytes"] = Q4_TOTAL_CACHE_BYTES
+        profile = PROFILES["cloud"]["windows"]["q4_memory_matched"]
+        setup["dirty_bytes"] = profile["dirty_bytes"]
+        setup["dirty_background_bytes"] = profile["dirty_background_bytes"]
+    return setup
+
+
+def _canonical(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def cloud_spec(selection):
+    """The reviewed specification of one fair fleet for `manual_campaign.run`.
+
+    A window of this fleet states its own `reservation_hours` and
+    `hard_deadline_seconds`; every other field is pinned here.
+    """
+    cells = fleet_cells(selection)
+    fleet = next(item for item in ordered_fleets(selection_profile(selection))
+                 if item["selection"] == selection)
+    spec = {
+        "schema_version": 1, "suite": "kv",
+        # One standard package serves every fair window: a distributed window
+        # runs the campaign-B live mode and mints the full receipt; a one-host
+        # window keeps the native-twin mode.
+        "mode": "native-twin" if fleet["native"] else "standard-with-live-nvmeof",
+        "selection": selection,
+        "matrix_sha256": _canonical(cells),
+        "job_count": len(cells), "max_cases": len(cells),
+        "seed": 1775, "repeats": 1,
+        "backends": ["native"] if fleet["native"] else ["tidehunter_nvme_rdma"],
+        "keys": 4096, "direct_control_arm": True,
+        "machine_type": FLEET_MACHINE,
+        "case_deadline_seconds": 1800,
+        "hard_deadline_seconds": WINDOW_MAX_HOURS * 3600,
+        "export_reserve_seconds": EXPORT_RESERVE_SECONDS,
+        "reservation_hours": WINDOW_MAX_HOURS,
+        "owner_hosts": fleet["owners"],
+        "continue_on_case_failure": True, "max_failed_cases": 0,
+        "case_telemetry": True,
+        "host_setup": host_setup(fleet["family"]),
+    }
+    if fleet["native"]:
+        spec["native_twin"] = {"native_wal_geometry": "native_default"}
+    return spec
+
+
+def admit_spec(spec):
+    """Admit one reviewed fair window and return its ordered cells."""
+    if not isinstance(spec, dict) or not is_fair_selection(spec.get("selection")):
+        raise ValueError("fair window specification required")
+    selection = spec["selection"]
+    base = cloud_spec(selection)
+    hours = spec.get("reservation_hours")
+    if type(hours) is not int or not WINDOW_MIN_HOURS <= hours <= WINDOW_MAX_HOURS:
+        raise ValueError("fair window reservation must be 2 to 6 hours")
+    expected = {**base, "reservation_hours": hours,
+                "hard_deadline_seconds": hours * 3600}
+    if json.dumps(spec, sort_keys=True, separators=(",", ":")) != json.dumps(
+            expected, sort_keys=True, separators=(",", ":")):
+        raise ValueError("an exact reviewed fair fleet specification is required")
+    cells = fleet_cells(selection)
+    if (len(cells) != spec["job_count"]
+            or _canonical(cells) != spec["matrix_sha256"]):
+        raise ValueError("fair fleet matrix differs from the reviewed specification")
+    return cells
+
+
+def _operation_rate(job):
+    kind = "native" if job["backend"] == "native" else "distributed"
+    mix = job.get("mix") or {}
+    if mix.get("put_batch"):
+        return PLAN_BATCH_RATE[(kind, job["batch_size"])]
+    if mix.get("get_many"):
+        return PLAN_GET_MANY_RATE.get((kind, job["value_size"]),
+                                      PLAN_READ_RATE[(kind, job["value_size"])])
+    if mix.get("put") and mix.get("read"):
+        return min(PLAN_PUT_RATE[(kind, job["value_size"])],
+                   PLAN_READ_RATE[(kind, job["value_size"])])
+    if mix.get("put"):
+        return PLAN_PUT_RATE[(kind, job["value_size"])]
+    return PLAN_READ_RATE[(kind, job["value_size"])]
+
+
+def sealed_prepare_seconds(job):
+    """One prepared dataset per source, priced once per fleet."""
+    if job.get("dataset_kind") != "sealed":
+        return 0
+    rate = (SEALED_NATIVE_PREPARE_BYTES_PER_SECOND
+            if job["backend"] == "native" else SEALED_PREPARE_BYTES_PER_SECOND)
+    return job["keys"] * job["value_size"] / rate
+
+
+def cell_seconds(job):
+    """Planning bound of one cell's wall-clock time on its fleet."""
+    if job.get("case_kind") == "mainnet_replay":
+        return REPLAY_CELL_SECONDS
+    kind = "native" if job["backend"] == "native" else "distributed"
+    preload = 0
+    if job.get("dataset_kind") != "sealed":
+        preload = job["keys"] / PLAN_PUT_RATE[(kind, job["value_size"])]
+    else:
+        # The reopen verifies every key before the measured phase.
+        preload = job["keys"] / PLAN_READ_RATE[(kind, job["value_size"])]
+    if job.get("measurement_seconds"):
+        active = job["measurement_seconds"] + (job.get("warmup_seconds") or 0)
+    else:
+        active = ((job.get("warmup_operations") or 0)
+                  + job.get("measurement_operations", 0)) / _operation_rate(job)
+    overhead = (SEALED_CELL_OVERHEAD_SECONDS if job.get("dataset_kind") == "sealed"
+                else IN_MEMORY_CELL_OVERHEAD_SECONDS)
+    return preload + active + overhead
+
+
+def _pack(cells, limit):
+    """Greedy windows of at most `limit` seconds of modeled cell time."""
+    windows, current, total = [], [], 0.0
+    for cell in cells:
+        cost = cell_seconds(cell)
+        if current and total + cost > limit:
+            windows.append(current)
+            current, total = [], 0.0
+        current.append(cell)
+        total += cost
+    if current:
+        windows.append(current)
+    return windows
+
+
+def _reservation_hours(cell_seconds_total):
+    modeled = cell_seconds_total + FLEET_OVERHEAD_SECONDS
+    hours = max(WINDOW_MIN_HOURS, -(-int(modeled) // 3600))
+    return min(WINDOW_MAX_HOURS, hours)
+
+
+def fleet_plan(fleet):
+    """Every launch window of one fleet with its quote and budget decision."""
+    limit_seconds = WINDOW_MAX_SECONDS - FLEET_OVERHEAD_SECONDS
+    prepared = {}
+    for cell in fleet["cells"]:
+        if cell.get("dataset_kind") == "sealed":
+            prepared.setdefault(cell["sealed_dataset"]["source_id"], cell)
+    windows = []
+    for index, cells in enumerate(_pack(fleet["cells"], limit_seconds)):
+        modeled = sum(cell_seconds(cell) for cell in cells)
+        if index == 0:
+            modeled += sum(sealed_prepare_seconds(cell) for cell in prepared.values())
+        hours = _reservation_hours(modeled)
+        spec = {**cloud_spec(fleet["selection"]),
+                "reservation_hours": hours,
+                "hard_deadline_seconds": hours * 3600}
+        window = {
+            "fleet": fleet["selection"], "family": fleet["family"],
+            "owners": fleet["owners"], "native": fleet["native"],
+            "hosts": fleet["hosts"], "machine": FLEET_MACHINE,
+            "local_ssds": CLOUD_LOCAL_SSDS,
+            "local_ssd_gib": fleet["hosts"] * CLOUD_LOCAL_SSD_GIB,
+            "reservation_hours": hours,
+            "cases": [cell["case_id"] for cell in cells],
+            "case_count": len(cells),
+            "skip_case_ids": [cell["case_id"] for cell in fleet["cells"]
+                              if cell["case_id"] not in {c["case_id"] for c in cells}],
+            "modeled_seconds": modeled,
+            "modeled_hours": modeled / 3600,
+            "host_hours": fleet["hosts"] * hours,
+            "spec": spec,
+        }
+        if modeled + FLEET_OVERHEAD_SECONDS > hours * 3600:
+            raise ValueError("a fair window does not fit its reservation")
+        windows.append(window)
+    return windows
+
+
+def quote(window):
+    """The route's own ceiling quote of one window (compute and total cents)."""
+    import manual_campaign
+    duration, compute, ceiling = manual_campaign.reservation_quote(
+        window["spec"], FLEET_MACHINE)
+    return {"duration_seconds": duration, "compute_cents": compute,
+            "ceiling_cents": ceiling}
+
+
+def _price_cents(seconds, hosts, campaign):
+    """Modeled USD cents for `hosts` hosts running `seconds` at the reviewed price."""
+    numerator = (campaign["nanodollars_per_host_hour"] * hosts * int(round(seconds))
+                 * campaign["ceiling_numer"] * 100)
+    denominator = campaign["ceiling_denom"] * 3600 * 10 ** 9
+    return -(-numerator // denominator)
+
+
+def estimated_cents(window, campaign):
+    """The modeled spend of one window at the reviewed price.
+
+    This is the estimate the USD 290 stop uses (`spent_usd` semantics); the
+    reservation ceiling is the separate worst case the USD 300 cap admits.
+    """
+    return _price_cents(window["modeled_seconds"] + FLEET_OVERHEAD_SECONDS,
+                        window["hosts"], campaign)
+
+
+def fair_budget_document(value=None):
+    """The fair campaign cap as a budget document (`campaign` block)."""
+    import gcp_budget
+    document = gcp_budget.load() if value is None else value
+    fair = document.get("fair")
+    if not isinstance(fair, dict):
+        raise ValueError("budget.json carries no fair campaign block")
+    gcp_budget._campaign({"campaign": fair})
+    if (type(fair.get("watch_stop_usd")) not in (int, float)
+            or fair["watch_stop_usd"] < 0
+            or fair["watch_stop_usd"] > fair["cap_usd"]):
+        raise ValueError("fair watch stop must be a USD amount inside the cap")
+    return {"campaign": fair}
+
+
+def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_usd=None):
+    """Admit one fair window against its own money, never campaign B's.
+
+    A missing document, a different watch stop, or a `spent_usd` below the
+    plan's cumulative estimate for this exact window (same spec and same skips)
+    is refused. A higher `spent_usd` is the measured spend of earlier windows.
+    """
+    if not isinstance(budget_value, dict):
+        raise ValueError("a fair window requires its own budget document")
+    # The GO carries exactly the emitted fair block; a full budget.json (with a
+    # `fair` key) is accepted only through `fair_budget_document`.
+    campaign = budget_value.get("campaign")
+    if not isinstance(campaign, dict) or "watch_stop_usd" not in campaign:
+        raise ValueError("a fair window requires its own budget document")
+    import gcp_budget
+    gcp_budget._campaign({"campaign": campaign})
+    reviewed = fair_budget_document()["campaign"]
+    for key in ("cap_usd", "watch_stop_usd", "hosts",
+                "nanodollars_per_host_hour", "ceiling_numer", "ceiling_denom"):
+        if campaign.get(key) != reviewed[key]:
+            raise ValueError(
+                f"fair budget {key} differs from the reviewed budget.json")
+    if type(watch_stop_usd) not in (int, float) or abs(
+            float(watch_stop_usd) - float(reviewed["watch_stop_usd"])) > 1e-9:
+        raise ValueError(
+            "fair watch stop must equal the reviewed USD "
+            f"{reviewed['watch_stop_usd']:.2f}")
+    if type(campaign.get("spent_usd")) not in (int, float) or campaign["spent_usd"] < 0:
+        raise ValueError("a fair window requires a nonnegative spent_usd")
+    validated = {**reviewed, "spent_usd": campaign["spent_usd"],
+                 "note": campaign.get("note", reviewed.get("note"))}
+    profile = selection_profile(spec["selection"])
+    skips = set(skip_case_ids or ())
+    for window in plan(profile)["windows"]:
+        if not window.get("launchable"):
+            continue
+        if (window["spec"] == spec
+                and set(window["skip_case_ids"]) == skips):
+            required = window["budget"]["spent_cents"] / 100
+            if validated["spent_usd"] + 1e-9 < required:
+                raise ValueError(
+                    f"fair spent_usd {validated['spent_usd']:.2f} is below the "
+                    f"plan's cumulative estimate {required:.2f} for this window")
+            return validated
+    raise ValueError("fair window does not match its reviewed plan")
+
+
+def admit_window(window, *, spent_cents=0, value=None):
+    """Refuse a window that would cross the USD 290 stop (cap USD 300).
+
+    `spent_cents` is the estimated spend of the windows already run, exactly
+    the `spent_usd` field the route's cap gate reads. The window's own
+    reservation ceiling is the worst case, so this gate also refuses a window
+    whose ceiling could push the campaign past the USD 300 cap.
+    """
+    campaign = fair_budget_document(value)["campaign"]
+    ceiling = quote(window)["ceiling_cents"]
+    estimate = estimated_cents(window, campaign)
+    cap = int(round(campaign["cap_usd"] * 100))
+    stop = int(round(campaign["watch_stop_usd"] * 100))
+    if spent_cents + estimate > stop:
+        raise ValueError(
+            f"fair campaign cap: ${spent_cents / 100:.2f} estimated + "
+            f"${estimate / 100:.2f} window estimate exceeds the USD "
+            f"{stop / 100:.2f} stop")
+    # The route's own gate: `spent_usd + ceiling <= min(cap, stop)`.
+    if spent_cents + ceiling > stop:
+        raise ValueError(
+            f"fair campaign cap: ${spent_cents / 100:.2f} estimated + "
+            f"${ceiling / 100:.2f} window ceiling exceeds the USD "
+            f"{stop / 100:.2f} stop (cap ${cap / 100:.2f})")
+    return {"spent_cents": spent_cents, "estimated_cents": estimate,
+            "ceiling_cents": ceiling, "total_cents": spent_cents + estimate,
+            "cap_cents": cap, "stop_cents": stop,
+            "remaining_cents": stop - spent_cents - estimate}
+
+
+def plan(profile_name="cloud", *, value=None, include_pack=True):
+    """The full multi-fleet campaign plan, priced and admitted window by window."""
+    profile = profile_for(profile_name)
+    jobs = matrix(profile_name, include_pack=include_pack)
+    validate_matrix(profile_name, jobs)
+    fleets = ordered_fleets(profile_name, include_pack=include_pack)
+    budget = fair_budget_document(value)
+    planned, spent = [], 0
+    for fleet in fleets:
+        if fleet["family"] == "q3":
+            prepared = {cell["sealed_dataset"]["source_id"]: cell
+                        for cell in fleet["cells"]
+                        if cell.get("dataset_kind") == "sealed"}
+            cost = sum(cell_seconds(cell) for cell in fleet["cells"])
+            cost += sum(sealed_prepare_seconds(cell) for cell in prepared.values())
+            planned.append({"fleet": fleet["selection"], "family": "q3",
+                            "launchable": False, "hosts": fleet["hosts"],
+                            "owners": fleet["owners"],
+                            "reason": ("sealed large datasets: the live NVMe route "
+                                       "cannot own a sealed dataset and no fleet "
+                                       "harness prepares one per fleet"),
+                            "case_count": len(fleet["cells"]),
+                            "cases": [cell["case_id"] for cell in fleet["cells"]],
+                            "modeled_hours": cost / 3600,
+                            "modeled_cents": _price_cents(cost, fleet["hosts"],
+                                                          budget["campaign"]),
+                            "host_hours": fleet["hosts"] * cost / 3600})
+            continue
+        windows = fleet_plan(fleet)
+        for window in windows:
+            cents = quote(window)["ceiling_cents"]
+            try:
+                decision = admit_window(window, spent_cents=spent, value=value)
+            except ValueError as exc:
+                # The dry run still prices every window: a refused window is
+                # the evidence for the cut, never a reason to hide the rest.
+                decision = {"error": str(exc), "ceiling_cents": cents,
+                            "spent_cents": spent,
+                            "estimated_cents": estimated_cents(
+                                window, fair_budget_document(value)["campaign"])}
+            window["launchable"] = "error" not in decision
+            window["budget"] = decision
+            spent += decision["estimated_cents"]
+            planned.append(window)
+    launchable = [row for row in planned if row["launchable"]]
+    total_host_hours = sum(row["host_hours"] for row in launchable)
+    total_cents = sum(row["budget"]["ceiling_cents"] for row in planned
+                      if row["family"] != "q3")
+    admitted_cents = sum(row["budget"]["ceiling_cents"] for row in launchable)
+    estimated = sum(row["budget"]["estimated_cents"] for row in planned
+                    if row["family"] != "q3")
+    # Price each question with its own fleet host count.
+    per_question = {}
+    for job in jobs:
+        family, owners = fleet_role(job)
+        hosts = 1 if owners == 0 else owners + 1
+        entry = per_question.setdefault(job["fair_question"],
+                                        {"cells": 0, "host_hours": 0.0,
+                                         "estimated_cents": 0})
+        entry["cells"] += 1
+        entry["host_hours"] += hosts * cell_seconds(job) / 3600
+        entry["estimated_cents"] += _price_cents(
+            cell_seconds(job), hosts, budget["campaign"])
+    return {
+        "profile": profile_name,
+        "cells": len(jobs),
+        "questions": sorted({job["fair_question"] for job in jobs}),
+        "pack_cells": sorted(job["case_id"] for job in jobs
+                             if job.get("fair_role") == "pack_arm"),
+        "windows": planned,
+        "launchable_windows": len(launchable),
+        "launchable_cells": sum(row["case_count"] for row in launchable),
+        "total_host_hours": total_host_hours,
+        "total_ceiling_cents": total_cents,
+        "total_ceiling_usd": total_cents / 100,
+        "admitted_ceiling_cents": admitted_cents,
+        "admitted_ceiling_usd": admitted_cents / 100,
+        "estimated_cents": estimated,
+        "estimated_usd": estimated / 100,
+        "budget": {"cap_usd": budget["campaign"]["cap_usd"],
+                   "stop_usd": budget["campaign"]["watch_stop_usd"],
+                   "fits": (admitted_cents == total_cents
+                            and estimated <= int(round(
+                                budget["campaign"]["watch_stop_usd"] * 100)))},
+        "relocation": RELOCATION,
+        # The one-host native windows pin the focused image receipt that the
+        # first distributed window of this plan mints for the same package.
+        "image_receipt": {
+            "minted_by": next((row["fleet"] for row in launchable
+                               if not row["native"]), None),
+            "pinned_by": [row["fleet"] for row in launchable if row["native"]],
+        },
+        "pack_delta": _pack_delta(profile_name, value, total_host_hours,
+                                  estimated) if include_pack else None,
+        "per_question": per_question,
+        "first_refused_window": next(
+            ({"index": index, "fleet": row["fleet"],
+              "spent_cents": row["budget"].get("spent_cents")}
+             for index, row in enumerate(planned, start=1)
+             if not row.get("launchable")), None),
+    }
+
+
+def _pack_delta(profile_name, value, host_hours, estimated):
+    """Exact cells, host-hours and USD the frame-packing arm adds."""
+    without = plan(profile_name, value=value, include_pack=False)
+    return {
+        "cells": len([job for job in matrix(profile_name)
+                      if job.get("fair_role") == "pack_arm"]),
+        "host_hours": host_hours - without["total_host_hours"],
+        "estimated_cents": estimated - without["estimated_cents"],
+    }
+
+
+def format_plan(document):
+    """Text report: every fleet, window and cell in execution order."""
+    lines = [f"fair campaign plan: profile {document['profile']}, "
+             f"{document['cells']} cells, {document['launchable_windows']} windows",
+             ""]
+    for row in document["windows"]:
+        if not row["launchable"]:
+            usd = row.get("modeled_cents")
+            lines.append(f"NOT LAUNCHABLE {row['fleet']}: "
+                         f"{row.get('reason') or row['budget'].get('error')}; "
+                         f"{row['case_count']} cells, {row['host_hours']:.1f} host-hours"
+                         + (f", USD {usd / 100:.2f} modeled" if usd is not None else ""))
+            for case in row.get("cases", []):
+                lines.append("  " + case)
+            continue
+        lines.append(
+            f"{row['fleet']}: {row['hosts']} x {row['machine']} "
+            f"({row['owners']} owners, {row['local_ssds']} SSD/host), "
+            f"reserve {row['reservation_hours']} h, modeled "
+            f"{row['modeled_hours']:.2f} h, estimate "
+            f"${row['budget']['estimated_cents'] / 100:.2f}, ceiling "
+            f"${row['budget']['ceiling_cents'] / 100:.2f}, {row['case_count']} cells")
+        for case in row["cases"]:
+            lines.append("  " + case)
+    fleets = {}
+    for row in document["windows"]:
+        if not row.get("launchable"):
+            continue
+        entry = fleets.setdefault(row["fleet"], {"windows": 0, "hosts": row["hosts"],
+                                                 "host_hours": 0.0, "cents": 0, "cells": 0})
+        entry["windows"] += 1
+        entry["host_hours"] += row["host_hours"]
+        entry["cents"] += row["budget"]["estimated_cents"]
+        entry["cells"] += row["case_count"]
+    lines += ["", "per question (cell time only, no window overhead):"]
+    for name, entry in document.get("per_question", {}).items():
+        lines.append(f"  {name}: {entry['cells']} cells, "
+                     f"{entry['host_hours']:.1f} host-hours, "
+                     f"USD {entry['estimated_cents'] / 100:.2f}")
+    lines += ["", "per fleet:"]
+    for name, entry in fleets.items():
+        lines.append(f"  {name}: {entry['windows']} windows, {entry['hosts']} hosts, "
+                     f"{entry['host_hours']:.1f} reserved host-hours, "
+                     f"USD {entry['cents'] / 100:.2f} estimated, {entry['cells']} cells")
+    lines += ["", f"total {document['total_host_hours']:.1f} reserved host-hours, "
+                  f"USD {document['estimated_usd']:.2f} estimated, "
+                  f"USD {document['total_ceiling_usd']:.2f} worst-case ceiling, "
+                  f"fits USD 290 stop: {document['budget']['fits']}"]
+    delta = document.get("pack_delta")
+    if delta is not None:
+        lines.append(f"frame packing arm: {delta['cells']} cells, "
+                     f"{delta['host_hours']:.1f} host-hours, "
+                     f"USD {delta['estimated_cents'] / 100:.2f} estimated")
+    return "\n".join(lines)
+
+
+def emit_launch(directory, profile_name, template, *, spent_cents=0):
+    """Write one GO document and its window spec and budget per launch window.
+
+    `template` is the sealed-launch identity the build step produces: repo,
+    config, package_dir, revision, wheels, base_image, base_image_id,
+    rdma_device, qualified_package, source_tree_sha256, output_root. The GO
+    stays in DRAFT: only the owner changes it to AUTHORIZED.
+    """
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, exist_ok=False)
+    required = ("repo", "config", "package_dir", "revision", "wheels",
+                "base_image", "base_image_id", "rdma_device",
+                "qualified_package", "source_tree_sha256", "output_root")
+    missing = [key for key in required if key not in template]
+    if missing:
+        raise ValueError("launch template lacks: " + ", ".join(missing))
+    document = plan(profile_name)
+    (directory / "plan.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
+    go_paths = []
+    for index, window in enumerate(document["windows"], start=1):
+        if not window["launchable"]:
+            continue
+        stem = f"{index:02d}-{window['fleet']}"
+        spec_path = directory / (stem + "-spec.json")
+        spec_path.write_text(json.dumps(window["spec"], indent=2, sort_keys=True) + "\n")
+        budget = fair_budget_document()["campaign"]
+        budget = {**budget, "spent_usd": spent_cents / 100}
+        budget_path = directory / (stem + "-budget.json")
+        budget_path.write_text(json.dumps({"campaign": budget}, indent=2, sort_keys=True) + "\n")
+        costs = quote(window)
+        config = copy.deepcopy(template["config"])
+        if window["native"]:
+            # The one-host window boots the same image and pins the full receipt
+            # minted by the first distributed window; the operator fills the
+            # reference before this run.
+            config["image"] = template["base_image"]
+            config["qualification_profile"] = "full"
+            config.setdefault("image_qualification", None)
+        go = {
+            "execution_status": "DRAFT",
+            "repo": template["repo"],
+            "watch_stop_usd": budget["watch_stop_usd"],
+            "source_tree_sha256": template["source_tree_sha256"],
+            "qualified_package": template["qualified_package"],
+            "budget_document": str(budget_path),
+            "arguments": {
+                "config": config,
+                "output": str(Path(template["output_root"]) / stem),
+                # One exact package root per window: hardlink the sealed tree
+                # and replace spec.json with this window's spec.
+                "package_dir": str(directory / "package-roots" / stem),
+                "revision": template["revision"],
+                "wheels": template["wheels"],
+                "base_image": template["base_image"],
+                "base_image_id": template["base_image_id"],
+                "rdma_device": template["rdma_device"],
+                "surcharge_cents": costs["ceiling_cents"] - costs["compute_cents"],
+                "spec": window["spec"],
+                "skip_case_ids": window["skip_case_ids"],
+            },
+        }
+        go_path = directory / (stem + "-go.json")
+        go_path.write_text(json.dumps(go, indent=2, sort_keys=True) + "\n")
+        go_paths.append(str(go_path))
+        spent_cents += window["budget"]["estimated_cents"]
+    (directory / "launch-order.json").write_text(json.dumps(
+        {"profile": profile_name, "go": go_paths}, indent=2, sort_keys=True) + "\n")
+    return go_paths
+
+
+def twin_parity(profile_name):
+    """Matched workload fields of every twin and its source (empty = matched).
+
+    Reuses `fair_rehearsal.config_parity`, the rehearsal's field-by-field check;
+    the projection carries only the workload and dataset fields a config would
+    compare, because the cloud backend options are prepared by the fleet.
+    """
+    import fair_rehearsal
+    by_id = {job["case_id"]: job for job in matrix(profile_name)}
+    differences = {}
+    for job in by_id.values():
+        if job.get("fair_role") != "native_twin":
+            continue
+        source = by_id[job["fair_twin_source"]]
+        delta = fair_rehearsal.config_parity(_workload_view(source),
+                                             _workload_view(job))
+        if delta:
+            differences[job["case_id"]] = delta
+    return differences
+
+
+def _workload_view(job):
+    """The workload projection two arms must share (backend and id excluded)."""
+    return {
+        "backend": job["backend"], "case_id": job["case_id"],
+        "dataset": {"keys": job["keys"], "value_size": job["value_size"]},
+        "workload": {"distribution": job["distribution"], "mix": job["mix"],
+                     "batch_size": job.get("batch_size", 32),
+                     "put_key_policy": job.get("put_key_policy")},
+        "execution": {"mode": ("open_loop" if job.get("offered_ops_per_second")
+                               else "closed_loop"),
+                      "concurrency": job["concurrency"],
+                      "client_shards": job.get("client_shards", 1),
+                      "offered_ops_per_second": job.get("offered_ops_per_second")},
+        "phases": {"warmup_operations": job.get("warmup_operations"),
+                   "measurement_operations": job.get("measurement_operations"),
+                   "measurement_seconds": job.get("measurement_seconds"),
+                   "warmup_seconds": job.get("warmup_seconds")},
+        "repeat": job["repeat"],
+        "frame_packing": job.get("frame_packing", "off"),
+    }
+
+
+def pack_parity(profile_name):
+    """Pack vs Off differences; only the frame-packing switch may differ."""
+    import fair_rehearsal
+    by_id = {job["case_id"]: job for job in matrix(profile_name)}
+    differences = {}
+    for job in by_id.values():
+        if job.get("fair_role") != "pack_arm":
+            continue
+        control = by_id[job["fair_control_case"]]
+        delta = fair_rehearsal.config_parity(_workload_view(control),
+                                             _workload_view(job))
+        unexpected = {key: value for key, value in delta.items()
+                      if key != "frame_packing"}
+        if unexpected or "frame_packing" not in delta:
+            differences[job["case_id"]] = delta or {"frame_packing": "missing"}
+    return differences
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=sorted(PROFILES), default="desktop")
     parser.add_argument("--json", type=Path, help="write the admitted matrix here")
     parser.add_argument("--emit-configs", type=Path, metavar="FRESH_DIR",
                         help="write one config.json per desktop cell")
+    parser.add_argument("--plan", action="store_true",
+                        help="print the cloud fleet plan instead of the matrix summary")
+    parser.add_argument("--emit-launch", type=Path, metavar="FRESH_DIR",
+                        help="write one DRAFT GO, spec and budget per launch window")
+    parser.add_argument("--launch-template", type=Path,
+                        help="sealed-launch identity JSON for --emit-launch")
     args = parser.parse_args(argv)
+    if args.emit_launch is not None:
+        if args.profile == "desktop" or args.launch_template is None:
+            parser.error("--emit-launch needs a cloud profile and --launch-template")
+        template = json.loads(args.launch_template.read_text())
+        paths = emit_launch(args.emit_launch, args.profile, template)
+        print(json.dumps({"go": paths}, sort_keys=True))
+        return 0
+    if args.plan:
+        if args.profile == "desktop":
+            parser.error("--plan admits the cloud profiles only")
+        document = plan(args.profile)
+        print(format_plan(document))
+        # The parity checks are part of the plan: a twin or arm that differs in
+        # a workload field would make the fleet comparison meaningless.
+        differences = twin_parity(args.profile)
+        if differences:
+            raise ValueError("native twin parity differs: " +
+                             ", ".join(sorted(differences)))
+        pack = pack_parity(args.profile)
+        if pack:
+            raise ValueError("frame-packing parity differs: " +
+                             ", ".join(sorted(pack)))
+        print(json.dumps({"plan": document}, sort_keys=True))
+        return 0
     summary = validate_matrix(args.profile)
     jobs = matrix(args.profile)
     if args.json is not None:
