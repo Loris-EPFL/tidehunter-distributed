@@ -148,6 +148,46 @@ def host_setup_cap(host_setup, twin, index):
     return stated
 
 
+def admit_case_fleet(config, job):
+    """Admit a case's physical fleet size and logical owner layout.
+
+    A one-node fleet (the coordinator colocated with one owner) is compact: the
+    focused arm keeps its reviewed single-owner selection, and a fair window
+    keeps its reviewed fair fleet. Both get the same logical-owner checks the
+    multi-host path applies below.
+    """
+    host_count = len(config["fleet"]["nodes"])
+    owner_count = job.get("owner_count", host_count)
+    if host_count == 1:
+        selection = config["spec"].get("selection")
+        mode = config["spec"].get("mode")
+        if (mode == "focused"
+                and (cloud_campaign.selection_owner_hosts(selection) == 1
+                     or selection in ("nvmeof_m3_t1", "nvmeof_m3_t2_2", "nvmeof_m3_t2_5"))):
+            expected = next((candidate for candidate in cloud_campaign.make_focused_matrix(selection)
+                             if candidate["case_id"] == job.get("case_id")), None)
+            if (expected is None or not cloud_campaign._focused_exact(job, expected)
+                    or cloud_campaign.job_owner_hosts(job) > host_count):
+                raise ValueError("case is not in the reviewed compact selection")
+        elif (mode == "standard-with-live-nvmeof"
+              and isinstance(selection, str) and selection.startswith("fair_")
+              and config["spec"].get("owner_hosts") == 1):
+            import fair_campaign
+            if job.get("selection") != selection:
+                raise ValueError("case selection differs from the admitted fair fleet")
+            fair_campaign.admit_reviewed_case(job)
+            if cloud_campaign.job_owner_hosts(job) > host_count:
+                raise ValueError("case exceeds the one-owner fair fleet")
+        else:
+            raise ValueError("compact fleet requires a compact focused selection")
+    if type(owner_count) is not int or owner_count not in cloud_layout.LOGICAL_OWNER_COUNTS:
+        raise ValueError("unsupported logical owner_count")
+    if ("owner_count" in job or owner_count == 1 and job.get("backend") in cloud_campaign.NVME_BACKENDS):
+        cloud_campaign.active_owner_count(job)
+    if job.get("backend") in cloud_campaign.NVME_BACKENDS and job.get("nvmeof_route") != "live":
+        raise ValueError("Tidehunter NVMe-oF cases require the leased live route")
+
+
 def logical_owner_hosts(config, job):
     """Map logical WAL owners to physical fleet nodes without sharing state."""
     count = job.get("owner_count", len(config["fleet"]["nodes"]))
@@ -6179,23 +6219,7 @@ class Controller:
                 raise ValueError("native twin case must be a zero-owner native case")
             owner_count = 0
         else:
-            if host_count == 1:
-                selection = self.config["spec"].get("selection")
-                if (self.config["spec"].get("mode") != "focused"
-                        or (cloud_campaign.selection_owner_hosts(selection) != 1
-                            and selection not in ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5'))):
-                    raise ValueError("compact fleet requires a compact focused selection")
-                expected = next((candidate for candidate in cloud_campaign.make_focused_matrix(selection)
-                                 if candidate["case_id"] == job.get("case_id")), None)
-                if (expected is None or not cloud_campaign._focused_exact(job, expected)
-                        or cloud_campaign.job_owner_hosts(job) > host_count):
-                    raise ValueError("case is not in the reviewed compact selection")
-            if type(owner_count) is not int or owner_count not in cloud_layout.LOGICAL_OWNER_COUNTS:
-                raise ValueError("unsupported logical owner_count")
-            if ("owner_count" in job or owner_count == 1 and job.get("backend") in cloud_campaign.NVME_BACKENDS):
-                cloud_campaign.active_owner_count(job)
-        if job.get("backend") in cloud_campaign.NVME_BACKENDS and job.get("nvmeof_route") != "live":
-            raise ValueError("Tidehunter NVMe-oF cases require the leased live route")
+            admit_case_fleet(self.config, job)
         if job.get("case_kind") == "fio_floor":
             return self.run_fio_case(job)
         if job.get("case_kind") in cloud_campaign.FLOOR_CASE_KINDS:
