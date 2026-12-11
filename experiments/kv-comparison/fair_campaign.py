@@ -382,6 +382,9 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
         # written work stays matched across widths.
         job["warmup_operations"] = max(1, closed_loop_warmup(profile) // members)
         job["measurement_operations"] = max(1, closed_loop_calls(profile) // members)
+    # Observer cohort: the question groups live cells; the exporter requires the
+    # sealed population's own cohort for a sealed route. Twins inherit it.
+    job["cohort"] = "sealed_read" if job.get("nvmeof_route") == "sealed_read" else question
     # A count-bound cell states no wall-clock window: the campaign builder
     # refuses an explicit zero, and a stray zero would also defeat the
     # time-bound warm-up admission.
@@ -672,6 +675,7 @@ def q6_jobs(profile):
             # The controller sizes the owner lifetime from this bound on a
             # replay cell (cloud `_clone_write_engine_replay` states it).
             job["measurement_sizing"] = {"case_deadline_seconds": 600}
+            job["cohort"] = "q6"
             job["fair_question"] = "q6"
             job["fair_label"] = label
             job["fair_role"] = "source"
@@ -738,6 +742,7 @@ def five_owner_jobs(profile):
     job["minimum_measurement_seconds"] = profile["replay_seconds"]
     job["replay_node_db_id"] = 0
     job["measurement_sizing"] = {"case_deadline_seconds": 600}
+    job["cohort"] = "q6"
     job["fair_question"] = "q6"
     job["fair_label"] = "subset-replay-k4-o5"
     job["fair_role"] = "source"
