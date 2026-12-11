@@ -28,20 +28,28 @@ native twins (193 synthetic twins plus 5 replay twins), one repetition.
 
 | arm | cells | notes |
 |---|---|---|
-| Q1 service cost | 320 | 4 sizes x 5 mixes x c1/c4/c8/c16 x owners 1 and 2, each with a native twin |
-| Q2 capacity | 24 | read-1k and put-new-64 ladders, 10 s window, 2 s warm-up, owners 1 and 2 |
-| Q5 write shape | 34 | put_batch 32 and 256, c1/c4/c8/c16, owners 1 and 2 |
-| Q6 replay | 10 | Sui mainnet, depth 1 and 4, owners 1 and 2 |
-| pack arm | 22 | put-new 64 B and 1 KiB Q1 at c1/c4/c8/c16 and the Q2 put-new ladder, `frame_packing: pack`, owners 1 and 2, distributed only |
-| five-owner subset | 12 | put-new 1 KiB c1/c16, read-uniform 1 KiB c1/c16, one put_batch 32 cell, one replay depth 4, all at 5 owners, with native twins |
+| Q1 service cost | 344 | 180 distributed (88 o1, 88 o2, 4 o5) + 164 native twins |
+| Q2 capacity | 30 | 18 distributed (9 o1, 9 o2) + 12 native twins |
+| Q5 write shape | 34 | 17 distributed (8 o1, 8 o2, 1 o5) + 17 native twins |
+| Q6 replay | 10 | 5 distributed (2 o1, 2 o2, 1 o5) + 5 native twins |
+| pack arm | 22 | inside Q1 and Q2, distributed only, `frame_packing: pack` |
+| five-owner subset | 12 | inside Q1, Q2, Q5 and Q6, distributed with native twins |
 
-Every dataset is capped at 8192 keys by the rehearsal runner (`--max-keys
-8192`), so the synthetic cells hold 0.5 MiB (64 B) to 64 MiB (8 KiB). The run
-exercises the full code path, not dataset-size effects.
+The four questions sum to 418 cells; the pack and subset arms are subsets of
+them and are counted once.
 
-Q3 and Q4 are not in the desktop profiles by design: their cells need 0.5x, 2x
-and 4x one cloud host's RAM, which a single 128 GiB host cannot hold. The matrix
-validator refuses them (`omit_questions`); the cloud profile runs them.
+The matrix gives every synthetic cell 262144 keys (4 GiB / value size, capped
+by `DESKTOP_IN_MEMORY_KEYS_MAX`); `prepare --max-keys 8192` caps every prepared
+cell to 8192 keys (`rehearse_kv.prepare_cell`, lines 435-438 of the desktop
+copy), so the synthetic cells hold 0.5 MiB (64 B) to 64 MiB (8 KiB) and the Q6
+replay cells hold 4096 keys (4 MiB). All working sets are cache-resident: the
+run exercises the full code path, not disk-bound behaviour.
+
+Q3 and Q4 are not part of the desktop profiles. `fair_campaign._validate_profile`
+expects them only for the `cloud` and `cloud-fit` profiles (lines 940-941), and
+the desktop matrix returns q1, q2, q5 and q6 only (418 cells). Their datasets
+are 0.5x, 2x and 4x one cloud host's RAM (`LARGE_DATASET_FRACTIONS`, line 53),
+which a single host cannot hold.
 
 ## Commands
 
@@ -100,10 +108,10 @@ unknown mutations: 0; outstanding at finalization: 0.
 ## Artifacts
 
 Every one of the 418 cells reports `completed: true` and `missing: []`. Each
-case holds `summary.json`, `samples.csv`, `manifest.json`, `thread-cpu.json`,
-`measurement-read-evidence.json`; non-replay cells add `rate-trace.csv` and
-`device-counters.json`. Replay cells have no device counters or rate trace by
-design and the check accepts their absence.
+case holds `summary.json`, `samples.csv`, `manifest.json`, `thread-cpu.json` and
+`measurement-read-evidence.json`. Closed-loop time-window cells also hold
+`rate-trace.csv`, and write cells must hold `device-counters.json`. Replay cells
+write neither, and the check accepts their absence.
 
 Steady-state verdict: 378 closed-loop cells carry the count-bound trace verdict
 (`absent: count-bound window`; the desktop closed loop is call-count bound, so
@@ -121,21 +129,25 @@ evidence only.
 
 Write evidence (`put-new`, payload = measurement operations x value size):
 
-| size | native logical WAL / payload | distributed o1 c1 / c16 | o2 c1 / c16 | frame block padding c1 / c16 |
-|---|---|---|---|---|
-| 64 B | 1.69 | 64.0 / 10.06 | 64.0 / 48.37 | 0.94 / 0.66 |
-| 512 B | 1.086 | 8.0 / 2.10 | 8.0 / 6.19 | 0.83 / 0.38 |
-| 1 KiB | 1.043 | 4.0 / 1.51 | 4.0 / 3.05 | 0.71 / 0.24 |
-| 8 KiB | 1.0054 | 1.5 / 1.09 | 1.5 / 1.41 | 0.32 / 0.07 |
+| size | native logical WAL / payload | distributed encoded / payload c1 / c16 | leased footprint c1 / c16 (o1) | frame padding c1 / c16 | pack leased c1 / c16 |
+|---|---|---|---|---|---|
+| 64 B | 1.69 | 3.75 / 3.43-3.66 | 64.0 / 10.06 | 0.94 / 0.66 | 3.75 / 3.42-3.66 |
+| 512 B | 1.086 | 1.34 / 1.30-1.33 | 8.0 / 2.10 | 0.83 / 0.38 | - |
+| 1 KiB | 1.043 | 1.17 / 1.15-1.17 | 4.0 / 1.51 | 0.71 / 0.24 | 1.17 / 1.15-1.17 |
+| 8 KiB | 1.0054 | 1.02 / 1.02 | 1.5 / 1.09 | 0.32 / 0.07 | - |
 
-The native figure is the logical WAL delta (written bytes, sampled at both
-gates), not the preallocated WAL file size (384 MiB at any payload, recorded
-separately as `value_wal_file_bytes`). The distributed figure is leased frame
-bytes over payload. The unpacked leased path writes one block per record, so a
-64 B record costs one 4 KiB block; the pack arm (`frame_packing: pack`) carries
-exact-length records with no block padding: 3.75x at 64 B (c1), 3.42-3.66x at
-c4-c16, and 1.17x at 1 KiB. In-memory owner peaks stayed at 44-94 MB of the
-900 MiB owner limit.
+The native figure is the logical WAL delta over payload (written bytes, sampled
+at both gates), not the preallocated WAL file size (384 MiB at any payload,
+recorded separately as `value_wal_file_bytes`). The distributed encoded figure
+is `frame_encoded_bytes` over payload: the written bytes, frame header plus
+payload (`write_amplification`). The leased footprint is the reservation on the
+owner device (`leased_amplification`); with
+packing off it carries block padding (one block per 64 B record at c1), and the
+pack arm removes that padding: 3.75x at 64 B and 1.17x at 1 KiB, so the pack
+benefit is in the leased footprint, not the encoded bytes. At two owners the
+leased footprint is 64.0 / 48.37 (64 B), 8.0 / 6.19 (512 B), 4.0 / 3.05 (1 KiB)
+and 1.5 / 1.41 (8 KiB) at c1 and c16. In-memory owner anon peaks stayed at
+78-94 MB; the cgroup file cache is reported below.
 
 ## Twin parity
 
@@ -147,12 +159,16 @@ cell of the same shape.
 
 ## Memory
 
-- Native: 195 sampled cells, worst peak 4.02 GB against a 17.18 GB configured
-  limit (the Q6 depth-4 replay); 0 cells over a limit.
-- Distributed: 0 cells over a limit. Coordinator limit 8 GiB, peak 4.67 GB,
-  2,232 `memory.high` events, 0 OOM kills. Owners limit 900 MiB, peaks 44-94 MB,
-  0 OOM kills. The owner `memory.high` counters (70,369 on o0, 21,296 on o1)
-  are far below the limit and did not cause a kill.
+- Native: 195 sampled cells, worst anon peak 4.02 GB against a 17.18 GB
+  configured limit (the Q6 depth-4 replay); 0 cells over a limit.
+- Distributed, 0 cells over a limit and 0 OOM kills. The counters are
+  `memory.max` hits (the dump's `events.max`), not soft-limit throttling
+  (`events.high` is 0). Coordinator limit 8 GiB: anon peak 4.67 GB, file cache
+  peak 7.15 GB, current peak 8.59 GB equal to the limit, 2,232 `memory.max`
+  hits. Owners limit 900 MiB: anon 78-94 MB, file cache 921 MB, current peak
+  944 MB at the limit, 70,369 (o0) and 21,296 (o1) `memory.max` hits. The
+  pressure is page cache, not the engine's anonymous memory, and no OOM kill
+  happened.
 - The loop ext4 image grew to 78 GB during the run; `fstrim` on the mounted
   loop released the freed blocks and root free space returned to 131 GiB.
 
@@ -167,10 +183,12 @@ changed and no module was loaded.
 1. `rehearse_kv.prepare_cell` forced `owner_count=5`, so 1- and 2-owner cells
    could not run on the local route. It now honours the cell's owner count (1,
    2 or 5) only under `TH_LOCAL_UNREVIEWED_CELLS=1`; the reviewed cloud
-   admission is unchanged. Test: `test_rehearsal_cell_honours_owner_count`.
-2. The validator required `device-counters.json` and `rate-trace.csv` from
-   replay cells, which never write them. Replays are now admitted without
-   them.
+   admission is unchanged. The regression tests, added by an earlier harness
+   commit, are `test_the_local_rehearsal_honors_one_two_or_five_owners` and
+   `test_a_non_default_owner_count_needs_the_local_guard` in
+   `test_rehearse_kv_owner_count.py`.
+2. The artifact check required `device-counters.json` from replay cells.
+   Replays write no device counters, so the check now exempts them.
 3. The local native runner had no `native-wal-evidence.json`: the cloud
    controller writes it from the paused client at both gates, and a native cell
    run by the rehearsal's own runner bypassed the controller. The runner now
@@ -201,9 +219,10 @@ changed and no module was loaded.
 
 The f2 store (4.2 GB on the loop) was deleted after its evidence was extracted.
 The extracted distributed and native evidence moved to the loop ext4 and the
-evidence paths are symlinks, so root keeps its free space. No container of this
-run remains (`docker ps -a` shows none of `reh-f2-*`); the dummy link and the
-scopes were removed by the driver. Desktop root free space: 134 GiB (floor
-120 GiB). The wrapper CPU set, the 200 MB/s write cap and the build-class
-`sleep 10 && run-slot` scheduling were used for every run; no measurement
-overlapped another.
+evidence paths are symlinks, so root keeps its free space. Verified after the
+run: 0 `reh-f2` containers (`docker ps -a`), and `ip link show reh-f2` reports no
+such device, so the dummy link is gone. Desktop root free space: 131 GiB
+(measured 2026-12-11 22:30, floor 120 GiB). Every measurement ran to completion
+before the next started (chunk f2 19:22-21:01, native 21:07-21:23, write rerun
+21:43-21:49, subset rerun 21:55-21:56); the validation passes are build-class
+jobs and ran between them, under the wrapper CPU set and the 200 MB/s write cap.
