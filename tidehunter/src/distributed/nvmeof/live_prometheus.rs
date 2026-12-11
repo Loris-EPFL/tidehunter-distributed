@@ -889,6 +889,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Read operations that still returned EIO after every retry",
         ),
         (
+            "write_eio_retries_total",
+            c.write_eio_retries,
+            false,
+            "Write CQEs that returned EIO and were rewritten",
+        ),
+        (
+            "write_eio_exhausted_total",
+            c.write_eio_exhausted,
+            false,
+            "Write operations that still failed after every rewrite",
+        ),
+        (
             "leased_frame_batches_total",
             c.leased_frame_batches,
             false,

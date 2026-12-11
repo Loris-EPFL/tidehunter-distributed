@@ -2244,12 +2244,14 @@ fn synchronous_leased_ack_follows_its_fua_completion_and_never_a_failed_one() {
         let timeline = WriteTimeline::default();
         client.leased_test_hold_completions(&[1]);
         if failed {
+            // A device verdict other than `EIO`: `EIO` alone starts a page
+            // rewrite, and this test is about the failed-FUA release gate.
             client
                 .live_writer
                 .as_mut()
                 .unwrap()
                 .io
-                .override_completion_result(1, -libc::EIO);
+                .override_completion_result(1, -libc::EINVAL);
         }
         assert!(matches!(
             client

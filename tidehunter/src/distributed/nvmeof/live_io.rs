@@ -166,6 +166,14 @@ pub struct LiveIoStats {
     /// Read operations that still returned `EIO` after every retry.
     #[serde(default)]
     pub read_eio_exhausted: u64,
+    /// Write CQEs that returned `EIO` and were resubmitted (see
+    /// `RETRY_PAGE`).
+    #[serde(default)]
+    pub write_eio_retries: u64,
+    /// Write operations that still returned `EIO`, or failed a page rewrite,
+    /// after every retry.
+    #[serde(default)]
+    pub write_eio_exhausted: u64,
 }
 
 /// Read-path counters since a recorded baseline.
@@ -277,43 +285,66 @@ struct Operation {
     owned: bool,
     queued: Instant,
     submitted: Option<Instant>,
-    /// Present for reads only: what a resubmission after `EIO` needs.
-    read_retry: Option<ReadRetry>,
+    /// Present for a read or a data write: what a resubmission after `EIO`
+    /// needs. A flush has no retry.
+    retry: Option<Retry>,
 }
 
-/// Page size of a page-by-page re-read after a read `EIO`.
+/// Page size of a page-by-page retry after an `EIO`, for a read or a write.
 ///
-/// Linux nvmet file namespaces with `buffered_io` first try a read with
+/// Linux nvmet file namespaces with `buffered_io` first try the command with
 /// `IOCB_NOWAIT` (`nvmet_file_execute_rw` in
 /// `drivers/nvme/target/io-cmd-file.c`). When the leading pages of the range
-/// are cached and a later page is not, the buffered read returns a short
-/// positive count instead of `-EAGAIN`; nvmet completes the command with
-/// Internal Error and DNR, so the host does not retry and the read CQE carries
-/// `EIO`. Resubmitting the same range fails the same way while the range stays
-/// partly cached (observed: five failures over 50 ms). A one-page read cannot
-/// be partial: its page is cached (the copy succeeds) or not (`-EAGAIN`, and
+/// are cached or dirtyable and a later page is not, the buffered call returns a
+/// short positive count instead of `-EAGAIN`; nvmet passes that count to
+/// `errno_to_nvme_status`, which falls through to Internal Error and DNR, so
+/// the host does not retry and the CQE carries `EIO`. Resubmitting the same
+/// range fails the same way while the range stays partly ready (observed on
+/// reads: five failures over 50 ms). A one-page command cannot be partial: its
+/// page is ready (the copy succeeds) or not (`-EAGAIN` before the copy, and
 /// nvmet completes it on its blocking workqueue). So after an `EIO` the
-/// operation re-reads its range one page per command, in order, into the same
-/// buffer. A read changes no state, so repeating it is always safe; an `EIO`
-/// on a one-page read is a real device error and is terminal.
-const READ_RETRY_PAGE: usize = 4096;
+/// operation repeats its range one page per command, in order, at the same file
+/// offsets from the same buffer. A read changes no state, so repeating it is
+/// always safe; a write repeats bytes that the first command wrote identically
+/// or did not write at all. An `EIO` on a one-page command, any other error, a
+/// cancel or the deadline ends the retry and is terminal.
+///
+/// A rewrite duplicates no write. No new frame, offset or buffer is allocated:
+/// the command reuses its own. The original command's CQE has arrived before
+/// the next page command is submitted, so at most one command of the range is
+/// outstanding. The frame's leased range has no other writer: block frames are
+/// reserved contiguously and disjoint, and a packed layout allows one page
+/// write in flight, whose next flush waits for this operation's terminal
+/// completion. The operation completes once, after its last page, and only then
+/// is its frame published. A crash mid-rewrite leaves the frame unacknowledged;
+/// replay stops at the torn tail, exactly as for any other unacknowledged frame.
+///
+/// An abandoned queue never starts a write command: after `begin_shutdown`,
+/// the reaper drains the detached queue while a resume rewrites the retained
+/// bytes on a new queue, so a late write page could overwrite bytes the new
+/// queue already wrote. A write CQE observed after shutdown is therefore
+/// terminal and reports the existing unknown-write verdict.
+const RETRY_PAGE: usize = 4096;
 
 #[derive(Clone, Copy)]
-struct ReadRetry {
+struct Retry {
     target: FileTarget,
     offset: u64,
     len: u32,
-    /// Bytes of the range already re-read; `None` until the first `EIO`.
+    /// The original write's `RWF_DSYNC`: a rewrite must keep the tier. A read
+    /// never uses it.
+    data_sync: bool,
+    /// Bytes of the range already retried; `None` until the first `EIO`.
     paged: Option<u32>,
 }
 
-impl ReadRetry {
-    /// The next one-page command of the re-read: buffer offset and length.
+impl Retry {
+    /// The next one-page command of the retry: buffer offset and length.
     /// A page boundary of the file ends each command, so a command never
     /// spans two pages.
     fn next_page(&self, done: u32) -> (usize, u32) {
         let at = self.offset + u64::from(done);
-        let to_boundary = READ_RETRY_PAGE - (at % READ_RETRY_PAGE as u64) as usize;
+        let to_boundary = RETRY_PAGE - (at % RETRY_PAGE as u64) as usize;
         let left = (self.len - done) as usize;
         (done as usize, to_boundary.min(left) as u32)
     }
@@ -403,6 +434,15 @@ pub struct LiveIo {
     /// a resume test proves where a rewrite landed.
     #[cfg(test)]
     submitted_writes: Vec<(u64, usize)>,
+    /// `(offset, bytes)` of every page command a write retry submitted, in
+    /// order. Test only: an `EIO` retry proves it rewrote the requested bytes
+    /// at the requested offsets.
+    #[cfg(test)]
+    retried_writes: Vec<(u64, Vec<u8>)>,
+    /// `(request, errno)` pairs whose every write CQE reports `errno`. Test
+    /// only: a request the device keeps failing fails its page rewrites too.
+    #[cfg(test)]
+    failed_write_requests: Vec<(u64, i32)>,
     /// Per submitted write, whether it carried FUA. Test only: the resume must
     /// resend a frame with the sync mode its original submission recorded.
     #[cfg(test)]
@@ -416,10 +456,10 @@ pub struct LiveIo {
     completion_results: Vec<(u64, i32)>,
     #[cfg(test)]
     held_completions: Vec<LiveCompletion>,
-    /// Expire the next accepted read at submission time, after its SQEs are
-    /// queued, so its success CQE is observed past the deadline.
+    /// Expire the next accepted request at submission time, after its SQEs are
+    /// queued, so its CQE is observed past the deadline.
     #[cfg(test)]
-    expire_read_after_submit: bool,
+    expire_after_submit: bool,
 }
 impl LiveIo {
     /// Polled queues require kernel and device IOPOLL support. A setup or I/O
@@ -500,6 +540,10 @@ impl LiveIo {
             submitted_writes: Vec::new(),
             #[cfg(test)]
             submitted_data_sync: Vec::new(),
+            #[cfg(test)]
+            retried_writes: Vec::new(),
+            #[cfg(test)]
+            failed_write_requests: Vec::new(),
             last_write_errno: None,
             #[cfg(test)]
             held_ids: Vec::new(),
@@ -508,7 +552,7 @@ impl LiveIo {
             #[cfg(test)]
             held_completions: Vec::new(),
             #[cfg(test)]
-            expire_read_after_submit: false,
+            expire_after_submit: false,
         };
         io.register_files();
         Ok(io)
@@ -1405,10 +1449,11 @@ impl LiveIo {
                     owned,
                     queued: Instant::now(),
                     submitted: None,
-                    read_retry: data.is_none().then_some(ReadRetry {
+                    retry: (!flush).then_some(Retry {
                         target,
                         offset,
                         len: len as u32,
+                        data_sync: matches!(data, Some((_, LiveWriteSync::Data))),
                         paged: None,
                     }),
                 },
@@ -1440,10 +1485,10 @@ impl LiveIo {
                 trace.event("live_io_queue_id_exhausted");
             }
         }
-        // Test-only: an accepted read can be made already overdue at insertion
-        // so its successful CQE is observed past the deadline, with no sleep.
+        // Test-only: an accepted request can be made already overdue at
+        // insertion, so its CQE is observed past the deadline, with no sleep.
         #[cfg(test)]
-        let deadline = if data.is_none() && std::mem::take(&mut self.expire_read_after_submit) {
+        let deadline = if std::mem::take(&mut self.expire_after_submit) {
             Instant::now()
         } else {
             deadline
@@ -1719,7 +1764,7 @@ impl LiveIo {
                 owned,
                 queued: _,
                 submitted,
-                read_retry,
+                retry,
             } = op;
             let Some(req) = self.requests.get_mut(&request) else {
                 eprintln!("live io: operation names missing request {request}");
@@ -1729,7 +1774,15 @@ impl LiveIo {
                 trace.event_io("live_io_cqe_observed", queue, user_data);
             }
             #[cfg(test)]
-            let result = if let Some(index) = self
+            let result = if let Some((_, failed)) = self
+                .failed_write_requests
+                .iter()
+                .find(|entry| entry.0 == request)
+            {
+                // The test models a verdict that does not clear, so its page
+                // rewrites fail the same way the original command did.
+                *failed
+            } else if let Some(index) = self
                 .completion_results
                 .iter()
                 .position(|entry| entry.0 == request)
@@ -1757,14 +1810,31 @@ impl LiveIo {
                 }
             }
             let mut result = result;
-            // A re-read never outlives the request: past its deadline or after
-            // a cancel the existing error path decides.
-            let may_retry = !write && req.cancelled_at.is_none() && Instant::now() < req.deadline;
-            let next = match read_retry {
-                Some(retry) if !write => match retry.paged {
+            // A retry never outlives the request: past its deadline or after a
+            // cancel the existing error path decides. A flush has no retry. An
+            // abandoned write queue issues no new command: the reaper drains it
+            // while a resume may already rewrite the same bytes on a new queue.
+            let may_retry = req.cancelled_at.is_none()
+                && Instant::now() < req.deadline
+                && !(write && self.closed);
+            // Only the operation's own kind counts the retry, so a write's
+            // pages never move the read counters and the reverse.
+            let (retries, exhausted) = if write {
+                (
+                    &mut self.stats.write_eio_retries,
+                    &mut self.stats.write_eio_exhausted,
+                )
+            } else {
+                (
+                    &mut self.stats.read_eio_retries,
+                    &mut self.stats.read_eio_exhausted,
+                )
+            };
+            let next = match retry {
+                Some(retry) => match retry.paged {
                     None if result == -libc::EIO && may_retry => {
-                        self.stats.read_eio_retries += 1;
-                        Some(ReadRetry {
+                        *retries += 1;
+                        Some(Retry {
                             paged: Some(0),
                             ..retry
                         })
@@ -1778,7 +1848,7 @@ impl LiveIo {
                                 result = retry.len as i32;
                                 None
                             } else if may_retry {
-                                Some(ReadRetry {
+                                Some(Retry {
                                     paged: Some(done),
                                     ..retry
                                 })
@@ -1787,31 +1857,50 @@ impl LiveIo {
                                 None
                             }
                         } else {
-                            self.stats.read_eio_exhausted += 1;
+                            *exhausted += 1;
                             None
                         }
                     }
                     None => None,
                 },
-                _ => None,
+                None => None,
             };
             if let Some(retry) = next {
                 let (at, page) = retry.next_page(retry.paged.unwrap_or(0));
-                let entry = Sqe::Read {
-                    fd: retry.target.file,
-                    buf: buffer.slice_mut()[at..].as_mut_ptr(),
-                    len: page,
-                    offset: retry.offset + at as u64,
-                    fixed_file: retry.target.fixed_file,
+                let offset = retry.offset + at as u64;
+                let entry = if write {
+                    Sqe::Write {
+                        fd: retry.target.file,
+                        buf: buffer.slice()[at..].as_ptr(),
+                        len: page,
+                        offset,
+                        data_sync: retry.data_sync,
+                        fixed_file: retry.target.fixed_file,
+                    }
+                } else {
+                    Sqe::Read {
+                        fd: retry.target.file,
+                        buf: buffer.slice_mut()[at..].as_mut_ptr(),
+                        len: page,
+                        offset,
+                        fixed_file: retry.target.fixed_file,
+                    }
                 };
-                // SAFETY: the SQE names a page of `buffer`, which moves back
+                // SAFETY: the SQE names one page of `buffer`, which moves back
                 // into `operations` below and stays there until this token's
-                // next terminal CQE; the file target is the one the first
+                // next terminal CQE; a read page is the kernel's to fill and a
+                // write page holds the same bytes the first command sent, which
+                // only the kernel reads. The file target is the one the first
                 // submission used, and registered files are only re-registered
                 // while `operations` is empty. This token's previous SQE has
                 // completed, so the submission queue has a free entry.
                 if unsafe { self.ring.push(&[(entry, user_data)]) } {
                     resubmitted = true;
+                    #[cfg(test)]
+                    if write {
+                        self.retried_writes
+                            .push((offset, buffer.slice()[at..at + page as usize].to_vec()));
+                    }
                     // The next enter consumes this SQE; its token must be
                     // queued so submission accounting finds the operation.
                     self.queued.push_back(user_data);
@@ -1825,12 +1914,16 @@ impl LiveIo {
                             owned,
                             queued: Instant::now(),
                             submitted: None,
-                            read_retry: Some(retry),
+                            retry: Some(retry),
                         },
                     );
                     continue;
                 }
-                self.stats.read_eio_exhausted += 1;
+                if write {
+                    self.stats.write_eio_exhausted += 1;
+                } else {
+                    self.stats.read_eio_exhausted += 1;
+                }
                 result = -libc::EIO;
             }
             let complete = usize::try_from(result).is_ok_and(|n| n == buffer.len);
@@ -1899,6 +1992,9 @@ impl LiveIo {
                     eprintln!("live io: request {request} retired twice");
                     std::process::abort()
                 };
+                #[cfg(test)]
+                self.failed_write_requests
+                    .retain(|(failed, _)| *failed != request);
                 self.used_bytes -= req.charge;
                 // A read whose every CQE reports success is a success even when
                 // the queue observes it after the deadline: the deadline bounds

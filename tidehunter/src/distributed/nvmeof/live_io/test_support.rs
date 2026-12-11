@@ -42,12 +42,12 @@ impl LiveIo {
         self.held_ids.clear();
     }
 
-    /// The next accepted read is submitted normally, then its deadline is set
-    /// to the insertion time. The kernel CQE arrives for a request already
-    /// past its deadline: a terminal success, observed late. No sleep and no
-    /// device delay are involved.
-    pub(crate) fn expire_read_after_submit(&mut self) {
-        self.expire_read_after_submit = true;
+    /// The next accepted request is submitted normally, then its deadline is
+    /// set to the insertion time. The kernel CQE arrives for a request already
+    /// past its deadline: a terminal success or a failed CQE, observed late. No
+    /// sleep and no device delay are involved.
+    pub(crate) fn expire_after_submit(&mut self) {
+        self.expire_after_submit = true;
     }
 
     /// Override one harvested CQE only after the real kernel operation retires.
@@ -63,6 +63,14 @@ impl LiveIo {
     /// Fail read request `id` with `EIO` on its first CQE and again on the
     /// first one-page command of its re-read, so the operation fails.
     pub(crate) fn override_read_eio_exhausted(&mut self, id: u64) {
+        for _ in 0..2 {
+            self.completion_results.push((id, -libc::EIO));
+        }
+    }
+
+    /// Fail write request `id` with `EIO` on its first CQE and again on the
+    /// first one-page command of its rewrite, so the operation fails.
+    pub(crate) fn override_write_eio_exhausted(&mut self, id: u64) {
         for _ in 0..2 {
             self.completion_results.push((id, -libc::EIO));
         }
@@ -93,6 +101,18 @@ impl LiveIo {
     /// Whether each submitted write carried FUA, in submission order.
     pub(crate) fn submitted_data_sync(&self) -> &[bool] {
         &self.submitted_data_sync
+    }
+
+    /// `(offset, bytes)` of every page command a write retry submitted, in
+    /// order.
+    pub(crate) fn retried_writes(&self) -> &[(u64, Vec<u8>)] {
+        &self.retried_writes
+    }
+
+    /// Every write CQE of request `id`, including the page commands of its
+    /// rewrite, reports `result`. Test only: the device keeps failing it.
+    pub(crate) fn fail_write_completions_forever(&mut self, id: u64, result: i32) {
+        self.failed_write_requests.push((id, result));
     }
 
     /// Terminal CQEs observed but not yet delivered, for the read path only.

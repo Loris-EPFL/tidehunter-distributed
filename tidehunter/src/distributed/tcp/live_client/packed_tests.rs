@@ -405,3 +405,156 @@ fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
         "adoption prunes the retained page"
     );
 }
+
+/// A packed page write that returns `EIO` is rewritten from the command's own
+/// submit buffer, page by page, and no later flush of that page starts until
+/// the rewrite completes. A frame appended while the page write is in flight
+/// must not reach the device through the rewrite: the retry carries the bytes
+/// of the original command, not the newer page contents.
+#[test]
+fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    let timeline = WriteTimeline::default();
+    for sequence in 0..2 {
+        assert!(
+            matches!(
+                submit_packed(&mut client, &fixture, sequence, false),
+                LeasedSubmit::Submitted(_)
+            ),
+            "a queued frame is accepted without a flush"
+        );
+    }
+    // The third submission flushes the page, and its first CQE reports `EIO`.
+    // The result is transient: the page commands succeed.
+    client.leased_test_fail_write_once(-libc::EIO);
+    assert!(
+        matches!(
+            submit_packed(&mut client, &fixture, 2, true),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the page write is accepted"
+    );
+    let through = client.live_leased.packed.appended_end();
+    let start = client.live_leased.packed.start;
+    assert!(
+        !through.is_multiple_of(4096),
+        "the third frame ends inside its page"
+    );
+    assert!(
+        client.live_leased.packed.pending.is_some(),
+        "the page write is in flight"
+    );
+    // A frame that fills the same page while the write is in flight stays in
+    // the client buffer until its own flush.
+    assert!(
+        matches!(
+            submit_packed(&mut client, &fixture, 3, false),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the queued frame does not need a flush"
+    );
+    // The page stays pending (and unflushable) until its rewrite finishes: a
+    // later write of the same page can only start after the terminal
+    // completion of this command.
+    assert!(!client.live_leased.packed.can_flush());
+    let mut released = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Drive only the failed page to its terminal completion. A drain would
+    // also flush the queued fourth frame, which must wait for this rewrite.
+    while client.live_leased.packed.pending.is_some() {
+        client
+            .wait_leased_flights(false)
+            .expect("the page write completes or its rewrite runs");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the rewritten page did not complete"
+        );
+        client
+            .progress_leased_flights(&mut released, Some(&timeline))
+            .expect("the rewritten page is harvested");
+    }
+    assert_eq!(
+        released.len(),
+        3,
+        "the two buffered frames and the third release once each"
+    );
+    assert_eq!(
+        client.live_leased.packed.written_end, through,
+        "the durable frontier moves once, after the rewrite"
+    );
+    let counts = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        (
+            counts.write_eio_retries,
+            counts.write_eio_exhausted,
+            counts.completed_write_ops,
+        ),
+        (1, 0, 1),
+        "one rewrite, nothing exhausted, one completed page write"
+    );
+    let extent = &client
+        .live_leased
+        .current
+        .as_ref()
+        .expect("a leased extent")
+        .lease
+        .extent;
+    let file = std::fs::File::open(&extent.segment.path).expect("open the owner WAL file");
+    // The padding above the third frame's end belonged to the failed command
+    // as zero bytes. The fourth frame's bytes sit there in the client buffer,
+    // so a rewrite from live page contents would have written them now.
+    let mut padding = vec![0u8; (packed::page_ceil(through) - through) as usize];
+    file.read_exact_at(
+        &mut padding,
+        (start % extent.segment.bytes) + (through - start),
+    )
+    .expect("read the page padding");
+    assert!(
+        padding.iter().all(|byte| *byte == 0),
+        "the rewrite wrote the original command's bytes, not the newer page"
+    );
+    let (bytes, file_start, end) = read_extent(&client);
+    assert_eq!(
+        end, through,
+        "the page write covered exactly the three frames"
+    );
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let parsed = packed::scan(
+        |offset, out| {
+            let local = usize::try_from(offset - file_start).expect("local offset");
+            out.copy_from_slice(&bytes[local..local + out.len()]);
+            Ok(())
+        },
+        file_start,
+        end,
+        end,
+        1024 * 1024,
+        usize::MAX,
+        None,
+    )
+    .expect("scan the rewritten page");
+    assert_eq!(parsed.frames.len(), 3, "the three frames parse in order");
+    for placed in &parsed.frames {
+        let offset = usize::try_from(placed.start - file_start).expect("local offset");
+        let frame = &bytes[offset..offset + placed.len as usize];
+        decode_payload(&shape, frame);
+    }
+    // The queued fourth frame's page write starts only now, after the rewrite
+    // of the earlier page completed.
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .expect("the queued frame's page completes after the rewrite");
+    assert_eq!(released.len(), 4, "the fourth frame releases once");
+    assert_eq!(
+        client.live_leased.packed.written_end,
+        client.live_leased.packed.appended_end(),
+        "the next page write covers the queued frame"
+    );
+}

@@ -327,6 +327,10 @@ counter_fields!(
     read_eio_retries,
     /// Read operations that still returned `EIO` after every retry.
     read_eio_exhausted,
+    /// Write CQEs that returned `EIO` and were rewritten.
+    write_eio_retries,
+    /// Write operations that still failed after every page rewrite.
+    write_eio_exhausted,
     /// Complete batches carried by released leased frames (batches per frame).
     leased_frame_batches,
     /// io_uring submit system calls of the write queue (frames per submission).
@@ -954,6 +958,12 @@ impl LiveNvmeCounters {
         // Relaxed: event counts are evidence, not publication.
         self.read_eio_retries.fetch_add(retries, Ordering::Relaxed);
         self.read_eio_exhausted
+            .fetch_add(exhausted, Ordering::Relaxed);
+    }
+    pub fn record_write_eio(&self, retries: u64, exhausted: u64) {
+        // Relaxed: event counts are evidence, not publication.
+        self.write_eio_retries.fetch_add(retries, Ordering::Relaxed);
+        self.write_eio_exhausted
             .fetch_add(exhausted, Ordering::Relaxed);
     }
     pub fn record_timing(&self, stage: LiveTimingStage, nanoseconds: u64, samples: u64) {
