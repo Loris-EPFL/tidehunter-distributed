@@ -1084,9 +1084,12 @@ async fn open_with_shape_and_index(
         },
         "coordinator_path": coordinator_path
     });
+    // The lifecycle bound is the longest a put may stay inside the engine, so
+    // it must cover the outcome deadline: a live frame budget above the 34.5 s
+    // lifecycle floor raises the caller deadline above it.
     effective_configuration["client"]["lifecycle_timeout_ms"] = serde_json::json!(
         remote_config
-            .timeout
+            .effective_outcome_timeout()
             .max(tidehunter::distributed::tcp::LIFECYCLE_TIMEOUT)
             .as_millis()
     );
@@ -1099,6 +1102,10 @@ async fn open_with_shape_and_index(
         serde_json::json!(remote_config.publication_combine_budget_us);
     effective_configuration["client"]["publication_defer_finalize"] =
         serde_json::json!(remote_config.publication_defer_finalize);
+    // The caller outcome deadline the engine fixed at open: one live frame
+    // timeout plus a margin when that is longer than the configured timeout.
+    effective_configuration["client"]["outcome_timeout_ms"] =
+        serde_json::json!(remote_config.effective_outcome_timeout().as_millis());
     let live = &remote_config.live_nvme;
     effective_configuration["live_leased_write_window"] =
         serde_json::json!(live.leased_write_window);

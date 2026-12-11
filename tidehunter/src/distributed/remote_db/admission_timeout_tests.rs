@@ -1,9 +1,9 @@
 //! The `admission_timeout` key of the coordinator config document.
 //!
-//! Absent means the outcome `timeout`, so existing documents keep their
-//! behaviour. An explicit value gives admission waits (the admission queue and
-//! the segment retry loop) their own budget, so a slow owner parks callers
-//! (backpressure) instead of failing their outcome wait.
+//! Absent means the effective outcome timeout, which covers one live frame
+//! timeout when that is longer. An explicit value gives admission waits (the
+//! admission queue and the segment retry loop) their own budget, so a slow
+//! owner parks callers (backpressure) instead of failing their outcome wait.
 
 use super::pipeline_tests::coordinator_config;
 use super::*;
@@ -31,22 +31,46 @@ fn document() -> RemoteDatabaseConfig {
 }
 
 #[test]
-fn an_absent_admission_timeout_means_the_outcome_timeout() {
-    let config = document();
+fn an_absent_admission_timeout_means_the_effective_outcome_timeout() {
+    let mut config = document();
+    config.timeout = Duration::from_secs(10);
+    config.live_nvme.io_timeout_ms = 30_000;
     assert_eq!(config.admission_timeout, None, "the fixture omits the key");
     assert_eq!(
+        config.effective_outcome_timeout(),
+        Duration::from_secs(31),
+        "the outcome deadline covers one live frame timeout plus one second"
+    );
+    assert_eq!(
         config.effective_admission_timeout(),
-        config.timeout,
-        "absent means the outcome timeout"
+        config.effective_outcome_timeout(),
+        "absent means the effective outcome timeout"
     );
     let yaml = serde_yaml::to_string(&config).expect("serialize a default config");
     assert!(
-        !yaml.lines().any(|line| line.starts_with("admission_timeout:")),
+        !yaml
+            .lines()
+            .any(|line| line.starts_with("admission_timeout:")),
         "a default config must not grow an admission_timeout key:\n{yaml}"
     );
-    config
-        .validate()
-        .expect("the default document validates");
+    config.validate().expect("the default document validates");
+}
+
+#[test]
+fn a_configured_timeout_above_the_transport_budget_keeps_its_value() {
+    let mut config = document();
+    config.timeout = Duration::from_secs(60);
+    config.live_nvme.io_timeout_ms = 30_000;
+    assert_eq!(
+        config.effective_outcome_timeout(),
+        Duration::from_secs(60),
+        "a transport budget below the configured timeout changes nothing"
+    );
+    assert_eq!(
+        config.effective_admission_timeout(),
+        Duration::from_secs(60),
+        "the admission default follows the outcome timeout"
+    );
 }
 
 #[test]
@@ -94,7 +118,5 @@ fn a_zero_or_overlong_admission_timeout_fails_validation() {
         "an admission budget above the 120 s ceiling is refused"
     );
     config.admission_timeout = Some(Duration::from_secs(120));
-    config
-        .validate()
-        .expect("the ceiling value validates");
+    config.validate().expect("the ceiling value validates");
 }
