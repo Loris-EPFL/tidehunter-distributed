@@ -272,10 +272,26 @@ impl PartitionLog {
                 }
                 // A packed extent ends at an exact frame end; zeros pad the
                 // rest of its last page and the marker sits at the next page
-                // boundary (design §15.4).
+                // boundary (design §15.4). The padding is tail padding only
+                // when that marker is there or the fragment ends first: zeros
+                // elsewhere are a hole, which this file cannot explain because
+                // it is past the allocator and no extent owns it.
                 if let Some(next) =
                     crate::distributed::group::packed::packed_tail_skip(cursor, &header)
                 {
+                    let marked = if next >= fragment_end {
+                        true
+                    } else {
+                        match self.frame_header(&candidate.file, next) {
+                            Ok(header) => header == [0xff; 8],
+                            Err(error) => return Err(self.seal_scan_failure(error)),
+                        }
+                    };
+                    if !marked {
+                        return Err(self.seal_scan_failure(StorageError::Invalid(
+                            "packed zeros without a page tail marker",
+                        )));
+                    }
                     cursor = next;
                     continue;
                 }

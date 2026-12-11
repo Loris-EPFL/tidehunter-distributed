@@ -82,6 +82,7 @@
         "leased_frame_encoded_bytes",
         "leased_frames",
         "leased_full_writes",
+        "leased_packed_overlapped_writes",
         "leased_page_bytes",
         "leased_pages",
         "leased_payload_bytes",

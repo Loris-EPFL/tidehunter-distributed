@@ -173,6 +173,12 @@ impl RecoveryContract {
     }
 }
 
+/// Distinct packed page writes in flight per extent when `target_inflight` is
+/// absent: the design's §19.2 default. Two lets a rewrite of an open page
+/// overlap a write of the fresh page above it; one reproduces the
+/// single-page-write sequence exactly.
+pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 2;
+
 /// Physical frame layout of a leased owner stream.
 ///
 /// `off` is the block layout: every frame is rounded up to `LIVE_BLOCK_SIZE`

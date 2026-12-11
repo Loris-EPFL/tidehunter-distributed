@@ -1723,6 +1723,11 @@ pub struct Client {
     /// Physical frame layout the database configured. `Off` leaves the block
     /// writer byte-identical; `Pack` selects exact frames and page rewrites.
     frame_packing: crate::distributed::remote_db::FramePacking,
+    /// Distinct packed page writes the pack layout may keep in flight per
+    /// extent (design §17.2, §19.2). The default admits two, so a rewrite of an
+    /// open page overlaps a write of a fresh page above it; one reproduces the
+    /// single-page-write sequence exactly.
+    packed_page_inflight: usize,
     #[cfg(any(test, feature = "test-utils"))]
     live_write_local_fixture: bool,
     live_counters: Option<Arc<super::nvmeof::live_metrics::LiveNvmeCounters>>,

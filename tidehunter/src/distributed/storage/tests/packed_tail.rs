@@ -97,3 +97,75 @@ fn packed_extent_tail_is_sealed_and_replayed_across_a_rollover() {
         "the packed tail padding is not a hole"
     );
 }
+
+/// Write exact packed frames of `sequences` into one 4 KiB page at `offset` of
+/// `path` and return the page's fill point.
+fn write_packed_page(
+    path: &Path,
+    segment_bytes: u64,
+    config: &PartitionConfig,
+    offset: u64,
+    sequences: &[u64],
+) -> usize {
+    let mut page = vec![0u8; 4096];
+    let mut fill = 0usize;
+    for sequence in sequences {
+        let frame = LiveFrame::new_exact(
+            &shape(),
+            vec![batch(config, *sequence)],
+            config.batch_limits,
+            config.group_limits,
+        )
+        .unwrap();
+        assert!(fill + frame.len() <= page.len(), "test frames fit one page");
+        frame.encode_into_at(&mut page, fill).unwrap();
+        fill += frame.len();
+    }
+    write_at(path, offset % segment_bytes, &page);
+    fill
+}
+
+#[test]
+fn packed_torn_page_rewrite_stops_replay_at_the_gap() {
+    // Two page writes may overlap (design §17.2), so a crash can leave page 0
+    // written up to its fill point, zeros above it, and page 1's frames landed.
+    // Frames above the gap were never released, so replay must stop at the
+    // first zero header instead of crossing it to the next page boundary: the
+    // recovered prefix must not accept bytes the coordinator never acknowledged.
+    let temp = tempdir::TempDir::new("packed-torn-page").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first_fill = write_packed_page(
+        &extent.segment.path,
+        extent.segment.bytes,
+        &config,
+        extent.start,
+        &[0, 1],
+    );
+    let later_fill = write_packed_page(
+        &extent.segment.path,
+        extent.segment.bytes,
+        &config,
+        extent.start + 4096,
+        &[2, 3],
+    );
+    assert!(first_fill < 4096 && later_fill < 4096);
+    let released = extent.start + first_fill as u64;
+    // The coordinator released only page 0's frames before it crashed.
+    log.adopt_live_extent(authority(&config), extent.token, released, false)
+        .unwrap();
+    drop(log);
+
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        released,
+        "replay stops at the hole and never accepts the frames above it"
+    );
+    assert!(
+        recovered.appended_frontier() < extent.start + 4096 + later_fill as u64,
+        "the landed page above the gap is not part of the recovered prefix"
+    );
+}

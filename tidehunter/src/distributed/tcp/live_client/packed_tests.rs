@@ -155,55 +155,272 @@ fn pack_mode_rejects_the_synchronous_tier() {
     );
 }
 
-#[test]
-fn one_packed_page_write_in_flight_blocks_the_next_flush() {
-    // §17.2: at most one write of a given page is in flight, so two frames can
-    // never rewrite the same block concurrently. The state machine enforces it
-    // by refusing a flush while `pending` is set.
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
-    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let frame = |sequence| {
+/// A packed assembly over one extent, driven by hand so a test can script
+/// completions and page geometry instead of waiting for the device.
+struct ScriptedPages {
+    pages: PackedPages,
+    lanes: LeasedLanes,
+    shape: crate::key_shape::KeyShape,
+    fixture: Fixture,
+    appended: u64,
+}
+
+impl ScriptedPages {
+    fn new(fixture: Fixture) -> Self {
+        let shape =
+            crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+        let mut pages = PackedPages::default();
+        pages.reset([1; 16], 0);
+        Self {
+            pages,
+            lanes: LeasedLanes::default(),
+            shape,
+            fixture,
+            appended: 0,
+        }
+    }
+
+    fn frame(&self, sequence: u64) -> crate::distributed::group::LiveFrame {
         crate::distributed::group::LiveFrame::new_exact(
-            &shape,
-            vec![fixture.batch(sequence)],
-            fixture.config.partition.batch_limits,
-            fixture.config.partition.group_limits,
+            &self.shape,
+            vec![self.fixture.batch(sequence)],
+            self.fixture.config.partition.batch_limits,
+            self.fixture.config.partition.group_limits,
         )
         .expect("exact frame")
-    };
-    let first = frame(1);
-    let mut lanes = LeasedLanes::default();
-    let mut assembly = lanes.dispatch(&first);
-    let mut pages = PackedPages::default();
-    pages.reset([1; 16], 0);
-    pages
-        .append(0, &first, &mut lanes, &mut assembly)
-        .expect("first append");
-    assert!(pages.can_flush(), "an appended frame may be written");
-    pages.pending = Some(PackedPendingWrite {
+    }
+
+    /// Append one frame and return its byte range.
+    fn push(&mut self, sequence: u64) -> (u64, u64) {
+        let frame = self.frame(sequence);
+        let start = self.appended;
+        let mut assembly = self.lanes.dispatch(&frame);
+        self.pages
+            .append(start, &frame, &mut self.lanes, &mut assembly)
+            .expect("append");
+        self.appended += frame.len() as u64;
+        (start, self.appended)
+    }
+
+    /// Append frames while the next one still ends at or below `limit`.
+    fn fill_to(&mut self, limit: u64, sequence: &mut u64) {
+        while self.appended + self.frame(*sequence).len() as u64 <= limit {
+            self.push(*sequence);
+            *sequence += 1;
+        }
+    }
+}
+
+/// The exported page size: one packed page write covers whole pages of it.
+fn page_end() -> u64 {
+    crate::distributed::group::packed::PACKED_PAGE_BYTES
+}
+
+#[test]
+fn same_page_writes_never_overlap_and_fresh_pages_do() {
+    // §17.2: at most one write of a given page is in flight, so two in-flight
+    // page writes never rewrite one block concurrently; writes of distinct
+    // pages overlap freely.
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut scripted = ScriptedPages::new(fixture);
+    let mut sequence = 1;
+    scripted.fill_to(page_end(), &mut sequence);
+    let filled = scripted.appended;
+    assert!(filled <= page_end() && filled > 0, "one page of frames");
+    let (base, end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("the first page is writable");
+    assert_eq!((base, end), (0, page_end()), "the first write is page 0");
+    scripted.pages.inflight.push(PackedPendingWrite {
         id: 7,
-        through: first.len() as u64,
+        start: base,
+        end,
+        through: filled,
     });
     assert!(
-        !pages.can_flush(),
-        "a second write of the same page must wait for the first CQE"
+        !scripted.pages.can_flush(2),
+        "nothing appended above the page in flight"
     );
-    // The completion advances the durable frontier; the next frame then makes
-    // the page flushable again.
-    pages.pending = None;
-    pages.written_end = first.len() as u64;
-    assert!(!pages.can_flush(), "nothing new is appended");
-    let second = frame(2);
-    let mut assembly = lanes.dispatch(&second);
-    pages
-        .append(first.len() as u64, &second, &mut lanes, &mut assembly)
-        .expect("second append");
-    assert!(pages.can_flush());
+    // The next frame starts in page 0 and ends in page 1: it crosses the page
+    // boundary its bytes below it were never written at.
+    let (cross_start, cross_end) = scripted.push(sequence);
+    assert!(
+        cross_start <= page_end() && cross_end > page_end(),
+        "the frame crosses the page boundary: [{cross_start}, {cross_end})"
+    );
+    // Its bytes in page 0 wait for that write; its bytes in page 1 are a fresh
+    // page, whose write overlaps the page below.
+    let (fresh_start, fresh_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("a fresh page above an in-flight page is writable");
+    assert_eq!(fresh_start, page_end(), "the fresh write starts above page 0");
+    assert!(fresh_end >= cross_end, "the fresh write covers the crossing frame's tail");
+    assert!(
+        fresh_end <= page_end() * 2,
+        "the fresh write covers only the page it starts in: {fresh_end}"
+    );
+    scripted.pages.inflight.push(PackedPendingWrite {
+        id: 8,
+        start: fresh_start,
+        end: fresh_end,
+        through: scripted.appended,
+    });
+    for (start, end) in [(base, end), (fresh_start, fresh_end)] {
+        assert!(
+            start.is_multiple_of(page_end()) && end.is_multiple_of(page_end()),
+            "every packed write is a whole page range: [{start}, {end})"
+        );
+    }
+    assert!(
+        end <= fresh_start || fresh_end <= base,
+        "in-flight page ranges [{base}, {end}) and [{fresh_start}, {fresh_end}) overlap"
+    );
+    assert!(
+        !scripted.pages.can_flush(2),
+        "the in-flight bound of two is reached"
+    );
+    assert!(
+        !scripted.pages.covers(cross_start, cross_end),
+        "a frame crossing into the fresh page is not written by either write alone"
+    );
+}
+
+#[test]
+fn out_of_order_completion_advances_only_the_contiguous_frontier() {
+    // The device may complete the fresh page before the rewrite of the page
+    // below. The release gate must then stay below the hole: no frame above it
+    // is released, and the rewrite of the covered page bridges it.
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut scripted = ScriptedPages::new(fixture);
+    let mut sequence = 1;
+    scripted.fill_to(page_end(), &mut sequence);
+    let first_fill = scripted.appended;
+    let (first_start, first_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("page 0");
+    scripted.pages.inflight.push(PackedPendingWrite {
+        id: 1,
+        start: first_start,
+        end: first_end,
+        through: first_fill,
+    });
+    let (cross_start, cross_end) = scripted.push(sequence);
+    assert!(cross_start <= page_end() && cross_end > page_end());
+    let (fresh_start, fresh_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("fresh page");
+    scripted.pages.inflight.push(PackedPendingWrite {
+        id: 2,
+        start: fresh_start,
+        end: fresh_end,
+        through: scripted.appended,
+    });
+    // The fresh page completes first: it lies above a hole, so the contiguous
+    // frontier does not move.
     assert_eq!(
-        pages.appended_end(),
-        (first.len() + second.len()) as u64,
-        "frames are contiguous"
+        scripted.pages.complete(2).map(|entry| entry.id),
+        Some(2),
+        "the fresh page completed"
     );
+    assert_eq!(
+        scripted.pages.written_end, 0,
+        "a completion above a hole advances nothing"
+    );
+    assert!(
+        scripted.pages.covers(fresh_start, scripted.appended),
+        "the fresh page's own frame bytes are on disk"
+    );
+    assert!(
+        !scripted.pages.covers(cross_start, cross_end),
+        "the crossing frame waits for the page below"
+    );
+    // Rule 1 of the task: a new write starts strictly above the last page of
+    // every write still in flight, so no page is ever written twice at once.
+    let (next_start, next_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("the page above the in-flight write is writable");
+    assert_eq!(
+        (next_start, next_end),
+        (first_end, fresh_end),
+        "the new write starts above the in-flight page 0 and never reuses it"
+    );
+    assert_eq!(
+        scripted.pages.complete(1).map(|entry| entry.id),
+        Some(1),
+        "page 0 completed"
+    );
+    assert_eq!(
+        scripted.pages.written_end, first_fill,
+        "page 0's fill is the contiguous frontier"
+    );
+    assert!(
+        !scripted.pages.covers(cross_start, cross_end),
+        "the crossing frame still needs the bytes appended into page 0"
+    );
+    // With nothing in flight the rewrite of the covered page may run.
+    let (rewrite_start, rewrite_end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("the covered page may be rewritten");
+    assert_eq!(
+        (rewrite_start, rewrite_end),
+        (0, page_end() * 2),
+        "the rewrite starts at page 0 and covers every appended page"
+    );
+    scripted.pages.inflight.push(PackedPendingWrite {
+        id: 3,
+        start: rewrite_start,
+        end: rewrite_end,
+        through: scripted.appended.min(rewrite_end),
+    });
+    assert_eq!(
+        scripted.pages.complete(3).map(|entry| entry.id),
+        Some(3),
+        "the rewrite completed"
+    );
+    assert_eq!(
+        scripted.pages.written_end, scripted.appended,
+        "the rewrite bridges the hole and the whole stream is covered"
+    );
+    assert!(
+        scripted.pages.covers(cross_start, cross_end),
+        "the crossing frame is covered by both writes"
+    );
+}
+
+#[test]
+fn target_inflight_one_reproduces_the_serial_page_sequence() {
+    // §19.2: `target_inflight = 1` is exactly the single-page-write rule this
+    // change relaxes: one write in flight, and nothing else until it completes.
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut scripted = ScriptedPages::new(fixture);
+    let mut sequence = 1;
+    scripted.fill_to(page_end(), &mut sequence);
+    let (start, end) = scripted
+        .pages
+        .flush_range(1, u64::MAX)
+        .expect("page 0");
+    scripted.pages.inflight.push(PackedPendingWrite {
+        id: 1,
+        start,
+        end,
+        through: scripted.appended,
+    });
+    // A page's worth of appends above the write in flight still waits.
+    while scripted.appended <= page_end() {
+        scripted.push(sequence);
+        sequence += 1;
+    }
+    assert!(
+        !scripted.pages.can_flush(1),
+        "one in-flight write admits no other, exactly as the single-flight rule"
+    );
+    assert!(scripted.pages.can_flush(2), "the default admits a second");
 }
 
 /// File and device write amplification are read from the production counters,
@@ -341,11 +558,11 @@ fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
         );
     }
     assert!(
-        client.live_leased.packed.can_flush(),
+        client.live_leased.packed.can_flush(client.packed_page_inflight),
         "two frames wait in the open page"
     );
     assert!(
-        client.live_leased.packed.pending.is_none(),
+        client.live_leased.packed.inflight.is_empty(),
         "no page write was submitted yet"
     );
     client.leased_test_fail_submit(libc::ENODEV);
@@ -557,4 +774,385 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         client.live_leased.packed.appended_end(),
         "the next page write covers the queued frame"
     );
+}
+
+/// Submit one arbitrary batch into the packed writer without draining it.
+fn submit_packed_batch(
+    client: &mut Client,
+    batch: crate::distributed::codec::CompleteBatch,
+    queue_empty: bool,
+) -> LeasedSubmit {
+    client
+        .submit_leased_group(1, vec![batch], &WriteTimeline::default(), 2, queue_empty, false)
+        .expect("packed submission")
+}
+
+/// Scan the extent's released prefix and decode every packed frame in it.
+fn scan_released_frames(client: &Client, fixture: &Fixture, expected: usize) {
+    let (bytes, file_start, end) = read_extent(client);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let parsed = packed::scan(
+        |offset, out| {
+            let local = usize::try_from(offset - file_start).expect("local offset");
+            out.copy_from_slice(&bytes[local..local + out.len()]);
+            Ok(())
+        },
+        file_start,
+        end,
+        end,
+        1024 * 1024,
+        usize::MAX,
+        None,
+    )
+    .expect("scan the released packed prefix");
+    assert_eq!(
+        parsed.frames.len(),
+        expected,
+        "the released prefix holds every submitted frame"
+    );
+    for placed in &parsed.frames {
+        let offset = usize::try_from(placed.start - file_start).expect("local offset");
+        let frame = &bytes[offset..offset + placed.len as usize];
+        decode_payload(&shape, frame);
+    }
+}
+
+/// Two frames larger than a page fill 1.5 pages each, so the second frame's
+/// write starts above the first write's page range and both stay in flight.
+fn two_frames_two_page_writes(fixture: &Fixture, client: &mut Client) -> Vec<(u64, u64)> {
+    for sequence in 0..2 {
+        assert!(
+            matches!(
+                submit_packed_batch(client, fixture.big_batch(sequence), true),
+                LeasedSubmit::Submitted(_)
+            ),
+            "a large frame is accepted"
+        );
+    }
+    let ranges: Vec<(u64, u64)> = client
+        .live_leased
+        .packed
+        .inflight
+        .iter()
+        .map(|write| (write.start, write.end))
+        .collect();
+    assert_eq!(
+        ranges.len(),
+        2,
+        "the default bound admits two distinct page writes at once"
+    );
+    ranges
+}
+
+#[test]
+fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
+    // §17.2: a write of a fresh page may be in flight while an older page's
+    // rewrite is. The frame that crosses from the older page into the fresh one
+    // is released only when both writes landed (rule 2 of the task).
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let timeline = WriteTimeline::default();
+    let before = client.live_counters().expect("live counters").counts();
+    let ranges = two_frames_two_page_writes(&fixture, &mut client);
+    for &(start, end) in &ranges {
+        assert!(
+            start.is_multiple_of(4096) && end.is_multiple_of(4096) && end > start,
+            "a packed page write is a whole page range: [{start}, {end})"
+        );
+    }
+    assert!(
+        ranges[0].1 <= ranges[1].0 || ranges[1].1 <= ranges[0].0,
+        "two in-flight packed writes share no page: {ranges:?}"
+    );
+    assert!(
+        !client.live_leased.packed.covers(0, client.live_leased.packed.appended_end()),
+        "neither frame is written until both overlapping writes landed"
+    );
+    let mut released = Vec::new();
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .expect("overlapped packed pages complete");
+    let after = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        released.len(),
+        2,
+        "both frames release once their bytes are covered"
+    );
+    assert!(
+        after.leased_packed_overlapped_writes > before.leased_packed_overlapped_writes,
+        "the overlapped page write is counted as evidence"
+    );
+    assert!(
+        client.live_leased.packed.inflight.is_empty(),
+        "no page write is left in flight"
+    );
+    scan_released_frames(&client, &fixture, 2);
+}
+
+#[test]
+fn pack_resume_rewrites_two_page_writes_in_flight() {
+    // A data break with two page writes outstanding must rewrite every retained
+    // byte, including the page whose rewrite had not landed (rule 5).
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.leased_test_resume(true);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    let timeline = WriteTimeline::default();
+    // A third distinct page may be written while the first two are in flight,
+    // so this submission's flush is the one the injected break lands on.
+    client.set_packed_page_inflight(3);
+    two_frames_two_page_writes(&fixture, &mut client);
+    client.leased_test_fail_submit(libc::ENODEV);
+    assert!(
+        matches!(
+            submit_packed_batch(&mut client, fixture.big_batch(2), true),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the resumed submission retries its flush"
+    );
+    let before = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        before.resume_attempts, 1,
+        "one data break resumed the writer"
+    );
+    assert_eq!(
+        client.live_leased.packed.inflight.len(),
+        1,
+        "the dead queue's two records are gone and only the retried write remains"
+    );
+    let mut released = Vec::new();
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .expect("the rewritten pages complete");
+    assert_eq!(released.len(), 3, "every frame releases once");
+    scan_released_frames(&client, &fixture, 3);
+}
+
+#[test]
+fn pack_extent_settle_writes_every_in_flight_page_before_adopting() {
+    // Rule 5: the extent switch settles every in-flight packed write before it
+    // declares the prefix, so the owner never scans a page still owed.
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let timeline = WriteTimeline::default();
+    two_frames_two_page_writes(&fixture, &mut client);
+    let mut released = Vec::new();
+    client
+        .settle_leased_extent(&mut released, Some(&timeline))
+        .expect("the extent settles with two page writes in flight");
+    assert_eq!(released.len(), 2, "both frames release before the settle");
+    assert!(
+        client.live_leased.packed.inflight.is_empty(),
+        "the settle leaves no packed write in flight"
+    );
+    scan_released_frames(&client, &fixture, 2);
+}
+
+#[test]
+fn pack_extent_switch_waits_until_every_page_write_completed() {
+    // The switch retires the grant and rebinds the queue, so it must not run
+    // while a page write still owns DMA or while appended bytes are unwritten:
+    // its tail marker would sit above a hole the owner cannot scan.
+    let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let timeline = WriteTimeline::default();
+    let mut released = Vec::new();
+    let mut switched = 0usize;
+    for sequence in 0..8u64 {
+        let mut batch = fixture.big_batch(sequence);
+        loop {
+            match client
+                .submit_leased_group(1, vec![batch], &timeline, 2, true, false)
+                .expect("packed submission")
+            {
+                LeasedSubmit::Submitted(_) => break,
+                LeasedSubmit::Deferred(deferred) => {
+                    assert_eq!(deferred.len(), 1, "the deferred group is returned whole");
+                    batch = deferred.into_iter().next().expect("one batch");
+                    client
+                        .drain_leased_flights(&mut released, Some(&timeline))
+                        .expect("the deferred switch settles the packed page");
+                    client
+                        .wait_closing_extent(true)
+                        .expect("the switch closes the settled extent");
+                    switched += 1;
+                    assert!(
+                        client.live_leased.packed.inflight.is_empty()
+                            && client.live_leased.packed.appended_end()
+                                <= client.live_leased.packed.written_end,
+                        "the deferred turn wrote every packed byte before the switch: \
+                         inflight={} appended={} written={}",
+                        client.live_leased.packed.inflight.len(),
+                        client.live_leased.packed.appended_end(),
+                        client.live_leased.packed.written_end,
+                    );
+                }
+            }
+        }
+        assert!(
+            client
+                .live_leased
+                .current
+                .as_ref()
+                .is_some_and(|current| {
+                    client
+                        .live_writer
+                        .as_ref()
+                        .is_some_and(|writer| writer.matches(&current.lease.binding))
+                }),
+            "a submission always leaves the queue bound to its extent"
+        );
+    }
+    assert!(switched > 0, "the frames crossed at least one extent");
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .expect("the last extent drains");
+    assert_eq!(
+        released.len(),
+        8,
+        "every frame releases exactly once across the switch"
+    );
+}
+
+#[test]
+fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
+    // Once the rollover is decided the grant must take no new bytes, or the
+    // settle predicate would move while the switch waits for it. A frame that
+    // would still fit must therefore defer, not append.
+    let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let timeline = WriteTimeline::default();
+    let mut released = Vec::new();
+    let mut deferred_once = false;
+    for sequence in 0..8u64 {
+        match client
+            .submit_leased_group(1, vec![fixture.big_batch(sequence)], &timeline, 2, true, false)
+            .expect("packed submission")
+        {
+            LeasedSubmit::Submitted(_) => {}
+            LeasedSubmit::Deferred(deferred) => {
+                deferred_once = true;
+                assert_eq!(deferred.len(), 1, "the deferred group is returned whole");
+                assert!(
+                    client
+                        .live_leased
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.rollover),
+                    "the deferred turn decided the rollover"
+                );
+                // A 32-byte-value frame is 188 B and fits the closing grant.
+                let appended = client.live_leased.packed.appended_end();
+                let fits = client.live_leased.current.as_ref().is_some_and(|current| {
+                    current.lease.extent.end - current.cursor() >= 4096
+                });
+                if fits {
+                    assert!(
+                        matches!(
+                            client
+                                .submit_leased_group(
+                                    1,
+                                    vec![fixture.batch(1000 + sequence)],
+                                    &timeline,
+                                    2,
+                                    true,
+                                    false,
+                                )
+                                .expect("small packed submission"),
+                            LeasedSubmit::Deferred(_)
+                        ),
+                        "a frame that still fits is refused after the rollover is decided"
+                    );
+                    assert_eq!(
+                        client.live_leased.packed.appended_end(),
+                        appended,
+                        "the refused frame appended no byte to the closing grant"
+                    );
+                }
+                client
+                    .drain_leased_flights(&mut released, Some(&timeline))
+                    .expect("the deferred switch settles");
+                client
+                    .wait_closing_extent(true)
+                    .expect("the switch closes the settled extent");
+            }
+        }
+    }
+    assert!(deferred_once, "the frames crossed an extent");
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .expect("the last extent drains");
+}
+
+#[test]
+fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
+    // The worker keeps offering frames while the rollover is pending. Every
+    // turn must flush and defer, and the switch must run once the page writes
+    // in flight complete: no livelock, and every later frame lands above the
+    // closing grant.
+    let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let timeline = WriteTimeline::default();
+    let mut released = Vec::new();
+    let mut switches = 0usize;
+    let mut closing_start = None;
+    for sequence in 0..48u64 {
+        let mut batch = fixture.batch(10_000 + sequence);
+        let mut turns = 0usize;
+        loop {
+            turns += 1;
+            assert!(turns < 64, "the rollover did not settle within bounded turns");
+            match client
+                .submit_leased_group(1, vec![batch], &timeline, 2, false, false)
+                .expect("packed submission")
+            {
+                LeasedSubmit::Submitted(_) => break,
+                LeasedSubmit::Deferred(deferred) => {
+                    batch = deferred.into_iter().next().expect("one batch");
+                    client
+                        .drain_leased_flights(&mut released, Some(&timeline))
+                        .expect("the deferred turn settles");
+                    if client.live_leased.closing.is_some() {
+                        closing_start = client
+                            .live_leased
+                            .closing
+                            .as_ref()
+                            .map(|closing| closing.lease.extent.start);
+                        client
+                            .wait_closing_extent(true)
+                            .expect("the switch completes");
+                        switches += 1;
+                    }
+                }
+            }
+        }
+        if let Some(start) = closing_start
+            && client.live_leased.closing.is_none()
+        {
+            // The switch ran: this frame must lie above the closed grant.
+            let current = client
+                .live_leased
+                .current
+                .as_ref()
+                .expect("a current extent");
+            assert!(
+                current.lease.extent.start >= start,
+                "the frame landed in the retired grant"
+            );
+        }
+    }
+    assert!(switches > 0, "the frames crossed at least one extent");
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .expect("the last extent drains");
 }
