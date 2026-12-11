@@ -1353,13 +1353,14 @@ impl PartitionLog {
                 // The zero header pads the open page only where the extent's
                 // tail marker proves it: the block at the next page boundary
                 // carries `FF*8` (design §15.4), or the padding runs to the end
-                // of the scanned files with nothing after it. Zeros anywhere
-                // else are a hole: frames appended into a page whose rewrite
-                // never landed, while a page above it did. Those frames were
-                // never released, so a scan that crossed the gap would accept
-                // bytes the coordinator never acknowledged and would stop
-                // being the released prefix.
-                let marked = if next >= scan_end {
+                // of the extent's fragment (a full last page has no room for a
+                // marker, and the successor grant starts exactly there) or to
+                // the end of the scanned files. Zeros anywhere else are a hole:
+                // frames appended into a page whose rewrite never landed, while
+                // a page above it did. Those frames were never released, so a
+                // scan that crossed the gap would accept bytes the coordinator
+                // never acknowledged and would stop being the released prefix.
+                let marked = if next >= fragment_end || next >= scan_end {
                     true
                 } else {
                     let next_file = log.replay_file(&mut file, next);
