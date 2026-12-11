@@ -36,13 +36,15 @@
 
 use crate::compressed_batch::{InnerIter, decompress_wal_entry};
 use crate::db::{DbError, WalEntry};
-use crate::key_shape::KeyShape;
+use crate::index::index_table::IndexTable;
+use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
 use crate::large_table::{LargeTable, Loader};
 use crate::metrics::Metrics;
 use crate::replay_buffer::ReplayBuffer;
-use crate::wal::position::{IndexPosition, WalPosition};
+use crate::wal::position::{IndexCut, IndexPosition, WalPosition};
 use crate::wal::tracker::SharedLastProcessed;
-use crate::wal::{WalError, WalIterator, WalWriter};
+use crate::wal::{WalError, WalIterator, WalRandomRead, WalWriter};
+use parking_lot::Mutex;
 
 /// One unit of replay input, already decoded into a [`WalEntry`]. `P` is the
 /// value position: a WAL offset natively, a batch version for the distributed
@@ -77,29 +79,37 @@ pub(crate) trait ReplaySource<P: IndexPosition> {
 }
 
 /// Replay failure: the source failed, or applying an entry to the index did.
+///
+/// The two sides carry their own error types: a source reports its transport
+/// error (natively [`WalError`]), the index its loader's (natively
+/// [`DbError`]).
 #[derive(Debug)]
-pub(crate) enum ReplayError<E> {
-    Source(E),
+pub(crate) enum ReplayError<S, I = S> {
+    Source(S),
+    Index(I),
 }
 
-impl<E> ReplayError<E> {
+impl<S, I> ReplayError<S, I> {
     /// Collapse into the database error type. Native replay's source error is
     /// [`WalError`], which converts; a source with its own error type reports
     /// through [`std::fmt::Display`] instead.
     pub(crate) fn into_db_error(self) -> DbError
     where
-        E: Into<DbError>,
+        S: Into<DbError>,
+        I: Into<DbError>,
     {
         match self {
             Self::Source(error) => error.into(),
+            Self::Index(error) => error.into(),
         }
     }
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for ReplayError<E> {
+impl<S: std::fmt::Display, I: std::fmt::Display> std::fmt::Display for ReplayError<S, I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Source(error) => write!(f, "replay source failed: {error}"),
+            Self::Index(error) => write!(f, "applying a replayed entry failed: {error}"),
         }
     }
 }
@@ -141,13 +151,154 @@ impl ReplaySource<WalPosition> for WalReplaySource {
     }
 }
 
+/// The frontier of the records replay has applied: the position of the last
+/// frame it saw, hence the cut below which every replayed write is in the
+/// index. Natively a WAL offset, distributed a batch version.
+///
+/// The replay thread is the only writer; the loader hands reads to the apply
+/// path, which may run on rayon workers, so the frontier sits behind a mutex
+/// rather than a `Cell`.
+struct ReplayFrontier<P: IndexPosition> {
+    applied: Mutex<Option<P>>,
+}
+
+impl<P: IndexPosition> ReplayFrontier<P> {
+    fn new() -> Self {
+        Self {
+            applied: Mutex::new(None),
+        }
+    }
+
+    /// Publish `position` as applied. The driver feeds frames in ascending
+    /// order, so the stored position only grows and no ordering check is
+    /// needed.
+    fn advance(&self, position: P) {
+        *self.applied.lock() = Some(position);
+    }
+
+    fn position(&self) -> Option<P> {
+        *self.applied.lock()
+    }
+
+    fn cut(&self) -> Option<P::Cut> {
+        self.position().map(IndexPosition::frontier)
+    }
+}
+
+/// The [`Loader`] replay applies through: the caller's loader for everything
+/// that touches storage (index blob reads and writes, the value WAL floor),
+/// with the frontier questions answered by [`ReplayFrontier`] instead of a
+/// live tracker.
+///
+/// No tracker exists while replay runs: the value WAL writer, which publishes
+/// `last_processed`, is created when replay finishes. A cell that a spill
+/// flushes must still record how far replay has come, so the frontier is the
+/// replay loop's own.
+struct ReplayLoader<'a, L: Loader> {
+    inner: &'a L,
+    frontier: &'a ReplayFrontier<L::Position>,
+}
+
+impl<L: Loader> Loader for ReplayLoader<'_, L> {
+    type Position = L::Position;
+    type Error = L::Error;
+
+    fn load(
+        &self,
+        ks: &KeySpaceDesc,
+        position: WalPosition,
+    ) -> Result<IndexTable<L::Position>, L::Error> {
+        self.inner.load(ks, position)
+    }
+
+    fn index_reader(&self, position: WalPosition) -> Result<WalRandomRead, L::Error> {
+        self.inner.index_reader(position)
+    }
+
+    fn index_scan_reader(&self, position: WalPosition) -> Result<WalRandomRead, L::Error> {
+        self.inner.index_scan_reader(position)
+    }
+
+    fn flush_supported(&self) -> bool {
+        self.inner.flush_supported()
+    }
+
+    fn flush(&self, ks: KeySpace, data: &IndexTable<L::Position>) -> Result<WalPosition, L::Error> {
+        self.inner.flush(ks, data)
+    }
+
+    fn last_processed(&self) -> <L::Position as IndexPosition>::Cut {
+        // Before the first frame there is nothing to be processed: `NONE` is
+        // the frontier before any write on every position type.
+        self.frontier
+            .cut()
+            .unwrap_or(<L::Position as IndexPosition>::Cut::NONE)
+    }
+
+    fn current(&self) -> <L::Position as IndexPosition>::Cut {
+        self.last_processed()
+    }
+
+    fn min_position(&self) -> <L::Position as IndexPosition>::Cut {
+        self.inner.min_position()
+    }
+
+    fn current_position(&self) -> L::Position {
+        // A spill only runs with a non-empty buffer, and every buffered entry
+        // came from a frame that advanced the frontier. The placeholder must
+        // order at or above every entry a flush merges, and the flush drops
+        // the entries at the cut itself (`retain_processed` keeps positions
+        // strictly below it), so the last applied position is that tail.
+        self.frontier.position().expect(
+            "replay asked for its tail position before applying a record; a spill cannot be empty",
+        )
+    }
+
+    fn flushed_at_bytes(&self, cut: <L::Position as IndexPosition>::Cut) -> u64 {
+        self.inner.flushed_at_bytes(cut)
+    }
+}
+
+/// Replays `source` into `large_table` and returns the source's output.
+///
+/// ## Bounded buffer
+///
+/// Replay accumulates a write per record and applies the buffer in bulk (one
+/// row lock per cell instead of one per record, one sort per cell). The buffer
+/// would otherwise hold every record between the control region's
+/// `last_position` and the WAL tail, which on a database whose snapshot lags
+/// its writes is the whole log: tens of GiB for a large fill, and the reason a
+/// reopen can exceed the memory of the fill itself.
+///
+/// So replay *spills*: when the buffer reaches
+/// [`LargeTable::replay_buffer_budget`] (the dirty bound the live write path
+/// already allows itself, one `max_dirty_keys` per cell) and no `BatchStart`
+/// group is open, it merges the buffer into the cells and flushes every cell
+/// above its bound synchronously on this thread, then continues with an empty
+/// buffer. Spilling only at a batch boundary keeps the end-of-stream cutoff
+/// correct: a group's members are applied inline into the buffer, so they are
+/// never split across a spill.
+///
+/// This deviates from the paper's §3.4 order, which starts the flusher threads
+/// only after replay. The spill keeps crash consistency: it stores no control
+/// region, the index blobs it writes lie above every position the stored
+/// control region names, and a crash before the next store reopens from the
+/// stored `replay_from` and replays the same records. The first snapshot after
+/// replay keeps the existing order (index WAL fsync, value WAL fsync, then the
+/// control region store), so the blobs a spill wrote become referenced only
+/// after they are durable.
 pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Position = P> + Sync>(
     large_table: &LargeTable<P>,
     key_shape: &KeyShape,
     mut source: S,
     metrics: &Metrics,
     loader: &L,
-) -> Result<S::Output, ReplayError<S::Error>> {
+) -> Result<S::Output, ReplayError<S::Error, L::Error>> {
+    let frontier = ReplayFrontier::<P>::new();
+    let loader = ReplayLoader {
+        inner: loader,
+        frontier: &frontier,
+    };
     let mut buffer = ReplayBuffer::<P>::new(key_shape);
     // Number of records still expected inside the currently-open BatchStart
     // group. `0` means we're not inside a batch.
@@ -156,8 +307,38 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
     // serves both as the `finish` rewind argument and as the apply-time cutoff
     // if replay terminates with a partial batch.
     let mut batch_start_position: Option<P> = None;
+    // Spills before this one; reported to the test hook only.
+    #[cfg(test)]
+    let mut spills: usize = 0;
 
-    while let Some(frame) = source.next().map_err(ReplayError::Source)? {
+    loop {
+        // Spill between frames, and only at a batch boundary: a `BatchStart`
+        // group's members are applied inline, so they must reach the cells
+        // together or a later cutoff could not discard the whole group.
+        // `num_entries` overshoots the budget by at most the last frame's
+        // records.
+        if batch_remaining == 0 && loader.flush_supported() {
+            let buffered = buffer.num_entries();
+            if buffered >= large_table.replay_buffer_budget() {
+                #[cfg(test)]
+                let budget = large_table.replay_buffer_budget();
+                large_table
+                    .spill_replay_buffer(&mut buffer, &loader)
+                    .map_err(ReplayError::Index)?;
+                #[cfg(test)]
+                {
+                    spills += 1;
+                    hooks::after_spill(hooks::Spill {
+                        ordinal: spills,
+                        buffered,
+                        budget,
+                    });
+                }
+            }
+        }
+        let Some(frame) = source.next().map_err(ReplayError::Source)? else {
+            break;
+        };
         let (position, entry) = match frame {
             ReplayFrame::BatchStart { position, count } => {
                 // A batch opened inside another batch is a writer bug, exactly
@@ -189,6 +370,11 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
             }
             ReplayFrame::Entry { position, entry } => (position, entry),
         };
+
+        // The frame is applied (or deliberately skipped: a relocated copy, a
+        // destroyed keyspace). Publishing it here means a spill between
+        // frames flushes with a cut that covers everything replay has seen.
+        frontier.advance(position);
 
         // Inside a BatchStart group: apply inline and tick down the counter.
         // The `batch_start_position` carried forward lets us drop these
@@ -309,11 +495,14 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
     // If replay ended mid-batch, anything we already buffered at or after
     // `batch_start_position` is from an incomplete batch and must be
     // discarded. `None` (= complete or no batch) keeps everything.
-    large_table.apply_replay_buffer(buffer, batch_start_position, loader);
+    large_table.apply_replay_buffer(buffer, batch_start_position, &loader);
     source
         .finish(batch_start_position)
         .map_err(ReplayError::Source)
 }
+
+#[cfg(test)]
+pub(crate) mod hooks;
 
 #[cfg(test)]
 mod tests;
