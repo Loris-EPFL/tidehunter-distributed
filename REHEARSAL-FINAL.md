@@ -80,7 +80,7 @@ controller does.
 | distributed chunk f2 | 220 | 220 | 19:22:49-21:01:52 | `[chunk f2] exit 0, 220 of 220 cells checkpointed` |
 | native set | 198 | 198 | 21:07:09-21:23:29 | `{"cells": 198, "failures": 0}` |
 | native write rerun (WAL artifact) | 89 | 89 | 21:43-21:49 | 89 `native-wal-evidence.json`, all `available: true` |
-| native subset rerun | 5 | 3 run + 2 reused | 21:55-21:56 | `{"cells": 198, "failures": 0}` |
+| native subset rerun | 6 | 3 run + 3 reused | 21:55-21:56 | `{"cells": 198, "failures": 0}` |
 | validate | 418 | 418 | 22:08-22:15 | `{"cells": 418, "failed": 0, "memory_over_limit": [], "series": 96}` |
 
 Per question and owner count (all pass):
@@ -154,7 +154,7 @@ cell of the same shape.
   0 OOM kills. The owner `memory.high` counters (70,369 on o0, 21,296 on o1)
   are far below the limit and did not cause a kill.
 - The loop ext4 image grew to 78 GB during the run; `fstrim` on the mounted
-  loop released the freed blocks and root free space returned to 134 GiB.
+  loop released the freed blocks and root free space returned to 131 GiB.
 
 ## Kernel
 
