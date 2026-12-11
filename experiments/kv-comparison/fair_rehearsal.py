@@ -112,10 +112,10 @@ def dump_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def local_cells(max_keys):
-    """The desktop matrix with the local dataset cap applied to every cell."""
-    jobs = fair_campaign.matrix("desktop")
-    fair_campaign.validate_matrix("desktop", jobs)
+def local_cells(max_keys, profile="desktop"):
+    """The matrix of one profile with the local dataset cap on every cell."""
+    jobs = fair_campaign.matrix(profile)
+    fair_campaign.validate_matrix(profile, jobs)
     cells = []
     for job in jobs:
         job = copy.deepcopy(job)
@@ -123,7 +123,7 @@ def local_cells(max_keys):
             job["rehearsal_dataset_keys_from"] = job["keys"]
             job["keys"] = max_keys
         cells.append(job)
-    fair_campaign.validate_matrix("desktop", cells)
+    fair_campaign.validate_matrix(profile, cells)
     return cells
 
 
@@ -131,9 +131,9 @@ def local_cells(max_keys):
 # prepare
 # ---------------------------------------------------------------------------
 
-def prepare(root, max_keys):
+def prepare(root, max_keys, profile="desktop"):
     root.mkdir(parents=True, exist_ok=False)
-    cells = local_cells(max_keys)
+    cells = local_cells(max_keys, profile)
     # A failing family stops its chunk; run the cheap capacity and write-shape
     # cells first and the batch and get_many families last, so a failure blocks
     # fewer remaining cells.
@@ -147,7 +147,7 @@ def prepare(root, max_keys):
     distributed = sorted((job for job in cells if job["backend"] != "native"),
                          key=priority)
     native = [job for job in cells if job["backend"] == "native"]
-    dump_json(root / "cells.json", {"profile": "desktop", "max_keys": max_keys,
+    dump_json(root / "cells.json", {"profile": profile, "max_keys": max_keys,
                                     "cells": cells})
     dump_json(root / "distributed-jobs.json", {"jobs": distributed})
     dump_json(root / "native-jobs.json", {"jobs": native})
@@ -610,6 +610,58 @@ def memory_violations(memory):
     return violations
 
 
+WRITE_COUNTERS = ("leased_frame_encoded_bytes", "leased_payload_bytes",
+                  "leased_packed_overlapped_writes", "write_eio_retries",
+                  "write_eio_exhausted")
+WRITE_HISTOGRAMS = ("leased_frame_member_buckets", "leased_frame_batch_buckets",
+                    "leased_frame_last_block_buckets")
+
+
+def write_evidence(job, case_dir):
+    """The space/frame counters a write cell must carry in its window evidence.
+
+    Distributed cells read the end-gate `measurement-read-evidence.json`
+    counters and histograms; native cells read the sampled logical WAL and the
+    Value-WAL file bytes. A read-only cell has no write evidence.
+    """
+    mix = job.get("mix") or {}
+    if not ((mix.get("put") or 0) + (mix.get("put_batch") or 0)):
+        return None
+    case_dir = Path(case_dir)
+    evidence_path = case_dir / "result/measurement-read-evidence.json"
+    evidence = load_json(evidence_path) if evidence_path.is_file() else {}
+    space = cloud_campaign.write_space_evidence(job, evidence, case_dir)
+    missing = []
+    if job["backend"] == "native":
+        native_wal = case_dir / "native-wal-evidence.json"
+        if not native_wal.is_file():
+            missing.append("native-wal-evidence.json")
+        if type(space.get("value_wal_file_bytes")) is not int:
+            missing.append("value_wal_file_bytes")
+        return {"space": space, "missing": missing}
+    counters = (evidence.get("live_nvmeof") or {}).get("counters") or {}
+    for name in WRITE_COUNTERS:
+        if type(counters.get(name)) is not int:
+            missing.append(name)
+    buckets = ((evidence.get("live_nvmeof_histograms") or {}).get("buckets") or {})
+    for name in WRITE_HISTOGRAMS:
+        values = buckets.get(name)
+        # A bucket array is evidence when it is present and well formed. The
+        # last-block buckets are legitimately all zero in a cell whose frames
+        # never cross a fragment end, so only the member buckets must be
+        # populated by a write cell.
+        if (not isinstance(values, list) or not values
+                or not all(type(value) is int and value >= 0 for value in values)):
+            missing.append(name)
+        elif name == "leased_frame_member_buckets" and sum(values) <= 0:
+            missing.append(name)
+    result = {"space": space, "missing": missing,
+              "eio_retries": counters.get("write_eio_retries"),
+              "eio_exhausted": counters.get("write_eio_exhausted"),
+              "overlapped": counters.get("leased_packed_overlapped_writes")}
+    return result
+
+
 def merge_rows(previous, rows, all_cells, selected):
     """Rows of a previous report plus the re-validated cells.
 
@@ -674,6 +726,10 @@ def validate(root, only=(), replace=False):
         case_dir = Path(case_dir)
         verdict = artifact_verdict(case_dir, replay)
         row.update(verdict)
+        evidence = write_evidence(job, case_dir)
+        if evidence is not None:
+            row["write_evidence"] = evidence
+            verdict["missing"] = verdict["missing"] + evidence["missing"]
         row["status"] = "pass" if verdict["completed"] and not verdict["missing"] else "fail"
         if job.get("fair_role") == "native_twin":
             source = job["fair_twin_source"]
@@ -685,6 +741,15 @@ def validate(root, only=(), replace=False):
                 if differences:
                     row["status"] = "fail"
         rows.append(row)
+
+    profile_name = (load_json(root / "cells.json").get("profile") or "desktop")
+    pack_problems = {}
+    if any(job.get("fair_role") == "pack_arm" for job in all_cells):
+        pack_problems = fair_campaign.pack_parity(profile_name)
+        for row in rows:
+            if row["case_id"] in pack_problems:
+                row["status"] = "fail"
+                row["pack_problem"] = pack_problems[row["case_id"]]
 
     series = {}
     for key, jobs in series_groups(cells).items():
@@ -730,6 +795,7 @@ def validate(root, only=(), replace=False):
     if {row["case_id"] for row in rows} != order:
         raise ValueError("validated rows do not match the cell list")
     report = {"cells": rows, "series": series, "memory": memory,
+              "pack_parity": pack_problems,
               "memory_over_limit": {name: items for name, items in over.items() if items},
               "native_memory": native_memory}
     dump_json(root / "validation.json", report)
@@ -777,6 +843,9 @@ def main(argv=None):
     parser.add_argument("--tag", action="append", default=[])
     parser.add_argument("--hours", type=float, default=4)
     parser.add_argument("--max-keys", type=int, default=MAX_KEYS_DEFAULT)
+    parser.add_argument("--profile", choices=sorted(fair_campaign.PROFILES),
+                        default="desktop",
+                        help="fair profile to prepare or validate")
     parser.add_argument("--revision", default=os.environ.get("TH_SOURCE_REVISION"))
     parser.add_argument("--cpus", default="")
     parser.add_argument("--only", action="append", default=[],
@@ -791,7 +860,7 @@ def main(argv=None):
     if args.root is None:
         fail("--root is required")
     if args.command == "prepare":
-        return prepare(args.root, args.max_keys)
+        return prepare(args.root, args.max_keys, args.profile)
     if args.command == "distributed":
         if args.binary is None or args.libs is None or not args.tag:
             fail("distributed needs --binary, --libs and --tag")

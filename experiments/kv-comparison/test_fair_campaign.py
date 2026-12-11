@@ -390,6 +390,41 @@ class FairMatrix(unittest.TestCase):
             {job["case_id"] for job in fair_campaign.matrix("cloud-fit")
              if job.get("fair_role") != "pack_arm"})
 
+    def test_the_final_desktop_profile_covers_owners_and_the_subset(self):
+        jobs = fair_campaign.matrix("desktop-final")
+        summary = fair_campaign.validate_matrix("desktop-final", jobs)
+        self.assertEqual(summary["cells"], len(jobs))
+        packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
+        by_owner = {}
+        for job in packs:
+            by_owner.setdefault(job["fair_question"], set()).add(job["owner_count"])
+        self.assertEqual(by_owner["q1"], {1, 2})
+        self.assertEqual(by_owner["q2"], {1, 2})
+        q1_pack = [job for job in packs if job["fair_question"] == "q1"]
+        self.assertEqual(
+            {job["concurrency"] for job in q1_pack}, {1, 4, 8, 16})
+        self.assertEqual({job["value_size"] for job in q1_pack}, {64, 1024})
+        subset = [job for job in jobs if job.get("fair_subset")]
+        self.assertEqual({job.get("owner_count") for job in subset
+                          if job["backend"] != "native"}, {5})
+        self.assertEqual({job["fair_question"] for job in subset}, {"q1", "q5", "q6"})
+        twins = {job["fair_twin_source"] for job in jobs
+                 if job.get("fair_role") == "native_twin"}
+        self.assertTrue({job["case_id"] for job in subset if job["backend"] != "native"}
+                        <= twins)
+        self.assertEqual(fair_campaign.pack_parity("desktop-final"), {})
+
+    def test_a_pack_arm_at_a_second_owner_has_its_off_control(self):
+        jobs = fair_campaign.matrix("desktop-final")
+        by_id = {job["case_id"]: job for job in jobs}
+        two_owner = [job for job in jobs if job.get("fair_role") == "pack_arm"
+                     and job.get("owner_count") == 2]
+        self.assertTrue(two_owner)
+        for pack in two_owner:
+            control = by_id[pack["fair_control_case"]]
+            self.assertEqual(control["owner_count"], 2)
+            self.assertNotIn("frame_packing", control)
+
     def test_active_owner_count_refuses_a_tampered_fair_cell(self):
         job = next(job for job in fair_campaign.matrix("cloud-fit")
                    if job["backend"] != "native")

@@ -109,6 +109,50 @@ class CommandTests(unittest.TestCase):
                              Path(fair_rehearsal.DRIVER_WORK_DEFAULT))
 
 
+class WriteEvidenceTests(unittest.TestCase):
+    def job(self, backend="tidehunter"):
+        return {"backend": backend, "fair_role": "source", "value_size": 64,
+                "measurement_operations": 100, "batch_size": 32,
+                "mix": {"put": 100, "put_batch": 0}, "case_id": "x"}
+
+    def test_missing_counters_are_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = Path(directory)
+            (case / "result").mkdir()
+            fair_rehearsal.dump_json(case / "result/measurement-read-evidence.json",
+                                     {"live_nvmeof": {"available": True, "counters": {}}})
+            evidence = fair_rehearsal.write_evidence(self.job(), case)
+        for name in fair_rehearsal.WRITE_COUNTERS + fair_rehearsal.WRITE_HISTOGRAMS:
+            self.assertIn(name, evidence["missing"])
+
+    def test_present_counters_and_histograms_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = Path(directory)
+            (case / "result").mkdir()
+            counters = {name: 10 for name in fair_rehearsal.WRITE_COUNTERS}
+            counters.update(leased_bytes=6400, leased_frames=10,
+                            leased_frame_encoded_bytes=6000,
+                            leased_payload_bytes=5000,
+                            leased_frame_batches=12,
+                            leased_packed_overlapped_writes=0)
+            buckets = {name: [0, 5, 5] for name in fair_rehearsal.WRITE_HISTOGRAMS}
+            # A pack cell's last-block buckets may be all zero; it still passes.
+            buckets["leased_frame_last_block_buckets"] = [0, 0, 0]
+            fair_rehearsal.dump_json(
+                case / "result/measurement-read-evidence.json",
+                {"live_nvmeof": {"available": True, "counters": counters},
+                 "live_nvmeof_histograms": {"available": True, "buckets": buckets}})
+            evidence = fair_rehearsal.write_evidence(self.job(), case)
+        self.assertEqual(evidence["missing"], [])
+        self.assertEqual(evidence["space"]["leased_bytes"], 6400)
+        self.assertEqual(evidence["space"]["leased_payload_bytes"], 5000)
+
+    def test_a_read_only_cell_has_no_write_evidence(self):
+        job = self.job()
+        job["mix"] = {"put": 0, "put_batch": 0, "read": 100}
+        self.assertIsNone(fair_rehearsal.write_evidence(job, "/nonexistent"))
+
+
 class ParityTests(unittest.TestCase):
     def config(self, backend):
         return {"backend": {"kind": backend}, "case_id": backend + "-case",

@@ -209,7 +209,42 @@ PROFILES = {
         "desktop_replay_scope": "distributed and native: the rehearsal route "
                                 "prepares the live NVMe-oF remote configuration",
     },
+    # The final pre-launch desktop rehearsal: every family at both owner
+    # counts, the frame-packing arm at 1 and 2 owners, and a five-owner
+    # subset that exercises the scale-out route. It runs on the cloud
+    # package's binary; it is not a launchable cloud profile.
+    "desktop-final": {
+        "name": "desktop-final",
+        "launchable": False,
+        "repetitions": 1,
+        "sealed_repetitions": 1,
+        "owners": (1, 2),
+        "all_owners": True,
+        "pack_owners": (1, 2),
+        "subset_owners": (5,),
+        "measurement_seconds": 0,
+        "warmup_seconds": 0,
+        "ladder_measurement_seconds": 10,
+        "ladder_warmup_seconds": 2,
+        "replay_depths": (1, 4),
+        "replay_repetitions": DESKTOP_REPLAY_REPETITIONS,
+        "replay_seconds": 15,
+        "in_memory_bytes": DESKTOP_IN_MEMORY_BYTES,
+        "in_memory_keys_max": DESKTOP_IN_MEMORY_KEYS_MAX,
+        "closed_loop_calls": DESKTOP_CLOSED_LOOP_CALLS,
+        "closed_loop_warmup": DESKTOP_CLOSED_LOOP_WARMUP_OPERATIONS,
+        "ladder_rates": DESKTOP_LADDER_RATES,
+        "windows": {"default": None},
+        "desktop_replay_scope": "distributed and native: the rehearsal route "
+                                "prepares the live NVMe-oF remote configuration",
+    },
 }
+
+DESKTOP_PROFILES = ("desktop", "desktop-final")
+
+
+def is_desktop(profile):
+    return profile["name"] in DESKTOP_PROFILES
 
 # Q1 operation set: the plan's read distributions, put-new, 50/50 and get_many.
 Q1_MIXES = (
@@ -273,6 +308,8 @@ def cell_selection(profile, question, owners, backend):
     """
     if profile["name"] == "desktop":
         return "fair_desktop"
+    if profile["name"] == "desktop-final":
+        return "fair_desktopfinal"
     tag = profile["name"].replace("-", "")
     family = "q4" if question == "q4" else "q3" if question == "q3" else "mem"
     role = "native" if backend == "native" else str(owners)
@@ -426,7 +463,8 @@ def q1_jobs(profile):
                 }
                 for repeat in range(profile["repetitions"]):
                     sources = []
-                    for owners in (profile["owners"] if concurrency in (1, 8)
+                    for owners in (profile["owners"] if profile.get("all_owners")
+                                   or concurrency in (1, 8)
                                    else (profile["owners"][0],)):
                         source = _cell(
                             jobs, profile, "q1", f"{label}-o{owners}",
@@ -436,7 +474,8 @@ def q1_jobs(profile):
                     _paired(jobs, sources, profile)
                     if mix_name == "put-new" and value_size in PACK_SIZES:
                         for control in sources:
-                            if control.get("owner_count") in PACK_OWNERS:
+                            if control.get("owner_count") in profile.get(
+                                    "pack_owners", PACK_OWNERS):
                                 _arm_cell(jobs, control, "q1")
     return jobs
 
@@ -444,7 +483,7 @@ def q1_jobs(profile):
 def distributed_backend(profile):
     """Distributed route of one profile: the leased live NVMe-oF fleet or the
     local trusted-TCP fixture."""
-    return "tidehunter" if profile["name"] == "desktop" else "tidehunter_nvme_rdma"
+    return "tidehunter" if is_desktop(profile) else "tidehunter_nvme_rdma"
 
 
 def q2_jobs(profile):
@@ -462,7 +501,9 @@ def q2_jobs(profile):
     for name, kind, value_size, mix in shapes:
         keys = in_memory_keys(profile, value_size)
         for rate in profile["ladder_rates"]:
-            for owners in (profile["owners"] if name == "read-1k" else (1,)):
+            for owners in (profile["owners"]
+                           if name == "read-1k" or profile.get("all_owners")
+                           else (1,)):
                 label = f"{name}-{int(rate)}-o{owners}"
                 shape = {
                     "keys": keys,
@@ -478,7 +519,8 @@ def q2_jobs(profile):
                 source["measurement_operations"] = ladder_ceiling(rate, seconds)
                 source["warmup_operations"] = ladder_ceiling(rate, warmup_seconds)
                 _twin(jobs, source, profile)
-                if name == "put-new-64" and owners in PACK_OWNERS:
+                if name == "put-new-64" and owners in profile.get(
+                        "pack_owners", PACK_OWNERS):
                     _arm_cell(jobs, source, "q2")
     return jobs
 
@@ -492,7 +534,7 @@ def ladder_ceiling(rate, seconds):
 
 def q3_jobs(profile):
     """Q3 scale-out: datasets larger than one host, distributed owners 1/2/5."""
-    if profile["name"] == "desktop":
+    if is_desktop(profile):
         return []  # sealed large-dataset images are a cloud-only cell family
     jobs = []
     value_size = 1024
@@ -545,7 +587,7 @@ def q3_jobs(profile):
 
 def q4_jobs(profile):
     """Q4 equal resources: the same total page cache, twice that dataset."""
-    if profile["name"] == "desktop":
+    if is_desktop(profile):
         return []  # the desktop cannot apply the host page-cache caps
     jobs = []
     keys = Q4_DATASET_BYTES // Q4_VALUE_SIZE
@@ -588,11 +630,13 @@ def q5_jobs(profile):
                     "max_encoded_bytes": max(3 * 1024**2,
                                              (1024 + 64) * batch_size + 4096)},
             }
-            source = _cell(
-                jobs, profile, "q5", label, owners=profile["owners"][0],
-                backend=distributed_backend(profile), shape=shape,
-                members=batch_size)
-            _twin(jobs, source, profile)
+            for owners in (profile["owners"] if profile.get("all_owners")
+                           else (profile["owners"][0],)):
+                source = _cell(
+                    jobs, profile, "q5", f"{label}-o{owners}", owners=owners,
+                    backend=distributed_backend(profile), shape=shape,
+                    members=batch_size)
+                _twin(jobs, source, profile)
     return jobs
 
 
@@ -600,7 +644,8 @@ def q6_jobs(profile):
     """Q6 application: the hash-pinned Sui mainnet checkpoint replay."""
     jobs = []
     for depth in profile["replay_depths"]:
-        owners_list = (1,) if profile["name"] == "desktop" else profile["owners"]
+        owners_list = (profile["owners"] if profile.get("all_owners")
+                       else (1,) if is_desktop(profile) else profile["owners"])
         for owners in owners_list:
             label = f"replay-k{depth}-o{owners}"
             backend = distributed_backend(profile)
@@ -641,6 +686,70 @@ def q6_jobs(profile):
     return jobs
 
 
+def five_owner_jobs(profile):
+    """The five-owner scale-out subset of the final rehearsal.
+
+    Two write points and two read points of Q1, one complete-batch cell and one
+    replay at depth 4, all on five logical owners. They exist only for a
+    profile that states `subset_owners`.
+    """
+    if 5 not in profile.get("subset_owners", ()):
+        return []
+    jobs = []
+    owners = 5
+    keys_1k = in_memory_keys(profile, 1024)
+    for mix_name, mix in (("put-new", cloud_campaign.mix(put=100)),
+                          ("read-uniform", cloud_campaign.mix(read=100))):
+        for concurrency in (1, 16):
+            shape = {"keys": keys_1k, "value_size": 1024,
+                     "concurrency": concurrency, "distribution": "uniform",
+                     "mix": copy.deepcopy(mix)}
+            if mix_name == "put-new":
+                shape["put_key_policy"] = "new"
+            source = _cell(jobs, profile, "q1",
+                           f"subset-{mix_name}-s1024-c{concurrency}-o5",
+                           owners=owners, backend=distributed_backend(profile),
+                           shape=shape)
+            source["fair_subset"] = True
+            _twin(jobs, source, profile)
+    shape = {"keys": keys_1k, "value_size": 1024, "concurrency": 1,
+             "batch_size": 32, "distribution": "uniform",
+             "mix": cloud_campaign.mix(put_batch=100),
+             "batch_limits": {"max_operations": 32,
+                              "max_encoded_bytes": max(3 * 1024**2,
+                                                       (1024 + 64) * 32 + 4096)}}
+    source = _cell(jobs, profile, "q5", "subset-put-batch32-c1-o5",
+                   owners=owners, backend=distributed_backend(profile),
+                   shape=shape, members=32)
+    source["fair_subset"] = True
+    _twin(jobs, source, profile)
+    job = _base(distributed_backend(profile), owners)
+    job["case_kind"] = "mainnet_replay"
+    job["native_wal_geometry"] = "small"
+    job["checkpoint_pipeline_depth"] = 4
+    job["concurrency"] = 1
+    job["caller_dispatch"] = True
+    job["client_shards"] = 1
+    job["measurement_operations"] = 1
+    job["warmup_operations"] = 0
+    job["measurement_seconds"] = 0
+    job["warmup_seconds"] = 0
+    job["repetitions"] = profile["replay_repetitions"]
+    job["minimum_measurement_seconds"] = profile["replay_seconds"]
+    job["replay_node_db_id"] = 0
+    job["measurement_sizing"] = {"case_deadline_seconds": 600}
+    job["fair_question"] = "q6"
+    job["fair_label"] = "subset-replay-k4-o5"
+    job["fair_role"] = "source"
+    job["fair_subset"] = True
+    selection = cell_selection(profile, "q6", owners, distributed_backend(profile))
+    cloned = cloud_campaign._clone_job(
+        jobs, selection, job, selection, case_label="q6-subset-replay-k4-o5",
+        profile=f"{selection}-q6-subset-replay-k4-o5-{job['backend']}", repeat=0)
+    _twin(jobs, cloned, profile)
+    return jobs
+
+
 def matrix(profile_name, *, include_pack=True):
     """The exact cell list of one profile, sources and native twins.
 
@@ -650,7 +759,8 @@ def matrix(profile_name, *, include_pack=True):
     profile = profile_for(profile_name)
     omitted = set(profile.get("omit_questions", ()))
     jobs = []
-    for builder in (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs):
+    for builder in (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs,
+                    five_owner_jobs):
         jobs.extend(job for job in builder(profile)
                     if job["fair_question"] not in omitted)
     if not include_pack:
@@ -701,10 +811,13 @@ def _validate_cell(profile, job):
             raise ValueError("the pack arm covers single-put Q1 and Q2 cells only")
     if job.get("fair_role") == "pack_arm" and "frame_packing" not in job:
         raise ValueError("a pack arm must state frame_packing")
+    allowed_owners = set(profile["owners"])
+    if job.get("fair_subset"):
+        allowed_owners |= set(profile.get("subset_owners", ()))
     if job.get("case_kind") == "mainnet_replay":
         if job.get("checkpoint_pipeline_depth") not in profile["replay_depths"]:
             raise ValueError("replay depth is outside the profile")
-        if job.get("owner_count", profile["owners"][0]) not in profile["owners"]:
+        if job.get("owner_count", profile["owners"][0]) not in allowed_owners:
             raise ValueError("replay owner count is outside the profile")
         return
     seconds = job.get("measurement_seconds", 0)
@@ -727,12 +840,12 @@ def _validate_cell(profile, job):
     if job["measurement_operations"] <= 0:
         raise ValueError("fair cell needs a positive measurement ceiling")
     dataset_bytes = job["keys"] * job["value_size"]
-    if profile["name"] == "desktop":
+    if is_desktop(profile):
         if job.get("dataset_kind") != "in_memory":
             raise ValueError("the desktop profile rehearses in-memory datasets only")
         if dataset_bytes > profile["in_memory_bytes"]:
             raise ValueError("desktop dataset exceeds its 4 GiB bound")
-        if job.get("owner_count", profile["owners"][0]) not in profile["owners"]:
+        if job.get("owner_count", profile["owners"][0]) not in allowed_owners:
             raise ValueError("desktop owner count is outside the profile")
         if job["repeat"] != 0:
             raise ValueError("the desktop profile has one repetition")
@@ -841,12 +954,13 @@ def _validate_profile(profile, jobs):
         extra = [job["case_id"] for job in jobs if identity(job) not in approved]
         if extra:
             raise ValueError("a trimmed fair profile adds cells outside the approved matrix")
-    if profile["name"] == "desktop":
+    if is_desktop(profile):
         if any(job["keys"] * job["value_size"] > DESKTOP_IN_MEMORY_BYTES
                for job in jobs if job.get("case_kind") != "mainnet_replay"):
             raise ValueError("desktop matrix exceeds its dataset bound")
         owners = {job["owner_count"] for job in jobs if "owner_count" in job}
-        if owners - set(profile["owners"]):
+        allowed = set(profile["owners"]) | set(profile.get("subset_owners", ()))
+        if owners - allowed:
             raise ValueError("desktop matrix owner count is outside the profile")
 
     rows = {job["case_id"]: cell_rows(job) for job in jobs}
