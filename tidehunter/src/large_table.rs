@@ -5,7 +5,7 @@ use crate::context::{KsContext, LookupResult, LookupSource, ReadType, WalEntryKi
 use crate::control::RelocateFiles;
 use crate::flusher::{FlushKind, IndexFlushCommand, IndexFlusher, RelocationFlush, handle_command};
 use crate::index::index_format::{Direction, IndexFormat, IndexIterCaches};
-use crate::index::index_table::{IndexTable, WriteOrder};
+use crate::index::index_table::{IndexTable, IndexWalPosition, WriteOrder};
 use crate::index::levels::{INLINE_LEVELS, IndexLevels};
 use crate::index::pending_table::{CommittedChange, PendingTable, Transaction};
 use crate::index::utils::{NextEntryResult, merge_levels_next_entry};
@@ -618,6 +618,61 @@ impl<P: IndexPosition> LargeTable<P> {
                 }
             });
         }
+    }
+
+    /// The number of entries WAL replay may hold before it spills them into
+    /// the cells: the dirty bound the live write path already allows itself,
+    /// one `max_dirty_keys` per cell. A prefix-addressed keyspace has a
+    /// data-dependent cell set, so it contributes the cells it holds (at
+    /// least one) and grows with the cells replay creates.
+    ///
+    /// Read at every spill point, not stored: the cell count of a
+    /// prefix-addressed keyspace changes as replay creates cells.
+    pub(crate) fn replay_buffer_budget(&self) -> usize {
+        self.table.iter().fold(0usize, |total, ks_table| {
+            let context = &ks_table.context;
+            let cells = match context.ks_config.key_type() {
+                KeyType::Uniform(config) => config.num_cells(&context.ks_config),
+                KeyType::PrefixedUniform(_) => ks_table.cell_index.read().len(),
+            };
+            total.saturating_add(cells.max(1).saturating_mul(context.max_dirty_keys()))
+        })
+    }
+
+    /// Apply the entries replay buffered so far and flush every cell that
+    /// crossed its dirty bound, so the next batch of records starts from an
+    /// empty buffer.
+    ///
+    /// Runs on the replay thread: replay has no readers and no flusher
+    /// threads yet, so each cell's merge and its flush happen under that
+    /// cell's row lock, one cell at a time. Cells below their bound keep
+    /// their entries in memory, exactly as they would on the live path.
+    ///
+    /// See [`Self::apply_replay_buffer`] for why the entries are merged
+    /// rather than replaced, and `wal_replay` for the budget and the
+    /// batch-boundary rule that makes a spill safe.
+    pub(crate) fn spill_replay_buffer<L: Loader<Position = P>>(
+        &self,
+        buffer: &mut ReplayBuffer<P>,
+        loader: &L,
+    ) -> Result<(), L::Error> {
+        for ks_idx in 0..buffer.num_keyspaces() {
+            let by_cell = buffer.take_ks(ks_idx);
+            if by_cell.is_empty() {
+                continue;
+            }
+            let ks_table = &self.table[ks_idx];
+            for (cell, entries) in by_cell {
+                let mutex_idx = ks_table.context.ks_config.mutex_for_cell(&cell);
+                let mut row = self.row_by_mutex(&ks_table.context, mutex_idx);
+                let entry = self.entry_mut(&mut row, &cell);
+                entry.merge_replay_buffer(entries, loader);
+                if self.too_many_dirty(entry) {
+                    entry.sync_flush(loader, RelocationFlush::None)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Apply a batch of pending operations that all share the same mutex shard,
@@ -2455,9 +2510,12 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     /// pushed in WAL order, so the cutoff resolves to a single
     /// `partition_point` + `truncate`.
     ///
-    /// During replay the cell is in `Empty` or `Unloaded` state (no
-    /// `maybe_load` call) and `entry.data` is the default IndexTable, so we
-    /// can replace it wholesale with a flat buffer built from the sorted
+    /// A cell with no in-memory index is in `Empty` state (no `maybe_load`
+    /// call) or holds only its blob (`Unloaded`), so its entries replace the
+    /// default IndexTable wholesale as one flat buffer built from the sorted
+    /// entries. A cell an earlier spill left an overlay in keeps it: those
+    /// entries are merged into, never replaced (`retain_unprocessed` clears
+    /// `flat`, so a spilled cell's unprocessed entries must live in `data`).
     fn apply_replay_buffer<L: Loader<Position = P>>(
         &mut self,
         mut entries: CellReplayBuffer<P>,
@@ -2472,14 +2530,15 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         if let Some(cutoff) = cutoff {
             let cut = entries.partition_point(|(_, iwp)| P::tagged_position(*iwp).precedes(cutoff));
             entries.truncate(cut);
-            if entries.is_empty() {
-                return;
-            }
         }
-        debug_assert!(
-            self.data.is_empty(),
-            "apply_replay_buffer expects a fresh entry — replay never auto-loads L0",
-        );
+        self.drop_covered_replay_entries(&mut entries);
+        if entries.is_empty() {
+            return;
+        }
+        if !self.data.is_empty() {
+            self.merge_replay_buffer(entries, loader);
+            return;
+        }
         // `entries` was pushed in write order, so `entries[0]` has the earliest
         // position for this cell — anchor `mark_dirty` on it. A fresh cell
         // anchors exactly: replay has no write in flight, so `mark_dirty`'s
@@ -2499,28 +2558,97 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         } else {
             self.state.mark_dirty();
         }
-        // highest-position (latest) write comes first; `dedup_by` then keeps
-        // exactly that entry per key.
+        Self::sort_and_dedup_replay_entries(&mut entries);
+        Self::record_replay_entries_in_bloom(&mut self.bloom_filter, &entries);
+        self.data = ArcCow::new_owned(IndexTable::from_sorted_entries(entries));
+        self.report_loaded_keys_count();
+    }
+
+    /// Merge a [`CellReplayBuffer`] into a cell that already holds replayed
+    /// data: an earlier spill applied entries to it, and a flush may have
+    /// written some of them to a blob and retained the rest in `data`. A
+    /// replacement would drop those retained entries (`retain_unprocessed`
+    /// clears `flat`, so they must live in `data`) and the cell's levels.
+    ///
+    /// The later write of a key wins and a tombstone stays a tombstone.
+    fn merge_replay_buffer<L: Loader<Position = P>>(
+        &mut self,
+        mut entries: CellReplayBuffer<P>,
+        loader: &L,
+    ) {
+        self.drop_covered_replay_entries(&mut entries);
+        if entries.is_empty() {
+            return;
+        }
+        // The fresh-cell branch of `apply_replay_buffer` never reaches here,
+        // but a spill may be the first thing replay applies to an `Empty`
+        // cell with a non-empty buffer; anchor it exactly as that branch does.
+        if self.state.is_empty() {
+            let first_position = P::tagged_update_position(entries[0].1);
+            self.mark_dirty(
+                first_position,
+                |cut| loader.flushed_at_bytes(cut),
+                || first_position.frontier(),
+            );
+        } else {
+            self.state.mark_dirty();
+        }
+        Self::sort_and_dedup_replay_entries(&mut entries);
+        Self::record_replay_entries_in_bloom(&mut self.bloom_filter, &entries);
+        // One entry per key survives the dedup, so this table never holds two
+        // positions of a key and `checked_insert`'s ordering assertions hold.
+        let mut incoming = IndexTable::<P>::default();
+        for (key, iwp) in entries {
+            let position = P::tagged_position(iwp);
+            if P::tagged_is_removed(iwp) {
+                incoming.remove(key, position);
+            } else {
+                incoming.insert(key, position);
+            }
+        }
+        self.data.make_mut().merge_dirty_no_clean(&incoming);
+        self.report_loaded_keys_count();
+    }
+
+    /// Drop the replayed entries the cell's own blob already covers: every
+    /// position below `last_processed`. The blob holds the newer position of
+    /// every such key (it covers everything below the frontier). Replay
+    /// reaches them when it starts below a frontier its control region
+    /// recorded: letting them into the overlay would shadow the blob on reads
+    /// and, worse, a flush would write the older position over the newer one.
+    fn drop_covered_replay_entries(&self, entries: &mut CellReplayBuffer<P>) {
+        let frontier = self.last_processed;
+        entries.retain(|(_, iwp)| !P::tagged_position(*iwp).below(frontier));
+    }
+
+    /// Resolve the replay buffer's per-key overwrites: entries were pushed in
+    /// write order, so sorting by key with the newest position first lets
+    /// `dedup_by` keep exactly the latest write of each key.
+    fn sort_and_dedup_replay_entries(entries: &mut CellReplayBuffer<P>) {
         entries.sort_unstable_by(|a, b| {
             a.0.as_ref()
                 .cmp(b.0.as_ref())
                 .then_with(|| P::tagged_position(b.1).cmp(&P::tagged_position(a.1)))
         });
         entries.dedup_by(|a, b| a.0.as_ref() == b.0.as_ref());
-        if let Some(bloom_filter) = &mut self.bloom_filter {
-            // Match the live path: only inserts populate the bloom; tombstones
-            // do not. A key whose last replay write is a `Removed` tombstone
-            // and that has no value in any deeper level would otherwise show
-            // up as a false-positive "maybe present" until the next bloom
-            // rebuild.
-            for (key, iwp) in entries.iter() {
+    }
+
+    /// Record the entries' keys in the cell's bloom filter. Match the live
+    /// path: only inserts populate the bloom; tombstones do not. A key whose
+    /// last replay write is a `Removed` tombstone and that has no value in any
+    /// deeper level would otherwise show up as a false-positive "maybe
+    /// present" until the next bloom rebuild.
+    fn record_replay_entries_in_bloom(
+        bloom_filter: &mut Option<BloomFilter>,
+        entries: &[(Bytes, IndexWalPosition<P>)],
+    ) {
+        if let Some(bloom_filter) = bloom_filter {
+            for (key, iwp) in entries {
                 if !P::tagged_is_removed(*iwp) {
                     bloom_filter.insert(&key.as_ref());
                 }
             }
         }
-        self.data = ArcCow::new_owned(IndexTable::from_sorted_entries(entries));
-        self.report_loaded_keys_count();
     }
 
     fn promote_pending(&mut self) {
