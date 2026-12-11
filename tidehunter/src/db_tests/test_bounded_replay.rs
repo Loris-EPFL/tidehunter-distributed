@@ -341,6 +341,8 @@ fn a_spill_flushes_sharded_levels_and_reproduces_the_contents() {
     let config = Arc::new(config);
     let dir = tempdir::TempDir::new("replay-sharded").unwrap();
 
+    // No control region: the reopen replays the whole log, so it spills. A
+    // stored region could start replay at the tail and skip every record.
     let expected = {
         let db = Db::open(
             dir.path(),
@@ -359,14 +361,19 @@ fn a_spill_flushes_sharded_levels_and_reproduces_the_contents() {
         }
         let expected = read_all(&db);
         db.wal_writer.wal_tracker_barrier();
-        db.rebuild_control_region().unwrap();
         expected
     };
 
     let spills = Rc::new(RefCell::new(Vec::new()));
     let log = spills.clone();
     let hook = hooks::install(move |spill| log.borrow_mut().push(*spill));
-    let db = Db::open(dir.path(), tiny_budget_shape(), config, Metrics::new()).unwrap();
+    let db = Db::open(
+        dir.path(),
+        tiny_budget_shape(),
+        config.clone(),
+        Metrics::new(),
+    )
+    .unwrap();
     drop(hook);
 
     assert!(
@@ -377,6 +384,17 @@ fn a_spill_flushes_sharded_levels_and_reproduces_the_contents() {
         read_all(&db),
         expected,
         "a spill that re-shards a cell must keep its contents"
+    );
+
+    // The first snapshot after the spill must persist the sharded state.
+    db.wal_writer.wal_tracker_barrier();
+    db.rebuild_control_region().unwrap();
+    drop(db);
+    let db = Db::open(dir.path(), tiny_budget_shape(), config, Metrics::new()).unwrap();
+    assert_eq!(
+        read_all(&db),
+        expected,
+        "the snapshot of a spilled sharded cell must persist its contents"
     );
 }
 
