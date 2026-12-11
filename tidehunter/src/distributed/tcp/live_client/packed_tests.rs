@@ -211,6 +211,20 @@ impl ScriptedPages {
     }
 }
 
+
+/// A page-write record for the scripted state machine, with a deadline that
+/// does not fire during the test.
+fn scripted_write(id: u64, start: u64, end: u64, through: u64) -> PackedPendingWrite {
+    PackedPendingWrite {
+        id,
+        start,
+        end,
+        through,
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        submitted_at: std::time::Instant::now(),
+    }
+}
+
 /// The exported page size: one packed page write covers whole pages of it.
 fn page_end() -> u64 {
     crate::distributed::group::packed::PACKED_PAGE_BYTES
@@ -232,12 +246,10 @@ fn same_page_writes_never_overlap_and_fresh_pages_do() {
         .flush_range(2, u64::MAX)
         .expect("the first page is writable");
     assert_eq!((base, end), (0, page_end()), "the first write is page 0");
-    scripted.pages.inflight.push(PackedPendingWrite {
-        id: 7,
-        start: base,
-        end,
-        through: filled,
-    });
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(7, base, end, filled));
     assert!(
         !scripted.pages.can_flush(2),
         "nothing appended above the page in flight"
@@ -261,12 +273,10 @@ fn same_page_writes_never_overlap_and_fresh_pages_do() {
         fresh_end <= page_end() * 2,
         "the fresh write covers only the page it starts in: {fresh_end}"
     );
-    scripted.pages.inflight.push(PackedPendingWrite {
-        id: 8,
-        start: fresh_start,
-        end: fresh_end,
-        through: scripted.appended,
-    });
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(8, fresh_start, fresh_end, scripted.appended));
     for (start, end) in [(base, end), (fresh_start, fresh_end)] {
         assert!(
             start.is_multiple_of(page_end()) && end.is_multiple_of(page_end()),
@@ -301,24 +311,20 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
         .pages
         .flush_range(2, u64::MAX)
         .expect("page 0");
-    scripted.pages.inflight.push(PackedPendingWrite {
-        id: 1,
-        start: first_start,
-        end: first_end,
-        through: first_fill,
-    });
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(1, first_start, first_end, first_fill));
     let (cross_start, cross_end) = scripted.push(sequence);
     assert!(cross_start <= page_end() && cross_end > page_end());
     let (fresh_start, fresh_end) = scripted
         .pages
         .flush_range(2, u64::MAX)
         .expect("fresh page");
-    scripted.pages.inflight.push(PackedPendingWrite {
-        id: 2,
-        start: fresh_start,
-        end: fresh_end,
-        through: scripted.appended,
-    });
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(2, fresh_start, fresh_end, scripted.appended));
     // The fresh page completes first: it lies above a hole, so the contiguous
     // frontier does not move.
     assert_eq!(
@@ -372,12 +378,12 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
         (0, page_end() * 2),
         "the rewrite starts at page 0 and covers every appended page"
     );
-    scripted.pages.inflight.push(PackedPendingWrite {
-        id: 3,
-        start: rewrite_start,
-        end: rewrite_end,
-        through: scripted.appended.min(rewrite_end),
-    });
+    scripted.pages.inflight.push(scripted_write(
+        3,
+        rewrite_start,
+        rewrite_end,
+        scripted.appended.min(rewrite_end),
+    ));
     assert_eq!(
         scripted.pages.complete(3).map(|entry| entry.id),
         Some(3),
@@ -394,6 +400,35 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
 }
 
 #[test]
+fn a_fully_written_mid_page_frontier_is_not_flushable() {
+    // With nothing appended above the frontier the page prefix is already on
+    // disk. A flush there would only add device bytes and hold a page write in
+    // flight, so the switch could never observe a settled page.
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut scripted = ScriptedPages::new(fixture);
+    let mut sequence = 1;
+    scripted.fill_to(page_end(), &mut sequence);
+    let (start, end) = scripted
+        .pages
+        .flush_range(2, u64::MAX)
+        .expect("page 0");
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(1, start, end, scripted.appended));
+    scripted.pages.complete(1).expect("page 0 completed");
+    assert!(
+        scripted.pages.written_end < page_end(),
+        "the frontier sits mid-page"
+    );
+    assert_eq!(scripted.pages.written_end, scripted.appended);
+    assert!(
+        !scripted.pages.can_flush(2),
+        "nothing new is appended above the frontier"
+    );
+}
+
+#[test]
 fn target_inflight_one_reproduces_the_serial_page_sequence() {
     // §19.2: `target_inflight = 1` is exactly the single-page-write rule this
     // change relaxes: one write in flight, and nothing else until it completes.
@@ -405,12 +440,10 @@ fn target_inflight_one_reproduces_the_serial_page_sequence() {
         .pages
         .flush_range(1, u64::MAX)
         .expect("page 0");
-    scripted.pages.inflight.push(PackedPendingWrite {
-        id: 1,
-        start,
-        end,
-        through: scripted.appended,
-    });
+    scripted
+        .pages
+        .inflight
+        .push(scripted_write(1, start, end, scripted.appended));
     // A page's worth of appends above the write in flight still waits.
     while scripted.appended <= page_end() {
         scripted.push(sequence);
@@ -1026,7 +1059,8 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
 fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
     // Once the rollover is decided the grant must take no new bytes, or the
     // settle predicate would move while the switch waits for it. A frame that
-    // would still fit must therefore defer, not append.
+    // would still fit must therefore either defer or land in the next grant;
+    // it must never append to the closing one.
     let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
@@ -1042,6 +1076,12 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
             LeasedSubmit::Deferred(deferred) => {
                 deferred_once = true;
                 assert_eq!(deferred.len(), 1, "the deferred group is returned whole");
+                let (token, appended) = client
+                    .live_leased
+                    .current
+                    .as_ref()
+                    .map(|current| (current.lease.extent.token, current.cursor()))
+                    .expect("a closing grant");
                 assert!(
                     client
                         .live_leased
@@ -1050,33 +1090,33 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
                         .is_some_and(|current| current.rollover),
                     "the deferred turn decided the rollover"
                 );
-                // A 32-byte-value frame is 188 B and fits the closing grant.
-                let appended = client.live_leased.packed.appended_end();
-                let fits = client.live_leased.current.as_ref().is_some_and(|current| {
-                    current.lease.extent.end - current.cursor() >= 4096
-                });
-                if fits {
-                    assert!(
-                        matches!(
-                            client
-                                .submit_leased_group(
-                                    1,
-                                    vec![fixture.batch(1000 + sequence)],
-                                    &timeline,
-                                    2,
-                                    true,
-                                    false,
-                                )
-                                .expect("small packed submission"),
-                            LeasedSubmit::Deferred(_)
-                        ),
-                        "a frame that still fits is refused after the rollover is decided"
-                    );
-                    assert_eq!(
-                        client.live_leased.packed.appended_end(),
-                        appended,
-                        "the refused frame appended no byte to the closing grant"
-                    );
+                // A 32-byte-value frame is 188 B and would still fit.
+                match client
+                    .submit_leased_group(
+                        1,
+                        vec![fixture.batch(1000 + sequence)],
+                        &timeline,
+                        2,
+                        true,
+                        false,
+                    )
+                    .expect("small packed submission")
+                {
+                    LeasedSubmit::Deferred(_) => {
+                        let current = client.live_leased.current.as_ref().expect("grant");
+                        assert_eq!(
+                            (current.lease.extent.token, current.cursor()),
+                            (token, appended),
+                            "the refused frame appended no byte to the closing grant"
+                        );
+                    }
+                    LeasedSubmit::Submitted(_) => {
+                        let current = client.live_leased.current.as_ref().expect("grant");
+                        assert_ne!(
+                            current.lease.extent.token, token,
+                            "a submitted frame must not land in the closing grant"
+                        );
+                    }
                 }
                 client
                     .drain_leased_flights(&mut released, Some(&timeline))
@@ -1096,22 +1136,30 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
 #[test]
 fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
     // The worker keeps offering frames while the rollover is pending. Every
-    // turn must flush and defer, and the switch must run once the page writes
-    // in flight complete: no livelock, and every later frame lands above the
-    // closing grant.
+    // turn flushes and defers, and the switch runs once the page writes in
+    // flight complete: no livelock, and every frame lands in order.
     let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let timeline = WriteTimeline::default();
     let mut released = Vec::new();
     let mut switches = 0usize;
-    let mut closing_start = None;
+    let first_extent = client
+        .live_leased
+        .current
+        .as_ref()
+        .map(|current| current.lease.extent.start);
     for sequence in 0..48u64 {
-        let mut batch = fixture.batch(10_000 + sequence);
+        // Frames larger than half a page fill an extent in three frames, so the
+        // appends cross several rollovers inside this loop.
+        let mut batch = fixture.big_batch(10_000 + sequence);
         let mut turns = 0usize;
         loop {
             turns += 1;
-            assert!(turns < 64, "the rollover did not settle within bounded turns");
+            assert!(
+                turns < 64,
+                "the rollover did not settle within bounded turns"
+            );
             match client
                 .submit_leased_group(1, vec![batch], &timeline, 2, false, false)
                 .expect("packed submission")
@@ -1122,37 +1170,36 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
                     client
                         .drain_leased_flights(&mut released, Some(&timeline))
                         .expect("the deferred turn settles");
-                    if client.live_leased.closing.is_some() {
-                        closing_start = client
-                            .live_leased
-                            .closing
-                            .as_ref()
-                            .map(|closing| closing.lease.extent.start);
-                        client
-                            .wait_closing_extent(true)
-                            .expect("the switch completes");
-                        switches += 1;
-                    }
+                    client
+                        .wait_closing_extent(true)
+                        .expect("the switch completes");
+                    switches += 1;
                 }
             }
         }
-        if let Some(start) = closing_start
-            && client.live_leased.closing.is_none()
-        {
-            // The switch ran: this frame must lie above the closed grant.
-            let current = client
-                .live_leased
-                .current
-                .as_ref()
-                .expect("a current extent");
-            assert!(
-                current.lease.extent.start >= start,
-                "the frame landed in the retired grant"
-            );
-        }
     }
-    assert!(switches > 0, "the frames crossed at least one extent");
+    assert!(switches > 0, "the appends crossed at least one extent");
+    let last_extent = client
+        .live_leased
+        .current
+        .as_ref()
+        .map(|current| current.lease.extent.start);
+    assert!(
+        last_extent > first_extent,
+        "the frames advanced past the first grant"
+    );
     client
         .drain_leased_flights(&mut released, Some(&timeline))
         .expect("the last extent drains");
+    assert_eq!(released.len(), 48, "every frame releases exactly once");
+    // Receipt order proves every frame landed in reservation order across the
+    // switch: no frame was appended behind the retired grant.
+    let offsets: Vec<u64> = released
+        .iter()
+        .map(|(_, receipts)| receipts[0].appended().address().offset)
+        .collect();
+    assert!(
+        offsets.windows(2).all(|pair| pair[0] < pair[1]),
+        "receipt offsets ascend across the rollover: {offsets:?}"
+    );
 }

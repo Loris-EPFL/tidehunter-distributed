@@ -1339,6 +1339,9 @@ impl Client {
                     slot.deadline = deadline;
                 }
             }
+            for write in &mut self.live_leased.packed.inflight {
+                write.deadline = deadline;
+            }
             if let Some((id, covers, _)) = self.live_leased.flush_in_flight {
                 self.live_leased.flush_in_flight = Some((id, covers, deadline));
             }

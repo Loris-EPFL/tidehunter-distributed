@@ -780,6 +780,11 @@ struct PackedPendingWrite {
     /// Absolute end of the frame bytes the write covers. Bytes of its last
     /// page at or above it are the zero padding of the page write.
     through: u64,
+    /// The submission's I/O deadline and instant: a page write owes one CQE
+    /// exactly like a frame, so a wait parks on it and an expiry takes the
+    /// same failure path.
+    deadline: Instant,
+    submitted_at: Instant,
 }
 
 /// Packed frame assembly and page rewrite state of one extent grant.
@@ -884,6 +889,12 @@ impl PackedPages {
     /// its next rewrite.
     fn flush_range(&self, limit: usize, max_write: u64) -> Option<(u64, u64)> {
         if self.inflight.len() >= limit {
+            return None;
+        }
+        // Nothing appended above every submitted fill point: the frontier's
+        // page prefix is already on disk, so a rewrite would only add device
+        // bytes and keep a page write in flight for no new frame.
+        if self.unwritten_bytes() == 0 {
             return None;
         }
         // Writes are submitted in increasing page order, so the highest
@@ -991,6 +1002,13 @@ impl PackedPages {
             self.start = keep_from;
         }
     }
+}
+
+/// The earliest deadline of a packed page write the device still owes. A free
+/// function so a caller can borrow `packed` beside the writer's mutable queue
+/// borrow, exactly as `slot_has_flight` does.
+fn packed_write_deadline(packed: &PackedPages) -> Option<Instant> {
+    packed.inflight.iter().map(|write| write.deadline).min()
 }
 
 /// Whether a slot's bytes have been handed to the device. A packed frame waits
@@ -3382,8 +3400,14 @@ impl super::Client {
     }
 
     pub(crate) fn leased_flights_in_flight(&self) -> usize {
-        self.live_leased.slots.len()
+        // A packed page write owes one CQE of its own, and it can outlive every
+        // slot it covers, so it counts as a flight for the wait gate.
+        self.live_leased
+            .slots
+            .len()
+            .saturating_add(self.live_leased.packed.inflight.len())
     }
+
 
     /// Attach a submitted frame's caller groups to its slot. Called by the
     /// worker on the submitting thread, before the next harvest, so the slot
@@ -3493,10 +3517,12 @@ impl super::Client {
         use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
-        if self.live_leased.slots.is_empty() {
+        if self.live_leased.slots.is_empty() && self.live_leased.packed.inflight.is_empty() {
             // A wake CQE can remain here: the ring poll fires on producer and
             // committer writes even with no frame in flight. It can make one
-            // wait return immediately; the next non-empty pass reaps it.
+            // wait return immediately; the next non-empty pass reaps it. A
+            // page write can outlive every slot it covers (a resume rewrote
+            // those bytes), and its own CQE still has to be harvested.
             return Ok(());
         }
         // The pre-harvest probe and the trailing probes take separate samples:
@@ -3512,6 +3538,7 @@ impl super::Client {
                     && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
             })
             .is_some_and(|slot| now >= slot.deadline)
+            || packed_write_deadline(&self.live_leased.packed).is_some_and(|at| now >= at)
         {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
@@ -3799,6 +3826,8 @@ impl super::Client {
                     && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
             })
             .is_some_and(|slot| harvested_at >= slot.deadline)
+            || packed_write_deadline(&self.live_leased.packed)
+                .is_some_and(|at| harvested_at >= at)
         {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
@@ -4173,7 +4202,9 @@ impl super::Client {
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = (|| {
-            while !self.live_leased.slots.is_empty() {
+            while !self.live_leased.slots.is_empty()
+                || !self.live_leased.packed.inflight.is_empty()
+            {
                 // A packed frame waits in its page until the flush policy
                 // fires. A drain is a lifecycle event, so flush the open page
                 // before waiting: otherwise its slots could never complete.
@@ -4221,6 +4252,9 @@ impl super::Client {
                     && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
             })
             .map(|slot| slot.deadline)
+            .into_iter()
+            .chain(packed_write_deadline(&self.live_leased.packed))
+            .min()
             .or_else(|| {
                 self.live_leased
                     .flush_in_flight
@@ -4242,6 +4276,7 @@ impl super::Client {
     /// wait may poll the work wake instead of entering the ring.
     fn leased_flight_outstanding(&self) -> bool {
         self.live_leased.flush_in_flight.is_some()
+            || !self.live_leased.packed.inflight.is_empty()
             || self.live_leased.slots.iter().any(|slot| {
                 !slot.completed
                     && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
@@ -4269,10 +4304,14 @@ impl super::Client {
             .live_leased
             .flush_in_flight
             .and(self.live_leased.flush_submitted_at);
-        match (slot, flush) {
-            (Some(slot), Some(flush)) => Some(slot.min(flush)),
-            (slot, flush) => slot.or(flush),
-        }
+        let packed = self
+            .live_leased
+            .packed
+            .inflight
+            .iter()
+            .map(|write| write.submitted_at)
+            .min();
+        [slot, flush, packed].into_iter().flatten().min()
     }
 
     /// Whether the pre-park spin can still see the next completion.
@@ -4695,7 +4734,7 @@ impl super::Client {
         let mut write_buf = self.live_leased.packed.buffer[local..local + copied].to_vec();
         write_buf.resize(write_len, 0);
         let offset = base % segment_bytes;
-        let (id, _deadline, _submitted_at, durable_at_completion, _) = self.submit_leased_frame(
+        let (id, deadline, submitted_at, durable_at_completion, _) = self.submit_leased_frame(
             offset,
             write_len,
             true,
@@ -4709,6 +4748,8 @@ impl super::Client {
             start: base,
             end: write_end,
             through,
+            deadline,
+            submitted_at,
         });
         if let Some(counters) = &self.live_counters {
             counters.record_leased_page(write_len as u64);
