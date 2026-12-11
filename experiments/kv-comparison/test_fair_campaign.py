@@ -291,13 +291,15 @@ class FairMatrix(unittest.TestCase):
         job = {"backend": "tidehunter_nvme_rdma", "measurement_operations": 1000,
                "value_size": 1024, "mix": {"put": 100}, "batch_size": 32}
         evidence = {"live_nvmeof": {"counters": {
-            "leased_bytes": 2_000_000, "leased_frames": 100,
+            "leased_bytes": 2_000_000, "leased_frame_encoded_bytes": 1_500_000,
+            "leased_frames": 100,
             "leased_frame_batches": 400, "leased_seal_members": 1000,
             "leased_seal_samples": 100, "leased_slots_in_flight": 750,
             "leased_slots_in_flight_samples": 100}}}
         space = cloud_campaign.write_space_evidence(job, evidence, "/tmp")
         self.assertEqual(space["payload_bytes"], 1000 * 1024)
-        self.assertAlmostEqual(space["write_amplification"], 2_000_000 / (1000 * 1024))
+        self.assertAlmostEqual(space["write_amplification"], 1_500_000 / (1000 * 1024))
+        self.assertAlmostEqual(space["leased_amplification"], 2_000_000 / (1000 * 1024))
         self.assertAlmostEqual(space["frame_batches_per_frame"], 4.0)
         self.assertAlmostEqual(space["frame_members_mean"], 10.0)
         self.assertAlmostEqual(space["frame_inflight_mean"], 7.5)

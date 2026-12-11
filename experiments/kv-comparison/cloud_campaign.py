@@ -3907,10 +3907,15 @@ def write_space_evidence(job, evidence, directory):
     batches = live.get("leased_frame_batches")
     if type(leased) is int and leased >= 0:
         result["leased_bytes"] = leased
-        result["write_amplification"] = leased / payload
+        result["leased_amplification"] = leased / payload
         if type(encoded) is int and 0 <= encoded <= leased:
+            # Written bytes are the frame-encoded bytes; the leased footprint
+            # is the reservation and carries block padding when packing is off.
             result["frame_encoded_bytes"] = encoded
             result["block_padding_share"] = (leased - encoded) / leased
+            result["write_amplification"] = encoded / payload
+        else:
+            result["write_amplification"] = leased / payload
         if type(members_bytes) is int and members_bytes > 0:
             result["leased_payload_bytes"] = members_bytes
             result["total_amplification"] = leased / members_bytes
