@@ -1,3 +1,5 @@
+import ast
+import inspect
 import json
 import os
 from pathlib import Path
@@ -1424,6 +1426,44 @@ class SpecOrderTests(unittest.TestCase):
         self.assertEqual(build.call_args[0][0]["backends"], ["tidehunter_nvme_rdma"])
         self.assertEqual(spec["backends"], ["tidehunter_nvme_tcp"])
         self.assertEqual(len(cells), 16)
+
+
+class CoordinatorMemoryTests(unittest.TestCase):
+    def test_a_synthetic_chunk_keeps_the_base_coordinator_memory(self):
+        cells = [{"case_id": "a"}, {"case_id": "b"}]
+        self.assertEqual(rehearse_kv.coordinator_memory_mib(cells),
+                         rehearse_kv.COORDINATOR_MEMORY_MIB)
+
+    def test_a_replay_chunk_raises_the_coordinator_memory(self):
+        cells = [{"case_id": "a"}, {"case_id": "r", "case_kind": "mainnet_replay"}]
+        self.assertEqual(rehearse_kv.coordinator_memory_mib(cells),
+                         rehearse_kv.REPLAY_COORDINATOR_MEMORY_MIB)
+
+    def test_the_fleet_config_carries_the_chosen_limit(self):
+        with tempfile.TemporaryDirectory() as root:
+            scope = rehearse_kv.scope_for("mem", Path(root))
+            for cells, expected in (
+                    ([{"case_id": "a"}], rehearse_kv.COORDINATOR_MEMORY_MIB),
+                    ([{"case_id": "r", "case_kind": "mainnet_replay"}],
+                     rehearse_kv.REPLAY_COORDINATOR_MEMORY_MIB)):
+                config = rehearse_kv.build_config(
+                    scope=scope, spec={}, cells=cells, binary=Path(sys.executable),
+                    libs=Path(sys.executable).parent, engine=Path(rehearse_kv.ENGINE),
+                    revision="0" * 40, deadline="2030-01-01T00:00:00Z",
+                    source_sha256="cd" * 32)
+                self.assertEqual(config["fleet"]["client_memory_mib"], expected)
+
+
+    def test_the_fleet_argument_does_not_read_the_config_first(self):
+        tree = ast.parse(inspect.getsource(rehearse_kv.run_rehearsal))
+        calls = [node for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                 and node.func.id == "ContainerFleet"]
+        self.assertEqual(len(calls), 1)
+        keywords = {keyword.arg: keyword.value for keyword in calls[0].keywords}
+        value = keywords["coordinator_memory_mib"]
+        self.assertIsInstance(value, ast.Call, ast.dump(value))
+        self.assertEqual(value.func.id, "coordinator_memory_mib")
 
 
 class CheckpointStoreTests(unittest.TestCase):

@@ -75,6 +75,20 @@ NQN_PREFIX = "nqn.2026-01.local.tidehunter:db-"
 CONTAINER_PREFIX = "reh-"
 COORDINATOR = "coordinator"
 OWNER_COUNT = 5
+# Coordinator container memory. The read charge needs 2624 MiB; a Sui mainnet
+# replay client peaks near 4.2 GiB (native VmHWM on the desktop), so a chunk
+# that contains a replay cell gives the coordinator twice the base bound.
+COORDINATOR_MEMORY_MIB = 4096
+REPLAY_COORDINATOR_MEMORY_MIB = 8192
+
+
+def coordinator_memory_mib(cells):
+    """Memory of the coordinator container that hosts the campaign client."""
+    if any(cell.get("case_kind") == "mainnet_replay" for cell in cells):
+        return REPLAY_COORDINATOR_MEMORY_MIB
+    return COORDINATOR_MEMORY_MIB
+
+
 # Fragment bytes of each owner WAL geometry, as in cloud_controller's geometry map.
 REHEARSAL_FRAGMENT_BYTES = {"research": 4 * 1024**2, "native_default": 128 * 1024**2,
                             "paper": 1024 * 1024**2 - 4096}
@@ -1496,12 +1510,14 @@ def install_stop_signals():
 
 
 class ContainerFleet:
-    def __init__(self, scope, image, fixture, mounts, env):
+    def __init__(self, scope, image, fixture, mounts, env,
+                 coordinator_memory_mib=COORDINATOR_MEMORY_MIB):
         self.scope = scope
         self.image = image
         self.fixture = Path(fixture)
         self.mounts = [(Path(source), str(target), mode) for source, target, mode in mounts]
         self.env = dict(env)
+        self.coordinator_memory_mib = coordinator_memory_mib
         self.started = []
 
     def name(self, role):
@@ -1513,10 +1529,11 @@ class ContainerFleet:
             name = self.name(role)
             if docker("inspect", name, check=False).returncode == 0:
                 docker("rm", "-f", name, check=False, timeout=60)
-            # The coordinator container hosts the campaign-B read charge:
-            # 4 lanes x 5 owners x 8 grants x 16 MiB + 64 MiB pending window =
-            # 2624 MiB. It must exceed the admitted read allowance.
-            memory = "4g" if role == COORDINATOR else "900m"
+            # The coordinator container hosts the campaign client and the
+            # campaign-B read charge: 4 lanes x 5 owners x 8 grants x 16 MiB +
+            # 64 MiB pending window = 2624 MiB, or the replay client's ~4.2 GiB.
+            memory = (f"{self.coordinator_memory_mib}m"
+                      if role == COORDINATOR else "900m")
             argv = ["run", "-d", "--name", self.name(role),
                     "--privileged", "--network", "host", "--pid", "host",
                     "--cgroupns", "host", "--memory", memory,
@@ -2497,7 +2514,7 @@ def build_config(*, scope, spec, cells, binary, libs, engine, revision, deadline
                   "nodes": [{"instance_id": f"rehearsal-{index}",
                              "address": address, "rdma_address": address}
                             for index, address in enumerate(OWNER_ADDRESSES)],
-                  "client_cpus": 2, "client_memory_mib": 4096,
+                  "client_cpus": 2, "client_memory_mib": coordinator_memory_mib(cells),
                   "server_cpus": 1, "server_memory_mib": 800},
         "prefix": "reh-" + scope.tag, "binary": str(binary),
         "binary_sha256": sha256_file(binary),
@@ -2850,7 +2867,8 @@ def run_rehearsal(args, scope, spec, cells):
         fleet = ContainerFleet(scope, args.image, fixture,
                                [(engine, str(engine), "ro"),
                                 (binary.parent, str(binary.parent), "ro"),
-                                (libs, str(libs), "ro")], env)
+                                (libs, str(libs), "ro")], env,
+                               coordinator_memory_mib=coordinator_memory_mib(cells))
         fleet.start()
         clients = {"objects": gcp_api.campaign_client(
             {"project_id": PROJECT}).objects(BUCKET)}
