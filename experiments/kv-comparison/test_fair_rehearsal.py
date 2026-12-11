@@ -89,6 +89,32 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(run.call_args.args[5], ["q5", "q6"])
 
+    def test_a_native_write_cell_needs_its_value_wal_bytes(self):
+        job = {"backend": "native", "fair_role": "native_twin", "value_size": 64,
+               "measurement_operations": 10, "batch_size": 32, "case_id": "n",
+               "mix": {"put": 100, "put_batch": 0}}
+        with tempfile.TemporaryDirectory() as directory:
+            case = Path(directory)
+            (case / "result").mkdir()
+            fair_rehearsal.dump_json(
+                case / "result/measurement-read-evidence.json",
+                {"end": {"file_bytes": 4096}})
+            evidence = fair_rehearsal.write_evidence(job, case)
+        self.assertEqual(evidence["missing"], [])
+        self.assertEqual(evidence["space"]["value_wal_file_bytes"], 4096)
+        self.assertFalse(evidence["native_wal_evidence"])
+
+    def test_extraction_reuses_an_existing_case_dir_without_a_store(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "store"
+            store.mkdir()
+            out = root / "distributed"
+            (out / "case").mkdir(parents=True)
+            (out / "case/trace.txt").write_text("x")
+            cases = fair_rehearsal.extract_cases(store, out, {"case"})
+        self.assertEqual(cases["case"].name, "case")
+
     def test_the_driver_work_root_prefers_the_explicit_override(self):
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.dict(os.environ, {"TH_REHEARSAL_DRIVER_WORK": directory}):
