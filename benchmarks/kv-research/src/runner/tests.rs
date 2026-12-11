@@ -1693,6 +1693,7 @@ async fn interference_catches_up_late_reads_but_bounds_scheduler_lateness_and_pu
         assert_eq!(result.put.admitted, result.put.completed);
         assert_eq!(result.put.offered, 2);
         let summary = RunSummary {
+            steady_state: None,
             status: "completed".into(),
             durability: serde_json::json!({}),
             started_unix_seconds: 0.0,
@@ -1905,6 +1906,7 @@ async fn stalled_sample_writer_fails_interference_without_delaying_admission_or_
     assert_eq!(backend.active.load(Ordering::Relaxed), 0);
     assert_eq!(Arc::strong_count(&backend), 1);
     let summary = RunSummary {
+        steady_state: None,
         status: "failed".into(),
         durability: serde_json::json!({}),
         started_unix_seconds: 0.0,
@@ -1996,6 +1998,7 @@ async fn interference_timeouts_cancel_async_calls_and_leave_no_pending_work() {
         assert_eq!(backend.active.load(Ordering::Relaxed), 0);
         assert!(Arc::strong_count(&backend) == 1);
         let summary = RunSummary {
+            steady_state: None,
             status: "failed".into(),
             durability: serde_json::json!({}),
             started_unix_seconds: 0.0,
@@ -3019,6 +3022,87 @@ async fn confirmed_tier_and_cohort_are_recorded_in_summary_and_manifest() {
         assert_eq!(durability["comparison_cohort"], "native_pagecache");
     }
     assert_eq!(manifest["run"]["durability"], summary["durability"]);
+}
+
+#[tokio::test]
+async fn open_loop_window_stops_arrivals_at_its_wall_clock_bound() {
+    let guard = result_directory("open-loop-window");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.dataset.keys = 8;
+    config.execution.mode = ExecutionMode::OpenLoop;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 2;
+    config.execution.offered_ops_per_second = Some(500.0);
+    config.phases.preload = true;
+    config.phases.measurement_operations = 2_000;
+    config.phases.measurement_seconds = 1;
+    config.limits.max_operations = 10_000;
+    run(
+        MemoryBackend::new(false, false),
+        config,
+        &output,
+        prometheus::Registry::new(),
+    )
+    .await
+    .unwrap();
+    let raw = std::fs::read_to_string(output.join("samples.csv")).unwrap();
+    let rows: Vec<_> = raw
+        .lines()
+        .filter(|line| line.starts_with("measurement,"))
+        .collect();
+    assert!(
+        (300..=700).contains(&rows.len()),
+        "a one-second 500/s window offers about 500 calls, got {}",
+        rows.len()
+    );
+    assert!(
+        rows.len() < 2_000,
+        "the operation count stays the hard ceiling, got {}",
+        rows.len()
+    );
+    let latest = rows
+        .iter()
+        .map(|row| row.split(',').nth(3).unwrap().parse::<u64>().unwrap())
+        .max()
+        .unwrap();
+    assert!(
+        latest < 1_500_000_000,
+        "no arrival after the window may be scheduled, latest at {latest} ns"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["run"]["phase_semantics"]["measurement_end"],
+        "duration"
+    );
+    assert_eq!(
+        manifest["run"]["phase_semantics"]["measurement_ended_by_duration"],
+        true
+    );
+    assert!(
+        manifest["run"]["phase_semantics"]["measurement_exposure_ns"]
+            .as_u64()
+            .unwrap()
+            >= 1_000_000_000
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("summary.json")).unwrap()).unwrap();
+    assert!(
+        summary.get("steady_state").is_none(),
+        "a one-second window has no first and second half"
+    );
+    let trace = std::fs::read_to_string(output.join("rate-trace.csv")).unwrap();
+    assert_eq!(
+        trace.lines().next(),
+        Some(
+            "second,success,timeout,error,rejected,completed,api_p50_ns,api_p99_ns,response_p50_ns,response_p99_ns"
+        )
+    );
+    assert!(
+        trace.lines().count() > 1,
+        "the measured second needs a trace row"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -19,6 +19,20 @@ counter deltas are separate from nonmonotone gauges; unavailable or reset
 counters are explicit, never imputed as zero. Logical WAL reads do not prove
 physical NVMe reads. See the [comparison evidence notes](../../experiments/kv-comparison/README.md#measurement-read-evidence).
 
+`phases.measurement_seconds` and `phases.warmup_seconds` bound the measured
+phase and the warm-up by wall clock for closed-loop and open-loop cells; the
+matching `measurement_operations` and `warmup_operations` stay hard ceilings,
+and an open-loop ceiling must exceed the calls its window offers, so a slower
+arm cannot stretch the window and a fast arm cannot truncate it. The measurement
+phase writes `rate-trace.csv` with one row per second: completion counts by
+outcome, rejected arrivals and API and response p50/p99. The summary carries
+`steady_state` for a time-bound window of at least two seconds: first-half
+against second-half completion rate, the ratio, a 20 percent tolerance and a
+`steady` verdict; drain completions after the window are excluded. The native
+adapter samples page-cache residency of its registered Value-WAL files with
+`mincore` at both measurement boundaries, so a native cell states resident or
+cold without a host-wide cache change.
+
 
 
 

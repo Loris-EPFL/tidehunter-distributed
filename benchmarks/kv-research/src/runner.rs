@@ -194,9 +194,13 @@ pub async fn run<B: KvBackend>(
             }
         }
     }
-    for (phase, count) in [
-        ("warmup", config.phases.warmup_operations),
-        ("aging", config.phases.aging_operations),
+    for (phase, count, seconds) in [
+        (
+            "warmup",
+            config.phases.warmup_operations,
+            config.phases.warmup_seconds,
+        ),
+        ("aging", config.phases.aging_operations, 0),
     ] {
         if config.qualification_only || fatal_reason.is_some() || count == 0 {
             continue;
@@ -209,7 +213,7 @@ pub async fn run<B: KvBackend>(
             &mut generators,
             phase,
             count,
-            0,
+            seconds,
             started,
             deadline,
             &oracle,
@@ -846,6 +850,7 @@ pub async fn run<B: KvBackend>(
         relocation_fuel,
         oracle_presence: Some(config.workload.oracle_presence),
         distributions: reporter.distribution_summaries(),
+        steady_state: reporter.steady_state(),
         limitations: vec![
             "Finite local workload phases are not evidence of sustainable steady-state capacity.".to_owned(),
             "Owner physical-device independence is not inferred from configured topology; see backend topology evidence.".to_owned(),
@@ -904,6 +909,7 @@ pub async fn run<B: KvBackend>(
             "put_key_policy": config.workload.put_key_policy,
             "value_identity_header_bytes": 16, "value_entropy_fraction_of_remainder": config.dataset.entropy},
         "phase_semantics": {"preload": config.phases.preload, "warmup_operations": config.phases.warmup_operations,
+            "warmup_seconds": config.phases.warmup_seconds,
             "warmup_key_sweep": config.phases.warmup_key_sweep,
             "aging_operations": config.phases.aging_operations, "measurement_operations": config.phases.measurement_operations,
             "measurement_seconds": config.phases.measurement_seconds,
@@ -3468,7 +3474,19 @@ async fn run_client_phase<B: KvBackend>(
     // A duration-bound cell stops offering new calls at its wall-clock bound and
     // then drains; the count stays a hard ceiling in the count-bound cells.
     let phase_end = (seconds > 0).then(|| schedule.epoch + Duration::from_secs(seconds));
+    if phase == "measurement" {
+        // Every sample carries the run-origin clock, so the trace needs the
+        // window's own offset; a client shard opens the same epoch.
+        reporter.begin_rate_trace(
+            duration_ns(schedule.epoch.saturating_duration_since(origin)),
+            seconds,
+        );
+    }
     let mut phase_expired = false;
+    // A window that stopped admission is reported as duration-bound even when
+    // the loop exits before `Instant::now()` reaches the bound: an open-loop
+    // arrival whose due time is past the window is not scheduled.
+    let mut window_ended = false;
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut profiled_selected = 0usize;
     let mut timeline_selected = 0usize;
@@ -3479,6 +3497,7 @@ async fn run_client_phase<B: KvBackend>(
         ExecutionMode::ClosedLoop | ExecutionMode::Interference => {
             while scheduled_index < count {
                 if phase_end.is_some_and(|end| Instant::now() >= end) {
+                    window_ended = true;
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -3595,6 +3614,12 @@ async fn run_client_phase<B: KvBackend>(
                     break;
                 }
                 let due = schedule.epoch + Duration::from_secs_f64(scheduled_index as f64 / rate);
+                if phase_end.is_some_and(|end| due >= end) {
+                    // The arrival belongs after the offered window; the
+                    // operation ceiling stays a hard upper bound, not a clock.
+                    window_ended = true;
+                    break;
+                }
                 if due >= deadline {
                     phase_expired = true;
                     break;
@@ -3683,6 +3708,14 @@ async fn run_client_phase<B: KvBackend>(
             }
         }
     }
+    // The window stays open until its bound even when the last permitted
+    // arrival was offered one inter-arrival period earlier; drain starts when
+    // the window closes, so the recorded exposure is the offered window.
+    if window_ended
+        && let Some(end) = phase_end
+    {
+        sleep_until(TokioInstant::from_std(end.min(deadline))).await;
+    }
     let drain_started = Instant::now();
     // A capacity step must not run unbounded past its window: every dispatched
     // call is already bounded by the request timeout, so its drain waits at most
@@ -3727,7 +3760,7 @@ async fn run_client_phase<B: KvBackend>(
             "global deadline expired before all phase arrivals were scheduled",
         ));
     }
-    let end = if phase_end.is_some_and(|end| Instant::now() >= end) {
+    let end = if window_ended || phase_end.is_some_and(|end| Instant::now() >= end) {
         PhaseEnd::Duration
     } else {
         PhaseEnd::Count

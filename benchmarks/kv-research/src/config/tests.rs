@@ -46,7 +46,7 @@ fn client_shards_auto_size_and_are_bounded_by_callers() {
 }
 
 #[test]
-fn measurement_seconds_requires_a_bounded_closed_loop_phase() {
+fn measurement_seconds_bounds_closed_and_open_loop_phases() {
     let mut valid = config();
     valid.phases.measurement_seconds = 10;
     valid.limits.max_operations = 1000;
@@ -54,12 +54,18 @@ fn measurement_seconds_requires_a_bounded_closed_loop_phase() {
     let mut open = valid.clone();
     open.execution.mode = ExecutionMode::OpenLoop;
     open.execution.offered_ops_per_second = Some(1000.0);
+    open.phases.measurement_operations = 10_001;
+    open.limits.max_operations = 20_000;
+    open.validate().unwrap();
+    let mut short_ceiling = open.clone();
+    short_ceiling.phases.measurement_operations = 10_000;
     assert!(
-        open.validate()
+        short_ceiling
+            .validate()
             .unwrap_err()
             .to_string()
-            .contains("measurement_seconds"),
-        "an open-loop phase cannot use a wall-clock window"
+            .contains("measurement_operations"),
+        "an open-loop ceiling must cover every call its window offers"
     );
     let mut beyond_deadline = valid.clone();
     beyond_deadline.phases.measurement_seconds = beyond_deadline.limits.deadline_seconds;
@@ -79,6 +85,44 @@ fn measurement_seconds_requires_a_bounded_closed_loop_phase() {
     serialized["phases"]["measurement_seconds"] = serde_json::json!(10);
     let decoded: RunConfig = serde_json::from_value(serialized).unwrap();
     assert_eq!(decoded.phases.measurement_seconds, 10);
+}
+
+#[test]
+fn warmup_seconds_is_time_bound_and_needs_a_ceiling() {
+    let mut valid = config();
+    valid.phases.warmup_seconds = 5;
+    valid.validate().unwrap();
+    let mut without_ceiling = valid.clone();
+    without_ceiling.phases.warmup_operations = 0;
+    assert!(
+        without_ceiling
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("warmup_seconds"),
+        "a warm-up window without an operation ceiling must be refused"
+    );
+    let mut open = valid.clone();
+    open.execution.mode = ExecutionMode::OpenLoop;
+    open.execution.offered_ops_per_second = Some(10.0);
+    open.limits.max_operations = 1000;
+    open.phases.warmup_operations = 50;
+    assert!(
+        open.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("warmup_operations"),
+        "an open-loop warm-up ceiling must cover every call its window offers"
+    );
+    open.phases.warmup_operations = 51;
+    open.validate().unwrap();
+    let serialized = serde_json::to_value(config()).unwrap();
+    assert!(
+        serialized["phases"].get("warmup_seconds").is_none(),
+        "a count-bound warm-up stays byte-identical to an older one"
+    );
+    let decoded: RunConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(decoded.phases.warmup_seconds, 0);
 }
 
 use super::*;
@@ -126,6 +170,7 @@ fn config() -> RunConfig {
             verify_existing_dataset: false,
             evict_mapped_wal_before_measurement: false,
             warmup_operations: 1,
+            warmup_seconds: 0,
             warmup_key_sweep: false,
             measurement_key_sweep: false,
             aging_operations: 0,

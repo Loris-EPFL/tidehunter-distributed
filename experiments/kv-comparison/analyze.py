@@ -2490,6 +2490,172 @@ def measurement_row_accounting(config, manifest, sample_count, elapsed_seconds, 
                         "measurement_end": end}
 
 
+CLOSED_LOOP_P50_RATIO = 1.2
+CLOSED_LOOP_SCHEDULING_FRACTION = 0.05
+CLOSED_LOOP_LINEAR_FRACTION = 0.8
+_SERIES_RULE = ("a closed-loop point qualifies when its API p50 is at most 1.2x the c1 "
+                "pilot p50, its mean scheduling time is at most 5 percent of its own API "
+                "p50, and its throughput is at least 0.8x the c1 throughput times its "
+                "concurrency; any existing capacity verdict that is not sustained also "
+                "disqualifies the point; every other point is waiting (saturated)")
+
+
+def _series_number(value, name, *, positive=False):
+    if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
+            or (positive and value == 0)):
+        raise ValueError(f"closed-loop series {name} must be a finite "
+                         f"{'positive' if positive else 'nonnegative'} number")
+    return float(value)
+
+
+def qualify_closed_loop_series(points):
+    """Qualify one closed-loop series against its c1 pilot.
+
+    Each point states ``concurrency``, ``api_p50_ns``, ``mean_scheduling_ns``
+    and ``throughput_per_second`` and may carry the runner's existing capacity
+    verdict as ``sustained`` (bool). The caller passes one workload family:
+    concurrency is the only series variable.
+    """
+    if not isinstance(points, list) or not points:
+        raise ValueError("a closed-loop series needs at least one point")
+    parsed = []
+    for point in points:
+        if not isinstance(point, dict):
+            raise ValueError("invalid closed-loop series point")
+        concurrency = point.get("concurrency")
+        if type(concurrency) is not int or concurrency < 1:
+            raise ValueError("closed-loop series point requires a positive integer concurrency")
+        sustained = point.get("sustained")
+        if sustained is not None and type(sustained) is not bool:
+            raise ValueError("closed-loop series sustained verdict must be a boolean")
+        label = point.get("point", f"c{concurrency}")
+        if not isinstance(label, str) or not label:
+            raise ValueError("invalid closed-loop series point label")
+        parsed.append({
+            "point": label,
+            "concurrency": concurrency,
+            "api_p50_ns": _series_number(point.get("api_p50_ns"), "api_p50_ns", positive=True),
+            "mean_scheduling_ns": _series_number(point.get("mean_scheduling_ns"),
+                                                 "mean_scheduling_ns"),
+            "throughput_per_second": _series_number(point.get("throughput_per_second"),
+                                                    "throughput_per_second"),
+            "sustained": sustained,
+        })
+    concurrencies = [point["concurrency"] for point in parsed]
+    if len(set(concurrencies)) != len(concurrencies):
+        raise ValueError("duplicate closed-loop series concurrency")
+    pilots = [point for point in parsed if point["concurrency"] == 1]
+    if len(pilots) != 1:
+        raise ValueError("closed-loop series requires exactly one c1 pilot")
+    pilot = pilots[0]
+    results = []
+    for point in parsed:
+        reasons = []
+        if point["sustained"] is False:
+            reasons.append("existing_capacity_verdict_not_sustained")
+        p50_ratio = point["api_p50_ns"] / pilot["api_p50_ns"]
+        if p50_ratio > CLOSED_LOOP_P50_RATIO:
+            reasons.append("api_p50_above_1.2x_c1")
+        scheduling_fraction = point["mean_scheduling_ns"] / point["api_p50_ns"]
+        if scheduling_fraction > CLOSED_LOOP_SCHEDULING_FRACTION:
+            reasons.append("scheduling_above_5_percent_of_api_p50")
+        linear = pilot["throughput_per_second"] * point["concurrency"]
+        if linear > 0:
+            throughput_fraction = point["throughput_per_second"] / linear
+            if throughput_fraction < CLOSED_LOOP_LINEAR_FRACTION:
+                reasons.append("throughput_below_0.8x_linear")
+        else:
+            throughput_fraction = None
+            if point["concurrency"] > 1:
+                reasons.append("linear_throughput_unverifiable")
+        results.append({
+            "point": point["point"],
+            "concurrency": point["concurrency"],
+            "api_p50_ns": point["api_p50_ns"],
+            "mean_scheduling_ns": point["mean_scheduling_ns"],
+            "throughput_per_second": point["throughput_per_second"],
+            "api_p50_ratio_to_c1": p50_ratio,
+            "scheduling_fraction_of_api_p50": scheduling_fraction,
+            "throughput_fraction_of_linear": throughput_fraction,
+            "capacity_verdict": (None if point["sustained"] is None
+                                 else "sustained" if point["sustained"] else "not_sustained"),
+            "qualified": not reasons,
+            "verdict": "qualified" if not reasons else "waiting (saturated)",
+            "reasons": reasons,
+        })
+    return {
+        "schema_version": 1,
+        "family": "one closed-loop workload family; concurrency is the only series variable",
+        "rule": _SERIES_RULE,
+        "thresholds": {"api_p50_ratio_to_c1": CLOSED_LOOP_P50_RATIO,
+                       "scheduling_fraction_of_api_p50": CLOSED_LOOP_SCHEDULING_FRACTION,
+                       "throughput_fraction_of_linear": CLOSED_LOOP_LINEAR_FRACTION},
+        "pilot": {"point": pilot["point"], "concurrency": 1,
+                  "api_p50_ns": pilot["api_p50_ns"],
+                  "throughput_per_second": pilot["throughput_per_second"]},
+        "points": results,
+    }
+
+
+def _series_family(config):
+    """Workload identity of a closed-loop series point; execution is excluded."""
+    phases = config.get("phases") or {}
+    return {"backend": (config.get("backend") or {}).get("kind"),
+            "seed": config.get("seed"),
+            "dataset": config.get("dataset"),
+            "workload": config.get("workload"),
+            "measurement_seconds": phases.get("measurement_seconds", 0),
+            "warmup_seconds": phases.get("warmup_seconds", 0),
+            "durability_tier": (config.get("backend") or {}).get("options", {}).get(
+                "durability_tier")}
+
+
+def series_point(run):
+    """One closed-loop series point from a completed result directory."""
+    run = Path(run)
+    config = json.loads((run / "config.json").read_text())
+    if (config.get("execution") or {}).get("mode") != "closed_loop":
+        raise ValueError(f"{run}: closed-loop series requires closed_loop runs")
+    manifest = json.loads((run / "result/manifest.json").read_text())
+    rows = list(read_samples(run / "result/samples.csv"))
+    successful = [row for row in rows
+                  if row["outcome"] in ("ok", "success") and row["api_ns"] is not None]
+    if not successful:
+        raise ValueError(f"{run}: closed-loop series point has no successful timed calls")
+    start = min(row["scheduled_ns"] for row in rows)
+    end = max(row["completed_ns"] for row in rows)
+    window_ns = measurement_window_ns(manifest, end - start)
+    if type(window_ns) is not int or window_ns <= 0:
+        raise ValueError(f"{run}: closed-loop series point has no measurement window")
+    api = [row["api_ns"] for row in successful]
+    capacity = (manifest.get("run") or {}).get("capacity_step")
+    sustained = (capacity.get("sustained")
+                 if isinstance(capacity, dict) and type(capacity.get("sustained")) is bool
+                 else None)
+    point = {"point": config.get("case_id") or run.name,
+             "concurrency": config["execution"]["concurrency"],
+             "api_p50_ns": quantile(api, .50),
+             "mean_scheduling_ns": sum(row["scheduling_ns"] for row in successful) / len(successful),
+             "throughput_per_second": len(successful) * 1e9 / window_ns}
+    if sustained is not None:
+        point["sustained"] = sustained
+    return point, _series_family(config)
+
+
+def series_from_runs(runs):
+    """Qualify a series of c-fanout runs of one closed-loop workload family."""
+    if not runs:
+        raise ValueError("closed-loop series needs at least one result directory")
+    points, families = [], set()
+    for run in runs:
+        point, family = series_point(run)
+        points.append(point)
+        families.add(canonical(family))
+    if len(families) != 1:
+        raise ValueError("closed-loop series runs differ in workload family")
+    return qualify_closed_loop_series(points)
+
+
 def analyze(runs):
     if not runs:
         raise ValueError("at least one result directory required")
@@ -2558,10 +2724,20 @@ def analyze(runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs", nargs="+", type=Path)
+    parser.add_argument("runs", nargs="*", type=Path)
+    parser.add_argument("--series", nargs="+", type=Path, default=None, metavar="RUN",
+                        help="qualify one closed-loop c-fanout series instead of pooling runs")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    local.dump(args.output, analyze(args.runs))
+    if args.series is not None:
+        if args.runs:
+            parser.error("--series takes its own result directories")
+        result = series_from_runs(args.series)
+    else:
+        if not args.runs:
+            parser.error("at least one result directory is required")
+        result = analyze(args.runs)
+    local.dump(args.output, result)
 
 
 if __name__ == "__main__":

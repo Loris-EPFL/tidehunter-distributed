@@ -319,3 +319,190 @@ fn sample_row_keeps_release_clock_and_empty_replay_identity() {
         "measurement,read,success,0,1,true,5,4,5,1,1,0,,,9,,,,,,,,,\n"
     );
 }
+
+fn timed_sample(phase: &'static str, outcome: &'static str, api_ns: u64) -> Sample {
+    Sample {
+        stream: None,
+        phase,
+        operation: "read",
+        outcome,
+        caller_sample_id: None,
+        scheduled_ns: 0,
+        dispatched_ns: if api_ns > 0 { 1 } else { 0 },
+        dispatch_observed: api_ns > 0,
+        completed_ns: 0,
+        api_ns,
+        response_ns: api_ns,
+        scheduling_ns: 1,
+        released_ns: 0,
+        logical_keys: 1,
+        bytes: 0,
+        error_kind: Cow::Borrowed(""),
+    }
+}
+
+fn observe_second(trace: &mut RateTrace, second: u64, count: u64, api_ns: u64) {
+    for index in 0..count {
+        let mut sample = timed_sample("measurement", "success", api_ns);
+        sample.completed_ns = 1_000_000 + second * 1_000_000_000 + index * 1_000_000;
+        trace.observe_completion(&sample);
+    }
+}
+
+#[test]
+fn rate_trace_buckets_completions_and_reports_a_steady_window() {
+    let mut trace = RateTrace::new(1_000_000, 4);
+    observe_second(&mut trace, 0, 10, 900);
+    observe_second(&mut trace, 1, 10, 1_100);
+    observe_second(&mut trace, 2, 11, 1_000);
+    observe_second(&mut trace, 3, 11, 1_000);
+    let steady = trace
+        .steady_state()
+        .expect("a four-second window has a verdict");
+    assert_eq!(steady["first_half_completions"], 20);
+    assert_eq!(steady["second_half_completions"], 22);
+    assert_eq!(steady["first_half_rate_per_second"], 10.0);
+    assert_eq!(steady["second_half_rate_per_second"], 11.0);
+    assert_eq!(
+        steady["per_second_completions"],
+        serde_json::json!([10, 10, 11, 11])
+    );
+    assert_eq!(steady["steady"], true);
+    let rows = trace.rows();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].completed, 10);
+    assert_eq!(rows[2].completed, 11);
+    assert!(
+        rows[0].api_p50_ns.is_some_and(|value| value >= 900),
+        "a per-second API p50 must reflect the observed calls"
+    );
+    assert!(
+        rows[3].response_p99_ns.is_some(),
+        "a per-second response p99 must reflect the observed calls"
+    );
+}
+
+#[test]
+fn rate_trace_labels_a_drifting_window_not_steady() {
+    let mut trace = RateTrace::new(0, 4);
+    observe_second(&mut trace, 0, 10, 1_000);
+    observe_second(&mut trace, 1, 10, 1_000);
+    observe_second(&mut trace, 2, 20, 1_000);
+    observe_second(&mut trace, 3, 20, 1_000);
+    let steady = trace.steady_state().unwrap();
+    assert_eq!(steady["steady"], false);
+    assert_eq!(
+        steady["reasons"],
+        serde_json::json!(["half_rate_ratio_exceeds_20_percent"])
+    );
+    // A completion after the window is drain evidence: it has a row but no half.
+    let mut sample = timed_sample("measurement", "success", 1_000);
+    sample.completed_ns = 5_000_000_000;
+    trace.observe_completion(&sample);
+    let steady = trace.steady_state().unwrap();
+    assert_eq!(steady["drain_completions"], 1);
+    assert_eq!(steady["second_half_completions"], 40);
+    // Rows cover every second through the drain completion, so an empty second
+    // 4 is a zero row rather than a missing one.
+    let rows = trace.rows();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[4].completed, 0);
+    assert_eq!(rows[5].completed, 1);
+}
+
+#[test]
+fn rate_trace_excludes_other_phases_and_bounds_its_retention() {
+    let mut trace = RateTrace::new(0, 2);
+    let mut warmup = timed_sample("warmup", "success", 1_000);
+    warmup.completed_ns = 500_000;
+    trace.observe_completion(&warmup);
+    assert!(
+        trace.buckets.is_empty(),
+        "a warm-up call must not enter the trace"
+    );
+    let mut late = timed_sample("measurement", "success", 1_000);
+    late.completed_ns = RATE_TRACE_MAX_SECONDS * 1_000_000_000;
+    trace.observe_completion(&late);
+    assert!(trace.truncated);
+    assert!(trace.buckets.is_empty());
+    let steady = trace.steady_state().unwrap();
+    assert_eq!(steady["steady"], false);
+    assert_eq!(
+        steady["reasons"],
+        serde_json::json!([
+            "second_half_without_completions",
+            "first_half_without_completions",
+            "per_second_trace_truncated"
+        ])
+    );
+    // A count-bound trace keeps its rows but has no half-rate verdict.
+    let mut count_bound = RateTrace::new(0, 0);
+    observe_second(&mut count_bound, 0, 3, 1_000);
+    assert!(count_bound.steady_state().is_none());
+    assert_eq!(count_bound.rows().len(), 1);
+}
+
+fn observe_reporter_second(reporter: &mut Reporter, second: u64, count: u64, api_ns: u64) {
+    for index in 0..count {
+        let mut sample = timed_sample("measurement", "success", api_ns);
+        sample.completed_ns = second * 1_000_000_000 + index * 1_000_000;
+        reporter.record_metrics(&sample);
+    }
+}
+
+#[tokio::test]
+async fn reporter_merges_client_traces_and_writes_the_rate_trace_artifact() {
+    let guard = tempfile::TempDir::with_prefix("kv-research-trace-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let mut reporter = Reporter::create(&root, Registry::new(), "test".into()).unwrap();
+    let mut client = reporter.fork_client();
+    client.begin_rate_trace(0, 2);
+    observe_reporter_second(&mut client, 0, 4, 1_000);
+    observe_reporter_second(&mut client, 1, 4, 1_000);
+    reporter.merge_client(client);
+    assert_eq!(
+        reporter.steady_state().unwrap()["first_half_completions"],
+        4,
+        "a client trace must reach the parent"
+    );
+    let summary = RunSummary {
+        status: "completed".to_owned(),
+        durability: serde_json::json!({}),
+        started_unix_seconds: 0.0,
+        finished_unix_seconds: 1.0,
+        backend: BackendInfo {
+            name: "test".into(),
+            server_version: String::new(),
+            client_version: String::new(),
+            acknowledgement: String::new(),
+            consistency: String::new(),
+            replication_factor: 1,
+            measurement_boundary: String::new(),
+            get_many_strategy: String::new(),
+            batch_atomicity: crate::backend::BatchAtomicity::CrashRecovery,
+            topology: serde_json::json!({}),
+            configuration: serde_json::json!({}),
+        },
+        execution: serde_json::json!({}),
+        phase_counts: serde_json::json!({}),
+        relocation_fuel: None,
+        oracle_presence: None,
+        distributions: serde_json::json!({}),
+        steady_state: reporter.steady_state(),
+        limitations: Vec::new(),
+    };
+    reporter
+        .finish(&summary, false, &serde_json::json!({}))
+        .unwrap();
+    let trace = std::fs::read_to_string(root.join("rate-trace.csv")).unwrap();
+    let mut lines = trace.lines();
+    assert_eq!(lines.next(), Some(RATE_TRACE_HEADER));
+    let rows: Vec<_> = lines.collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].split(',').next(), Some("0"));
+    assert_eq!(rows[0].split(',').nth(5), Some("4"));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["rate_trace"]["path"], "rate-trace.csv");
+    assert_eq!(manifest["rate_trace"]["truncated"], false);
+}
