@@ -1,6 +1,9 @@
 //! Pull-only aggregate live NVMe metrics. Namespace identities are evidence,
 //! never metric labels. CQ time includes the kernel, fabric, target and storage.
-use super::live_metrics::{LiveNvmeMetrics, LiveNvmeStats};
+use super::live_metrics::{
+    FRAME_BATCH_BUCKETS, FRAME_LAST_BLOCK_BUCKETS, FRAME_MEMBER_BUCKETS, LiveNvmeMetrics,
+    LiveNvmeStats,
+};
 use crate::lock_metrics;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Counter, Gauge, Metric, MetricFamily, MetricType};
@@ -9,6 +12,46 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
+
+/// Prometheus names of `LiveNvmeCounts::leased_frame_member_buckets`, in
+/// bucket order: 1, 2, 3-4, 5-8, 9-16, 17-32, 33-64, 65-128, 129-256,
+/// 257-512, >512 members per released frame.
+const FRAME_MEMBER_BUCKET_METRICS: [&str; FRAME_MEMBER_BUCKETS] = [
+    "leased_frame_members_1_total",
+    "leased_frame_members_2_total",
+    "leased_frame_members_3_4_total",
+    "leased_frame_members_5_8_total",
+    "leased_frame_members_9_16_total",
+    "leased_frame_members_17_32_total",
+    "leased_frame_members_33_64_total",
+    "leased_frame_members_65_128_total",
+    "leased_frame_members_129_256_total",
+    "leased_frame_members_257_512_total",
+    "leased_frame_members_gt_512_total",
+];
+/// Prometheus names of `LiveNvmeCounts::leased_frame_batch_buckets`, in bucket
+/// order: 1, 2, 3-4, 5-8, 9-16, >16 batches per released frame.
+const FRAME_BATCH_BUCKET_METRICS: [&str; FRAME_BATCH_BUCKETS] = [
+    "leased_frame_batches_1_total",
+    "leased_frame_batches_2_total",
+    "leased_frame_batches_3_4_total",
+    "leased_frame_batches_5_8_total",
+    "leased_frame_batches_9_16_total",
+    "leased_frame_batches_gt_16_total",
+];
+/// Prometheus names of `LiveNvmeCounts::leased_frame_last_block_buckets`, in
+/// bucket order: the exact multiple, then 1..=512, ..., 3585..=4095 bytes.
+const FRAME_LAST_BLOCK_BUCKET_METRICS: [&str; FRAME_LAST_BLOCK_BUCKETS] = [
+    "leased_frame_last_block_exact_total",
+    "leased_frame_last_block_1_512_total",
+    "leased_frame_last_block_513_1024_total",
+    "leased_frame_last_block_1025_1536_total",
+    "leased_frame_last_block_1537_2048_total",
+    "leased_frame_last_block_2049_2560_total",
+    "leased_frame_last_block_2561_3072_total",
+    "leased_frame_last_block_3073_3584_total",
+    "leased_frame_last_block_3585_4095_total",
+];
 
 fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     let c = s.counts;
@@ -102,6 +145,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.leased_bytes,
             false,
             "Completed leased frame bytes",
+        ),
+        (
+            "leased_frame_encoded_bytes_total",
+            c.leased_frame_encoded_bytes,
+            false,
+            "Exact encoded length of released leased frames before block rounding",
+        ),
+        (
+            "leased_payload_bytes_total",
+            c.leased_payload_bytes,
+            false,
+            "User key and value bytes carried by released leased frames",
         ),
         (
             "leased_page_bytes_total",
@@ -924,6 +979,39 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Submissions of a leased group deferred earlier for credit",
         ),
     ]);
+    for (name, bucket) in FRAME_MEMBER_BUCKET_METRICS
+        .iter()
+        .zip(c.leased_frame_member_buckets.iter())
+    {
+        values.push((
+            *name,
+            *bucket,
+            false,
+            "Released leased frames by member-count bucket",
+        ));
+    }
+    for (name, bucket) in FRAME_BATCH_BUCKET_METRICS
+        .iter()
+        .zip(c.leased_frame_batch_buckets.iter())
+    {
+        values.push((
+            *name,
+            *bucket,
+            false,
+            "Released leased frames by batch-count bucket",
+        ));
+    }
+    for (name, bucket) in FRAME_LAST_BLOCK_BUCKET_METRICS
+        .iter()
+        .zip(c.leased_frame_last_block_buckets.iter())
+    {
+        values.push((
+            *name,
+            *bucket,
+            false,
+            "Released block-layout leased frames by last-block fill bucket",
+        ));
+    }
     // Each evidence entry contains cumulative per-owner counters. Use only the
     // latest snapshot per partition, not the sum of overlapping snapshots.
     let mut latest = HashMap::new();

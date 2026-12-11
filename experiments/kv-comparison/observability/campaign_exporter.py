@@ -57,6 +57,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames",
     "leased_bytes", "leased_skip_markers", "extents_leased", "adoption_async_exchanges",
+    # Frame shape: exact encoded bytes before block rounding and the user
+    # payload bytes of released frames (padding and amplification evidence).
+    "leased_frame_encoded_bytes", "leased_payload_bytes",
     "adoption_sync_exchanges", "fua_writes", "leased_failed_writes", "leased_short_writes",
     "leased_timed_out_writes", "leased_full_writes", "failed_write_ops", "short_write_ops",
     "short_write_bytes", "adoption_history_full_settles",

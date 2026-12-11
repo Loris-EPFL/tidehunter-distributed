@@ -436,6 +436,13 @@ struct Slot {
     /// The frame carries a sampled put, so its completion is that put's stage.
     sampled: bool,
     frame_len: usize,
+    /// Exact encoded length before block rounding, for the padding evidence of
+    /// this frame's release. Zero on a skip slot.
+    encoded_len: usize,
+    /// User key and value bytes the frame's members carry.
+    payload_bytes: u64,
+    /// Mutations the frame carries.
+    frame_members: u64,
 }
 
 /// The §5.5 seal predicate over the facts an owner observes. `k_target` is the
@@ -2761,6 +2768,38 @@ impl super::Client {
         self.live_leased.lanes.shutdown();
     }
 
+    /// Exact encoded length, user payload bytes and member count of one owned
+    /// frame. The block layout rounds the written length to a block, so the
+    /// exact length comes from the same alignment the encoder applies.
+    fn frame_shape(
+        group: &crate::distributed::group::LiveFrame,
+        packing: crate::distributed::remote_db::FramePacking,
+    ) -> Result<(usize, u64, u64), super::TcpError> {
+        use crate::distributed::codec::Mutation;
+        use crate::distributed::group::LiveFrame;
+        let encoded_len = if packing.is_pack() {
+            group.len()
+        } else {
+            LiveFrame::exact_frame_len_for_batches(group.batches())
+                .map_err(super::TcpError::component)?
+        };
+        let mut payload_bytes = 0u64;
+        let mut members = 0u64;
+        for batch in group.batches() {
+            members = members.saturating_add(batch.mutations().len() as u64);
+            for mutation in batch.mutations() {
+                payload_bytes = match mutation {
+                    Mutation::Put { key, value, .. } => {
+                        payload_bytes.saturating_add((key.len() + value.len()) as u64)
+                    }
+                    Mutation::Delete { key, .. } => payload_bytes.saturating_add(key.len() as u64),
+                    Mutation::DropCells { .. } => payload_bytes,
+                };
+            }
+        }
+        Ok((encoded_len, payload_bytes, members))
+    }
+
     /// Submit one assembled frame, resuming the write path once if the
     /// submission hits a transient transport break (W1). The retry reuses the
     /// same offset and cursor: the failed frame never advanced either. The
@@ -3691,6 +3730,20 @@ impl super::Client {
             if slot.frame_len != 0 {
                 if let Some(counters) = &self.live_counters {
                     counters.record_leased_frame(slot.frame_len as u64, slot.receipts.len() as u64);
+                    // Packed frames carry no block-rounded tail, so their page
+                    // fill is the device-side `leased_page_bytes`.
+                    let last_block_fill = if self.frame_packing.is_pack() {
+                        None
+                    } else {
+                        Some((slot.encoded_len % crate::distributed::group::LIVE_BLOCK_SIZE) as u64)
+                    };
+                    counters.record_leased_frame_evidence(
+                        slot.encoded_len as u64,
+                        slot.payload_bytes,
+                        slot.frame_members,
+                        slot.receipts.len() as u64,
+                        last_block_fill,
+                    );
                 }
                 if let Some(timeline) = timeline {
                     timeline.live_group_event(slot.sample, Stage::LiveReceiptsValidated);
@@ -4331,6 +4384,9 @@ impl super::Client {
             sample: None,
             sampled: false,
             frame_len: 0,
+            encoded_len: 0,
+            payload_bytes: 0,
+            frame_members: 0,
         })?;
         // The common rollover has no other frame in flight: reap the marker now,
         // as the pre-slot implementation did, so a failed or timed-out marker
@@ -4703,6 +4759,10 @@ impl super::Client {
                 return Ok(LeasedSubmit::Deferred(group.into_batches()));
             }
         }
+        // Shape evidence of this frame, taken before the copies so it describes
+        // exactly the bytes and members that are sealed.
+        let (frame_encoded_len, frame_payload_bytes, frame_members) =
+            Self::frame_shape(&group, self.frame_packing)?;
         // Member copies leave the ordering thread here (§5.5 step 1): the lanes
         // fill their blocks while this thread computes the frame's receipts and
         // prefix below. Nothing is reserved or submitted yet (I5), so a frame
@@ -4852,6 +4912,9 @@ impl super::Client {
                 sample,
                 sampled,
                 frame_len,
+                encoded_len: frame_encoded_len,
+                payload_bytes: frame_payload_bytes,
+                frame_members,
             })?;
             if let Some(counters) = &self.live_counters {
                 counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
@@ -4963,6 +5026,9 @@ impl super::Client {
             sample,
             sampled,
             frame_len,
+            encoded_len: frame_encoded_len,
+            payload_bytes: frame_payload_bytes,
+            frame_members,
         })?;
         if let Some(counters) = &self.live_counters {
             counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);

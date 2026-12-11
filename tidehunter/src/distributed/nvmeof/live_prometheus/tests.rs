@@ -7,6 +7,7 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     let producer = metrics.register().unwrap();
     producer.record_timing(LiveTimingStage::Completion, 2_000_000_000, 2);
     producer.record_leased_frame(4096, 2);
+    producer.record_leased_frame_evidence(1000, 800, 5, 2, Some(1000));
     producer.record_leased_worker_wait(false);
     producer.record_leased_worker_wait(true);
     producer.record_leased_worker_spin_hit();
@@ -155,6 +156,39 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     assert_eq!(
         counter("tidehunter_nvmeof_live_leased_frame_batches_total"),
         2.0
+    );
+    assert_eq!(
+        counter("tidehunter_nvmeof_live_leased_frame_encoded_bytes_total"),
+        1000.0
+    );
+    assert_eq!(
+        counter("tidehunter_nvmeof_live_leased_payload_bytes_total"),
+        800.0
+    );
+    assert_eq!(
+        counter("tidehunter_nvmeof_live_leased_frame_members_5_8_total"),
+        1.0,
+        "one frame carries 5 members"
+    );
+    assert_eq!(
+        counter("tidehunter_nvmeof_live_leased_frame_members_1_total"),
+        0.0,
+        "no frame carries one member"
+    );
+    assert_eq!(
+        counter("tidehunter_nvmeof_live_leased_frame_batches_2_total"),
+        1.0,
+        "one frame carries two batches"
+    );
+    assert_eq!(
+        counter("tidehunter_nvmeof_live_leased_frame_last_block_513_1024_total"),
+        1.0,
+        "a 1000-byte frame fills the 513-1024 bucket"
+    );
+    assert_eq!(
+        counter("tidehunter_nvmeof_live_leased_frame_last_block_exact_total"),
+        0.0,
+        "no frame fills a whole multiple of the block"
     );
     assert_eq!(
         counter("tidehunter_nvmeof_live_leased_skip_markers_total"),

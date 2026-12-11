@@ -2386,6 +2386,10 @@ def qualification_cell(job):
     # qualification never asks the strict oracle about an absent key.
     small["mix"] = {"read": 100, "put": 0, "delete": 0, "missing_read": 0,
                     "get_many": 0, "put_batch": 0}
+    # The probe preloads its own keys and then only reads. A write policy keyed
+    # to the original cell's mix (new, which admits no read operation) must not
+    # survive the replaced mix, or preflight refuses the probe.
+    small["put_key_policy"] = "overwrite"
     small.pop("sealed_dataset", None)
     small.pop("case_kind", None)
     small.pop("measurement_sizing", None)

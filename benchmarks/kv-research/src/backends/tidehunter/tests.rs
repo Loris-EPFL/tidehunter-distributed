@@ -1048,3 +1048,70 @@ fn external_preparation_records_contract_modes_and_omits_native_defaults() {
         "an unknown mode must not produce a prepared case"
     );
 }
+
+/// The prepared coordinator document carries the requested frame layout and
+/// keeps the block layout out of the file, so an old document is unchanged.
+#[test]
+fn external_preparation_records_frame_packing_and_omits_the_block_default() {
+    use tidehunter::distributed::remote_db::FramePacking;
+    let guard = tempfile::TempDir::with_prefix("kv-frame-packing-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let input = root.join("input.json");
+    let base = serde_json::json!({
+        "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
+        "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
+        "max_admitted_batches": 16384,
+        "coordinator_cache_bytes": 0,
+        "owner_wal_member_read": "async", "polling": "adaptive",
+        "live_nvmeof": test_live_nvmeof(1)
+    });
+    let default: ExternalPreparationInput = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(
+        default.frame_packing,
+        FramePacking::Off,
+        "an omitted frame_packing key must select the block layout"
+    );
+    fs::write(&input, serde_json::to_vec(&base).unwrap()).unwrap();
+    let default_output = root.join("default");
+    prepare_external_case_file(&input, &default_output).unwrap();
+    let default_remote: RemoteDatabaseConfig =
+        serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
+    assert_eq!(
+        default_remote.frame_packing,
+        FramePacking::Off,
+        "the block layout must reach the prepared document"
+    );
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
+    assert!(
+        raw.get("frame_packing").is_none(),
+        "the block default must not grow a key in the prepared document: {raw}"
+    );
+
+    let mut packed = base.clone();
+    packed["frame_packing"] = serde_json::json!("pack");
+    fs::write(&input, serde_json::to_vec(&packed).unwrap()).unwrap();
+    let packed_output = root.join("pack");
+    prepare_external_case_file(&input, &packed_output).unwrap();
+    let packed_remote: RemoteDatabaseConfig =
+        serde_json::from_slice(&fs::read(packed_output.join("remote.json")).unwrap()).unwrap();
+    assert_eq!(
+        packed_remote.frame_packing,
+        FramePacking::Pack,
+        "the requested layout must reach the prepared document"
+    );
+
+    let mut unknown = base;
+    unknown["frame_packing"] = serde_json::json!("blocked");
+    fs::write(&input, serde_json::to_vec(&unknown).unwrap()).unwrap();
+    let rejected = root.join("rejected");
+    let error = refusal(&input, &rejected);
+    assert!(
+        error.contains("blocked") && error.contains("pack"),
+        "the refusal names the refused layout: {error}"
+    );
+    assert!(
+        !rejected.exists(),
+        "an unknown layout must not produce a prepared case"
+    );
+}

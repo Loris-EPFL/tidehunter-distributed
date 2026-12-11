@@ -183,6 +183,10 @@ struct ExternalPreparationInput {
     /// `native`.
     #[serde(default)]
     recovery: RecoveryContract,
+    /// Coordinator frame layout written into `remote.yaml`; absent means the
+    /// block layout, so a prepare input from before the key still parses.
+    #[serde(default)]
+    frame_packing: tidehunter::distributed::remote_db::FramePacking,
     polling: PollingPolicy,
     /// Arm the PM QoS zero-latency request on the coordinator and every owner.
     #[serde(default)]
@@ -512,6 +516,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     remote.cpu_dma_latency = input.cpu_dma_latency;
     remote.visibility = input.visibility;
     remote.recovery = input.recovery;
+    remote.frame_packing = input.frame_packing;
     if remote
         .read_cache_bytes
         .checked_add(remote.max_pending_read_bytes)

@@ -410,20 +410,29 @@ fn cache_contract(arm: &str) -> &'static str {
     }
 }
 fn delta(after: LiveNvmeCounts, before: LiveNvmeCounts) -> Value {
-    let after = serde_json::to_value(after).unwrap();
-    let before = serde_json::to_value(before).unwrap();
-    Value::Object(
-        after
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    json!(value.as_u64().unwrap() - before[name].as_u64().unwrap()),
-                )
-            })
-            .collect(),
+    /// Histogram fields are arrays of bucket counts, so their window delta is
+    /// taken bucket by bucket; every other field is one additive counter.
+    fn subtract(after: &Value, before: &Value) -> Value {
+        match after {
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), subtract(value, &before[name])))
+                    .collect(),
+            ),
+            Value::Array(buckets) => Value::Array(
+                buckets
+                    .iter()
+                    .zip(before.as_array().unwrap())
+                    .map(|(bucket, prior)| subtract(bucket, prior))
+                    .collect(),
+            ),
+            value => json!(value.as_u64().unwrap() - before.as_u64().unwrap()),
+        }
+    }
+    subtract(
+        &serde_json::to_value(after).unwrap(),
+        &serde_json::to_value(before).unwrap(),
     )
 }
 fn write_counters(
