@@ -22,6 +22,20 @@ import traceback
 import gcp_bootstrap
 import gcp_runtime
 
+# Runtime files the `full` image qualification starts from the sealed package:
+# the benchmark binary plus the RDMA Valkey server and CLI it packages.
+FULL_PROFILE_RUNTIME_FILES = ('runtime/bin/kv-research',
+                              'runtime/bin/valkey-server',
+                              'runtime/bin/valkey-cli')
+
+
+def missing_full_profile_files(manifest):
+    """Full-profile runtime files the sealed manifest does not carry."""
+    files = manifest.get('files') if isinstance(manifest, dict) else None
+    if not isinstance(files, dict):
+        raise ValueError('package manifest lacks a file inventory')
+    return [name for name in FULL_PROFILE_RUNTIME_FILES if name not in files]
+
 # Retained whole-bootstrap maximum: 133.906s (focused qualification).
 # Double it, add 180s for log export/status, then round up to one minute.
 M3_PAIR_SECONDS = 480
@@ -421,8 +435,8 @@ def _pair(package, cfg, deadline, store, own, identity):
         if profile == 'full' or focused_valkey:
             log = open('/tmp/tidehunter-qualify-valkey.log', 'w+')
             logs.append(log)
-            processes.append(subprocess.Popen([str(package / 'runtime/bin/valkey-server'), '--bind', '127.0.0.1', '--port', '16380', '--protected-mode', 'no', '--rdma-bind', address, '--rdma-port', '6380', '--save', '', '--appendonly', 'no'], stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
-            cli = package / 'runtime/bin/valkey-cli'
+            processes.append(subprocess.Popen([str(package / FULL_PROFILE_RUNTIME_FILES[1]), '--bind', '127.0.0.1', '--port', '16380', '--protected-mode', 'no', '--rdma-bind', address, '--rdma-port', '6380', '--save', '', '--appendonly', 'no'], stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
+            cli = package / FULL_PROFILE_RUNTIME_FILES[2]
         _wait_servers(processes, cli, cfg['rdma_device'], deadline)
         _put(store, prefix + own + '/ready.json', identity)
         _wait(store, prefix + cfg['peer_instance'] + '/ready.json', deadline, identity)
