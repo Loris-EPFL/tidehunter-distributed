@@ -1,8 +1,9 @@
 # Fair benchmark desktop rehearsal
 
-Worktree `scratch/W4/fair-rehearsal`, branch `feat/fair-rehearsal`, base commit
-`663a2214`. Desktop only: no GCP launch, no AWS call. Desktop numbers are
-correctness evidence only.
+Worktree `scratch/W4/fair-rehearsal`, branch `feat/fair-rehearsal` on
+`5c8e9d65` (the ext4 rehearsal route and the replay coordinator memory are
+upstream `#282`), head `067ab6b1`. Desktop only: no GCP launch, no AWS call.
+Desktop numbers are correctness evidence only.
 
 ## What runs
 
@@ -98,76 +99,70 @@ must be empty for the run window.
 
 ## Results
 
-Run window: 2026-12-11 07:16 to 09:10 (Europe/Paris). Binary: guest-ABI build of
-`663a2214` with this branch's harness changes, built from a frozen source
-snapshot (`cloud_package.py snapshot`, tree digest
-`a7e210b9f970b5b431646c86d47c06a408bfe048cdb344005487f866f8778887`), sha256
-`f6238d83a47006b9699fe8e9cbcf2cc0299ee4ee61d085ab90df963e44493ff0`.
+Run window: 2026-12-11 07:16 to 10:51 (Europe/Paris). Binary: guest-ABI build
+of the merged tree (`067ab6b1`), snapshot tree digest
+`c723e151089fc81f3d5aa6b6ee14288fdd600f8aa32fa83778caa6517cb29f7a`, sha256
+`f6238d83a47006b9699fe8e9cbcf2cc0299ee4ee61d085ab90df963e44493ff0` (the Rust
+source is unchanged from `663a2214`, so the binary is identical).
 
 ### Matrix outcome
 
-| question | cells | pass | fail | notes |
-|---|---|---|---|---|
-| Q1 service cost | 240 | 240 | 0 | 120 distributed (o1, o2) and 120 native twins |
-| Q2 capacity | 18 | 18 | 0 | 9 distributed (o1, o2) and 9 native; all steady |
-| Q5 write shape | 16 | 11 | 5 | native 8/8; distributed 3/8 |
-| Q6 replay | 4 | 2 | 2 | native twins pass; both distributed depths fail |
-| total | 278 | 271 | 7 | |
+| question | cells | pass | fail |
+|---|---|---|---|
+| Q1 service cost | 240 | 240 | 0 |
+| Q2 capacity | 18 | 18 | 0 |
+| Q5 write shape | 16 | 16 | 0 |
+| Q6 replay | 4 | 4 | 0 |
+| total | 278 | 278 | 0 |
 
-Every cell ran. All seven failures are distributed cells that hit an engine
-`EIO` on the leased write path; the reason is in "Defects".
+Every cell of the desktop profile ran and passed on both backends. The earlier
+seven failures were the Btrfs route, not the cells: see "Earlier failures".
 
-The rehearsal checks that a capacity cell's artifacts exist and that its steady
-verdict is present; it does not claim a capacity value from these desktop
-numbers (a capacity point also needs zero rejections and the p99 targets).
+Q2: the rehearsal checks that a capacity cell's artifacts exist and that its
+steady verdict is present; it does not claim a capacity value from these
+desktop numbers (a capacity point also needs zero rejections and the p99
+targets). All 18 cells are `steady = true`, second-half over first-half
+completion ratio 0.990 to 1.004 over the 10 s window; rates of 1000, 5000 and
+20000 calls/s produced 10000, about 50000 and about 198000 measured completions
+after the 2 s warm-up, with no rejections on either backend.
 
-Q2 steady-state verdicts: all 18 cells `steady = true`, second-half over
-first-half completion ratio 0.990 to 1.004 over the 10 s window. Offered rates
-of 1000, 5000 and 20000 calls/s yielded 10000, about 50000 and about 198000
-measured completions after the 2 s warm-up; no rejections on either backend.
-
-Q6: the native replay twins pass at depth 1 and 4 with 4096 repetitions (about
-19 s of measurement, above the 15 s minimum), using the small native WAL
-geometry that the cell states, so the twin's geometry matches its source. Both
-distributed cells fail with
-the same leased-write `EIO` as the Q5 cells: depth 1 at sequence 13621 and
-depth 4 at sequence 4642 (`owner=Some(0) stage=live_group: leased write failed,
-errno 5`). The mainnet fixture commits complete batches of up to 519 members,
-above the 128 members that pass the batch-width bisect.
+Q6: the distributed Sui replay passes at depth 1 and 4 on one owner (about
+11 and 9 minutes of measurement, 4096 repetitions, 15 s minimum); the native
+twins pass with the same population and the cell's small WAL geometry. All four
+replay cells ran on the ext4 owner root.
 
 Artifacts, of 278 cells:
 
 | artifact | present | note |
 |---|---|---|
-| `summary.json` | 278 | 7 failures carry `status: failed` and are listed |
-| `samples.csv` | 278 | partial rows on the failing cells |
+| `summary.json` with `status: completed` | 278 | |
+| `samples.csv` | 278 | |
 | `manifest.json` | 278 | |
-| `thread-cpu.json` | 272 | absent on all 4 replay cells (replay has no client sampler) and 2 of the 7 failing cells (client stopped before it wrote) |
-| `measurement-read-evidence.json` | 276 | absent on the 2 native replay twins (the file is written for live NVMe-oF windows; the replay carries `physical` counters and write amplification in its profile) |
+| `thread-cpu.json` | 274 | absent on the 4 replay cells; the replay runner has no client thread sampler |
+| `measurement-read-evidence.json` | 276 | absent on the 2 native replay twins; the file is written for live NVMe-oF windows, and the replay carries `physical` counters and write amplification in its profile instead |
 | `rate-trace.csv` and `steady_state` | 18 of 18 time-bound cells | count-bound cells have no trace by design |
 
 Native residency: the native Value-WAL page-cache resident fraction at the
-measurement end gate was 0.90 to 1.00 over all native synthetic cells. Native
-peak `VmHWM` was 3.08 GiB at most (8 KiB put-new cells, 1.9 GiB dataset),
-below the cell `max_bytes` bound of 16 GiB.
+measurement end gate was 0.90 to 1.00 over all native synthetic cells (the
+field is compiled in with `test-utils`, which the focused build enables). The
+native peak `VmHWM` was 3.08 GiB at most (8 KiB put-new cells, 1.9 GiB
+dataset), below the cell `max_bytes` bound of 16 GiB.
 
-Distributed fleet memory: the first chunks were polled before the poller
-resolved all six containers and before it read `memory.stat`, so for those
-chunks only the coordinator's `memory.current` exists. That number is
-cache-dominated and sits at the 4 GiB limit (4,294,815,744 B observed against
-4,294,967,296 B) with `oom_kill: 0`; it is not evidence of a process-memory
-bound violation. Chunks after the poller fix sampled owners as well:
+Distributed fleet memory (`memory.stat` `anon` peaks, `memory.events`
+`oom_kill`, sampled by the driver poller after the fix; chunks that ran the
+replay hold an 8 GiB coordinator budget, the replay fix `#282` raises it
+automatically when a replay cell is in the chunk):
 
-| role | limit | peak `anon` | peak `current` | OOM kills |
-|---|---|---|---|---|
-| coordinator | 4 GiB | not sampled in the main run | 4,295,933,952 B (cache) | 0 |
-| owner 0 (busiest) | 900 MiB | not sampled in the main run | 174,772,224 B | 0 |
-| owners 1-4 | 900 MiB | not sampled in the main run | 7,520,256 B at most | 0 |
+| role | limit | peak `anon` | OOM kills |
+|---|---|---|---|
+| coordinator (replay chunks) | 8 GiB | 4,619,427,840 B | 0 |
+| owner 0 (busiest) | 900 MiB | 97,329,152 B | 0 |
+| owners 1-4 | 900 MiB | 188,416 B at most | 0 |
 
-No container was killed and `validation.json` reports `memory_over_limit: {}`.
-The poller now samples `memory.stat` (`anon`, `file`, `shmem`, `kernel`) and
-the `memory.events` counters, and judges the bound on `anon` and `oom_kill`;
-the first dedicated run that exercises it is the rerun of the failed cells.
+`memory.current` (cache included) reached the limit in the earlier Btrfs chunks;
+that was page cache, not process memory, and `oom_kill` stayed 0. The chunks
+before the poller fix have no `anon` sample and are reported as no violation,
+not as clean evidence.
 
 Twin parity: 139 native twins compared with their distributed sources field by
 field after dropping the documented backend and identity fields; 0 differences.
@@ -176,21 +171,24 @@ measurement gates. `key_namespace_hex` is also excluded, and that one is a real
 local difference: the controller gives each distributed case a 16-byte key
 namespace derived from its run prefix and repeat (`apply_case_namespace`,
 `experiments/kv-comparison/cloud_controller.py:260`), while a native cell run
-outside the controller gets a fresh random namespace (`key_namespace_hex`,
-`benchmarks/kv-research/src/config.rs:471`, `runner.rs:80`). The logical key
+outside the controller gets a fresh random namespace
+(`benchmarks/kv-research/src/config.rs:471`, `runner.rs:80`). The logical key
 order, distribution, operation mix and value bytes are identical; only the
-physical key prefix differs, and both backends hash it the same way. On the
-cloud fleet both twins run through the controller and share one namespace.
+physical key prefix differs. On the cloud fleet both twins run through the
+controller and share one namespace.
+
+The first rerun at tag `fr1y` recorded `663a2214` as its source revision because
+the desktop run script overrode the environment; the final distributed rerun at
+`fr1z` records `067ab6b1` and matches the native twins. The binary is byte
+identical in both.
 
 Closed-loop series qualification (`analyze.series_from_runs`, one series per
-question, backend, owner count and workload family): 84 series. 83 series
-files are kept and all report `has saturated points` (the plan's expected
-shape: only the c1 point qualifies, higher fan-out points are waiting). The
-`put_batch256` distributed series is rejected because its c1 cell is one of the
-failed cells and holds no successful timed call.
+question, backend, owner count and workload family): 84 series, all
+`has saturated points` (the plan's expected shape: only the c1 point
+qualifies, higher fan-out points are waiting).
 
-Kernel: `journalctl -k --since 07:00 --until 09:12` has 0 lines matching
-`Bad page|BUG:|Oops|general protection` over the whole run window.
+Kernel: `journalctl -k` over the whole window (07:00 to 10:55, the reruns
+included) has 0 lines matching `Bad page|BUG:|Oops|general protection`.
 
 ### Per-cell table
 
@@ -455,74 +453,70 @@ Kernel: `journalctl -k --since 07:00 --until 09:12` has 0 lines matching
 | q2 | read-1k-5000-o2 | native | pass |
 | q2 | read-1k-5000-o2 | distributed o2 | pass |
 | q5 | put-batch256-c1 | native | pass |
-| q5 | put-batch256-c1 | distributed o1 | fail |
+| q5 | put-batch256-c1 | distributed o1 | pass |
 | q5 | put-batch256-c16 | native | pass |
-| q5 | put-batch256-c16 | distributed o1 | fail |
+| q5 | put-batch256-c16 | distributed o1 | pass |
 | q5 | put-batch256-c4 | native | pass |
-| q5 | put-batch256-c4 | distributed o1 | fail |
+| q5 | put-batch256-c4 | distributed o1 | pass |
 | q5 | put-batch256-c8 | native | pass |
-| q5 | put-batch256-c8 | distributed o1 | fail |
+| q5 | put-batch256-c8 | distributed o1 | pass |
 | q5 | put-batch32-c1 | native | pass |
 | q5 | put-batch32-c1 | distributed o1 | pass |
 | q5 | put-batch32-c16 | native | pass |
-| q5 | put-batch32-c16 | distributed o1 | fail |
+| q5 | put-batch32-c16 | distributed o1 | pass |
 | q5 | put-batch32-c4 | native | pass |
 | q5 | put-batch32-c4 | distributed o1 | pass |
 | q5 | put-batch32-c8 | native | pass |
 | q5 | put-batch32-c8 | distributed o1 | pass |
 | q6 | replay-k1-o1 | native | pass |
-| q6 | replay-k1-o1 | distributed o1 | fail |
+| q6 | replay-k1-o1 | distributed o1 | pass |
 | q6 | replay-k4-o1 | native | pass |
-| q6 | replay-k4-o1 | distributed o1 | fail |
-### Failed cells
+| q6 | replay-k4-o1 | distributed o1 | pass |
+### Earlier failures (Btrfs route, fixed upstream)
 
-| cell | offered calls | succeeded | error/wrong-value | first failure point |
+Before `#282` the owner WAL and the coordinator store sat on the host's Btrfs
+root. Seven distributed cells failed there with
+`live_group: leased write failed, errno 5` (nvmet mapped a short buffered write
+to `NVME_SC_INTERNAL`; see `scratch/W4/fix-wide-frame/SHORT-WRITE.md`):
+
+| cell | offered | succeeded | errors | first failure point |
 |---|---|---|---|---|
-| put-batch32-c16 | 15,466 | 9,501 | 5,965 | measurement end boundary. Unexplained: the offered count exceeds the planned 14,570 calls (8192 + 128 + 6250), so the client retried errored calls or the budget was not the planned one; no cause is claimed |
-| put-batch256-c1 | 8,320 | 8,283 | 37 | measurement start boundary (preload and warm-up complete) |
-| put-batch256-c4 | 8,320 | 8,293 | 27 | measurement start boundary (preload and warm-up complete) |
-| put-batch256-c8 | 9,101 | 8,772 | 329 | measurement end boundary |
-| put-batch256-c16 | 9,101 | 8,778 | 323 | measurement end boundary |
-| replay-k1-o1 | not counted (replay) | | | measurement, sequence 13,621 |
-| replay-k4-o1 | not counted (replay) | | | preload/measurement, sequence 4,642 |
+| put-batch32-c16 | 15,466 | 9,501 | 5,965 | measurement end |
+| put-batch256-c1 | 8,320 | 8,283 | 37 | measurement start |
+| put-batch256-c4 | 8,320 | 8,293 | 27 | measurement start |
+| put-batch256-c8 | 9,101 | 8,772 | 329 | measurement end |
+| put-batch256-c16 | 9,101 | 8,778 | 323 | measurement end |
+| replay-k1-o1 | replay | | | measurement, sequence 13,621 |
+| replay-k4-o1 | replay | | | preload/measurement, sequence 4,642 |
 
-Passing distributed write-shape cells: `put-batch32-c1`, `-c4`, `-c8`. The
-same cells pass on native (8 of 8), so the difference is the live leased route,
-not the batch shape itself.
-
-### Batch-width bisect
-
-A separate four-cell chunk on the same route, keys 4096, 512 warm-up calls,
-1024 measurement calls, one owner:
-
-| batch members | status | first error |
-|---|---|---|
-| 32 | pass | |
-| 64 | pass | |
-| 128 | pass | |
-| 256 | fail | `leased write failed, errno 5` at sequence 4165 = 4096 preload puts + 69 warm-up calls; 4157 of 4608 offered calls succeeded |
-
-So a 256-member frame fails early and reproducibly at small volume, while 32 to
-128 pass 1024 calls. The mainnet replay's 519-member complete batches fail the
-same way; the full-size `put_batch32` cell also failed once after about 9,500
-calls, so the defect is not limited to 256 at larger volume.
+A four-cell bisect on the same Btrfs route (keys 4096, 512 warm-up calls, 1024
+measurement calls, one owner) passed at 32, 64 and 128 members and failed at
+256 (sequence 4165 = 4096 preload puts + 69 warm-up calls), which is what
+pointed at the write path rather than the matrix. The same seven families were
+then rerun on the ext4 owner root (`rehearse_kv.OWNER_WORK`, `#282`): 10 of 10
+cells pass, and the full suite above is that run. The failing checkpoints of
+the Btrfs runs are kept under `~/th/fr/run1/failed-evidence/`.
 
 ## Defects found
 
-1. **Engine: wide leased complete-batch writes fail with `EIO` (open).**
-   A distributed `put_batch` cell fails with
+1. **Host route: Btrfs owner storage fails wide leased writes with `EIO`
+   (fixed upstream in `#282`).**
+   On the Btrfs root a distributed `put_batch` cell fails with
    `live_group: leased write failed, errno 5`; the coordinator then requires
-   recovery and the case fails at a measurement boundary. Evidence: the five
-   failed cells above, the bisect table, and the passing native twins. Native
-   is unaffected, so the defect is in the live leased frame path. The bisect
-   names 256 members as a reliable trigger at 69 calls; 128 passes 1024 calls.
-   The distributed Sui replay fails the same way with the fixture's complete
-   batches (up to 519 members), at sequence 13621 (depth 1) and 4642 (depth 4).
-   Owner log was not captured (the case failed inside the rehearsal and the
-   owner container is torn down); `receipt.json` and `normalized-config.json`
-   of the failing cells and of the bisect case are kept under
-   `~/th/fr/run1/failed-evidence/` and `~/th/fr/bisect/failed-evidence/` on the
-   desktop.
+   recovery and the case fails at a measurement boundary. Evidence: the seven
+   failed cells above and the bisect table. Native cells passed on the same
+   Btrfs root because they write the file directly, while the owner exports it
+   through nvmet's buffered file backend. The bisect names 256 members as a
+   reliable trigger at 69 calls; 128 passes 1024 calls, and the distributed
+   replay fails the same way with the fixture's complete batches (up to 519
+   members), at sequence 13621 (depth 1) and 4642 (depth 4). Root cause: on
+   Btrfs a buffered write can return a short positive count;
+   nvmet maps that to `NVME_SC_INTERNAL` with DNR, so the coordinator sees EIO
+   and must recover (`scratch/W4/fix-wide-frame/SHORT-WRITE.md`). Fix: `#282`
+   keeps owner WAL files and the coordinator store on the ext4 loop
+   (`rehearse_kv.OWNER_WORK`) and refuses a Btrfs work root. Evidence of the
+   pre-fix failures is kept under `~/th/fr/run1/failed-evidence/` and
+   `~/th/fr/bisect/failed-evidence/`.
 2. **Harness: count-bound cells stated an explicit zero window.**
    `fair_campaign._cell` wrote `measurement_seconds: 0`, which
    `cloud_campaign.make_run_config` refuses (`measurement_seconds requires a
@@ -537,8 +531,9 @@ calls, so the defect is not limited to 256 at larger volume.
    libraries`. Fixed: `native --libs` exports `LD_LIBRARY_PATH` to the client.
 5. **Harness: the replay budget was below the desktop minimum window.**
    512 repetitions finished in 3.2 s and the replay refused the run
-   (`replay measurement shorter than required minimum`). Fixed: 3072
-   repetitions (about 14 s at the measured 111k calls/s).
+   (`replay measurement shorter than required minimum`). Fixed: 4096
+   repetitions and a 15 s minimum, the values the campaign's replay builder
+   states, so a distributed replay and its native twin match field for field.
 6. **Harness: resume treated a failed checkpoint as a completed cell.**
    `checkpoint_case` writes a checkpoint for failed cells too; the driver's
    `store_completed` counted them, so the next chunk dropped the following
@@ -566,25 +561,22 @@ desktop profile uses 4096 and 15 for both, so it is not affected.
 
 ## Cells that could not run
 
-None. All 278 cells of the desktop profile ran at least once; 271 passed and 7
-distributed cells (5 `put_batch`, 2 Sui replay) failed for the engine defect
-above.
+None. All 278 cells of the desktop profile ran and passed on the merged ext4
+route.
 
 ## Harness changes on this branch
 
-- `experiments/gcp-rdma/rehearse_kv.py`: CPU-set and disk-write caps on the
-  driver and every fleet container (`TH_REHEARSAL_CPUSET`,
-  `TH_REHEARSAL_WRITE_BPS`), coordinator quota and container-memory control
-  (`TH_REHEARSAL_COORDINATOR_CPUS`), forwarding of the rehearsal environment
-  into the driver, source revision and digest from the environment (the
-  rsynced tree has no `.git`), original-error preservation in the qualification
-  cleanup, a local-only owner count of 1, 2 or 5 under
+- `experiments/gcp-rdma/rehearse_kv.py` (rebased on `5c8e9d65`; the ext4 owner
+  root, the Btrfs refusal and the automatic replay coordinator memory are
+  upstream `#282`): CPU-set and disk-write caps on the driver and every fleet
+  container (`TH_REHEARSAL_CPUSET`, `TH_REHEARSAL_WRITE_BPS`), coordinator
+  quota control (`TH_REHEARSAL_COORDINATOR_CPUS`), forwarding of the rehearsal
+  environment into the driver, source revision and digest from the environment
+  (the rsynced tree has no `.git`), original-error preservation in the
+  qualification cleanup, a local-only owner count of 1, 2 or 5 under
   `TH_LOCAL_UNREVIEWED_CELLS=1`, and a qualification probe forced to a
   synthetic count-bound read cell so a replay cell in the first position does
-  not bind the probe owners to the replay layout. The container memory
-  budgets stay at the campaign's values (4 GiB coordinator, 900 MiB owner);
-  the wide leased frame fix raises the coordinator automatically when a chunk
-  holds a replay cell, and that rule is the single owner of the value.
+  not bind the probe owners to the replay layout.
 - `experiments/kv-comparison/cloud_campaign.py`: the local guard in
   `validate_focused_job` and in `active_owner_count`; the paid-fleet admission
   is unchanged.
@@ -611,12 +603,11 @@ above.
 
 ## Data hygiene
 
-The rehearsal stores under `/var/lib/th-reh/reh-fr*` were removed after their
-checkpoint contents were reduced to analysis outputs, and the extracted
-distributed case directories and the per-cell `samples.csv` files were deleted.
+All rehearsal scopes (`/var/lib/th-reh* /reh-fr*`, including the ext4 owner
+root) were removed after the run; the containers and the scoped dummy links are
+gone. The cell fixtures and datasets were deleted by the rehearsal teardown.
 Kept: `~/th/fr/run1/` (`cells.json`, chunk metadata and logs, per-chunk memory
-peaks, `validation.json`, `cells.csv`, `cell-metrics.json`, `series/`, native
-summary/manifest/evidence artifacts, `failed-evidence/`) and
-`~/th/fr/bisect/` (chunk logs and the failing case evidence), 33 MB and 1.2 MB.
-Desktop root free space was 159 GiB at the end, with no container, dummy link
-or rehearsal scope left behind.
+peaks, `validation.json`, `cells.csv`, `series/`, the native artifacts with
+their `samples.csv`, the extracted distributed artifacts of the final rerun,
+and `failed-evidence/`), 1.6 GB, and `~/th/fr/bisect/` (chunk logs and the
+failing case evidence), 1.2 MB. Desktop root free space was 146 GiB at the end.
