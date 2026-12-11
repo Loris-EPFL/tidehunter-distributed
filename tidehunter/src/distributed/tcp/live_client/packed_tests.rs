@@ -698,7 +698,7 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         "the third frame ends inside its page"
     );
     assert!(
-        client.live_leased.packed.pending.is_some(),
+        !client.live_leased.packed.inflight.is_empty(),
         "the page write is in flight"
     );
     // A frame that fills the same page while the write is in flight stays in
@@ -710,15 +710,15 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         ),
         "the queued frame does not need a flush"
     );
-    // The page stays pending (and unflushable) until its rewrite finishes: a
-    // later write of the same page can only start after the terminal
-    // completion of this command.
-    assert!(!client.live_leased.packed.can_flush());
+    // The page stays in flight (and unflushable) until its rewrite finishes:
+    // a new write starts strictly above every in-flight write's page range, and
+    // nothing is appended above this page yet.
+    assert!(!client.live_leased.packed.can_flush(client.packed_page_inflight));
     let mut released = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     // Drive only the failed page to its terminal completion. A drain would
     // also flush the queued fourth frame, which must wait for this rewrite.
-    while client.live_leased.packed.pending.is_some() {
+    while !client.live_leased.packed.inflight.is_empty() {
         client
             .wait_leased_flights(false)
             .expect("the page write completes or its rewrite runs");
