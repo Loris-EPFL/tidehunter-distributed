@@ -101,6 +101,19 @@ TOOL_SELECTIONS = ("nvmeof_f9_tools",)
 # 8 MiB limit gives a 1.97x margin and stays below the 16 MiB monitor and 32 MiB
 # controller JSON read bounds.
 MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES = 8 * 1024 * 1024
+# Relocation is a compiled engine default, not a spec field: no reviewed cell
+# requests a post-measurement pass. The native and owner value WALs both take
+# `Config::default`; only the coordinator index has its own hybrid default.
+RELOCATION_EVIDENCE = {
+    "request": "none",
+    "strategy": "WalBased",
+    "max_reclaim_pct": 5,
+    "index_min_occupancy_pct": 15,
+    "stripe_bytes": 64 * 1024**3,
+    "batch_bytes": "2 x fragment_bytes",
+    "native_source": "tidehunter/src/config.rs",
+    "distributed_source": "tidehunter/src/config.rs per owner; tidehunter/src/distributed/hybrid/config.rs for the coordinator index",
+}
 
 
 
@@ -158,6 +171,12 @@ def active_owner_count(job):
     if os.environ.get("TH_LOCAL_UNREVIEWED_CELLS") == "1" and count in (1, 2, 5):
         # Local single-host rehearsal only: the operator states that this cell
         # is not a reviewed fleet case (the paid-fleet guard is unchanged).
+        return count
+    if isinstance(job.get("selection"), str) and job["selection"].startswith("fair_"):
+        # The fair matrix is its own review: the cached index pins the owner
+        # count and every workload field without rebuilding the fleet per case.
+        import fair_campaign
+        fair_campaign.admit_reviewed_case(job)
         return count
     if count not in (1, 5) or job.get("selection") in WRITE_ENGINE_SELECTIONS:
         expected = _m3_cases().get(job.get("case_id"))
@@ -1024,6 +1043,12 @@ def make_matrix(spec, *, _allow_live_nvme=False):
 
 def _make_matrix_dispatch(spec, *, _allow_live_nvme=False):
     """Every Tidehunter job carries its tier: its own, else the spec's `durability_tier`, else native."""
+    if (isinstance(spec.get("selection"), str)
+            and spec["selection"].startswith("fair_")):
+        # Fair windows are standard-with-live-nvmeof (distributed) or
+        # native-twin; both resolve to the fair fleet's exact cells.
+        import fair_campaign
+        return fair_campaign.fleet_cells(spec["selection"])
     if spec.get("selection") in (*CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION,
                                  *PAPER_SELECTIONS):
         # The campaign-B cells are focused matrix selections that run on the
@@ -3317,6 +3342,11 @@ def _campaign_b_cases(selection):
 
 
 def make_focused_matrix(selection):
+    if isinstance(selection, str) and selection.startswith("fair_"):
+        # The fair campaign owns its cell list in fair_campaign; this dispatch
+        # keeps the one reviewed route, no second launcher.
+        import fair_campaign
+        return fair_campaign.fleet_cells(selection)
     if selection in CAMPAIGN_B_SELECTIONS or selection == CAMPAIGN_B_REHEARSAL_SELECTION:
         return _campaign_b_cases(selection)
     if selection in PAPER_SELECTIONS:
@@ -3541,6 +3571,10 @@ def validate_focused_job(job):
         # is not a reviewed fleet case (the guard protects paid-fleet
         # admission). The owner count still passed the check above.
         return job
+    if isinstance(job.get("selection"), str) and job["selection"].startswith("fair_"):
+        import fair_campaign
+        fair_campaign.admit_reviewed_case(job)
+        return job
     candidates = (make_focused_matrix(job["selection"])
                   if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS, *TOOL_SELECTIONS,
                                               *CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION,
@@ -3613,6 +3647,14 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         raise ValueError("absolute case root required")
     if job.get("case_kind") == "mainnet_replay":
         fixture = Path(__file__).resolve().parents[1] / "sui-mainnet/fixture/manifest.json"
+        # The population and the minimum window are the cell's, so a profile
+        # can state them (the fair profile does). A cell that states neither
+        # keeps the reviewed campaign-B values.
+        repetitions = job.get("repetitions", 4096)
+        minimum_seconds = job.get("minimum_measurement_seconds", 15)
+        if (type(repetitions) is not int or repetitions <= 0
+                or type(minimum_seconds) is not int or minimum_seconds <= 0):
+            raise ValueError("replay repetitions and minimum window must be positive integers")
         node_options = copy.deepcopy(options)
         tier = durability_tier(job)
         if node_options.get("durability_tier", tier) != tier:
@@ -3633,8 +3675,8 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
                 "databases": [{"db_id": 0, "options": node_options}]}},
             "workload": {"kind": "sui_mainnet_replay", "manifest_path": str(fixture),
                          "manifest_sha256": hashlib.sha256(fixture.read_bytes()).hexdigest(),
-                         "node_databases": [0], "repetitions": 4096,
-                         "minimum_measurement_seconds": 15,
+                         "node_databases": [0], "repetitions": repetitions,
+                         "minimum_measurement_seconds": minimum_seconds,
                          **({"checkpoint_pipeline_depth": job["checkpoint_pipeline_depth"]}
                             if "checkpoint_pipeline_depth" in job else {})},
             "execution": {"mode": "closed_loop", "concurrency": job["concurrency"], "client_shards": 1,
@@ -3814,6 +3856,97 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
     if job.get("measurement_key_sweep"):
         config["phases"]["measurement_key_sweep"] = True
     return config
+
+
+def write_space_evidence(job, evidence, directory):
+    """Write amplification, frame shape and on-disk space of one cell.
+
+    The live counters come from the end-gate `measurement-read-evidence.json`
+    (`live_nvmeof.counters` is the measurement-window delta). The native side
+    reports its registered Value-WAL file bytes in `end.file_bytes`, and its
+    logical WAL bytes in `native-wal-evidence.json` when the cell sampled them.
+    The owner on-disk bytes have no probe in the end-gate snapshot yet; that
+    absence is stated, never filled with the logical leased bytes.
+    """
+    mix = job.get("mix") or {}
+    share = ((mix.get("put", 0) or 0) + (mix.get("put_batch", 0) or 0)) / 100
+    members = job.get("batch_size", 32) if mix.get("put_batch") else 1
+    # Only the write share of the calls writes a value: a 50/50 cell writes
+    # half of its measured calls, and a put_batch call writes its members.
+    payload = (job.get("measurement_operations", 0) * share * members
+               * job.get("value_size", 0))
+    result = {"payload_bytes": payload, "payload_source": "planned"}
+    if share <= 0 or payload <= 0:
+        return result
+    if job["backend"] == "native":
+        end = evidence.get("end") if isinstance(evidence, dict) else None
+        file_bytes = end.get("file_bytes") if isinstance(end, dict) else None
+        if type(file_bytes) is not int and isinstance(end, dict):
+            shards = end.get("shards")
+            if isinstance(shards, list) and all(
+                    isinstance(shard, dict) and type(shard.get("file_bytes")) is int
+                    for shard in shards):
+                file_bytes = sum(shard["file_bytes"] for shard in shards)
+        if type(file_bytes) is int and file_bytes >= 0:
+            result["value_wal_file_bytes"] = file_bytes
+            result["space_amplification"] = file_bytes / payload
+        else:
+            result["space_amplification_gap"] = "native end-gate Value-WAL file bytes unavailable"
+        native_wal = Path(directory) / "native-wal-evidence.json"
+        if native_wal.is_file():
+            logical = json.loads(native_wal.read_text()).get("logical_wal_bytes")
+            if type(logical) is int and logical >= 0:
+                result["logical_wal_bytes"] = logical
+                result["write_amplification"] = logical / payload
+        return result
+    live = (evidence.get("live_nvmeof") or {}).get("counters") or {}
+    leased = live.get("leased_bytes")
+    encoded = live.get("leased_frame_encoded_bytes")
+    members_bytes = live.get("leased_payload_bytes")
+    frames = live.get("leased_frames")
+    batches = live.get("leased_frame_batches")
+    if type(leased) is int and leased >= 0:
+        result["leased_bytes"] = leased
+        result["write_amplification"] = leased / payload
+        if type(encoded) is int and 0 <= encoded <= leased:
+            result["frame_encoded_bytes"] = encoded
+            result["block_padding_share"] = (leased - encoded) / leased
+        if type(members_bytes) is int and members_bytes > 0:
+            result["leased_payload_bytes"] = members_bytes
+            result["total_amplification"] = leased / members_bytes
+    if type(frames) is int and frames > 0:
+        result["leased_frames"] = frames
+        if type(batches) is int and batches >= 0:
+            result["frame_batches_per_frame"] = batches / frames
+        members_total = live.get("leased_seal_members")
+        member_samples = live.get("leased_seal_samples")
+        if type(members_total) is int and type(member_samples) is int and member_samples > 0:
+            result["frame_members_mean"] = members_total / member_samples
+        slots = live.get("leased_slots_in_flight")
+        slot_samples = live.get("leased_slots_in_flight_samples")
+        if type(slots) is int and type(slot_samples) is int and slot_samples > 0:
+            result["frame_inflight_mean"] = slots / slot_samples
+    # Frame-shape histograms travel in the boundary key, not in `counters`.
+    histograms = (evidence.get("live_nvmeof_histograms") or {}).get("buckets") or {}
+    for name in ("leased_frame_member_buckets", "leased_frame_batch_buckets",
+                 "leased_frame_last_block_buckets"):
+        values = histograms.get(name)
+        if (not isinstance(values, list)
+                and isinstance(evidence.get("start"), dict)
+                and isinstance(evidence.get("end"), dict)):
+            before = (evidence["start"].get("live_nvmeof") or {}).get(name)
+            after = (evidence["end"].get("live_nvmeof") or {}).get(name)
+            if (isinstance(before, list) and isinstance(after, list)
+                    and len(before) == len(after)
+                    and all(type(value) is int and value >= 0 for value in before + after)
+                    and all(new >= old for old, new in zip(before, after))):
+                values = [new - old for old, new in zip(before, after)]
+        if isinstance(values, list) and all(type(value) is int and value >= 0
+                                            for value in values):
+            result[name] = values
+    result["space_amplification_gap"] = (
+        "owner Value-WAL on-disk bytes are not in the end-gate snapshot")
+    return result
 
 
 def admit_wal_eviction_evidence(directory, job, *, completed):
@@ -5311,6 +5444,12 @@ def summarize_case(directory, *, local_mode=False):
     block_sizes = result / "block-sizes.json"
     if block_sizes.is_file():
         value["block_sizes"] = json.loads(block_sizes.read_text())
+    read_evidence = result / "measurement-read-evidence.json"
+    if read_evidence.is_file():
+        if read_evidence.stat().st_size > MEASUREMENT_READ_EVIDENCE_LIMIT_BYTES:
+            raise ValueError("measurement read evidence exceeds the bounded artifact size")
+        value["write_space_evidence"] = write_space_evidence(
+            job, json.loads(read_evidence.read_text()), directory)
     if "durability" in manifest and "durability" in summary and manifest["durability"] != summary["durability"]:
         raise ValueError("manifest and summary disagree about durability")
     value["harness_evidence"] = {
@@ -5545,6 +5684,23 @@ def qualify_history_prewarm(row, baseline, root):
             "history_delta_ratio": ratio, "history_ratio_max": 0.10}
 
 
+def apply_write_space_columns(row, space):
+    """Write the write-space columns of one CSV row; list cells are JSON text."""
+    space = space or {}
+    row.update({key: space.get(key) for key in (
+        "payload_bytes", "payload_source", "write_amplification", "leased_bytes",
+        "leased_frames", "frame_encoded_bytes", "block_padding_share",
+        "leased_payload_bytes", "total_amplification", "frame_members_mean",
+        "frame_batches_per_frame", "frame_inflight_mean",
+        "space_amplification", "space_amplification_gap")})
+    for name in ("leased_frame_member_buckets", "leased_frame_batch_buckets",
+                 "leased_frame_last_block_buckets"):
+        row[name] = analyze.canonical(space.get(name)) if space.get(name) else None
+    row["native_logical_wal_bytes"] = space.get("logical_wal_bytes")
+    row["native_wal_file_bytes"] = space.get("value_wal_file_bytes")
+    return row
+
+
 def write_csv_report(root, results):
     planned_repeats = sorted({row["job"]["repeat"] for row in results})
     repetition_mode = "single" if len(planned_repeats) == 1 else "multiple"
@@ -5557,8 +5713,16 @@ def write_csv_report(root, results):
               "case_success_calls_per_second", "case_success_logical_keys_per_second", "case_success_value_mib_per_second",
               "operation", "outcome", "population_calls", "population_logical_keys",
               "acknowledgement", "consistency", "replication_factor", "measurement_boundary",
-              "get_many_strategy", "batch_atomicity", "observed_topology", "effective_configuration",
-              "resource_evidence", "read_path_qualification"]
+               "get_many_strategy", "batch_atomicity", "observed_topology", "effective_configuration",
+               "resource_evidence", "read_path_qualification",
+               "payload_bytes", "payload_source", "write_amplification",
+               "leased_bytes", "leased_frames",
+               "frame_encoded_bytes", "block_padding_share", "leased_payload_bytes",
+               "total_amplification", "frame_members_mean", "frame_batches_per_frame",
+               "frame_inflight_mean", "leased_frame_member_buckets",
+               "leased_frame_batch_buckets", "leased_frame_last_block_buckets",
+               "native_logical_wal_bytes", "native_wal_file_bytes", "space_amplification",
+               "space_amplification_gap", "relocation"]
     fields += ["case_kind", "stream", "media_status", "media_read_ops_per_success", "media_reason_codes",
                "focused_evidence", "interference_route_qualification", "history_baseline_case_id",
                "prewarm_history_load_delta", "baseline_history_load_delta", "history_delta_ratio", "history_ratio_max",
@@ -5625,6 +5789,8 @@ def write_csv_report(root, results):
             row.update(observed_topology=analyze.canonical(backend.get("topology")),
                        effective_configuration=analyze.canonical(backend.get("configuration")))
             row["resource_evidence"] = analyze.canonical(result.get("resource_evidence"))
+            apply_write_space_columns(row, result.get("write_space_evidence"))
+            row["relocation"] = analyze.canonical(RELOCATION_EVIDENCE)
             row.update({target: metrics.get(source) for target, source in (
                 ("observed_calls", "offered_calls"), ("planned_calls", "planned_measurement_calls"),
                 ("measurement_rows_complete", "measurement_rows_complete"),

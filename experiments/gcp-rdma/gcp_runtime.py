@@ -260,7 +260,10 @@ def validate_runtime(config):
         if type(owners) is not int or not 1 <= owners <= 16 or owners != len(config['fleet']) - 1:
             raise RuntimeSafetyError('Sui owner count differs from the fleet')
     if len(config['fleet']) == 2 and not sui:
-        if mode != 'focused' or config['spec'].get('suite') != 'kv':
+        fair_compact = (mode == 'standard-with-live-nvmeof'
+                        and isinstance(config['spec'].get('selection'), str)
+                        and config['spec']['selection'].startswith('fair_'))
+        if (mode != 'focused' and not fair_compact) or config['spec'].get('suite') != 'kv':
             raise RuntimeSafetyError('compact fleet requires a focused KV selection')
         forbidden = {'tikv', 'cassandra', 'foundationdb', 'valkey_tcp', 'garnet', 'kvrocks'}
         if config['spec'].get('selection') != 'valkey_rdma_reads':

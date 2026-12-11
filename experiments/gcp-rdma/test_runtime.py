@@ -965,6 +965,62 @@ class IrqAffinityTests(unittest.TestCase):
             admit({'irq_affinity': 1})
 
 
+class FairFleetRuntimeTests(unittest.TestCase):
+    """Every fair fleet spec passes the runtime admission for its layout."""
+
+    RUN = 'bench-' + '1' * 16
+
+    def hosts(self, count):
+        return [{'index': index, 'role': 'coordinator' if index == 0 else 'owner',
+                 'name': f'{self.RUN}-{index}', 'id': str(400 + index),
+                 'zone': 'us-central1-a',
+                 'internal_ip': f'10.2.0.{index + 1}', 'rdma_ip': f'10.3.0.{index + 1}'}
+                for index in range(count)]
+
+    def build(self, spec, hosts):
+        import fair_campaign
+        fleet = self.hosts(hosts)
+        live = None
+        if not spec.get('native_twin'):
+            ref = {'bucket': 'bucket',
+                   'object': f'runs/{self.RUN}/qualification/image-receipt.json',
+                   'generation': '2', 'sha256': 'd' * 64}
+            live = {'image': 'projects/mysten-research/global/images/img',
+                    'image_qualification': ref,
+                    'pair_hosts': [{key: host[key] for key in
+                                    ('name', 'id', 'zone', 'internal_ip', 'rdma_ip')}
+                                   for host in fleet[:2]],
+                    'rdma_device': 'irdma0',
+                    'service_account': 'bench-guest@mysten-research.iam.gserviceaccount.com'}
+        launch = {'project_id': 'mysten-research', 'project_number': '514867804006',
+                  'bucket': 'bucket', 'machine_type': 'z4m-highmem-16',
+                  'run_id': self.RUN}
+        if live is not None:
+            launch['live_qualification'] = live
+        package = {'source_sha256': 'a' * 64, 'object_key': f'runs/{self.RUN}/package.tar',
+                   'generation': '1', 'sha256': 'b' * 64, 'source_revision': 'c' * 40}
+        return runtime.build_runtime_config(
+            launch, fleet, package, spec,
+            (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat(),
+            run_id=self.RUN)
+
+    def test_every_cloud_fit_fleet_is_admitted(self):
+        import fair_campaign
+        seen = set()
+        for fleet in fair_campaign.ordered_fleets('cloud-fit'):
+            if fleet['family'] == 'q3':
+                continue
+            window = fair_campaign.plan('cloud-fit')['windows']
+            spec = next(row['spec'] for row in window
+                        if row['fleet'] == fleet['selection'])
+            key = (spec['mode'], fleet['hosts'])
+            if key in seen:
+                continue
+            seen.add(key)
+            with self.subTest(mode=spec['mode'], hosts=fleet['hosts']):
+                config = self.build(spec, fleet['hosts'])
+                self.assertIs(runtime.validate_runtime(config), config)
+
 class SuiRuntimeTests(unittest.TestCase):
     """The worker admits the Sui campaign runtime without a KV matrix."""
 

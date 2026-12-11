@@ -31,6 +31,15 @@ args = dict(go['arguments'])
 config = args.pop('config')
 output = Path(args['output'])
 watch_stop_usd = go.get('watch_stop_usd', manual_campaign.CAMPAIGN_CAP_WATCH_STOP_USD)
+# A fair window carries its own campaign money (budget.json `fair` block). The
+# same two admission functions take it, so the campaign-B block is untouched.
+budget_value = (json.loads(Path(go['budget_document']).read_text())
+                if go.get('budget_document') else None)
+if (isinstance(args['spec'].get('selection'), str)
+        and args['spec']['selection'].startswith('fair_')):
+    import fair_campaign
+    budget_value = {"campaign": fair_campaign.admit_window_budget(
+        args['spec'], args.get('skip_case_ids', ()), budget_value, watch_stop_usd)}
 # The local rehearsal flag never reaches a cloud campaign. The keyword is
 # refused both as a GO argument and inside the submitted spec, before any
 # output directory, lease or reservation exists.
@@ -41,13 +50,14 @@ if 'rehearsal' in args or 'rehearsal' in args['spec']:
 # written before it passes.
 _, _, ceiling = manual_campaign.reservation_quote(
     args['spec'], config.get('machine_type', 'z4m-highmem-16'))
-manual_campaign.admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd)
+manual_campaign.admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd,
+                                   value=budget_value)
 # The native twin is bought beside the five-owner fleet it mirrors, so its
 # refusal is the combined plan, not only its own one-host ceiling.
 if args['spec'].get('native_twin') is not None:
     manual_campaign.admit_planned_cap(
         args['spec'], config.get('machine_type', 'z4m-highmem-16'),
-        watch_stop_usd=watch_stop_usd)
+        watch_stop_usd=watch_stop_usd, value=budget_value)
 logs = output.parent / (output.name + '-control-log')
 logs.mkdir(exist_ok=False)
 sequence = 0
@@ -94,7 +104,8 @@ async def main():
                 raise ValueError('authorized package differs: ' + field)
         if source['tree_sha256'] != go['source_tree_sha256']:
             raise ValueError('authorized source tree differs')
-        result = await manual_campaign.run(config, execute=execute, watch_stop_usd=watch_stop_usd, **args)
+        result = await manual_campaign.run(config, execute=execute, watch_stop_usd=watch_stop_usd,
+                                           budget_value=budget_value, **args)
     except BaseException as error:
         record(logs / 'original-error.json', {'type': type(error).__name__, 'message': str(error),
                                              'traceback': traceback.format_exc()})

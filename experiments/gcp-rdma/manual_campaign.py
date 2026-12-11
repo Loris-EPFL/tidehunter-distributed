@@ -1067,6 +1067,16 @@ def q0_quote(spec):
 def _reviewed_jobs(spec):
     if isinstance(spec, dict) and 'rehearsal' in spec:
         raise ValueError('the local rehearsal flag is not admissible in a cloud campaign')
+    if (isinstance(spec, dict) and isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_')):
+        # The fair campaign owns its fleet documents in fair_campaign; the
+        # window fields (reservation and deadline) are the only free ones.
+        import fair_campaign
+        jobs = fair_campaign.admit_spec(spec)
+        if (len(jobs) != spec['job_count']
+                or _digest(_json(jobs)) != spec['matrix_sha256']):
+            raise ValueError('fair fleet matrix differs from the reviewed specification')
+        return jobs
     if isinstance(spec, dict) and spec.get('selection') == Q1_PROFILE:
         raise ValueError('nvmeof_q1 is offline-only until the Q1 workload and guest adapters land; use q1_admit.py')
     if isinstance(spec, dict) and spec.get('selection') == q0_campaign.SELECTION:
@@ -1164,7 +1174,9 @@ def _reviewed_jobs(spec):
 def expected_case_count(spec):
     """Cases the coordinator is asked to run: the reviewed jobs after arm selection,
     not the selection's full job_count."""
-    if (spec.get('mode') == 'focused'
+    fair = (isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_'))
+    if (spec.get('mode') == 'focused' or fair
             or spec.get('selection') in (*workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
                                          workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
                                          *workflow_input.cloud_campaign.PAPER_SELECTIONS)):
@@ -1273,8 +1285,10 @@ def admit_planned_cap(spec, machine, *, value=None,
     if type(watch_stop_usd) not in (int, float) or watch_stop_usd < 0:
         raise ValueError('watch_stop_usd must be a nonnegative USD amount')
     ceilings = [reservation_quote(spec, machine)[2]]
+    fair_selection = (spec.get('selection') if isinstance(spec, dict) else None)
     if (isinstance(spec, dict) and spec.get('native_twin') is not None
             and spec.get('mode') == workflow_input.cloud_campaign.NATIVE_TWIN_MODE
+            and not (isinstance(fair_selection, str) and fair_selection.startswith('fair_'))
             and spec.get('selection') not in (
                     *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
                     workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
@@ -1426,9 +1440,21 @@ def main(argv=None):
                                  'w4-paper-dist', 'w4-paper-rehearsal'),
                         default=None,
                         help='plan one campaign-B window instead of the five-owner matrix')
+    parser.add_argument('--fair', action='store_true',
+                        help='plan every fair-benchmark fleet, window and cell')
+    parser.add_argument('--fair-profile', choices=('cloud', 'cloud-fit'), default='cloud',
+                        help='fair plan to price (the approved matrix or its stated cut)')
     args = parser.parse_args(argv)
     if not args.dry_run:
         parser.error('the manual campaign only offers an offline --dry-run plan here')
+    if args.fair:
+        if args.perf or args.native_twin or args.campaign_b:
+            parser.error('choose --fair alone')
+        import fair_campaign
+        document = fair_campaign.plan(args.fair_profile)
+        print(fair_campaign.format_plan(document))
+        print(json.dumps(document, indent=2, sort_keys=True))
+        return 0
     if args.perf and args.native_twin:
         parser.error('choose one of --perf and --native-twin')
     if args.campaign_b and (args.perf or args.native_twin):
@@ -2472,7 +2498,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
               base_image_id, rdma_device, output, execute, artifacts=None,
               surcharge_cents, preflight_api=None, ledger_path=None,
               resume=False, qualification_only=False,
-              watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD, rehearsal=None, skip_case_ids=()):
+              watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD, rehearsal=None, skip_case_ids=(),
+              budget_value=None):
     """Run one reviewed campaign; never creates a replacement on failure.
 
     ``execute`` is an async callback accepting gcloud argv without ``gcloud``.
@@ -2488,6 +2515,15 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     """
     from gcp_manual_compute import Compute, _json_response
 
+    fair = (isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_'))
+    if fair:
+        # A fair window never falls back to the campaign-B money: it needs its
+        # own budget document, the reviewed 290 stop, and a spend that is not
+        # below the plan's cumulative estimate for this exact window.
+        import fair_campaign
+        budget_value = {"campaign": fair_campaign.admit_window_budget(
+            spec, skip_case_ids, budget_value, watch_stop_usd)}
     if rehearsal is not None and gcp_api.rehearsal_api() is None:
         # The explicit kwarg bypasses the refusal of a rehearsal key in the
         # spec. Only the local control plane may admit it, so a cloud process
@@ -2532,9 +2568,10 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     # reservation exists; the wrapper refuses earlier with the same function.
     # The native twin is bought beside the five-owner fleet it mirrors.
     if spec.get('native_twin') is not None:
-        admit_planned_cap(spec, config['machine_type'], watch_stop_usd=watch_stop_usd)
+        admit_planned_cap(spec, config['machine_type'], watch_stop_usd=watch_stop_usd,
+                          value=budget_value)
     else:
-        admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd)
+        admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd, value=budget_value)
     weekly_limit = json.loads(Path(__file__).with_name('budget.json').read_text()).get('weekly_limit_cents')
     if type(weekly_limit) is not int or weekly_limit <= 0:
         raise ValueError('budget.json requires a positive integer weekly_limit_cents')
