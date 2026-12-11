@@ -212,23 +212,58 @@ def scope_for(tag, work, addresses=OWNER_ADDRESSES):
                  work=Path(work), image_root=Path(work) / "images" / ("reh-" + tag))
 
 
+def _covering_mount(path, mounts=None):
+    """The mount whose target longest-prefixes `path`, as (target, source, fstype)."""
+    text = str(path)
+    lines = (Path("/proc/mounts").read_text().splitlines()
+             if mounts is None else mounts)
+    best = None
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        source, target, fstype = (fields[0].split("[", 1)[0],
+                                  fields[1].replace("\\040", " "), fields[2])
+        if not (target == "/" or text == target
+                or text.startswith(target.rstrip("/") + "/")):
+            continue
+        if best is None or len(target) > len(best[0]):
+            best = (target, source, fstype)
+    return best
+
+
+def require_owner_storage(path, mounts=None):
+    """Refuse owner WAL and store storage on btrfs, naming the path and filesystem.
+
+    The owners export their WAL files through nvmet's buffered file backend.
+    On btrfs a buffered write can return a short positive count; nvmet maps
+    that to NVME_SC_INTERNAL with DNR, so the coordinator sees EIO and must
+    recover. ext4 completes the same write. The rehearsal therefore keeps all
+    owner storage and the coordinator store on the ext4 loop filesystem.
+    """
+    resolved = Path(path).resolve()
+    found = _covering_mount(resolved, mounts)
+    if found is None:
+        raise RehearsalError("no mount covers owner storage " + str(path))
+    target, _, fstype = found
+    if fstype == "btrfs":
+        raise RehearsalError(
+            f"owner storage {path} is on {fstype} ({target}); the live rehearsal "
+            "needs a filesystem whose buffered writes complete, such as the ext4 "
+            "loop at " + OWNER_WORK)
+    return found
+
+
 def _mount_source_device(path):
     """The major:minor of the whole disk whose mount longest-prefixes `path`.
 
     `cold_device_trace.resolve_device` derives the device from st_dev, which
-    is not a block-device number on file systems such as btrfs. The rehearsal
-    work tree sits on such a file system, so the snapshot falls back to the
-    mount source of the owner storage path.
+    is not a block-device number on some filesystems (btrfs) and is a loop
+    device on the ext4 rehearsal loop. The snapshot falls back to the mount
+    source of the owner storage path.
     """
     text = str(path)
-    best = None
-    for line in Path("/proc/mounts").read_text().splitlines():
-        fields = line.split()
-        if len(fields) < 3:
-            continue
-        source, target = fields[0].split("[", 1)[0], fields[1]
-        if text.startswith(target) and (best is None or len(target) > len(best[0])):
-            best = (target, source)
+    best = _covering_mount(text)
     if best is None:
         raise ValueError("no mount covers the path: " + text)
     name = Path(best[1]).name
@@ -2682,6 +2717,10 @@ def main(argv=None):
 
 
 DRIVER_WORK = "/var/lib/th-reh"
+# Owner WAL files and the coordinator store live on the ext4 loop, not on the
+# btrfs root: btrfs returns short buffered writes that nvmet reports as
+# NVME_SC_INTERNAL. The loop is a recursive bind mount of DRIVER_WORK.
+OWNER_WORK = DRIVER_WORK + "/ext4"
 
 
 def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
@@ -2694,6 +2733,10 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
             "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro",
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
             "-v", f"{DRIVER_WORK}:{DRIVER_WORK}",
+            # The ext4 loop is a recursive bind mount of DRIVER_WORK, but name
+            # it explicitly so the owner work root cannot silently degrade to
+            # the btrfs root filesystem.
+            "-v", f"{OWNER_WORK}:{OWNER_WORK}",
             "-v", f"{engine}:{engine}:ro",
             "-v", f"{binary.parent}:{binary.parent}:ro",
             "-v", f"{libs}:{libs}:ro",
@@ -2723,7 +2766,7 @@ def inner_driver_args(original, *, tag, binary, libs, spec, jobs):
     inner = strip_option(list(original), "--inside-driver")
     for name in ("--binary", "--libs", "--spec", "--jobs", "--work", "--tag"):
         inner = strip_option(inner, name)
-    inner += ["--inside-driver", "--work", DRIVER_WORK, "--tag", tag]
+    inner += ["--inside-driver", "--work", OWNER_WORK, "--tag", tag]
     for name, value in (("--binary", binary), ("--libs", libs),
                         ("--spec", spec), ("--jobs", jobs)):
         if value is not None:
@@ -2762,6 +2805,7 @@ def run_rehearsal(args, scope, spec, cells):
     import rehearse_store
 
     work = Path(scope.work).resolve()
+    require_owner_storage(work)
     work.mkdir(parents=True, exist_ok=True)
     lock = acquire_global_lock(work.parent)
     fixture = work / "fixture"

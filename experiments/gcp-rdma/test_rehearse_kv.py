@@ -1060,6 +1060,7 @@ class HostPlanTests(unittest.TestCase):
         self.assertIn(f"{rehearse_kv.NVMET.parent}:/sys/kernel/config", argv)
         self.assertNotIn(f"{rehearse_kv.NVMET}:/sys/kernel/config", argv)
         self.assertIn(rehearse_kv.DRIVER_WORK + ":" + rehearse_kv.DRIVER_WORK, argv)
+        self.assertIn(rehearse_kv.OWNER_WORK + ":" + rehearse_kv.OWNER_WORK, argv)
         self.assertIn("--inside-driver", argv)
         self.assertNotIn("sudo", argv)
 
@@ -1368,9 +1369,38 @@ class InnerArgsTests(unittest.TestCase):
         for name, value in (("--binary", "./rel-bin"), ("--libs", "./rel-lib"),
                             ("--spec", "./spec.json"), ("--jobs", "./jobs.json")):
             self.assertEqual(last(name), str(Path(value).resolve()))
-        self.assertEqual(last("--work"), rehearse_kv.DRIVER_WORK)
+        self.assertEqual(last("--work"), rehearse_kv.OWNER_WORK)
         self.assertEqual(last("--tag"), "t1")
         self.assertIn("--inside-driver", inner)
+
+
+class OwnerStorageTests(unittest.TestCase):
+    def _mounts(self, ext4_target):
+        return ["/dev/nvme0n1p1 / btrfs rw,noatime,compress=zstd:1 0 0",
+                f"/dev/loop0 {ext4_target} ext4 rw,relatime 0 0"]
+
+    def test_owner_storage_on_the_ext4_loop_is_accepted(self):
+        with tempfile.TemporaryDirectory() as root:
+            ext4 = str(Path(root) / "ext4")
+            found = rehearse_kv.require_owner_storage(
+                Path(ext4) / "reh-t1" / "fixture", self._mounts(ext4))
+        self.assertEqual(found, (ext4, "/dev/loop0", "ext4"))
+
+    def test_owner_storage_on_btrfs_names_the_path_and_filesystem(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "reh-t1" / "fixture"
+            with self.assertRaises(rehearse_kv.RehearsalError) as caught:
+                rehearse_kv.require_owner_storage(path, self._mounts(str(Path(root) / "ext4")))
+        message = str(caught.exception)
+        self.assertIn(str(path), message, message)
+        self.assertIn("btrfs", message, message)
+        self.assertIn(rehearse_kv.OWNER_WORK, message, message)
+
+    def test_a_sibling_name_is_not_a_mount_prefix(self):
+        with tempfile.TemporaryDirectory() as root:
+            ext4 = str(Path(root) / "ext4")
+            with self.assertRaises(rehearse_kv.RehearsalError):
+                rehearse_kv.require_owner_storage(ext4 + "x", self._mounts(ext4))
 
 
 class SpecOrderTests(unittest.TestCase):
