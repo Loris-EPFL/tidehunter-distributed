@@ -1219,6 +1219,7 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     // bytes). Both are monotonic `fetch_add` counters.
     "leased_page_bytes",
     "leased_pages",
+    "leased_packed_overlapped_writes",
     // Member copies taken by a copy lane versus copied inline by the ordering
     // thread; the ratio is the copy-lane hit rate. Monotonic `fetch_add`.
     "leased_copy_lane_jobs",

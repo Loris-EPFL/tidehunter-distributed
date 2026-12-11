@@ -1350,6 +1350,36 @@ impl PartitionLog {
                     crate::distributed::group::packed::packed_tail_skip(cursor, header)
                 })
             {
+                // The zero header pads the open page only where the extent's
+                // tail marker proves it: the block at the next page boundary
+                // carries `FF*8` (design §15.4), or the padding runs to the end
+                // of the scanned files with nothing after it. Zeros anywhere
+                // else are a hole: frames appended into a page whose rewrite
+                // never landed, while a page above it did. Those frames were
+                // never released, so a scan that crossed the gap would accept
+                // bytes the coordinator never acknowledged and would stop
+                // being the released prefix.
+                let marked = if next >= scan_end {
+                    true
+                } else {
+                    let next_file = log.replay_file(&mut file, next);
+                    match next_file.as_ref() {
+                        Ok(next_file) => match read_result(
+                            RecoveryRead::ScanHeader,
+                            next,
+                            log.frame_header(next_file, next),
+                        ) {
+                            Ok(header) => header == [0xff; 8],
+                            Err(error) if frame_missing_or_invalid(&error) => false,
+                            Err(error) => return Err(error),
+                        },
+                        Err(_) => false,
+                    }
+                };
+                if !marked {
+                    gap = true;
+                    break;
+                }
                 cursor = next;
                 continue;
             }

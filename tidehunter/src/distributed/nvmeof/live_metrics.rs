@@ -215,6 +215,9 @@ counter_fields!(
     /// Whole-page writes issued by packed mode. One flush may cover several
     /// frames, so this is not the frame count.
     leased_pages,
+    /// Page writes issued while another page write of the same extent was in
+    /// flight: distinct pages overlapped, design §17.2.
+    leased_packed_overlapped_writes,
     leased_skip_markers,
     extents_leased,
     adoption_async_exchanges,
@@ -818,6 +821,13 @@ impl LiveNvmeCounters {
         // Relaxed: amplification evidence, not a stream ordering barrier.
         self.leased_pages.fetch_add(1, Ordering::Relaxed);
         self.leased_page_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+    /// One packed page write issued while another was in flight: the bytes of
+    /// a fresh page and the rewrite of an older one overlapped in time.
+    pub fn record_leased_page_overlap(&self) {
+        // Relaxed: evidence only, not a stream ordering barrier.
+        self.leased_packed_overlapped_writes
+            .fetch_add(1, Ordering::Relaxed);
     }
     pub fn record_leased_skip(&self) {
         // Relaxed: evidence only, not a stream ordering barrier.

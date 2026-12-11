@@ -639,6 +639,11 @@ struct Extent {
     /// record already handed off is never handed off again.
     sent: u64,
     declared_through: u64,
+    /// A packed rollover was decided for this grant: no frame may be appended
+    /// to it again, not even one that still fits. The switch then flushes what
+    /// is appended and waits for the page writes in flight, so its settle
+    /// predicate converges under continuous load instead of racing new bytes.
+    rollover: bool,
     /// At most 1024 boundaries; full current history settles before submission.
     prefixes: std::collections::VecDeque<LeasedPrefix>,
 }
@@ -762,23 +767,35 @@ struct ResumeRewrite {
     id: u64,
 }
 
-/// The one page write in flight, design §17.2: a packed page is never written
-/// twice at the same time. One writer (the assembler) owns it.
+/// One packed page write in flight, design §17.2. Its page range is disjoint
+/// from every other in-flight write's range, and a page is never written twice
+/// at the same time. One writer (the assembler) owns the list.
 struct PackedPendingWrite {
     /// Completion-queue identity of the page write.
     id: u64,
-    /// Absolute end of the frame bytes that write covers.
+    /// Page-aligned absolute start of the write.
+    start: u64,
+    /// Page-aligned absolute end of the write, exclusive.
+    end: u64,
+    /// Absolute end of the frame bytes the write covers. Bytes of its last
+    /// page at or above it are the zero padding of the page write.
     through: u64,
 }
 
 /// Packed frame assembly and page rewrite state of one extent grant.
 ///
 /// `buffer` starts at the page boundary `start` and holds every byte from
-/// there to `appended_end()`. A flush writes whole pages up to
-/// `page_ceil(appended_end())`; bytes below the locally appended frontier are
-/// reproduced identically, so a later rewrite of the same page cannot change an
-/// earlier frame (design §16.1). After a flush the buffer keeps only the last
-/// page's prefix, which is the only part a later write must reproduce.
+/// there to `appended_end()`. A flush writes whole pages; bytes below the
+/// locally appended frontier are reproduced identically, so a later rewrite of
+/// the same page cannot change an earlier frame (design §16.1). Once a write
+/// completes, the buffer keeps only the page that holds the contiguous written
+/// frontier, which is the only part a later write must reproduce.
+///
+/// Writes of distinct pages overlap (design §17.2): `inflight` holds up to the
+/// configured bound, their page ranges are disjoint, and a new write starts at
+/// the first page above every in-flight write. A completion can arrive out of
+/// order, so `done` keeps the completed byte intervals and `written_end` is the
+/// contiguous frontier that completed writes cover.
 #[derive(Default)]
 struct PackedPages {
     token: [u8; 16],
@@ -787,9 +804,15 @@ struct PackedPages {
     buffer: Vec<u8>,
     /// Absolute end of the frame bytes appended so far.
     appended_end: u64,
-    /// Absolute end of the bytes a completed page write covered.
+    /// Absolute end of the contiguous frame-byte prefix that completed page
+    /// writes cover. It never regresses, and no frame above it is released.
     written_end: u64,
-    pending: Option<PackedPendingWrite>,
+    /// Page writes the device has not completed yet, in issue order.
+    inflight: Vec<PackedPendingWrite>,
+    /// Completed byte intervals above `written_end`, union-merged and sorted.
+    /// Each one waits for an in-flight write below it, so the vector is bounded
+    /// by the in-flight bound: at most one interval per unmerged hole.
+    done: Vec<(u64, u64)>,
 }
 
 impl PackedPages {
@@ -799,7 +822,8 @@ impl PackedPages {
         self.buffer.clear();
         self.appended_end = start;
         self.written_end = start;
-        self.pending = None;
+        self.inflight.clear();
+        self.done.clear();
     }
 
     /// Absolute offset at which the next frame starts.
@@ -846,16 +870,120 @@ impl PackedPages {
         Ok(())
     }
 
-    /// Whether a flush can run now and at least one appended byte is unwritten.
-    fn can_flush(&self) -> bool {
-        self.pending.is_none() && self.appended_end > self.written_end
+    /// The page range the next flush writes: whole pages, starting strictly
+    /// above the last page of every in-flight write of this extent and covering
+    /// whole pages through the last appended byte, capped by the queue's write
+    /// bound. `None` when nothing appended above that page awaits a write, or
+    /// when the in-flight bound is reached.
+    ///
+    /// Starting above every in-flight write is what makes two in-flight writes
+    /// disjoint by construction: a new write whose first page is above the last
+    /// page of another can never cover that other's pages, so a page is never
+    /// written twice at the same time (design §17.2). Bytes appended into a page
+    /// an in-flight write covers wait for that write's completion and go into
+    /// its next rewrite.
+    fn flush_range(&self, limit: usize, max_write: u64) -> Option<(u64, u64)> {
+        if self.inflight.len() >= limit {
+            return None;
+        }
+        // Writes are submitted in increasing page order, so the highest
+        // in-flight write end is the first page a new write may start at.
+        let base = self
+            .inflight
+            .iter()
+            .map(|write| write.end)
+            .max()
+            .unwrap_or(self.start)
+            .max(self.start);
+        if base >= self.appended_end {
+            return None;
+        }
+        let end = crate::distributed::group::packed::page_ceil(self.appended_end)
+            .min(base.saturating_add(max_write));
+        (end > base).then_some((base, end))
     }
 
-    /// Drop everything below the last page boundary a completed flush covered.
-    /// Bytes above `through` are not yet written and stay in the buffer; only
-    /// the last covered page's prefix can be rewritten later.
-    fn trim_after_flush(&mut self, through: u64) {
-        let keep_from = crate::distributed::group::packed::page_floor(through);
+    /// Whether a flush can run now.
+    fn can_flush(&self, limit: usize) -> bool {
+        self.flush_range(limit, u64::MAX).is_some()
+    }
+
+    /// Bytes above every submitted write's fill point. A new flush adds them;
+    /// bytes below that point wait for an in-flight write's completion.
+    fn unwritten_bytes(&self) -> u64 {
+        let covered = self
+            .inflight
+            .iter()
+            .map(|write| write.through)
+            .max()
+            .unwrap_or(self.written_end)
+            .max(self.written_end);
+        self.appended_end.saturating_sub(covered)
+    }
+
+    /// Record one completed page write and advance the contiguous written
+    /// frontier over every completed interval it now touches. Returns the entry
+    /// that completed, or `None` when `id` is not in flight.
+    fn complete(&mut self, id: u64) -> Option<PackedPendingWrite> {
+        let index = self.inflight.iter().position(|write| write.id == id)?;
+        let entry = self.inflight.remove(index);
+        let (mut low, mut high) = (entry.start, entry.through);
+        let mut index = 0;
+        while index < self.done.len() {
+            let (done_start, done_through) = self.done[index];
+            if done_through < low || done_start > high {
+                index += 1;
+            } else {
+                low = low.min(done_start);
+                high = high.max(done_through);
+                self.done.swap_remove(index);
+            }
+        }
+        if low <= self.written_end {
+            self.written_end = self.written_end.max(high);
+        } else {
+            self.done.push((low, high));
+            self.done.sort_unstable();
+        }
+        Some(entry)
+    }
+
+    /// Whether every byte of `[start, end)` is covered by a completed page
+    /// write. Intervals are disjoint and sorted, so one forward walk decides.
+    fn covers(&self, start: u64, end: u64) -> bool {
+        let mut reach = start.max(self.written_end);
+        for &(interval_start, interval_end) in &self.done {
+            if interval_start > reach {
+                break;
+            }
+            reach = reach.max(interval_end);
+            if reach >= end {
+                return true;
+            }
+        }
+        reach >= end
+    }
+
+    /// Forget an in-flight write whose completion failed: its bytes are
+    /// unknown, so no frame it covers may be released. The resume rewrites the
+    /// retained page at the same offset.
+    fn abort(&mut self, id: u64) {
+        self.inflight.retain(|write| write.id != id);
+    }
+
+    /// Drop every in-flight record after a break detached the queue that owned
+    /// their CQEs. The retained writes and the buffered pages are rewritten at
+    /// their own offsets, so no completion can advance the frontier.
+    fn abandon_inflight(&mut self) {
+        self.inflight.clear();
+        self.done.clear();
+    }
+
+    /// Drop everything below the page that holds the contiguous written
+    /// frontier. Bytes below it are on disk, and every flush copies its own
+    /// bytes before submission, so no in-flight write needs the buffer.
+    fn trim_to(&mut self, frontier: u64) {
+        let keep_from = crate::distributed::group::packed::page_floor(frontier);
         if keep_from > self.start {
             let drop = usize::try_from(keep_from - self.start).unwrap_or(usize::MAX);
             let drop = drop.min(self.buffer.len());
@@ -876,11 +1004,14 @@ fn slot_has_flight(
 ) -> bool {
     !packing.is_pack()
         || slot.completed
+        // A skip marker carries no frame bytes: it is its own submission and
+        // waits for its own CQE, which no page write covers.
+        || slot.frame_len == 0
         || slot.end <= packed.written_end
         || packed
-            .pending
-            .as_ref()
-            .is_some_and(|pending| slot.end <= pending.through)
+            .inflight
+            .iter()
+            .any(|write| write.start < slot.end && slot.start < write.end)
 }
 
 /// Fold one measured leased write span into the EWMA.
@@ -1459,6 +1590,7 @@ impl LeasedWriter {
             contiguous: false,
             sent: start,
             declared_through: start,
+            rollover: false,
             prefixes,
         });
         self.packed.reset(token, start);
@@ -1647,6 +1779,13 @@ impl super::Client {
         packing: crate::distributed::remote_db::FramePacking,
     ) {
         self.frame_packing = packing;
+    }
+
+    /// Install the distinct-page bound of the pack layout (design §17.2). The
+    /// caller passes `target_inflight` when the document sets it, else the
+    /// §19.2 default of two; zero is meaningless and clamped to one.
+    pub(crate) fn set_packed_page_inflight(&mut self, limit: usize) {
+        self.packed_page_inflight = limit.max(1);
     }
 
     /// Whether the worker's adaptive seal gate must be bypassed for this
@@ -3508,9 +3647,9 @@ impl super::Client {
             if self
                 .live_leased
                 .packed
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.id == completion.id)
+                .inflight
+                .iter()
+                .any(|write| write.id == completion.id)
             {
                 if !matches!(completion.result, Ok(LiveIoResult::Written)) {
                     if let Some(counters) = &self.live_counters {
@@ -3526,8 +3665,10 @@ impl super::Client {
                     }
                     // The page write failed: its bytes are unknown, so no
                     // frame it covers may be released. A resumed queue
-                    // rewrites the retained page at the same offset.
-                    self.live_leased.packed.pending = None;
+                    // rewrites the retained page at the same offset, and a
+                    // page-write retry holds this id until its last page
+                    // finishes, so a failed CQE never frees the page early.
+                    self.live_leased.packed.abort(completion.id);
                     let errno = completion.errno;
                     let lost = writer.completion_controller_lost(errno);
                     return Err(resume::classify_io_error(
@@ -3536,14 +3677,25 @@ impl super::Client {
                         lost,
                     ));
                 }
-                let Some(pending) = self.live_leased.packed.pending.take() else {
+                let Some(completed) = self.live_leased.packed.complete(completion.id) else {
                     continue;
                 };
-                self.live_leased.packed.written_end = pending.through;
-                // One page write covers every frame that ends below its fill
-                // point; they become durable together, in reservation order.
+                // The write's own page range `[start, end)` proves the bytes of
+                // its pages; a frame is complete only when every byte of it is
+                // covered, so a frame that crosses from a page an older write
+                // still owes into this fresh page waits for both (design
+                // §17.4). Completions may arrive in any order, so the sweep
+                // marks every slot the completed union now covers, never only
+                // the ones below this write's fill point.
+                let frontier = self.live_leased.packed.written_end;
+                self.live_leased.packed.trim_to(frontier);
                 for slot in self.live_leased.slots.iter_mut() {
-                    if !slot.completed && slot.end <= pending.through {
+                    // A slot with no frame bytes is a skip marker: it owes its
+                    // own CQE and no page write covers it.
+                    if !slot.completed
+                        && slot.frame_len != 0
+                        && PackedPages::covers(&self.live_leased.packed, slot.start, slot.end)
+                    {
                         slot.completed = true;
                         let elapsed = completion
                             .completed_at
@@ -3562,6 +3714,14 @@ impl super::Client {
                         }
                     }
                 }
+                debug_assert!(
+                    self.live_leased.packed.inflight.iter().all(|write| {
+                        completed.end <= write.start || write.end <= completed.start
+                    }),
+                    "two packed page writes of one page overlapped: [{}, {})",
+                    completed.start,
+                    completed.end,
+                );
                 #[cfg(test)]
                 crate::failpoints::write_model::boundary("leased_frame_completed");
                 continue;
@@ -4017,7 +4177,11 @@ impl super::Client {
                 // A packed frame waits in its page until the flush policy
                 // fires. A drain is a lifecycle event, so flush the open page
                 // before waiting: otherwise its slots could never complete.
-                if self.live_leased.packed.can_flush() {
+                if self
+                    .live_leased
+                    .packed
+                    .can_flush(self.packed_page_inflight)
+                {
                     self.flush_packed_page()?;
                 }
                 match self.wait_leased_flights(false) {
@@ -4147,7 +4311,11 @@ impl super::Client {
     pub(crate) fn wait_leased_flights(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
         // A wait is a pause in submission, so it is the flush point for an
         // open packed page: no frame may wait for an I/O that will not start.
-        if self.live_leased.packed.can_flush() {
+        if self
+            .live_leased
+            .packed
+            .can_flush(self.packed_page_inflight)
+        {
             self.flush_packed_page()?;
         }
         let deadline = self.leased_wait_deadline();
@@ -4452,20 +4620,42 @@ impl super::Client {
         Ok(())
     }
 
-    /// Write every appended packed byte as whole pages, design §17.1-§17.2.
+    /// Write every appended packed byte the flush policy admits as whole pages,
+    /// design §17.1-§17.2.
     ///
-    /// The write starts at the page that holds the buffer's first byte and
-    /// covers whole pages through the last appended byte. Its first page may
-    /// already hold earlier frames, so their bytes are reproduced identically
-    /// from the buffer (the native tier's acknowledgement needs no atomicity
-    /// across the page, §16.2). At most one page write is in flight: the caller
-    /// only reaches this when `can_flush` is true, and the next flush waits for
-    /// the completion that clears `pending`.
+    /// The write starts strictly above the last page of every in-flight write
+    /// of the extent and covers whole pages through the last appended byte.
+    /// Its first page may already hold earlier frames, so their bytes are
+    /// reproduced identically from the buffer (the native tier's
+    /// acknowledgement needs no atomicity across the page, §16.2). A write of
+    /// a fresh page above an in-flight write is legal; a write of a page an
+    /// in-flight write covers is not, and the buffer keeps its bytes for the
+    /// rewrite that follows that completion. The in-flight bound caps how many
+    /// distinct pages overlap.
     fn flush_packed_page(&mut self) -> Result<(), super::TcpError> {
-        use crate::distributed::group::packed::{flush_len, page_ceil};
-        if !self.leased_flush_bypass() || !self.live_leased.packed.can_flush() {
+        use crate::distributed::group::packed::PACKED_PAGE_BYTES;
+        if !self.leased_flush_bypass() {
             return Ok(());
         }
+        // One write may not exceed the queue's owned write-buffer size. A long
+        // run of frames that arrived while an earlier page write was in flight
+        // is therefore split at page boundaries; the next flush continues from
+        // the same page, and the frame that straddles the split is completed by
+        // the later write.
+        let max_write = self.leased_write_frame_bytes()? as u64;
+        let Some((base, write_end)) = self
+            .live_leased
+            .packed
+            .flush_range(self.packed_page_inflight, max_write)
+        else {
+            return Ok(());
+        };
+        debug_assert!(
+            base.is_multiple_of(PACKED_PAGE_BYTES)
+                && write_end.is_multiple_of(PACKED_PAGE_BYTES)
+                && write_end > base,
+            "packed flush is not a whole page range: [{base}, {write_end})"
+        );
         let (token, segment_bytes, extent_end) = {
             let current = self
                 .live_leased
@@ -4478,33 +4668,33 @@ impl super::Client {
                 current.lease.extent.end,
             )
         };
-        let start = self.live_leased.packed.start;
-        let appended = self.live_leased.packed.appended_end();
-        // One write may not exceed the queue's owned write-buffer size. A long
-        // run of frames that arrived while an earlier page write was in flight
-        // is therefore split at page boundaries; the next flush continues from
-        // the same page, and the frame that straddles the split is completed by
-        // the later write.
-        let max_write = self.leased_write_frame_bytes()?;
-        let chunk_end = page_ceil(appended).min(start.saturating_add(max_write as u64));
-        let write_end = chunk_end;
         if write_end > extent_end {
             return Err(super::TcpError::new(
                 "packed page write exceeds the granted extent",
             ));
         }
-        let write_len =
-            usize::try_from(flush_len(start, write_end - 1).ok_or_else(|| {
+        let appended = self.live_leased.packed.appended_end();
+        let write_len = usize::try_from(
+            crate::distributed::group::packed::flush_len(base, write_end - 1).ok_or_else(|| {
                 super::TcpError::new("packed page write length is not a page range")
-            })?)
-            .map_err(|_| super::TcpError::new("packed page write length overflow"))?;
+            })?,
+        )
+        .map_err(|_| super::TcpError::new("packed page write length overflow"))?;
+        debug_assert_eq!(
+            write_len as u64,
+            write_end - base,
+            "a whole page range covers exactly its own bytes"
+        );
         let through = appended.min(write_end);
-        // Copy only the bytes this chunk writes, not a buffer that may hold
-        // several chunks while an earlier page write was in flight.
-        let copied = write_len.min(self.live_leased.packed.buffer.len());
-        let mut write_buf = self.live_leased.packed.buffer[..copied].to_vec();
+        // Copy only the bytes this chunk writes, not the whole buffer, which
+        // still holds every byte a later rewrite of a covered page must
+        // reproduce.
+        let local = usize::try_from(base.saturating_sub(self.live_leased.packed.start))
+            .unwrap_or(usize::MAX);
+        let copied = write_len.min(self.live_leased.packed.buffer.len().saturating_sub(local));
+        let mut write_buf = self.live_leased.packed.buffer[local..local + copied].to_vec();
         write_buf.resize(write_len, 0);
-        let offset = start % segment_bytes;
+        let offset = base % segment_bytes;
         let (id, _deadline, _submitted_at, durable_at_completion, _) = self.submit_leased_frame(
             offset,
             write_len,
@@ -4513,18 +4703,27 @@ impl super::Client {
             false,
             None,
         )?;
-        self.live_leased.packed.pending = Some(PackedPendingWrite { id, through });
+        let overlapped = !self.live_leased.packed.inflight.is_empty();
+        self.live_leased.packed.inflight.push(PackedPendingWrite {
+            id,
+            start: base,
+            end: write_end,
+            through,
+        });
         if let Some(counters) = &self.live_counters {
             counters.record_leased_page(write_len as u64);
+            if overlapped {
+                counters.record_leased_page_overlap();
+            }
         }
         if self.resume_writes {
             let retained = RetainedFrame {
                 token,
-                start,
+                start: base,
                 end: through,
                 durable_at_completion,
                 payload: RetainedBytes::Packed {
-                    start,
+                    start: base,
                     bytes: write_buf,
                 },
             };
@@ -4534,7 +4733,9 @@ impl super::Client {
                 .saturating_add(retained.payload.byte_len());
             self.live_leased.retained.push_back(retained);
         }
-        self.live_leased.packed.trim_after_flush(through);
+        // No trim here: the submission's own bytes are not on disk yet, and the
+        // buffer still holds the bytes a rewrite of a covered page reproduces.
+        // The completion that advances the contiguous frontier trims.
         Ok(())
     }
 
@@ -4688,12 +4889,12 @@ impl super::Client {
             if let Some(counters) = &self.live_counters {
                 counters.record_extent_lease();
             }
-        } else if self
-            .live_leased
-            .current
-            .as_ref()
-            .is_some_and(|current| frame_len as u64 > current.lease.extent.end - current.cursor())
-        {
+        } else if self.live_leased.current.as_ref().is_some_and(|current| {
+            // A decided packed rollover retires the grant even for a frame
+            // that would still fit: appending it would move the settle
+            // predicate while the switch waits for that predicate.
+            current.rollover || frame_len as u64 > current.lease.extent.end - current.cursor()
+        }) {
             // A close or a witness epoch is stated in terms of the extent's
             // written prefix, so the old grant must have no frame in flight
             // when it is retired. Wait one harvest turn instead of blocking:
@@ -4706,6 +4907,30 @@ impl super::Client {
                 .current
                 .as_ref()
                 .map(|current| current.lease.extent.token);
+            // A packed page write outlives the frame that opened it: its slot
+            // stays in the ring until the CQE, and bytes appended above the
+            // written frontier are not on disk yet. Retiring the grant now
+            // would rebind a queue that still owns DMA, and its tail marker
+            // would sit above a hole the owner cannot scan. Write the open
+            // page, then wait one harvest turn until nothing is owed. This is
+            // a state predicate, never a delay: every deferred turn flushes.
+            if self.frame_packing.is_pack() {
+                self.flush_packed_page()?;
+                let writing = !self.live_leased.packed.inflight.is_empty();
+                let unwritten = self.live_leased.packed.appended_end()
+                    > self.live_leased.packed.written_end;
+                let owed =
+                    current_token.is_some_and(|token| self.live_leased.slots.has_token(token));
+                if writing || unwritten || owed {
+                    if let Some(current) = self.live_leased.current.as_mut() {
+                        current.rollover = true;
+                    }
+                    if let Some(counters) = &self.live_counters {
+                        counters.record_extent_switch_wait();
+                    }
+                    return Ok(LeasedSubmit::Deferred(group.into_batches()));
+                }
+            }
             if drain_required
                 && current_token.is_some_and(|token| self.live_leased.slots.has_token(token))
             {
@@ -4886,6 +5111,11 @@ impl super::Client {
             .prefixes
             .push_back(prefix);
         if self.frame_packing.is_pack() {
+            // Bind the queue before this frame's slot exists. A rebind refuses
+            // to replace a queue that still owns DMA, and the slot below is a
+            // record for a page write that has not been submitted yet, so it
+            // must never be the reason that check fires after a switch.
+            self.ensure_leased_queue()?;
             // Packed path: the exact frame is appended at the reservation
             // front, bytes before position (I5), and the page write is
             // deferred until the flush policy says so. The frame's slot is
@@ -4972,11 +5202,15 @@ impl super::Client {
                     self.live_leased.slots.len() as u64,
                 );
             }
-            let unwritten =
-                self.live_leased.packed.appended_end() - self.live_leased.packed.written_end;
-            if self.live_leased.packed.can_flush()
-                && (queue_empty
-                    || unwritten >= crate::distributed::group::packed::PACKED_PAGE_BYTES)
+            // The trigger counts the bytes no submission covers yet: bytes
+            // below an in-flight write's fill point wait for its completion,
+            // and a page's worth above it starts a fresh page write at once.
+            let unwritten = self.live_leased.packed.unwritten_bytes();
+            if (queue_empty || unwritten >= crate::distributed::group::packed::PACKED_PAGE_BYTES)
+                && self
+                    .live_leased
+                    .packed
+                    .can_flush(self.packed_page_inflight)
             {
                 self.flush_packed_page()?;
             }

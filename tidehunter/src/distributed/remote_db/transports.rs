@@ -100,6 +100,11 @@ pub(super) fn connect(
                 client.bench_local_live_fixture(buffered);
             }
             client.set_frame_packing(config.frame_packing);
+            client.set_packed_page_inflight(
+                config
+                    .target_inflight
+                    .unwrap_or(super::PACKED_PAGE_INFLIGHT_DEFAULT),
+            );
             client
                 .configure_live_nvme(&config.live_nvme, config.effective_owner_append_occupancy())
                 .map_err(|error| {

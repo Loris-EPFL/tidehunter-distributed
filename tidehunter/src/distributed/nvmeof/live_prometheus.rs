@@ -171,6 +171,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Whole-page writes issued by packed mode",
         ),
         (
+            "leased_packed_overlapped_writes_total",
+            c.leased_packed_overlapped_writes,
+            false,
+            "Packed page writes issued while another page write of the extent was in flight",
+        ),
+        (
             "leased_skip_markers_total",
             c.leased_skip_markers,
             false,

@@ -654,9 +654,9 @@ impl Client {
         match kind {
             BreakKind::Data => {
                 self.detach_live_queue()?;
-                // The dead queue owns the page-write CQE; the retained bytes
-                // are rewritten below, so the pending marker is cleared.
-                self.live_leased.packed.pending = None;
+                // The dead queue owns every page-write CQE; the retained bytes
+                // are rewritten below, so no in-flight record survives.
+                self.live_leased.packed.abandon_inflight();
                 // A cached lease and its namespace are the ones that just
                 // failed. Evict them before any open, so the rewrite reconnects
                 // through the registry instead of reusing the dead controller.
@@ -1248,8 +1248,11 @@ impl Client {
             payload: RetainedBytes::Packed { start, bytes },
         };
         self.rewrite_frame(&frame, deadline)?;
+        // Every byte up to the reservation front is on disk again, so the
+        // contiguous frontier is that front and no interval waits above it.
         self.live_leased.packed.written_end = appended;
-        self.live_leased.packed.trim_after_flush(appended);
+        self.live_leased.packed.done.clear();
+        self.live_leased.packed.trim_to(appended);
         Ok(())
     }
 

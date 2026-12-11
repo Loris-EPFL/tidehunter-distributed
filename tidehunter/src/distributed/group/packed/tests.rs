@@ -454,3 +454,48 @@ fn packed_tail_padding_is_skipped_to_the_next_page_marker() {
         "a non-zero header is a frame (or corruption), never padding"
     );
 }
+
+#[test]
+fn a_landed_page_above_an_unwritten_page_is_not_the_recovery_prefix() {
+    // Two page writes may overlap (design §17.2), so a crash can leave page 0
+    // valid up to its fill point, zeros above it, and page 1's frames landed.
+    // Recovery parses from the durable root and must stop at the first zero,
+    // because the frames above the gap were never released.
+    let first = frame(64, 1);
+    let second = frame(64, 2);
+    let later = frame(64, 3);
+    let mut bytes = encoded(&first);
+    bytes.extend_from_slice(&encoded(&second));
+    let gap = bytes.len() as u64;
+    bytes.resize(PACKED_PAGE_BYTES as usize, 0);
+    bytes.extend_from_slice(&encoded(&later));
+    bytes.resize(PACKED_PAGE_BYTES as usize * 2, 0);
+    let scan = scan(
+        byte_reader(&bytes),
+        0,
+        PACKED_PAGE_BYTES * 2,
+        PACKED_PAGE_BYTES * 2,
+        1024 * 1024,
+        usize::MAX,
+        None,
+    )
+    .expect("scan");
+    assert_eq!(
+        scan.accepted_end, gap,
+        "recovery stops at the hole, not at the frames above it"
+    );
+    assert_eq!(
+        scan.frames.len(),
+        2,
+        "the two frames below the hole are the recovery prefix"
+    );
+    assert_eq!(scan.stop, ScanStop::Zero, "the hole is a zero header");
+    // The frame above the hole is complete and byte-identical on disk: only
+    // the contiguous rule excludes it from the recovered prefix.
+    let later_start = PACKED_PAGE_BYTES as usize;
+    assert_eq!(
+        &bytes[later_start..later_start + later.len()],
+        encoded(&later).as_slice(),
+        "a complete valid frame sits above the hole"
+    );
+}

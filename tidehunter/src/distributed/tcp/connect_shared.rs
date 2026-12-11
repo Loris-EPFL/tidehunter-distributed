@@ -169,6 +169,7 @@ fn connect_session(
         live_leased: live_client::LeasedWriter::default(),
         live_write_failed: false,
         frame_packing: crate::distributed::remote_db::FramePacking::Off,
+        packed_page_inflight: crate::distributed::remote_db::PACKED_PAGE_INFLIGHT_DEFAULT,
         #[cfg(any(test, feature = "test-utils"))]
         live_write_local_fixture: false,
         live_counters: None,
