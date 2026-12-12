@@ -361,6 +361,17 @@ class ManualCampaignTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unrequested'):
             manual._admit_nvmet_proof({'candidate': candidate, 'loaded': loaded}, None, host, state)
 
+    def test_infrastructure_preflight_admits_every_fallback_distance(self):
+        import gcp_manual_preflight
+        config = {'project_id': 'mysten-research', 'machine_type': 'z4m-highmem-16'}
+        for distance in (1, 2, 3):
+            gcp_manual_preflight._admit_infrastructure_config(
+                dict(config, max_distance=distance))
+        for bad in (0, 4, True, '3'):
+            with self.assertRaisesRegex(ValueError, 'unreviewed infrastructure'):
+                gcp_manual_preflight._admit_infrastructure_config(
+                    dict(config, max_distance=bad))
+
     def test_bounded_quote_and_exact_matrix_are_admitted(self):
         spec = json.loads(json.dumps(manual.REVIEWED_SPEC))
         with patch.object(manual.workflow_input.cloud_campaign, 'make_matrix', return_value=[{}] * 473):

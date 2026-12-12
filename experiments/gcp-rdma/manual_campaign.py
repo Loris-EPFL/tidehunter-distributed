@@ -2520,7 +2520,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
               surcharge_cents, preflight_api=None, ledger_path=None,
               resume=False, qualification_only=False,
               watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD, rehearsal=None, skip_case_ids=(),
-              budget_value=None):
+              budget_value=None, resume_from=None):
     """Run one reviewed campaign; never creates a replacement on failure.
 
     ``execute`` is an async callback accepting gcloud argv without ``gcloud``.
@@ -2543,8 +2543,13 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         # own budget document, the reviewed 290 stop, and a spend that is not
         # below the plan's cumulative estimate for this exact window.
         import fair_campaign
+        receipt = json.loads((Path(package_dir) / 'package-receipt.json').read_text())
+        manifest = json.loads((Path(package_dir) / 'package' / 'manifest.json').read_text())
         budget_value = {"campaign": fair_campaign.admit_window_budget(
-            spec, skip_case_ids, budget_value, watch_stop_usd)}
+            spec, skip_case_ids, budget_value, watch_stop_usd,
+            resume_from=resume_from,
+            binary_blake2b512=receipt.get('binary_blake2b512'),
+            source_tree_sha256=manifest.get('source_tree_sha256'))}
     if rehearsal is not None and gcp_api.rehearsal_api() is None:
         # The explicit kwarg bypasses the refusal of a rehearsal key in the
         # spec. Only the local control plane may admit it, so a cloud process

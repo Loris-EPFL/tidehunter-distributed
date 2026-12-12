@@ -1,7 +1,9 @@
 import copy
 import csv
 import io
+import io
 import json
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -493,6 +495,112 @@ class FairMatrix(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 fair_campaign.emit_desktop_configs(root)
 
+
+    def test_resume_admits_only_cases_with_completed_evidence(self):
+        document = fair_campaign.plan("cloud-fit")
+        window = document["windows"][0]
+        spec = window["spec"]
+        jobs = fair_campaign.admit_spec(spec)
+        target = jobs[0]["case_id"]
+        binary = "a" * 128
+        tree = "b" * 64
+        reviewed = fair_campaign.fair_budget_document()["campaign"]
+        spent = window["budget"]["spent_cents"] / 100
+        budget = {"campaign": {**reviewed, "spent_usd": spent}}
+        watch = reviewed["watch_stop_usd"]
+        planned = tuple(window["skip_case_ids"])
+
+        def receipt(root, case_id, job, *, status="completed", digest=binary):
+            directory = Path(root) / "results" / "cases" / case_id
+            directory.mkdir(parents=True)
+            (directory / "receipt.json").write_text(json.dumps({
+                "status": status, "job": job, "binary_blake2b512": digest}))
+            (Path(root) / "state.json").write_text(json.dumps({
+                "package": {"source_tree_sha256": tree}}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt(tmp, target, jobs[0])
+            fair_campaign.admit_window_budget(
+                spec, planned + (target,), budget, watch, resume_from=tmp,
+                binary_blake2b512=binary, source_tree_sha256=tree)
+            with self.assertRaisesRegex(ValueError, "lacks completed evidence"):
+                fair_campaign.admit_window_budget(
+                    spec, planned + (target,), budget, watch, resume_from=Path(tmp) / "absent",
+                    binary_blake2b512=binary, source_tree_sha256=tree)
+        foreign = fair_campaign.admit_spec(
+            document["windows"][2]["spec"])[0]["case_id"]
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "another window"):
+                fair_campaign.admit_window_budget(
+                    spec, planned + (foreign,), budget, watch, resume_from=tmp,
+                    binary_blake2b512=binary, source_tree_sha256=tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt(tmp, target, jobs[0], digest="c" * 128)
+            with self.assertRaisesRegex(ValueError, "lacks completed evidence"):
+                fair_campaign.admit_window_budget(
+                    spec, planned + (target,), budget, watch, resume_from=tmp,
+                    binary_blake2b512=binary, source_tree_sha256=tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            changed = dict(jobs[0], keys=jobs[0]["keys"] + 1)
+            receipt(tmp, target, changed)
+            with self.assertRaisesRegex(ValueError, "lacks completed evidence"):
+                fair_campaign.admit_window_budget(
+                    spec, planned + (target,), budget, watch, resume_from=tmp,
+                    binary_blake2b512=binary, source_tree_sha256=tree)
+
+    def test_resume_reads_the_controller_archive(self):
+        document = fair_campaign.plan("cloud-fit")
+        window = document["windows"][0]
+        spec = window["spec"]
+        planned = set(window["skip_case_ids"])
+        jobs = {job["case_id"]: job for job in fair_campaign.admit_spec(spec)}
+        target = next(job["case_id"] for job in jobs.values()
+                      if job["case_id"] in window["cases"])
+        binary = "a" * 128
+        tree = "b" * 64
+        reviewed = fair_campaign.fair_budget_document()["campaign"]
+        budget = {"campaign": {**reviewed,
+                               "spent_usd": window["budget"]["spent_cents"] / 100}}
+        with tempfile.TemporaryDirectory() as tmp:
+            results = Path(tmp) / "results"
+            results.mkdir()
+            payload = json.dumps({"status": "completed", "job": jobs[target],
+                                  "binary_blake2b512": binary}).encode()
+            with tarfile.open(results / "controller.tar.gz", "w:gz") as stream:
+                member = tarfile.TarInfo(f"cases/{target}/receipt.json")
+                member.size = len(payload)
+                stream.addfile(member, io.BytesIO(payload))
+            (Path(tmp) / "state.json").write_text(json.dumps({
+                "package": {"source_tree_sha256": tree}}))
+            fair_campaign.admit_window_budget(
+                spec, tuple(planned) + (target,), budget,
+                reviewed["watch_stop_usd"], resume_from=tmp,
+                binary_blake2b512=binary, source_tree_sha256=tree)
+
+    def test_resume_of_a_second_identical_spec_window(self):
+        document = fair_campaign.plan("cloud-fit")
+        window = document["windows"][6]
+        spec = window["spec"]
+        planned = set(window["skip_case_ids"])
+        jobs = {job["case_id"]: job for job in fair_campaign.admit_spec(spec)}
+        target = next(case_id for case_id in window["cases"] if case_id not in planned)
+        binary = "a" * 128
+        tree = "b" * 64
+        reviewed = fair_campaign.fair_budget_document()["campaign"]
+        budget = {"campaign": {**reviewed,
+                               "spent_usd": window["budget"]["spent_cents"] / 100}}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "results" / "cases" / target
+            directory.mkdir(parents=True)
+            (directory / "receipt.json").write_text(json.dumps({
+                "status": "completed", "job": jobs[target],
+                "binary_blake2b512": binary}))
+            (Path(tmp) / "state.json").write_text(json.dumps({
+                "package": {"source_tree_sha256": tree}}))
+            fair_campaign.admit_window_budget(
+                spec, tuple(planned) + (target,), budget,
+                reviewed["watch_stop_usd"], resume_from=tmp,
+                binary_blake2b512=binary, source_tree_sha256=tree)
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 import analyze
@@ -1173,6 +1174,36 @@ class CloudReports(unittest.TestCase):
             self.assertEqual(row["placement_policy_name"], "bench-0123456789abcdef-placement")
             self.assertEqual(row["placement_policy_id"], "100")
             self.assertIn("physical_host", row["placement_instances"])
+
+    def test_merge_attempts_unions_and_refuses_conflicts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            first, second, third = base / "a", base / "b", base / "c"
+
+            def put(root, case_id, marker):
+                directory = root / "cases" / case_id
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / "receipt.json").write_text(json.dumps({
+                    "status": "completed", "job": {"case_id": case_id, "marker": marker},
+                    "binary_blake2b512": "a" * 128}))
+
+            put(first, "c1", 1)
+            put(first, "c2", 1)
+            put(second, "c3", 1)
+            with mock.patch.object(cloud, "summarize_case",
+                                   side_effect=lambda directory: {"job": json.loads(
+                                       (directory / "receipt.json").read_text())["job"]}), \
+                 mock.patch.object(cloud, "write_csv_report"):
+                result = cloud.merge_attempts([first, second], base / "merged", ["c1", "c2", "c3"])
+                self.assertEqual(result["cases"], ["c1", "c2", "c3"])
+                self.assertTrue((base / "merged" / "cases" / "c3" / "receipt.json").is_file())
+            put(third, "c1", 2)
+            with mock.patch.object(cloud, "summarize_case", return_value={"job": {}}), \
+                 mock.patch.object(cloud, "write_csv_report"):
+                with self.assertRaisesRegex(ValueError, "differing evidence"):
+                    cloud.merge_attempts([first, third], base / "conflict", ["c1"])
+                with self.assertRaisesRegex(ValueError, "lacks expected cases"):
+                    cloud.merge_attempts([first], base / "missing", ["c1", "c9"])
 
     def test_timed_receipt_reports_duration_bound_rows_and_exports(self):
         import sys

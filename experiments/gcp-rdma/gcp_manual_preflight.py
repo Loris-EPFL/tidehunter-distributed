@@ -60,13 +60,18 @@ def permission_preflight(config, *, api=None):
             'guest_resource_permissions': 'not established by this preflight'}
 
 
-async def infrastructure_preflight(config, base_image, execute):
-    """Read the exact reviewed image, machine, subnets and Falcon profile."""
+def _admit_infrastructure_config(config):
+    """The reviewed project, machine and compact-placement distance."""
     if (config.get('project_id') != 'mysten-research'
             or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'}
             or type(config.get('max_distance')) is not int
             or config.get('max_distance') not in (1, 2, 3)):
         raise ValueError('unreviewed infrastructure configuration')
+
+
+async def infrastructure_preflight(config, base_image, execute):
+    """Read the exact reviewed image, machine, subnets and Falcon profile."""
+    _admit_infrastructure_config(config)
     candidate = {'zone': 'us-central1-a',
                  'ordinary_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/default',
                  'rdma_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/falcon-rdma-us-central1-a',
