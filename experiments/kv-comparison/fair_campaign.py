@@ -1454,6 +1454,68 @@ def _reservation_hours(cell_seconds_total):
     return min(WINDOW_MAX_HOURS, hours)
 
 
+# Window 5 refused its first native q6 replay document at typed admission after
+# 16 q2/q5 cells completed. The reviewed remainder runs only the twelve native
+# q6 replay twins; every other native cell, including the sixteen completed
+# ones, stays in its skip set. A rebuilt package changes the source tree digest
+# and `admit_window_budget` refuses resume evidence across trees, so the
+# remainder carries its own reviewed skip set instead of `resume_from`.
+REMAINDER_WINDOWS = {
+    "fair_cloudfit_mem_native": (("fair_question", "q6"),
+                                 ("case_kind", "mainnet_replay")),
+}
+
+
+def _window(fleet, cells, cells_seconds, *, remainder=False):
+    """One launch window of `fleet`: its modeled time, spec and skip set."""
+    # The controller stops work at `hard_deadline - export reserve` and exports
+    # after it, so the reservation must carry the reserve itself. The modeled
+    # export is the guard that the reserve bounds it.
+    export = export_seconds(len(cells))
+    if export > EXPORT_RESERVE_SECONDS:
+        raise ValueError("a fair window export does not fit its export reserve")
+    modeled = cells_seconds + EXPORT_RESERVE_SECONDS
+    hours = _reservation_hours(modeled)
+    spec = {**cloud_spec(fleet["selection"]),
+            "reservation_hours": hours,
+            "hard_deadline_seconds": hours * 3600}
+    window = {
+        "fleet": fleet["selection"], "family": fleet["family"],
+        "owners": fleet["owners"], "native": fleet["native"],
+        "hosts": fleet["hosts"], "machine": FLEET_MACHINE,
+        "local_ssds": CLOUD_LOCAL_SSDS,
+        "local_ssd_gib": fleet["hosts"] * CLOUD_LOCAL_SSD_GIB,
+        "reservation_hours": hours,
+        "cases": [cell["case_id"] for cell in cells],
+        "case_count": len(cells),
+        "skip_case_ids": [cell["case_id"] for cell in fleet["cells"]
+                          if cell["case_id"] not in {c["case_id"] for c in cells}],
+        "modeled_seconds": modeled,
+        "modeled_cells_seconds": cells_seconds,
+        "modeled_export_seconds": export,
+        "modeled_hours": modeled / 3600,
+        "host_hours": fleet["hosts"] * hours,
+        "spec": spec,
+    }
+    if remainder:
+        window["reviewed_remainder"] = True
+    if modeled + FLEET_OVERHEAD_SECONDS > hours * 3600:
+        raise ValueError("a fair window does not fit its reservation")
+    return window
+
+
+def _remainder_cells(fleet):
+    """Cells of a reviewed remainder window, or None for a fleet without one."""
+    selectors = REMAINDER_WINDOWS.get(fleet["selection"])
+    if selectors is None:
+        return None
+    cells = [cell for cell in fleet["cells"]
+             if all(cell.get(name) == value for name, value in selectors)]
+    if not cells:
+        raise ValueError("a reviewed remainder window selects no cell")
+    return cells
+
+
 def fleet_plan(fleet):
     """Every launch window of one fleet with its quote and budget decision."""
     limit_seconds = WINDOW_MAX_SECONDS - FLEET_OVERHEAD_SECONDS
@@ -1466,38 +1528,18 @@ def fleet_plan(fleet):
         cells_seconds = sum(cell_slot_seconds(cell) for cell in cells)
         if index == 0:
             cells_seconds += sum(sealed_prepare_seconds(cell) for cell in prepared.values())
-        # The controller stops work at `hard_deadline - export reserve` and
-        # exports after it, so the reservation must carry the reserve itself.
-        # The modeled export is the guard that the reserve bounds it.
-        export = export_seconds(len(cells))
-        if export > EXPORT_RESERVE_SECONDS:
-            raise ValueError("a fair window export does not fit its export reserve")
-        modeled = cells_seconds + EXPORT_RESERVE_SECONDS
-        hours = _reservation_hours(modeled)
-        spec = {**cloud_spec(fleet["selection"]),
-                "reservation_hours": hours,
-                "hard_deadline_seconds": hours * 3600}
-        window = {
-            "fleet": fleet["selection"], "family": fleet["family"],
-            "owners": fleet["owners"], "native": fleet["native"],
-            "hosts": fleet["hosts"], "machine": FLEET_MACHINE,
-            "local_ssds": CLOUD_LOCAL_SSDS,
-            "local_ssd_gib": fleet["hosts"] * CLOUD_LOCAL_SSD_GIB,
-            "reservation_hours": hours,
-            "cases": [cell["case_id"] for cell in cells],
-            "case_count": len(cells),
-            "skip_case_ids": [cell["case_id"] for cell in fleet["cells"]
-                              if cell["case_id"] not in {c["case_id"] for c in cells}],
-            "modeled_seconds": modeled,
-            "modeled_cells_seconds": cells_seconds,
-            "modeled_export_seconds": export,
-            "modeled_hours": modeled / 3600,
-            "host_hours": fleet["hosts"] * hours,
-            "spec": spec,
-        }
-        if modeled + FLEET_OVERHEAD_SECONDS > hours * 3600:
-            raise ValueError("a fair window does not fit its reservation")
-        windows.append(window)
+        windows.append(_window(fleet, cells, cells_seconds))
+    remainder = _remainder_cells(fleet)
+    if remainder is not None:
+        # The remainder replaces the tail window the refusal stopped: the cells
+        # that window already completed move from its run set into its skip set.
+        tail = windows.pop()
+        selected = {cell["case_id"] for cell in remainder}
+        if not selected <= set(tail["cases"]):
+            raise ValueError("a reviewed remainder is not part of the tail window")
+        windows.append(_window(fleet, remainder,
+                               sum(cell_slot_seconds(cell) for cell in remainder),
+                               remainder=True))
     return windows
 
 

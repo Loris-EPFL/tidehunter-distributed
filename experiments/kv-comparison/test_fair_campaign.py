@@ -239,6 +239,73 @@ class FairMatrix(unittest.TestCase):
             config = cloud_campaign.make_run_config(job, Path("/tmp/replay"), {}, "revision")
             self.assertEqual(config["workload"]["minimum_measurement_seconds"], 15)
 
+    def test_replay_builder_keeps_each_backend_document_typed(self):
+        """A native twin is a native document; a leased replay stays a database document."""
+        jobs = [job for job in fair_campaign.matrix("cloud-fit")
+                if job.get("case_kind") == "mainnet_replay"]
+        native = [job for job in jobs if job["backend"] == "native"]
+        distributed = [job for job in jobs if job["backend"] != "native"]
+        self.assertEqual(len(native), 12)
+        self.assertTrue(distributed)
+        case = Path("/tmp/replay")
+        for job in native:
+            options = {"path": str(case / "database"),
+                       "key_count": max(1048576, job["keys"]),
+                       "durability": job["native_durability"]}
+            config = cloud_campaign.make_run_config(job, case, options, "revision")
+            backend = config["backend"]
+            self.assertEqual(backend["kind"], "native")
+            self.assertEqual(backend["options"]["durability"], "page_cache")
+            self.assertEqual(backend["options"]["native_wal_geometry"], "small")
+            self.assertEqual(backend["options"]["value_cache_size"], 0)
+            for key in ("databases", "durability_tier", "transport"):
+                self.assertNotIn(key, backend["options"])
+            with mock.patch.object(cloud_campaign, "active_owner_count"), \
+                    mock.patch.object(cloud_campaign, "validate_case_job"), \
+                    self.assertRaisesRegex(ValueError, "no durability_tier"):
+                cloud_campaign.make_run_config(
+                    job | {"durability_tier": "native"}, case, options, "revision")
+        for job in distributed:
+            options = {"path": str(case / "database"),
+                       "durability_tier": job["durability_tier"],
+                       "transport": {"kind": "tcp"}}
+            config = cloud_campaign.make_run_config(job, case, options, "revision")
+            backend = config["backend"]
+            self.assertEqual(backend["kind"], "tidehunter_tcp")
+            node = backend["options"]["databases"][0]["options"]
+            self.assertEqual(node["durability_tier"], job["durability_tier"])
+            self.assertNotIn("durability", node)
+
+    def test_native_replay_remainder_replaces_the_stopped_tail(self):
+        document = fair_campaign.plan("cloud-fit")
+        remainders = [window for window in document["windows"]
+                      if window.get("reviewed_remainder")]
+        self.assertEqual(len(remainders), 1)
+        window = remainders[0]
+        self.assertTrue(window["launchable"])
+        jobs = {job["case_id"]: job for job in fair_campaign.matrix("cloud-fit")}
+        self.assertEqual(window["case_count"], 12)
+        self.assertEqual(len(window["skip_case_ids"]), 80)
+        self.assertFalse(set(window["cases"]) & set(window["skip_case_ids"]))
+        for case_id in window["cases"]:
+            self.assertEqual(jobs[case_id]["fair_question"], "q6")
+            self.assertEqual(jobs[case_id]["backend"], "native")
+            self.assertEqual(jobs[case_id]["case_kind"], "mainnet_replay")
+        native = {case_id for case_id, job in jobs.items() if job["backend"] == "native"}
+        self.assertEqual(set(window["skip_case_ids"]), native - set(window["cases"]))
+        index = document["windows"].index(window)
+        floor = sum(row["budget"]["estimated_cents"]
+                    for row in document["windows"][:index])
+        self.assertEqual(window["budget"]["spent_cents"], floor)
+        # The reviewed skip set admits the window without `resume_from`.
+        budget = {"campaign": {
+            **fair_campaign.fair_budget_document()["campaign"],
+            "spent_usd": floor / 100}}
+        admitted = fair_campaign.admit_window_budget(
+            window["spec"], window["skip_case_ids"], budget,
+            document["budget"]["stop_usd"])
+        self.assertEqual(admitted["spent_usd"], floor / 100)
+
     def test_desktop_configs_are_emitted_for_every_cell(self):
         jobs = fair_campaign.matrix("desktop")
         with tempfile.TemporaryDirectory() as directory:

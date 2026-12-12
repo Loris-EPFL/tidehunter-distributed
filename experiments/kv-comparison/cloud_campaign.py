@@ -3656,23 +3656,43 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
                 or type(minimum_seconds) is not int or minimum_seconds <= 0):
             raise ValueError("replay repetitions and minimum window must be positive integers")
         node_options = copy.deepcopy(options)
-        tier = durability_tier(job)
-        if node_options.get("durability_tier", tier) != tier:
-            raise ValueError("replay durability_tier differs from the planned case")
-        node_options["durability_tier"] = tier
-        # Only an opt-in arm writes the keys: a native document must stay
-        # parseable by an archive binary that predates them.
-        visibility = visibility_mode(job) or DEFAULT_VISIBILITY
-        if visibility != DEFAULT_VISIBILITY:
-            node_options["visibility"] = visibility
-        recovery = recovery_contract(job) or DEFAULT_RECOVERY
-        if recovery != DEFAULT_RECOVERY:
-            node_options["recovery"] = recovery
-        node_options["transport"] = CONTROL_TRANSPORTS[owner_control_backend(job)]
+        if job["backend"] == "native":
+            # A native replay opens the in-process backend, so its typed options
+            # are the native adapter's own: the controller supplies path, key
+            # count and measured durability, and the cell supplies the WAL
+            # geometry and value cache the desktop twin also states. It never
+            # carries a leased node-database document (`databases`,
+            # `durability_tier`, `transport`), whose typed admission rejects the
+            # native adapter's `durability` key.
+            if job.get("durability_tier") is not None:
+                raise ValueError("a native replay has no durability_tier")
+            for option, value in (
+                    ("durability", job["native_durability"]),
+                    ("native_wal_geometry", job.get("native_wal_geometry", "native_default")),
+                    ("value_cache_size", job.get("value_cache_size", 0))):
+                if node_options.get(option, value) != value:
+                    raise ValueError(f"native replay {option} differs from the planned case")
+                node_options[option] = value
+            backend = {"kind": "native", "options": node_options}
+        else:
+            tier = durability_tier(job)
+            if node_options.get("durability_tier", tier) != tier:
+                raise ValueError("replay durability_tier differs from the planned case")
+            node_options["durability_tier"] = tier
+            # Only an opt-in arm writes the keys: a native document must stay
+            # parseable by an archive binary that predates them.
+            visibility = visibility_mode(job) or DEFAULT_VISIBILITY
+            if visibility != DEFAULT_VISIBILITY:
+                node_options["visibility"] = visibility
+            recovery = recovery_contract(job) or DEFAULT_RECOVERY
+            if recovery != DEFAULT_RECOVERY:
+                node_options["recovery"] = recovery
+            node_options["transport"] = CONTROL_TRANSPORTS[owner_control_backend(job)]
+            backend = {"kind": "tidehunter_tcp", "options": {
+                "databases": [{"db_id": 0, "options": node_options}]}}
         return {
             "schema_version": 1, "case_id": job["case_id"], "source_revision": source_revision,
-            "backend": {"kind": "tidehunter_tcp", "options": {
-                "databases": [{"db_id": 0, "options": node_options}]}},
+            "backend": backend,
             "workload": {"kind": "sui_mainnet_replay", "manifest_path": str(fixture),
                          "manifest_sha256": hashlib.sha256(fixture.read_bytes()).hexdigest(),
                          "node_databases": [0], "repetitions": repetitions,
