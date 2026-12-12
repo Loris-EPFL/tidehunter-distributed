@@ -44,7 +44,7 @@ the extracted CSVs, recomputes all macros from `numbers-spec.json`, checks the
 figure manifests and their data hashes, checks the superseded marker, and checks
 the compiled PDF: page count, no unresolved macro or reference, every used macro
 value present, and the required section titles. It accepts the brief at 19 pages
-and 778 value checks.
+and 784 value checks.
 
 ## Files and evidence
 
