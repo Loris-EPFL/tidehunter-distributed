@@ -70,6 +70,8 @@ KV = ENGINE / "experiments" / "kv-comparison"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(KV))
 
+import lab_storage  # noqa: E402
+
 NVMET = Path("/sys/kernel/config/nvmet")
 NQN_PREFIX = "nqn.2026-01.local.tidehunter:db-"
 CONTAINER_PREFIX = "reh-"
@@ -232,22 +234,10 @@ def scope_for(tag, work, addresses=OWNER_ADDRESSES):
 
 def _covering_mount(path, mounts=None):
     """The mount whose target longest-prefixes `path`, as (target, source, fstype)."""
-    text = str(path)
-    lines = (Path("/proc/mounts").read_text().splitlines()
-             if mounts is None else mounts)
-    best = None
-    for line in lines:
-        fields = line.split()
-        if len(fields) < 3:
-            continue
-        source, target, fstype = (fields[0].split("[", 1)[0],
-                                  fields[1].replace("\\040", " "), fields[2])
-        if not (target == "/" or text == target
-                or text.startswith(target.rstrip("/") + "/")):
-            continue
-        if best is None or len(target) > len(best[0]):
-            best = (target, source, fstype)
-    return best
+    found = lab_storage.covering_mount(path, mounts)
+    if found is None:
+        return None
+    return (found.target, found.source, found.fstype)
 
 
 def require_owner_storage(path, mounts=None):
@@ -2612,6 +2602,21 @@ def preflight(args):
     if args.libs is None or not Path(args.libs).is_dir():
         raise RehearsalError("the runtime library directory is missing: " + str(args.libs))
     docker("image", "inspect", args.image)
+    # The host-side call is the gate, before the driver container starts: the
+    # container has no /etc/snapper configs, so there the check cannot see a
+    # snapshotted subvolume and passes.
+    require_image_storage()
+
+
+def require_image_storage(work_root=None):
+    """Refuse an image in a snapshotted subvolume or a full backing filesystem."""
+    if work_root is None:
+        work_root = OWNER_WORK
+    try:
+        return lab_storage.require_image_storage(
+            work_root, floor=lab_storage.free_floor_bytes())
+    except lab_storage.LabStorageError as error:
+        raise RehearsalError(str(error)) from error
 
 
 def checklist(args, scope, cells):
