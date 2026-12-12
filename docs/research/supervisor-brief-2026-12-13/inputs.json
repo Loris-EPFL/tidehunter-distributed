@@ -31,7 +31,7 @@
       "sha256": "695b36ebd9e353def9dc41d21c1a6ff68afca7b8eca776bdc8f559c1b8de4958"
     },
     "evidence/perftest-1024.txt": {
-      "sha256": "77c2637ddd5ea5a857b44ba2da57468214cd8124c7f0fe35ae86820513c15af9"
+      "sha256": "b723b58aaedb17988abf357328a11ff7bc74137d208045bee3b264347c499e79"
     }
   },
   "outputs": {
@@ -45,7 +45,7 @@
       "sha256": "b857d6d6cddaedec9fbb320023cc37c53ebb9d88161e0d29276a331f845526fb"
     },
     "floors.csv": {
-      "sha256": "3d33e3a10c6016a106dc2e74e70069c909f304b2fab52d8705cfc142e1246b32"
+      "sha256": "132e6c5a8c6b828c00c91fe689e1c247e8d05f1f08e268e3be066f032b5b4a5a"
     },
     "gap-decomposition.csv": {
       "sha256": "13fde66f28e52091cb0472af0f61840b413d0bc95584bdd8b89eaa5422b84da8"

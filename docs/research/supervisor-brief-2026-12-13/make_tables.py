@@ -460,7 +460,8 @@ def table(name, header, body, align=None):
     cols = align or 'l' + 'r' * (len(header) - 1)
     out = [r'\begin{tabular}{' + cols + '}', r'\toprule',
            ' & '.join(header) + r' \\', r'\midrule']
-    out.extend(' & '.join(row) + r' \\' for row in body)
+    for row in body:
+        out.append(row if isinstance(row, str) else ' & '.join(row) + r' \\')
     out.extend([r'\bottomrule', r'\end{tabular}'])
     (HERE / name).write_text('\n'.join(out) + '\n')
 
@@ -487,7 +488,7 @@ for b in ALL_B:
                      num(row['dist_o1'], 1, True), num(row['dist_o5'], 1, True),
                      num(row['ratio_o1'], 2), num(row['ratio_o5'], 2)])
     if b != ALL_B[-1]:
-        body.append([r'\addlinespace[2pt]', '', '', '', '', '', ''])
+        body.append(r'\addlinespace[2pt]')
 table('tab-q1-rate.tex',
       [r'B', r'Workload', r'Native', r'Dist.\ 1', r'Dist.\ 5',
        r'Native/Dist.\ 1', r'Native/Dist.\ 5'], body, 'llrrrrr')
@@ -504,7 +505,7 @@ for b in ALL_B:
                      num(row['dist_o1_p50']), num(row['dist_o1_p99']),
                      num(row['dist_o5_p50']), num(row['dist_o5_p99'])])
     if b != ALL_B[-1]:
-        body.append([r'\addlinespace[2pt]', '', '', '', '', '', '', ''])
+        body.append(r'\addlinespace[2pt]')
 table('tab-q1-latency.tex',
       [r'B', r'Workload', r'Native p50', r'Native p99', r'Dist.\ 1 p50',
        r'Dist.\ 1 p99', r'Dist.\ 5 p50', r'Dist.\ 5 p99'], body, 'llrrrrrr')
@@ -569,7 +570,7 @@ for cell in ('Q1 64 B', 'Q1 1 KiB', 'Q2 10k', 'Q2 50k', 'Q2 100k'):
                      num(row['owner_peak_GiB'], 2), num(row['ops_per_s'], 1, True),
                      num(row['rejected'], 0, True), num(row['api_p99_us'])])
     if cell != 'Q2 100k':
-        body.append([r'\addlinespace[2pt]', '', '', '', '', '', '', '', ''])
+        body.append(r'\addlinespace[2pt]')
 table('tab-pack.tex',
       [r'Pair', r'Arm', r'Lease', r'Namespace', r'SSD', r'Owner peak',
        r'Ops/s', r'Rejected', r'API p99'], body, 'llrrrrrrr')
@@ -635,20 +636,20 @@ keep = ['fill', 'write', 'read-get θ0', 'read-get θ2', 'read-exists θ2',
 body = []
 for row in TABLES['campaignb-results.csv']:
     if row['workload'] in keep:
-        body.append([row['workload'].replace('θ', r'$\theta$'), num(row['native1k'], 1, True),
-                     num(row['dist1k'], 1, True), num(row['ratio'], 2)])
+        body.append([row['workload'].replace('θ', r'$\theta$'), num(row['native1k'], 0, True),
+                     num(row['dist1k'], 0, True), num(row['ratio'], 2)])
 table('tab-campaignb.tex',
       [r'Workload', r'Native 1 KiB ops/s', r'Distributed 1 KiB ops/s', r'Native/Dist.'],
       body, 'lrrr')
 
 body = []
 for row in TABLES['campaignb-kv.csv']:
-    body.append([texlabel(row["cell"]), num(row['native_rate'], 1, True),
-                 num(row['dist_rate'], 1, True), num(row['ratio'], 2)])
-body.append([r'\midrule', '', '', ''])
+    body.append([texlabel(row["cell"]), num(row['native_rate'], 0, True),
+                 num(row['dist_rate'], 0, True), num(row['ratio'], 2)])
+body.append(r'\midrule')
 for row in TABLES['campaignb-memory.csv']:
-    body.append([r'K3 ' + texlabel(row["cell"]), num(row['native_rate'], 1, True),
-                 num(row['dist_rate'], 1, True), num(row['ratio'], 2)])
+    body.append([r'K3 ' + texlabel(row["cell"]), num(row['native_rate'], 0, True),
+                 num(row['dist_rate'], 0, True), num(row['ratio'], 2)])
 table('tab-campaignb-kv.tex',
       [r'Cell', r'Native ops/s', r'Distributed ops/s', r'Native/Dist.'], body, 'lrrr')
 

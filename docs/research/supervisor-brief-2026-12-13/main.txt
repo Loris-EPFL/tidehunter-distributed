@@ -65,7 +65,7 @@ paper’s evaluation. The point is a comparison in which every difference betwee
 equal or measured and labelled.
 
              Question                                       Cells
-    Q1       Service cost at one caller: API p50/p99 per    24 shapes × 3 value sizes × 3 native repetitions;
+    Q1       Service cost at one caller: API p50/p99 per    6 workloads × 4 value sizes × 3 native repetitions;
              operation.                                     distributed 1, 2 and 5 owners
     Q2       Capacity: open-loop ladder at 10k, 50k and     Read ladder on both arms and all owner counts; put
              100k offered operations/s for 60 s.            ladder on native and one-owner distributed
@@ -153,16 +153,16 @@ Those rows describe the most favorable case for distributed Tidehunter: six time
 native, a closed-loop client, and a dataset selected to fit both arms by one fill. They are valid measurements of
 that configuration. They are not the fair comparison, because the two arms did not have the same memory.
 
-                   Workload         Native 1 KiB ops/s    Distributed 1 KiB ops/s    Native/Dist.
-                   fill                       739,922.0                  118,855.0           6.20
-                   write                      679,811.0                  152,443.0           4.50
-                   read-get θ0                330,992.0                  179,508.0           1.80
-                   read-get θ2              3,895,290.0                4,129,476.0           0.94
-                   read-exists θ2           4,866,958.0                4,920,419.0           0.99
-                   mix50-get θ0               443,430.0                  130,997.0           3.40
-                   mix50-get θ2             1,300,977.0                  257,516.0           5.10
-                   mix50-lt θ0                 58,657.0                  108,361.0           0.54
-                   mix50-lt θ2                 56,185.0                  101,620.0           0.55
+                   Workload         Native 1 KiB ops/s    Distributed 1 KiB ops/s   Native/Dist.
+                   fill                         739,922                   118,855            6.20
+                   write                        679,811                   152,443            4.50
+                   read-get θ0                  330,992                   179,508            1.80
+                   read-get θ2                3,895,290                 4,129,476            0.94
+                   read-exists θ2             4,866,958                 4,920,419            0.99
+                   mix50-get θ0                 443,430                   130,997            3.40
+                   mix50-get θ2               1,300,977                   257,516            5.10
+                   mix50-lt θ0                   58,657                   108,361            0.54
+                   mix50-lt θ2                   56,185                   101,620            0.55
 Table 2: Campaign B paper replica, 1 KiB values, closed loop, 12 threads. Native is one host; distributed is one
 coordinator and five owners on six hosts with about six times the aggregate RAM. Rate is successful operations per
 second. Source: evidence/campaign-b-report.md:94-108.
@@ -183,25 +183,23 @@ puts, where the value write is spread over five SSDs. In the same-memory K3 cell
 and the fair campaign is its controlled successor: a fixed 16 GiB cgroup on every role, identical shapes, and one
 max_distance=1 placement for every window.
 
-                Cell                              Native ops/s    Distributed ops/s   Native/Dist.
-                read 64 B c8                          610,134.0            98,248.0           6.20
-                read 128 B c8                         645,711.0           162,224.0           4.00
-                read 64 KiB c8                        312,922.0           131,097.0           2.40
-                put 64 B c8                           443,333.0           129,198.0           3.40
-                put 128 B c8                          461,641.0           129,599.0           3.60
-                put 64 KiB c8                          19,135.0            38,143.0           0.50
-                put 64 B c36                          759,414.0           202,708.0           3.70
-                put 1 KiB c36                         584,668.0           197,269.0           3.00
-                get_many 8×1 KiB c8 (calls/s)         286,626.0            55,466.0           5.20
-                get_many 64×4 KiB c8 (calls/s)         42,322.0             7,928.0           5.30
-
-
-                K3 c8 cold, cache off                 168,721.0            85,600.0           2.00
-                K3 c8 cold, cache on                  130,856.0            94,809.0           1.40
-                K3 c8 hot, cache off                  175,715.0            98,530.0           1.80
-                K3 c8 hot, cache on                   134,329.0           102,044.0           1.30
-                K3 c1 hot, cache off                   26,211.0            11,814.0           2.20
-                K3 c1 hot, cache on                    18,814.0            12,051.0           1.60
+                Cell                              Native ops/s   Distributed ops/s   Native/Dist.
+                read 64 B c8                           610,134              98,248           6.20
+                read 128 B c8                          645,711             162,224           4.00
+                read 64 KiB c8                         312,922             131,097           2.40
+                put 64 B c8                            443,333             129,198           3.40
+                put 128 B c8                           461,641             129,599           3.60
+                put 64 KiB c8                           19,135              38,143           0.50
+                put 64 B c36                           759,414             202,708           3.70
+                put 1 KiB c36                          584,668             197,269           3.00
+                get_many 8×1 KiB c8 (calls/s)          286,626              55,466           5.20
+                get_many 64×4 KiB c8 (calls/s)          42,322               7,928           5.30
+                K3 c8 cold, cache off                  168,721              85,600           2.00
+                K3 c8 cold, cache on                   130,856              94,809           1.40
+                K3 c8 hot, cache off                   175,715              98,530           1.80
+                K3 c8 hot, cache on                    134,329             102,044           1.30
+                K3 c1 hot, cache off                    26,211              11,814           2.20
+                K3 c1 hot, cache on                     18,814              12,051           1.60
 Table 3: Campaign B kv-research cells, closed loop, c8 or c36 as marked. The K3 block is the same-memory control:
 8 GiB dataset, native page cache capped at 6 GiB. Native is one host; distributed uses five owners. Source:
 evidence/campaign-b-report.md:23-36, :45-50.
@@ -227,82 +225,75 @@ rate and 0.3 µs in p50 evidence/RESULTS.md:1263-1287.
                                                         4
 4.1                           Q1: service cost at one caller
 
-                                            (a) Uniform reads                                                                  (b) Ratio against owners
-                            6.0                                     1 owner                                                                                  read
-                                                                                                                   5
-                                                                    2 owners                                                                                 put
+                                                (a) Uniform reads                                                                 (b) Ratio against owners
+                            6.0                                         1 owner                                                                                   read
+                                                                                                                      5
+                                                                        2 owners                                                                                  put
 Native / distributed rate
 
 
 
 
-                                                                                       Native / distributed rate
-                            5.5                                     5 owners                                                                                 get_many
+                                                                                          Native / distributed rate
+                            5.5                                         5 owners                                                                                  get_many
 
-                            5.0                                                                                    4
+                            5.0                                                                                       4
 
                             4.5
-                                                                                                                   3
+                                                                                                                      3
                             4.0
 
-                            3.5                                                                                    2
+                            3.5                                                                                       2
 
                             3.0
 
-                                  64 B       512 B          1 KiB          8 KiB                                       1                    2                       5
-                                                                                                                                  Owners (1 KiB values)
+                                  64 B           512 B          1 KiB         8 KiB                                       1                    2                          5
+                                                                                                                                     Owners (1 KiB values)
 Figure 1: Native divided by distributed rate at one caller. (a) Uniform reads: the ratio is largest at 64 B and falls as the
 value grows; it is 3.32–3.38 at 8 KiB. (b) At 1 KiB the ratio falls with owner count for reads and get_many, while the put
 ratio stays near four. Values: data/q1-rate.csv, from evidence/RESULTS.md:780-810.
 
 
 
-                                     B      Workload          Native     Dist. 1                Dist. 5                    Native/Dist. 1   Native/Dist. 5
-                                     64     read, uniform   109,328.3   18,542.6       29,170.8                                      5.90             3.82
-                                     64     put, new key     85,649.7   21,127.4       19,328.9                                      4.05             4.42
-                                     64     get_many-32      13,941.2    2,793.1        5,961.8                                      4.99             2.28
-
-                                     512    read, uniform   106,051.1   18,440.5       29,373.2                                      5.75             3.63
-                                     512    put, new key     81,169.5   21,408.6       20,243.4                                      3.79             3.99
-                                     512    get_many-32      12,111.6    2,796.4        5,957.0                                      4.33             2.09
-
-                                     1024   read, uniform   104,170.1   20,939.5       29,088.9                                      4.97             3.61
-                                     1024   put, new key     75,627.3   20,909.5       19,316.0                                      3.62             3.94
-                                     1024   get_many-32      11,835.1    2,802.8        5,875.1                                      4.22             1.98
-
-                                     8192   read, uniform    92,329.9   27,653.1       27,159.7                                      3.34             3.38
-                                     8192   put, new key     46,391.4   14,279.2       13,639.3                                      3.25             3.36
-                                     8192   get_many-32       8,307.7    2,838.7        5,560.1                                      2.93             1.49
+                                     B         Workload           Native    Dist. 1                Dist. 5                    Native/Dist. 1   Native/Dist. 5
+                                     64        read, uniform   109,328.3   18,542.6       29,170.8                                      5.90               3.82
+                                     64        put, new key     85,649.7   21,127.4       19,328.9                                      4.05               4.42
+                                     64        get_many-32      13,941.2    2,793.1        5,961.8                                      4.99               2.28
+                                     512       read, uniform   106,051.1   18,440.5       29,373.2                                      5.75               3.63
+                                     512       put, new key     81,169.5   21,408.6       20,243.4                                      3.79               3.99
+                                     512       get_many-32      12,111.6    2,796.4        5,957.0                                      4.33               2.09
+                                     1024      read, uniform   104,170.1   20,939.5       29,088.9                                      4.97               3.61
+                                     1024      put, new key     75,627.3   20,909.5       19,316.0                                      3.62               3.94
+                                     1024      get_many-32      11,835.1    2,802.8        5,875.1                                      4.22               1.98
+                                     8192      read, uniform    92,329.9   27,653.1       27,159.7                                      3.34               3.38
+                                     8192      put, new key     46,391.4   14,279.2       13,639.3                                      3.25               3.36
+                                     8192      get_many-32       8,307.7    2,838.7        5,560.1                                      2.93               1.49
 Table 4: Rate at one caller. Native is o1; the other two repetitions move the rate by at most 1.05 times. Distributed
 columns are one and five owners (windows 1 and 3). Ratios are native divided by distributed. Values: data/q1-rate.csv,
 from evidence/RESULTS.md:780-810.
 
 
 
-
-                                                                                   5
-       B      Workload        Native p50    Native p99   Dist. 1 p50   Dist. 1 p99   Dist. 5 p50   Dist. 5 p99
-       64     read, uniform           1.6          2.9          30.1         113.4         30.5          38.0
-       64     put, new key            3.5          8.0          42.5          54.9         47.3          62.8
-       64     get_many-32            54.1         65.1         348.4         384.1        150.3         190.9
-
-       512    read, uniform           1.8          3.3          30.6         113.7         30.1          37.7
-       512    put, new key            3.6          9.4          42.0          51.2         45.2          57.6
-       512    get_many-32            63.2         79.0         347.5         382.5        150.7         191.3
-
-       1024   read, uniform           2.2          3.0          29.9         111.7         30.4          38.6
-       1024   put, new key            4.0         12.1          42.1          52.9         46.2          64.6
-       1024   get_many-32            63.6         80.5         345.9         380.8        151.3         192.6
-
-       8192   read, uniform           3.0          3.9          32.6          38.0         33.1          39.7
-       8192   put, new key            8.0         22.6          59.6          75.0         64.6          89.9
-       8192   get_many-32            92.4        110.2         333.9         359.2        154.9         207.1
+                              B          Workload        Native p50   Native p99      Dist. 1 p50                             Dist. 1 p99   Dist. 5 p50    Dist. 5 p99
+                              64         read, uniform          1.6          2.9                                 30.1              113.4            30.5           38.0
+                              64         put, new key           3.5          8.0                                 42.5               54.9            47.3           62.8
+                              64         get_many-32           54.1         65.1                                348.4              384.1           150.3          190.9
+                              512        read, uniform          1.8          3.3                                 30.6              113.7            30.1           37.7
+                              512        put, new key           3.6          9.4                                 42.0               51.2            45.2           57.6
+                              512        get_many-32           63.2         79.0                                347.5              382.5           150.7          191.3
+                              1024       read, uniform          2.2          3.0                                 29.9              111.7            30.4           38.6
+                              1024       put, new key           4.0         12.1                                 42.1               52.9            46.2           64.6
+                              1024       get_many-32           63.6         80.5                                345.9              380.8           151.3          192.6
+                              8192       read, uniform          3.0          3.9                                 32.6               38.0            33.1           39.7
+                              8192       put, new key           8.0         22.6                                 59.6               75.0            64.6           89.9
+                              8192       get_many-32           92.4        110.2                                333.9              359.2           154.9          207.1
 Table 5: API p50/p99 in µs at one caller (native o1, distributed one and five owners). Native has no queueing;
 distributed includes the coordinator, one network round trip to the owner and the owner page-cache read. Values:
 data/q1-latency.csv, from evidence/RESULTS.md:811-841.
 
 
-Uniform reads at 64 B–1 KiB are 3.33–5.90 times faster on native, and 8 KiB reads 3.32–3.38 times. Native read
+                                                                                      5
+Uniform reads at 64 B–1 KiB are 3.33–5.90 times faster on native, and 8 KiB reads 3.32–3.38 times. Native read
 p50 is 1.6–2.2 µs against 28.6–30.6 µs distributed. The distributed p50 moves by less than 2 µs across value sizes
 because the fixed cost is the round trip, not the value copy.
 The tail separates the two arms more than the median. Native p99 is at most 3.9 µs. Distributed p99 is
@@ -320,14 +311,11 @@ issued in parallel, and owner CPU stays near 1 µs per read. Native p50 is 54.1�
 owner read count.
 
 
+4.2                   Q2: open-loop capacity
 
-
-                                                          6
-4.2                   Q2: open-loop capacity
-
-                                           (a) Realized rate                                                             (b) Service tail
+                                           (a) Realized rate                                                     (b) Service tail
                                     native
-                    100000          distributed, 1 owner                                           102
+                    100000          distributed, 1 owner                                    102
                                     distributed, 5 owners
 Completed reads/s
 
@@ -335,22 +323,22 @@ Completed reads/s
 
 
                      80000
+                                                                             API p99 (µs)
 
 
 
 
-                                                                                    API p99 (µs)
                      60000
 
 
                      40000
-                                                                                                   101
+                                                                                            101
 
                      20000
 
 
-                             104                                            105                          104                                           105
-                                             Offered reads/s                                                             Offered reads/s
+                             104                                       105                        104                                        105
+                                            Offered reads/s                                                      Offered reads/s
 Figure 2: Open-loop read ladder, 60 s per point after warm-up. (a) Realized rate; the dotted line is the offered rate. (b)
 API p99 on a log scale. Native and distributed coincide at 10k and 50k offered; they separate at 100k, where distributed
 rejects calls. Response p99 is 1.89–2.02 ms on both arms and is the generator’s scheduling floor, not engine time. Values:
@@ -358,10 +346,10 @@ data/q2-read.csv, from evidence/RESULTS.md:842-857.
 
 
 
-         Offered/s           Native ok/s     Native p99      Dist. 1 ok/s   Dist. 1 p99                  Dist. 5 ok/s    Dist. 5 p99     Rej. 1     Rej. 5
-         10,000                  9,999.9              4.6         9,999.7                   62.0               9,999.9        150.4           0          0
-         50,000                 49,999.3              4.0        49,999.1                   57.6              49,999.3         54.5           0         11
-         100,000                99,997.3              3.8        96,609.3                   55.4              96,053.4         51.0     203,286    236,584
+         Offered/s           Native ok/s   Native p99   Dist. 1 ok/s   Dist. 1 p99                Dist. 5 ok/s   Dist. 5 p99    Rej. 1    Rej. 5
+         10,000                  9,999.9          4.6        9,999.7                 62.0             9,999.9         150.4          0         0
+         50,000                 49,999.3          4.0       49,999.1                 57.6            49,999.3          54.5          0        11
+         100,000                99,997.3          3.8       96,609.3                 55.4            96,053.4          51.0    203,286   236,584
 Table 6: Read ladder. Native row is o1; the o5 repetition gives the same conclusion. “Rej.” counts rejected arrivals out
 of 6,000,000 at 100k. Distributed response p99 is 1.92–2.02 ms, native 1.89–1.97 ms. Values: data/q2-read.csv, from
 evidence/RESULTS.md:842-857.
@@ -373,7 +361,10 @@ rejections and API p99 at most 4.7 µs. Distributed realizes 96,053.4–97,089.1
 The 5 ms capacity rule (zero rejections and response p99 at most 5 ms) gives [50k, 100k) at one and two owners,
 and [10k, 50k) at five owners. The five-owner drop follows from 11 rejected calls out of 3,000,000 at 50k. This is
 the capacity of one client shard; it is not an engine ceiling.
-At 100,000 offered/s both arms reject. On the put ladder native rejects 316,238 of 6,000,000 (5.3%) with a 4 µs
+
+
+                                                                         6
+At 100,000 offered/s both arms reject. On the put ladder native rejects 316,238 of 6,000,000 (5.3%) with a 4 µs
 service time; distributed rejects 939,056 (15.6%). Distributed reads reject 174,524–236,584. Every cell runs one
 client shard (client_shards=1) at a 37.9 µs distributed or 4.0 µs native service time, so the top rung cannot be
 offered without queueing. The 1.04 and 1.12 ratios there are a client limit, not engine parity; the engine ceiling
@@ -383,36 +374,33 @@ confirming experiment. The 1 ms target fails on every row of both arms because t
 p99 is about 1.9 ms evidence/RESULTS.md:1382-1399; it is not an engine comparison and this brief does not use
 it as one.
 
-                        Offered/s    Native ok/s       Native rej.    Native p99               W1 ok/s         W1 rej.    W1 p99       Native/W1
-                        10,000              9,999.7               0          15.7                   9,999.5         28      196.5           1.00
-                        50,000             49,857.0           8,492          13.4                  49,952.7      2,758      181.8           1.00
-                        100,000            94,715.0         316,238          11.1                  84,346.2    939,056      172.3           1.12
+          Offered/s    Native ok/s    Native rej.    Native p99   W1 ok/s    W1 rej.    W1 p99     Native/W1
+          10,000           9,999.7             0           15.7    9,999.5        28      196.5           1.00
+          50,000          49,857.0         8,492           13.4   49,952.7     2,758      181.8           1.00
+          100,000         94,715.0       316,238           11.1   84,346.2   939,056      172.3           1.12
 Table 7: Put ladder, 64 B values, window 1 distributed (the only distributed put ladder). Native is o1. The 28 rejections
 at 10,000 offered/s put the distributed capacity below the lowest rung; native passes 5 ms at 10,000. Values:
 data/q2-put.csv, from evidence/RESULTS.md:858-867.
 
 
-
-
-                                                                              7
-The put ladder is the sharpest capacity difference. Native completes 9,999.7/s at 10,000 offered/s with zero
+The put ladder is the sharpest capacity difference. Native completes 9,999.7/s at 10,000 offered/s with zero
 rejections, and its put API p99 is 11.1–15.7 µs. Distributed rejects 28 calls at the same offer and its put p99 is
 172.3–196.5 µs. At 100,000 offered/s native realizes 94,715/s and distributed 84,346/s. The put path is the one
 place where the open-loop result and the service-cost result agree without ambiguity: the distributed put is both
 slower and has less headroom.
 
 
-4.3                  Q5: batch shape
+4.3    Q5: batch shape
 
-                            Batch   Callers       Native batches/s    W1 batches/s                       Native/W1      Native p50   W1 p50
-                               32        1                 8,942.7           4,996.9                             1.79         45.5     135.7
-                               32        4                21,492.7           9,987.5                             2.15         96.0     293.5
-                               32        8                27,285.8          10,651.8                             2.56        185.6     612.7
-                               32       16                28,795.6          10,900.1                             2.64        355.8   1,255.9
-                              256        1                 1,268.7             869.9                             1.46        288.2     705.8
-                              256        4                 2,801.7           1,591.4                             1.76        773.3   1,914.2
-                              256        8                 3,610.4           1,546.8                             2.33      1,456.0   4,514.1
-                              256       16                 3,794.2           1,629.1                             2.33      3,437.9   8,594.4
+              Batch    Callers   Native batches/s     W1 batches/s    Native/W1     Native p50    W1 p50
+                 32          1             8,942.7          4,996.9          1.79          45.5      135.7
+                 32          4            21,492.7          9,987.5          2.15          96.0      293.5
+                 32          8            27,285.8         10,651.8          2.56         185.6      612.7
+                 32         16            28,795.6         10,900.1          2.64         355.8    1,255.9
+                256          1             1,268.7            869.9          1.46         288.2      705.8
+                256          4             2,801.7          1,591.4          1.76         773.3    1,914.2
+                256          8             3,610.4          1,546.8          2.33       1,456.0    4,514.1
+                256         16             3,794.2          1,629.1          2.33       3,437.9    8,594.4
 Table 8: Batch calls, 1,000,000 keys per cell, closed loop. W1 is the one-owner distributed arm. Native keeps rising to 16
 callers; distributed saturates near 10.9k batches/s (batch 32) and 1.6k (batch 256). Values: data/q5.csv, from
 evidence/RESULTS.md:980-994.
@@ -425,34 +413,37 @@ distributed for batch 32. Batch 256 is the same story with larger calls (1,268.7
 ran on the distributed side only at one owner, so the owner effect on batch shape is unmeasured.
 
 
-4.4                  Q6: Sui mainnet replay
 
-                                         (a) Throughput                                                                  (b) Commit cost
+
+                                                            7
+4.4                  Q6: Sui mainnet replay
+
+                                          (a) Throughput                                                                    (b) Commit cost
 
                    140000
-                                                                                                       450
-                                                                                 Commit API p50 (µs)
+                                                                                                        450
 
 
 
 
+                                                                                  Commit API p50 (µs)
                    120000
 Sui replay ops/s
 
 
 
 
-                                                                                                       400
-                   100000                                        native
-                                                                 distributed 1
-                    80000                                        distributed 2                         350
-                                                                 distributed 5
+                                                                                                        400
+                   100000                                         native
+                                                                  distributed 1
+                    80000                                         distributed 2                         350
+                                                                  distributed 5
                     60000
-                                                                                                       300
+                                                                                                        300
                     40000
-                                                                                                       250
-                             1                2              4               8                               1              2            4      8
-                                      Replay pipeline depth                                                             Replay pipeline depth
+                                                                                                        250
+                             1              2                 4               8                                 1                 2               4               8
+                                       Replay pipeline depth                                                              Replay pipeline depth
 Figure 3: Sui mainnet replay, 12,288 commits and 2,076,672 gets per cell. (a) Total operations per second. (b) Commit
 API p50. Distributed is flat across pipeline depth; native gains from depth 1 to 2 and then flattens. Every row is
 exploratory; the native gate is 5 s and the distributed window 60 s. Values: data/q6.csv, from
@@ -460,21 +451,19 @@ evidence/RESULTS.md:995-1015.
 
 
 
-
-                                                                             8
-         Depth                  Arm     Native ops/s     Dist. ops/s   Ratio       Native commits/s             Dist. commits/s        Native get p50     Dist. get p50
-         1                      o1/W1        107,490.1     26,592.4     4.04                           632.3                  156.4               2.0             28.1
-         1                      o2/W2        108,695.5     26,498.1     4.10                           639.4                  155.9               1.9             28.2
-         1                      o5/W3        106,388.1     26,249.7     4.05                           625.8                  154.4               2.0             27.9
-         2                      o1/W1        145,002.8     28,661.4     5.06                           853.0                  168.6               1.9             27.8
-         2                      o2/W2        139,896.9     28,437.4     4.92                           822.9                  167.3               2.0             28.0
-         2                      o5/W3        140,901.8     28,033.5     5.03                           828.8                  164.9               1.9             28.2
-         4                      o1/W1        142,538.9     29,025.0     4.91                           838.5                  170.7               2.0             27.6
-         4                      o2/W2        141,455.8     28,431.0     4.98                           832.1                  167.2               2.0             28.2
-         4                      o5/W3        141,686.8     28,240.8     5.02                           833.5                  166.1               2.0             27.9
-         8                      o1/W1        143,548.2     28,318.8     5.07                           844.4                  166.6               2.0             28.4
-         8                      o2/W2        137,064.7     28,381.8     4.83                           806.3                  167.0               2.0             28.1
-         8                      o5/W3        138,153.6     28,235.0     4.89                           812.7                  166.1               2.0             27.9
+       Depth           Arm       Native ops/s   Dist. ops/s   Ratio      Native commits/s                       Dist. commits/s       Native get p50   Dist. get p50
+       1               o1/W1        107,490.1     26,592.4        4.04                                  632.3             156.4                  2.0           28.1
+       1               o2/W2        108,695.5     26,498.1        4.10                                  639.4             155.9                  1.9           28.2
+       1               o5/W3        106,388.1     26,249.7        4.05                                  625.8             154.4                  2.0           27.9
+       2               o1/W1        145,002.8     28,661.4        5.06                                  853.0             168.6                  1.9           27.8
+       2               o2/W2        139,896.9     28,437.4        4.92                                  822.9             167.3                  2.0           28.0
+       2               o5/W3        140,901.8     28,033.5        5.03                                  828.8             164.9                  1.9           28.2
+       4               o1/W1        142,538.9     29,025.0        4.91                                  838.5             170.7                  2.0           27.6
+       4               o2/W2        141,455.8     28,431.0        4.98                                  832.1             167.2                  2.0           28.2
+       4               o5/W3        141,686.8     28,240.8        5.02                                  833.5             166.1                  2.0           27.9
+       8               o1/W1        143,548.2     28,318.8        5.07                                  844.4             166.6                  2.0           28.4
+       8               o2/W2        137,064.7     28,381.8        4.83                                  806.3             167.0                  2.0           28.1
+       8               o5/W3        138,153.6     28,235.0        4.89                                  812.7             166.1                  2.0           27.9
 Table 9: Sui replay. Each depth has three native repetitions paired with the distributed window of the same label. Ratio
 is native divided by distributed. Commit p50 and get p50 in µs. Values: data/q6.csv, from
 evidence/RESULTS.md:995-1015.
@@ -491,41 +480,44 @@ flight), and they take 72.3 s of the 73.8 s cell. The 12,288 commits at 403 µs 
 concurrent get dispatcher would cut the replay by about 2.8 times (Section 8, item 1).
 
 
-4.5                         Packing on and off
 
-                                 (a) Layout and writes, one caller                                         (b) Open loop; labels are rejections
-                                                                                                  120000
-                                                             lease (file)                                           off
-                                                             namespace writes                                       pack
-                                                             SSD writes                           100000
+
+                                                                              8
+4.5                         Packing on and off
+
+                                 (a) Layout and writes, one caller                                        (b) Open loop; labels are rejections
+                                                                                                120000
+                                                             lease (file)                                         off
+                                                             namespace writes                                     pack
+                                                             SSD writes                         100000
 Bytes / payload byte
 
 
 
 
                                                                                                                                               939,056
-                                                                               Completed puts/s
 
 
 
 
-                                                                                                   80000
-                                                                                                                                                              1,810,599
+                                                                             Completed puts/s
+                                                                                                 80000
+                                                                                                                                                            1,810,599
                             1
                        10
-                                                                                                   60000
-                                                                                                                                 2,758 3,822
+                                                                                                 60000
+                                                                                                                                    2,758 3,822
 
 
-                                                                                                   40000
+                                                                                                 40000
 
 
-                                                                                                   20000
-                                                                                                               28         0
+                                                                                                 20000
+                                                                                                            28          0
 
-                       100                                                                             0
-                                 64 B, off   64 B, pack 1 KiB, off 1 KiB, pack                                 10k/s                  50k/s             100k/s
-                                                                                                               Offered puts/s (64 B, open loop)
+                       100                                                                            0
+                                 64 B, off   64 B, pack 1 KiB, off 1 KiB, pack                               10k/s                    50k/s         100k/s
+                                                                                                             Offered puts/s (64 B, open loop)
 Figure 4: Frame packing against block layout, matched pairs, one owner. (a) Bytes per accepted payload byte for the
 lease, the owner namespace writes and the owner SSD writes. Packing removes the 4 KiB padding from the lease and
 from the SSD, but writes each page about 17 times at one caller, so namespace traffic rises. (b) Open-loop 64 B puts;
@@ -534,23 +526,17 @@ evidence/PACK.md.
 
 
 
-
-                                                                                                   9
-          Pair        Arm     Lease   Namespace      SSD         Owner peak     Ops/s    Rejected    API p99
-          Q1 64 B     off     64.00             0   65.46             16.00   21,127.4          0       54.9
-          Q1 64 B     pack     3.75         67.50    3.89              1.27   21,228.5          0       59.5
-
-          Q1 1 KiB    off      4.00             0    4.09             16.00   20,909.5          0       52.9
-          Q1 1 KiB    pack    1.172          5.16    1.21              6.28   19,428.0          0       64.0
-
-          Q2 10k      off     19.03             0   19.59              7.65    9,999.5         28      196.5
-          Q2 10k      pack     3.49         17.24    3.67              1.19    9,999.9          0      204.9
-
-          Q2 50k      off     17.89             0   18.32             12.79   49,952.7      2,758      181.8
-          Q2 50k      pack     3.49         14.73    3.61              2.22   49,935.0      3,822      190.0
-
-          Q2 100k     off     19.05             0   19.49             16.00   84,346.2     939,056     172.3
-          Q2 100k     pack     3.49         14.44    3.60              2.73   69,820.6   1,810,599     182.5
+                                Pair         Arm     Lease    Namespace              SSD             Owner peak             Ops/s     Rejected    API p99
+                                Q1 64 B      off     64.00               0      65.46                     16.00     21,127.4                  0      54.9
+                                Q1 64 B      pack     3.75           67.50       3.89                      1.27     21,228.5                  0      59.5
+                                Q1 1 KiB     off      4.00               0       4.09                     16.00     20,909.5                  0      52.9
+                                Q1 1 KiB     pack    1.172            5.16       1.21                      6.28     19,428.0                  0      64.0
+                                Q2 10k       off     19.03               0      19.59                      7.65      9,999.5                 28     196.5
+                                Q2 10k       pack     3.49           17.24       3.67                      1.19      9,999.9                  0     204.9
+                                Q2 50k       off     17.89               0      18.32                     12.79     49,952.7              2,758     181.8
+                                Q2 50k       pack     3.49           14.73       3.61                      2.22     49,935.0              3,822     190.0
+                                Q2 100k      off     19.05               0      19.49                     16.00     84,346.2            939,056     172.3
+                                Q2 100k      pack     3.49           14.44       3.60                      2.73     69,820.6          1,810,599     182.5
 Table 10: Matched pack pairs, window 1, one owner. “Lease” is leased bytes per accepted payload byte; “Namespace” is
 owner page-write bytes per payload byte (packing only); “SSD” is the owner block-device write delta per payload byte.
 Owner peak is the max over owners; API p99 in µs. Values: data/pack-pairs.csv, from evidence/PACK.md:1-60.
@@ -572,16 +558,16 @@ why the c1 64 B rate does not change (21,127.4 to 21,228.5 ops/s) and why the 1 
 19,428.0 against 20,909.5 ops/s, a 7.1% loss. The owner peak falls from 16.00 GiB to 1.27 GiB at 64 B and to
 6.28 GiB at 1 KiB, so the same 16 GiB cap holds the whole 64 B dataset instead of failing at the cap.
 In open loop, with several callers, page writes from distinct values can overlap. The pack arm reports 3.86% of
-frames with an overlapped page write at 10,000 offered puts/s, 4.25% at 50k and 4.56% at 100k
+
+
+                                                                                                 9
+frames with an overlapped page write at 10,000 offered puts/s, 4.25% at 50k and 4.56% at 100k
 (evidence/PACK.md:168-185). At 10,000 offered/s packing removes all 28 rejections; at 100,000 it completes
 69,820.6/s against 84,346.2/s and rejects 1,810,599 against 939,056. Packing is therefore a memory and
 write-byte lever at one caller and a throughput lever only when callers fill the page.
 
 
-
-
-                                                            10
-4.6                          Owner scaling
+4.6                          Owner scaling
 
                                            (a) Distributed rate                                                                 (b) Owner memory
                                         read 1 KiB                                                           17.5
@@ -642,7 +628,7 @@ commit round trip and the pipeline, not by owner count.
 
 
 
-                                                                                     11
+                                                                                     10
 4.7    Memory and padding
 
        Window     Value B        Keys   Leased GiB    Frame B     Payload GiB    Owner peak GiB      API p99
@@ -688,7 +674,7 @@ service-cost point; the rate ratio describes a client-limited loop. Read the two
 
 
 
-                                                         12
+                                                         11
          (a) Cost of one distributed operation                                      (b) Read cost against its floors
 
  read 64 B                        34.3                            distributed API                                    31.35
@@ -744,7 +730,7 @@ Only the verbs round trip is a measured floor. A perftest RDMA read of 1,024 B a
 one takes 7.27 µs typical (p99 7.61); a send takes 5.45 µs (p99 6.53) evidence/perftest-1024.txt. The
 completion wait is 3.6 times that floor, but the approximately 19 µs between them is not attributed: no counter
 in the campaign separates the kernel target path from the initiator path. [INFERENCE] That interval is
-where the kernel NVMe-oF target and initiator work sits. The engine residual is 4.80 µsand the client 2.95 µs.
+where the kernel NVMe-oF target and initiator work sits. The engine residual is 4.80 µs and the client 2.95 µs.
 
 
 5.2    Put: one acknowledgement round trip plus coordinator work
@@ -755,7 +741,7 @@ and the owner 14.6 µs. The desktop decomposition of the same call, at 64 B and 
 wait 48%, encode and submit 15%, reply and ack 13%, admission to worker 12%, validation 9%
 
 
-                                                             13
+                                                             12
 (scratch/W4/profile-put/RESULTS.md Section 2.1; desktop hardware, not GCP). On the GCP cells the put is
 11.2 times native at one caller. The engine part is the coordinator’s ordering, publication and admission work; it
 is not part of the 4 KiB block cost.
@@ -816,7 +802,7 @@ B measured the P arm 2.07 times faster at 36 callers with p99 470 µs against 1,
 (evidence/campaign-b-report.md:80-86). That is a throughput effect, not a one-caller latency effect, but the
 
 
-                                                        14
+                                                        13
 distributed capacity in this brief is the D-arm capacity. A coordinator read cache is not a fix for the scalar read:
 it added 3–10% on uniform 1 KiB reads over 8 GiB at a 12% hit ratio, because the read path is round-trip
 bound, not drive bound (evidence/campaign-b-report.md:88-92).
@@ -876,7 +862,7 @@ against 19.03 at 10,000 offered puts/s). That is the regime where packing is a t
 28 rejections at 10,000 offered/s.
 
 
-                                                        15
+                                                        14
 6.5    Differentiation from the 10 November brief
 The 10 November brief has no frame-packing arm and no packing claim. Its write cost row used leased bytes and
 said that the bytes include framing; that mixes two quantities. This campaign separates them: frame
@@ -936,7 +922,7 @@ tidehunter/src/distributed/nvmeof/live_io.rs:288-330. A rewrite duplicates no wr
 completion has arrived, at most one command of the range is outstanding, and the frame is published only after
 
 
-                                                       16
+                                                       15
 the last page. A crash mid-rewrite leaves the frame unacknowledged, which is the same recovery case as any
 other unacknowledged frame. The counters separate read from write retries and count exhausted retries, so a
 case that needs the path is visible in its receipt.
@@ -996,7 +982,7 @@ design change.
 
 
 
-                                                          17
+                                                          16
 #     Item                      Expected gain                  Evidence                              Confirmation
 1     Concurrent get dispatch   2.8 times on Q6                                                  Desktop replay
                                                                0.985 operations in flight at every
@@ -1061,7 +1047,7 @@ packing to reduce read bytes.
 
 
 
-                                                          18
+                                                          17
 9     Provenance and limits
 9.1    Sources and hashes
 The report of record is copied byte for byte to evidence/RESULTS.md (SHA-256 a6a5a622...e240, 1,529 lines).
@@ -1121,7 +1107,7 @@ manifests, and checks the compiled PDF text and page count. It imports no genera
 
 
 
-                                                      19
+                                                      18
 9.4    What this brief changes
 It supersedes the 10 November 2026 brief for the question of distributed against native performance. It does not
 supersede that brief’s run-7, run-8, run-9 and run-10 stage measurements, which remain the detailed source for
@@ -1131,5 +1117,5 @@ SUPERSEDED.md, which names the replaced claims and the retained ones.
 
 
 
-                                                      20
+                                                      19
 

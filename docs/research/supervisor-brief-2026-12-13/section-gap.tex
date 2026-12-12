@@ -46,8 +46,8 @@ Only the verbs round trip is a measured floor. A perftest RDMA read of
 is 3.6 times that floor, but the approximately 19~\us\ between them is not
 attributed: no counter in the campaign separates the kernel target path from
 the initiator path. \inference\ That interval is where the kernel NVMe-oF
-target and initiator work sits. The engine residual is \N{gap.read_engine_5o}~\us
-and the client \N{gap.read_client_5o}~\us.
+target and initiator work sits. The engine residual is \N{gap.read_engine_5o}~\us{} and
+the client \N{gap.read_client_5o}~\us.
 
 \subsection{Put: one acknowledgement round trip plus coordinator work}
 A 64~B put costs \N{gap.put_api}~\us\ API mean. The completion wait is
