@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments/gcp-rdma"))
@@ -145,6 +146,42 @@ class FairControllerAdmission(unittest.TestCase):
                             self.assertIn("owner_transport", settings)
                             cloud_controller.planned_write_batches_per_partition(job)
 
+
+    def test_fleet_runtime_carries_the_recorded_placement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = package_stage(tmp)
+            spec = {"selection": "fair_cloudfit_mem_native", "owner_hosts": 0,
+                    "mode": "native-twin", "native_twin": {"native_wal_geometry": "native_default"},
+                    "backends": ["native"]}
+            runtime = runtime_config(stage, spec)
+            state = {"run_id": runtime["run_id"], "deadline": runtime["deadline_utc"],
+                     "policy": {"name": "p", "id": "1"},
+                     "placement_max_distance": 1,
+                     "placement_instances": {"bench-0": {
+                         "instance_id": "200", "physical_host": "physical-0",
+                         "physical_host_topology": {"block": "b", "subBlock": "s"}}}}
+            config = {"project_id": "mysten-research", "project_number": "514867804006",
+                      "bucket": "mysten-research-bench-artifacts", "machine_type": "z4m-highmem-16",
+                      "max_distance": 1}
+            package = runtime["package"]
+            with mock.patch.object(gcp_runtime, "build_runtime_config",
+                                   side_effect=lambda *a, **k: {"placement": k["placement"]}):
+                result = manual_campaign._fleet_runtime(config, runtime["fleet"], package, spec, state)
+            self.assertEqual(result["placement"]["max_distance"], 1)
+            self.assertEqual(result["placement"]["policy"], {"name": "p", "id": "1"})
+            self.assertIn("bench-0", result["placement"]["instances"])
+
+    def test_controller_config_copies_placement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = package_stage(tmp)
+            spec = fair_campaign.plan("cloud-fit")["windows"][0]["spec"]
+            runtime = runtime_config(stage, spec)
+            placement = {"max_distance": 1, "policy": {"name": "p", "id": "1"},
+                         "instances": {"bench-0": {"instance_id": "200", "physical_host": "physical-0",
+                                                    "physical_host_topology": {"block": "b"}}}}
+            runtime["placement"] = placement
+            config = gcp_runtime._controller_config(runtime, package_root=stage)
+            self.assertEqual(config["placement"], placement)
 
 if __name__ == "__main__":
     unittest.main()
