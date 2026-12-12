@@ -4469,6 +4469,7 @@ class Controller:
         self.completed_case_ids = []
         self.failed_cases = []
         self.skipped_case_ids = []
+        self.case_checkpoints = {}
 
     def remaining(self, *, export=False):
         remaining = (self.end if export else self.work_end) - self.clock()
@@ -4796,11 +4797,21 @@ class Controller:
         self.observe("case_select:" + job["case_id"], lambda: monitor_module(self.config).select_case(
             self.monitor_spec(), job, directory / "result"))
 
+    def admit_case_summary(self, job, receipt):
+        """Compute one case's report row once and bind it for every later report."""
+        if receipt.get("raw_artifacts_validated") is not True:
+            return None
+        directory = guarded(self.root / "cases" / job["case_id"], self.root)
+        summarize = (cloud_campaign.summarize_case if self.local_mode is not None
+                     else cloud_campaign.persist_case_summary)
+        return self.observe("case_summary:" + job["case_id"],
+            lambda: summarize(directory, local_mode=self.local_mode is not None),
+            retain_receipt=False)
+
     def finish_monitoring(self, job, directory, receipt):
         if not self.monitoring_attempted:
             return
-        summary = self.observe("case_summary:" + job["case_id"],
-            lambda: cloud_campaign.summarize_case(directory, local_mode=self.local_mode is not None), retain_receipt=False) if receipt["raw_artifacts_validated"] else None
+        summary = self.admit_case_summary(job, receipt)
         def finish():
             evidence = receipt
             for key in ("counter_evidence", "observed", "effective_configuration", "client", "write_profile_limit"):
@@ -7313,6 +7324,9 @@ class Controller:
         manifest = {"schema_version": 1, "case_id": case, "status": receipt["status"],
                     "source_sha256": self.config["source_sha256"], "archive": {"key": key, **stored},
                     "files": records, "observed_utc": utc().isoformat()}
+        # The uploaded checkpoint already holds these bytes; the window export
+        # lists them in its inventory instead of hashing and gzipping them again.
+        self.case_checkpoints[case] = manifest
         return persist_json(self.clients, self.config, key.removesuffix(".tar.gz") + ".json", manifest)
 
     def export(self, error):
@@ -7362,10 +7376,18 @@ class Controller:
         self.remaining(export=True)
         archive = self.root.parent / "controller-export.tar.gz"
         omitted = []
+        covered = {}
+        for case, manifest in self.case_checkpoints.items():
+            for relative, record in manifest["files"].items():
+                if record["bytes"] < CHECKPOINT_PAYLOAD_BYTES:
+                    continue
+                covered["cases/" + case + "/" + relative] = {
+                    "bytes": record["bytes"], "sha256": record["sha256"],
+                    "archive": manifest["archive"]["key"]}
         records = archive_results(
             self.root, archive, deadline_check=lambda: self.remaining(export=True),
             maximum_bytes=(None if error is None else FAILURE_EXPORT_BOUND_BYTES),
-            omitted=omitted)
+            omitted=omitted, covered=covered)
         checksum = digest(archive)
         size = archive.stat().st_size
         key = self.config["prefix"] + "/results/controller.tar.gz"
@@ -7374,13 +7396,17 @@ class Controller:
         # File inventories grow with the matrix. Keep bulk metadata out of the
         # launcher's independently bounded, frequently polled control receipt.
         inventory = persist_json(self.clients, self.config, self.config["prefix"] + "/results/controller-inventory.json", records)
+        checkpointed = [record for record in records.values() if "archive" in record]
         self.persist("receipt.json", {"schema_version": 2,
             "status": "completed" if report["complete"] and not error else "incomplete",
             "error": error, "key": key, "bytes": size, "sha256": checksum, "inventory": inventory,
             "source_sha256": self.config["source_sha256"], "binary_blake2b512": self.config["binary_blake2b512"],
             "monitoring_complete": monitoring["complete"],
             **({"export_omitted": omitted, "export_bound_bytes": FAILURE_EXPORT_BOUND_BYTES}
-               if omitted else {})})
+               if omitted else {}),
+            **({"export_checkpointed": {"files": len(checkpointed),
+                                        "bytes": sum(record["bytes"] for record in checkpointed)}}
+               if checkpointed else {})})
         return report
 
     def terminate(self):
@@ -7681,6 +7707,9 @@ class Controller:
                         self.snapshot_case_telemetry(job, "end")
                         path = self.root / "cases" / job["case_id"] / "receipt.json"
                         receipt = json.loads(path.read_text()) if path.is_file() else {"status": "failed"}
+                        # The report row is bound before the checkpoint so the
+                        # archive carries it and no later report re-reads samples.
+                        self.admit_case_summary(job, receipt)
                         checkpoint = self.checkpoint_case(job, receipt) if platform_module(self.config) else None
                         self.persist("progress.json", {"observed_utc": utc().isoformat(), "case_index": position,
                             "total_cases": len(jobs), "case_id": job["case_id"], "status": receipt["status"],
@@ -7837,20 +7866,35 @@ def verify_counter_evidence(job, evidence, owner_count=None):
     return evidence
 
 
+# A file at least this large is a measured payload: the per-cell checkpoint
+# already published its bytes, so the window export lists it instead of copying
+# it. Smaller metadata stays in the controller archive, which keeps the export
+# tree self-describing without the bucket.
+CHECKPOINT_PAYLOAD_BYTES = 4 * 1024**2
+
+
 FAILURE_EXPORT_BOUND_BYTES = 2 * 1024**3
 
 
 def archive_results(root, destination, *, deadline_check=None, maximum_bytes=None,
-                    omitted=None):
+                    omitted=None, covered=None):
     """Archive retained raw evidence; `maximum_bytes` bounds an aborted export.
 
     `maximum_bytes` skips payload files past the bound (they are omitted from
     the inventory, which the receipt records as an explicit omission list) so a
     failed campaign ends and exports in bounded time instead of hashing and
     gzipping every multi-gigabyte cell.
+
+    `covered` maps a relative path to the object that already holds those bytes
+    (`{"bytes", "sha256", "archive"}`). A covered file of the recorded size
+    stays in the inventory with its checkpointed digest and archive key instead
+    of being hashed and gzipped again, so a window export does not duplicate the
+    per-cell checkpoints. A file whose size changed is archived normally, so an
+    export never loses evidence and never fails on one changed file.
     """
     records = {}
     skipped = omitted if omitted is not None else []
+    covered = covered or {}
     archived_bytes = 0
     root = Path(root)
     guarded(destination, Path(destination).parent)
@@ -7877,6 +7921,11 @@ def archive_results(root, destination, *, deadline_check=None, maximum_bytes=Non
                 size = path.stat().st_size
                 if size > 4 * 1024**3:
                     raise SafetyError("individual raw evidence file exceeds export bound")
+                upload = covered.get(str(relative))
+                if upload is not None and upload["bytes"] == size:
+                    records[str(relative)] = {"bytes": size, "sha256": upload["sha256"],
+                                              "archive": upload["archive"]}
+                    continue
                 if (maximum_bytes is not None and not monitoring_archive
                         and archived_bytes + size > maximum_bytes):
                     skipped.append({"path": str(relative), "bytes": size})

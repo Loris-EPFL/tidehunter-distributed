@@ -3,7 +3,10 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -11,6 +14,7 @@ from unittest.mock import patch
 import analyze
 import cloud_campaign as cloud
 import cloud_controller as controller
+import salvage_window
 
 
 class WriteTimelineAdmissionTests(unittest.TestCase):
@@ -1017,6 +1021,185 @@ class CloudReports(unittest.TestCase):
         (directory / "receipt.json").write_text(json.dumps(receipt))
         (root / "matrix.json").write_text(json.dumps({"jobs": [job]}))
         return directory, receipt
+
+    def test_a_bound_case_summary_replaces_the_samples_parse(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            row = cloud.persist_case_summary(directory)
+            receipt = json.loads((directory / "receipt.json").read_text())
+            self.assertEqual(receipt["case_summary"]["path"], cloud.CASE_SUMMARY_FILE)
+            # The raw payload is replaced after the case was admitted: only the
+            # bound row can still answer, so a re-parse would fail the report.
+            (directory / "result" / "samples.csv").write_text("not,a,valid\nrow\n")
+            reported = cloud.report(root)
+            self.assertTrue(reported["complete"])
+            self.assertEqual(reported["cases"][0]["metrics"], row["metrics"])
+
+    def test_a_case_summary_is_computed_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory, _ = self.timed_fixture(Path(temporary))
+            with patch.object(cloud, "summarize_case", wraps=cloud.summarize_case) as counted:
+                first = cloud.persist_case_summary(directory)
+                second = cloud.persist_case_summary(directory)
+            self.assertEqual(counted.call_count, 1)
+            self.assertEqual(first, second)
+
+    def test_a_bound_row_equals_a_fresh_analysis(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            bound = cloud.persist_case_summary(directory)
+            fresh = cloud.summarize_case(directory)
+            # The report only ever sees the reloaded row: it must be the row a
+            # fresh analysis gives, with no tuple, key or float drift.
+            self.assertEqual(bound, fresh)
+            self.assertEqual(bound, json.loads(json.dumps(bound)))
+            self.assertEqual(cloud.report(root)["cases"][0]["metrics"], fresh["metrics"])
+
+    def test_a_summary_that_differs_from_its_binding_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            cloud.persist_case_summary(directory)
+            artifact = directory / cloud.CASE_SUMMARY_FILE
+            artifact.write_text(artifact.read_text().replace('"completed"', '"failed"'))
+            with self.assertRaisesRegex(ValueError, "case summary differs"):
+                cloud.report(root)
+
+    def test_a_summary_artifact_outside_its_binding_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory, _ = self.timed_fixture(Path(temporary))
+            cloud.persist_case_summary(directory)
+            receipt = json.loads((directory / "receipt.json").read_text())
+            receipt["case_summary"]["path"] = "result/samples.csv"
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, "case summary binding"):
+                cloud.case_summary(directory)
+            receipt["case_summary"] = {"path": cloud.CASE_SUMMARY_FILE,
+                                       "sha256": receipt["artifacts_sha256"]["summary.json"]}
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            (directory / cloud.CASE_SUMMARY_FILE).unlink()
+            with self.assertRaises(OSError):
+                cloud.case_summary(directory)
+
+    def test_the_controller_binds_the_summary_of_an_admitted_case(self):
+        instance = controller.Controller.__new__(controller.Controller)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "results"
+            directory, receipt = self.timed_fixture(root)
+            instance.root = root
+            instance.local_mode = None
+            instance.clock = time.monotonic
+            instance.sequence_lock = threading.Lock()
+            instance.monitoring_events = []
+            instance.monitoring_complete = True
+            instance.admit_case_summary(receipt["job"], receipt)
+            bound = json.loads((directory / "receipt.json").read_text())
+            self.assertEqual(bound["case_summary"]["path"], cloud.CASE_SUMMARY_FILE)
+            self.assertTrue((directory / cloud.CASE_SUMMARY_FILE).is_file())
+            self.assertIsNone(instance.admit_case_summary(
+                receipt["job"], {**receipt, "raw_artifacts_validated": False}))
+
+    def checkpoint_fixture(self, root):
+        """Two completed cases staged as the controller's per-cell checkpoints."""
+        directory, _ = self.timed_fixture(root)
+        case = root / "cases" / directory.name
+        second = root / "cases" / "second-case"
+        shutil.copytree(case, second)
+        receipt = json.loads((second / "receipt.json").read_text())
+        receipt["job"]["case_id"] = "second-case"
+        (second / "receipt.json").write_text(json.dumps(receipt))
+        staged = root / "staged"
+        staged.mkdir()
+        jobs = []
+        for item in (case, second):
+            archive = staged / (item.name + ".tar.gz")
+            records = controller.archive_results(item, archive)
+            (staged / (item.name + ".json")).write_text(json.dumps({
+                "schema_version": 1, "case_id": item.name, "status": "completed",
+                "archive": {"key": "p/results/case-checkpoints/" + item.name + ".tar.gz",
+                            "bytes": archive.stat().st_size,
+                            "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()},
+                "files": records, "observed_utc": "2026-12-12T05:11:55.191850+00:00"}))
+            jobs.append(json.loads((item / "receipt.json").read_text())["job"])
+        return staged, json.dumps({"jobs": jobs}), [case.name, second.name]
+
+    def staged_fetch(self, staged):
+        def fetch(case, directory):
+            return staged / (case + ".json"), staged / (case + ".tar.gz")
+        return fetch
+
+    def test_salvage_rebuilds_a_window_from_its_checkpoints(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged, matrix, cases = self.checkpoint_fixture(root)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            output = root / "attempt"
+            document = salvage_window.salvage(
+                cases, output=output, fetch=self.staged_fetch(staged), matrix=matrix,
+                payload_limit=0, scratch=scratch)
+            self.assertEqual(list(scratch.iterdir()), [])
+            self.assertTrue(document["complete"])
+            self.assertEqual((document["planned_cases"], document["salvaged_cases"],
+                              document["completed_cases"]), (2, 2, 2))
+            for case in cases:
+                self.assertFalse((output / "cases" / case / "result" / "samples.csv").exists())
+                receipt = json.loads((output / "cases" / case / "receipt.json").read_text())
+                self.assertEqual(receipt["case_summary"]["path"], cloud.CASE_SUMMARY_FILE)
+                self.assertTrue((output / "cases" / case / cloud.CASE_SUMMARY_FILE).is_file())
+            payload = {item["path"]: item for item in document["cases"][0]["payload"]}
+            self.assertIn("result/samples.csv", payload)
+            self.assertEqual(payload["result/samples.csv"]["archive"],
+                             "p/results/case-checkpoints/" + cases[0] + ".tar.gz")
+            self.assertTrue((output / "comparison.csv").is_file())
+            # The salvaged tree is what the report and the merge consume: the
+            # bound rows answer without the raw payloads.
+            reported = cloud.report(output)
+            self.assertTrue(reported["complete"])
+            self.assertEqual(reported["completed_cases"], 2)
+            merged = root / "merged"
+            cloud.merge_attempts([output], merged, cases)
+            self.assertEqual(len(list(csv.DictReader((merged / "comparison.csv").open()))), 2)
+
+    def test_salvage_refuses_an_archive_that_differs_from_its_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged, matrix, cases = self.checkpoint_fixture(root)
+            with (staged / (cases[0] + ".tar.gz")).open("ab") as stream:
+                stream.write(b"x")
+            with self.assertRaisesRegex(salvage_window.SalvageError, "archive differs"):
+                salvage_window.salvage(cases, output=root / "attempt", matrix=matrix,
+                                       fetch=self.staged_fetch(staged))
+
+    def test_salvage_refuses_a_member_that_differs_from_its_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged, matrix, cases = self.checkpoint_fixture(root)
+            manifest_path = staged / (cases[0] + ".json")
+            manifest = json.loads(manifest_path.read_text())
+            manifest["files"]["result/samples.csv"]["sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(salvage_window.SalvageError, "member differs"):
+                salvage_window.salvage(cases, output=root / "attempt", matrix=matrix,
+                                       fetch=self.staged_fetch(staged))
+
+    def test_salvage_bucket_urls_join_the_window_prefix_once(self):
+        self.assertEqual(salvage_window.gs("bucket", "prefix", "results/x.json"),
+                         "gs://bucket/prefix/results/x.json")
+        self.assertEqual(salvage_window.gs("bucket", "prefix/", "results/x.json"),
+                         "gs://bucket/prefix/results/x.json")
+
+    def test_salvage_refuses_a_window_with_a_missing_cell(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged, _, cases = self.checkpoint_fixture(root)
+            expected = root / "expected.json"
+            expected.write_text(json.dumps([*cases, "not-checkpointed"]))
+            with self.assertRaisesRegex(salvage_window.SalvageError, "lacks expected cases"):
+                salvage_window.main(["--output", str(root / "attempt"), "--staged", str(staged),
+                                     "--expected", str(expected)])
 
     def test_block_sizes_binding_and_gauges(self):
         with tempfile.TemporaryDirectory() as temporary:
