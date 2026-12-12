@@ -5843,6 +5843,48 @@ def write_csv_report(root, results):
                 writer.writerow(flat)
 
 
+CASE_SUMMARY_FILE = "case-summary.json"
+
+
+def case_summary(directory):
+    """The report row of one case, computed once and reused by every report.
+
+    The controller writes `case-summary.json` when the case ends and binds it in
+    the case receipt. A report over a completed window then reads one small row
+    per case instead of re-parsing a multi-gigabyte samples.csv.
+    """
+    directory = Path(directory)
+    binding = json.loads((directory / "receipt.json").read_text()).get("case_summary")
+    if binding is None:
+        return summarize_case(directory)
+    if not isinstance(binding, dict) or binding.get("path") != CASE_SUMMARY_FILE:
+        raise ValueError("case summary binding differs from the owned artifact")
+    data = (directory / CASE_SUMMARY_FILE).read_bytes()
+    if hashlib.sha256(data).hexdigest() != binding.get("sha256"):
+        raise ValueError("case summary differs from its integrity binding")
+    return json.loads(data)
+
+
+def persist_case_summary(directory, *, local_mode=False):
+    """Compute one case's report row once and bind it to the case receipt.
+
+    A bound row is returned unchanged, so a retry never re-reads the samples.
+    """
+    directory = Path(directory)
+    receipt_path = directory / "receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    if isinstance(receipt.get("case_summary"), dict):
+        return case_summary(directory)
+    row = summarize_case(directory, local_mode=local_mode)
+    artifact = directory / CASE_SUMMARY_FILE
+    local.dump(artifact, row)
+    receipt["case_summary"] = {"path": CASE_SUMMARY_FILE,
+                               "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
+    local.dump(receipt_path, receipt)
+    # Every caller sees the reloaded row, never the in-memory one.
+    return case_summary(directory)
+
+
 def merge_attempts(attempts, output, expected_case_ids):
     """Union one window's per-case results across attempts into one tree.
 
@@ -5892,7 +5934,7 @@ def merge_attempts(attempts, output, expected_case_ids):
         shutil.copytree(chosen[case_id], output / "cases" / case_id)
     if placements:
         (output / "placement.json").write_text(json.dumps(placements, indent=2, sort_keys=True) + "\n")
-    results = [summarize_case(output / "cases" / case_id) for case_id in sorted(chosen)]
+    results = [case_summary(output / "cases" / case_id) for case_id in sorted(chosen)]
     write_csv_report(output, results)
     return {"cases": sorted(chosen), "merged": len(chosen) - len(expected & set(chosen)),
             "output": str(output)}
@@ -6087,7 +6129,7 @@ def report(root):
         directory = root / "cases" / job["case_id"]
         if (directory / "receipt.json").exists():
             try:
-                row = summarize_case(directory)
+                row = case_summary(directory)
                 if "case_kind" in job and row["job"] != job:
                     raise ValueError("focused receipt job differs from planned job")
                 if q0_seals is not None and row.get("case_binary") != q0_seals[job["binary_role"]]:

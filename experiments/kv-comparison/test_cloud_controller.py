@@ -3,6 +3,7 @@
 import copy
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import os
@@ -3136,6 +3137,100 @@ class AbortedExportBoundTests(unittest.TestCase):
                          ["completed", "failed", "not_run"])
         self.assertIn("admission", report["cases"][1]["error"])
 
+    def test_archive_lists_a_checkpointed_payload_instead_of_copying_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "results"
+            case = root / "cases" / "c1"
+            (case / "result").mkdir(parents=True)
+            (root / "matrix.json").write_text("{}")
+            payload = case / "result" / "samples.csv"
+            payload.write_bytes(b"phase,operation\n" + b"x" * 4096)
+            key = "p/results/case-checkpoints/c1.tar.gz"
+            covered = {"cases/c1/result/samples.csv": {
+                "bytes": payload.stat().st_size,
+                "sha256": hashlib.sha256(payload.read_bytes()).hexdigest(), "archive": key}}
+            archive = root.parent / (root.name + ".tar.gz")
+            try:
+                records = controller.archive_results(root, archive, covered=covered)
+                with tarfile.open(archive) as bundle:
+                    names = bundle.getnames()
+            finally:
+                archive.unlink(missing_ok=True)
+        self.assertNotIn("cases/c1/result/samples.csv", names)
+        self.assertEqual(records["cases/c1/result/samples.csv"], {**covered[
+            "cases/c1/result/samples.csv"]})
+        self.assertIn("matrix.json", records)
+
+    def test_archive_keeps_a_checkpointed_payload_that_changed(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "results"
+            case = root / "cases" / "c1"
+            case.mkdir(parents=True)
+            (case / "samples.csv").write_bytes(b"x" * 32)
+            archive = root.parent / (root.name + ".tar.gz")
+            covered = {"cases/c1/samples.csv": {"bytes": 31, "sha256": "0" * 64,
+                                                "archive": "p/results/case-checkpoints/c1.tar.gz"}}
+            try:
+                records = controller.archive_results(root, archive, covered=covered)
+                with tarfile.open(archive) as bundle:
+                    names = bundle.getnames()
+            finally:
+                archive.unlink(missing_ok=True)
+        self.assertIn("cases/c1/samples.csv", names)
+        self.assertEqual(records["cases/c1/samples.csv"],
+                         {"bytes": 32, "sha256": hashlib.sha256(b"x" * 32).hexdigest()})
+
+    def test_export_publishes_checkpoint_coverage_in_its_receipt(self):
+        instance = controller.Controller.__new__(controller.Controller)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "controller"
+            (root / "cases" / "c1").mkdir(parents=True)
+            (root / "matrix.json").write_text("{}")
+            (root / "comparison.json").write_text("{}")
+            instance.root = root
+            instance.root_owned = True
+            instance.config = {"spec": {}, "prefix": "p", "source_sha256": "a" * 64,
+                               "binary_blake2b512": "b" * 128}
+            instance.clients = {}
+            instance.monitoring_attempted = False
+            instance.monitoring_complete = False
+            instance.monitoring_events = []
+            instance.remaining = Mock(return_value=100)
+            instance.resource_io_complete = False
+            instance.local_mode = None
+            instance.case_checkpoints = {"c1": {
+                "archive": {"key": "p/results/case-checkpoints/c1.tar.gz", "sha256": "b" * 64},
+                "files": {"result/samples.csv": {"bytes": 10, "sha256": "c" * 64},
+                          "receipt.json": {"bytes": 1, "sha256": "e" * 64}}}}
+            seen = {}
+
+            def archive(root, archive, **kwargs):
+                seen.update(kwargs)
+                Path(archive).write_bytes(b"archive")
+                return {"cases/c1/result/samples.csv": {
+                    "bytes": 10, "sha256": "c" * 64,
+                    "archive": "p/results/case-checkpoints/c1.tar.gz"}}
+
+            with patch.object(controller, "CHECKPOINT_PAYLOAD_BYTES", 2), \
+                 patch.object(controller.cloud_campaign, "report",
+                              return_value={"complete": True}), \
+                 patch.object(controller, "archive_results", side_effect=archive), \
+                 patch.object(controller, "upload_object"), \
+                 patch.object(controller, "digest", return_value="d" * 64), \
+                 patch.object(instance, "monitoring_receipt", return_value={"complete": True}), \
+                 patch.object(controller, "persist_json", return_value={"generation": "1"}), \
+                 patch.object(instance, "persist") as persisted:
+                instance.export(None)
+            receipt = persisted.call_args.args[1]
+        # Only the payload is delegated to the checkpoint; the small receipt
+        # stays in the controller archive.
+        self.assertEqual(seen["covered"], {"cases/c1/result/samples.csv": {
+            "bytes": 10, "sha256": "c" * 64,
+            "archive": "p/results/case-checkpoints/c1.tar.gz"}})
+        self.assertEqual(receipt["export_checkpointed"], {"files": 1, "bytes": 10})
+        self.assertEqual(receipt["status"], "completed")
+
     def test_failure_archive_bound_omits_payloads_but_keeps_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -3171,6 +3266,7 @@ class AbortedExportBoundTests(unittest.TestCase):
             instance.remaining = Mock(return_value=100)
             instance.resource_io_complete = False
             instance.local_mode = None
+            instance.case_checkpoints = {}
             sentinel = {"complete": False, "aborted": True}
             with patch.object(controller.cloud_campaign, "report",
                                    side_effect=AssertionError("full report on failure")), \

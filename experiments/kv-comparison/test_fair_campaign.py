@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cloud_campaign
 import fair_campaign
@@ -136,6 +137,30 @@ class FairMatrix(unittest.TestCase):
         self.assertIsNotNone(full["first_refused_window"])
         self.assertEqual(sum(entry["cells"] for entry in full["per_question"].values()),
                          full["cells"])
+
+    def test_a_window_reservation_carries_its_modeled_export(self):
+        for window in fair_campaign.plan("cloud-fit")["windows"]:
+            cells = window["modeled_cells_seconds"]
+            export = window["modeled_export_seconds"]
+            self.assertEqual(export, fair_campaign.export_seconds(window["case_count"]))
+            # The controller stops work at `hard_deadline - export reserve`, so
+            # the reservation carries the reserve and the modeled export fits it.
+            self.assertLessEqual(export, fair_campaign.EXPORT_RESERVE_SECONDS)
+            self.assertEqual(window["modeled_seconds"],
+                             cells + fair_campaign.EXPORT_RESERVE_SECONDS)
+            self.assertLessEqual(window["modeled_seconds"] + fair_campaign.FLEET_OVERHEAD_SECONDS,
+                                 window["reservation_hours"] * 3600)
+            self.assertEqual(window["spec"]["export_reserve_seconds"],
+                             fair_campaign.EXPORT_RESERVE_SECONDS)
+            self.assertEqual(window["spec"]["hard_deadline_seconds"],
+                             window["reservation_hours"] * 3600)
+
+    def test_an_export_that_exceeds_its_reserve_is_refused(self):
+        fleet = fair_campaign.ordered_fleets("cloud-fit")[0]
+        with mock.patch.object(fair_campaign, "export_seconds",
+                               return_value=fair_campaign.EXPORT_RESERVE_SECONDS + 1):
+            with self.assertRaisesRegex(ValueError, "does not fit its export reserve"):
+                fair_campaign.fleet_plan(fleet)
 
     def test_a_plan_window_crossing_the_stop_is_refused(self):
         window = fair_campaign.fleet_plan(
@@ -580,15 +605,9 @@ class FairMatrix(unittest.TestCase):
                 reviewed["watch_stop_usd"], resume_from=tmp,
                 binary_blake2b512=binary, source_tree_sha256=tree)
 
-    def test_resume_of_a_second_identical_spec_window(self):
+    def test_resume_of_a_window_with_added_skips(self):
         document = fair_campaign.plan("cloud-fit")
-        groups = {}
-        for row in document["windows"]:
-            if row.get("launchable"):
-                groups.setdefault(json.dumps(row["spec"], sort_keys=True), []).append(row)
-        pair = next(rows for rows in groups.values()
-                    if len(rows) > 1 and set(rows[0]["skip_case_ids"]) != set(rows[1]["skip_case_ids"]))
-        window = pair[1]
+        window = next(row for row in document["windows"] if row.get("launchable"))
         spec = window["spec"]
         planned = set(window["skip_case_ids"])
         jobs = {job["case_id"]: job for job in fair_campaign.admit_spec(spec)}

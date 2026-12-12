@@ -110,6 +110,11 @@ WINDOW_TARGET_SECONDS = 4 * 3600
 WINDOW_MIN_HOURS = 2
 WINDOW_MAX_HOURS = 6
 EXPORT_RESERVE_SECONDS = 900
+# Modeled export time of one window. Each case row is bound at case end, the
+# archive keeps only what the per-cell checkpoints do not already hold, so an
+# export is proportional to the case count and the remaining upload is small.
+EXPORT_BASE_SECONDS = 300
+EXPORT_CELL_SECONDS = 2
 REPLAY_DIRECTORY = "sui-mainnet/fixture/manifest.json"
 
 # Documented native-twin conversion (existing mechanism). `TWIN_DROPPED` fields
@@ -1423,6 +1428,11 @@ def cell_seconds(job):
     return preload + active + overhead
 
 
+def export_seconds(case_count):
+    """Modeled export time of one window of `case_count` cells."""
+    return EXPORT_BASE_SECONDS + EXPORT_CELL_SECONDS * int(case_count)
+
+
 def _pack(cells, limit):
     """Greedy windows of at most `limit` seconds of modeled cell time."""
     windows, current, total = [], [], 0.0
@@ -1453,9 +1463,16 @@ def fleet_plan(fleet):
             prepared.setdefault(cell["sealed_dataset"]["source_id"], cell)
     windows = []
     for index, cells in enumerate(_pack(fleet["cells"], limit_seconds)):
-        modeled = sum(cell_slot_seconds(cell) for cell in cells)
+        cells_seconds = sum(cell_slot_seconds(cell) for cell in cells)
         if index == 0:
-            modeled += sum(sealed_prepare_seconds(cell) for cell in prepared.values())
+            cells_seconds += sum(sealed_prepare_seconds(cell) for cell in prepared.values())
+        # The controller stops work at `hard_deadline - export reserve` and
+        # exports after it, so the reservation must carry the reserve itself.
+        # The modeled export is the guard that the reserve bounds it.
+        export = export_seconds(len(cells))
+        if export > EXPORT_RESERVE_SECONDS:
+            raise ValueError("a fair window export does not fit its export reserve")
+        modeled = cells_seconds + EXPORT_RESERVE_SECONDS
         hours = _reservation_hours(modeled)
         spec = {**cloud_spec(fleet["selection"]),
                 "reservation_hours": hours,
@@ -1472,6 +1489,8 @@ def fleet_plan(fleet):
             "skip_case_ids": [cell["case_id"] for cell in fleet["cells"]
                               if cell["case_id"] not in {c["case_id"] for c in cells}],
             "modeled_seconds": modeled,
+            "modeled_cells_seconds": cells_seconds,
+            "modeled_export_seconds": export,
             "modeled_hours": modeled / 3600,
             "host_hours": fleet["hosts"] * hours,
             "spec": spec,
