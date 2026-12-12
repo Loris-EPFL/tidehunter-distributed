@@ -1,0 +1,140 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=0.78in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,microtype,graphicx,booktabs,amsmath,xcolor,float,array}
+\usepackage[font=small,labelfont=bf,skip=3pt,justification=raggedright,singlelinecheck=false]{caption}
+\usepackage[shortlabels,inline]{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+\usepackage{etoolbox}
+\robustify{\path}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\setlength{\emergencystretch}{3em}
+\setlist{nosep,leftmargin=1.5em,itemsep=2pt}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\raggedright
+\newcommand{\us}{$\mu$s}
+\newcommand{\inference}{\textbf{[INFERENCE]}}
+\input{numbers.tex}
+\newcommand{\N}[1]{\ifcsname n@\detokenize{#1}\endcsname\csname n@\detokenize{#1}\endcsname\else\errmessage{Missing number #1}\fi}
+\newcommand{\fairev}[1]{\texttt{evidence/RESULTS.md}:#1}
+\input{macros.tex}
+\newsavebox{\tablebox}
+\newcommand{\fitinput}[1]{\sbox{\tablebox}{\input{#1}}\ifdim\wd\tablebox>\linewidth\resizebox{\linewidth}{!}{\usebox{\tablebox}}\else\usebox{\tablebox}\fi}
+\begin{document}
+\begin{center}
+{\LARGE\bfseries Distributed Tidehunter}\\[3pt]
+{\large Supervisor brief: the fair comparison with native Tidehunter}\\[2pt]
+13 December 2026
+\end{center}
+
+\section{Scope and findings}\label{sec:scope}
+This brief reports the fair campaign that closed on 13 December 2026. It compares
+distributed Tidehunter with native Tidehunter on the same host type, the same
+value sizes, the same acknowledgement contract and the same per-cgroup memory
+cap. The campaign ran \N{w.cells} cells ({\N{w.dist_cells}} distributed,
+{\N{w.nat_cells}} native) for USD \N{w.spend}. All numbers come from
+\path{evidence/RESULTS.md}, which in turn cites the case receipts. The
+distributed arm is one coordinator and one, two or five owner hosts; the native
+arm is one process on one host of the same type. Both acknowledge at the page
+cache with replication factor one (RF1). Section~\ref{sec:method} gives the
+method, Section~\ref{sec:results} the results, Section~\ref{sec:gap} the gap
+explanation, Section~\ref{sec:fixes} the engine and harness defects fixed to
+make the campaign valid, and Section~\ref{sec:next} the closable items.
+
+\begin{center}\small
+\begin{tabular}{llrrrr}\toprule
+Window & Arm & Owners & Cells & Spend (USD) & Comment\\\midrule
+1 & distributed & 1 & 43/43 & 32.26 & export salvaged after the last cell\\
+2 & distributed & 2 & 27/27 & 28.33 & normal export\\
+3 & distributed & 5 & 29/29 & 69.79 & guest export and recovery unit\\
+4 & native & 0 & 64/64 & 9.05 & 28 reviewed skips to window 5\\
+5 & native & 0 & 28/28 & 9.10 & Q2/Q5 cells plus the out15 Q6 replay\\
+\midrule
+total & \N{w.cells} cells & & \N{w.dist_cells} + \N{w.nat_cells} & \N{w.spend} & one repetition per cell\\\bottomrule
+\end{tabular}
+\end{center}
+
+\begingroup\small
+\begin{enumerate}[itemsep=1pt]
+\item \textbf{At one caller, native is 3.3--5.9 times faster on reads and
+3.25--4.42 times faster on puts.} Native read API p50 is
+\N{q1.nat_read_p50_min}--\N{q1.nat_read_p50_max}~\us\ against
+\N{q1.dist_read_p50_min}--\N{q1.dist_read_p50_max}~\us. Native read p99 is at
+most \N{q1.nat_read_p99_max}~\us; distributed p99 is
+\N{q1.dist_read_p99_min}--\N{q1.dist_read_p99_max}~\us. Distributed puts cost
+\N{q1.dist_put_p50_min}--\N{q1.dist_put_p50_max}~\us\ at p50 against at most
+\N{q1.nat_put_p50_max}~\us.
+\item \textbf{Batched reads narrow the gap as owners grow.} Native
+\texttt{get\_many}-32 is \N{q1.getmany_ratio_min}--\N{q1.getmany_ratio_max}
+times the distributed rate across the three owner counts. The ratio is highest
+at one owner (a call then fans out to one owner) and falls at five owners, while
+the distributed call rate itself rises.
+\item \textbf{Capacity: native reaches the top ladder rung; distributed does
+not.} At 100{,}000 offered reads/s native completes
+\N{q2.nat_rate_100k}/s with no rejections. Distributed completes
+\N{q2.dist_rate_100k_min}--\N{q2.dist_rate_100k_max}/s and rejects
+\N{q2.dist_rej_min}--\N{q2.dist_rej_max} of 6{,}000{,}000 arrivals. Native API
+p99 is \N{q2.nat_p99_max}~\us\ at worst; distributed p99 is
+\N{q2.dist_p99_min}--\N{q2.dist_p99_max}~\us. The ladder uses one client shard,
+so its top rung is client-limited: both arms reject on the put ladder (native
+\N{q2.nat_put_rej_100k} of 6{,}000{,}000, distributed
+\N{q2.w1_put_rej_100k}). The near-equal realized rates there are not engine
+parity.
+\item \textbf{Owner count does not close the read gap.} Two owners raise the
+uniform-read rate \N{own.read_w2_min}--\N{own.read_w2_max} times over one owner,
+but five owners are 0.95--0.96 times two owners. Puts are flat
+(\N{own.put_w2_min}--\N{own.put_w2_max} at two owners,
+\N{own.put_w3_min}--\N{own.put_w3_max} at five). Only \texttt{get\_many}
+continues to gain (1.28--1.35 times from two to five owners).
+\item \textbf{Sui mainnet replay: native is 4.0--5.1 times faster.} Native
+replays 12{,}288 commits and 2{,}076{,}672 gets in 14.4--19.6~s; distributed
+needs 72.0--79.6~s for the same counts. Commits/s are \N{q6.nat_commit_max} at
+best native against \N{q6.dist_commit_min}--\N{q6.dist_commit_max}
+distributed. Get API p50 is \N{q6.nat_get_p50_max}~\us\ against
+\N{q6.dist_get_p50_min}--\N{q6.dist_get_p50_max}~\us.
+\item \textbf{Packing removes the 4 KiB block padding, and only that, at one
+caller.} The frame encoding is identical in both arms (3.75 times the payload
+at 64~B). Lease bytes per accepted byte fall from \N{pack.lease_off_64} to
+\N{pack.lease_on_64} at 64~B and from \N{pack.lease_off_1k} to
+\N{pack.lease_on_1k} at 1~KiB; SSD writes fall from \N{pack.ssd_off_64} to
+\N{pack.ssd_on_64} and from \N{pack.ssd_off_1k} to \N{pack.ssd_on_1k} bytes per
+payload byte; the owner peak falls from \N{pack.peak_off_64} to
+\N{pack.peak_on_64}~GiB at 64~B. At one caller the packed page is rewritten per
+appended value, so namespace writes reach \N{pack.ns_on_64} bytes per payload
+byte and the 1~KiB cell loses 7.1\% throughput (\N{pack.ops_on_1k} against
+\N{pack.ops_off_1k} ops/s). With callers, \N{pack.ovl_10k}\% of frames overlap
+page writes, the \N{pack.rej_off_10k} rejections at 10{,}000 offered puts/s
+disappear, and 100{,}000 offered puts/s completes \N{pack.ops_on_100k} against
+\N{pack.ops_off_100k} with \N{pack.rej_on_100k} against \N{pack.rej_off_100k}
+rejections.
+\item \textbf{The earlier campaign B rows are not the fair comparison.}
+Campaign B ran 150~GB uncapped across six hosts with a closed-loop paper client.
+Its 1~KiB rows show native leading writes by \N{cb.write_ratio} times but skewed
+reads at \N{cb.get2_ratio} (equal), and the 50/50 least-than iterator at
+\N{cb.lt0_ratio} (distributed 1.8 times faster). Section~\ref{sec:campaignb}
+explains why aggregate memory, not the engine alone, produced those rows.
+\item \textbf{The fair campaign has one qualification caveat.} At one owner the
+64~B--1~KiB preload leases exactly the 16~GiB cgroup (\N{pre.lease}~GiB,
+\N{pre.frame}~B per frame against \N{pre.payload_min}--\N{pre.payload_max}~GiB
+of payload), so the owner peaks at the cap and reads reach the device. At two
+and five owners the same preload peaks at \N{own.peak_w2}~GiB and
+\N{own.peak_w3_low}--\N{own.peak_w3_high}~GiB with zero device reads per read.
+That is a layout effect (4~KiB frame padding), not a separate engine version.
+\end{enumerate}
+\endgroup
+
+\clearpage
+\input{section-method.tex}
+\input{section-campaignb.tex}
+\clearpage
+\input{section-results.tex}
+\input{section-gap.tex}
+\input{section-packdiff.tex}
+\clearpage
+\input{section-fixes.tex}
+\input{section-next.tex}
+\input{section-provenance.tex}
+\end{document}

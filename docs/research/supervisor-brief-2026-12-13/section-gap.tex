@@ -1,0 +1,141 @@
+\section{Where the gap comes from}\label{sec:gap}
+The rate ratio in Section~\ref{sec:results} is 3.3--5.9 for reads. The service
+cost ratio is larger: at one caller native read API is \N{gap.nat_read}~\us\ and
+distributed read API is \N{gap.read_api_5o}~\us\ at five owners, a factor of
+\N{gap.ratio_read_5o}. At one owner, where the cap forces device reads, the
+factor is \N{gap.ratio_read_1o}. The rate ratio is smaller because the
+closed-loop client costs native 7.4~\us\ per call (wall 9.15~\us\ against API
+1.73~\us) and distributed 2.95~\us\ (wall 34.3 against 31.35). One caller is a
+service-cost point; the rate ratio describes a client-limited loop. Read the two
+together.
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/gap.pdf}
+\caption{(a) Mean API cost of one distributed operation, split into the measured
+NVMe-oF completion wait, the engine residual (API minus completion) and the
+client (wall minus API). Black dashes are the native service time for the same
+shape. (b) One uniform 64~B read against its floors: native page-cache read, the
+verbs send/ack and read round trips, the kernel NVMe-oF 4~KiB completion, and the
+full distributed API. Values: \path{data/gap-decomposition.csv},
+\path{data/floors.csv}.}
+\label{fig:gap}
+\end{figure}
+
+\begin{table}[tbp]\centering\small\fitinput{tab-gap.tex}
+\caption{Per-operation decomposition at one caller (\us). ``NVMe-oF'' is the
+measured completion wait from the case counters; ``Engine'' is API minus that
+wait; ``Client'' is wall minus API. Native is the native service time. Ratio is
+API divided by native. Values: \path{data/gap-decomposition.csv}.}
+\label{tab:gap}
+\end{table}
+
+\subsection{The dominant term is one remote 4~KiB block}
+Every distributed read fetches 4{,}096~B for a 64~B--1~KiB value, and
+12{,}288~B for an 8~KiB value (\texttt{LIVE\_BLOCK\_SIZE}, campaign branch
+\path{tidehunter/src/distributed/group.rs}:33). The measured completion wait for
+that block is \N{gap.read_cq_5o}~\us\ at five owners and \N{gap.read_cq_1o}~\us\
+at one owner, where the 16~GiB cap makes part of the reads reach the SSD. At the
+Q2 100{,}000 offered/s point it is 28.06~\us. The completion wait is 85--90\% of
+the read API at five owners and at the cap-hit one-owner cells.
+
+Only the verbs round trip is a measured floor. A perftest RDMA read of
+1{,}024~B at one queue pair and depth one takes \N{gap.verbs_read}~\us\ typical
+(p99 \N{gap.verbs_read_p99}); a send takes \N{gap.verbs_send}~\us\ (p99
+\N{gap.verbs_send_p99}) \path{evidence/perftest-1024.txt}. The completion wait
+is 3.6 times that floor, but the approximately 19~\us\ between them is not
+attributed: no counter in the campaign separates the kernel target path from
+the initiator path. \inference\ That interval is where the kernel NVMe-oF
+target and initiator work sits. The engine residual is \N{gap.read_engine_5o}~\us
+and the client \N{gap.read_client_5o}~\us.
+
+\subsection{Put: one acknowledgement round trip plus coordinator work}
+A 64~B put costs \N{gap.put_api}~\us\ API mean. The completion wait is
+\N{gap.put_cq}~\us; the engine residual is \N{gap.put_engine}~\us. Of the
+completion wait, \N{gap.verbs_send}~\us\ is the measured verbs send round trip;
+the remaining approximately 20~\us\ is unattributed kernel target or initiator
+work, as for reads. Per operation the coordinator spends \N{gap.coord_put}~\us\
+of CPU and the owner \N{gap.owner_put}~\us. The desktop decomposition of the
+same call, at 64~B and one caller, splits it as CQE wait 48\%, encode and submit
+15\%, reply and ack 13\%, admission to worker 12\%, validation 9\%
+(\path{scratch/W4/profile-put/RESULTS.md} Section~2.1; desktop hardware, not
+GCP). On the GCP cells the put is 11.2 times native at one caller. The engine
+part is the coordinator's ordering, publication and admission work; it is not
+part of the 4~KiB block cost.
+
+\subsection{Batched reads and replay}
+\texttt{get\_many}-32 has the largest engine share: \N{gap.gm_api_1o}~\us\ at one
+owner, of which \N{gap.gm_cq_1o}~\us\ is 32 remote block reads; the residual is
+fan-out and per-key bookkeeping. At five owners the call is
+\N{gap.gm_api_5o}~\us\ with \N{gap.gm_cq_5o}~\us\ of completion wait, because the
+fan-out is one request per owner. A Sui replay get is \N{gap.q6_api}~\us\ with
+\N{gap.q6_cq}~\us\ completion wait; the replay commit is the expensive call at
+about 403~\us\ p50.
+
+The Q5 frame write is not one fixed round trip. It is 52~\us\ for a 36.9~KB
+frame at c1, 694~\us\ for a 173~KiB frame at c16, and 687~\us\ for a 1.23~MB
+frame at c16. The 52 to 694~\us\ jump is open; no flush runs at the page-cache
+tier, so the flush threshold is not the cause. A desktop frame-size sweep is the
+test.
+
+\subsection{Why campaign B showed equal or better}\label{sec:regimes}
+Campaign B and the fair campaign differ in six axes, and each axis favors
+distributed in campaign B:
+
+\begin{center}\small
+\begin{tabular}{L{.18\linewidth}L{.33\linewidth}L{.38\linewidth}}\toprule
+Axis & Campaign B & Campaign D (option D)\\\midrule
+Dataset & 8~GiB to 150~GB per value size & 4~GiB payload, a 16~GiB 4~KiB-padded lease\\
+Data against host RAM & 150~GB against 117~GiB in the paper replica; 8~GiB in W4-K & 4~GiB against 119~GiB: all in page cache\\
+Callers & 8, 12, 16, 36 & 1 (Q1), 8 (Q2), 1--16 (Q5)\\
+Publication & P arm & D arm in every cell\\
+Read source & owner SSD plus page cache & owner page cache only at 2--5 owners (0.000 device reads)\\
+Coordinator cache & 1~GiB & 0~B\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The favorable rows follow. A 64~KiB put at c8 is twice as fast distributed
+(38{,}143 against 19{,}135/s) because five owner SSDs and five write streams
+carry 2.5~GB/s, which one host's write path did not. The skewed 1~KiB get ties
+(\N{cb.get2_ratio}) because the coordinator's 1~GiB cache serves the hot set;
+with that cache off the same cell is 292{,}246/s, so the tie is a cache result,
+not a network result. The 50/50 least-than scan leads distributed by 1.8 times
+because the scan is sharded over five owners and native p99 is 2~ms. Owner
+scaling at 16 callers reaches 2.2 times on reads and 1.8 times on puts because
+callers keep several operations in flight. None of these mechanisms helps one
+scalar call: it pays one round trip.
+
+The fair campaign also removed the cache and the caller concurrency from Q1, so
+it measures the one-call cost. That is why its ratio is 3.3--5.9 at one caller
+and not the campaign B ratio.
+
+\subsection{The ladders are client-limited}\label{sec:generator}
+The Q2 ladders use one client shard (\texttt{client\_shards=1}), and its
+dispatch gap is 1.22--1.37~ms. Distributed runs 3.6--3.7 operations in flight
+against an eight-caller ceiling of 211k reads/s and 182k puts/s; native runs
+0.27--0.4 in flight against about 2M/s (\path{evidence/GAPS.md} \S3.1). Both
+arms reject at 100{,}000 offered/s: native rejects 316{,}238 of 6{,}000{,}000
+puts (5.3\%) at a 4~\us\ service time, distributed 939{,}056 puts and
+174{,}524--236{,}584 reads. The rung is therefore client-limited, and the
+engine ceiling is unmeasured. The 1.04 times read and 1.12 times put ratios at
+that rung are not engine parity. A 100k cell with 4--8 client shards is the
+confirming experiment.
+
+\subsection{What the numbers bound}
+Reads can approach the verbs round trip but not native. If the data path reached
+one verbs read round trip and the engine residual remained,
+\inference\ the read API would be about 12--13~\us, roughly 4.2 times native
+instead of \N{gap.ratio_read_5o} times. Puts could approach one send round trip
+plus the owner append, roughly 2.8--3 times native instead of
+\N{gap.ratio_put} times. Neither bound is a measured result and neither is in
+the campaign; both assume the unattributed kernel path disappears.
+
+Two measured modifiers belong here. Every fair cell ran
+\texttt{parallel\_publication=false} (the D arm); campaign B measured the P arm
+2.07 times faster at 36 callers with p99 470~\us\ against 1{,}236~\us\
+(\path{evidence/campaign-b-report.md}:80-86). That is a throughput effect, not a
+one-caller latency effect, but the distributed capacity in this brief is the
+D-arm capacity. A coordinator read cache is not a fix for the scalar read: it
+added 3--10\% on uniform 1~KiB reads over 8~GiB at a 12\% hit ratio, because the
+read path is round-trip bound, not drive bound
+(\path{evidence/campaign-b-report.md}:88-92).

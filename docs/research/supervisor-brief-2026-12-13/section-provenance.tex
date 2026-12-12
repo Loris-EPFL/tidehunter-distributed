@@ -1,0 +1,82 @@
+\section{Provenance and limits}\label{sec:provenance}
+\subsection{Sources and hashes}
+The report of record is copied byte for byte to \path{evidence/RESULTS.md}
+(SHA-256 \texttt{a6a5a622\ldots e240}, 1{,}529 lines). Campaign B is
+\path{evidence/campaign-b-report.md}; the pack analysis is
+\path{evidence/PACK.md} with its matrix \path{evidence/pack-pairs.csv}; the gap
+analysis is \path{evidence/GAPS.md} with
+\path{evidence/gap-decomposition.csv}; the launch cut is
+\path{evidence/LAUNCH-PLAN.md}. \path{inputs.json} stores the source and output
+hashes. Every extracted table keeps the 1-based line of its source row in a
+\texttt{source\_line} column; no value is typed by hand.
+
+\subsection{Regenerate and check}
+From this directory:
+\begin{verbatim}
+PY=/home/hybr1d/Desktop/PDM/TideHunter/.venv/bin/python
+$PY -B build_fair_inputs.py
+$PY -B make_tables.py
+$PY -B plot_fair.py
+latexmk -pdf -interaction=nonstopmode -halt-on-error main.tex
+$PY -B verify_brief.py
+\end{verbatim}
+The builder parses markdown tables by header signature and fails when a table
+or row is absent. The table generator resolves every number macro from
+\path{data/*.csv}; \path{numbers-spec.json} records each selector, aggregation
+and format. The figure script writes \path{evidence.json} with every plotted
+value and the minimum font size. The verifier re-parses the source tables,
+recomputes every macro and table value, checks the figure manifests, and checks
+the compiled PDF text and page count. It imports no generator.
+
+\subsection{Limits}
+\begin{itemize}
+\item \textbf{One repetition per cell.} The campaign reports every run; it does
+not pool. Native has three repetitions for Q1 and the 10~k Q2 point; their
+spread is at most 1.05 times in rate and 0.3~\us\ in p50. Distributed has one
+repetition. No row carries a confidence interval.
+\item \textbf{Memory-scaled data, not the paper's 1~TB.} Every host runs the same
+16~GiB service cgroup. The 64~B--1~KiB cells preload 4{,}194{,}304 keys; the
+8~KiB cells 524{,}288. At one owner the lease (\N{pre.lease}~GiB) equals the cap.
+That is a valid fixed-cap comparison and a deliberate deviation from the paper's
+256~GB host and 1~TB dataset.
+\item \textbf{Aggregate memory is not equal.} Per cgroup the caps are equal; in
+aggregate distributed has 32, 48 or 96~GiB at one, two or five owners against
+native's 16~GiB. The comparison is therefore ``same hosts and same per-role
+cap'', not ``same total RAM''. The distributed values fit in owner page caches;
+the native values share one cgroup with the index and client.
+\item \textbf{The 1-owner 64~B--1~KiB cells are cap-bound.} Their preload fills
+the 16~GiB cgroup because the block layout pads every value to 4~KiB. They make
+0.024--0.292 device reads per read and show a 112--114~\us\ p99 plateau. At two
+and five owners the same preload peaks at \N{own.peak_w2} and
+\N{own.peak_w3_low}--\N{own.peak_w3_high}~GiB and makes no device reads. The
+comparison across owner counts is therefore also a change in cache residency.
+\item \textbf{Q6 is exploratory.} The replay memory admission has no reviewed
+peak, every Q6 row is \texttt{exploratory}, and native runs a 5~s minimum gate
+against 60~s distributed. Throughput and service cost are comparable; elapsed
+time is not.
+\item \textbf{Response-time floor.} The open-loop generator's response p99 is
+1.89--2.02~ms on both arms. The 1~ms capacity target fails everywhere and is
+not an engine comparison. The ladder also uses one client shard, so the top rung
+is client-limited; both arms reject there.
+\item \textbf{Contracts.} RF1, page-cache acknowledgement, no fsync wait. No row
+claims crash durability, power-loss survival, failover or serializable
+isolation. The native and owner backends are not compared on NAND service: the
+device counters are different instruments, and neither proves per-call physical
+I/O.
+\item \textbf{Excluded evidence.} The pack ``values per frame'' row of the
+report is a sampling artefact and is not used
+(\path{evidence/PACK.md}:141-164). Campaign B rows are not combined with fair
+rows: aggregate memory, dataset and client differ. Desktop decompositions are
+labelled as desktop evidence, not GCP latency.
+\item \textbf{Sui.} The Q6 fixture is a hash-pinned mainnet capture replayed
+with a fixed operation count. Its peak is not a reviewed admission, and it is
+not a mainnet live-traffic measurement.
+\end{itemize}
+
+\subsection{What this brief changes}
+It supersedes the 10 November 2026 brief for the question of distributed
+against native performance. It does not supersede that brief's run-7, run-8,
+run-9 and run-10 stage measurements, which remain the detailed source for
+where a single distributed call spends its time on the older fleet. The
+10 November directory now carries \path{SUPERSEDED.md}, which names the
+replaced claims and the retained ones.

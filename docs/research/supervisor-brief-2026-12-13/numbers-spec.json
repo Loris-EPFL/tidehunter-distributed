@@ -1,0 +1,2151 @@
+{
+  "specs": [
+    {
+      "key": "q1.read_ratio_min",
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q1.read_ratio_max",
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q1.read8_ratio_min",
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q1.read8_ratio_max",
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q1.nat_read_p50_min",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.nat_read_p50_max",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.dist_read_p50_min",
+      "file": "q1-latency.csv",
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ],
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.dist_read_p50_max",
+      "file": "q1-latency.csv",
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ],
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.nat_read_p99_max",
+      "file": "q1-latency.csv",
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ]
+      },
+      "cols": [
+        "nat_o1_p99",
+        "nat_o2_p99",
+        "nat_o5_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.dist_read_p99_min",
+      "file": "q1-latency.csv",
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ],
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p99",
+        "dist_o2_p99",
+        "dist_o5_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.dist_read_p99_max",
+      "file": "q1-latency.csv",
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ],
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p99",
+        "dist_o2_p99",
+        "dist_o5_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.put_ratio_min",
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q1.put_ratio_max",
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q1.nat_put_p50_max",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.dist_put_p50_min",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.dist_put_p50_max",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.getmany_ratio_min",
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q1.getmany_ratio_max",
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q1.nat_getmany_p50_min",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.nat_getmany_p50_max",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.dist_getmany_p50_min",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q1.dist_getmany_p50_max",
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q2.nat_rate_100k",
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "cols": [
+        "native_ok"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "q2.dist_rate_100k_min",
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "cols": [
+        "dist_ok"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "q2.dist_rate_100k_max",
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "cols": [
+        "dist_ok"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "q2.nat_p99_max",
+      "file": "q2-read.csv",
+      "where": {},
+      "cols": [
+        "native_api_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q2.dist_p99_min",
+      "file": "q2-read.csv",
+      "where": {},
+      "cols": [
+        "dist_api_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q2.dist_p99_max",
+      "file": "q2-read.csv",
+      "where": {},
+      "cols": [
+        "dist_api_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q2.dist_rej_min",
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "cols": [
+        "dist_rej"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "q2.dist_rej_max",
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "cols": [
+        "dist_rej"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "q2.nat_put_10k",
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 10000
+      },
+      "cols": [
+        "native_ok"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "q2.w1_put_rej_10k",
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 10000
+      },
+      "cols": [
+        "w1_rej"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "q2.nat_put_p99_min",
+      "file": "q2-put.csv",
+      "where": {},
+      "cols": [
+        "native_api_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q2.nat_put_p99_max",
+      "file": "q2-put.csv",
+      "where": {},
+      "cols": [
+        "native_api_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q2.w1_put_p99_min",
+      "file": "q2-put.csv",
+      "where": {},
+      "cols": [
+        "w1_api_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q2.w1_put_p99_max",
+      "file": "q2-put.csv",
+      "where": {},
+      "cols": [
+        "w1_api_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q2.nat_put_rej_100k",
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 100000
+      },
+      "cols": [
+        "native_rej"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "q2.w1_put_rej_100k",
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 100000
+      },
+      "cols": [
+        "w1_rej"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "q2.nat_put_rej_50k",
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 50000
+      },
+      "cols": [
+        "native_rej"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "q2.w1_put_rej_50k",
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 50000
+      },
+      "cols": [
+        "w1_rej"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "q5.ratio_min",
+      "file": "q5.csv",
+      "where": {},
+      "cols": [
+        "ratio"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q5.ratio_max",
+      "file": "q5.csv",
+      "where": {},
+      "cols": [
+        "ratio"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q5.nat_b32_c16",
+      "file": "q5.csv",
+      "where": {
+        "batch": 32,
+        "c": 16
+      },
+      "cols": [
+        "native_batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "q5.w1_b32_c16",
+      "file": "q5.csv",
+      "where": {
+        "batch": 32,
+        "c": 16
+      },
+      "cols": [
+        "w1_batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "q6.ratio_min",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "ratio"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q6.ratio_max",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "ratio"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "q6.nat_ops_max",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "nat_ops"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "q6.dist_ops_min",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "dist_ops"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "q6.nat_commit_max",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "nat_commits"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q6.dist_commit_min",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "dist_commits"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q6.dist_commit_max",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "dist_commits"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q6.nat_get_p50_max",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "nat_get_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q6.dist_get_p50_min",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "dist_get_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q6.dist_get_p50_max",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "dist_get_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "q6.nat_resp_p99_max",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "nat_get_resp_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "scale": 0.001
+    },
+    {
+      "key": "q6.dist_resp_p99_min",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "dist_get_resp_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}",
+      "scale": 0.001
+    },
+    {
+      "key": "q6.dist_resp_p99_max",
+      "file": "q6.csv",
+      "where": {},
+      "cols": [
+        "dist_get_resp_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}",
+      "scale": 0.001
+    },
+    {
+      "key": "pack.lease_off_64",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 64 B",
+        "arm": "off"
+      },
+      "cols": [
+        "lease_amp"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.lease_on_64",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 64 B",
+        "arm": "pack"
+      },
+      "cols": [
+        "lease_amp"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.ssd_off_64",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 64 B",
+        "arm": "off"
+      },
+      "cols": [
+        "device_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.ssd_on_64",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 64 B",
+        "arm": "pack"
+      },
+      "cols": [
+        "device_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.ns_on_64",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 64 B",
+        "arm": "pack"
+      },
+      "cols": [
+        "page_bytes_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "pack.lease_off_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "off"
+      },
+      "cols": [
+        "lease_amp"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.lease_on_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "pack"
+      },
+      "cols": [
+        "lease_amp"
+      ],
+      "agg": "first",
+      "fmt": "{:.3f}"
+    },
+    {
+      "key": "pack.ssd_off_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "off"
+      },
+      "cols": [
+        "device_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.ssd_on_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "pack"
+      },
+      "cols": [
+        "device_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.ns_on_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "pack"
+      },
+      "cols": [
+        "page_bytes_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.peak_off_64",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 64 B",
+        "arm": "off"
+      },
+      "cols": [
+        "owner_peak_GiB"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.peak_on_64",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 64 B",
+        "arm": "pack"
+      },
+      "cols": [
+        "owner_peak_GiB"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.peak_on_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "pack"
+      },
+      "cols": [
+        "owner_peak_GiB"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.ops_off_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "off"
+      },
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "pack.ops_on_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "pack"
+      },
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "pack.pad_off_64",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 64 B",
+        "arm": "off"
+      },
+      "cols": [
+        "padding_pct"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.pad_off_1k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q1 1 KiB",
+        "arm": "off"
+      },
+      "cols": [
+        "padding_pct"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.rej_off_10k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q2 10k",
+        "arm": "off"
+      },
+      "cols": [
+        "rejected"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "pack.rej_on_10k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q2 10k",
+        "arm": "pack"
+      },
+      "cols": [
+        "rejected"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "pack.ovl_10k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q2 10k",
+        "arm": "pack"
+      },
+      "cols": [
+        "overlap_pct"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pack.ops_off_100k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q2 100k",
+        "arm": "off"
+      },
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "pack.ops_on_100k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q2 100k",
+        "arm": "pack"
+      },
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "pack.rej_off_100k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q2 100k",
+        "arm": "off"
+      },
+      "cols": [
+        "rejected"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "pack.rej_on_100k",
+      "file": "pack-pairs.csv",
+      "where": {
+        "window": "W1",
+        "cell": "Q2 100k",
+        "arm": "pack"
+      },
+      "cols": [
+        "rejected"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "own.read_w2_min",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "w2_w1"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.read_w2_max",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "w2_w1"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.put_w2_min",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "w2_w1"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.put_w2_max",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "w2_w1"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.put_w3_min",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "w3_w1"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.put_w3_max",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "w3_w1"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.getmany_w3_min",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "cols": [
+        "w3_w1"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.getmany_w3_max",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "cols": [
+        "w3_w1"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.put_w3_min",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "w3_w1"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.put_w3_max",
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "w3_w1"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.peak_w1",
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 1
+      },
+      "cols": [
+        "peak_high_gib"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.peak_w2",
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 2
+      },
+      "cols": [
+        "peak_high_gib"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.peak_w3_low",
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 5
+      },
+      "cols": [
+        "peak_low_gib"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.peak_w3_high",
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 5
+      },
+      "cols": [
+        "peak_high_gib"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.dev_w1_max",
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 1
+      },
+      "cols": [
+        "dev_high"
+      ],
+      "agg": "first",
+      "fmt": "{:.3f}"
+    },
+    {
+      "key": "own.peak8_w1",
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 1
+      },
+      "cols": [
+        "peak8_high_gib"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.peak8_w2",
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 2
+      },
+      "cols": [
+        "peak8_high_gib"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "own.peak8_w3",
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 5
+      },
+      "cols": [
+        "peak8_low_gib"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pre.keys",
+      "file": "preload.csv",
+      "where": {
+        "window": "W1",
+        "value_b": 64
+      },
+      "cols": [
+        "keys"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "pre.lease",
+      "file": "preload.csv",
+      "where": {
+        "window": "W1",
+        "value_b": 64
+      },
+      "cols": [
+        "leased_gib"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pre.frame",
+      "file": "preload.csv",
+      "where": {
+        "window": "W1",
+        "value_b": 64
+      },
+      "cols": [
+        "frame_bytes"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "pre.payload_min",
+      "file": "preload.csv",
+      "where": {
+        "window": "W1"
+      },
+      "cols": [
+        "payload_gib"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "pre.payload_max",
+      "file": "preload.csv",
+      "where": {
+        "window": "W1"
+      },
+      "cols": [
+        "payload_gib"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "cb.write_ratio",
+      "file": "campaignb-results.csv",
+      "where": {
+        "workload": "write"
+      },
+      "cols": [
+        "ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "cb.get0_ratio",
+      "file": "campaignb-results.csv",
+      "where": {
+        "workload": "read-get \u03b80"
+      },
+      "cols": [
+        "ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "cb.get2_ratio",
+      "file": "campaignb-results.csv",
+      "where": {
+        "workload": "read-get \u03b82"
+      },
+      "cols": [
+        "ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "cb.lt0_ratio",
+      "file": "campaignb-results.csv",
+      "where": {
+        "workload": "mix50-lt \u03b80"
+      },
+      "cols": [
+        "ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "cb.kv_read64_ratio",
+      "file": "campaignb-kv.csv",
+      "where": {
+        "cell": "read 64 B c8"
+      },
+      "cols": [
+        "ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "cb.kv_put64_ratio",
+      "file": "campaignb-kv.csv",
+      "where": {
+        "cell": "put 64 B c8"
+      },
+      "cols": [
+        "ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "cb.mem_c8_cold",
+      "file": "campaignb-memory.csv",
+      "where": {
+        "cell": "c8 cold, cache off"
+      },
+      "cols": [
+        "ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "cb.mem_c8_cold_on",
+      "file": "campaignb-memory.csv",
+      "where": {
+        "cell": "c8 cold, cache on"
+      },
+      "cols": [
+        "ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.read_api_1o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.read_cq_1o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.read_api_5o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.read_cq_5o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.read_engine_5o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "cols": [
+        "engine_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.read_client_5o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "cols": [
+        "client_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.read8_api",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 8192,
+        "owners": 5
+      },
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.read8_cq",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 8192,
+        "owners": 5
+      },
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.put_api",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "put-new",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.put_cq",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "put-new",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.put_engine",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "put-new",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "engine_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.gm_api_1o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "get_many-32",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.gm_cq_1o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "get_many-32",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.gm_api_5o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "get_many-32",
+        "value_b": 64,
+        "owners": 5
+      },
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.gm_cq_5o",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "get_many-32",
+        "value_b": 64,
+        "owners": 5
+      },
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.q6_api",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "q6-get",
+        "owners": 1
+      },
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.q6_cq",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "q6-get",
+        "owners": 1
+      },
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.nat_read",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "native_api"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.nat_read8",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 8192,
+        "owners": 5
+      },
+      "cols": [
+        "native_api"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.nat_put",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "put-new",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "native_api"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.nat_gm",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "get_many-32",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "native_api"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.nat_q6",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "q6-get",
+        "owners": 1
+      },
+      "cols": [
+        "native_api"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.coord_read",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "cols": [
+        "coord_cpu_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.coord_put",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "put-new",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "coord_cpu_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.owner_put",
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "put-new",
+        "value_b": 64,
+        "owners": 1
+      },
+      "cols": [
+        "owner_cpu_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.verbs_read",
+      "file": "floors.csv",
+      "where": {
+        "metric": "rdma_read"
+      },
+      "cols": [
+        "typical_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.verbs_read_p99",
+      "file": "floors.csv",
+      "where": {
+        "metric": "rdma_read"
+      },
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.verbs_send",
+      "file": "floors.csv",
+      "where": {
+        "metric": "rdma_send"
+      },
+      "cols": [
+        "typical_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.verbs_send_p99",
+      "file": "floors.csv",
+      "where": {
+        "metric": "rdma_send"
+      },
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "gap.ratio_read_1o",
+      "ratio": [
+        {
+          "file": "gap-decomposition.csv",
+          "where": {
+            "op": "read-uniform",
+            "value_b": 64,
+            "owners": 1
+          },
+          "cols": [
+            "api_mean"
+          ],
+          "agg": "first"
+        },
+        {
+          "file": "gap-decomposition.csv",
+          "where": {
+            "op": "read-uniform",
+            "value_b": 64,
+            "owners": 1
+          },
+          "cols": [
+            "native_api"
+          ],
+          "agg": "first"
+        }
+      ],
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.ratio_read_5o",
+      "ratio": [
+        {
+          "file": "gap-decomposition.csv",
+          "where": {
+            "op": "read-uniform",
+            "value_b": 64,
+            "owners": 5
+          },
+          "cols": [
+            "api_mean"
+          ],
+          "agg": "first"
+        },
+        {
+          "file": "gap-decomposition.csv",
+          "where": {
+            "op": "read-uniform",
+            "value_b": 64,
+            "owners": 5
+          },
+          "cols": [
+            "native_api"
+          ],
+          "agg": "first"
+        }
+      ],
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.ratio_put",
+      "ratio": [
+        {
+          "file": "gap-decomposition.csv",
+          "where": {
+            "op": "put-new",
+            "value_b": 64,
+            "owners": 1
+          },
+          "cols": [
+            "api_mean"
+          ],
+          "agg": "first"
+        },
+        {
+          "file": "gap-decomposition.csv",
+          "where": {
+            "op": "put-new",
+            "value_b": 64,
+            "owners": 1
+          },
+          "cols": [
+            "native_api"
+          ],
+          "agg": "first"
+        }
+      ],
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "gap.ratio_gm",
+      "ratio": [
+        {
+          "file": "gap-decomposition.csv",
+          "where": {
+            "op": "get_many-32",
+            "value_b": 64,
+            "owners": 1
+          },
+          "cols": [
+            "api_mean"
+          ],
+          "agg": "first"
+        },
+        {
+          "file": "gap-decomposition.csv",
+          "where": {
+            "op": "get_many-32",
+            "value_b": 64,
+            "owners": 1
+          },
+          "cols": [
+            "native_api"
+          ],
+          "agg": "first"
+        }
+      ],
+      "fmt": "{:.1f}"
+    }
+  ],
+  "totals": {
+    "w.cells": "191",
+    "w.dist_cells": "99",
+    "w.nat_cells": "92",
+    "w.spend": "154.06"
+  },
+  "inputs": {
+    "data/campaignb-kv.csv": {
+      "sha256": "65db89d45e149404dacca70108d0845430cab0e96e7480df3582e97ecb4d4dbf"
+    },
+    "data/campaignb-memory.csv": {
+      "sha256": "c3abf84593786e09e86381f58cb9c7c435416a22f8f18e70fcbba91cac58b441"
+    },
+    "data/campaignb-results.csv": {
+      "sha256": "b857d6d6cddaedec9fbb320023cc37c53ebb9d88161e0d29276a331f845526fb"
+    },
+    "data/floors.csv": {
+      "sha256": "3d33e3a10c6016a106dc2e74e70069c909f304b2fab52d8705cfc142e1246b32"
+    },
+    "data/gap-decomposition.csv": {
+      "sha256": "13fde66f28e52091cb0472af0f61840b413d0bc95584bdd8b89eaa5422b84da8"
+    },
+    "data/owner-memory.csv": {
+      "sha256": "93fe878ec8cf13dfad5eabcd84bcf736273bb9b671000ab234ec3ed57bf1ab03"
+    },
+    "data/owner-pack.csv": {
+      "sha256": "6fdffd091a5834ab347a08466b50f471165e211bea89949cfe8458a1d8d13a61"
+    },
+    "data/owner-q1.csv": {
+      "sha256": "54569ea37a02a05dcaa06af3a9ed0c58d5f56acd82c1363c3c5fb92db0c472d1"
+    },
+    "data/owner-q2.csv": {
+      "sha256": "2a282f7ab02ef12e9262d29cd58d9f58cf0250568ed9f11efd085815bacfc8dc"
+    },
+    "data/owner-q6.csv": {
+      "sha256": "50661a530caa703fa9551fb7f3fee162f7ec287e5711ae1b891e27ac5bc45a74"
+    },
+    "data/pack-pairs.csv": {
+      "sha256": "695b36ebd9e353def9dc41d21c1a6ff68afca7b8eca776bdc8f559c1b8de4958"
+    },
+    "data/pack.csv": {
+      "sha256": "809fc795fe109713c659b94b5354098f418031b94107d16913ac31b9bae92a7c"
+    },
+    "data/preload.csv": {
+      "sha256": "08fae9a794afca8bb1b3679dcb01d25f41d060eb86a896230cbe06a82d6bb1b5"
+    },
+    "data/q1-latency.csv": {
+      "sha256": "f1e1fd33ca47bdddbd804d0b4c0a545eb052a2bce453bc95323f5346e7b54952"
+    },
+    "data/q1-rate.csv": {
+      "sha256": "46381f78c6e700457c0ba6dfbdbe2204aac37cfa9d3af7f75f1f3820da4b10d8"
+    },
+    "data/q2-put.csv": {
+      "sha256": "e572508b857bc8e18b58e4db43895fd95fe1b5ed8a570651fa068c6c72ff5f58"
+    },
+    "data/q2-read.csv": {
+      "sha256": "2915884bf4f9fa780ddcb57bc23ea36e478c22675930840bc2b59860b1ae8ff9"
+    },
+    "data/q5.csv": {
+      "sha256": "892f55803ab0f8d6fd9dda74965e86a1b4a18daeedbc34bf26daab3f52d770d7"
+    },
+    "data/q6.csv": {
+      "sha256": "0c3f53c216da9220c701a6c3b07cbc7dfae1736aa79d9910aa4071e4ec1f7b65"
+    },
+    "data/windows.csv": {
+      "sha256": "5321e0f9db3070b67a62e8fc490e40fe43bf2287f00e6537cc9494dbcfedcfff"
+    }
+  }
+}

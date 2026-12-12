@@ -1,0 +1,9 @@
+\begin{tabular}{L{.16\linewidth}L{.13\linewidth}L{.40\linewidth}L{.23\linewidth}}\toprule
+Fix & Commit & Mechanism & Evidence\\\midrule
+Write EIO retry & \texttt{9a45ee62} & After an EIO, repeat the same range one page per command, in order, from the same buffer; a one-page command is all-or-nothing. No new frame, offset or buffer. & \path{live_io.rs}:288-330; read and write EIO retry counters, \path{live_io.rs}:162-176\\[4pt]
+Packed page overlap & \texttt{cf3526b7}, \texttt{a23724ff}, \texttt{2e435a15} & Distinct pages of one packed extent may be in flight; a fresh page above an in-flight write is legal, a covered page is not. A write starts above the last page of every in-flight write. & \path{live_client.rs}:4666-4690, :4745-4760; bound \path{remote_db.rs}:180\\[4pt]
+Bounded replay & \texttt{78c14382} & Replay spills at the dirty budget (cells $\times$ \texttt{max\_dirty\_keys}) instead of building one dirty table per cell from the whole log tail. & \path{wal_replay.rs}:273-290, :326; \path{large_table.rs}:654\\[4pt]
+Outcome deadline & \texttt{35dd4a8a}, \texttt{111b5376} & The caller deadline covers the transport's ownership of a frame and the resume window: max(timeout, 2 $\times$ NVMe-oF I/O timeout + 1~s). & \path{remote_db.rs}:770-780\\[4pt]
+Ext4 rehearsal root & \texttt{933f54fe} & On btrfs a buffered owner write can return a short count; nvmet maps that to Internal/DNR and the coordinator sees EIO. Rehearsal owner storage and the coordinator store sit on the ext4 loop. & \path{rehearse_kv.py}:253-283\\[4pt]
+Export and classification & \texttt{0dabf177}, \texttt{b384cbfd} & Rebuild \texttt{comparison.csv} from per-case receipts after a controller death; report executed cells as complete and keep \texttt{exploratory} separate. & \path{salvage_window.py}; 43/43 window-1 cells salvaged\\\bottomrule
+\end{tabular}

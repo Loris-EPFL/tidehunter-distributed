@@ -1,0 +1,48 @@
+\section{Closable items and next work}\label{sec:next}
+The items below are ranked cheapest-first, with expected gain as the tiebreak.
+Each has a measured basis; each expected effect is \inference. Items 1--7 need
+no GCP spend beyond small confirmation cells; item 8 is a design change.
+
+\small\setlength{\tabcolsep}{3pt}
+\begin{tabular}{L{.03\linewidth}L{.21\linewidth}L{.23\linewidth}L{.29\linewidth}L{.15\linewidth}}\toprule
+\# & Item & Expected gain & Evidence & Confirmation\\\midrule
+1 & Concurrent get dispatch in the Q6 harness & 2.8 times on Q6 & 0.985 operations in flight at every depth; 2{,}076{,}672 serial gets are 72.3~s of 73.8~s & Desktop replay with 8 client shards; then one GCP cell, about USD 3\\[4pt]
+2 & Parallel publication (P arm) against D at 36 callers & 2.07 times at c36; small at 16 & Campaign B P 202{,}708 against D 97{,}932 puts/s at c36; \texttt{parallel\_publication=false} in every fair cell & Desktop profile at c36 (free); campaign B already measured P\\[4pt]
+3 & Read capacity at 16 and 36 callers with 4--8 client shards & None; it measures the existing 311{,}502/s at c16 & Q2 is client-limited at one shard; distributed 3.6--3.7 in flight of 211k/s & Desktop read cell at c32 or c36 with 5 owners (free)\\[4pt]
+4 & Pack the single-value frame and the preload layout & One-owner read point 18{,}542.6 to about 30{,}000/s, p99 113.7 to about 38~\us; no read-path gain and no batch-write gain & Lease 17.0 to 1.0~GiB at 64~B; SSD \N{pack.ssd_off_64} to \N{pack.ssd_on_64}; batch frame already 1.027 times payload & Desktop put with pack (free); one GCP one-owner read cell, 2 hosts\\[4pt]
+5 & Split the \texttt{get\_many} wave over the owner's idle lanes & Unknown at 5 owners; a gain at 1--2 owners & 5 owner requests per call at 5 owners, each 6.4 reads; \N{gap.gm_api_5o}~\us\ call, \N{gap.gm_cq_5o}~\us\ per read & Desktop \texttt{get\_many}-32 at one owner with \texttt{read\_lanes} 8 (free)\\[4pt]
+6 & Frame-size sweep at c16 & Explains the 52 to 694~\us\ frame-write jump; no gain claimed & 52~\us\ for 36.9~KB at c1, 694~\us\ for 173~KiB at c16, 687~\us\ for 1.23~MB at c16 & Desktop frame-size sweep (free)\\[4pt]
+7 & Native 8~KiB put memory budget & Removes a cap-induced tail at the tightest native cell & Native peak 15.25--15.26~GiB of a 16~GiB cap & Desktop native 8~KiB put with a 24~GiB cap (free)\\[4pt]
+8 & Userspace RDMA data path instead of the kernel NVMe-oF target & Read \N{gap.ratio_read_5o} to 4.3; put \N{gap.ratio_put} to about 3; Q6 get 2.2 times; Q5 frame write 1.5--2 times & Completion wait \N{gap.read_cq_5o}--28.1~\us\ per 4~KiB read against the \N{gap.verbs_read}~\us\ verbs round trip; write wait \N{gap.put_cq}--28.1~\us & One GCP host pair, 4~KiB userspace read of a remote page, about USD 1\\\bottomrule
+\end{tabular}
+\normalsize
+
+Item 8 attacks the dominant term but costs a design change, so it is last. A
+userspace RDMA path would replace the kernel target's 4~KiB completion with one
+verbs round trip; the expected read API is about 12--13~\us\ (one round trip
+plus the engine's 4--6~\us), from \N{gap.read_api_5o}~\us. Item 4 does not change
+the read path: it removes the 4~KiB block from the lease and therefore the
+one-owner cap hit, which is the source of the 113.7~\us\ p99 at that point. It
+gives no read gain where the target cache already serves the read and no
+batch-write gain, because the batch frame is already 1.027 times its payload.
+
+\subsection{Not closable by software}
+The read unit is 4~KiB per block by namespace construction
+(\texttt{LIVE\_BLOCK\_SIZE}, \path{group.rs}:33), and
+\texttt{plan\_reads} merges only ranges that touch
+(\path{tidehunter/src/distributed/nvmeof/live\_io.rs}:972-1006). A scalar read
+is one block under either layout. A 512~B namespace export would lower the read
+unit (local://ParLeased.md \S14.1); it is untested and would change the wire and
+persisted format. Do not expect packing to reduce read bytes.
+
+\subsection{Harness items}
+\begin{itemize}
+\item Checkpoint the fill rate trace periodically, not only at case end. In
+campaign B the distributed 128~B fill lost its rate trace when the host was
+deleted.
+\item Review a replay peak for Q6 so its rows stop being \texttt{exploratory}.
+\item Record the publication arm and the client-shard count in every comparison
+row, so a D-arm or one-shard result cannot be mistaken for the default.
+\item Run pack above one caller in closed loop and at 1~KiB on the ladder. The
+present pack evidence is one caller plus open loop.
+\end{itemize}

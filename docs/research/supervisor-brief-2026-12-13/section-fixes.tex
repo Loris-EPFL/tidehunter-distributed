@@ -1,0 +1,84 @@
+\section{Engine and harness fixes}\label{sec:fixes}
+The fair campaign is only valid if a cell's result is the engine's behaviour and
+not a defect. Six defects changed results or stopped cells before the final
+matrix. Each is fixed on the campaign branch, and each fix has a regression test.
+Table~\ref{tab:fixes} lists them; the text gives the mechanism and the evidence.
+
+\begin{table}[tbp]\centering
+\fitinput{tab-fixes.tex}
+\caption{Defects fixed on the campaign branch. Commit ids are on
+\texttt{docs/supervisor-brief-2026-12-13} in the campaign repository; the code
+paths are relative to the repository root.}
+\label{tab:fixes}
+\end{table}
+
+\subsection{Write EIO retry}
+nvmet returns \texttt{NVME\_SC\_INTERNAL} with DNR when a buffered owner write
+is short, and the host does not retry: the completion carries EIO. Resubmitting
+the same range fails while the range stays partly ready. A one-page command
+cannot be partial, because its page is either ready or not. The retry therefore
+repeats the operation one page per command, at the same offsets, from the same
+buffer \path{tidehunter/src/distributed/nvmeof/live_io.rs}:288-330. A rewrite
+duplicates no write: the original completion has arrived, at most one command of
+the range is outstanding, and the frame is published only after the last page. A
+crash mid-rewrite leaves the frame unacknowledged, which is the same recovery
+case as any other unacknowledged frame. The counters separate read from write
+retries and count exhausted retries, so a case that needs the path is visible in
+its receipt.
+
+\subsection{Packing: page writes and the fresh page}
+The packed layout writes whole 4~KiB pages that may hold several frames. Three
+rules make that safe \path{tidehunter/src/distributed/tcp/live_client.rs}:4666-4760:
+a write starts strictly above the last page of every in-flight write of the
+extent; a fresh page above an in-flight write is legal; a page an in-flight
+write covers is not, and the buffer keeps its bytes for the rewrite that follows
+the completion. \texttt{a23724ff} retires a grant only after its page writes
+complete; \texttt{2e435a15} crosses a full last page at the fragment end;
+\texttt{0441c4bd} adapts the EIO test to the page-write flight state. The
+\texttt{PACKED\_PAGE\_INFLIGHT\_DEFAULT} bound is two
+\path{tidehunter/src/distributed/remote_db.rs}:180. The measured overlap is
+3.86--4.56\% of frames in open loop and zero at one caller
+(Section~\ref{sec:pack-results}).
+
+\subsection{Bounded replay}
+The original replay rebuilt each cell as one dirty table from every replayed
+entry; \texttt{max\_dirty\_keys} was not applied during replay. With the
+128~GiB snapshot cadence a reopen can replay a large part of the fill. On the
+desktop a 100M-entry reopen fell from 18.6 to 7.0~GiB where the bound applies,
+at the cost of 2.2 times slower recovery
+(\path{evidence/campaign-b-report.md}:110-118). Replay now spills at the dirty
+budget, one \texttt{max\_dirty\_keys} per cell, and never splits a batch
+\path{tidehunter/src/wal_replay.rs}:273-290. This is a recovery-correctness fix,
+not a throughput win.
+
+\subsection{Outcome deadline}
+A slow owner used to turn a slow write into a fatal case error when the caller
+deadline expired while the transport still owned the frame. The deadline now
+covers the live frame budget and the resume window: max(timeout, 2 $\times$
+NVMe-oF I/O timeout + 1~s)
+\path{tidehunter/src/distributed/remote_db.rs}:770-780. A slow owner now yields a
+slow write, which the latency columns report, instead of a failed case.
+
+\subsection{Ext4 rehearsal root}
+The rehearsal owner storage was on btrfs. A buffered write there can return a
+short positive count; nvmet maps it to Internal/DNR, and the coordinator sees
+EIO. ext4 completes the same write. \texttt{933f54fe} keeps all owner storage and
+the coordinator store on the ext4 loop and refuses btrfs with a named error
+\path{experiments/gcp-rdma/rehearse_kv.py}:253-283. This removes the source of
+the EIO in rehearsal; the retry keeps a real device error recoverable.
+
+\subsection{Export, salvage and classification}
+Window 1 completed all 43 cells, then the controller died in the success export.
+\texttt{0dabf177} rebuilds \texttt{comparison.csv} from the per-case receipts
+(\path{salvage_window.py}) and reuses the report rows already written; all 43
+cells were recovered. \texttt{b384cbfd} reports executed cells as complete and
+keeps the analysis classification (\texttt{exploratory} for Q6) separate from
+cell success. Without that split, a completed replay cell would either be
+reported as failed or lose its exploratory label.
+
+Two further fixes were prerequisites from campaign B: the guest worker stays
+alive through transient token and mailbox failures (\texttt{1aecc99a}), and the
+native value cache budget is split across cells instead of being 1024 times too
+large (\texttt{7c2f6468}). The 16~GiB owner default and the paper client's
+1024 dirty keys are configuration, not code defects; they are recorded in
+Section~\ref{sec:campaignb} and in the launch plan.

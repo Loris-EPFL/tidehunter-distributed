@@ -1,0 +1,7 @@
+source_line,cell,native_rate,dist_rate,ratio
+40,"c8 cold, cache off",168721.0,85600.0,2.0
+41,"c8 cold, cache on",130856.0,94809.0,1.4
+42,"c8 hot, cache off",175715.0,98530.0,1.8
+43,"c8 hot, cache on",134329.0,102044.0,1.3
+44,"c1 hot, cache off",26211.0,11814.0,2.2
+45,"c1 hot, cache on",18814.0,12051.0,1.6

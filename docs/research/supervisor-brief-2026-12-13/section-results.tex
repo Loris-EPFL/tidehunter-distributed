@@ -1,0 +1,311 @@
+\section{Fair results}\label{sec:results}
+All numbers in this section are measured at the contracts of
+Section~\ref{sec:method}. Ratios divide native by distributed for the same shape
+and value size. The native arm is three repetitions (\texttt{o1}, \texttt{o2},
+\texttt{o5}) of one configuration; each repetition is shown with the distributed
+window of the same label. The repetition spread is at most 1.05 times in rate
+and 0.3~\us\ in p50 \fairev{1263-1287}.
+
+\subsection{Q1: service cost at one caller}\label{sec:q1}
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/q1-ratio.pdf}
+\caption{Native divided by distributed rate at one caller. (a) Uniform reads:
+the ratio is largest at 64~B and falls as the value grows; it is
+\N{q1.read8_ratio_min}--\N{q1.read8_ratio_max} at 8~KiB. (b) At 1~KiB the ratio
+falls with owner count for reads and \texttt{get\_many}, while the put ratio
+stays near four. Values: \path{data/q1-rate.csv}, from \fairev{780-810}.}
+\label{fig:q1-ratio}
+\end{figure}
+
+\begin{table}[tbp]\centering\small\fitinput{tab-q1-rate.tex}
+\caption{Rate at one caller. Native is \texttt{o1}; the other two repetitions
+move the rate by at most 1.05 times. Distributed columns are one and five owners
+(windows 1 and 3). Ratios are native divided by distributed. Values:
+\path{data/q1-rate.csv}, from \fairev{780-810}.}
+\label{tab:q1-rate}
+\end{table}
+
+\begin{table}[tbp]\centering\small\fitinput{tab-q1-latency.tex}
+\caption{API p50/p99 in \us\ at one caller (native \texttt{o1}, distributed one
+and five owners). Native has no queueing; distributed includes the coordinator,
+one network round trip to the owner and the owner page-cache read. Values:
+\path{data/q1-latency.csv}, from \fairev{811-841}.}
+\label{tab:q1-latency}
+\end{table}
+
+Uniform reads at 64~B--1~KiB are \N{q1.read_ratio_min}--\N{q1.read_ratio_max}
+times faster on native, and 8~KiB reads \N{q1.read8_ratio_min}--%
+\N{q1.read8_ratio_max} times. Native read p50 is
+\N{q1.nat_read_p50_min}--\N{q1.nat_read_p50_max}~\us\ against
+\N{q1.dist_read_p50_min}--\N{q1.dist_read_p50_max}~\us\ distributed. The
+distributed p50 moves by less than 2~\us\ across value sizes because the fixed
+cost is the round trip, not the value copy.
+
+The tail separates the two arms more than the median. Native p99 is at most
+\N{q1.nat_read_p99_max}~\us. Distributed p99 is
+\N{q1.dist_read_p99_min}--\N{q1.dist_read_p99_max}~\us. The upper end belongs to
+the one-owner 64~B--1~KiB cells, where the preload fills the 16~GiB cgroup and
+the reads reach the device (Section~\ref{sec:memory}). At two and five owners
+the same uniform reads have p99 35.1--38.6~\us, because the preload is split and
+the target page cache serves every read \fairev{1108-1142}.
+
+Puts are \N{q1.put_ratio_min}--\N{q1.put_ratio_max} times faster on native.
+Distributed put p50 is \N{q1.dist_put_p50_min}--\N{q1.dist_put_p50_max}~\us\
+against at most \N{q1.nat_put_p50_max}~\us. The put p50 barely moves with value
+size: the cost is the ordered, acknowledged round trip, not the copy. At
+8~KiB the put ratio is 3.25--3.36.
+
+\texttt{get\_many}-32 is \N{q1.getmany_ratio_min}--\N{q1.getmany_ratio_max}
+times faster on native. One call reads 32 keys, so per key the distributed cost
+is about 4.7--10.9~\us. The ratio shrinks with owners because the fan-out is the
+distributed work: one request per owner is issued in parallel, and owner CPU
+stays near 1~\us\ per read. Native p50 is
+\N{q1.nat_getmany_p50_min}--\N{q1.nat_getmany_p50_max}~\us; distributed
+\N{q1.dist_getmany_p50_min}--\N{q1.dist_getmany_p50_max}~\us. The owner records
+999{,}913--999{,}990 reads for 1{,}000{,}000 keys: the batch does not reduce the
+owner read count.
+
+\subsection{Q2: open-loop capacity}\label{sec:q2}
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/q2-ladder.pdf}
+\caption{Open-loop read ladder, 60~s per point after warm-up. (a) Realized rate;
+the dotted line is the offered rate. (b) API p99 on a log scale. Native and
+distributed coincide at 10k and 50k offered; they separate at 100k, where
+distributed rejects calls. Response p99 is 1.89--2.02~ms on both arms and is the
+generator's scheduling floor, not engine time. Values: \path{data/q2-read.csv},
+from \fairev{842-857}.}
+\label{fig:q2}
+\end{figure}
+
+\begin{table}[tbp]\centering\small\fitinput{tab-q2-read.tex}
+\caption{Read ladder. Native row is \texttt{o1}; the \texttt{o5} repetition
+gives the same conclusion. ``Rej.'' counts rejected arrivals out of 6{,}000{,}000
+at 100k. Distributed response p99 is 1.92--2.02~ms, native 1.89--1.97~ms.
+Values: \path{data/q2-read.csv}, from \fairev{842-857}.}
+\label{tab:q2-read}
+\end{table}
+
+Native read capacity is at least 100{,}000/s and ladder-limited: the top rung
+completes \N{q2.nat_rate_100k}/s with zero rejections and API p99 at most
+\N{q2.nat_p99_max}~\us. Distributed realizes
+\N{q2.dist_rate_100k_min}--\N{q2.dist_rate_100k_max}/s at the same offer and
+rejects \N{q2.dist_rej_min}--\N{q2.dist_rej_max} of 6{,}000{,}000 arrivals, with
+API p99 \N{q2.dist_p99_min}--\N{q2.dist_p99_max}~\us.
+
+The 5~ms capacity rule (zero rejections and response p99 at most 5~ms) gives
+[50k, 100k) at one and two owners, and [10k, 50k) at five owners. The five-owner
+drop follows from 11 rejected calls out of 3{,}000{,}000 at 50k. This is the
+capacity of one client shard; it is not an engine ceiling.
+
+At 100{,}000 offered/s both arms reject. On the put ladder native rejects
+\N{q2.nat_put_rej_100k} of 6{,}000{,}000 (5.3\%) with a 4~\us\ service time;
+distributed rejects \N{q2.w1_put_rej_100k} (15.6\%). Distributed reads reject
+\N{q2.dist_rej_min}--\N{q2.dist_rej_max}. Every cell runs one client shard
+(\texttt{client\_shards=1}) at a 37.9~\us\ distributed or 4.0~\us\ native
+service time, so the top rung cannot be offered without queueing. The 1.04 and
+1.12 ratios there are a client limit, not engine parity; the engine ceiling is
+unmeasured. Distributed runs 3.6--3.7 operations in flight of an eight-caller
+ceiling of 211k reads/s and 182k puts/s; native runs 0.27--0.4 of about 2M/s
+(\path{evidence/GAPS.md} \S3.1). A 100k cell with 4--8 client shards is the
+confirming experiment. The 1~ms target fails on every row of both arms because
+the generator's own scheduling p99 is about 1.9~ms \fairev{1382-1399}; it is not
+an engine comparison and this brief does not use it as one.
+
+\begin{table}[tbp]\centering\small\fitinput{tab-q2-put.tex}
+\caption{Put ladder, 64~B values, window 1 distributed (the only distributed put
+ladder). Native is \texttt{o1}. The 28 rejections at 10{,}000 offered/s put the
+distributed capacity below the lowest rung; native passes 5~ms at 10{,}000.
+Values: \path{data/q2-put.csv}, from \fairev{858-867}.}
+\label{tab:q2-put}
+\end{table}
+
+The put ladder is the sharpest capacity difference. Native completes
+\N{q2.nat_put_10k}/s at 10{,}000 offered/s with zero rejections, and its put API
+p99 is \N{q2.nat_put_p99_min}--\N{q2.nat_put_p99_max}~\us. Distributed rejects
+\N{q2.w1_put_rej_10k} calls at the same offer and its put p99 is
+\N{q2.w1_put_p99_min}--\N{q2.w1_put_p99_max}~\us. At 100{,}000 offered/s native
+realizes 94{,}715/s and distributed 84{,}346/s. The put path is the one place
+where the open-loop result and the service-cost result agree without ambiguity:
+the distributed put is both slower and has less headroom.
+
+\subsection{Q5: batch shape}\label{sec:q5}
+\begin{table}[tbp]\centering\small\fitinput{tab-q5.tex}
+\caption{Batch calls, 1{,}000{,}000 keys per cell, closed loop. W1 is the
+one-owner distributed arm. Native keeps rising to 16 callers; distributed
+saturates near 10.9k batches/s (batch 32) and 1.6k (batch 256). Values:
+\path{data/q5.csv}, from \fairev{980-994}.}
+\label{tab:q5}
+\end{table}
+Batch throughput is \N{q5.ratio_min}--\N{q5.ratio_max} times higher on native.
+At 16 callers native reaches \N{q5.nat_b32_c16} batches/s for 32-key calls
+(921k keys/s) against \N{q5.w1_b32_c16} distributed. Distributed saturates by
+eight callers; native still gains from eight to sixteen. The API p50 grows in
+both arms, from 45.5 to 355.8~\us\ native and from 135.7 to 1{,}255.9~\us\
+distributed for batch 32. Batch 256 is the same story with larger calls
+(1{,}268.7 to 3{,}794.2 native batches/s). Q5 ran on the distributed side only
+at one owner, so the owner effect on batch shape is unmeasured.
+
+\subsection{Q6: Sui mainnet replay}\label{sec:q6}
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/q6-replay.pdf}
+\caption{Sui mainnet replay, 12{,}288 commits and 2{,}076{,}672 gets per cell.
+(a) Total operations per second. (b) Commit API p50. Distributed is flat across
+pipeline depth; native gains from depth 1 to 2 and then flattens. Every row is
+\texttt{exploratory}; the native gate is 5~s and the distributed window 60~s.
+Values: \path{data/q6.csv}, from \fairev{995-1015}.}
+\label{fig:q6}
+\end{figure}
+
+\begin{table}[tbp]\centering\small\fitinput{tab-q6.tex}
+\caption{Sui replay. Each depth has three native repetitions paired with the
+distributed window of the same label. Ratio is native divided by distributed.
+Commit p50 and get p50 in \us. Values: \path{data/q6.csv}, from
+\fairev{995-1015}.}
+\label{tab:q6}
+\end{table}
+Native replays \N{q6.ratio_min}--\N{q6.ratio_max} times faster than
+distributed. Native total throughput peaks at \N{q6.nat_ops_max} ops/s;
+distributed stays at \N{q6.dist_ops_min} or above, a flat line across depth.
+Commits/s are \N{q6.nat_commit_max} at best native against
+\N{q6.dist_commit_min}--\N{q6.dist_commit_max} distributed. The commit p50 is
+251--311~\us\ native and 372--470~\us\ distributed; the commit p99 is
+838--994~\us\ against 1.68--1.91~ms. Get p50 is \N{q6.nat_get_p50_max}~\us\
+against \N{q6.dist_get_p50_min}--\N{q6.dist_get_p50_max}~\us.
+
+The replay tail is dominated by client pipeline queueing on both arms: get
+response p99 is \N{q6.nat_resp_p99_max}~ms native and
+\N{q6.dist_resp_p99_min}--\N{q6.dist_resp_p99_max}~ms distributed, against a get
+service p99 of 4.7--6.2~\us\ native and 35.0--40.9~\us\ distributed. The
+distributed replay also pays one commit round trip per checkpoint: at depth 1
+the cell is mostly commit-bound (156 commits/s), and depth 2--8 hides more of it
+but does not change the total.
+
+\subsection{Packing on and off}\label{sec:pack-results}
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/pack.pdf}
+\caption{Frame packing against block layout, matched pairs, one owner.
+(a) Bytes per accepted payload byte for the lease, the owner namespace writes
+and the owner SSD writes. Packing removes the 4~KiB padding from the lease and
+from the SSD, but writes each page about 17 times at one caller, so namespace
+traffic rises. (b) Open-loop 64~B puts; labels are rejected arrivals. Overlap
+between page writes appears only with callers. Values:
+\path{data/pack-pairs.csv}, from \path{evidence/PACK.md}.}
+\label{fig:pack}
+\end{figure}
+
+\begin{table}[tbp]\centering\small\fitinput{tab-pack.tex}
+\caption{Matched pack pairs, window 1, one owner. ``Lease'' is leased bytes per
+accepted payload byte; ``Namespace'' is owner page-write bytes per payload byte
+(packing only); ``SSD'' is the owner block-device write delta per payload byte.
+Owner peak is the max over owners; API p99 in \us. Values:
+\path{data/pack-pairs.csv}, from \path{evidence/PACK.md}:1-60.}
+\label{tab:pack}
+\end{table}
+
+At one caller packing changes the layout and nothing else in the frame. The
+frame encoding is identical in both arms: 3.75 times the payload at 64~B and
+1.172 times at 1~KiB, because the frame carries a 176~B header plus the value.
+Packing removes block padding only: padding falls from \N{pack.pad_off_64}\% to
+0\% at 64~B and from \N{pack.pad_off_1k}\% to 0\% at 1~KiB. Lease bytes per
+accepted byte fall from \N{pack.lease_off_64} to \N{pack.lease_on_64}, and from
+\N{pack.lease_off_1k} to \N{pack.lease_on_1k}. SSD writes fall from
+\N{pack.ssd_off_64} to \N{pack.ssd_on_64} at 64~B and from \N{pack.ssd_off_1k}
+to \N{pack.ssd_on_1k} at 1~KiB.
+
+The report's former ``values per frame'' row for packing is a sampling
+artefact: the exporter divides \texttt{leased\_seal\_members} by
+\texttt{leased\_seal\_samples}, and the pack cells record the sample count twice
+per frame. Accepted puts per frame is 3.36 off against 3.30 pack at 10{,}000
+offered puts/s, so packing carries no extra values. This brief does not use that
+row (\path{evidence/PACK.md}:141-164).
+
+The one-caller cost is page rewriting. A packed value of 64~B occupies 240~B,
+so about 17 values share a 4~KiB page and packing writes each page once per
+appended value. Namespace writes therefore rise to \N{pack.ns_on_64} bytes per
+payload byte (and \N{pack.ns_on_1k} at 1~KiB), while the owner page cache
+coalesces those writes into \N{pack.ssd_on_64} SSD bytes. This is why the c1
+64~B rate does not change (21{,}127.4 to 21{,}228.5 ops/s) and why the 1~KiB
+case loses throughput: \N{pack.ops_on_1k} against \N{pack.ops_off_1k} ops/s, a
+7.1\% loss. The owner peak falls from \N{pack.peak_off_64}~GiB to
+\N{pack.peak_on_64}~GiB at 64~B and to \N{pack.peak_on_1k}~GiB at 1~KiB, so the
+same 16~GiB cap holds the whole 64~B dataset instead of failing at the cap.
+
+In open loop, with several callers, page writes from distinct values can
+overlap. The pack arm reports \N{pack.ovl_10k}\% of frames with an overlapped
+page write at 10{,}000 offered puts/s, 4.25\% at 50k and 4.56\% at 100k
+(\path{evidence/PACK.md}:168-185). At 10{,}000 offered/s packing removes all
+\N{pack.rej_off_10k} rejections; at 100{,}000 it completes
+\N{pack.ops_on_100k}/s against \N{pack.ops_off_100k}/s and rejects
+\N{pack.rej_on_100k} against \N{pack.rej_off_100k}. Packing is therefore a
+memory and write-byte lever at one caller and a throughput lever only when
+callers fill the page.
+
+\subsection{Owner scaling}\label{sec:owners}
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/owners.pdf}
+\caption{(a) Distributed rate relative to one owner, 1~KiB values, one caller.
+Reads gain once and then plateau; puts stay flat; \texttt{get\_many} keeps
+gaining. (b) Peak owner memory against the 16~GiB cap; whiskers are the range
+over cells, not a confidence interval. Values: \path{data/owner-q1.csv} and
+\path{data/owner-memory.csv}, from \fairev{676-750}.}
+\label{fig:owners}
+\end{figure}
+
+\begin{table}[tbp]\centering\small\fitinput{tab-owners.tex}
+\caption{Owner scaling at 1~KiB, one caller. Gains divide by the one-owner rate.
+Peak is over all owners and all Q1 read cells of the value band; the five-owner
+entry is a range. Values: \path{data/owner-q1.csv},
+\path{data/owner-memory.csv}, from \fairev{676-750}.}
+\label{tab:owners}
+\end{table}
+Two owners raise the uniform 1~KiB read rate
+\N{own.read_w2_min}--\N{own.read_w2_max} times; five owners reach only
+0.95--0.96 times two owners. The p99 falls from 111.7--113.7~\us\ at one owner to
+35.1--38.6~\us\ at two and five, and stays there. Reads therefore saturate
+between two and five owners at the one-caller service point. Owner CPU is about
+1~\us\ per read, so the limit is on the coordinator side, not on the owner
+device.
+
+Puts do not scale: \N{own.put_w2_min}--\N{own.put_w2_max} of one owner at two
+owners, \N{own.put_w3_min}--\N{own.put_w3_max} at five. A put is a sequenced,
+ordered acknowledgement; adding owners adds coordinator work, not capacity.
+\texttt{get\_many} is the exception: \N{own.getmany_w3_min}--%
+\N{own.getmany_w3_max} of one owner at five owners, because each additional owner
+serves its own part of the fan-out.
+
+Sui replay does not scale with owners either: total ops/s is 0.97--1.00 times
+one owner at five owners, and commit p50 rises from 385.9--408.1~\us\ at one
+owner to 456.8--469.6~\us\ at five. The replay is bound by the commit round trip
+and the pipeline, not by owner count.
+
+\subsection{Memory and padding}\label{sec:memory}
+\begin{table}[tbp]\centering\small\fitinput{tab-preload.tex}
+\caption{Preload layout at measurement start. ``Leased'' is the owner extent;
+``Frame'' is bytes per frame; ``Payload'' is keys times value size. The 16~GiB
+figure is the cgroup cap, not host RAM (119.4~GiB). Values:
+\path{data/preload.csv}, from \fairev{751-775}.}
+\label{tab:preload}
+\end{table}
+The distributed preload is a 4~KiB block layout. At one owner the 64~B, 512~B and
+1~KiB cells preload \N{pre.keys} keys and lease \N{pre.lease}~GiB as
+\N{pre.frame}~B frames, against \N{pre.payload_min}--\N{pre.payload_max}~GiB of
+payload. The owner peaks at the 16~GiB cap, and those cells make 0.024--0.292
+device reads per read. At two owners the same preload peaks at
+\N{own.peak_w2}~GiB; at five, \N{own.peak_w3_low}--\N{own.peak_w3_high}~GiB.
+Both make zero device reads per read \fairev{751-775}.
+
+The 8~KiB cells lease 6.00~GiB in 12{,}288~B frames: 8~KiB of payload plus one
+4~KiB frame block. They peak at \N{own.peak8_w1}~GiB at one owner,
+\N{own.peak8_w2}~GiB at two and \N{own.peak8_w3}~GiB at five, and make no device
+reads. The 4~KiB padding, not the value size, decides whether the 16~GiB cap
+binds.
+
+Native uses 8~B alignment. Its logical Value-WAL is 1.6875 times the payload at
+64~B and 1.043 times at 1~KiB; the logical bytes include the 32~B key and the
+record framing. Physical cgroup IO is 17.37 times the payload at 64~B and 6.20
+times at 1~KiB; the 1~KiB file includes preallocation. Against the distributed
+device bytes this is 17.37 against 65.46 at 64~B (native 3.8 times lower,
+consistent with 4~KiB padding) and 6.20 against 4.09 at 1~KiB (native 1.5 times
+higher because of preallocation). The 64.00 lease factor is a different quantity
+from a logical WAL ratio and is not a 38-times write-reduction claim
+\fairev{868-878}.

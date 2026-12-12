@@ -1,0 +1,15 @@
+\begin{tabular}{lrrr}
+\toprule
+Workload & Native 1 KiB ops/s & Distributed 1 KiB ops/s & Native/Dist. \\
+\midrule
+fill & 739,922.0 & 118,855.0 & 6.20 \\
+write & 679,811.0 & 152,443.0 & 4.50 \\
+read-get $\theta$0 & 330,992.0 & 179,508.0 & 1.80 \\
+read-get $\theta$2 & 3,895,290.0 & 4,129,476.0 & 0.94 \\
+read-exists $\theta$2 & 4,866,958.0 & 4,920,419.0 & 0.99 \\
+mix50-get $\theta$0 & 443,430.0 & 130,997.0 & 3.40 \\
+mix50-get $\theta$2 & 1,300,977.0 & 257,516.0 & 5.10 \\
+mix50-lt $\theta$0 & 58,657.0 & 108,361.0 & 0.54 \\
+mix50-lt $\theta$2 & 56,185.0 & 101,620.0 & 0.55 \\
+\bottomrule
+\end{tabular}
