@@ -1,6 +1,6 @@
-                                    Distributed Tidehunter
-                     Supervisor brief: the fair comparison with native Tidehunter
-                                                   13 December 2026
+                                     Distributed Tidehunter
+                      Supervisor brief: the fair comparison with native Tidehunter
+                                                    13 December 2026
 
 
 1    Scope and findings
@@ -13,13 +13,13 @@ acknowledge at the page cache with replication factor one (RF1). Section 2 gives
 results, Section 5 the gap explanation, Section 7 the engine and harness defects fixed to make the campaign
 valid, and Section 8 the closable items.
 
-         Window      Arm           Owners        Cells   Spend (USD)                                  Comment
-         1           distributed         1      43/43            32.26       export salvaged after the last cell
-         2           distributed         2      27/27            28.33                           normal export
-         3           distributed         5      29/29            69.79         guest export and recovery unit
-         4           native              0      64/64             9.05          28 reviewed skips to window 5
-         5           native              0      28/28             9.10    Q2/Q5 cells plus the out15 Q6 replay
-         total       191 cells                99 + 92           154.06                    one repetition per cell
+         Window      Arm            Owners        Cells    Spend (USD)                                   Comment
+         1           distributed           1     43/43             32.26       export salvaged after the last cell
+         2           distributed           2     27/27             28.33                           normal export
+         3           distributed           5     29/29             69.79         guest export and recovery unit
+         4           native                0     64/64              9.05          28 reviewed skips to window 5
+         5           native                0     28/28              9.10    Q2/Q5 cells plus the out15 Q6 replay
+         total       191 cells                 99 + 92            154.06                    one repetition per cell
 
 1. At one caller, native is 3.3–5.9 times faster on reads and 3.25–4.42 times faster on puts. Native read API
    p50 is 1.6–2.2 µs against 28.6–30.6 µs. Native read p99 is at most 3.9 µs; distributed p99 is 35.0–113.7 µs. Distributed
@@ -35,9 +35,10 @@ valid, and Section 8 the closable items.
 4. Owner count does not close the read gap. Two owners raise the uniform-read rate 1.46–1.65 times over one
    owner, but five owners are 0.95–0.96 times two owners. Puts are flat (0.94–0.96 at two owners, 0.91–0.95 at five). Only
    get_many continues to gain (1.28–1.35 times from two to five owners).
-5. Sui mainnet replay: native is 4.0–5.1 times faster. Native replays 12,288 commits and 2,076,672 gets in
-   14.4–19.6 s; distributed needs 72.0–79.6 s for the same counts. Commits/s are 853.0 at best native against 154.4–170.7
-   distributed. Get API p50 is 2.0 µs against 27.6–28.4 µs.
+5. Sui mainnet replay: native is 4.0–5.1 times faster through a serial get dispatcher. That ratio is a
+   service-cost ratio for the harness as run, not an engine capacity ratio: the replay issues its 2,076,672 gets one at a time.
+   Native replays 12,288 commits and 2,076,672 gets in 14.4–19.6 s; distributed needs 72.0–79.6 s for the same counts.
+   Commits/s are 853.0 at best native against 154.4–170.7 distributed. Get API p50 is 2.0 µs against 27.6–28.4 µs.
 6. Packing removes the 4 KiB block padding, and only that, at one caller. The frame encoding is identical in
    both arms (3.75 times the payload at 64 B). Lease bytes per accepted byte fall from 64.00 to 3.75 at 64 B and from
    4.00 to 1.172 at 1 KiB; SSD writes fall from 65.46 to 3.89 and from 4.09 to 1.21 bytes per payload byte; the owner
@@ -47,8 +48,8 @@ valid, and Section 8 the closable items.
    disappear, and 100,000 offered puts/s completes 69,820.6 against 84,346.2 with 1,810,599 against 939,056 rejections.
 7. The earlier campaign B rows are not the fair comparison. Campaign B ran 150 GB uncapped across six hosts
    with a closed-loop paper client. Its 1 KiB rows show native leading writes by 4.5 times but skewed reads at 0.94
-   (equal), and the 50/50 least-than iterator at 0.54 (distributed 1.8 times faster). Section 3 explains why aggregate
-   memory, not the engine alone, produced those rows.
+   (equal), and the 50/50 reverse iterator at 0.54 (distributed 1.8 times faster). Section 3 explains why aggregate memory,
+   not the engine alone, produced those rows.
 8. The fair campaign has one qualification caveat. At one owner the 64 B–1 KiB preload leases exactly the 16 GiB
    cgroup (16.00 GiB, 4,096 B per frame against 0.25–4.00 GiB of payload), so the owner peaks at the cap and reads
    reach the device. At two and five owners the same preload peaks at 8.23 GiB and 2.75–3.31 GiB with zero device
@@ -57,7 +58,7 @@ valid, and Section 8 the closable items.
 
 
 
-                                                            1
+                                                              1
 2        Fair benchmark method
 The campaign answers six questions with one matrix (Table 1). The point is not a full reproduction of the
 paper’s evaluation. The point is a comparison in which every difference between the two arms is either held
@@ -485,8 +486,9 @@ distributed stays at 26,249.7 or above, a flat line across depth. Commits/s are 
 838–994 µs against 1.68–1.91 ms. Get p50 is 2.0 µs against 27.6–28.4 µs.
 The replay tail is dominated by client pipeline queueing on both arms: get response p99 is 1.4 ms native and
 4.77–6.23 ms distributed, against a get service p99 of 4.7–6.2 µs native and 35.0–40.9 µs distributed. The
-distributed replay also pays one commit round trip per checkpoint: at depth 1 the cell is mostly commit-bound
-(156 commits/s), and depth 2–8 hides more of it but does not change the total.
+distributed replay is get-bound, not commit-bound: the harness issues 2,076,672 gets one at a time (0.985 in
+flight), and they take 72.3 s of the 73.8 s cell. The 12,288 commits at 403 µs p50 account for about 5 s. A
+concurrent get dispatcher would cut the replay by about 2.8 times (Section 8, item 1).
 
 
 4.5                         Packing on and off
@@ -772,23 +774,23 @@ page-cache tier, so the flush threshold is not the cause. A desktop frame-size s
 5.4    Why campaign B showed equal or better
 Campaign B and the fair campaign differ in six axes, and each axis favors distributed in campaign B:
 
-   Axis                   Campaign B                               Campaign D (option D)
-   Dataset                8 GiB to 150 GB per value size           4 GiB payload, a 16 GiB 4 KiB-padded lease
-   Data against host      150 GB against 117 GiB in the paper      4 GiB against 119 GiB: all in page cache
-   RAM                    replica; 8 GiB in W4-K
-   Callers                8, 12, 16, 36                            1 (Q1), 8 (Q2), 1–16 (Q5)
-   Publication            P arm                                    D arm in every cell
-   Read source            owner SSD plus page cache                owner page cache only at 2–5 owners (0.000
+   Axis                    Campaign B                              Campaign D (option D)
+   Dataset                 8 GiB to 150 GB per value size          4 GiB payload, a 16 GiB 4 KiB-padded lease
+   Data against host       150 GB against 117 GiB in the paper     4 GiB against 119 GiB: all in page cache
+   RAM                     replica; 8 GiB in W4-K
+   Callers                 8, 12, 16, 36                           1 (Q1), 8 (Q2), 1–16 (Q5)
+   Publication             P arm                                   D arm in every cell
+   Read source             owner SSD plus page cache               owner page cache only at 2–5 owners (0.000
                                                                    device reads)
-   Coordinator cache      1 GiB                                    0B
+   Coordinator cache       1 GiB                                   0B
 
 
 The favorable rows follow. A 64 KiB put at c8 is twice as fast distributed (38,143 against 19,135/s) because five
 owner SSDs and five write streams carry 2.5 GB/s, which one host’s write path did not. The skewed 1 KiB get
 ties (0.94) because the coordinator’s 1 GiB cache serves the hot set; with that cache off the same cell is
-292,246/s, so the tie is a cache result, not a network result. The 50/50 least-than scan leads distributed by 1.8
-times because the scan is sharded over five owners and native p99 is 2 ms. Owner scaling at 16 callers reaches
-2.2 times on reads and 1.8 times on puts because callers keep several operations in flight. None of these
+292,246/s, so the tie is a cache result, not a network result. The 50/50 reverse-iterator scan leads distributed by
+1.8 times because the scan is sharded over five owners and native p99 is 2 ms. Owner scaling at 16 callers
+reaches 2.2 times on reads and 1.8 times on puts because callers keep several operations in flight. None of these
 mechanisms helps one scalar call: it pays one round trip.
 The fair campaign also removed the cache and the caller concurrency from Q1, so it measures the one-call cost.
 That is why its ratio is 3.3–5.9 at one caller and not the campaign B ratio.
@@ -814,7 +816,7 @@ B measured the P arm 2.07 times faster at 36 callers with p99 470 µs against 1,
 (evidence/campaign-b-report.md:80-86). That is a throughput effect, not a one-caller latency effect, but the
 
 
-                                                       14
+                                                        14
 distributed capacity in this brief is the D-arm capacity. A coordinator read cache is not a fix for the scalar read:
 it added 3–10% on uniform 1 KiB reads over 8 GiB at a 12% hit ratio, because the read path is round-trip
 bound, not drive bound (evidence/campaign-b-report.md:88-92).

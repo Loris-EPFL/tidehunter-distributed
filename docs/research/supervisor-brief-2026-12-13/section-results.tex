@@ -177,9 +177,11 @@ The replay tail is dominated by client pipeline queueing on both arms: get
 response p99 is \N{q6.nat_resp_p99_max}~ms native and
 \N{q6.dist_resp_p99_min}--\N{q6.dist_resp_p99_max}~ms distributed, against a get
 service p99 of 4.7--6.2~\us\ native and 35.0--40.9~\us\ distributed. The
-distributed replay also pays one commit round trip per checkpoint: at depth 1
-the cell is mostly commit-bound (156 commits/s), and depth 2--8 hides more of it
-but does not change the total.
+distributed replay is get-bound, not commit-bound: the harness issues
+2{,}076{,}672 gets one at a time (0.985 in flight), and they take 72.3~s of the
+73.8~s cell. The 12{,}288 commits at 403~\us\ p50 account for about 5~s. A
+concurrent get dispatcher would cut the replay by about 2.8 times
+(Section~\ref{sec:next}, item~1).
 
 \subsection{Packing on and off}\label{sec:pack-results}
 \begin{figure}[H]\centering

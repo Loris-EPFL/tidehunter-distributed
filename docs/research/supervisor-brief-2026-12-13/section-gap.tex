@@ -100,7 +100,7 @@ The favorable rows follow. A 64~KiB put at c8 is twice as fast distributed
 carry 2.5~GB/s, which one host's write path did not. The skewed 1~KiB get ties
 (\N{cb.get2_ratio}) because the coordinator's 1~GiB cache serves the hot set;
 with that cache off the same cell is 292{,}246/s, so the tie is a cache result,
-not a network result. The 50/50 least-than scan leads distributed by 1.8 times
+not a network result. The 50/50 reverse-iterator scan leads distributed by 1.8 times
 because the scan is sharded over five owners and native p99 is 2~ms. Owner
 scaling at 16 callers reaches 2.2 times on reads and 1.8 times on puts because
 callers keep several operations in flight. None of these mechanisms helps one

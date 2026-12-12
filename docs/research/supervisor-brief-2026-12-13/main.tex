@@ -89,7 +89,10 @@ but five owners are 0.95--0.96 times two owners. Puts are flat
 (\N{own.put_w2_min}--\N{own.put_w2_max} at two owners,
 \N{own.put_w3_min}--\N{own.put_w3_max} at five). Only \texttt{get\_many}
 continues to gain (1.28--1.35 times from two to five owners).
-\item \textbf{Sui mainnet replay: native is 4.0--5.1 times faster.} Native
+\item \textbf{Sui mainnet replay: native is 4.0--5.1 times faster through a
+serial get dispatcher.} That ratio is a service-cost ratio for the harness as
+run, not an engine capacity ratio: the replay issues its 2{,}076{,}672 gets one
+at a time. Native
 replays 12{,}288 commits and 2{,}076{,}672 gets in 14.4--19.6~s; distributed
 needs 72.0--79.6~s for the same counts. Commits/s are \N{q6.nat_commit_max} at
 best native against \N{q6.dist_commit_min}--\N{q6.dist_commit_max}
@@ -113,7 +116,7 @@ rejections.
 \item \textbf{The earlier campaign B rows are not the fair comparison.}
 Campaign B ran 150~GB uncapped across six hosts with a closed-loop paper client.
 Its 1~KiB rows show native leading writes by \N{cb.write_ratio} times but skewed
-reads at \N{cb.get2_ratio} (equal), and the 50/50 least-than iterator at
+reads at \N{cb.get2_ratio} (equal), and the 50/50 reverse iterator at
 \N{cb.lt0_ratio} (distributed 1.8 times faster). Section~\ref{sec:campaignb}
 explains why aggregate memory, not the engine alone, produced those rows.
 \item \textbf{The fair campaign has one qualification caveat.} At one owner the
