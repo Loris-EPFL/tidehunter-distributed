@@ -5324,6 +5324,9 @@ def summarize_case(directory, *, local_mode=False):
         if receipt["status"] == "completed" and not local_mode:
             if receipt.get("replay_memory") is None:
                 value["status"] = "memory_unqualified"
+                value["classification"] = {"source": "replay_memory",
+                                           "status": "memory_unqualified",
+                                           "reasons": ["replay memory receipt missing"]}
             else:
                 binding = receipt["cgroup_memory_evidence"]
                 if binding["path"] != "cgroup-memory.json":
@@ -5337,6 +5340,9 @@ def summarize_case(directory, *, local_mode=False):
                 value["replay_memory"] = memory
                 if memory["status"] != "qualified":
                     value["status"] = memory["status"]
+                    value["classification"] = {"source": "replay_memory",
+                                               "status": memory["status"],
+                                               "reasons": list(memory["reasons"])}
     if job["backend"] in NVME_BACKENDS and job.get("nvmeof_route") == "live":
         manifest_path = result / "manifest.json"
         backend_info = json.loads(manifest_path.read_text()).get("backend_info", {}) if manifest_path.is_file() else {}
@@ -6118,6 +6124,7 @@ def report(root):
         if planned["jobs"] != q0_matrix(q0_spec):
             raise ValueError("Q0 result matrix differs from the reviewed workload")
     results = []
+    receipts = {}
     focused_ids = set()
     for job in planned["jobs"]:
         if "case_kind" in job:
@@ -6128,6 +6135,8 @@ def report(root):
     for job in planned["jobs"]:
         directory = root / "cases" / job["case_id"]
         if (directory / "receipt.json").exists():
+            receipts[job["case_id"]] = json.loads(
+                (directory / "receipt.json").read_text()).get("status")
             try:
                 row = case_summary(directory)
                 if "case_kind" in job and row["job"] != job:
@@ -6175,8 +6184,32 @@ def report(root):
     repetition_note = ("One planned independent repetition; no run-to-run variability estimate or confidence/significance claim."
                        if repetition_mode == "single" else
                        f"{len(planned_repeats)} planned independent repetitions; results below remain per-case sample statistics, not pooled run quantiles.")
-    value = {"schema_version": 1, "complete": all(row["status"] == "completed" for row in results),
-        "planned_cases": len(results), "completed_cases": sum(row["status"] == "completed" for row in results),
+    # Completion is execution, not analysis qualification: a case whose receipt
+    # is completed ran and its evidence was admitted, even when the analysis
+    # classifies the row as exploratory or memory-unqualified.
+    executed = sum(1 for status in receipts.values() if status == "completed")
+    # An executed case whose row is classified is a qualification, not a failure.
+    # A bound row written before the classification field is classified from the
+    # replay memory evidence it already carries.
+    classifications = []
+    for row in results:
+        if row["status"] == "completed" or receipts.get(row["case_id"]) != "completed":
+            continue
+        classification = row.get("classification") or {}
+        memory = row.get("replay_memory") or {}
+        reasons = (classification["reasons"] if "reasons" in classification
+                   else memory.get("reasons", []))
+        if not reasons and memory.get("qualified_peak_bytes") is None:
+            # replay_memory.assess marks a workload exploratory when its planned
+            # admission carries no reviewed peak, and that rule has no reason list.
+            reasons = ["no reviewed qualified peak in the planned replay memory admission"]
+        classifications.append({
+            "case_id": row["case_id"], "status": row["status"],
+            "source": classification.get("source") or ("replay_memory" if memory else None),
+            "reasons": reasons})
+    value = {"schema_version": 1, "complete": executed == len(results),
+        "planned_cases": len(results), "completed_cases": executed,
+        "analysis_classifications": classifications,
         "cases": results,
         "planned_repeats": planned_repeats, "planned_independent_repetitions": len(planned_repeats),
         "repetition_mode": repetition_mode,
@@ -6206,10 +6239,15 @@ def report(root):
             {"identity_backend_available": False, "gaps": ["fleet capability probe not completed"]})
     local.dump(root / "comparison.json", value)
     write_csv_report(root, results)
-    lines = ["# Cloud distributed-KV comparison", "", f"Completed {value['completed_cases']}/{len(results)} planned cases.", "",
+    lines = ["# Cloud distributed-KV comparison", "", f"Executed {value['completed_cases']}/{len(results)} planned cases.", "",
              "Raw per-operation API, response and scheduling latency are preserved; failed/rejected arrivals remain in denominators.", "",
-             repetition_note, "Timing standard deviations describe within-case populations, not run-to-run variability.", "",
-             "| Case/status | Backend | Value B | Cohort | Operation/outcome | N | Case calls/s | API mean µs | API p50 µs | API p95 µs | API p99 µs | Response p99 µs |", "|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+             repetition_note, "Timing standard deviations describe within-case populations, not run-to-run variability.", ""]
+    if value["analysis_classifications"]:
+        lines.append("%d executed cases carry an analysis classification (%s); a classification is not an execution failure." % (
+            len(value["analysis_classifications"]),
+            ", ".join(sorted({item["status"] for item in value["analysis_classifications"]}))))
+        lines.append("")
+    lines += ["| Case/status | Backend | Value B | Cohort | Operation/outcome | N | Case calls/s | API mean µs | API p50 µs | API p95 µs | API p99 µs | Response p99 µs |", "|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"]
     if q0_seals is not None:
         shared = [revisions for revisions in value["bisect_revisions"].values() if len(revisions) > 1]
         lines[2:2] = [value["interpretation"][-1], *(

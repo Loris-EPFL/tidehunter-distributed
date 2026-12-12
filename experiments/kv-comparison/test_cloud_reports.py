@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -936,6 +937,29 @@ class CloudMatrixTests(unittest.TestCase):
             self.assertEqual([row["job"] for row in report["cases"]], jobs)
 
 
+class TerminalStore:
+    """The launcher's read view of the bucket: identity and bytes per key."""
+
+    def __init__(self):
+        self.objects = {}
+
+    def put(self, key, data):
+        self.objects[key] = {"generation": str(len(self.objects) + 1), "data": data,
+                             "sha256": hashlib.sha256(data).hexdigest()}
+        return self.objects[key]
+
+    def head(self, key):
+        item = self.objects[key]
+        return {"name": key, "generation": item["generation"], "size": len(item["data"]),
+                "metadata": {"sha256": item["sha256"]}}
+
+    def get(self, key, generation=None, max_bytes=None):
+        item = self.objects[key]
+        if generation is not None and str(generation) != item["generation"]:
+            raise AssertionError("terminal read used another generation")
+        return item["data"]
+
+
 class CloudReports(unittest.TestCase):
     def failure_fixture(self, root):
         spec = json.loads(Path(cloud.__file__).with_name("cloud-campaign.json").read_text())
@@ -1100,6 +1124,155 @@ class CloudReports(unittest.TestCase):
             self.assertTrue((directory / cloud.CASE_SUMMARY_FILE).is_file())
             self.assertIsNone(instance.admit_case_summary(
                 receipt["job"], {**receipt, "raw_artifacts_validated": False}))
+
+    def export_receipt(self, root):
+        """The receipt a success export of this results root writes."""
+        instance = controller.Controller.__new__(controller.Controller)
+        instance.root = root
+        instance.root_owned = True
+        instance.config = {"spec": {}, "prefix": "p", "source_sha256": "a" * 64,
+                           "binary_blake2b512": "b" * 128}
+        instance.clients = {}
+        instance.monitoring_attempted = False
+        instance.monitoring_complete = False
+        instance.monitoring_events = []
+        instance.remaining = mock.Mock(return_value=100)
+        instance.resource_io_complete = False
+        instance.local_mode = None
+        instance.case_checkpoints = {}
+
+        def archive(root, archive, **kwargs):
+            Path(archive).write_bytes(b"controller-archive")
+            return {}
+
+        with patch.object(controller, "archive_results", side_effect=archive), \
+             patch.object(controller, "upload_object"), \
+             patch.object(controller, "digest", return_value="d" * 64), \
+             patch.object(instance, "monitoring_receipt", return_value={"complete": True}), \
+             patch.object(controller, "persist_json", return_value={"generation": "1"}), \
+             patch.object(instance, "persist") as persisted:
+            instance.export(None)
+        return persisted.call_args.args[1]
+
+    def test_an_exploratory_row_does_not_make_the_export_incomplete(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            classified = {**cloud.case_summary(directory), "status": "exploratory",
+                          "classification": {"source": "replay_memory", "status": "exploratory",
+                                             "reasons": ["unqualified replay peak"]}}
+            with patch.object(cloud, "case_summary", return_value=classified):
+                report = cloud.report(root)
+                exported = self.export_receipt(root)
+        classification = [{"case_id": receipt["job"]["case_id"], "status": "exploratory",
+                           "source": "replay_memory", "reasons": ["unqualified replay peak"]}]
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["completed_cases"], 1)
+        self.assertEqual(report["analysis_classifications"], classification)
+        self.assertEqual(report["cases"][0]["status"], "exploratory")
+        self.assertEqual(exported["status"], "completed")
+        self.assertEqual(exported["analysis_classifications"], classification)
+
+    def test_a_bound_row_written_before_the_classification_field_stays_classified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            legacy = {**cloud.case_summary(directory), "status": "exploratory",
+                      "replay_memory": {"status": "exploratory", "reasons": [],
+                                        "workload_sha256": "c" * 64,
+                                        "qualified_peak_bytes": None, "cap_bytes": 1024}}
+            (root / "matrix.json").write_text(json.dumps({
+                "jobs": [receipt["job"]],
+                "spec": {"replay_memory": {"workloads": {"c" * 64: {"qualified_peak_bytes": None}}}}}))
+            with patch.object(cloud, "case_summary", return_value=legacy):
+                report = cloud.report(root)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["analysis_classifications"], [
+            {"case_id": receipt["job"]["case_id"], "status": "exploratory",
+             "source": "replay_memory",
+             "reasons": ["no reviewed qualified peak in the planned replay memory admission"]}])
+
+    def test_a_failed_cell_makes_the_export_incomplete(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            (directory / "receipt.json").write_text(json.dumps({**receipt, "status": "failed"}))
+            report = cloud.report(root)
+            exported = self.export_receipt(root)
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["completed_cases"], 0)
+        self.assertEqual(report["analysis_classifications"], [])
+        self.assertEqual(report["cases"][0]["status"], "failed")
+        self.assertEqual(exported["status"], "incomplete")
+
+    def terminal_export(self, root, store, *, classified=None):
+        """Export into `store`, then let the launcher pin the terminal receipt."""
+        sys.path.insert(0, str(Path(cloud.__file__).resolve().parents[1] / "gcp-rdma"))
+        import manual_campaign
+        instance = controller.Controller.__new__(controller.Controller)
+        instance.root = root
+        instance.root_owned = True
+        instance.config = {"spec": {}, "prefix": "bench-test", "source_sha256": "a" * 64,
+                           "binary_blake2b512": "b" * 128}
+        instance.clients = {}
+        instance.monitoring_attempted = False
+        instance.monitoring_complete = False
+        instance.monitoring_events = []
+        instance.remaining = mock.Mock(return_value=100)
+        instance.resource_io_complete = False
+        instance.local_mode = None
+        instance.case_checkpoints = {}
+        summarize = cloud.case_summary
+
+        def persist_json(clients, config, key, value, *, replace=False):
+            raw = (json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+                   + "\n").encode()
+            item = store.put(key, raw)
+            return {"key": key, "bytes": len(raw), "sha256": item["sha256"],
+                    "generation": item["generation"]}
+
+        def upload_object(clients, config, key, path, *, deadline_check=None):
+            store.put(key, Path(path).read_bytes())
+            return store.head(key)
+
+        def archive(root, archive, **kwargs):
+            Path(archive).write_bytes(b"controller-archive" * 8)
+            return {}
+
+        with patch.object(cloud, "case_summary",
+                          side_effect=(lambda directory: classified) if classified is not None
+                          else summarize), \
+             patch.object(controller, "archive_results", side_effect=archive), \
+             patch.object(controller, "upload_object", side_effect=upload_object), \
+             patch.object(controller, "persist_json", side_effect=persist_json), \
+             patch.object(controller, "digest",
+                          side_effect=lambda path, *rest: hashlib.sha256(
+                              Path(path).read_bytes()).hexdigest()), \
+             patch.object(instance, "monitoring_receipt", return_value={"complete": True}):
+            instance.export(None)
+        return manual_campaign._terminal_export(
+            store, {"run_id": "bench-test", "source_sha256": "a" * 64},
+            {"binary_blake2b512": "b" * 128}, require_complete=True)
+
+    def test_a_complete_window_with_a_classified_row_passes_the_terminal_export(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            classified = {**cloud.case_summary(directory), "status": "exploratory",
+                          "classification": {"source": "replay_memory", "status": "exploratory",
+                                             "reasons": ["unqualified replay peak"]}}
+            references = self.terminal_export(root, TerminalStore(), classified=classified)
+        self.assertEqual(set(references), {"bench-test/results/receipt.json",
+                                           "bench-test/results/controller.tar.gz",
+                                           "bench-test/results/controller-inventory.json"})
+
+    def test_a_failed_cell_is_refused_by_the_terminal_export(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            (directory / "receipt.json").write_text(json.dumps({**receipt, "status": "failed"}))
+            with self.assertRaisesRegex(ValueError, "provenance mismatch"):
+                self.terminal_export(root, TerminalStore())
 
     def checkpoint_fixture(self, root):
         """Two completed cases staged as the controller's per-cell checkpoints."""
