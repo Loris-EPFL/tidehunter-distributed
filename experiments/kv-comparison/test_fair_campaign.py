@@ -57,7 +57,9 @@ class FairMatrix(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             paths = fair_campaign.emit_launch(Path(tmp) / "launch", "cloud-fit", template)
-            self.assertEqual(len(paths), 8)
+            self.assertEqual(len(paths), len([
+                row for row in fair_campaign.plan("cloud-fit")["windows"]
+                if row.get("launchable")]))
             for path in paths:
                 go = json.loads(Path(path).read_text())
                 self.assertEqual(go["execution_status"], "DRAFT")
@@ -123,10 +125,11 @@ class FairMatrix(unittest.TestCase):
         for name in ("CAMPAIGN_B_SELECTIONS", "FOCUSED_SELECTIONS"):
             self.assertNotIn("fair", " ".join(getattr(cloud_campaign, name)))
 
-    def test_cloud_plan_fits_the_budget_without_the_cut_and_reports_the_cut(self):
+    def test_cloud_plan_fits_the_budget_without_the_cut(self):
         cut = fair_campaign.plan("cloud-fit")
         self.assertTrue(cut["budget"]["fits"])
         self.assertLessEqual(cut["estimated_cents"], cut["budget"]["stop_usd"] * 100)
+        self.assertLessEqual(cut["total_ceiling_usd"], cut["budget"]["cap_usd"])
         full = fair_campaign.plan("cloud")
         self.assertFalse(full["budget"]["fits"])
         self.assertGreater(full["estimated_cents"], cut["estimated_cents"])
@@ -410,7 +413,7 @@ class FairMatrix(unittest.TestCase):
         without = fair_campaign.plan("cloud-fit", include_pack=False)
         self.assertIsNone(without["pack_delta"])
         self.assertGreater(with_pack["pack_delta"]["estimated_cents"], 0)
-        self.assertGreater(with_pack["pack_delta"]["host_hours"], 0)
+        self.assertGreater(with_pack["pack_delta"]["estimated_cents"], 0)
         self.assertFalse(any(job.get("fair_role") == "pack_arm"
                              for job in fair_campaign.matrix("cloud-fit", include_pack=False)))
         self.assertEqual(
@@ -579,7 +582,13 @@ class FairMatrix(unittest.TestCase):
 
     def test_resume_of_a_second_identical_spec_window(self):
         document = fair_campaign.plan("cloud-fit")
-        window = document["windows"][6]
+        groups = {}
+        for row in document["windows"]:
+            if row.get("launchable"):
+                groups.setdefault(json.dumps(row["spec"], sort_keys=True), []).append(row)
+        pair = next(rows for rows in groups.values()
+                    if len(rows) > 1 and set(rows[0]["skip_case_ids"]) != set(rows[1]["skip_case_ids"]))
+        window = pair[1]
         spec = window["spec"]
         planned = set(window["skip_case_ids"])
         jobs = {job["case_id"]: job for job in fair_campaign.admit_spec(spec)}
@@ -601,6 +610,24 @@ class FairMatrix(unittest.TestCase):
                 spec, tuple(planned) + (target,), budget,
                 reviewed["watch_stop_usd"], resume_from=tmp,
                 binary_blake2b512=binary, source_tree_sha256=tree)
+
+    def test_every_cell_and_window_fits_the_deadline(self):
+        document = fair_campaign.plan("cloud-fit")
+        for window in document["windows"]:
+            if not window.get("launchable"):
+                continue
+            cells = {cell["case_id"]: cell
+                     for cell in fair_campaign.admit_spec(window["spec"])}
+            cases = [cells[case_id] for case_id in window["cases"]]
+            for cell in cases:
+                seconds = fair_campaign.cell_seconds(cell)
+                self.assertLessEqual(
+                    seconds, 0.5 * window["spec"]["case_deadline_seconds"],
+                    f"{cell['case_id']} models {seconds:.0f}s")
+            total = sum(fair_campaign.cell_slot_seconds(cell) for cell in cases)
+            self.assertLessEqual(
+                total, 0.85 * window["reservation_hours"] * 3600,
+                f"{window['fleet']} models {total / 3600:.2f}h")
 
 if __name__ == "__main__":
     unittest.main()

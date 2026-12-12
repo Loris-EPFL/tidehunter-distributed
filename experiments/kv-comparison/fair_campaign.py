@@ -177,11 +177,14 @@ PROFILES = {
         "replay_seconds": 60,
         "in_memory_bytes": CLOUD_IN_MEMORY_BYTES,
         "in_memory_keys_max": CLOUD_IN_MEMORY_KEYS_MAX,
-        "closed_loop_calls": CLOSED_LOOP_CALLS,
+        # The measured model needs the full matrix cut: 1,000,000 measured
+        # member operations per cell (the warm-up stays 262,144), a 3-step
+        # capacity ladder and no Q4 equal-resource variant.
+        "closed_loop_calls": 1_000_000,
         "closed_loop_warmup": CLOSED_LOOP_WARMUP_OPERATIONS,
-        "ladder_rates": CLOUD_LADDER_RATES,
-        "omit_questions": ("q3",),
-        "q1_concurrencies": (1, 8),
+        "ladder_rates": (10_000, 50_000, 100_000),
+        "omit_questions": ("q3", "q4"),
+        "q1_concurrencies": (1,),
         "windows": {"default": None},
     },
     "desktop": {
@@ -345,6 +348,10 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
           seconds=0, warmup_seconds=0, sealed=None, members=1):
     job = _base(backend, owners)
     job.update(copy.deepcopy(shape))
+    if members == 1 and job.get("mix", {}).get("get_many"):
+        # A get_many call carries its batch; divide the call budget by the
+        # width so every Q1 cell does the same logical member work.
+        members = max(1, job.get("batch_size", 1))
     job["offered_ops_per_second"] = shape.get("offered_ops_per_second")
     if job["offered_ops_per_second"] is None:
         job["caller_dispatch"] = True
@@ -1166,32 +1173,43 @@ def emit_desktop_configs(directory):
 # at 1 KiB. They are not results; the dry run uses them to bound fleet-hours.
 FLEET_MACHINE = CLOUD_MACHINE
 FLEET_OVERHEAD_SECONDS = 45 * 60
-IN_MEMORY_CELL_OVERHEAD_SECONDS = 120
+IN_MEMORY_CELL_OVERHEAD_SECONDS = 100
+# One cell's slot also carries systemd start/stop, checkpoint export and the
+# slot gate: campaign-B window-1 attempt 5 measured 585.8 s slot against a
+# 496.4 s case span for the 64 B read c1 cell (CAMPAIGN-LOG.md), 89.4 s.
+SLOT_CELL_OVERHEAD_SECONDS = 90
 SEALED_CELL_OVERHEAD_SECONDS = 300
 REPLAY_CELL_SECONDS = 660
 SEALED_PREPARE_BYTES_PER_SECOND = 120 * 1024**2
 SEALED_NATIVE_PREPARE_BYTES_PER_SECOND = 400 * 1024**2
-PLAN_PUT_RATE = {
-    ("native", 64): 1_200_000, ("native", 512): 1_000_000,
-    ("native", 1024): 740_000, ("native", 8192): 100_000,
-    ("distributed", 64): 140_000, ("distributed", 512): 120_000,
-    ("distributed", 1024): 119_000, ("distributed", 8192): 30_000,
+# Closed-loop c1 rates in calls/s, measured on campaign-B GCP cells:
+# w4-k-cells.md (distributed) and w4-k-twin-cells.md (native). Per-caller
+# rates are the c8/c16 measurements divided by their caller count; get_many
+# rates come from the many8-1k c8 (55k calls/s) and many32-8k c16 (23k calls/s)
+# cells scaled to 32-key calls. Concurrency multiplies the rate (Little's law
+# between the measured c1 and c8/c16 points).
+C1_READ = {
+    ("native", 64): 76_000, ("native", 512): 60_000,
+    ("native", 1024): 60_000, ("native", 8192): 40_000,
+    ("distributed", 64): 12_000, ("distributed", 512): 10_000,
+    ("distributed", 1024): 11_800, ("distributed", 8192): 8_000,
 }
-PLAN_READ_RATE = {
-    ("native", 64): 610_000, ("native", 512): 550_000,
-    ("native", 1024): 610_000, ("native", 8192): 300_000,
-    ("distributed", 64): 100_000, ("distributed", 512): 98_000,
-    ("distributed", 1024): 98_000, ("distributed", 8192): 50_000,
+C1_PUT = {
+    ("native", 64): 55_000, ("native", 512): 45_000,
+    ("native", 1024): 35_000, ("native", 8192): 10_000,
+    ("distributed", 64): 12_000, ("distributed", 512): 10_000,
+    ("distributed", 1024): 12_000, ("distributed", 8192): 8_000,
 }
-PLAN_GET_MANY_RATE = {("native", 1024): 286_000, ("distributed", 1024): 55_000}
-PLAN_BATCH_RATE = {
-    ("native", 32): 150_000, ("native", 256): 50_000,
-    ("distributed", 32): 60_000, ("distributed", 256): 20_000,
+C1_GET_MANY = {
+    ("native", 64): 12_000, ("native", 512): 10_000,
+    ("native", 1024): 8_000, ("native", 8192): 3_000,
+    ("distributed", 64): 4_000, ("distributed", 512): 3_000,
+    ("distributed", 1024): 1_700, ("distributed", 8192): 1_400,
 }
-# The distributed index keeps its own default: 5 % value-WAL reclaim on both
-# backends, 100 % for the coordinator index only. No fair cell requests a
-# post-measurement relocation pass, so both backends run with the same request
-# (none) and the same engine defaults (`tidehunter/src/config.rs`).
+C1_BATCH = {("native", 32): 8_000, ("native", 256): 2_000,
+            ("distributed", 32): 2_000, ("distributed", 256): 500}
+
+
 RELOCATION = cloud_campaign.RELOCATION_EVIDENCE
 FAMILY_ORDER = {"mem": 0, "q4": 1, "q3": 2}
 
@@ -1348,20 +1366,24 @@ def admit_spec(spec):
     return cells
 
 
-def _operation_rate(job):
-    kind = "native" if job["backend"] == "native" else "distributed"
+def _c1_rate(job, *, kind=None):
+    kind = kind or ("native" if job["backend"] == "native" else "distributed")
     mix = job.get("mix") or {}
+    value_size = job["value_size"]
     if mix.get("put_batch"):
-        return PLAN_BATCH_RATE[(kind, job["batch_size"])]
+        return C1_BATCH[(kind, job["batch_size"])]
     if mix.get("get_many"):
-        return PLAN_GET_MANY_RATE.get((kind, job["value_size"]),
-                                      PLAN_READ_RATE[(kind, job["value_size"])])
+        return C1_GET_MANY[(kind, value_size)]
     if mix.get("put") and mix.get("read"):
-        return min(PLAN_PUT_RATE[(kind, job["value_size"])],
-                   PLAN_READ_RATE[(kind, job["value_size"])])
+        return min(C1_PUT[(kind, value_size)], C1_READ[(kind, value_size)])
     if mix.get("put"):
-        return PLAN_PUT_RATE[(kind, job["value_size"])]
-    return PLAN_READ_RATE[(kind, job["value_size"])]
+        return C1_PUT[(kind, value_size)]
+    return C1_READ[(kind, value_size)]
+
+
+def _operation_rate(job):
+    """Closed-loop throughput at this cell's concurrency (Little's law)."""
+    return _c1_rate(job) * max(1, int(job.get("concurrency", 1)))
 
 
 def sealed_prepare_seconds(job):
@@ -1373,17 +1395,24 @@ def sealed_prepare_seconds(job):
     return job["keys"] * job["value_size"] / rate
 
 
+def cell_slot_seconds(job):
+    """The billed slot time of one cell: its case span plus slot overhead."""
+    return cell_seconds(job) + SLOT_CELL_OVERHEAD_SECONDS
+
+
 def cell_seconds(job):
-    """Planning bound of one cell's wall-clock time on its fleet."""
+    """Planning bound of one cell's case wall-clock time on its fleet."""
     if job.get("case_kind") == "mainnet_replay":
         return REPLAY_CELL_SECONDS
     kind = "native" if job["backend"] == "native" else "distributed"
     preload = 0
     if job.get("dataset_kind") != "sealed":
-        preload = job["keys"] / PLAN_PUT_RATE[(kind, job["value_size"])]
+        preload = job["keys"] / (_c1_rate({**job, "mix": {"put": 100}},
+                                          kind=kind) * 8)
     else:
         # The reopen verifies every key before the measured phase.
-        preload = job["keys"] / PLAN_READ_RATE[(kind, job["value_size"])]
+        preload = job["keys"] / (_c1_rate({**job, "mix": {"read": 100}},
+                                          kind=kind) * 8)
     if job.get("measurement_seconds"):
         active = job["measurement_seconds"] + (job.get("warmup_seconds") or 0)
     else:
@@ -1398,7 +1427,7 @@ def _pack(cells, limit):
     """Greedy windows of at most `limit` seconds of modeled cell time."""
     windows, current, total = [], [], 0.0
     for cell in cells:
-        cost = cell_seconds(cell)
+        cost = cell_slot_seconds(cell)
         if current and total + cost > limit:
             windows.append(current)
             current, total = [], 0.0
@@ -1424,7 +1453,7 @@ def fleet_plan(fleet):
             prepared.setdefault(cell["sealed_dataset"]["source_id"], cell)
     windows = []
     for index, cells in enumerate(_pack(fleet["cells"], limit_seconds)):
-        modeled = sum(cell_seconds(cell) for cell in cells)
+        modeled = sum(cell_slot_seconds(cell) for cell in cells)
         if index == 0:
             modeled += sum(sealed_prepare_seconds(cell) for cell in prepared.values())
         hours = _reservation_hours(modeled)
@@ -1667,7 +1696,7 @@ def plan(profile_name="cloud", *, value=None, include_pack=True):
             prepared = {cell["sealed_dataset"]["source_id"]: cell
                         for cell in fleet["cells"]
                         if cell.get("dataset_kind") == "sealed"}
-            cost = sum(cell_seconds(cell) for cell in fleet["cells"])
+            cost = sum(cell_slot_seconds(cell) for cell in fleet["cells"])
             cost += sum(sealed_prepare_seconds(cell) for cell in prepared.values())
             planned.append({"fleet": fleet["selection"], "family": "q3",
                             "launchable": False, "hosts": fleet["hosts"],
@@ -1714,9 +1743,9 @@ def plan(profile_name="cloud", *, value=None, include_pack=True):
                                         {"cells": 0, "host_hours": 0.0,
                                          "estimated_cents": 0})
         entry["cells"] += 1
-        entry["host_hours"] += hosts * cell_seconds(job) / 3600
+        entry["host_hours"] += hosts * cell_slot_seconds(job) / 3600
         entry["estimated_cents"] += _price_cents(
-            cell_seconds(job), hosts, budget["campaign"])
+            cell_slot_seconds(job), hosts, budget["campaign"])
     return {
         "profile": profile_name,
         "cells": len(jobs),
@@ -1751,7 +1780,7 @@ def plan(profile_name="cloud", *, value=None, include_pack=True):
         "per_question": per_question,
         "first_refused_window": next(
             ({"index": index, "fleet": row["fleet"],
-              "spent_cents": row["budget"].get("spent_cents")}
+              "spent_cents": (row.get("budget") or {}).get("spent_cents")}
              for index, row in enumerate(planned, start=1)
              if not row.get("launchable")), None),
     }
