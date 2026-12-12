@@ -310,6 +310,15 @@ Changes to production modules are narrow seams:
   subsystems are removed; a foreign link refuses the removal.
 - The driver refuses to run if any rehearsal address already exists or if the
   interface already exists.
+- The owner database is the loop ext4 image
+  `/var/lib/th-reh/img/lab-ext4.img`. The image and the rehearsal trees live in
+  the nested Btrfs subvolumes `/var/lib/th-reh` and `/var/lib/th-reh/img`,
+  which no Snapper config covers, so a root snapshot pins neither the image nor
+  the stores. `rehearse_kv.preflight` refuses an image inside a snapshotted
+  subvolume and a run with less than `TH_DISK_FLOOR_GIB` (20 GiB) free on the
+  backing filesystem; `experiments/gcp-rdma/provision_lab_image.py` creates or
+  checks the image with the same preflight. The mount keeps loop discard and
+  `fstrim /var/lib/th-reh/ext4` returns the freed ext4 blocks to Btrfs.
 - `teardown.json` records containers, subsystems, ports, hosts, controllers,
   interfaces, owner storage, the rxe device and `empty`. A non-empty report
   fails the command.
