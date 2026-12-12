@@ -434,3 +434,79 @@ Final package built from clean `eb592a4b` on branch `w4/e2a-measurement`
    own reservation again (for example USD 120.84 for the six-host `mem_5`
    window); the remaining budget after the plan is 290 - 262.85 = USD 27.15, so
    a rerun needs a new owner decision or a skipped window.
+
+## 9. Resume a window from its failed cell
+
+A resumed window never restarts completed cases. The launcher keeps each
+attempt in its own output directory (`<output_root>/<stem>`), and the controller
+exports a controller archive at `<attempt>/results/controller.tar.gz` whose
+members are `cases/<case_id>/receipt.json` (some attempts also leave an
+extracted `results/cases/` tree; admission reads either).
+
+1. List the completed cases of the failed attempt and the plan's own skip set:
+
+   ```sh
+   PREV=/home/hybr1d/th/fl/out/01-fair_cloudfit_mem_1
+   python3 - <<'PY'
+   import glob, json
+   import tarfile
+   with tarfile.open("/home/hybr1d/th/fl/out/01-fair_cloudfit_mem_1/results/controller.tar.gz") as stream:
+       done = [json.load(stream.extractfile(m)) for m in stream.getmembers()
+               if m.name.startswith("cases/") and m.name.endswith("/receipt.json")]
+   print(sorted(r["job"]["case_id"] for r in done if r.get("status") == "completed"))
+   PY
+   jq '.windows[] | select(.fleet=="fair_cloudfit_mem_1" and .reservation_hours==5) | .skip_case_ids' \
+     /home/hybr1d/th/fl/launch/plan.json
+   ```
+
+2. Edit only that window's GO: set `arguments.skip_case_ids` to the plan skip
+   set plus the completed case IDs, and set `arguments.resume_from` to the
+   previous attempt directory (`$PREV`). Do not change the spec, package,
+   revision, budget document or `max_distance`. Keep the old attempt.
+
+3. Admission accepts the superset only when every added ID belongs to this
+   window and `$PREV` holds a completed receipt for the same job document, the
+   same binary Blake2b and the same package tree; any other added ID, a missing
+   receipt, a mismatched job or a changed package is refused before a lease.
+   The budget floor stays the plan's cumulative estimate.
+
+4. After the resumed attempt finishes, merge the attempts into one results tree
+   and one `comparison.csv`. The expected IDs are the window's `cases` from
+   `plan.json`:
+
+   ```sh
+   jq '.windows[] | select(.fleet=="fair_cloudfit_mem_1" and .reservation_hours==5) | .cases' \
+     /home/hybr1d/th/fl/launch/plan.json > /tmp/window-cases.json
+   NEW=/home/hybr1d/th/fl/out/01-fair_cloudfit_mem_1-resume
+   for attempt in "$PREV" "$NEW"; do
+     mkdir -p "$attempt/results-extracted"
+     tar -xzf "$attempt/results/controller.tar.gz" -C "$attempt/results-extracted"
+   done
+   python3 experiments/kv-comparison/cloud_campaign.py merge-attempts \
+     --attempt "$PREV/results-extracted" --attempt "$NEW/results-extracted" \
+     --expected /tmp/window-cases.json --output /home/hybr1d/th/fl/out/01-merged
+   ```
+
+   Duplicates with differing evidence and missing expected cases are refused;
+   identical duplicates are kept once. The merged tree holds `cases/`,
+   `comparison.csv`, and `placement.json` when the attempts carry it.
+
+## 10. Compact placement fallback
+
+Every emitted GO pins `arguments.config.max_distance: 1`; admission accepts 1,
+2 or 3. Raise it only for a GCP capacity/placement refusal at create time:
+
+1. The failure must be `ZONE_RESOURCE_POOL_EXHAUSTED` or `RESOURCE_EXHAUSTED`
+   from `instances.create`, or a resource-policy placement refusal. Any other
+   error, or a failure after a host exists, is not a fallback: run the normal
+   teardown.
+2. Verify the window state: `cleanup_verified: true`, no `bench-*` instance or
+   disk from the run, and no `bench-<run>-placement` policy. If any host
+   existed, complete teardown and record its spend first.
+3. Delete that window's `state.json` (keep the control log as evidence), edit
+   only `arguments.config.max_distance` to 2 (then 3) and rerun the same GO.
+   `campaign_identity` binds the spec, revision and package, not the config, so
+   the ledger identity is unchanged; the budget gate does not read the distance.
+4. The code refuses a recorded state whose policy distance differs from the
+   GO, so a stale policy cannot be reused. If the policy or a host cannot be
+   verified absent, stop. If distance 3 is refused, stop and report.

@@ -1492,12 +1492,60 @@ def fair_budget_document(value=None):
     return {"campaign": fair}
 
 
-def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_usd=None):
+def _job_digest(job):
+    import hashlib
+    return hashlib.sha256(json.dumps(job, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _resume_receipt(root, case_id):
+    """The per-case receipt of one previous attempt, extracted or in its archive."""
+    root = Path(root)
+    for path in (root / "results" / "cases" / case_id / "receipt.json",
+                 root / "cases" / case_id / "receipt.json",
+                 *sorted(root.glob("results/**/" + case_id + "/receipt.json"))):
+        if path.is_file():
+            return json.loads(path.read_text())
+    import tarfile
+    for archive in (root / "results" / "controller.tar.gz",
+                    root / "controller.tar.gz"):
+        if not archive.is_file():
+            continue
+        try:
+            with tarfile.open(archive) as stream:
+                member = stream.getmember("cases/" + case_id + "/receipt.json")
+                return json.loads(stream.extractfile(member).read())
+        except (KeyError, tarfile.TarError):
+            continue
+    return None
+
+
+def _resume_evidence(root, case_id, job, binary_blake2b512, source_tree_sha256):
+    """True when a previous attempt completed this exact case with this package."""
+    root = Path(root)
+    try:
+        receipt = _resume_receipt(root, case_id)
+        state = json.loads((root / "state.json").read_text())
+        package = state.get("package") or {}
+        return (isinstance(receipt, dict)
+                and receipt.get("status") == "completed"
+                and _job_digest(receipt.get("job")) == _job_digest(job)
+                and receipt.get("binary_blake2b512") == binary_blake2b512
+                and package.get("source_tree_sha256") == source_tree_sha256)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_usd=None,
+                        *, resume_from=None, binary_blake2b512=None,
+                        source_tree_sha256=None):
     """Admit one fair window against its own money, never campaign B's.
 
     A missing document, a different watch stop, or a `spent_usd` below the
-    plan's cumulative estimate for this exact window (same spec and same skips)
-    is refused. A higher `spent_usd` is the measured spend of earlier windows.
+    plan's cumulative estimate for this exact window is refused. A higher
+    `spent_usd` is the measured spend of earlier windows. A resumed window may
+    add case IDs to the plan's skip set only when each added ID belongs to this
+    window and `resume_from` holds a completed receipt for the same job, binary
+    and package tree.
     """
     if not isinstance(budget_value, dict):
         raise ValueError("a fair window requires its own budget document")
@@ -1525,18 +1573,52 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
                  "note": campaign.get("note", reviewed.get("note"))}
     profile = selection_profile(spec["selection"])
     skips = set(skip_case_ids or ())
-    for window in plan(profile)["windows"]:
-        if not window.get("launchable"):
-            continue
-        if (window["spec"] == spec
-                and set(window["skip_case_ids"]) == skips):
+    windows = [window for window in plan(profile)["windows"]
+               if window.get("launchable") and window["spec"] == spec]
+    # A profile can split one matrix into windows that share a spec but not a
+    # skip set; the exact plan skip set identifies the intended window.
+    for window in windows:
+        if set(window["skip_case_ids"]) == skips:
             required = window["budget"]["spent_cents"] / 100
             if validated["spent_usd"] + 1e-9 < required:
                 raise ValueError(
                     f"fair spent_usd {validated['spent_usd']:.2f} is below the "
                     f"plan's cumulative estimate {required:.2f} for this window")
             return validated
-    raise ValueError("fair window does not match its reviewed plan")
+    extra = None
+    candidate = None
+    for window in windows:
+        planned = set(window["skip_case_ids"])
+        if not skips.issuperset(planned) or planned == skips:
+            continue
+        added = skips - planned
+        if not added <= set(window["cases"]):
+            continue
+        if candidate is None or len(planned) > len(set(candidate["skip_case_ids"])):
+            candidate, extra = window, added
+    if candidate is None:
+        if any(skips.issuperset(set(window["skip_case_ids"]))
+               and set(window["skip_case_ids"]) != skips for window in windows):
+            raise ValueError("fair window skip set names a case of another window")
+        raise ValueError("fair window skip set differs from its reviewed plan")
+    if (resume_from is None or not isinstance(binary_blake2b512, str)
+            or not isinstance(source_tree_sha256, str)):
+        raise ValueError("a resumed fair window requires resume_from, the binary "
+                         "Blake2b and the package tree")
+    reviewed = {job["case_id"]: job for job in admit_spec(spec)}
+    for case_id in sorted(extra):
+        if (case_id not in reviewed
+                or not _resume_evidence(resume_from, case_id, reviewed[case_id],
+                                        binary_blake2b512, source_tree_sha256)):
+            raise ValueError(
+                f"resumed case {case_id} lacks completed evidence for this job, "
+                "binary and package tree in resume_from")
+    required = candidate["budget"]["spent_cents"] / 100
+    if validated["spent_usd"] + 1e-9 < required:
+        raise ValueError(
+            f"fair spent_usd {validated['spent_usd']:.2f} is below the "
+            f"plan's cumulative estimate {required:.2f} for this window")
+    return validated
 
 
 def admit_window(window, *, spent_cents=0, value=None):

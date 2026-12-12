@@ -5842,6 +5842,61 @@ def write_csv_report(root, results):
                 writer.writerow(flat)
 
 
+def merge_attempts(attempts, output, expected_case_ids):
+    """Union one window's per-case results across attempts into one tree.
+
+    A case may appear in more than one attempt only with identical evidence
+    (same job document, binary and status); a differing duplicate or a missing
+    expected case is refused. `comparison.csv` is regenerated from the union.
+    """
+    import hashlib
+    import shutil
+    output = Path(output)
+    if output.exists():
+        raise ValueError("merge output must not exist")
+    expected = set(expected_case_ids)
+    chosen, identities, placements = {}, {}, {}
+    for attempt in attempts:
+        root = Path(attempt)
+        cases = root / "cases"
+        if not cases.is_dir():
+            raise ValueError("attempt lacks a cases directory: " + str(root))
+        for directory in sorted(cases.iterdir()):
+            if not directory.is_dir():
+                continue
+            receipt_path = directory / "receipt.json"
+            if not receipt_path.is_file():
+                continue
+            receipt = json.loads(receipt_path.read_text())
+            identity = hashlib.sha256(json.dumps(
+                {"job": receipt.get("job"), "binary_blake2b512": receipt.get("binary_blake2b512"),
+                 "status": receipt.get("status")}, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest()
+            case_id = directory.name
+            if case_id in identities and identities[case_id] != identity:
+                raise ValueError("case has differing evidence across attempts: " + case_id)
+            identities[case_id] = identity
+            chosen.setdefault(case_id, directory)
+        placement = root / "placement.json"
+        if placement.is_file():
+            value = json.loads(placement.read_text())
+            if placements and placements != value:
+                raise ValueError("attempts disagree on fleet placement")
+            placements = value
+    missing = expected - set(chosen)
+    if missing:
+        raise ValueError("merge lacks expected cases: " + ", ".join(sorted(missing)))
+    (output / "cases").mkdir(parents=True, exist_ok=False)
+    for case_id in sorted(chosen):
+        shutil.copytree(chosen[case_id], output / "cases" / case_id)
+    if placements:
+        (output / "placement.json").write_text(json.dumps(placements, indent=2, sort_keys=True) + "\n")
+    results = [summarize_case(output / "cases" / case_id) for case_id in sorted(chosen)]
+    write_csv_report(output, results)
+    return {"cases": sorted(chosen), "merged": len(chosen) - len(expected & set(chosen)),
+            "output": str(output)}
+
+
 def read_diagnostic_report(rows):
     """Render independent sampled-prefix stage populations without pooling clocks."""
     lines = ["", "## Read-stage diagnostics", "",
@@ -6243,7 +6298,16 @@ def main():
                       help="independent libvalkey scalar and batch diagnostic cohorts")
     summary = commands.add_parser("report")
     summary.add_argument("--root", type=Path, required=True)
+    merge = commands.add_parser("merge-attempts")
+    merge.add_argument("--attempt", type=Path, action="append", required=True)
+    merge.add_argument("--expected", type=Path, required=True,
+                       help="JSON list of the window's case IDs")
+    merge.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.action == "merge-attempts":
+        expected = json.loads(args.expected.read_text())
+        print(json.dumps(merge_attempts(args.attempt, args.output, expected), sort_keys=True))
+        return 0
     if args.action == "plan":
         if args.mode == "focused":
             if args.backends is not None or any(value is not None for value in

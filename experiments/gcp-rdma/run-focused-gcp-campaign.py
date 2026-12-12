@@ -38,8 +38,13 @@ budget_value = (json.loads(Path(go['budget_document']).read_text())
 if (isinstance(args['spec'].get('selection'), str)
         and args['spec']['selection'].startswith('fair_')):
     import fair_campaign
+    package_receipt = json.loads(
+        (Path(args['package_dir']) / 'package-receipt.json').read_text())
     budget_value = {"campaign": fair_campaign.admit_window_budget(
-        args['spec'], args.get('skip_case_ids', ()), budget_value, watch_stop_usd)}
+        args['spec'], args.get('skip_case_ids', ()), budget_value, watch_stop_usd,
+        resume_from=args.get('resume_from'),
+        binary_blake2b512=package_receipt.get('binary_blake2b512'),
+        source_tree_sha256=go.get('source_tree_sha256'))}
 # The local rehearsal flag never reaches a cloud campaign. The keyword is
 # refused both as a GO argument and inside the submitted spec, before any
 # output directory, lease or reservation exists.
