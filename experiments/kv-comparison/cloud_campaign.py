@@ -277,6 +277,14 @@ def owner_receipt_is_fresh(previous, receipt):
 def runtime_options(config):
     options = config["backend"]["options"]
     if config.get("workload", {}).get("kind") == "sui_mainnet_replay":
+        if config["backend"].get("kind") == "native":
+            # A native replay opens the three node DBs in process and carries
+            # the native adapter's flat options. The workload still runs only
+            # the perpetual node DB, so the scope check stays meaningful.
+            if config["workload"].get("node_databases") != [0]:
+                raise ValueError(
+                    "native replay requires exactly the perpetual node database")
+            return options
         databases = options.get("databases")
         if not isinstance(databases, list) or len(databases) != 1 or databases[0].get("db_id") != 0:
             raise ValueError("cloud replay requires exactly the perpetual node database")

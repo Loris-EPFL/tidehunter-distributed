@@ -387,6 +387,18 @@ class WriteEngineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "archive exceeds3GB"):
                 campaign._nvmeof_p9_write_engine()
 
+    def test_native_replay_options_are_flat_and_keep_the_perpetual_scope(self):
+        config = {"backend": {"kind": "native",
+                               "options": {"path": "/tmp/db",
+                                           "durability": "page_cache"}},
+                  "workload": {"kind": "sui_mainnet_replay",
+                               "node_databases": [0]}}
+        self.assertIs(campaign.runtime_options(config), config["backend"]["options"])
+        wrong = copy.deepcopy(config)
+        wrong["workload"]["node_databases"] = [1]
+        with self.assertRaisesRegex(ValueError, "perpetual node database"):
+            campaign.runtime_options(wrong)
+
     def test_replay_config_and_result_counts(self):
         for job in campaign.make_focused_matrix(SELECTION):
             if job["case_kind"] != "mainnet_replay":
