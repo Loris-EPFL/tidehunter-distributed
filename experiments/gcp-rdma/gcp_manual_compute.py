@@ -550,7 +550,7 @@ class Compute:
         self.config, self.state, self.state_path, self.execute = config, state, state_path, execute
         self._cleanup_until = None
         if (config.get('project_id') != PROJECT or config.get('service_account') != GUEST_SERVICE_ACCOUNT
-                or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'} or config.get('max_distance') not in (1, 2, 3)):
+                or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'} or type(config.get('max_distance')) is not int or config.get('max_distance') not in (1, 2, 3)):
             raise ValueError('unreviewed Compute configuration')
         if not re.fullmatch(r'bench-[0-9a-f]{16}', state.get('run_id', '')):
             raise ValueError('invalid run identity')
@@ -698,7 +698,7 @@ class Compute:
                                   'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']}, sort_keys=True)
         return (obj.get('name') == rec['name'] and _end(obj.get('region'), REGION)
                 and rec.get('description') == description and obj.get('description') == description
-                and group.get('collocation') == 'COLLOCATED' and group.get('maxDistance') == self.config['max_distance']
+                and group.get('collocation') == 'COLLOCATED' and group.get('maxDistance') == rec.get('max_distance', self.config['max_distance'])
                 and (not require_id or _id(obj.get('id')) == _id(rec.get('id'))))
 
     async def create_policy(self):
@@ -711,7 +711,8 @@ class Compute:
         self._live()
         rec = {'name': name, 'region': REGION, 'description': json.dumps(
             {'run': self.state['run_id'], 'source': self.state['source_sha256'],
-             'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']}, sort_keys=True), 'uncertain': True}
+             'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']}, sort_keys=True),
+               'max_distance': self.config['max_distance'], 'uncertain': True}
         self.state['policy'] = rec
         self._save()
         command = ['beta', 'compute', 'resource-policies', 'create', 'group-placement', name,
@@ -1281,6 +1282,10 @@ def _recorded_fleet(config, args, *, rebind=False):
         raise ValueError('recorded fleet campaign or host count differs from this command')
     if state.get('role', 'campaign') != args.role:
         raise ValueError('recorded fleet role differs from this command')
+    policy = state.get('policy') or {}
+    if policy and policy.get('max_distance', config['max_distance']) != config['max_distance']:
+        raise ValueError('recorded fleet placement distance differs from this command; '
+                         'verify cleanup and use a fresh state before a fallback rerun')
     recorded_stage = state.get('stage', 'campaign')
     if args.stage is not None and args.stage != recorded_stage:
         raise ValueError('recorded fleet stage differs from this command')

@@ -219,6 +219,8 @@ def validate_runtime(config):
         raise RuntimeSafetyError('numeric project number required')
     if not isinstance(config.get('package'), dict) or not isinstance(config.get('spec'), dict):
         raise RuntimeSafetyError('package and spec required')
+    if 'placement' in config:
+        _placement(config['placement'])
     grace = config.get('poweroff_grace_seconds', 600)
     hard_cap = config.get('poweroff_hard_cap_seconds', 3600)
     if (type(grace) is not int or type(hard_cap) is not int or grace < 0
@@ -352,11 +354,38 @@ def validate_runtime(config):
     return config
 
 
+def _placement(value):
+    """Validate the recorded physical placement of one admitted fleet."""
+    if not isinstance(value, dict) or set(value) != {'max_distance', 'policy', 'instances'}:
+        raise RuntimeSafetyError('placement requires max_distance, policy and instances')
+    distance = value['max_distance']
+    if type(distance) is not int or distance not in (1, 2, 3):
+        raise RuntimeSafetyError('placement max_distance must be 1, 2 or 3')
+    policy = value['policy']
+    if (not isinstance(policy, dict) or set(policy) != {'name', 'id'}
+            or any(item is not None and not isinstance(item, str) for item in policy.values())):
+        raise RuntimeSafetyError('invalid placement policy identity')
+    instances = value['instances']
+    if not isinstance(instances, dict):
+        raise RuntimeSafetyError('placement instances must be an object')
+    for name, record in instances.items():
+        if (not isinstance(name, str)
+                or not isinstance(record, dict)
+                or set(record) != {'instance_id', 'physical_host', 'physical_host_topology'}
+                or any(record[key] is not None and not isinstance(record[key], str)
+                       for key in ('instance_id', 'physical_host'))
+                or (record['physical_host_topology'] is not None
+                    and not isinstance(record['physical_host_topology'], dict))):
+            raise RuntimeSafetyError('invalid placement instance record')
+    return value
+
+
 def build_runtime_config(launch_config, fleet, package_receipt, spec, deadline_utc, **optional):
     run_id = optional.pop('run_id', launch_config.get('run_id'))
     source_sha256 = package_receipt.get('source_sha256')
     campaign_deadline = optional.pop('campaign_deadline_utc', None)
     policy = optional.pop('placement_policy', None)
+    placement = optional.pop('placement', None)
     guest_roots = optional.pop('guest_roots', None)
     if campaign_deadline is None:
         campaign_deadline = datetime.fromtimestamp(_deadline(deadline_utc) - 120, timezone.utc).isoformat()
@@ -384,6 +413,8 @@ def build_runtime_config(launch_config, fleet, package_receipt, spec, deadline_u
         config['placement_policy'] = dict(policy)
     if guest_roots is not None:
         config['guest_roots'] = list(guest_roots)
+    if placement is not None:
+        config['placement'] = _placement(placement)
     return validate_runtime(config)
 
 

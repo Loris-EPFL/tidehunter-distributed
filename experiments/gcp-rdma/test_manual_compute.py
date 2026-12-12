@@ -911,6 +911,22 @@ class OperatorFleetTests(unittest.TestCase):
             self.assertEqual(policy['groupPlacementPolicy'],
                              {'collocation': 'COLLOCATED', 'maxDistance': distance})
 
+    def test_recorded_policy_at_another_distance_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            state = {"run_id": "bench-0123456789abcdef", "campaign": "c", "host_count": 3,
+                     "role": "campaign", "stage": "campaign",
+                     "source_sha256": "a" * 64,
+                     "deadline": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat(),
+                     "policy": {"name": "bench-0123456789abcdef-placement", "id": "1",
+                                "max_distance": 1},
+                     "instances": []}
+            path.write_text(json.dumps(state))
+            args = mock.Mock(state=path, campaign="c", hosts=3, role="campaign", stage="campaign",
+                             source_sha256=None, deadline=None)
+            with self.assertRaisesRegex(ValueError, "placement distance"):
+                gcp_manual_compute._recorded_fleet(self.config, args, rebind=True)
+
     def test_placement_evidence_reads_the_fake_instance_topology(self):
         evidence = gcp_manual_compute.placement_evidence({
             'id': '200', 'resourceStatus': {'physicalHost': 'physical-run-0',

@@ -1192,6 +1192,7 @@ def _check_config(config, spec, surcharge_cents):
             or config.get('bucket') != 'mysten-research-bench-artifacts'
             or config.get('service_account') != campaign.GUEST_SERVICE_ACCOUNT
             or config.get('machine_type', 'z4m-highmem-16') not in MACHINE_RATE_NANODOLLARS
+            or type(config.get('max_distance')) is not int
             or config.get('max_distance') not in (1, 2, 3)
             or len(config.get('candidates', [])) != 1
             or config['candidates'][0].get('zone') != 'us-central1-a'):
@@ -2258,21 +2259,21 @@ def _fleet_runtime(config, fleet, package, spec, state):
     The fleet bootstrap waits for this object after the pair phase and starts
     the worker and the idle guard from the copy it writes locally.
     """
+    placement = {
+        'max_distance': state.get('placement_max_distance', config.get('max_distance')),
+        'policy': {'name': state['policy']['name'], 'id': state['policy']['id']}
+                   if state.get('policy') else {'name': None, 'id': None},
+        'instances': state.get('placement_instances', {}),
+    }
     runtime = gcp_runtime.build_runtime_config(
         dict(config, run_id=state['run_id']), fleet, package, spec, state['deadline'],
         run_id=state['run_id'],
         campaign_deadline_utc=_utc(campaign.parse_time(state['deadline']).timestamp()
                                    - CAMPAIGN_MARGIN_SECONDS),
-        placement_policy={'name': state['policy']['name'], 'id': state['policy']['id']})
+        placement_policy={'name': state['policy']['name'], 'id': state['policy']['id']},
+        placement=placement)
     if state.get('rehearsal') is not None:
         runtime['rehearsal'] = {**state['rehearsal'], 'owner_nonce': state['owner_nonce']}
-    child = state.get('children', {}).get('fleet', {})
-    policy = child.get('policy') or {}
-    runtime['placement'] = {
-        'max_distance': child.get('placement_max_distance', config.get('max_distance')),
-        'policy': {'name': policy.get('name'), 'id': policy.get('id')},
-        'instances': child.get('placement_instances', {}),
-    }
     return runtime
 
 
@@ -2291,6 +2292,10 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
     state['worker_readiness'] = [dict(bucket=config['bucket'], **item['_reference']) for item in ready]
     await _blocking(campaign.save, path, state)
     root = runtime['package_root']
+    if isinstance(runtime.get('placement'), dict):
+        Path(output).mkdir(parents=True, exist_ok=True)
+        (Path(output) / 'placement.json').write_text(
+            json.dumps(runtime['placement'], indent=2, sort_keys=True) + '\n')
     mailbox = gcp_runtime.RemoteMailbox(_StoreApi(store, config['bucket']), config['bucket'],
                                         state['run_id'], fleet, state['source_sha256'], state['deadline'])
     if spec.get('capture_block_sizes') is True:
