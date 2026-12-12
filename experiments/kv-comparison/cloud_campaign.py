@@ -5737,6 +5737,26 @@ def apply_write_space_columns(row, space):
     return row
 
 
+def replay_gate_columns(job):
+    """Comparison.csv columns of a replay cell's duration gate.
+
+    A native replay twin runs the identical repetitions but finishes the
+    measurement window sooner, so its wall-clock minimum is lower. The row
+    states both gates instead of hiding the difference.
+    """
+    if job.get("case_kind") != "mainnet_replay":
+        return {"replay_minimum_seconds": None, "replay_gate_deviation": None}
+    minimum = job.get("minimum_measurement_seconds")
+    if job.get("backend") != "native":
+        return {"replay_minimum_seconds": minimum, "replay_gate_deviation": None}
+    source = job.get("replay_source_minimum_seconds")
+    return {"replay_minimum_seconds": minimum,
+            "replay_gate_deviation": (
+                "gate_only:minimum_measurement_seconds"
+                f" native={minimum} distributed={source}"
+                f"; repetitions={job.get('repetitions')} unchanged")}
+
+
 def write_csv_report(root, results):
     planned_repeats = sorted({row["job"]["repeat"] for row in results})
     repetition_mode = "single" if len(planned_repeats) == 1 else "multiple"
@@ -5745,6 +5765,7 @@ def write_csv_report(root, results):
               "concurrency", "offered_ops_per_second", "coordinator_cache_bytes",
               "value_cache_size", "observed_calls", "planned_calls",
               "measurement_rows_complete", "measurement_seconds", "measurement_end",
+              "replay_minimum_seconds", "replay_gate_deviation",
               "measurement_operation_ceiling", "successful_calls", "unsuccessful_calls", "elapsed_seconds",
               "generator_bound", "mean_inflight_calls", "mean_dispatch_gap_us",
               "case_success_calls_per_second", "case_success_logical_keys_per_second", "case_success_value_mib_per_second",
@@ -5841,6 +5862,7 @@ def write_csv_report(root, results):
             row["resource_evidence"] = analyze.canonical(result.get("resource_evidence"))
             apply_write_space_columns(row, result.get("write_space_evidence"))
             row["relocation"] = analyze.canonical(RELOCATION_EVIDENCE)
+            row.update(replay_gate_columns(job))
             row.update({target: metrics.get(source) for target, source in (
                 ("observed_calls", "offered_calls"), ("planned_calls", "planned_measurement_calls"),
                 ("measurement_rows_complete", "measurement_rows_complete"),

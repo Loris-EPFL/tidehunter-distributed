@@ -127,6 +127,17 @@ TWIN_REPLACED = {
 # The native WAL geometry is a matched field when the cell states one (the
 # replay fixture needs the small geometry); otherwise the twin default applies.
 TWIN_OPTIONAL = frozenset({"native_wal_geometry", "native_wal_sampling"})
+# A native replay does the same 4096 repetitions as its leased twin but
+# finishes the measurement window in less wall-clock time, so its minimum
+# duration gate is lower. Measured k1-o1 native: 19.417 s for 4096 checkpoints
+# (out13/05 controller archive, result/summary.json
+# phase_counts.profile.measurement_elapsed_seconds). The gate is 5 s: at most
+# half the measured duration (9.708 s), at the reviewed floor, and depth 1 is
+# the fastest pipeline. This is the one documented twin deviation: the
+# repetitions, trace, depth and every workload field stay identical.
+NATIVE_REPLAY_MINIMUM_SECONDS = 5
+TWIN_GATE_ONLY = frozenset({"minimum_measurement_seconds",
+                            "replay_source_minimum_seconds"})
 # Identity and matrix markers are expected to differ between a cell and its twin.
 TWIN_IDENTITY = frozenset({"case_id", "profile", "selection", "group",
                            "fair_role", "fair_twin_source"})
@@ -426,6 +437,13 @@ def _twin(jobs, source, profile):
     twin["native_wal_geometry"] = source.get("native_wal_geometry", "native_default")
     twin["fair_role"] = "native_twin"
     twin["fair_twin_source"] = source["case_id"]
+    if source.get("case_kind") == "mainnet_replay":
+        # The native replay completes the same repetitions sooner; only its
+        # wall-clock sanity gate moves. The leased value is kept beside it so
+        # comparison.csv can state the pair.
+        twin["minimum_measurement_seconds"] = NATIVE_REPLAY_MINIMUM_SECONDS
+        twin["replay_source_minimum_seconds"] = source[
+            "minimum_measurement_seconds"]
     mix = source.get("mix") or {}
     if (mix.get("put", 0) or 0) + (mix.get("put_batch", 0) or 0) > 0:
         # The native logical-WAL counter interval gives WAL bytes / payload for
@@ -951,14 +969,25 @@ def _admit_twin_equality(source, twin):
     for field in TWIN_DROPPED:
         if field in twin:
             raise ValueError(f"native twin kept a distributed-only field: {field}")
+    # The one reviewed deviation: a native replay's wall-clock gate is lower
+    # while repetitions, trace and every work field stay matched.
+    gate = twin.get("case_kind") == "mainnet_replay" and twin["backend"] == "native"
     for field in source:
         if field in TWIN_DROPPED or field in TWIN_REPLACED or field in TWIN_IDENTITY:
             continue
+        if gate and field == "minimum_measurement_seconds":
+            if twin.get(field) != NATIVE_REPLAY_MINIMUM_SECONDS:
+                raise ValueError("native replay minimum differs from the reviewed gate")
+            continue
         if twin.get(field) != source[field]:
             raise ValueError(f"native twin differs in a matched field: {field}")
-    extra = set(twin) - set(source) - set(TWIN_REPLACED) - TWIN_IDENTITY - TWIN_OPTIONAL
+    extra = (set(twin) - set(source) - set(TWIN_REPLACED) - TWIN_IDENTITY
+             - TWIN_OPTIONAL - (TWIN_GATE_ONLY if gate else frozenset()))
     if extra:
         raise ValueError("native twin added fields: " + ", ".join(sorted(extra)))
+    if gate and twin.get("replay_source_minimum_seconds") != source.get(
+            "minimum_measurement_seconds"):
+        raise ValueError("native replay does not record the leased gate")
     if (twin["fair_question"] != source["fair_question"]
             or twin["fair_label"] != source["fair_label"]):
         raise ValueError("native twin changes its plan identity")
@@ -1464,6 +1493,17 @@ REMAINDER_WINDOWS = {
     "fair_cloudfit_mem_native": (("fair_question", "q6"),
                                  ("case_kind", "mainnet_replay")),
 }
+# The exact native replay labels the reviewed remainder still needs. The first
+# remainder window was stopped by the native duration gate; this list is
+# trimmed to the cells its split did not complete before package14 is built.
+REMAINDER_LABELS = {
+    "fair_cloudfit_mem_native": (
+        "replay-k1-o1", "replay-k1-o2", "replay-k1-o5",
+        "replay-k2-o1", "replay-k2-o2", "replay-k2-o5",
+        "replay-k4-o1", "replay-k4-o2", "replay-k4-o5",
+        "replay-k8-o1", "replay-k8-o2", "replay-k8-o5",
+    ),
+}
 
 
 def _window(fleet, cells, cells_seconds, *, remainder=False):
@@ -1511,6 +1551,9 @@ def _remainder_cells(fleet):
         return None
     cells = [cell for cell in fleet["cells"]
              if all(cell.get(name) == value for name, value in selectors)]
+    labels = REMAINDER_LABELS.get(fleet["selection"])
+    if labels is not None:
+        cells = [cell for cell in cells if cell.get("fair_label") in labels]
     if not cells:
         raise ValueError("a reviewed remainder window selects no cell")
     return cells
@@ -2003,6 +2046,15 @@ def twin_parity(profile_name):
         source = by_id[job["fair_twin_source"]]
         delta = fair_rehearsal.config_parity(_workload_view(source),
                                              _workload_view(job))
+        if job.get("case_kind") == "mainnet_replay" and job["backend"] == "native":
+            # The one reviewed deviation: the native replay's wall-clock
+            # minimum is lower, while repetitions and every work field match.
+            gate = delta.pop("minimum_measurement_seconds", None)
+            if gate is not None and not (
+                    gate.get("native") == NATIVE_REPLAY_MINIMUM_SECONDS
+                    and gate.get("distributed") == source.get(
+                        "minimum_measurement_seconds")):
+                delta["minimum_measurement_seconds"] = gate
         if delta:
             differences[job["case_id"]] = delta
     return differences
@@ -2025,6 +2077,7 @@ def _workload_view(job):
                    "measurement_operations": job.get("measurement_operations"),
                    "measurement_seconds": job.get("measurement_seconds"),
                    "warmup_seconds": job.get("warmup_seconds")},
+        "minimum_measurement_seconds": job.get("minimum_measurement_seconds"),
         "repeat": job["repeat"],
         "frame_packing": job.get("frame_packing", "off"),
     }

@@ -30,15 +30,62 @@ class FairMatrix(unittest.TestCase):
                 for name, value in source.items():
                     if (name in fair_campaign.TWIN_DROPPED
                             or name in fair_campaign.TWIN_REPLACED
-                            or name in fair_campaign.TWIN_IDENTITY):
+                            or name in fair_campaign.TWIN_IDENTITY
+                            or name in fair_campaign.TWIN_GATE_ONLY):
                         continue
                     self.assertEqual(twin.get(name), value,
                                      f"{profile} twin differs in {name}")
                 extra = (set(twin) - set(source)
                          - set(fair_campaign.TWIN_REPLACED)
                          - fair_campaign.TWIN_IDENTITY
-                         - fair_campaign.TWIN_OPTIONAL)
+                         - fair_campaign.TWIN_OPTIONAL
+                         - fair_campaign.TWIN_GATE_ONLY)
                 self.assertEqual(extra, set(), profile)
+                if twin.get("case_kind") == "mainnet_replay":
+                    # The documented gate-only deviation: same work, lower
+                    # native wall-clock minimum, and the leased gate recorded.
+                    self.assertEqual(twin["minimum_measurement_seconds"],
+                                     fair_campaign.NATIVE_REPLAY_MINIMUM_SECONDS)
+                    self.assertEqual(twin["replay_source_minimum_seconds"],
+                                     source["minimum_measurement_seconds"])
+                else:
+                    self.assertEqual(twin.get("minimum_measurement_seconds"),
+                                     source.get("minimum_measurement_seconds"))
+
+    def test_native_replay_gate_is_the_only_twin_deviation(self):
+        for profile in ("desktop", "cloud", "cloud-fit"):
+            self.assertEqual(fair_campaign.twin_parity(profile), {}, profile)
+        jobs = fair_campaign.matrix("cloud-fit")
+        by_id = {job["case_id"]: job for job in jobs}
+        twins = [job for job in jobs if job.get("fair_role") == "native_twin"
+                 and job.get("case_kind") == "mainnet_replay"]
+        self.assertEqual(len(twins), 12)
+        for twin in twins:
+            source = by_id[twin["fair_twin_source"]]
+            self.assertEqual(twin["minimum_measurement_seconds"],
+                             fair_campaign.NATIVE_REPLAY_MINIMUM_SECONDS)
+            self.assertEqual(twin["replay_source_minimum_seconds"],
+                             source["minimum_measurement_seconds"])
+            self.assertEqual(twin["repetitions"], source["repetitions"])
+            self.assertEqual(twin["checkpoint_pipeline_depth"],
+                             source["checkpoint_pipeline_depth"])
+            case = Path("/tmp/replay-gate")
+            config = cloud_campaign.make_run_config(
+                twin, case, {"path": str(case / "database"),
+                             "key_count": max(1048576, twin["keys"]),
+                             "durability": twin["native_durability"]}, "revision")
+            self.assertEqual(config["workload"]["minimum_measurement_seconds"],
+                             fair_campaign.NATIVE_REPLAY_MINIMUM_SECONDS)
+            self.assertEqual(config["workload"]["repetitions"], 4096)
+            columns = cloud_campaign.replay_gate_columns(twin)
+            self.assertEqual(columns["replay_minimum_seconds"],
+                             fair_campaign.NATIVE_REPLAY_MINIMUM_SECONDS)
+            self.assertIn(f"distributed={source['minimum_measurement_seconds']}",
+                          columns["replay_gate_deviation"])
+            self.assertIn("repetitions=4096 unchanged",
+                          columns["replay_gate_deviation"])
+            self.assertIsNone(
+                cloud_campaign.replay_gate_columns(source)["replay_gate_deviation"])
 
     def test_emitted_go_pins_compact_placement(self):
         template = {
@@ -233,11 +280,18 @@ class FairMatrix(unittest.TestCase):
         self.assertTrue(cloud and desktop)
         for job in cloud:
             config = cloud_campaign.make_run_config(job, Path("/tmp/replay"), {}, "revision")
-            self.assertEqual(config["workload"]["minimum_measurement_seconds"], 60)
+            self.assertEqual(config["workload"]["minimum_measurement_seconds"],
+                             job["minimum_measurement_seconds"])
             self.assertEqual(config["workload"]["repetitions"], 4096)
+            if job["backend"] == "native":
+                self.assertEqual(job["minimum_measurement_seconds"],
+                                 fair_campaign.NATIVE_REPLAY_MINIMUM_SECONDS)
+            else:
+                self.assertEqual(job["minimum_measurement_seconds"], 60)
         for job in desktop:
             config = cloud_campaign.make_run_config(job, Path("/tmp/replay"), {}, "revision")
-            self.assertEqual(config["workload"]["minimum_measurement_seconds"], 15)
+            self.assertEqual(config["workload"]["minimum_measurement_seconds"],
+                             job["minimum_measurement_seconds"])
 
     def test_replay_builder_keeps_each_backend_document_typed(self):
         """A native twin is a native document; a leased replay stays a database document."""
