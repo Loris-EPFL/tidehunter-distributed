@@ -1,3 +1,4 @@
+
 \section{Where the gap comes from}\label{sec:gap}
 The rate ratio in Section~\ref{sec:results} is 3.3--5.9 for reads. The service
 cost ratio is larger: at one caller native read API is \N{gap.nat_read}~\us\ and
@@ -9,11 +10,11 @@ closed-loop client costs native 7.4~\us\ per call (wall 9.15~\us\ against API
 service-cost point; the rate ratio describes a client-limited loop. Read the two
 together.
 
-\begin{figure}[tbp]\centering
+\begin{figure}[H]\centering
 \includegraphics[width=\linewidth]{figures/gap.pdf}
-\caption{(a) Mean API cost of one distributed operation, split into the measured
-NVMe-oF completion wait, the engine residual (API minus completion) and the
-client (wall minus API). Black dashes are the native service time for the same
+\caption{(a) Mean API cost of one distributed operation: blue is the measured
+NVMe-oF completion wait, orange the engine residual (API minus completion),
+grey the client (wall minus API). Black dashes are the native service time for the same
 shape. (b) One uniform 64~B read against its floors: native page-cache read, the
 verbs send/ack and read round trips, the kernel NVMe-oF 4~KiB completion, and the
 full distributed API. Values: \path{data/gap-decomposition.csv},
@@ -21,7 +22,7 @@ full distributed API. Values: \path{data/gap-decomposition.csv},
 \label{fig:gap}
 \end{figure}
 
-\begin{table}[tbp]\centering\small\fitinput{tab-gap.tex}
+\begin{table}[H]\centering\small\fitinput{tab-gap.tex}
 \caption{Per-operation decomposition at one caller (\us). ``NVMe-oF'' is the
 measured completion wait from the case counters; ``Engine'' is API minus that
 wait; ``Client'' is wall minus API. Native is the native service time. Ratio is

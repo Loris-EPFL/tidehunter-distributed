@@ -1,3 +1,4 @@
+
 \section{Fair results}\label{sec:results}
 All numbers in this section are measured at the contracts of
 Section~\ref{sec:method}. Ratios divide native by distributed for the same shape
@@ -7,7 +8,7 @@ window of the same label. The repetition spread is at most 1.05 times in rate
 and 0.3~\us\ in p50 \fairev{1263-1287}.
 
 \subsection{Q1: service cost at one caller}\label{sec:q1}
-\begin{figure}[tbp]\centering
+\begin{figure}[H]\centering
 \includegraphics[width=\linewidth]{figures/q1-ratio.pdf}
 \caption{Native divided by distributed rate at one caller. (a) Uniform reads:
 the ratio is largest at 64~B and falls as the value grows; it is
@@ -17,7 +18,7 @@ stays near four. Values: \path{data/q1-rate.csv}, from \fairev{780-810}.}
 \label{fig:q1-ratio}
 \end{figure}
 
-\begin{table}[tbp]\centering\small\fitinput{tab-q1-rate.tex}
+\begin{table}[H]\centering\small\fitinput{tab-q1-rate.tex}
 \caption{Rate at one caller. Native is \texttt{o1}; the other two repetitions
 move the rate by at most 1.05 times. Distributed columns are one and five owners
 (windows 1 and 3). Ratios are native divided by distributed. Values:
@@ -25,7 +26,7 @@ move the rate by at most 1.05 times. Distributed columns are one and five owners
 \label{tab:q1-rate}
 \end{table}
 
-\begin{table}[tbp]\centering\small\fitinput{tab-q1-latency.tex}
+\begin{table}[H]\centering\small\fitinput{tab-q1-latency.tex}
 \caption{API p50/p99 in \us\ at one caller (native \texttt{o1}, distributed one
 and five owners). Native has no queueing; distributed includes the coordinator,
 one network round trip to the owner and the owner page-cache read. Values:
@@ -66,7 +67,7 @@ stays near 1~\us\ per read. Native p50 is
 owner read count.
 
 \subsection{Q2: open-loop capacity}\label{sec:q2}
-\begin{figure}[tbp]\centering
+\begin{figure}[H]\centering
 \includegraphics[width=\linewidth]{figures/q2-ladder.pdf}
 \caption{Open-loop read ladder, 60~s per point after warm-up. (a) Realized rate;
 the dotted line is the offered rate. (b) API p99 on a log scale. Native and
@@ -77,7 +78,7 @@ from \fairev{842-857}.}
 \label{fig:q2}
 \end{figure}
 
-\begin{table}[tbp]\centering\small\fitinput{tab-q2-read.tex}
+\begin{table}[H]\centering\small\fitinput{tab-q2-read.tex}
 \caption{Read ladder. Native row is \texttt{o1}; the \texttt{o5} repetition
 gives the same conclusion. ``Rej.'' counts rejected arrivals out of 6{,}000{,}000
 at 100k. Distributed response p99 is 1.92--2.02~ms, native 1.89--1.97~ms.
@@ -111,7 +112,7 @@ confirming experiment. The 1~ms target fails on every row of both arms because
 the generator's own scheduling p99 is about 1.9~ms \fairev{1382-1399}; it is not
 an engine comparison and this brief does not use it as one.
 
-\begin{table}[tbp]\centering\small\fitinput{tab-q2-put.tex}
+\begin{table}[H]\centering\small\fitinput{tab-q2-put.tex}
 \caption{Put ladder, 64~B values, window 1 distributed (the only distributed put
 ladder). Native is \texttt{o1}. The 28 rejections at 10{,}000 offered/s put the
 distributed capacity below the lowest rung; native passes 5~ms at 10{,}000.
@@ -129,7 +130,7 @@ where the open-loop result and the service-cost result agree without ambiguity:
 the distributed put is both slower and has less headroom.
 
 \subsection{Q5: batch shape}\label{sec:q5}
-\begin{table}[tbp]\centering\small\fitinput{tab-q5.tex}
+\begin{table}[H]\centering\small\fitinput{tab-q5.tex}
 \caption{Batch calls, 1{,}000{,}000 keys per cell, closed loop. W1 is the
 one-owner distributed arm. Native keeps rising to 16 callers; distributed
 saturates near 10.9k batches/s (batch 32) and 1.6k (batch 256). Values:
@@ -146,7 +147,7 @@ distributed for batch 32. Batch 256 is the same story with larger calls
 at one owner, so the owner effect on batch shape is unmeasured.
 
 \subsection{Q6: Sui mainnet replay}\label{sec:q6}
-\begin{figure}[tbp]\centering
+\begin{figure}[H]\centering
 \includegraphics[width=\linewidth]{figures/q6-replay.pdf}
 \caption{Sui mainnet replay, 12{,}288 commits and 2{,}076{,}672 gets per cell.
 (a) Total operations per second. (b) Commit API p50. Distributed is flat across
@@ -156,7 +157,7 @@ Values: \path{data/q6.csv}, from \fairev{995-1015}.}
 \label{fig:q6}
 \end{figure}
 
-\begin{table}[tbp]\centering\small\fitinput{tab-q6.tex}
+\begin{table}[H]\centering\small\fitinput{tab-q6.tex}
 \caption{Sui replay. Each depth has three native repetitions paired with the
 distributed window of the same label. Ratio is native divided by distributed.
 Commit p50 and get p50 in \us. Values: \path{data/q6.csv}, from
@@ -181,7 +182,7 @@ the cell is mostly commit-bound (156 commits/s), and depth 2--8 hides more of it
 but does not change the total.
 
 \subsection{Packing on and off}\label{sec:pack-results}
-\begin{figure}[tbp]\centering
+\begin{figure}[H]\centering
 \includegraphics[width=\linewidth]{figures/pack.pdf}
 \caption{Frame packing against block layout, matched pairs, one owner.
 (a) Bytes per accepted payload byte for the lease, the owner namespace writes
@@ -193,7 +194,7 @@ between page writes appears only with callers. Values:
 \label{fig:pack}
 \end{figure}
 
-\begin{table}[tbp]\centering\small\fitinput{tab-pack.tex}
+\begin{table}[H]\centering\small\fitinput{tab-pack.tex}
 \caption{Matched pack pairs, window 1, one owner. ``Lease'' is leased bytes per
 accepted payload byte; ``Namespace'' is owner page-write bytes per payload byte
 (packing only); ``SSD'' is the owner block-device write delta per payload byte.
@@ -241,7 +242,7 @@ memory and write-byte lever at one caller and a throughput lever only when
 callers fill the page.
 
 \subsection{Owner scaling}\label{sec:owners}
-\begin{figure}[tbp]\centering
+\begin{figure}[H]\centering
 \includegraphics[width=\linewidth]{figures/owners.pdf}
 \caption{(a) Distributed rate relative to one owner, 1~KiB values, one caller.
 Reads gain once and then plateau; puts stay flat; \texttt{get\_many} keeps
@@ -251,7 +252,7 @@ over cells, not a confidence interval. Values: \path{data/owner-q1.csv} and
 \label{fig:owners}
 \end{figure}
 
-\begin{table}[tbp]\centering\small\fitinput{tab-owners.tex}
+\begin{table}[H]\centering\small\fitinput{tab-owners.tex}
 \caption{Owner scaling at 1~KiB, one caller. Gains divide by the one-owner rate.
 Peak is over all owners and all Q1 read cells of the value band; the five-owner
 entry is a range. Values: \path{data/owner-q1.csv},
@@ -279,7 +280,7 @@ owner to 456.8--469.6~\us\ at five. The replay is bound by the commit round trip
 and the pipeline, not by owner count.
 
 \subsection{Memory and padding}\label{sec:memory}
-\begin{table}[tbp]\centering\small\fitinput{tab-preload.tex}
+\begin{table}[H]\centering\small\fitinput{tab-preload.tex}
 \caption{Preload layout at measurement start. ``Leased'' is the owner extent;
 ``Frame'' is bytes per frame; ``Payload'' is keys times value size. The 16~GiB
 figure is the cgroup cap, not host RAM (119.4~GiB). Values:

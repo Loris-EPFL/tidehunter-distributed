@@ -1,3 +1,4 @@
+
 \section{Campaign B: the unrestricted case}\label{sec:campaignb}
 Campaign B closed on 11 December 2026. Its distributed arm ran a coordinator and
 five owners on six hosts, with 150~GB of values and no memory cap: every host
@@ -13,7 +14,7 @@ selected to fit both arms by one fill. They are valid measurements of that
 configuration. They are not the fair comparison, because the two arms did not
 have the same memory.
 
-\begin{table}[tbp]\centering\small\fitinput{tab-campaignb.tex}
+\begin{table}[H]\centering\small\fitinput{tab-campaignb.tex}
 \caption{Campaign B paper replica, 1~KiB values, closed loop, 12 threads.
 Native is one host; distributed is one coordinator and five owners on six hosts
 with about six times the aggregate RAM. Rate is successful operations per
@@ -38,7 +39,7 @@ leads 1.3--2.2 times. That is the right memory-matched comparison, and the fair
 campaign is its controlled successor: a fixed 16~GiB cgroup on every role,
 identical shapes, and one \texttt{max\_distance=1} placement for every window.
 
-\begin{table}[tbp]\centering\small\fitinput{tab-campaignb-kv.tex}
+\begin{table}[H]\centering\small\fitinput{tab-campaignb-kv.tex}
 \caption{Campaign B kv-research cells, closed loop, c8 or c36 as marked. The K3
 block is the same-memory control: 8~GiB dataset, native page cache capped at
 6~GiB. Native is one host; distributed uses five owners. Source:

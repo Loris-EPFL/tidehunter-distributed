@@ -6,7 +6,7 @@
       "plotted": {
         "data/q1-rate.csv": "46381f78c6e700457c0ba6dfbdbe2204aac37cfa9d3af7f75f1f3820da4b10d8"
       },
-      "sha256": "ec18329562cfe6a4c0f9efe0e877eb6981c99e7a713d74e6156ad9837e84a1bc"
+      "sha256": "b7edaac4b8af101c7273383a2f33ad291a157c154faf839cad5d9f7813ff2a7b"
     },
     "q1-latency.pdf": {
       "min_font_pt": 8.0,
@@ -14,7 +14,7 @@
       "plotted": {
         "data/q1-latency.csv": "f1e1fd33ca47bdddbd804d0b4c0a545eb052a2bce453bc95323f5346e7b54952"
       },
-      "sha256": "b9386bfa0ed7ce364be0040077f6dd2360ecb66b1b30d9acac7c43c4c7b93c6f"
+      "sha256": "f8fcc76dedf0450a2cd6e33ae7dbf345722c1c3faa8b2ec1fb7031ec980eada7"
     },
     "q2-ladder.pdf": {
       "min_font_pt": 8.0,
@@ -22,7 +22,7 @@
       "plotted": {
         "data/q2-read.csv": "2915884bf4f9fa780ddcb57bc23ea36e478c22675930840bc2b59860b1ae8ff9"
       },
-      "sha256": "b44a2e20abaa2e686907fa7a695985cfa2480a8084745cd5be380832b467d98f"
+      "sha256": "c52e77426ff605ef011a6194546776ef273cb599c1041f1ba5b0d2d4c5f1de08"
     },
     "q6-replay.pdf": {
       "min_font_pt": 8.0,
@@ -30,24 +30,24 @@
       "plotted": {
         "data/q6.csv": "0c3f53c216da9220c701a6c3b07cbc7dfae1736aa79d9910aa4071e4ec1f7b65"
       },
-      "sha256": "cf7a00b27fd0fb7c4b833152cd77b2597117871e5df5368ce3395faba815d4a9"
+      "sha256": "18776d566f322a6a754b66c7b16dc76faa176c87e41cb6b4a1f1510fb0628cfd"
     },
     "pack.pdf": {
       "min_font_pt": 7.0,
-      "width_in": 6.005,
+      "width_in": 6.221,
       "plotted": {
         "data/pack-pairs.csv": "695b36ebd9e353def9dc41d21c1a6ff68afca7b8eca776bdc8f559c1b8de4958"
       },
-      "sha256": "05db9cba9f403dbe9533f911a50180228e9dfe4e6988c7196f517cd1739ddbb1"
+      "sha256": "f2512cb196d74210ccb25ff9bb10c68664c93bd886503100e355fe2d52aba563"
     },
     "gap.pdf": {
-      "min_font_pt": 7.0,
-      "width_in": 6.005,
+      "min_font_pt": 7.5,
+      "width_in": 6.195,
       "plotted": {
         "data/gap-decomposition.csv": "13fde66f28e52091cb0472af0f61840b413d0bc95584bdd8b89eaa5422b84da8",
         "data/floors.csv": "3d33e3a10c6016a106dc2e74e70069c909f304b2fab52d8705cfc142e1246b32"
       },
-      "sha256": "04e11d0576610efada736f291cb9093dd46b4f1f7ab92b67a93bdd6013835658"
+      "sha256": "ffa2bda9bc60ecaefc356fef7343bd2d07d4c607badb654c8762a3e6fbb579ca"
     },
     "owners.pdf": {
       "min_font_pt": 8.0,
@@ -56,7 +56,7 @@
         "data/owner-q1.csv": "54569ea37a02a05dcaa06af3a9ed0c58d5f56acd82c1363c3c5fb92db0c472d1",
         "data/owner-memory.csv": "93fe878ec8cf13dfad5eabcd84bcf736273bb9b671000ab234ec3ed57bf1ab03"
       },
-      "sha256": "f3207e730da4d877a510a63520fdb9534d44a7e605e49665ab0250a1f23c6a55"
+      "sha256": "75989133e3c68e1550bce5866fdfcc0e83f03918ca7e55cb125f2f1e5d498553"
     }
   }
 }

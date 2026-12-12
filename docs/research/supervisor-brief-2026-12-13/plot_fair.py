@@ -87,7 +87,7 @@ ax.set_xticklabels(['64 B', '512 B', '1 KiB', '8 KiB'])
 ax.set_ylabel('Native / distributed rate')
 ax.set_title('(a) Uniform reads')
 ax.set_ylim(2.8, 6.2)
-ax.legend(frameon=False, loc='lower right')
+ax.legend(frameon=False, loc='upper right')
 
 ax = axes[1]
 works = [('read-uniform', 'read'), ('put-new', 'put'), ('get_many-32', 'get_many')]
@@ -234,8 +234,11 @@ for offset, arm, color, label in ((-0.18, 'off', OFF, 'off'), (0.18, 'pack', ON,
     ax.bar([i + offset for i in range(3)], ys, 0.36, color=color, label=label)
     for i, c in enumerate(offers):
         rej = int(f(pair(c, arm), 'rejected'))
+        ha = 'center'
+        if c == 'Q2 100k':
+            ha = 'right' if arm == 'off' else 'left'
         ax.text(i + offset, f(pair(c, arm), 'ops_per_s') + 2500, f'{rej:,}',
-                ha='center', va='bottom', fontsize=7, color=color)
+                ha=ha, va='bottom', fontsize=7, color=color)
 ax.set_xticks(range(3))
 ax.set_xticklabels(labels)
 ax.set_ylim(0, 122000)
@@ -254,37 +257,37 @@ def grow(op, value, owners):
     return [r for r in gap if r['op'] == op and r['value_b'] == str(value) and r['owners'] == str(owners)][0]
 
 
-fig, axes = plt.subplots(1, 2, figsize=(7.1, 2.95))
+fig, axes = plt.subplots(1, 2, figsize=(7.1, 3.0), gridspec_kw={'wspace': 0.55})
 ax = axes[0]
 picks = [('read 64 B', 'read-uniform', 64, 5), ('read 8 KiB', 'read-uniform', 8192, 5),
          ('put 64 B', 'put-new', 64, 1), ('get_many', 'get_many-32', 64, 5),
          ('Q6 get', 'q6-get', 1024, 1)]
-width = 0.55
-xs = range(len(picks))
+ys = list(range(len(picks)))[::-1]
 cq = [f(grow(op, v, o), 'cq_us') for _, op, v, o in picks]
 engine = [f(grow(op, v, o), 'engine_us') for _, op, v, o in picks]
 client = [f(grow(op, v, o), 'client_us') for _, op, v, o in picks]
-ax.bar(xs, cq, width, color=DIST[1], label='NVMe-oF completion')
-ax.bar(xs, engine, width, bottom=cq, color='#e08a1e', label='engine residual')
-ax.bar(xs, client, width, bottom=[a + b for a, b in zip(cq, engine)],
-       color='#9aa0a6', label='client')
-for i, (_, op, v, o) in enumerate(picks):
+ax.barh(ys, cq, 0.55, color=DIST[1], label='NVMe-oF completion')
+ax.barh(ys, engine, 0.55, left=cq, color='#e08a1e', label='engine residual')
+ax.barh(ys, client, 0.55, left=[a + b for a, b in zip(cq, engine)],
+        color='#9aa0a6', label='client')
+for y, (_, op, v, o) in zip(ys, picks):
     native = f(grow(op, v, o), 'native_api')
-    ax.plot([i], [native], marker='_', ms=14, mew=2.2, color=NATIVE)
-ax.set_yscale('log')
-ax.set_xticks(list(xs))
-ax.set_xticklabels([p[0] for p in picks], fontsize=7.5, rotation=12)
-ax.set_ylabel('API mean (µs), log scale')
+    total = cq[ys.index(y)] + engine[ys.index(y)] + client[ys.index(y)]
+    ax.plot([native], [y], marker='|', ms=12, mew=2.0, color=NATIVE)
+    ax.text(total * 1.08, y, '%.1f' % total, va='center', fontsize=7.5)
+ax.set_xscale('log')
+ax.set_xlim(1, 1400)
+ax.set_yticks(ys)
+ax.set_yticklabels([p[0] for p in picks], fontsize=8)
+ax.set_xlabel('API mean (µs), log scale')
 ax.set_title('(a) Cost of one distributed operation')
-ax.legend(frameon=False, fontsize=7.5)
-ax.text(0.02, 0.04, 'black dash: native service time', transform=ax.transAxes, fontsize=7)
 
 ax = axes[1]
-ladder = [('native page-cache read', f(grow('read-uniform', 64, 5), 'native_api'), NATIVE),
-          ('verbs send/ack RTT', f([r for r in floors if r['metric'] == 'rdma_send'][0], 'typical_us'), DIST[5]),
+ladder = [('native read', f(grow('read-uniform', 64, 5), 'native_api'), NATIVE),
+          ('verbs send/ack', f([r for r in floors if r['metric'] == 'rdma_send'][0], 'typical_us'), DIST[5]),
           ('verbs read RTT', f([r for r in floors if r['metric'] == 'rdma_read'][0], 'typical_us'), DIST[2]),
-          ('kernel NVMe-oF 4 KiB', f(grow('read-uniform', 64, 5), 'cq_us'), DIST[1]),
-          ('distributed read API', f(grow('read-uniform', 64, 5), 'api_mean'), '#7b1fa2')]
+          ('kernel NVMe-oF 4K', f(grow('read-uniform', 64, 5), 'cq_us'), DIST[1]),
+          ('distributed API', f(grow('read-uniform', 64, 5), 'api_mean'), '#7b1fa2')]
 ys = range(len(ladder))
 ax.barh(list(ys), [v for _, v, _ in ladder], color=[c for _, _, c in ladder], height=.55)
 for i, (label, value, _) in enumerate(ladder):
