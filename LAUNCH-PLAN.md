@@ -1,8 +1,9 @@
 # Fair benchmark cloud launch plan
 
-Status 2026-12-11. Update branch `feat/fair-launch` on `eb592a4b` (PR #289);
-the launch checkout is `scratch/W4/e2a-measurement` at clean `eb592a4b`. No GCP
-resource was created. `gcloud` auth is active (read-only checks only).
+Status 2026-12-12. Merged head `b384cbfd` (#303/#304); window 1 executed
+(43/43 cells, USD 37.79 measured) and its fleet is torn down. The launch
+checkout is `/home/hybr1d/th/fc/final12` at clean `b384cbfd`. Remaining windows
+2-5 are DRAFT; no other GCP resource exists. `gcloud` auth is active.
 
 ## 1. What is ready
 
@@ -50,55 +51,56 @@ is in section 4).
 
 | # | fleet | hosts | owners | SSD/host | reserve h | modeled h | estimate USD | ceiling USD | cells |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | `fair_cloudfit_mem_1` | 2 | 1 | 1 | 5 | 4.23 | 40.15 | 40.29 | 67 |
-| 2 | `fair_cloudfit_mem_1` | 2 | 1 | 1 | 2 | 0.18 | 7.52 | 16.12 | 1 |
-| 3 | `fair_cloudfit_mem_2` | 3 | 2 | 1 | 5 | 3.33 | 49.29 | 60.42 | 48 |
-| 4 | `fair_cloudfit_mem_5` | 6 | 5 | 1 | 5 | 3.54 | 103.57 | 120.84 | 52 |
-| 5 | `fair_cloudfit_q4_5` | 6 | 5 | 1 | 2 | 0.11 | 20.79 | 48.34 | 2 |
-| 6 | `fair_cloudfit_mem_native` | 1 | 0 | 1 | 5 | 4.22 | 20.03 | 20.15 | 112 |
-| 7 | `fair_cloudfit_mem_native` | 1 | 0 | 1 | 5 | 3.76 | 18.18 | 20.15 | 44 |
-| 8 | `fair_cloudfit_q4_native` | 1 | 0 | 1 | 2 | 0.07 | 3.32 | 8.07 | 2 |
-| | **total** | | | | 31 | | **262.85** | **334.38** | **328** |
+| 1 | `fair_cloudfit_mem_1` | 2 | 1 | 1 | 6 | 4.44 | 41.85 | 48.34 | 43 | executed |
+| 2 | `fair_cloudfit_mem_2` | 3 | 2 | 1 | 4 | 3.19 | 47.56 | 48.34 | 27 | next |
+| 3 | `fair_cloudfit_mem_5` | 6 | 5 | 1 | 5 | 3.37 | 99.66 | 120.84 | 29 | |
+| 4 | `fair_cloudfit_mem_native` | 1 | 0 | 1 | 6 | 4.45 | 20.95 | 24.18 | 64 | |
+| 5 | `fair_cloudfit_mem_native` | 1 | 0 | 1 | 5 | 3.86 | 18.57 | 20.15 | 28 | |
+| | **total** | | | | 26 | | **228.59** | **261.85** | **191** | |
 
-Per question (cell time only, no window overhead): Q1 248 cells / 31.8 host-hours /
-USD 128.86; Q2 36 / 5.0 / USD 20.40; Q4 4 / 0.7 / USD 2.98; Q5 16 / 1.0 /
-USD 4.04; Q6 24 / 10.3 / USD 41.44.
+Window 1 completed 43/43 cells under the previous package; its measured spend is
+USD 37.79. Remaining windows 2-5: USD 186.74 estimated and USD 213.51 ceiling,
+so cumulative 37.79 + 186.74 = USD 224.53 estimated and 37.79 + 213.51 =
+USD 251.30 ceiling. Both are below the USD 290 stop and USD 300 cap.
 
-Reserved host-hours 83.0. The estimate is the modeled time at the reviewed
-price (USD 3.287109973 per host-hour, 14500/11834 compute-to-ceiling ratio).
-The 290 stop uses the estimate: `estimated spent + window estimate <= 290`.
-The route's own gate uses the reservation ceiling and the same stop:
-`spent_usd + this window's ceiling <= min(cap, stop) = 290`, so a full overrun
-of a started window cannot cross 300; 300 is the absolute cap that no admitted
-window can reach. The dry run calls the same two rules per window. Windows are
-ordered so that each large-ceiling window starts while the estimate is low;
-`cloud-fit` leaves the margin shown by the `fits` line.
+Per question (cell time only, no window overhead): Q1 191 cells over the
+option-D cut; Q2 27; Q5 29; Q6 64 (distributed and native). Reserved
+host-hours 18. The estimate is the modeled time at the reviewed price
+(USD 3.287109973 per host-hour, 14500/11834 compute-to-ceiling ratio).
+The plan's per-cell time includes the 100 s case overhead and, for packing and
+cost, a 90 s per-cell slot overhead fitted to the window-1 observations
+(585.8 s slot vs 496.4 s case span; CAMPAIGN-LOG.md). The 290 stop uses the
+estimate and 300 the window ceiling; the dry run calls the same two rules.
 
 ### Deviations from the approved plan, with numbers
 
-The approved plan does not fit USD 300. The selected `cloud-fit` removes:
+The approved plan does not fit USD 300 at the measured durations. Option D of
+the sample-cut search (PR #301) removes:
 
 - Q3 (sealed 0.5x/2x/4x host-RAM datasets): 42 cells, 104.4 host-hours,
-  **USD 420.33 estimated**. The live NVMe-oF route cannot own a sealed dataset
-  (`cloud_controller.require_supported_nvme_route`), and no fleet harness
-  prepares one per fleet; emitting these cells would fail mid-fleet. Q3 is
-  costed in `dry-run/cloud-plan.json` under `family: q3` and is not emitted
-  into any launch spec.
-- Q1 repetitions 3 to 1, and Q1 fan-out c1/c4/c8/c16 to c1/c8. This is the
-  remaining cost cut that brings the launchable plan to USD 262.85.
+  **USD 420.33 estimated**. The live NVMe-OF route cannot own a sealed dataset
+  (`cloud_controller.require_supported_nvme_route`); Q3 stays deferred.
+- Q4 equal-resource variant: 4 cells, USD 5.35 estimated; dropped.
+- Q1 concurrency 8 (distributed and native twins): Q2 keeps the capacity
+  answer.
+- Q2 20k ladder step: the ladder keeps 10k, 50k, 100k.
+- Q1 measured operations 4,000,000 -> 1,000,000 per cell; warm-up stays
+  262,144. 1,000,000 member operations still give more than 1,000 samples above
+  p999; `get_many-32` is divided by its width (31,250 calls).
 
-The pack arm adds 12 cells, 4.0 reserved host-hours and USD 14.84 estimated
-in `cloud-fit` (40 cells in the full matrix); the dry run prints this exact
-`pack_delta`. It is included; nothing was cut to fit the arm.
-
-**The full approved matrix at USD 673.69 is over the cap. Approve the cut
-above, or raise the cap, before launch.**
+The pack arm stays (7 cells, USD 8.24 estimated in option D). Q1 c1, Q2, Q5,
+Q6 and native twins stay.
 
 ## 3. Budget guard
 
 Code:
 
-- `budget.json` `fair` block: cap 300, watch stop 290, spent 0.
+- `budget.json` `fair` block: cap 300, watch stop 290. Measured spend after
+  window 1 is USD 37.79. The window budgets use the gate's minimum
+  cumulative plan estimate: 41.85, 89.41, 189.07, 210.02. These include
+  window 1's 41.85 estimate rather than its measured 37.79, so they are
+  conservative by USD 4.06. Before each window, replace `spent_usd` with the
+  measured cumulative spend when it is higher.
 - `fair_campaign.admit_window` (`experiments/kv-comparison/fair_campaign.py`):
   refuses a window when `spent + window estimate > 290` (stop starting cells)
   and when `spent + window ceiling > 300` (tear-down bound).
@@ -134,28 +136,30 @@ control logs record.
 
 Prerequisites (all must be true):
 
-1. `w4/e2a-measurement` is at `eb592a4b` (write EIO retry, frame counters and
+1. `w4/e2a-measurement` is at `b384cbfd` (write EIO retry, frame counters and
    `frame_packing`, the fair matrix, the pack fixes); the launch checkout is
    clean at that commit.
 2. `gcloud auth` is valid on the launching host (checked: `loris.tran@epfl.ch`,
-   project `mysten-research`).
+   project `mysten-research`). The launching host is the laptop; the desktop
+   has no `gcloud`. Both hosts hold identical copies of the engine, package,
+   launch tree and wheels (sha256 compared file by file).
 3. The guest image is READY and its ID matches the GO (checked below).
-4. The sealed package for `eb592a4b` is on the launching host (built below).
+4. The sealed package for `b384cbfd` is on the launching host (built below).
 
 Build the package on the desktop from a clean checkout of the merged branch
-(`eb592a4b`), then copy it to the launching host. The launch checkout is
-`scratch/W4/e2a-measurement` at clean `eb592a4b` on branch
+(`b384cbfd`), then copy it to the launching host. The launch checkout is
+`/home/hybr1d/th/fc/final12` at clean `b384cbfd` on branch
 `w4/e2a-measurement`: `_check_snapshot` compares its HEAD, branch and inventory
 with the package source admission.
 
 ```sh
-# desktop, clean clone at eb592a4b on branch w4/e2a-measurement
-python3 experiments/gcp-rdma/prepare.py --engine "$PWD" --revision eb592a4bde4ffee7af86b24d9eee79df55e2c45e \
-  --output "$HOME/th/fc/package" --spec /tmp/fair-window-01-spec.json \
+# desktop, clean clone at b384cbfd on branch w4/e2a-measurement
+python3 experiments/gcp-rdma/prepare.py --engine "$PWD" --revision b384cbfdeef18a78354d7119dee654cb0eebf415 \
+  --output "$HOME/th/fc/package11" --spec /tmp/fair-window-01-spec11.json \
   --deadline 7200 --build-container tidehunter-gcp-build \
   --nvmet-fix-prefix "$HOME/th/seal/inputs/nvmet-fix-prefix"
 # the build container gets --cpuset-cpus 0-4,6-12,16-20,22-28 (docker update watcher)
-scp -r "$HOME/th/fc/package" <launch-host>:/home/hybr1d/th/fl/package
+scp -r "$HOME/th/fc/package" <launch-host>:/home/hybr1d/th/fc/package12
 ```
 
 The window-01 spec is the first distributed `cloud-fit` window
@@ -164,11 +168,11 @@ package. Record `package-receipt.json` (`sha256`, `manifest_sha256`,
 `source_sha256`, `binary_sha256`), `package/manifest.json`
 (`source_tree_sha256`) and the binary digest.
 
-The template is built from the receipt (`/home/hybr1d/th/fl/template.json`):
+The template is built from the receipt (`/home/hybr1d/th/fc/template11.json`):
 
 ```json
 {
- "repo": "/home/hybr1d/Desktop/PDM/TideHunter/scratch/W4/e2a-measurement",
+ "repo": "/home/hybr1d/th/fc/final12",
  "config": {
   "bucket": "mysten-research-bench-artifacts",
   "candidates": [{"network_profile": "projects/mysten-research/global/networkProfiles/us-central1-a-vpc-falcon",
@@ -176,10 +180,10 @@ The template is built from the receipt (`/home/hybr1d/th/fl/template.json`):
                   "rdma_subnet": "projects/mysten-research/regions/us-central1/subnetworks/falcon-rdma-us-central1-a",
                   "zone": "us-central1-a"}],
   "image": "", "image_qualification": null, "machine_type": "z4m-highmem-16",
-  "max_distance": 3, "project_id": "mysten-research", "project_number": "514867804006",
+  "max_distance": 1, "project_id": "mysten-research", "project_number": "514867804006",
   "service_account": "bench-guest@mysten-research.iam.gserviceaccount.com", "version": 1},
- "package_dir": "/home/hybr1d/th/fl/package",
- "revision": "eb592a4bde4ffee7af86b24d9eee79df55e2c45e",
+ "package_dir": "/home/hybr1d/th/fc/package12",
+ "revision": "b384cbfdeef18a78354d7119dee654cb0eebf415",
  "wheels": [
   {"path": "/home/hybr1d/th/seal/seal-9a577802/preparation-assets/PyYAML-6.0.2-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
    "sha256": "ec031d5d2feb36d1d1a24380e4db6d43695f3748343d99434e6f5f9156aaa2ed"},
@@ -191,12 +195,12 @@ The template is built from the receipt (`/home/hybr1d/th/fl/template.json`):
  "base_image_id": "1937849582956621267",
  "rdma_device": "irdma0",
  "qualified_package": {
-  "sha256": "f0e81a2d3ad09313f0dfb4572adeb5761916d7dfa3670800ee88b5224d0fa992",
-  "manifest_sha256": "f0b806b6abdce1b09375225040350abb607839c801f620ce1d1f8cd95d3be695",
-  "source_sha256": "cdb2b575ff817e5e418a7803a7ad62872c374ee59b4eb317482bd21be004970c",
-  "binary_sha256": "5d3f8dc1d8c0b4a9f43b78888f4ff460ea645d4f3526a65043405d0f0c13e03e"},
- "source_tree_sha256": "c1fa806b283432a64d4c8f52acc595b20f4d9a6f85a78f5094b697c0ddaa052d",
- "output_root": "/home/hybr1d/th/fl/out"}
+  "sha256": "57367b87c7c6afa4170dd7b819fd218e8559f8eca14bb07a4e0bc00f22e7e586",
+  "manifest_sha256": "72fe0e1645d74727bd704f405332a33d2311bb74f1ad6af1f95e54df071a2238",
+  "source_sha256": "620a670b96675d289db5b4f99be0acdf371e160c757a7a2c67e2c8ea905ba3de",
+  "binary_sha256": "8cd36aff88e9439c551c90d12c9d40b8f4a5b3ebd9980a7b50d6624e4c1da0ad"},
+ "source_tree_sha256": "95d778fa882c0e28a29a221e42e73c74743aebf126e1e14ef638715850464f50",
+ "output_root": "/home/hybr1d/th/fc/out12"}
 ```
 
 Emit the launch files (run on the desktop from `~/th/fc/final`; the paths are
@@ -204,61 +208,71 @@ the launch host's):
 
 ```sh
 python3 experiments/kv-comparison/fair_campaign.py --profile cloud-fit \
-  --emit-launch /home/hybr1d/th/fl/launch \
-  --launch-template /home/hybr1d/th/fl/template.json
+  --emit-launch /home/hybr1d/th/fc/launch12 \
+  --launch-template /home/hybr1d/th/fc/template11.json
+for go in /home/hybr1d/th/fc/launch12/*-go.json; do
+  root=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['arguments']['package_dir'])" "$go")
+  cp -a /home/hybr1d/th/fc/package12 "$root"
+  cp "${go%-go.json}-spec.json" "$root/spec.json"
+done
 ```
 
-The template holds `repo` (`scratch/W4/e2a-measurement`), `config` (the
+The template holds `repo` (`/home/hybr1d/th/fc/final12`), `config` (the
 reviewed campaign-B configuration below), `package_dir`,
-`revision eb592a4bde4ffee7af86b24d9eee79df55e2c45e`, `wheels` (the three
+`revision b384cbfdeef18a78354d7119dee654cb0eebf415`, `wheels` (the three
 PyYAML wheels with full digests),
 `base_image`, `base_image_id`, `rdma_device irdma0`,
 `qualified_package` and `source_tree_sha256` from the package receipt, and
-`output_root /home/hybr1d/th/fl/out`. `emit_launch` writes `plan.json`,
+`output_root /home/hybr1d/th/fc/out12`. `emit_launch` writes `plan.json`,
 `launch-order.json`, one `NN-<fleet>-spec.json`, one `NN-<fleet>-budget.json`
 and one `NN-<fleet>-go.json` per window. The GO stays `"DRAFT"`; only the
 owner changes it to `"AUTHORIZED"`.
 
 Per window, make the exact package root and launch **from the launch checkout**
-(`scratch/W4/e2a-measurement`, clean at `eb592a4b`):
+(`/home/hybr1d/th/fc/final12`, clean at `b384cbfd`):
 
 ```sh
-mkdir -p /home/hybr1d/th/fl/launch/package-roots
-cp -al /home/hybr1d/th/fl/package /home/hybr1d/th/fl/launch/package-roots/NN-<fleet>
-cp /home/hybr1d/th/fl/launch/NN-<fleet>-spec.json \
-   /home/hybr1d/th/fl/launch/package-roots/NN-<fleet>/spec.json
-cd /home/hybr1d/Desktop/PDM/TideHunter/scratch/W4/e2a-measurement
+mkdir -p /home/hybr1d/th/fc/launch12/package-roots/NN-<fleet>
+cp -a /home/hybr1d/th/fc/package12/package /home/hybr1d/th/fc/package12/qualification /home/hybr1d/th/fc/package12/package-receipt.json /home/hybr1d/th/fc/launch12/package-roots/NN-<fleet>/
+cp /home/hybr1d/th/fc/launch12/NN-<fleet>-spec.json \
+   /home/hybr1d/th/fc/launch12/package-roots/NN-<fleet>/spec.json
+cd /home/hybr1d/th/fc/final12
 python3 experiments/gcp-rdma/run-focused-gcp-campaign.py \
-  --go /home/hybr1d/th/fl/launch/NN-<fleet>-go.json
+  --go /home/hybr1d/th/fc/launch12/NN-<fleet>-go.json
 ```
 
 The GO files are `"execution_status": "DRAFT"`. The owner changes a GO to
 `"AUTHORIZED"` immediately before its window; the wrapper refuses otherwise.
 The package root must contain `package/`, `package-receipt.json` and
-`qualification/`; the copied `/home/hybr1d/th/fl/package` holds exactly those.
+`qualification/`; the copied `/home/hybr1d/th/fc/package12` holds exactly those.
 
 Monitoring during a window:
 
 ```sh
 gcloud compute instances list --project mysten-research \
   --filter='name~^bench-' --format='value(name,status,zone,machineType)'
-tail -f /home/hybr1d/th/fl/out/NN-<fleet>-control-log/*.json 2>/dev/null
-python3 -c "import json; s=json.load(open('/home/hybr1d/th/fl/out/NN-<fleet>/state.json')); print(s['phase'], s.get('children',{}).get('fleet',{}).get('phase'))"
+tail -f /home/hybr1d/th/fc/out12/NN-<fleet>-control-log/*.json 2>/dev/null
+python3 -c "import json; s=json.load(open('/home/hybr1d/th/fc/out12/NN-<fleet>/state.json')); print(s['phase'], s.get('children',{}).get('fleet',{}).get('phase'))"
 ```
 
 `full-result.json` in the window output is the terminal record; the coordinator
 receipt is `campaign-receipt.json`. Any failed cell in a window aborts that
 window; the plan's `skip_case_ids` sets the window's cells.
 
-Order: windows 1 to 8 in `launch-order.json`. Window 1 mints the full image
-receipt. Before the first native window, copy that reference into every native
-GO:
+Order: windows 2 to 5 (`02-mem_2`, `03-mem_5`, `04-native`, `05-native`);
+window 1 is already executed and must not be relaunched. Window 2 (`mem_2`)
+mints the new package's full image receipt. The old window-1 receipt is bound
+to the previous package manifest (`runtime_sha256 dd339f86...`), so it cannot
+pin the new natives. Before the first native window, copy the reference from
+`out12/02-<fleet>/results/startup.json`
+(`config.platform.runtime.live_qualification.image_qualification`) into every
+native GO:
 
 ```sh
 python3 - <<'PY'
 import glob, json
-result = json.load(open('/absolute/path/fair-output/01-<fleet>/full-result.json'))
-reference = result['image_qualification']
+startup = json.load(open('/home/hybr1d/th/fc/out12/02-fair_cloudfit_mem_2/results/startup.json'))
+reference = startup['config']['platform']['runtime']['live_qualification']['image_qualification']
 for path in glob.glob('/absolute/path/fair-launch/*-native-go.json'):
     go = json.load(open(path))
     go['arguments']['config']['image_qualification'] = reference
@@ -369,71 +383,70 @@ Live read-only checks on 2026-12-11 (project `mysten-research`, account
   receipt is stale. The first distributed window mints
   a fresh `full` receipt with the current recipes; the native windows pin it.
 
-Final package built from clean `eb592a4b` on branch `w4/e2a-measurement`
-(2026-12-11; standard profile, all seven backends qualified):
+Final package built from clean `b384cbfd` on branch `w4/e2a-measurement`
+(2026-12-12; option D profile, all seven backends qualified):
 
-- revision `eb592a4bde4ffee7af86b24d9eee79df55e2c45e`
-- source inventory `source_sha256` `cdb2b575ff817e5e418a7803a7ad62872c374ee59b4eb317482bd21be004970c`
-- source tree `source_tree_sha256` `c1fa806b283432a64d4c8f52acc595b20f4d9a6f85a78f5094b697c0ddaa052d`
+- revision `b384cbfdeef18a78354d7119dee654cb0eebf415`
+- source inventory `source_sha256` `620a670b96675d289db5b4f99be0acdf371e160c757a7a2c67e2c8ea905ba3de`
+- source tree `source_tree_sha256` `95d778fa882c0e28a29a221e42e73c74743aebf126e1e14ef638715850464f50`
 - binary `package/runtime/bin/kv-research` SHA-256
-  `5d3f8dc1d8c0b4a9f43b78888f4ff460ea645d4f3526a65043405d0f0c13e03e`,
-  BLAKE2b-512 `25da8d3a3e3bebe614f83881355c36e3c9b3df176eb9075c3f71297ccec7f8403ed7d0e0c7caf93fffb85705d6d81053495efcd0f8abfc7616cc5fc6a672c1be`
-- manifest `manifest_sha256` `f0b806b6abdce1b09375225040350abb607839c801f620ce1d1f8cd95d3be695`
-- `bundle.tar.gz` SHA-256 `f0e81a2d3ad09313f0dfb4572adeb5761916d7dfa3670800ee88b5224d0fa992`
-  (36,622,401 bytes; the guest download bound is 512 MiB)
+  `8cd36aff88e9439c551c90d12c9d40b8f4a5b3ebd9980a7b50d6624e4c1da0ad`,
+  BLAKE2b-512 `b007776748efafaefea8549e6f1a6f5bf58aabc99985fd21f00baf52b98974ca9cccae9adfd6f533a9104f03508659d4efefd69cc5bab76ee8fc9d3618ec16be`
+- manifest `manifest_sha256` `72fe0e1645d74727bd704f405332a33d2311bb74f1ad6af1f95e54df071a2238`
+- `bundle.tar.gz` SHA-256 `57367b87c7c6afa4170dd7b819fd218e8559f8eca14bb07a4e0bc00f22e7e586`
 - ABI: GLIBC requirements end at 2.34, no GLIBCXX requirement, `libfdb_c.so`
-  and `libfabric.so.1` present; the EFA section is unchanged.
-- The binary digest differs from the `0441c4bd` build (`569b49fa...`) even
-  though `git diff 0441c4bd eb592a4b -- tidehunter benchmarks Cargo.toml
-  Cargo.lock` is empty: panic-location strings embed the build output path
-  (`~/th/fc/package2/container-home/...`), so the bytes are path-dependent.
-  Behaviour and engine source are identical; this digest is the eb592a4b
-  build.
+  and `libfabric.so.1` present.
 - nvmet fix module `5ba7b96c3b232e7fc0d1200b674d6210324d87ed406f8b51f4b323609ccc233a`;
   the package records its scope as offline ABI admission only. The guest
   fleet qualification checks the loaded module before the suite.
-- Build container `tidehunter-gcp-build` image
-  `sha256:937c2429cbded2c8f8fda23dc6f0d3e2912899c31af4048c39e767b49fb99172`,
-  started with `--cpuset-cpus 0-4,6-12,16-20,22-28` and `--cpu-shares 2` set by
-  a watcher after start (the container's blkio write cap is a run-only flag and
-  could not be applied to the running container; `CARGO_BUILD_JOBS=2` bounds
-  the compile).
-- **All 8 window specs admit the package** from a clean `eb592a4b` checkout.
-  The earlier `0441c4bd` package was refused first for every window
-  (`sealed source snapshot differs from the executing checkout`) because #288
-  changed the experiment source closure; the package above was rebuilt from
-  `eb592a4b` and re-admitted:
-  `manual_campaign._admit_package` returned the source tree
-  `c1fa806b283432a64d4c8f52acc595b20f4d9a6f85a78f5094b697c0ddaa052d` for every window (package roots under
-  `/home/hybr1d/th/fc/admit2/NN-<fleet>` on the desktop). The final dry run from
-  the same checkout reports 328 cells, 8 windows, 83.0 reserved host-hours,
-  USD 262.85 estimated, USD 334.38 worst-case ceiling, `fits: True`, pack
-  12 cells / 4.0 host-hours / USD 14.84, and no cell carries `frame_packing`
-  unless it is a pack cell.
+- Build container `tidehunter-gcp-build`, started with
+  `--cpuset-cpus 0-4,6-12,16-20,22-28` and `--cpu-shares 2` set by a watcher
+  after start; `CARGO_BUILD_JOBS=2` bounds the compile.
+- **All 5 window specs admit the package** from a clean `b384cbfd` checkout.
+  The plan reports 191 cells, 5 windows, USD 228.59 estimated and USD 261.85
+  worst-case ceiling (window 1 included). Windows 2-5 alone are USD 186.74
+  estimated / USD 213.51 ceiling; with the measured USD 37.79 that is
+  USD 224.53 / USD 251.30, `fits: True`; pack 7 cells / USD 8.24.
+  Launch files are in `/home/hybr1d/th/fc/launch12` with one package root per
+  window under `package-roots/`; every GO is `DRAFT` and `max_distance` 1.
 
 ## 8. Blockers and gates
 
-1. **Q3 is deferred by the user.** Its 42 cells and about USD 420 are not in
+1. The owner's GCP auth is re-established; image and quota checks passed.
+2. **Q3 is deferred by the user.** Its 42 cells and about USD 420 are not in
    the launch. Do not emit Q3 cells into a paid window.
-2. **Owner on-disk WAL bytes are not collected.** The CSV reports
+3. **Owner on-disk WAL bytes are not collected.** The CSV reports
    `space_amplification_gap` for distributed rows; native rows have Value-WAL
    file bytes. If on-disk owner space is required, add the post-measurement
    owner `stat` before the completion gate and re-run.
-3. **Pack desktop pass gate.** #286 merged and the pack cells carry
-   `frame_packing: pack`; the packed path uses the fresh-page overlap bounded by
-   `target_inflight` (default 2). Before the paid pack cells run, the desktop
-   rehearsal must pass all four pack cells on the final package (it was 1 of 4
-   before #286). The pack arm is 12 cells and USD 14.84; if it fails, skip it
-   with `skip_case_ids` and keep the rest of the campaign.
-4. **Native image receipt pin.** The first distributed window mints the full
+4. **Pack desktop pass gate.** The final package pack cells must pass the
+   desktop rehearsal before the paid pack arm. If one fails, skip it with
+   `skip_case_ids` and keep the rest of the campaign.
+5. **Native image receipt pin.** The first distributed window mints the full
    receipt; the native windows must pin it in `config.image_qualification`
    before they start (section 4).
-5. **No GCP resource exists yet.** The launch is the owner's explicit
+6. **No GCP resource exists yet.** The launch is the owner's explicit
    `AUTHORIZED` GO and the first `run-focused-gcp-campaign.py` call.
-6. **A rerun costs a window ceiling.** If a window must be rerun, it buys its
-   own reservation again (for example USD 120.84 for the six-host `mem_5`
-   window); the remaining budget after the plan is 290 - 262.85 = USD 27.15, so
-   a rerun needs a new owner decision or a skipped window.
+7. **A rerun costs a window ceiling.** The plan keeps about USD 70 of margin
+   below the cap for reruns; any rerun needs the owner's decision.
+
+## 9. Deferred and dropped (follow-up list)
+
+The launch runs option D of the sample-cut search (PR #301, merged at
+`b384cbfd`): 1,000,000 measured member operations per cell, a three-step Q2
+ladder (10k/50k/100k) and no Q4. The cut costs these plan items. Each is a
+follow-up run, not a silent omission.
+
+- **Q3 large datasets** (0.5x, 2x, 4x host RAM): not launchable on the current
+  controller because the sealed dataset has no live NVMe route. Needs the
+  sealed-image transport first; its USD 420.33 stays outside this launch.
+- **Q1 concurrency 8** (distributed and native twins): dropped to fit the cap.
+  Q2 keeps the capacity answer (open-loop rate ladder); Q1 answers the
+  zero-queue service cost at c1 only.
+- **Q4 equal-resources variant** (page-cache cap so total RAM matches the owner
+  size): dropped. The Q2/Q6 native twins still run on the same host type and
+  the same acknowledgement tier.
+- **Q2 20k step**: dropped; the three-step ladder keeps 10k, 50k and 100k.
 
 ## 9. Resume a window from its failed cell
 
@@ -446,17 +459,17 @@ extracted `results/cases/` tree; admission reads either).
 1. List the completed cases of the failed attempt and the plan's own skip set:
 
    ```sh
-   PREV=/home/hybr1d/th/fl/out/01-fair_cloudfit_mem_1
+   PREV=/home/hybr1d/th/fc/out12/01-fair_cloudfit_mem_1
    python3 - <<'PY'
    import glob, json
    import tarfile
-   with tarfile.open("/home/hybr1d/th/fl/out/01-fair_cloudfit_mem_1/results/controller.tar.gz") as stream:
+   with tarfile.open("/home/hybr1d/th/fc/out12/01-fair_cloudfit_mem_1/results/controller.tar.gz") as stream:
        done = [json.load(stream.extractfile(m)) for m in stream.getmembers()
                if m.name.startswith("cases/") and m.name.endswith("/receipt.json")]
    print(sorted(r["job"]["case_id"] for r in done if r.get("status") == "completed"))
    PY
    jq '.windows[] | select(.fleet=="fair_cloudfit_mem_1" and .reservation_hours==5) | .skip_case_ids' \
-     /home/hybr1d/th/fl/launch/plan.json
+     /home/hybr1d/th/fc/launch12/plan.json
    ```
 
 2. Edit only that window's GO: set `arguments.skip_case_ids` to the plan skip
@@ -476,15 +489,15 @@ extracted `results/cases/` tree; admission reads either).
 
    ```sh
    jq '.windows[] | select(.fleet=="fair_cloudfit_mem_1" and .reservation_hours==5) | .cases' \
-     /home/hybr1d/th/fl/launch/plan.json > /tmp/window-cases.json
-   NEW=/home/hybr1d/th/fl/out/01-fair_cloudfit_mem_1-resume
+     /home/hybr1d/th/fc/launch12/plan.json > /tmp/window-cases.json
+   NEW=/home/hybr1d/th/fc/out12/01-fair_cloudfit_mem_1-resume
    for attempt in "$PREV" "$NEW"; do
      mkdir -p "$attempt/results-extracted"
      tar -xzf "$attempt/results/controller.tar.gz" -C "$attempt/results-extracted"
    done
    python3 experiments/kv-comparison/cloud_campaign.py merge-attempts \
      --attempt "$PREV/results-extracted" --attempt "$NEW/results-extracted" \
-     --expected /tmp/window-cases.json --output /home/hybr1d/th/fl/out/01-merged
+     --expected /tmp/window-cases.json --output /home/hybr1d/th/fc/out12/01-merged
    ```
 
    Duplicates with differing evidence and missing expected cases are refused;
