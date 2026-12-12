@@ -1175,6 +1175,18 @@ class CloudReports(unittest.TestCase):
             self.assertEqual(row["placement_policy_id"], "100")
             self.assertIn("physical_host", row["placement_instances"])
 
+    def test_csv_records_the_matched_cache_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.timed_fixture(root)
+            result = cloud.summarize_case(directory)
+            result["job"] = dict(result["job"], coordinator_cache_bytes=0,
+                                 value_cache_size=0)
+            cloud.write_csv_report(root, [result])
+            row = list(csv.DictReader((root / "comparison.csv").open()))[0]
+            self.assertEqual(row["coordinator_cache_bytes"], "0")
+            self.assertEqual(row["value_cache_size"], "0")
+
     def test_merge_attempts_unions_and_refuses_conflicts(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

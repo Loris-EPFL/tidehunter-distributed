@@ -5716,7 +5716,8 @@ def write_csv_report(root, results):
     repetition_mode = "single" if len(planned_repeats) == 1 else "multiple"
     fields = ["case_id", "status", "backend", "ack_contract", "durability_tier", "native_durability", "nvmeof_target", "requested_target_cache", "cohort", "profile", "repeat",
               "planned_independent_repetitions", "repetition_mode", "timing_stddev_scope", "value_bytes", "keys",
-              "concurrency", "offered_ops_per_second", "observed_calls", "planned_calls",
+              "concurrency", "offered_ops_per_second", "coordinator_cache_bytes",
+              "value_cache_size", "observed_calls", "planned_calls",
               "measurement_rows_complete", "measurement_seconds", "measurement_end",
               "measurement_operation_ceiling", "successful_calls", "unsuccessful_calls", "elapsed_seconds",
               "generator_bound", "mean_inflight_calls", "mean_dispatch_gap_us",
@@ -5755,7 +5756,7 @@ def write_csv_report(root, results):
         writer.writeheader()
         for result in results:
             job, metrics = result["job"], result.get("metrics", {})
-            row = {key: job.get(key) for key in ("backend", "cohort", "profile", "repeat", "keys", "concurrency", "offered_ops_per_second")}
+            row = {key: job.get(key) for key in ("backend", "cohort", "profile", "repeat", "keys", "concurrency", "offered_ops_per_second", "coordinator_cache_bytes", "value_cache_size")}
             if placement is not None:
                 policy = placement.get("policy") or {}
                 row["placement_max_distance"] = placement.get("max_distance")

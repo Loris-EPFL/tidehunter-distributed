@@ -148,6 +148,32 @@ def host_setup_cap(host_setup, twin, index):
     return stated
 
 
+def admit_case_setup(config, job):
+    """Refuse a case that lacks a field its setup path reads unconditionally.
+
+    `run_case` reaches `coordinator_cache_bytes`, the owner layout, the run
+    config and the counter verification before it starts a process; listing the
+    unconditional reads here turns a guest KeyError into a named refusal.
+    """
+    required = ("case_id", "selection", "backend", "profile", "cohort", "repeat",
+                "keys", "value_size", "concurrency", "mix",
+                "measurement_operations", "warmup_operations",
+                "coordinator_cache_bytes", "value_cache_size", "drop_os_caches")
+    if job.get("backend") == "native":
+        required += ("native_durability",)
+    else:
+        required += ("durability_tier",)
+    missing = [name for name in required if name not in job]
+    if missing:
+        raise ValueError("fair cell lacks setup fields: " + ", ".join(missing))
+    cloud_campaign.active_owner_count(job)
+    if (type(job["coordinator_cache_bytes"]) is not int
+            or job["coordinator_cache_bytes"] < 0):
+        raise ValueError("coordinator_cache_bytes must be a nonnegative integer")
+    if (type(job["value_cache_size"]) is not int or job["value_cache_size"] < 0):
+        raise ValueError("value_cache_size must be a nonnegative integer")
+
+
 def admit_case_fleet(config, job):
     """Admit a case's physical fleet size and logical owner layout.
 
@@ -6201,6 +6227,7 @@ class Controller:
             if self.config["spec"].get("selection") != job["selection"]:
                 raise SafetyError("paper selection differs from admitted fleet")
             return paper_campaign.run_case(self, job, sys.modules[__name__])
+        admit_case_setup(self.config, job)
         host_count = len(self.config["fleet"]["nodes"])
         owner_count = job.get("owner_count", host_count)
         if (native_twin_fleet(self.config)
