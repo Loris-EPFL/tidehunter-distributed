@@ -37,10 +37,15 @@ def clients_for(config):
 
 
 class FairControllerRun(unittest.TestCase):
-    def run_cell(self, spec, owners, job):
+    def run_cell(self, spec, owners, job, *, platform=True, native=False):
         config = config_for(spec, owners)
+        if native:
+            config["fleet"]["native_twin"] = True
+            config["fleet"]["provider"] = "gcp"
+            config["fleet"]["nodes"] = []
         runtime = controller.Controller(config, clients_for(config))
-        runtime.config["platform"] = {"name": "gcp", "runtime": {}}
+        if platform:
+            runtime.config["platform"] = {"name": "gcp", "runtime": {}}
         runtime.replay_memory_cap_mib = 1024
         runtime.monitoring_complete = True
         runtime.select_monitoring = Mock()
@@ -95,7 +100,8 @@ class FairControllerRun(unittest.TestCase):
             with ExitStack() as stack:
                 def mock(obj, name, **kwargs):
                     return stack.enter_context(patch.object(obj, name, **kwargs))
-                mock(controller, "platform_module", return_value=Mock())
+                if platform:
+                    mock(controller, "platform_module", return_value=Mock())
                 mock(controller, "live_nvme_preparation", return_value={
                     "addresses": ["10.0.0." + str(i + 2) for i in range(owners)],
                     "service": 4420})
@@ -129,7 +135,32 @@ class FairControllerRun(unittest.TestCase):
             for column in ("coordinator_cache_bytes", "value_cache_size",
                            "placement_max_distance", "placement_instances"):
                 self.assertIn(column, row)
-            return row
+            return receipt, row
+
+    def test_native_twin_families_reach_completed(self):
+        import fair_campaign
+        import cloud_campaign
+        document = fair_campaign.plan("cloud-fit")
+        for window in document["windows"]:
+            if window["spec"].get("owner_hosts", 0) != 0:
+                continue
+            spec = {key: value for key, value in window["spec"].items()
+                    if key not in ("suite", "reservation_hours")}
+            jobs = cloud_campaign.make_matrix(spec)
+            families = {}
+            for job in jobs:
+                if job["backend"] != "native":
+                    continue
+                mix = job.get("mix", {})
+                family = ("replay" if job.get("case_kind") == "mainnet_replay" else
+                          "get_many" if mix.get("get_many") else "mixed"
+                          if mix.get("put") and mix.get("read") else "put" if mix.get("put") else "read")
+                families.setdefault(family, job)
+            for family, job in families.items():
+                with self.subTest(window=window["fleet"], family=family):
+                    receipt, row = self.run_cell(spec, 0, job, platform=False, native=True)
+                    if job.get("native_wal_sampling") and family == "put":
+                        self.assertIsNotNone(receipt.get("native_wal_evidence"))
 
     def test_native_twin_setup_and_run_config(self):
         import fair_campaign
@@ -186,11 +217,11 @@ class FairControllerRun(unittest.TestCase):
                 families.setdefault(family, job)
             for family, job in families.items():
                 if family == "replay":
-                    # The replay cell's cgroup-memory sampler requires the real
-                    # GCP guest cgroup (cloud_controller.py:6618-6640); the
-                    # existing host mocks cannot produce it. Replay fields are
-                    # covered by admit_case_setup and make_run_config for every
-                    # replay cell, and by the desktop replay rehearsal.
+                    # The distributed replay cgroup-memory sampler is
+                    # guest-side owner_ftrace state (cloud_controller.py:6336-
+                    # 6350, 6618-6640); the all_hosts mock bypasses that guest
+                    # boundary. The native replay twin below exercises the
+                    # replay run/evidence path without the GCP sampler.
                     continue
                 with self.subTest(window=window["fleet"], family=family):
                     self.run_cell(spec, window["spec"]["owner_hosts"], job)
