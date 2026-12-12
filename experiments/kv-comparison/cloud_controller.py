@@ -7402,6 +7402,9 @@ class Controller:
             "error": error, "key": key, "bytes": size, "sha256": checksum, "inventory": inventory,
             "source_sha256": self.config["source_sha256"], "binary_blake2b512": self.config["binary_blake2b512"],
             "monitoring_complete": monitoring["complete"],
+            # Analysis qualification stays visible without making an executed
+            # window look like a failed one.
+            "analysis_classifications": report.get("analysis_classifications", []),
             **({"export_omitted": omitted, "export_bound_bytes": FAILURE_EXPORT_BOUND_BYTES}
                if omitted else {}),
             **({"export_checkpointed": {"files": len(checkpointed),
