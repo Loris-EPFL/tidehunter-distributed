@@ -2415,6 +2415,26 @@ fn wait_ready_times_out_when_nothing_completes() {
     );
 }
 
+#[test]
+fn polled_lane_geometry_requires_the_configured_poll_queues() {
+    use crate::distributed::nvmeof::live_metrics::LiveControllerEvidence;
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 32,
+        poll_queues: 4,
+    };
+    let controller = |queue_count, sqsize| LiveControllerEvidence {
+        queue_count,
+        sqsize,
+        keep_alive_tmo: 30,
+        sysfs_device: 1,
+        sysfs_inode: 1,
+    };
+    assert!(super::polled_geometry_matches(&geometry, &controller(6, 31)));
+    assert!(!super::polled_geometry_matches(&geometry, &controller(2, 31)));
+    assert!(!super::polled_geometry_matches(&geometry, &controller(6, 127)));
+}
+
 /// A polled lane ring has no POLLIN wakeup: the spin branch must return on a
 /// pending waker and cap an idle wait far below the caller's 100 ms timeout.
 #[test]

@@ -2551,6 +2551,28 @@ impl LiveReadCache {
             });
         }
         let lane_polled = config.queue_geometry.poll_queues > 0;
+        if lane_polled {
+            let Some(controller) = lease.evidence() else {
+                return Err(failed(format!(
+                    "polled lane ring requires controller geometry for controller {} namespace {}                      (nr_poll_queues={})",
+                    lease.binding().nqn,
+                    opened.namespace_path.display(),
+                    config.queue_geometry.poll_queues
+                )));
+            };
+            if !polled_geometry_matches(&config.queue_geometry, &controller) {
+                return Err(failed(format!(
+                    "polled lane ring refused for controller {} namespace {}: controller has                      queue_count={} sqsize={}, expected {} and {} (nr_poll_queues={})",
+                    lease.binding().nqn,
+                    opened.namespace_path.display(),
+                    controller.queue_count,
+                    controller.sqsize,
+                    config.queue_geometry.io_queues + config.queue_geometry.poll_queues + 1,
+                    config.queue_geometry.queue_size - 1,
+                    config.queue_geometry.poll_queues
+                )));
+            }
+        }
         let mut io = LiveIo::new(
             namespace.clone(),
             config.max_inflight_requests,
