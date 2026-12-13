@@ -415,6 +415,17 @@ pub(super) fn lock_disk(
     }
 }
 
+/// A visible disk of the controller at `ctrl`. `pathless` is true when the
+/// removal leaves this disk without a path: an ordinary disk, or a multipath
+/// head whose only path is this controller. A head that keeps another path
+/// requeues its I/O instead of failing it, so a teardown without the last
+/// path does not need to drain the disk.
+pub(super) struct OwnedDisk {
+    pub(super) name: String,
+    pub(super) sysfs: PathBuf,
+    pub(super) pathless: bool,
+}
+
 /// Visible namespace disks of the controller at `ctrl` (canonical sysfs path):
 /// its own disks and the native multipath heads that link to it. Entries that
 /// disappear during the scan are skipped.
@@ -422,7 +433,7 @@ pub(super) fn owned_visible_disks(
     block_root: &Path,
     ctrl: &Path,
     controller: &str,
-) -> io::Result<Vec<(String, PathBuf)>> {
+) -> io::Result<Vec<OwnedDisk>> {
     let mut disks = Vec::new();
     for entry in std::fs::read_dir(block_root)? {
         let entry = entry?;
@@ -444,31 +455,78 @@ pub(super) fn owned_visible_disks(
                 ));
             }
         };
-        let owned = if parent == ctrl {
+        let pathless = if parent == ctrl {
             true
         } else {
             let linked = parent.join(controller);
             match std::fs::canonicalize(&linked) {
-                Ok(path) => path == ctrl,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Ok(path) => {
+                    if path != ctrl {
+                        continue;
+                    }
+                    true
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // A native multipath head belongs to the subsystem, not
+                    // to this controller. Its path disks name the controller;
+                    // the head is the disk udev probes and the kernel scans.
+                    match multipath_head(&p, ctrl)? {
+                        Some(pathless) => pathless,
+                        None => continue,
+                    }
+                }
                 Err(error) => {
                     return Err(with_context("resolve namespace controller", &linked, error));
                 }
             }
         };
-        if !owned {
-            continue;
-        }
         let visible = match namespace_visible(&p) {
             Ok(visible) => visible,
             Err(error) if vanished(&error) => continue,
             Err(error) => return Err(with_context("read namespace visibility", &p, error)),
         };
         if visible {
-            disks.push((name.to_owned(), p));
+            disks.push(OwnedDisk {
+                name: name.to_owned(),
+                sysfs: p,
+                pathless,
+            });
         }
     }
     Ok(disks)
+}
+
+/// Whether the visible disk at `disk` is a multipath head with a path on
+/// `ctrl`, and whether that path is the only one. A head's `device` link
+/// names the subsystem, so the direct controller match cannot find it; the
+/// `multipath` directory lists the hidden per-path disks, and each path
+/// disk's `device` link names its controller.
+fn multipath_head(disk: &Path, ctrl: &Path) -> io::Result<Option<bool>> {
+    let paths = disk.join("multipath");
+    let entries = match std::fs::read_dir(&paths) {
+        Ok(entries) => entries,
+        Err(error) if vanished(&error) => return Ok(None),
+        Err(error) => return Err(with_context("read namespace paths", &paths, error)),
+    };
+    let mut owned = false;
+    let mut other = false;
+    for entry in entries {
+        let entry = entry.map_err(|error| with_context("read namespace path", &paths, error))?;
+        let device = entry.path().join("device");
+        match std::fs::canonicalize(&device) {
+            Ok(device) if device == ctrl => owned = true,
+            Ok(_) => other = true,
+            Err(error) if vanished(&error) => {}
+            Err(error) => {
+                return Err(with_context(
+                    "resolve namespace path controller",
+                    &device,
+                    error,
+                ));
+            }
+        }
+    }
+    Ok(owned.then_some(!other))
 }
 
 /// Waits for systemd-udevd to drain its queue at `queue`. A host without udev
@@ -487,14 +545,16 @@ pub(super) fn wait_for_udev_idle_at(queue: &Path, deadline: Instant) -> io::Resu
     }
 }
 
-/// Waits until the disk at `sysfs` reports no buffered I/O in flight. The
-/// kernel's initial partition scan runs before the connect returns, but its
-/// readahead can still be in flight when the commissioning controller is
-/// removed; the failed reads are the `no available path` kernel errors. The
-/// teardown lock keeps udev from starting a probe, so a zero count is final
-/// for the life of this attempt. The counter is `part_in_flight`: it covers a
-/// request from creation to completion, including a request the scheduler has
-/// not dispatched yet.
+/// Waits until the disk at `sysfs` reports no buffered I/O in flight. A
+/// multipath head has a bio-based queue, so its counter covers a bio from
+/// submission, including one not yet dispatched to a path; an in-driver
+/// mq queue covers requests the driver has started. The kernel may defer the
+/// head's partition scan to work that runs after the connect returns, and its
+/// readahead can outlive the scan. The teardown lock keeps udev from starting
+/// a probe, and `del_gendisk` marks the disk dead under the same `open_mutex`
+/// the scan work takes, so a scan that has not started cannot read after the
+/// removal. A zero count after the lock therefore covers the reads that
+/// outlive the scan.
 pub(super) fn wait_for_inflight_idle(sysfs: &Path, deadline: Instant) -> io::Result<()> {
     let path = sysfs.join("inflight");
     loop {
@@ -596,23 +656,25 @@ pub(super) fn lock_controller_disks(
     deadline: Instant,
 ) -> io::Result<Vec<File>> {
     let mut opened = Vec::new();
-    for (name, sysfs) in owned_visible_disks(block_root, ctrl, controller)? {
-        let Some(dev) = scan_attribute(&sysfs.join("dev"))? else {
+    for disk in owned_visible_disks(block_root, ctrl, controller)? {
+        let Some(dev) = scan_attribute(&disk.sysfs.join("dev"))? else {
             continue;
         };
-        let path = dev_root.join(name);
-        let Some(disk) = open_disk_for_teardown(&path, &sysfs, &dev, deadline)? else {
+        let path = dev_root.join(&disk.name);
+        let Some(file) = open_disk_for_teardown(&path, &disk.sysfs, &dev, deadline)? else {
             continue;
         };
-        let rdev = disk.metadata()?.rdev();
-        opened.push((rdev, path, sysfs, disk));
+        let rdev = file.metadata()?.rdev();
+        opened.push((rdev, path, disk.sysfs, disk.pathless, file));
     }
     opened.sort_unstable_by_key(|(rdev, ..)| *rdev);
     opened
         .into_iter()
-        .map(|(_, path, sysfs, disk)| {
+        .map(|(_, path, sysfs, pathless, disk)| {
             let locked = lock_disk(disk, &path, controller, deadline)?;
-            wait_for_inflight_idle(&sysfs, deadline)?;
+            if pathless {
+                wait_for_inflight_idle(&sysfs, deadline)?;
+            }
             Ok(locked)
         })
         .collect()

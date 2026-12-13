@@ -845,12 +845,23 @@ fn the_unlocked_probe_sees_a_disk_held_by_another_description() {
 }
 
 /// Fake sysfs and /dev for controller `nvme9`: a plain disk `nvme9n1`, a
-/// multipath head `nvme9n2` linking to it, a hidden path disk, a disk of
-/// `nvme8`, a node `nvme9n3` now naming another device, and a visible disk
-/// `nvme9n4` whose device entry vanished. Returns `(block, dev, ctrl)`.
+/// subsystem head `nvme9n2` linking to it, a hidden path disk, a disk of
+/// `nvme8`, a native multipath head `nvme9n5` whose path is on `nvme9`, a
+/// multipath head `nvme9n6` whose path is on `nvme8`, a node `nvme9n3` now
+/// naming another device, and a visible disk `nvme9n4` whose device entry
+/// vanished. Returns `(block, dev, ctrl)`.
 fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let (block, dev) = (root.join("block"), root.join("dev"));
-    for dir in ["ctrl/nvme9", "ctrl/nvme8", "subsys", "block", "dev"] {
+    for dir in [
+        "ctrl/nvme9",
+        "ctrl/nvme8",
+        "subsys",
+        "subsys2",
+        "subsys3",
+        "subsys4",
+        "block",
+        "dev",
+    ] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     let ctrl = std::fs::canonicalize(root.join("ctrl/nvme9")).unwrap();
@@ -862,6 +873,9 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         ("nvme8n1", "ctrl/nvme8", "0", "0:0", true),
         ("nvme9n3", "ctrl/nvme9", "0", "7:3", true),
         ("nvme9n4", "ctrl/nvme9", "0", "0:0", false),
+        ("nvme9n5", "subsys2", "0", "0:0", true),
+        ("nvme9n6", "subsys3", "0", "0:0", true),
+        ("nvme9n7", "subsys4", "0", "0:0", true),
     ] {
         let disk = block.join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -872,6 +886,19 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         std::fs::write(disk.join("inflight"), "       0        0\n").unwrap();
         if node {
             File::create(dev.join(name)).unwrap();
+        }
+    }
+    // A native head names the subsystem, not the controller; its path link is
+    // the only evidence that this controller belongs to it.
+    for (head, path_disks) in [
+        ("nvme9n5", &["nvme9c9n1"][..]),
+        ("nvme9n6", &["nvme8n1"][..]),
+        ("nvme9n7", &["nvme9c9n1", "nvme8n1"][..]),
+    ] {
+        let paths = block.join(head).join("multipath");
+        std::fs::create_dir(&paths).unwrap();
+        for path_disk in path_disks {
+            std::os::unix::fs::symlink(block.join(path_disk), paths.join(path_disk)).unwrap();
         }
     }
     // A disk whose device entry vanished cannot be locked by name; the
@@ -887,17 +914,37 @@ fn reconcile_teardown_locks_every_visible_disk_without_resolve_history() {
     let mut names: Vec<String> = owned_visible_disks(&block, &ctrl, "nvme9")
         .unwrap()
         .into_iter()
-        .map(|(name, _)| name)
+        .map(|disk| disk.name)
         .collect();
     names.sort();
-    assert_eq!(names, ["nvme9n1", "nvme9n2", "nvme9n3", "nvme9n4"]);
+    assert_eq!(
+        names,
+        [
+            "nvme9n1", "nvme9n2", "nvme9n3", "nvme9n4", "nvme9n5", "nvme9n6", "nvme9n7"
+        ]
+    );
+    // A head that keeps another path requeues its I/O, so its busy counter
+    // must not hold the teardown.
+    std::fs::write(block.join("nvme9n7/inflight"), "       1        0\n").unwrap();
     let deadline = Instant::now() + PROGRESS_CAP;
     let locks = lock_controller_disks(&block, &dev, &ctrl, "nvme9", deadline).unwrap();
-    assert_eq!(locks.len(), 2);
+    assert_eq!(locks.len(), 4);
     // udevd's close-after-write reread takes LOCK_EX|LOCK_NB and its
     // workers LOCK_SH|LOCK_NB: both must skip the controller's disks.
     assert!(would_block(&File::open(dev.join("nvme9n1")).unwrap()));
     assert!(would_block(&File::open(dev.join("nvme9n2")).unwrap()));
+    assert!(
+        would_block(&File::open(dev.join("nvme9n5")).unwrap()),
+        "the multipath head must be locked"
+    );
+    assert!(
+        would_block(&File::open(dev.join("nvme9n7")).unwrap()),
+        "a head with another path must still be locked"
+    );
+    assert!(
+        unlocked(&dev.join("nvme9n6")),
+        "a head whose only path is on another controller must not be locked"
+    );
     for other in ["nvme9c9n1", "nvme8n1", "nvme9n3"] {
         assert!(unlocked(&dev.join(other)), "{other} must not be locked");
     }
@@ -1177,6 +1224,31 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
         let mut controller = registry
             .connect_controller(&connect, &target.host_nqn, host_id, None, deadline)
             .unwrap_or_else(|error| panic!("iteration {iteration} connect: {error}"));
+        if iteration == 0 {
+            // The teardown must find the disk the kernel scanned. With
+            // multipath that is the visible head, whose `device` link names
+            // the subsystem rather than the controller.
+            let mut seen = false;
+            for entry in std::fs::read_dir("/sys/class/nvme").unwrap() {
+                let path = entry.unwrap().path();
+                let host = std::fs::read_to_string(path.join("hostnqn")).unwrap_or_default();
+                if host.trim() != target.host_nqn {
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let ctrl = std::fs::canonicalize(&path).unwrap();
+                let disks =
+                    owned_visible_disks(Path::new("/sys/class/block"), &ctrl, name).unwrap();
+                assert!(!disks.is_empty(), "teardown found no disk for {name}");
+                assert!(
+                    disks.iter().any(|disk| !disk.name.contains('c')),
+                    "multipath head missing from {:?}",
+                    disks.iter().map(|disk| &disk.name).collect::<Vec<_>>()
+                );
+                seen = true;
+            }
+            assert!(seen, "connected controller not found in sysfs");
+        }
         controller
             .set_read_only_member(1, [0x11; 16], deadline)
             .unwrap_or_else(|error| panic!("iteration {iteration} write protect: {error}"));
