@@ -2138,3 +2138,27 @@ class FloorExportTests(unittest.TestCase):
         self.assertIn('kv_case_net_floor_msgrate_mps{', text)
         self.assertIn('statistic="msgrate"} 2.75', text)
         self.assertNotIn('kv_case_net_floor_seconds{', text)
+
+
+class KernelProbePayloadTests(unittest.TestCase):
+    """The monitor observes a probe through its terminal record, not a snapshot."""
+
+    fixture = Path(__file__).resolve().parents[2] / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
+
+    def test_probe_selection_without_a_result_directory_still_observes_terminal(self):
+        jobs = json.loads(self.fixture.read_text())["jobs"]
+        self.assertEqual({item["case_kind"] for item in jobs},
+                         {"nvmeof_floor", "nvmeof_stage_trace"})
+        with tempfile.TemporaryDirectory() as temporary:
+            for selected in jobs:
+                results = Path(temporary) / "cases" / selected["case_id"] / "result"
+                payload = campaign.benchmark_payload(
+                    {"run_id": "bench-d4", "stale_seconds": 30},
+                    {"job": selected, "results": str(results),
+                     "terminal": {"status": "completed"}})
+                self.assertIn(b'kv_observer_state{state="waiting"', payload)
+                self.assertIsNotNone(re.search(
+                    rb'^kv_observer_case_terminal\{[^}]*\} 1$', payload, re.M))
+                self.assertIsNotNone(re.search(
+                    rb'^kv_observer_case_status\{[^}]*status="completed"\} 1$', payload, re.M))
+                self.assertIsNone(re.search(rb"^kv_case_", payload, re.M))

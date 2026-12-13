@@ -2305,28 +2305,11 @@ class CloudReports(unittest.TestCase):
 class KernelProbeReportTests(unittest.TestCase):
     """A completed fabric probe is standalone evidence, not a KV sample case."""
 
-    def job(self, kind):
-        job = {"case_id": "probe-" + kind, "case_kind": kind, "backend": "tidehunter_nvme_rdma",
-               "profile": "fair_diag1_mem_1-q1-probe", "cohort": "q1", "repeat": 0,
-               "value_size": 1024, "transport": "rdma", "owner_index": 0,
-               "io_mode": "interrupt", "nvmeof_route": "live", "nvmeof_target": "kernel",
-               "durability_tier": "native", "concurrency": 1, "keys": 4096,
-               "group": "fair_diag1_mem_1", "device_counters": True,
-               "queue_geometry": {"io_queues": 4, "queue_size": 128, "poll_queues": 0}}
-        if kind == "nvmeof_stage_trace":
-            job.update(roles=["coordinator", "owner"], timeout_s=300,
-                       workload={"rw": "read", "bs": 4096, "iodepth": 1,
-                                 "numjobs": 1, "operations": 20000},
-                       trace={"buffer_kb": 16384, "clock": "mono", "window_s": 10,
-                              "events": ["nvme_setup_cmd", "nvme_complete_rq",
-                                         "nvmet_req_init", "nvmet_req_complete"]})
-        else:
-            job.update(timeout_s=180,
-                       workload={"rw": "read", "bs": 4096, "iodepth": [1, 4, 16],
-                                 "numjobs": 1, "direct": True, "runtime_s": 30,
-                                 "ramp_s": 5},
-                       warm={"namespace_bytes": 67108864})
-        return job
+    fixture = Path(__file__).resolve().parents[1] / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
+
+    def jobs(self):
+        # The fair matrix is the source of truth for the probe job shape.
+        return json.loads(self.fixture.read_text())["jobs"]
 
     def case(self, root, job):
         directory = root / "cases" / job["case_id"]
@@ -2338,19 +2321,29 @@ class KernelProbeReportTests(unittest.TestCase):
                    "phase_timing": {"path": phase.name,
                                     "sha256": hashlib.sha256(phase.read_bytes()).hexdigest()}}
         if job["case_kind"] == "nvmeof_floor":
+            workload = job["workload"]
             path = directory / "nvmeof_floor_result.json"
             path.write_text(json.dumps({
                 "schema": 1, "case_id": job["case_id"], "kind": "nvmeof_floor",
-                "owner_index": 0, "io_mode": "interrupt", "queue_geometry": job["queue_geometry"],
-                "workload": job["workload"], "points": [],
+                "owner_index": job["owner_index"], "io_mode": job["io_mode"],
+                "queue_geometry": job["queue_geometry"], "workload": workload,
+                "points": [{"queue_depth": depth, "pattern": workload["rw"], "iops": 1000.0,
+                            "total_ios": 1000, "mean_ns": 80000.0, "p50_ns": 78000.0,
+                            "p90_ns": 90000.0, "p99_ns": 120000.0, "p999_ns": 200000.0,
+                            "min_ns": 60000, "max_ns": 300000,
+                            "runtime_s": workload["runtime_s"]}
+                           for depth in workload["iodepth"]],
                 "target_page_cache": "buffered_file_page_cache"}))
             key = "nvmeof_floor_result"
         else:
             path = directory / "trace_result.json"
             path.write_text(json.dumps({
                 "schema": 1, "case_id": job["case_id"], "kind": "nvmeof_stage_trace",
-                "owner_index": 0, "io_mode": "interrupt", "queue_geometry": job["queue_geometry"],
-                "workload": job["workload"], "parsed": {}, "raw_files": {}}))
+                "owner_index": job["owner_index"], "io_mode": job["io_mode"],
+                "queue_geometry": job["queue_geometry"], "workload": job["workload"],
+                "parsed": {"coordinator": {"host": {"count": 1}, "target": {"count": 0}},
+                           "owner": {"host": {"count": 0}, "target": {"count": 1}}},
+                "raw_files": {}}))
             key = "trace_result"
         receipt[key] = {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         (directory / "receipt.json").write_text(json.dumps(receipt))
@@ -2359,13 +2352,16 @@ class KernelProbeReportTests(unittest.TestCase):
     def test_completed_kernel_probes_report_without_kv_samples(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            jobs = [self.job(kind) for kind in ("nvmeof_floor", "nvmeof_stage_trace")]
+            jobs = self.jobs()
+            self.assertEqual({job["case_kind"] for job in jobs},
+                             {"nvmeof_floor", "nvmeof_stage_trace"})
             for job in jobs:
                 self.case(root, job)
             (root / "matrix.json").write_text(json.dumps(
                 {"spec": {"mode": "fair", "selection": "fair_diag1_mem_1"}, "jobs": jobs}))
             report = cloud.report(root)
             self.assertTrue(report["complete"])
+            self.assertEqual(len(report["cases"]), len(jobs))
             self.assertEqual({row["status"] for row in report["cases"]}, {"completed"})
             self.assertEqual({row["metrics_unavailable"] for row in report["cases"]},
                              {"standalone evidence; no KV samples"})
