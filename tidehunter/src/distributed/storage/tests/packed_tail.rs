@@ -173,10 +173,7 @@ fn packed_torn_page_rewrite_stops_replay_at_the_gap() {
 /// Fill one extent's fragment with packed frames up to the last frame that still
 /// fits, so the final page has no room for a tail marker. Returns the exact
 /// end of the last frame.
-fn write_full_packed_extent(
-    log: &PartitionLog,
-    config: &PartitionConfig,
-) -> (u64, u64) {
+fn write_full_packed_extent(log: &PartitionLog, config: &PartitionConfig) -> (u64, u64) {
     let extent = log.lease_live_extent(authority(config)).unwrap().0;
     let bytes = extent.segment.bytes;
     let mut data = vec![0u8; (extent.end - extent.start) as usize];

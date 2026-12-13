@@ -61,9 +61,9 @@ use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
 use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, SlotPublication};
-use arc_swap::ArcSwap;
 use crate::distributed::nvmeof::live_metrics::{InlineFallback, LiveNvmeCounters};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
@@ -879,7 +879,6 @@ impl PublisherHandle {
         }
     }
 
-
     /// The retry window's probe index. Parallel publication probes the window
     /// moved into [`PublisherShared::recent`]; default mode probes
     /// `PublisherState.recent` under the publication lock. Open is cold, so
@@ -918,19 +917,20 @@ impl PublisherHandle {
         // bounded quiescence wait never observes zero mid-publish.
         // Relaxed: the counter is quiescence evidence; the guard's Release
         // decrement pairs with the tracker's Acquire wait.
-        self.shared.harvesters_in_flight.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .harvesters_in_flight
+            .fetch_add(1, Ordering::Relaxed);
         let _in_flight = HarvestGuard(&self.shared.harvesters_in_flight);
         let _timer = PublishOneTimer::new(self.shared.counters.as_deref());
-        if self.stopped()
-            || self.exited()
-            || self.shared.fail_requested.load(Ordering::Acquire)
-        {
+        if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire) {
             return PublishOutcome::Discarded;
         }
         if core.ensure_healthy().is_err() {
             return PublishOutcome::Discarded;
         }
-        let HarvestContext { owner, receipts, .. } = ctx;
+        let HarvestContext {
+            owner, receipts, ..
+        } = ctx;
         if !core.partition_indexes.contains_key(&owner) {
             let error = LocalDbError::new("receipt names an unregistered owner");
             core.begin_failure(&error);
@@ -2052,8 +2052,7 @@ impl PublisherActor {
                         // pushes, and no path takes the state lock under the
                         // window lock, so there is no cycle. Default mode keeps
                         // the window in `state.recent` and swaps nothing.
-                        let mut window =
-                            self.shared.recent.as_ref().map(|w| w.lock());
+                        let mut window = self.shared.recent.as_ref().map(|w| w.lock());
                         if let Some(w) = window.as_mut() {
                             std::mem::swap(&mut state.recent, w);
                         }
@@ -2156,10 +2155,9 @@ impl PublisherActor {
                         );
                     }
                     if let Some(window) = &self.shared.recent {
-                        self.shared.resident_bytes.store(
-                            window.lock().resident_bytes(),
-                            Ordering::Relaxed,
-                        );
+                        self.shared
+                            .resident_bytes
+                            .store(window.lock().resident_bytes(), Ordering::Relaxed);
                     }
                 }
                 // Parallel: the Capture replies deferred in the drain loop
@@ -3218,13 +3216,12 @@ fn advance_cursor(
             Some(Resolution::Published) => {
                 let (last, pending) = {
                     let mut data = core.sequencer.slot(sequence).data.lock();
-                    let last = data
-                        .last_mutation
-                        .ok_or_else(|| LocalDbError::new("published slot lost its last mutation"))?;
-                    let pending = data
-                        .pending
-                        .take()
-                        .ok_or_else(|| LocalDbError::new("published slot lost its pending extent"))?;
+                    let last = data.last_mutation.ok_or_else(|| {
+                        LocalDbError::new("published slot lost its last mutation")
+                    })?;
+                    let pending = data.pending.take().ok_or_else(|| {
+                        LocalDbError::new("published slot lost its pending extent")
+                    })?;
                     (last, pending)
                 };
                 state.upper = Some(state.upper.map_or(last, |upper| upper.max(last)));
@@ -3297,8 +3294,13 @@ fn tracker_pass(
                     if state.published_next == range
                         && core.sequencer.resolution(range) == Some(Resolution::Durable) =>
                 {
-                    core.publisher
-                        .publish_sequence(core, range, &mut work, &mut partitions, true)?;
+                    core.publisher.publish_sequence(
+                        core,
+                        range,
+                        &mut work,
+                        &mut partitions,
+                        true,
+                    )?;
                     range_published = true;
                 }
                 _ => {}
@@ -3306,7 +3308,8 @@ fn tracker_pass(
             if work.is_empty() && !range_published {
                 break;
             }
-            core.publisher.drain_work(core, &mut work, &mut partitions)?;
+            core.publisher
+                .drain_work(core, &mut work, &mut partitions)?;
         }
         Ok(())
     }))
@@ -3550,13 +3553,9 @@ impl WriteCore {
         // and the actor is an off-path tracker. The acknowledgement is the
         // slot outcome `publish_one` installs, so no inbox hand-off runs here.
         if self.config.parallel_publication {
-            let outcome = self.publisher.publish_one(
-                self,
-                HarvestContext {
-                    owner,
-                    receipts,
-                },
-            );
+            let outcome = self
+                .publisher
+                .publish_one(self, HarvestContext { owner, receipts });
             return match outcome {
                 PublishOutcome::Published => Offered::Accepted,
                 PublishOutcome::Discarded => Offered::Discarded,

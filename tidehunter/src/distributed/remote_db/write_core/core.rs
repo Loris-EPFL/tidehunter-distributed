@@ -1146,7 +1146,13 @@ impl WriteCore {
             return false;
         }
         if self.config.parallel_publication {
-            let predecessors = self.sequencer.slot(sequence).data.lock().predecessors.to_vec();
+            let predecessors = self
+                .sequencer
+                .slot(sequence)
+                .data
+                .lock()
+                .predecessors
+                .to_vec();
             return predecessors.iter().any(|&predecessor| {
                 !self.sequencer.resolved(predecessor)
                     && self

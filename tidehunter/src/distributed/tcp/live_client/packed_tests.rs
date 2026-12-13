@@ -211,7 +211,6 @@ impl ScriptedPages {
     }
 }
 
-
 /// A page-write record for the scripted state machine, with a deadline that
 /// does not fire during the test.
 fn scripted_write(id: u64, start: u64, end: u64, through: u64) -> PackedPendingWrite {
@@ -267,8 +266,15 @@ fn same_page_writes_never_overlap_and_fresh_pages_do() {
         .pages
         .flush_range(2, u64::MAX)
         .expect("a fresh page above an in-flight page is writable");
-    assert_eq!(fresh_start, page_end(), "the fresh write starts above page 0");
-    assert!(fresh_end >= cross_end, "the fresh write covers the crossing frame's tail");
+    assert_eq!(
+        fresh_start,
+        page_end(),
+        "the fresh write starts above page 0"
+    );
+    assert!(
+        fresh_end >= cross_end,
+        "the fresh write covers the crossing frame's tail"
+    );
     assert!(
         fresh_end <= page_end() * 2,
         "the fresh write covers only the page it starts in: {fresh_end}"
@@ -307,20 +313,14 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
     let mut sequence = 1;
     scripted.fill_to(page_end(), &mut sequence);
     let first_fill = scripted.appended;
-    let (first_start, first_end) = scripted
-        .pages
-        .flush_range(2, u64::MAX)
-        .expect("page 0");
+    let (first_start, first_end) = scripted.pages.flush_range(2, u64::MAX).expect("page 0");
     scripted
         .pages
         .inflight
         .push(scripted_write(1, first_start, first_end, first_fill));
     let (cross_start, cross_end) = scripted.push(sequence);
     assert!(cross_start <= page_end() && cross_end > page_end());
-    let (fresh_start, fresh_end) = scripted
-        .pages
-        .flush_range(2, u64::MAX)
-        .expect("fresh page");
+    let (fresh_start, fresh_end) = scripted.pages.flush_range(2, u64::MAX).expect("fresh page");
     scripted
         .pages
         .inflight
@@ -408,10 +408,7 @@ fn a_fully_written_mid_page_frontier_is_not_flushable() {
     let mut scripted = ScriptedPages::new(fixture);
     let mut sequence = 1;
     scripted.fill_to(page_end(), &mut sequence);
-    let (start, end) = scripted
-        .pages
-        .flush_range(2, u64::MAX)
-        .expect("page 0");
+    let (start, end) = scripted.pages.flush_range(2, u64::MAX).expect("page 0");
     scripted
         .pages
         .inflight
@@ -436,10 +433,7 @@ fn target_inflight_one_reproduces_the_serial_page_sequence() {
     let mut scripted = ScriptedPages::new(fixture);
     let mut sequence = 1;
     scripted.fill_to(page_end(), &mut sequence);
-    let (start, end) = scripted
-        .pages
-        .flush_range(1, u64::MAX)
-        .expect("page 0");
+    let (start, end) = scripted.pages.flush_range(1, u64::MAX).expect("page 0");
     scripted
         .pages
         .inflight
@@ -732,7 +726,10 @@ fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
         );
     }
     assert!(
-        client.live_leased.packed.can_flush(client.packed_page_inflight),
+        client
+            .live_leased
+            .packed
+            .can_flush(client.packed_page_inflight),
         "two frames wait in the open page"
     );
     assert!(
@@ -854,7 +851,12 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
     // The page stays in flight (and unflushable) until its rewrite finishes:
     // a new write starts strictly above every in-flight write's page range, and
     // nothing is appended above this page yet.
-    assert!(!client.live_leased.packed.can_flush(client.packed_page_inflight));
+    assert!(
+        !client
+            .live_leased
+            .packed
+            .can_flush(client.packed_page_inflight)
+    );
     let mut released = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     // Drive only the failed page to its terminal completion. A drain would
@@ -957,7 +959,14 @@ fn submit_packed_batch(
     queue_empty: bool,
 ) -> LeasedSubmit {
     client
-        .submit_leased_group(1, vec![batch], &WriteTimeline::default(), 2, queue_empty, false)
+        .submit_leased_group(
+            1,
+            vec![batch],
+            &WriteTimeline::default(),
+            2,
+            queue_empty,
+            false,
+        )
         .expect("packed submission")
 }
 
@@ -1040,7 +1049,10 @@ fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
         "two in-flight packed writes share no page: {ranges:?}"
     );
     assert!(
-        !client.live_leased.packed.covers(0, client.live_leased.packed.appended_end()),
+        !client
+            .live_leased
+            .packed
+            .covers(0, client.live_leased.packed.appended_end()),
         "neither frame is written until both overlapping writes landed"
     );
     let mut released = Vec::new();
@@ -1172,16 +1184,12 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
             }
         }
         assert!(
-            client
-                .live_leased
-                .current
-                .as_ref()
-                .is_some_and(|current| {
-                    client
-                        .live_writer
-                        .as_ref()
-                        .is_some_and(|writer| writer.matches(&current.lease.binding))
-                }),
+            client.live_leased.current.as_ref().is_some_and(|current| {
+                client
+                    .live_writer
+                    .as_ref()
+                    .is_some_and(|writer| writer.matches(&current.lease.binding))
+            }),
             "a submission always leaves the queue bound to its extent"
         );
     }
@@ -1210,7 +1218,14 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
     let mut deferred_once = false;
     for sequence in 0..8u64 {
         match client
-            .submit_leased_group(1, vec![fixture.big_batch(sequence)], &timeline, 2, true, false)
+            .submit_leased_group(
+                1,
+                vec![fixture.big_batch(sequence)],
+                &timeline,
+                2,
+                true,
+                false,
+            )
             .expect("packed submission")
         {
             LeasedSubmit::Submitted(_) => {}

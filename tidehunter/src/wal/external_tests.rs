@@ -297,7 +297,9 @@ fn a_fresh_file_is_allocated_without_zero_fill_even_with_the_knob() {
         "the unwritten allocation reads as zeros"
     );
     assert!(
-        extents(&file, len).iter().all(|&(_, _, unwritten)| unwritten),
+        extents(&file, len)
+            .iter()
+            .all(|&(_, _, unwritten)| unwritten),
         "the fallocation stays unwritten"
     );
 }
@@ -316,7 +318,11 @@ fn a_prewritten_file_needs_no_fragment_fill() {
     preparation
         .prepare(&file, WalFileId(0), 2 * FRAG, &mut scratch)
         .unwrap();
-    assert_eq!(preparation.stats().0, 2 * FRAG, "the open zero-fill wrote the file");
+    assert_eq!(
+        preparation.stats().0,
+        2 * FRAG,
+        "the open zero-fill wrote the file"
+    );
     assert!(
         preparation.fragment_ready(0),
         "a prewritten file's fragment needs no fill"

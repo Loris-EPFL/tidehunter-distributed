@@ -470,7 +470,12 @@ pub fn main() {
             write_sec,
             byte_div(written_bytes / msecs * 1000)
         );
-        report!(report, "RAW phase=write ops={} elapsed_ns={}", written, elapsed.as_nanos());
+        report!(
+            report,
+            "RAW phase=write ops={} elapsed_ns={}",
+            written,
+            elapsed.as_nanos()
+        );
     } else {
         write_sec = "".to_string();
         report!(report, "Skipping writes because reuse is specified");
@@ -537,7 +542,12 @@ pub fn main() {
             ops_sec,
             byte_div(total_bytes / msecs * 1000),
         );
-        report!(report, "RAW phase=mixed ops={} elapsed_ns={}", total_ops, elapsed.as_nanos());
+        report!(
+            report,
+            "RAW phase=mixed ops={} elapsed_ns={}",
+            total_ops,
+            elapsed.as_nanos()
+        );
         ops_sec
     };
     {
@@ -582,7 +592,10 @@ pub fn main() {
         // non-zero exit instead of a silent unclean shutdown.
         match Arc::get_mut(&mut stress.storage) {
             None => {
-                report!(report, "DISTRIBUTED_CLOSE_FAILED: storage handle still shared");
+                report!(
+                    report,
+                    "DISTRIBUTED_CLOSE_FAILED: storage handle still shared"
+                );
                 close_failed = true;
             }
             Some(storage) => match storage.close() {
@@ -739,9 +752,8 @@ fn run_digest(
     // Bounded reverse iterators over filled keys plus one missing key.
     let lt_positions = total_keys.min(64);
     let lt_iterations = 4usize;
-    let key_at = |pos: u64| {
-        pos_to_key_value(pos, params.key_len, params.write_size, &params.key_layout).0
-    };
+    let key_at =
+        |pos: u64| pos_to_key_value(pos, params.key_len, params.write_size, &params.key_layout).0;
     let mut answers: Vec<u8> = Vec::new();
     // Get block: tag 0 absent; tag 1 present + u64 length + value.
     for pos in 0..total_keys + missing {
@@ -774,7 +786,11 @@ fn run_digest(
     lt(total_keys);
     let queries = 2 * (total_keys + missing) + lt_positions + 1;
     let digest = ring::digest::digest(&ring::digest::SHA256, &answers);
-    let hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex: String = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let directory = std::path::Path::new(digest_dir);
     if let Err(error) = fs::create_dir_all(directory) {
         eprintln!("digest directory {digest_dir}: {error}");

@@ -46,13 +46,22 @@ fn partial_frame_waits_but_plaintext_or_peer_close_does_not() {
 fn deadline_errors_name_the_request_kind() {
     let correlated = super::correlated_deadline(Some("fence"));
     assert_eq!(correlated.kind(), io::ErrorKind::TimedOut);
-    assert!(correlated
-        .to_string()
-        .contains("remote operation deadline expired (fence)"));
+    assert!(
+        correlated
+            .to_string()
+            .contains("remote operation deadline expired (fence)")
+    );
     let unnamed = super::correlated_deadline(None);
-    assert!(unnamed.to_string().contains("remote operation deadline expired"));
+    assert!(
+        unnamed
+            .to_string()
+            .contains("remote operation deadline expired")
+    );
     let admission = super::admission_deadline(Some("open_live_exports"));
     assert_eq!(admission.kind(), io::ErrorKind::TimedOut);
-    assert!(admission.to_string().contains(
-        "control output admission deadline expired (open_live_exports)"));
+    assert!(
+        admission
+            .to_string()
+            .contains("control output admission deadline expired (open_live_exports)")
+    );
 }

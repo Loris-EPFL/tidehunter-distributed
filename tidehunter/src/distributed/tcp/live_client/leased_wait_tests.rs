@@ -3,11 +3,12 @@
 //! `poll` reported it readable.
 
 use super::leased_tests::Fixture;
-use super::leased_wake_readable;
 use super::{LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_span_ewma};
 use crate::distributed::durability::DurabilityTier;
+use crate::distributed::sys::poll_reported_readable;
 use crate::distributed::tcp::{Client, LeasedSubmit};
 use crate::distributed::write_timeline::WriteTimeline;
+use std::os::fd::IntoRawFd;
 use std::time::{Duration, Instant};
 
 /// One eventfd the test owns, signals and reads. The worker registers it as
@@ -16,13 +17,9 @@ pub(super) struct WakeFd(pub(super) libc::c_int);
 
 impl WakeFd {
     pub(super) fn new() -> Self {
-        // SAFETY: eventfd takes two integers and returns a new descriptor.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        assert!(
-            fd >= 0,
-            "the test eventfd opened: {}",
-            std::io::Error::last_os_error()
-        );
+        let fd = crate::distributed::sys::eventfd()
+            .expect("the test eventfd opened")
+            .into_raw_fd();
         Self(fd)
     }
 
@@ -78,31 +75,31 @@ fn submitted_writes(client: &Client) -> u64 {
 #[test]
 fn leased_wake_read_requires_poll_to_report_readable() {
     assert!(
-        !leased_wake_readable(0, 0),
+        !poll_reported_readable(0, 0),
         "a poll timeout reported the wake descriptor readable"
     );
     assert!(
-        !leased_wake_readable(0, libc::POLLIN),
+        !poll_reported_readable(0, libc::POLLIN),
         "a poll result of zero reported the wake descriptor readable"
     );
     assert!(
-        !leased_wake_readable(-1, 0),
+        !poll_reported_readable(-1, 0),
         "an interrupted poll reported the wake descriptor readable"
     );
     assert!(
-        leased_wake_readable(1, libc::POLLIN),
+        poll_reported_readable(1, libc::POLLIN),
         "a readable poll did not report the wake descriptor readable"
     );
     assert!(
-        leased_wake_readable(1, libc::POLLIN | libc::POLLERR),
+        poll_reported_readable(1, libc::POLLIN | libc::POLLERR),
         "a readable event with an error flag did not report the descriptor readable"
     );
     assert!(
-        !leased_wake_readable(1, libc::POLLNVAL),
+        !poll_reported_readable(1, libc::POLLNVAL),
         "an invalid descriptor reported the wake descriptor readable"
     );
     assert!(
-        !leased_wake_readable(1, libc::POLLERR | libc::POLLHUP),
+        !poll_reported_readable(1, libc::POLLERR | libc::POLLHUP),
         "an error event without POLLIN reported the wake descriptor readable"
     );
 }

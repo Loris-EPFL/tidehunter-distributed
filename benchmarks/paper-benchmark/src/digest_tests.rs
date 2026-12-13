@@ -3,7 +3,7 @@
 //! same sha256, and different stored data hashes to a different one. An
 //! in-memory `Storage` double keeps the gate hermetic (no database, no fleet).
 
-use super::{pos_to_key_value, run_digest, Report};
+use super::{Report, pos_to_key_value, run_digest};
 use crate::configs::{KeyLayout, StressClientParameters};
 use crate::storage::Storage;
 use minibytes::Bytes;
@@ -67,7 +67,12 @@ fn fill(storage: &MemoryStorage, params: &StressClientParameters) {
 fn digest_hex(storage: &Arc<dyn Storage>, params: &StressClientParameters) -> String {
     let dir = tempdir::TempDir::new("paper-digest").expect("temp directory");
     let mut report = Report::default();
-    run_digest(storage, params, dir.path().to_str().expect("utf-8 path"), &mut report);
+    run_digest(
+        storage,
+        params,
+        dir.path().to_str().expect("utf-8 path"),
+        &mut report,
+    );
     fs::read_to_string(dir.path().join("digest.sha256")).expect("digest written")
 }
 
