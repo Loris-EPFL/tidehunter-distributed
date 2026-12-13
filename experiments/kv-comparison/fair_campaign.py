@@ -215,8 +215,8 @@ PROFILES = {
             },
         },
     },
-    # The approved plan does not fit the USD 300 cap; this profile states the
-    # cut explicitly instead of trimming the plan silently. It removes the
+    # The approved plan does not fit the reviewed fair cap; this profile
+    # states the cut explicitly instead of trimming the plan silently. It removes the
     # sealed large-dataset family (Q3, which the controller cannot run without
     # a new sealed-dataset route) and keeps one fewer closed-loop fan-out point.
     # Every difference is reported by `plan`, never applied to `cloud`.
@@ -508,6 +508,10 @@ PUBLICATION_ONLY_OVERRIDES = {"parallel_publication": True,
 # against the poll-0 control.
 SPIN_ARM = "handoff_spin"
 SPIN_ARM_OVERRIDES = {"inbox_spin_us": 20, "ack_spin_us": 20}
+# The next-window arm of SPIN-AB.md: inbox only, one arm alternating with its
+# poll-0 control, three repetitions.
+INBOX_SPIN_ARM = "inbox_spin"
+INBOX_SPIN_OVERRIDES = {"inbox_spin_us": 20, "ack_spin_us": 0}
 POLL_ARM = "poll_queues"
 ARM_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
                           "fair_role", "fair_arm", "fair_label",
@@ -753,17 +757,19 @@ def _poll_arm(jobs, control, question, queues=NEXT_POLL_QUEUES,
         repeat=control["repeat"], **overrides)
 
 
-def _spin_arm(jobs, control, question):
+def _spin_arm(jobs, control, question, *,
+              arm_switch=SPIN_ARM, overrides=SPIN_ARM_OVERRIDES,
+              suffix="-spin20"):
     """One hand-off-spin cell that differs from its poll-0 control only in the
-    two opt-in spin budgets."""
+    opt-in spin budgets."""
     if control.get("fair_role") != "source" or control["backend"] == "native":
         raise ValueError("a spin arm needs a distributed source control")
     arm = {key: copy.deepcopy(value) for key, value in control.items()
            if key not in ARM_IDENTITY}
-    arm.update(fair_role="spin_arm", fair_arm=SPIN_ARM,
-               fair_label=control["fair_label"] + "-spin20",
+    arm.update(fair_role="spin_arm", fair_arm=arm_switch,
+               fair_label=control["fair_label"] + suffix,
                fair_control_case=control["case_id"],
-               remote_config_overrides=copy.deepcopy(SPIN_ARM_OVERRIDES))
+               remote_config_overrides=copy.deepcopy(overrides))
     return cloud_campaign._clone_job(
         jobs, control["selection"], arm, control["group"],
         case_label=f"{question}-{arm['fair_label']}",
@@ -1196,6 +1202,31 @@ def next_poll_jobs(profile):
     return jobs
 
 
+def next_spin_ab_jobs(profile):
+    """SPIN-AB.md: the inbox-only spin at put-new c16 against its poll-0 control.
+
+    One control, its native twin, and one inbox-only arm per repetition, so the
+    arm alternates with its control inside the invocation.
+    """
+    if not profile.get("spin_ab"):
+        return []
+    jobs = []
+    keys = in_memory_keys(profile, 1024)
+    shape = {"keys": keys, "value_size": 1024, "concurrency": 16,
+             "distribution": "uniform", "mix": cloud_campaign.mix(put=100),
+             "put_key_policy": "new",
+             "live_io_queues": 4, "live_inline_reads": True,
+             "live_poll_queues": 0, "live_polled_writes": False}
+    for repeat in _repeat_range(profile):
+        control = _cell(jobs, profile, "q1", "spin-put-new-s1024-c16-o1",
+                        owners=1, backend=distributed_backend(profile),
+                        shape=shape, repeat=repeat)
+        _paired(jobs, [control], profile)
+        _spin_arm(jobs, control, "q1", arm_switch=INBOX_SPIN_ARM,
+                  overrides=INBOX_SPIN_OVERRIDES, suffix="-inbox20")
+    return jobs
+
+
 def next_get_many_poll_jobs(profile):
     """The get_many poll A/B: 64 B values at c1, one owner.
 
@@ -1479,8 +1510,8 @@ DIAG_BUILDERS = (diag_poll_jobs, next_q2_jobs, next_memory_jobs,
                  next_q6_jobs, next_publication_jobs,
                  diag_publication_batch_jobs, diag_kernel_jobs)
 NEXT_BUILDERS = (next_q1_jobs, next_publication_jobs, next_poll_jobs,
-                 next_get_many_poll_jobs, next_q2_jobs, next_q5_jobs,
-                 next_q6_jobs, next_memory_jobs)
+                 next_spin_ab_jobs, next_get_many_poll_jobs, next_q2_jobs,
+                 next_q5_jobs, next_q6_jobs, next_memory_jobs)
 DEFAULT_BUILDERS = (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs,
                     five_owner_jobs)
 
@@ -1588,6 +1619,11 @@ def _validate_cell(profile, job):
                 raise ValueError("spin arm lacks the reviewed spin budgets")
             if job.get("live_poll_queues") not in (None, 0):
                 raise ValueError("spin arm must keep its poll-0 control")
+        elif arm == INBOX_SPIN_ARM:
+            if job.get("remote_config_overrides") != INBOX_SPIN_OVERRIDES:
+                raise ValueError("inbox spin arm lacks the reviewed spin budget")
+            if job.get("live_poll_queues") not in (None, 0):
+                raise ValueError("inbox spin arm must keep its poll-0 control")
         elif arm == POLL_ARM:
             if job.get("live_poll_queues") not in (NEXT_POLL_QUEUES,
                                                    NEXT_GET_MANY_POLL_QUEUES):
@@ -2393,8 +2429,8 @@ def _price_cents(seconds, hosts, campaign):
 def estimated_cents(window, campaign):
     """The modeled spend of one window at the reviewed price.
 
-    This is the estimate the USD 290 stop uses (`spent_usd` semantics); the
-    reservation ceiling is the separate worst case the USD 300 cap admits.
+    This is the estimate the reviewed stop uses (`spent_usd` semantics); the
+    reservation ceiling is the separate worst case the reviewed cap admits.
     """
     return _price_cents(window["modeled_seconds"] + FLEET_OVERHEAD_SECONDS,
                         window["hosts"], campaign)
@@ -2545,12 +2581,12 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
 
 
 def admit_window(window, *, spent_cents=0, value=None):
-    """Refuse a window that would cross the USD 290 stop (cap USD 300).
+    """Refuse a window that would cross the reviewed stop (and cap).
 
     `spent_cents` is the estimated spend of the windows already run, exactly
     the `spent_usd` field the route's cap gate reads. The window's own
     reservation ceiling is the worst case, so this gate also refuses a window
-    whose ceiling could push the campaign past the USD 300 cap.
+    whose ceiling could push the campaign past the reviewed cap.
     """
     campaign = fair_budget_document(value)["campaign"]
     ceiling = quote(window)["ceiling_cents"]
@@ -2574,14 +2610,20 @@ def admit_window(window, *, spent_cents=0, value=None):
             "remaining_cents": stop - spent_cents - estimate}
 
 
-def plan(profile_name="cloud", *, value=None, include_pack=True):
-    """The full multi-fleet campaign plan, priced and admitted window by window."""
+def plan(profile_name="cloud", *, value=None, include_pack=True,
+         spent_cents=0):
+    """The full multi-fleet campaign plan, priced and admitted window by window.
+
+    `spent_cents` is the measured spend already committed before the first
+    planned window; the gates admit each window against `spent_cents + this
+    window`, and after every window the estimated spend accumulates.
+    """
     profile = profile_for(profile_name)
     jobs = matrix(profile_name, include_pack=include_pack)
     validate_matrix(profile_name, jobs)
     fleets = ordered_fleets(profile_name, include_pack=include_pack)
     budget = fair_budget_document(value)
-    planned, spent = [], 0
+    planned, spent = [], spent_cents
     for fleet in fleets:
         if fleet["family"] == "q3":
             prepared = {cell["sealed_dataset"]["source_id"]: cell
@@ -2735,7 +2777,8 @@ def format_plan(document):
     lines += ["", f"total {document['total_host_hours']:.1f} reserved host-hours, "
                   f"USD {document['estimated_usd']:.2f} estimated, "
                   f"USD {document['total_ceiling_usd']:.2f} worst-case ceiling, "
-                  f"fits USD 290 stop: {document['budget']['fits']}"]
+                  f"fits USD {document['budget']['stop_usd']:.2f} stop: "
+                  f"{document['budget']['fits']}"]
     delta = document.get("pack_delta")
     if delta is not None:
         lines.append(f"frame packing arm: {delta['cells']} cells, "
