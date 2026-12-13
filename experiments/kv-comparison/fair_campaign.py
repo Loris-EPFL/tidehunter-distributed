@@ -2319,6 +2319,13 @@ REMAINDER_WINDOWS = {
 # The exact native replay labels the reviewed remainder still needs. The first
 # remainder window was stopped by the native duration gate; this list is
 # trimmed to the cells its split did not complete before package14 is built.
+# The kernel cells (KernelPath's floor and stage-trace) need the kernel path
+# fixed and rehearsed on the desktop; the reviewed diag1 remainder runs the 19
+# mem cells and keeps those six in its skip set. The spec and the package stay
+# the same, so no reseal is needed.
+REMAINDER_EXCLUDE_KINDS = {
+    "fair_diag1_mem_1": ("nvmeof_floor", "nvmeof_stage_trace"),
+}
 REMAINDER_LABELS = {
     "fair_cloudfit_mem_native": (
         "replay-k1-o1", "replay-k1-o2", "replay-k1-o5",
@@ -2370,10 +2377,16 @@ def _window(fleet, cells, cells_seconds, *, remainder=False):
 def _remainder_cells(fleet):
     """Cells of a reviewed remainder window, or None for a fleet without one."""
     selectors = REMAINDER_WINDOWS.get(fleet["selection"])
-    if selectors is None:
+    excluded = REMAINDER_EXCLUDE_KINDS.get(fleet["selection"])
+    if selectors is None and excluded is None:
         return None
-    cells = [cell for cell in fleet["cells"]
-             if all(cell.get(name) == value for name, value in selectors)]
+    cells = fleet["cells"]
+    if selectors is not None:
+        cells = [cell for cell in cells
+                 if all(cell.get(name) == value for name, value in selectors)]
+    if excluded is not None:
+        cells = [cell for cell in cells
+                 if cell.get("case_kind") not in excluded]
     labels = REMAINDER_LABELS.get(fleet["selection"])
     if labels is not None:
         cells = [cell for cell in cells if cell.get("fair_label") in labels]
