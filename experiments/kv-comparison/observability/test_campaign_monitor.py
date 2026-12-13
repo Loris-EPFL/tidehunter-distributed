@@ -435,10 +435,11 @@ class CampaignMonitorBoundaries(unittest.TestCase):
         self.assertNotIn('kv_observer_snapshot_final', expressions[0])
         self.assertIn('status="completed"', expressions[0])
         self.assertIn(fio['case_id'], monitor.load_json(state / 'session.json')['seen_case_ids'])
-        for index, kind in enumerate(('net_floor', 'ssd_floor', 'ssd_write_floor', 'paper_case'), start=3):
-            case = self.job | {'case_id': f'case-0{index}', 'case_kind': kind}
-            (self.results / f'cases/case-0{index}').mkdir()
-            case_result = self.results / f'cases/case-0{index}/result'
+        for index, kind in enumerate(('net_floor', 'ssd_floor', 'ssd_write_floor', 'paper_case',
+                                      'nvmeof_floor', 'nvmeof_stage_trace'), start=3):
+            case = self.job | {'case_id': f'case-{index:02}', 'case_kind': kind}
+            (self.results / f'cases/case-{index:02}').mkdir()
+            case_result = self.results / f'cases/case-{index:02}/result'
             monitor.select_case(self.spec, case, case_result)
             with patch.object(monitor, 'query', side_effect=observed):
                 answer = monitor.finish_case(self.spec, case, case_result, status='completed')
