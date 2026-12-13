@@ -465,6 +465,22 @@ PROFILES = {
     },
 }
 
+# The reduced next window the user chose: only the cells whose result the
+# post-campaign fixes change and that diag1 measures once, all at three
+# repetitions. It keeps the polled arms with their poll-0 controls, the
+# publication P arm with its serial control, the concurrent-get Q6 replay, the
+# spin arm with its control, the Q2 8-shard capacity points, the Q5 batch-32
+# cells, and the six kernel cells in their own reviewed window.
+PROFILES["next-reduced"] = {
+    **PROFILES["next"],
+    "name": "next-reduced",
+    "builder": "reduced",
+    "scaling_mixes": (),
+    "memory_sizes": (),
+    "memory_pack_sizes": (),
+    "q5_cells": ((32, 1), (32, 16)),
+    "fleet_order": (("mem", 5), ("mem", 1), ("kernel", 1), ("mem", 0)),
+}
 DESKTOP_PROFILES = ("desktop", "desktop-final")
 
 
@@ -1211,6 +1227,30 @@ def next_poll_jobs(profile):
     return jobs
 
 
+def reduced_kernel_jobs(profile):
+    """The six kernel cells in their own fleet, for the reduced window.
+
+    The cells keep their diag1 case identities and the diag1 25-cell spec; the
+    window's reviewed skip set covers the 19 mem cells it does not run. The
+    fleet family is renamed so the reduced profile lists it as a separate
+    two-host window after the next mem windows.
+    """
+    cells = diag_kernel_jobs(PROFILES["diag1"])
+    jobs = []
+    for cell in cells:
+        for repeat in (1, 2):
+            job = {key: copy.deepcopy(value) for key, value in cell.items()
+                   if key != "case_id"}
+            job["fair_family"] = "kernel"
+            selection = "fair_nextreduced_kernel"
+            cloud_campaign._clone_job(
+                jobs, selection, job, selection,
+                case_label=job["fair_label"],
+                profile=f"{selection}-{job['fair_label']}-{job['backend']}-r{repeat}",
+                repeat=repeat)
+    return jobs
+
+
 def next_spin_ab_jobs(profile):
     """SPIN-AB.md: the inbox-only spin at put-new c16 against its poll-0 control.
 
@@ -1531,6 +1571,10 @@ DIAG_BUILDERS = (diag_poll_jobs, next_q2_jobs, next_memory_jobs,
 NEXT_BUILDERS = (next_q1_jobs, next_publication_jobs, next_poll_jobs,
                  next_spin_ab_jobs, next_get_many_poll_jobs, next_q2_jobs,
                  next_q5_jobs, next_q6_jobs, next_memory_jobs)
+
+REDUCED_BUILDERS = (next_publication_jobs, next_poll_jobs, next_spin_ab_jobs,
+                    next_get_many_poll_jobs, next_q2_jobs, next_q5_jobs,
+                    next_q6_jobs, reduced_kernel_jobs)
 DEFAULT_BUILDERS = (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs,
                     five_owner_jobs)
 
@@ -1546,6 +1590,8 @@ def matrix(profile_name, *, include_pack=True):
     jobs = []
     if profile.get("builder") == "next":
         builders = NEXT_BUILDERS
+    elif profile.get("builder") == "reduced":
+        builders = REDUCED_BUILDERS
     elif profile.get("builder") == "diag":
         builders = DIAG_BUILDERS
     else:
@@ -1589,7 +1635,7 @@ def cell_rows(job):
 
 def _validate_cell(profile, job):
     if job.get("case_kind") in DIAG_KERNEL_CASE_KINDS:
-        if profile["name"] != "diag1":
+        if profile["name"] not in ("diag1", "next-reduced"):
             raise ValueError("kernel path cells are admitted only in diag1")
         if job.get("backend") not in ("tidehunter_nvme_rdma",
                                       "tidehunter_nvme_tcp"):
@@ -2370,7 +2416,8 @@ def _window(fleet, cells, cells_seconds, *, remainder=False):
         "reservation_hours": hours,
         "cases": [cell["case_id"] for cell in cells],
         "case_count": len(cells),
-        "skip_case_ids": [cell["case_id"] for cell in fleet["cells"]
+        "skip_case_ids": [cell["case_id"] for cell in fleet_cells(
+                              spec["selection"])
                           if cell["case_id"] not in {c["case_id"] for c in cells}],
         "modeled_seconds": modeled,
         "modeled_cells_seconds": cells_seconds,
