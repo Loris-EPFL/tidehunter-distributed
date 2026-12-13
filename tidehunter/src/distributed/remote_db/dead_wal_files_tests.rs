@@ -27,6 +27,7 @@ use crate::distributed::storage::CrashCut;
 use crate::distributed::tcp::{
     LeasedSync, LiveClientConfig, OwnerHostConfig, StorageNode, TcpLimits, Transport,
 };
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use std::fs;
 use std::net::TcpListener;
@@ -262,7 +263,9 @@ impl Fixture {
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
             write_profile_limit: 0,
-            coordinator_lease_ms: 5_000,
+            // No scheduler-starvation lapse in a fixture: a test binary runs
+            // several fixtures at once, and a lapse test sets its own lease.
+            coordinator_lease_ms: 30_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
                 lease_ahead: true,
@@ -275,8 +278,10 @@ impl Fixture {
                 leased_flush_min_frame_bytes: 0,
                 max_inflight_requests: 32,
                 max_inflight_bytes: 4 * 1024 * KIB as usize,
-                connect_timeout_ms: 10000,
-                io_timeout_ms: 30000,
+                // Handshakes and requests wait for owner progress, never for
+                // elapsed time; the suite cap bounds only a dead peer.
+                connect_timeout_ms: PROGRESS_CAP.as_millis() as u64,
+                io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
                 leased_durability: tier,
                 inline_reads: true,
                 queue_geometry: Default::default(),
@@ -312,11 +317,14 @@ impl Fixture {
         let serving = Arc::clone(&host);
         let stopping = stop.clone();
         let tls = self.config.tls.clone();
-        let server = thread::spawn(move || {
-            serving
-                .serve(listener, tls, TcpLimits::default(), stopping)
-                .unwrap()
-        });
+        // A frame waits for the served work, not for elapsed time: the
+        // fixture outlives a loaded test binary, and only a dead peer reaches
+        // the suite cap.
+        let limits = TcpLimits {
+            io_timeout: PROGRESS_CAP,
+            ..TcpLimits::default()
+        };
+        let server = thread::spawn(move || serving.serve(listener, tls, limits, stopping).unwrap());
         if self.config.storage.database == [0; 16] {
             authority_lifecycle::provision_for_test(
                 &self.root.path().join("authority"),

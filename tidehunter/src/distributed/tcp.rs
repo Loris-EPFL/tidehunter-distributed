@@ -1176,6 +1176,11 @@ pub struct StorageNode {
 }
 impl StorageNode {
     pub fn open(config: NodeConfig, metrics: Arc<Metrics>) -> Result<Arc<Self>, TcpError> {
+        // A fixture opens one node per partition; several fixtures run at once
+        // in a test binary. Take the environment's descriptor maximum before
+        // the first owner image opens its WAL files.
+        #[cfg(test)]
+        super::test_bounds::raise_open_file_limit();
         Self::open_inner(config, metrics, inventory::OpenMode::Prepare)
     }
 

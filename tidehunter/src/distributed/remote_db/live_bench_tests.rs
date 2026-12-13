@@ -204,7 +204,13 @@ impl Drop for Fixture {
         // Release pairs with the real owner service's shutdown check.
         self.stop.store(true, Ordering::Release);
         if let Some(server) = self.server.take() {
-            server.join().unwrap();
+            let result = server.join();
+            // Never panic from Drop: while a test unwinds, a second panic
+            // aborts the test binary and hides every remaining failure.
+            assert!(
+                std::thread::panicking() || result.is_ok(),
+                "owner service thread panicked"
+            );
         }
     }
 }

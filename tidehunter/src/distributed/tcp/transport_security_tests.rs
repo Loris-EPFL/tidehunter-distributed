@@ -116,7 +116,11 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            worker.join().unwrap();
+            let result = worker.join();
+            assert!(
+                std::thread::panicking() || result.is_ok(),
+                "server worker panicked"
+            );
         }
     }
 }

@@ -44,7 +44,11 @@ impl Fixture {
         config.partition.group_limits.max_encoded_bytes = 16376.min(f as usize - 8);
         config.partition.max_batches = 4096;
         config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
-        Self::open(t, config, temp, Duration::from_secs(10))
+        // One session setup waits for an owner handshake, never for elapsed
+        // time. A test binary runs several fixtures on one machine, so the
+        // suite's progress cap bounds a dead peer without failing a loaded
+        // one (TST-9); a test that asserts a deadline sets its own.
+        Self::open(t, config, temp, PROGRESS_CAP)
     }
 
     pub(crate) fn native_geometry() -> Self {
@@ -278,7 +282,15 @@ impl Drop for Fixture {
         // Release wakes the server's shutdown checks; no stream state travels.
         self.stop.store(true, Ordering::Release);
         if let Some(server) = self.server.take() {
-            server.join().unwrap();
+            let result = server.join();
+            // A Drop must not panic, and a panic that starts here while the
+            // test already unwinds aborts the whole test binary. The server
+            // panic is reported by its own thread; the test body has already
+            // failed.
+            assert!(
+                thread::panicking() || result.is_ok(),
+                "storage listener thread panicked"
+            );
         }
     }
 }
