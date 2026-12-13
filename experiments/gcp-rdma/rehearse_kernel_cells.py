@@ -45,9 +45,6 @@ rehearsal image, which carries fio, nvme-cli and the guest Python:
         -v /sys/class/nvme:/sys/class/nvme \
         -v /sys/kernel/tracing:/sys/kernel/tracing \
         -v /dev:/dev \
-        -v /run/systemd/journal:/run/systemd/journal:ro \
-        -v /var/log/journal:/var/log/journal:ro \
-        -v /etc/machine-id:/etc/machine-id:ro \
         -v /var/lib/th-reh/ext4:/mnt/tidehunter-kv-comparison \
         -v <source>:/src:ro \
         tidehunter-launch-rehearsal:latest \
@@ -155,6 +152,13 @@ def ensure_link(name, address):
     existing = run(["ip", "link", "show", name], check=False)
     created = existing.returncode != 0
     if not created:
+        # A link left by a killed run may be down or lack the address; refuse it
+        # by name instead of failing later at the nvmet-tcp bind.
+        shown = run(["ip", "-br", "addr", "show", "dev", name], check=False)
+        text = shown.stdout if shown.returncode == 0 else ""
+        if " UP " not in text or address + "/32" not in text:
+            raise RehearsalError("existing rehearsal link " + name
+                                 + " is not up with " + address + "/32: " + text.strip())
         return False
     try:
         run(["ip", "link", "add", name, "type", "dummy"])
@@ -178,7 +182,8 @@ def filesystem_of(path):
         fields = line.split()
         if len(fields) < 3:
             continue
-        target = fields[1].replace("\\040", " ")
+        target = (fields[1].replace("\\040", " ").replace("\\011", "\t")
+                  .replace("\\012", "\n").replace("\\134", "\\"))
         prefix = target.rstrip("/")
         # The root mount covers every path; a nested mount covers its subtree.
         if resolved == target or not prefix or resolved.startswith(prefix + "/"):
@@ -243,8 +248,14 @@ def kernel_errors(since_epoch):
              if any(pattern in line for pattern in KERNEL_ERRORS)]
     counts = kernel_logs.counts(text)
     wanted = ("bad_page", "bug", "oops", "general_protection")
-    return {"source": source, "counts": {name: counts[name] for name in wanted},
-            "lines": lines[:20]}
+    return {"source": source, "readable": source in ("journalctl", "dmesg") and bool(text.strip()),
+            "counts": {name: counts[name] for name in wanted}, "lines": lines[:20]}
+
+
+def kernel_increase(observed, baseline):
+    """True when any reviewed signature grew above its pre-run count."""
+    return any(observed["counts"][name] > baseline["counts"][name]
+               for name in observed["counts"])
 
 
 class LocalKernelFleet:
@@ -425,8 +436,6 @@ def main(argv=None):
             "nvmet over TCP instead of RDMA",
             "one kernel stands in for the coordinator and the owner host",
             "the one collected trace buffer is returned to both roles",
-            "the trace workload is capped at 8000 operations because one 16 MiB "
-            "buffer carries both roles",
             "the floor image is the 256 MiB minimum instead of 2 GiB",
             "guest functions run in this process, not in a separate guest process",
         ],
@@ -451,10 +460,6 @@ def main(argv=None):
         for job in jobs:
             cell = copy.deepcopy(job)
             cell["transport"] = "tcp"
-            if cell["case_kind"] == "nvmeof_stage_trace":
-                # One kernel's 16 MiB buffer holds the coordinator and the
-                # owner events; the fleet split them over two buffers.
-                cell["workload"]["operations"] = min(cell["workload"]["operations"], 8000)
             item = {"case_id": cell["case_id"], "fair_label": cell["fair_label"],
                     "case_kind": cell["case_kind"], "io_mode": cell["io_mode"],
                     "queue_geometry": cell["queue_geometry"], "status": "failed"}
@@ -476,7 +481,7 @@ def main(argv=None):
                 # The previous boot logged a Bad page under nvme-tcp loopback
                 # churn. One increase stops the loop; teardown still runs.
                 observed = kernel_errors(run_epoch)
-                if any(observed["counts"].values()):
+                if kernel_increase(observed, boot_before):
                     report["kernel_stop"] = {"after_cell": item["fair_label"], **observed}
                     print(json.dumps({"stopped": "kernel error",
                                       "after_cell": item["fair_label"],
@@ -514,7 +519,13 @@ def main(argv=None):
                             and not cleanup["floor_directories"]
                             and cleanup["link_removed"]
                             and report["storage"]["mount_removed"]
-                            and not any(report["kernel_errors"]["counts"].values()))
+                            and report["kernel_errors"]["readable"]
+                            and report["kernel_errors_before"]["readable"]
+                            and report["kernel_errors_after"]["readable"]
+                            and not kernel_increase(report["kernel_errors"],
+                                                    report["kernel_errors_before"])
+                            and not kernel_increase(report["kernel_errors_after"],
+                                                    report["kernel_errors_before"]))
         path = Path(args.report) if args.report else storage / "report.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")

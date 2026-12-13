@@ -202,6 +202,14 @@ class WriteFloorTests(unittest.TestCase):
                     patch.object(Path, "iterdir", iterdir):
                 self.assertEqual(controller.write_fio_flags(1, 11, 22, case),
                                  {"direct": True})
+            observations["7"] = (os.O_RDWR, types.SimpleNamespace(
+                st_mode=stat.S_IFSOCK, st_dev=0, st_ino=60, st_rdev=0), "socket:[9]")
+            entries.append(root / "7")
+            (root / "7").touch()
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect), \
+                    patch.object(Path, "iterdir", iterdir):
+                with self.assertRaises(controller.SafetyError):
+                    controller.write_fio_flags(1, 11, 22, case)
 
     def test_fd_guard_skips_a_vanished_descriptor(self):
         with tempfile.TemporaryDirectory() as tmp:
