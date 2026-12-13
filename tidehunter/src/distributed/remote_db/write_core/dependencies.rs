@@ -1,15 +1,24 @@
 use super::{Dependency, shard_count};
 use parking_lot::{Mutex, MutexGuard};
+use smallvec::SmallVec;
 use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::BuildHasher;
+
+/// Shards one window touches. A scalar write takes one, so the registry never
+/// allocates for it; a wider window spills to the heap like the other bounded
+/// admission metadata.
+pub(super) type ShardIndices = SmallVec<[usize; 4]>;
 
 pub(super) struct DependencyRegistry {
     shards: Box<[Mutex<HashMap<Dependency, u64>>]>,
     hash: RandomState,
 }
 
+/// One locked shard and its index, kept in ascending index order.
+type LockedShard<'a> = (usize, MutexGuard<'a, HashMap<Dependency, u64>>);
+
 pub(super) struct LockedDependencies<'a> {
-    shards: Vec<(usize, MutexGuard<'a, HashMap<Dependency, u64>>)>,
+    shards: SmallVec<[LockedShard<'a>; 4]>,
     hash: &'a RandomState,
     mask: usize,
 }
@@ -31,13 +40,13 @@ impl DependencyRegistry {
     pub(super) fn shard_indices<'a>(
         &self,
         keys: impl Iterator<Item = &'a Dependency>,
-    ) -> Vec<usize> {
+    ) -> ShardIndices {
         keys.map(|key| self.shard(key)).collect()
     }
 
     pub(super) fn with_shards<T>(
         &self,
-        mut indices: Vec<usize>,
+        mut indices: ShardIndices,
         operation: impl FnOnce(&mut LockedDependencies<'_>) -> T,
     ) -> T {
         indices.sort_unstable();

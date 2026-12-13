@@ -1078,6 +1078,9 @@ fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
         max_bytes: bytes,
         partition_batches: 1024,
         reference_bytes: 1024 * 1024,
+        // The ledger of this fixture has no partitions, exactly as before:
+        // the cached width equals `partition_batches.len()`.
+        partitions: 0,
         timeout: Duration::from_secs(30),
         first_failure: Arc::new(std::sync::OnceLock::new()),
     })

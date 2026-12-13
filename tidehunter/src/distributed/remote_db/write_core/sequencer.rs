@@ -1,6 +1,7 @@
 use super::core::PendingExtent;
 use super::super::{CompleteBatch, MutationVersion, NativePublicationRouting};
 use super::Dependency;
+use smallvec::SmallVec;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
 use crate::lock_metrics::{LockClass, ProbedMutex};
@@ -58,7 +59,7 @@ pub(super) struct SlotData {
     /// default mode, which keeps pending extents in the publication state's
     /// map.
     pub(super) pending: Option<PendingExtent>,
-    pub(super) keys: Vec<Dependency>,
+    pub(super) keys: SmallVec<[Dependency; 2]>,
     pub(super) receipt: Option<DurableBatch>,
     pub(super) publication: Option<SlotPublication>,
     pub(super) last_mutation: Option<MutationVersion>,
@@ -117,7 +118,7 @@ impl Sequencer {
                             digest: None,
                             predecessors: Vec::new(),
                             dependents: Vec::new(),
-                            keys: Vec::new(),
+                            keys: SmallVec::new(),
                             receipt: None,
                             outcome: None,
                             publication: None,
