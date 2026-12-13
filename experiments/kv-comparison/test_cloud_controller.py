@@ -294,6 +294,44 @@ class ContinuedWindowTests(unittest.TestCase):
             self.assertTrue((Path(tmp) / "campaign-outcome.json").is_file())
 
 
+class CaseSetupAdmissionTests(unittest.TestCase):
+    def base(self, **changes):
+        job = {"case_id": "case-1", "backend": "tidehunter_nvme_rdma",
+               "profile": "p", "cohort": "c", "repeat": 0, "keys": 4096,
+               "value_size": 64, "concurrency": 1, "mix": {"read": 100},
+               "measurement_operations": 10, "warmup_operations": 1,
+               "drop_os_caches": False, "coordinator_cache_bytes": 0}
+        job.update(changes)
+        return job
+
+    def admit(self, job):
+        with patch.object(controller.cloud_campaign, "active_owner_count",
+                          return_value=5):
+            return controller.admit_case_setup(config_fixture(), job)
+
+    def test_fair_cell_requires_both_cache_arms(self):
+        job = self.base(selection="fair_test")
+        job.pop("coordinator_cache_bytes")
+        with self.assertRaises(ValueError) as raised:
+            self.admit(job)
+        message = str(raised.exception)
+        self.assertIn("coordinator_cache_bytes", message)
+        self.assertIn("value_cache_size", message)
+
+    def test_native_cell_needs_no_fair_cache_or_tier(self):
+        job = self.base(backend="native", native_durability="synced")
+        job.pop("coordinator_cache_bytes")
+        self.assertIsNone(self.admit(job))
+
+    def test_transport_cell_keeps_the_coordinator_cache_read(self):
+        job = self.base()
+        job.pop("coordinator_cache_bytes")
+        with self.assertRaisesRegex(ValueError, "coordinator_cache_bytes"):
+            self.admit(job)
+        job["coordinator_cache_bytes"] = 0
+        self.assertIsNone(self.admit(job))
+
+
 class KernelLogTests(unittest.TestCase):
     def test_document_counts_every_rule(self):
         import kernel_logs
