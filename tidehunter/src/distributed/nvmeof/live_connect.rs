@@ -740,12 +740,9 @@ impl LiveNamespaceResolver {
             self.wait_live(deadline)?;
             let ctrl = std::fs::canonicalize(self.pinned()).map_err(lost_if_vanished)?;
             let mut candidates = Vec::new();
-            for OwnedDisk {
-                name,
-                sysfs: p,
-                ..
-            } in owned_visible_disks(Path::new("/sys/class/block"), &ctrl, &self.name)
-                .map_err(lost_if_vanished)?
+            for OwnedDisk { name, sysfs: p, .. } in
+                owned_visible_disks(Path::new("/sys/class/block"), &ctrl, &self.name)
+                    .map_err(lost_if_vanished)?
             {
                 let Some(nsid) = scan_attribute(&p.join("nsid"))? else {
                     continue;
