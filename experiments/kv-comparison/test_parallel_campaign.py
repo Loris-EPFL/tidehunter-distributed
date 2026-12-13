@@ -77,6 +77,28 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(paper_campaign.PARALLEL_MACHINE_RATES[machine],
                              parallel_campaign._rate(campaign, machine))
 
+    def test_drop_switch_moves_the_counts_and_cap(self):
+        saved = paper_campaign.PARALLEL_DROPPED_RANKS
+        try:
+            paper_campaign.PARALLEL_DROPPED_RANKS = (1, 2)
+            parallel_campaign._CACHE.clear()
+            fair_campaign._reviewed_index.cache_clear()
+            document = fair_campaign.plan("parallel", spent_cents=27100)
+            self.assertEqual(document["cells"], 71)
+            self.assertTrue(document["budget"]["fits"])
+            refused = fair_campaign.plan("parallel", spent_cents=27200)
+            self.assertFalse(refused["budget"]["fits"])
+            paper_campaign.PARALLEL_DROPPED_RANKS = (1, 2, 3)
+            parallel_campaign._CACHE.clear()
+            fair_campaign._reviewed_index.cache_clear()
+            document = fair_campaign.plan("parallel", spent_cents=27500)
+            self.assertEqual(document["cells"], 59)
+            self.assertTrue(document["budget"]["fits"])
+        finally:
+            paper_campaign.PARALLEL_DROPPED_RANKS = saved
+            parallel_campaign._CACHE.clear()
+            fair_campaign._reviewed_index.cache_clear()
+
     def test_48_window_prices_at_the_three_x_rate(self):
         document = fair_campaign.plan("parallel")
         row = next(item for item in document["windows"]

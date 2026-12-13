@@ -43,9 +43,15 @@ PLAN_FLEET_OVERHEAD_SECONDS = 45 * 60
 # Measured per-workload spans at a 180 s window, scaled to the 60 s measured
 # window of this campaign (PARALLEL-PLAN section 4). They bound the plan; they
 # never enter a measured row.
-# Reviewed workload counts of the plan table (section 4.1): 23 cells per paper
-# window and 31 with the eight native replay cells.
-PLAN_WORKLOADS = {"dist": 22, "native": 30, "native48": 22}
+# Reviewed workload counts of the plan table (section 4.1), keyed by the drop
+# ranks applied: 23 cells per paper window, 31 with the eight native replay
+# cells; each dropped rank removes its cells from all three windows.
+PLAN_WORKLOADS = {
+    (): {"dist": 23, "native": 31, "native48": 23},
+    (1,): {"dist": 22, "native": 30, "native48": 22},
+    (1, 2): {"dist": 21, "native": 29, "native48": 21},
+    (1, 2, 3): {"dist": 17, "native": 25, "native48": 17},
+}
 PLAN_WORKLOAD_SECONDS = {
     ("dist", "read"): 246, ("dist", "mix50"): 306, ("dist", "write"): 306,
     ("native", "read"): 279, ("native", "mix50"): 339, ("native", "write"): 339,
@@ -171,7 +177,9 @@ def fleet_cells(selection):
     fleet = FLEET_BY_SELECTION.get(selection)
     if fleet is None:
         raise ValueError("not a parallel selection: " + str(selection))
-    if selection not in _CACHE:
+    ranks = tuple(sorted(paper_campaign.PARALLEL_DROPPED_RANKS))
+    key = (selection, ranks)
+    if key not in _CACHE:
         if fleet["key"] == "rehearsal":
             jobs = paper_campaign.parallel_rehearsal_jobs(selection)
         else:
@@ -181,8 +189,8 @@ def fleet_cells(selection):
         ids = [job["case_id"] for job in jobs]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate parallel case ID")
-        _CACHE[selection] = jobs
-    return [dict(job) for job in _CACHE[selection]]
+        _CACHE[key] = jobs
+    return [dict(job) for job in _CACHE[key]]
 
 
 def matrix(include_pack=True):
@@ -333,7 +341,8 @@ def _window(fleet):
     if rehearsal:
         window["rehearsal"] = True
     else:
-        if _workload_count(fleet) != PLAN_WORKLOADS[fleet["key"]]:
+        ranks = tuple(sorted(paper_campaign.PARALLEL_DROPPED_RANKS))
+        if _workload_count(fleet) != PLAN_WORKLOADS[ranks][fleet["key"]]:
             raise ValueError("a parallel window differs from its reviewed workload count")
         if modeled + PLAN_FLEET_OVERHEAD_SECONDS > hours * 3600:
             raise ValueError("a parallel window does not fit its reservation")

@@ -105,13 +105,25 @@ PARALLEL_GAP_SECONDS = 30
 # Caller points of one window (PARALLEL-PLAN section 4.1). The c16/c64 pair
 # brackets the campaign-B knee; c256 is the point most likely to be
 # client-bound on 16 vCPU, and the derived in-flight check names it.
-# Rank 1 of the plan's drop list is applied: the 64 KiB read curve stops at
-# c64 (the c256 cell is dropped in all three windows to fit the 390 stop).
-PARALLEL_READ_CALLERS = {1024: (1, 4, 16, 64, 256), 65536: (1, 16, 64)}
-PARALLEL_MIX_CALLERS = {1024: (1, 16, 64), 65536: (1, 16)}
-PARALLEL_PUT_CALLERS = {1024: (1, 16, 64), 65536: (1, 64)}
+# The plan's drop ranks in one switch. Rank 1 drops the 64 KiB read c256 cell,
+# rank 2 the 64 KiB mix50 c1 cell, rank 3 the 1 KiB read repetitions 2-3.
+PARALLEL_DROPPED_RANKS = (1,)
+
+
+def _parallel_caller_sets(dropped):
+    """Caller tuples after the given drop ranks (the reviewed matrix builder)."""
+    dropped = set(dropped)
+    return (
+        {1024: (1, 4, 16, 64, 256),
+         65536: (1, 16, 64) + (() if 1 in dropped else (256,))},
+        {1024: (1, 16, 64),
+         65536: ((16,) if 2 in dropped else (1, 16))},
+        {1024: (1, 16, 64), 65536: (1, 64)},
+        (1,) if 3 in dropped else (1, 2, 3),
+    )
+
+
 PARALLEL_REPEAT_CALLERS = {1024: (16, 64)}
-PARALLEL_REPEAT_INDICES = (1, 2, 3)
 # The reopen bound that selects the 4 h or 4.5 h window 1 reservation.
 PARALLEL_REOPEN_BOUND_SECONDS = 200
 # Snapshot cadence: the client default 128 GiB, the W4-P proven value. A 1 GiB
@@ -194,17 +206,19 @@ def parallel_workloads(value_size):
     path, so their spread is reopen plus engine noise, never a refill.
     """
     workloads = []
+    read_callers, mix_callers, put_callers, repeat_indices = _parallel_caller_sets(
+        PARALLEL_DROPPED_RANKS)
     repeat_callers = PARALLEL_REPEAT_CALLERS.get(value_size, ())
-    for callers in PARALLEL_READ_CALLERS[value_size]:
+    for callers in read_callers[value_size]:
         # The pre-declared crossover repetitions exist only at 1 KiB (the Sui
         # size); 64 KiB runs every read point once (PARALLEL-PLAN section 8).
-        repeats = (PARALLEL_REPEAT_INDICES if callers in repeat_callers else (1,))
+        repeats = (repeat_indices if callers in repeat_callers else (1,))
         for repeat in repeats:
             workloads.append(_parallel_workload("read", callers, repeat))
     workloads.extend(_parallel_workload("mix50", callers)
-                     for callers in PARALLEL_MIX_CALLERS[value_size])
+                     for callers in mix_callers[value_size])
     workloads.extend(_parallel_workload("write", callers)
-                     for callers in PARALLEL_PUT_CALLERS[value_size])
+                     for callers in put_callers[value_size])
     return workloads
 
 
