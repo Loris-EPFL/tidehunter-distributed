@@ -6,8 +6,10 @@ import copy
 import os
 from pathlib import Path
 import tempfile
+import stat
 import subprocess
 import sys
+import types
 import unittest
 from unittest.mock import patch
 
@@ -74,9 +76,8 @@ class WriteFloorTests(unittest.TestCase):
                 try:
                     self.assertEqual(proc.stdout.readline(), b'ready\n')
                     st = scratch.stat()
-                    pipes = {os.fstat(proc.stdout.fileno()).st_ino, os.fstat(proc.stderr.fileno()).st_ino}
                     with self.assertRaises(controller.SafetyError):
-                        controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case, pipes)
+                        controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case)
                 finally:
                     proc.kill(); proc.communicate()
 
@@ -94,7 +95,6 @@ class WriteFloorTests(unittest.TestCase):
             try:
                 self.assertEqual(proc.stdout.readline(), b'ready\n')
                 st = scratch.stat()
-                pipes = {os.fstat(proc.stdout.fileno()).st_ino, os.fstat(proc.stderr.fileno()).st_ino}
                 info_path = Path('/proc') / str(proc.pid) / 'fdinfo' / '3'
                 original = Path.read_text
                 attempts = []
@@ -105,7 +105,7 @@ class WriteFloorTests(unittest.TestCase):
                             raise FileNotFoundError('reopened descriptor')
                     return original(path, *args, **kwargs)
                 with patch.object(Path, 'read_text', transient), patch.object(controller.time, 'sleep'):
-                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case, pipes),
+                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case),
                                      {'direct': False})
                 self.assertEqual(len(attempts), 3)
                 attempts.clear()
@@ -118,7 +118,7 @@ class WriteFloorTests(unittest.TestCase):
                                              for line in text.splitlines())
                     return text
                 with patch.object(Path, 'read_text', changed_inode), patch.object(controller.time, 'sleep'):
-                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case, pipes),
+                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case),
                                      {'direct': False})
                 self.assertEqual(len(attempts), 4)
                 attempts.clear()
@@ -130,7 +130,7 @@ class WriteFloorTests(unittest.TestCase):
                         attempts.append(path)
                     return text
                 with patch.object(Path, 'read_text', without_inode):
-                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case, pipes),
+                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case),
                                      {'direct': False})
                 self.assertEqual(len(attempts), 2)
                 attempts.clear()
@@ -141,7 +141,7 @@ class WriteFloorTests(unittest.TestCase):
                                          for line in text.splitlines())
                     return text
                 with patch.object(Path, 'read_text', changed_flags_without_inode), patch.object(controller.time, 'sleep'):
-                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case, pipes),
+                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case),
                                      {'direct': False})
                 self.assertEqual(len(attempts), 4)
                 attempts.clear()
@@ -150,7 +150,7 @@ class WriteFloorTests(unittest.TestCase):
                     return '\n'.join(line for line in text.splitlines() if not line.startswith('flags:')) if path == info_path else text
                 with patch.object(Path, 'read_text', missing_flags_without_inode), patch.object(controller.time, 'sleep'):
                     with self.assertRaisesRegex(controller.SafetyError, 'cannot inspect writable fd 3'):
-                        controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case, pipes)
+                        controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case)
                 self.assertEqual(len(attempts), 32)
                 attempts.clear()
                 def persistent(path, *args, **kwargs):
@@ -160,12 +160,56 @@ class WriteFloorTests(unittest.TestCase):
                     return original(path, *args, **kwargs)
                 with patch.object(Path, 'read_text', persistent), patch.object(controller.time, 'sleep') as sleep:
                     with self.assertRaisesRegex(controller.SafetyError, 'cannot inspect writable fd 3'):
-                        controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case, pipes)
+                        controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case)
                 self.assertEqual(len(attempts), 32)
                 self.assertEqual(sleep.call_count, 31)
             finally:
                 proc.kill()
                 proc.communicate()
+
+    def test_fd_guard_admits_anonymous_and_pipe_descriptors(self):
+        target = types.SimpleNamespace(st_mode=stat.S_IFREG, st_dev=11,
+                                      st_ino=22, st_rdev=0)
+        fifo = lambda ino: types.SimpleNamespace(st_mode=stat.S_IFIFO,
+                                                 st_dev=0, st_ino=ino, st_rdev=0)
+        anon = lambda ino: types.SimpleNamespace(st_mode=stat.S_IFREG,
+                                                 st_dev=0, st_ino=ino, st_rdev=0)
+        observations = {
+            "1": (os.O_WRONLY, fifo(1), "pipe:[9]"),
+            "2": (os.O_WRONLY, fifo(2), "pipe:[9]"),
+            "3": (os.O_RDWR, fifo(3), "pipe:[10]"),
+            "4": (os.O_RDWR, anon(4), "anon_inode:[timerfd]"),
+            "5": (os.O_RDWR, anon(5), "anon_inode:[io_uring]"),
+            "6": (os.O_RDWR | os.O_DIRECT, target, "target"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = root / "case"
+            case.mkdir()
+            for name in observations:
+                (root / name).touch()
+            entries = [root / name for name in observations]
+            proc_fd = Path("/proc") / "1" / "fd"
+            original_iterdir = Path.iterdir
+
+            def inspect(directory, entry, *, strict):
+                return observations[entry.name]
+
+            def iterdir(path):
+                return iter(entries) if path == proc_fd else original_iterdir(path)
+
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect), \
+                    patch.object(Path, "iterdir", iterdir):
+                self.assertEqual(controller.write_fio_flags(1, 11, 22, case),
+                                 {"direct": True})
+            observations["7"] = (os.O_RDWR, types.SimpleNamespace(
+                st_mode=stat.S_IFSOCK, st_dev=0, st_ino=60, st_rdev=0), "socket:[9]")
+            entries.append(root / "7")
+            (root / "7").touch()
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect), \
+                    patch.object(Path, "iterdir", iterdir):
+                with self.assertRaises(controller.SafetyError):
+                    controller.write_fio_flags(1, 11, 22, case)
 
     def test_fd_guard_skips_a_vanished_descriptor(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,14 +225,13 @@ class WriteFloorTests(unittest.TestCase):
             try:
                 self.assertEqual(proc.stdout.readline(), b'ready\n')
                 st = scratch.stat()
-                pipes = {os.fstat(proc.stdout.fileno()).st_ino, os.fstat(proc.stderr.fileno()).st_ino}
                 directory = Path('/proc') / str(proc.pid) / 'fd'
                 original = Path.iterdir
                 def entries(path):
                     rows = list(original(path))
                     return iter(rows + [directory / '999999']) if path == directory else iter(rows)
                 with patch.object(Path, 'iterdir', entries):
-                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case, pipes),
+                    self.assertEqual(controller.write_fio_flags(proc.pid, st.st_dev, st.st_ino, case),
                                      {'direct': False})
             finally:
                 proc.kill()

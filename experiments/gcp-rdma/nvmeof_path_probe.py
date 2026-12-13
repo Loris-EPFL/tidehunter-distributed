@@ -61,8 +61,8 @@ def validate_floor_job(job):
     for name in ("case_id", "backend"):
         if not isinstance(job.get(name), str) or not job[name]:
             raise ValueError("floor job requires " + name)
-    if job.get("transport") != "rdma":
-        raise ValueError("floor transport must be rdma")
+    if job.get("transport") not in ("rdma", "tcp"):
+        raise ValueError("floor transport must be rdma or tcp")
     if not _uint(job.get("owner_index"), maximum=4):
         raise ValueError("owner_index must be 0..4")
     if job.get("io_mode") not in ("interrupt", "polled"):
@@ -101,7 +101,7 @@ def validate_trace_job(job):
     for name in ("case_id", "backend"):
         if not isinstance(job.get(name), str) or not job[name]:
             raise ValueError("trace job requires " + name)
-    if job.get("transport") != "rdma" or job.get("roles") != ["coordinator", "owner"]:
+    if job.get("transport") not in ("rdma", "tcp") or job.get("roles") != ["coordinator", "owner"]:
         raise ValueError("trace roles or transport differ")
     if not _uint(job.get("owner_index"), maximum=4):
         raise ValueError("owner_index must be 0..4")
@@ -155,7 +155,9 @@ def fio_argv(binary, target, workload, region_bytes, qd, hipri, runtime_s=None):
 
 
 def _percentile(clat, name):
-    values = clat.get("percentiles")
+    # fio prints the option --percentile_list as the JSON member
+    # "percentile" (singular) under clat_ns.
+    values = clat.get("percentile")
     if not isinstance(values, dict):
         raise ValueError("fio output has no percentile list")
     value = values.get(name, values.get(name + "00000"))

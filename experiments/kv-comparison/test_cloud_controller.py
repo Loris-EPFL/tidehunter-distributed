@@ -22,6 +22,8 @@ from unittest.mock import MagicMock, Mock, patch
 import cloud_controller as controller
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "nvmeof"))
+import manage as nvme_manage  # noqa: E402
 
 
 def config_fixture():
@@ -485,19 +487,24 @@ class PathProbeGuestTests(unittest.TestCase):
                         result = controller.guest_operation(config, request, {})
                     export = Path(tmp) / "floors" / job["case_id"] / "export-0"
                     manifest = json.loads((export / "manifest.json").read_text())
+                    # This is the exact comparison load_exports makes.
+                    normalized = nvme_manage.manifest(export / "manifest.json")
                 self.assertEqual(result["targets"], {"phase": "published"})
                 self.assertEqual(result["exports"][0]["image_len"], result["image_bytes"])
                 self.assertGreaterEqual(result["image_bytes"],
                                         controller.FLOOR_IMAGE_MIN_BYTES)
                 self.assertEqual(manifest["image_len"], result["image_bytes"])
                 self.assertEqual(len(created), 1)
-                if (job["case_kind"] == "nvmeof_floor"
-                        and job["workload"]["rw"] == "write"):
-                    self.assertEqual(manifest["file"], "floor-scratch.bin")
-                    self.assertEqual(created[0][0].name, "floor-scratch.bin")
-                else:
-                    self.assertNotIn("file", manifest)
-                    self.assertEqual(created[0][0].name, "image.wal")
+                expected_file = ("floor-scratch.bin"
+                                 if job["case_kind"] == "nvmeof_floor"
+                                 and job["workload"]["rw"] == "write" else "image.wal")
+                # Every written manifest names its image. The validator
+                # normalizes a missing name to image.wal, so an omitted key
+                # would read as a manifest changed during validation.
+                self.assertEqual(manifest["file"], expected_file)
+                self.assertEqual(created[0][0].name, expected_file)
+                self.assertEqual({key: value for key, value in normalized.items()
+                                  if key != "uuid_string"}, manifest)
 
     def test_trace_export_keeps_the_owner_and_quiescence_guard(self):
         path = HERE.parent / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
@@ -520,6 +527,48 @@ class PathProbeGuestTests(unittest.TestCase):
                     with self.assertRaisesRegex(controller.SafetyError,
                                                 "owned quiescent owner"):
                         controller.guest_operation(config, {**base, **change}, {})
+
+    def test_local_kernel_rehearsal_admits_only_its_declared_transport(self):
+        path = HERE.parent / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
+        job = next(item for item in json.loads(path.read_text())["jobs"]
+                   if item["case_kind"] == "nvmeof_floor")
+        config = config_fixture()
+        config["spec"]["mode"] = "standard-with-live-nvmeof"
+        config["repository_root"] = str(HERE.parents[1])
+
+        class Rehearsal:
+            kernel_transport = "tcp"
+
+            def identity(self, index):
+                return {"instanceId": "rehearsal-" + str(index)}
+
+        class Closed:
+            def identity(self, index):
+                return {"instanceId": "closed-" + str(index)}
+
+        base = {"index": job["owner_index"], "action": "nvmeof_floor_export",
+                "case_id": job["case_id"], "job": {**job, "transport": "tcp"},
+                "quiescent": True, "timeout": 60, "address": "10.0.0.2"}
+        with tempfile.TemporaryDirectory() as tmp:
+            config["fleet"]["data_root"] = tmp
+            with patch.object(controller, "guarded",
+                              side_effect=lambda path, root, **kw: Path(path)), \
+                    patch.object(controller, "write_floor_image"), \
+                    patch.object(controller, "command",
+                                 return_value=json.dumps({"phase": "published"})):
+                result = controller.guest_operation(config, {**base, "index": 0}, {},
+                                                   local_mode=Rehearsal())
+                self.assertEqual(result["targets"], {"phase": "published"})
+                for local, request in (
+                        (Rehearsal(), {**base, "index": 0,
+                                       "job": {**base["job"], "transport": "rdma"}}),
+                        (Closed(), {**base, "index": 0})):
+                    with self.subTest(local=type(local).__name__,
+                                      transport=request["job"]["transport"]):
+                        with self.assertRaisesRegex(controller.SafetyError,
+                                                    "owned quiescent owner"):
+                            controller.guest_operation(config, request, {},
+                                                       local_mode=local)
 
 
 class PathProbeRouteTests(unittest.TestCase):
@@ -690,6 +739,77 @@ class PathProbeRouteTests(unittest.TestCase):
         self.assertEqual([body["action"] for _, body in requests],
                          ["nvmeof_floor_export", "nvmeof_floor_cleanup"])
 
+    def test_path_route_binds_the_job_transport_and_refuses_a_mismatch(self):
+        def open_route(job_transport, receipt_transport):
+            job = {"case_kind": "nvmeof_floor", "case_id": "floor-t",
+                   "backend": "tidehunter_nvmeof", "transport": job_transport,
+                   "owner_index": 0, "io_mode": "interrupt",
+                   "queue_geometry": {"io_queues": 4, "queue_size": 128,
+                                      "poll_queues": 0},
+                   "workload": {"rw": "read", "bs": 4096, "iodepth": [1],
+                                "numjobs": 1, "direct": True,
+                                "runtime_s": 10, "ramp_s": 2},
+                   "warm": {"namespace_bytes": 4096}, "timeout_s": 120}
+            manifest = json.dumps({"version": 1, "nqn": "nqn.test", "nsid": 1,
+                                   "image_len": 4096, "block_size": 4096,
+                                   "export_uuid": [0] * 16,
+                                   "file": "image.wal"}).encode()
+
+            def request(index, body, **kwargs):
+                if body["action"] == "nvmeof_floor_export":
+                    return {"exports": [{"name": "export-0"}],
+                            "targets": {"exports": [{"target_receipt": {
+                                "target_cache_verified": True,
+                                "target_cache": "buffered_file_page_cache",
+                                "buffered_io": 1}}]},
+                            "manifests": [{"name": "export-0",
+                                           "sha256": hashlib.sha256(manifest).hexdigest(),
+                                           "base64": base64.b64encode(manifest).decode()}],
+                            "image_bytes": 4096}
+                return {"cleaned": True}
+
+            def command(value, **kwargs):
+                if "host-connect" in value:
+                    return json.dumps({"phase": "connected",
+                                       "transport": receipt_transport,
+                                       "queue_geometry_requested": {
+                                           "nr_io_queues": 4, "queue_size": 128,
+                                           "nr_poll_queues": 0},
+                                       "bindings": [{"namespace_path": "/dev/nvme9n1",
+                                                     "transport": receipt_transport,
+                                                     "target": "kernel",
+                                                     "export_uuid": [0] * 16}]})
+                return json.dumps({"phase": "disconnected"})
+
+            runtime = object.__new__(controller.Controller)
+            runtime.config = config_fixture()
+            runtime.config["spec"]["mode"] = "focused"
+            runtime.stop_tide = Mock()
+            runtime.shared_tide = None
+            runtime.active_tide = runtime.active_backend = runtime.active_nvme = None
+            runtime.remaining = Mock(return_value=600)
+            runtime.request = Mock(side_effect=request)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                runtime.config["repository_root"] = str(root)
+                (root / "case").mkdir()
+                with patch.object(controller, "command", side_effect=command), \
+                        patch.object(controller.os, "open", return_value=3), \
+                        patch.object(controller.os, "fstat",
+                                     return_value=types.SimpleNamespace(st_dev=1, st_ino=2)), \
+                        patch.object(controller.os, "close"):
+                    try:
+                        opened = runtime._open_nvmeof_namespace(job, root / "case", [])
+                    except controller.InfrastructureError as exc:
+                        return exc
+                    opened[-1]()
+            return None
+
+        self.assertIsNone(open_route("tcp", "tcp"))
+        self.assertIsNone(open_route("rdma", "rdma"))
+        self.assertIsInstance(open_route("tcp", "rdma"), controller.InfrastructureError)
+        self.assertIsInstance(open_route("rdma", "tcp"), controller.InfrastructureError)
+
     def test_trace_shell_action_rebuilds_the_reviewed_snippet(self):
         config = config_fixture()
         config["spec"]["mode"] = "focused"
@@ -785,11 +905,54 @@ class FioPointGateTests(unittest.TestCase):
                                                       directory=root)
             self.assertTrue(flags["read_only"])
             (root / "4").touch()
-            observations["4"] = (os.O_RDWR, regular(103), "/dev/nvme0n1")
+            observations["4"] = (os.O_WRONLY, types.SimpleNamespace(
+                st_mode=stat.S_IFIFO, st_dev=0, st_ino=103, st_rdev=0), "pipe:[7]")
+            observations["3"] = (os.O_RDWR | os.O_DIRECT, regular(20, dev=10),
+                                 "/dev/nvme9n1")
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect):
+                # fio's own io_uring pipe carries no durable bytes.
+                flags = controller.writable_fio_flags(1, 10, 20, {101, 102},
+                                                      directory=root)
+            self.assertEqual(flags, {"read_only": False, "direct": True})
+            (root / "5").touch()
+            observations["5"] = (os.O_RDWR, regular(104), "/dev/nvme0n1")
             with patch.object(controller, "inspect_process_fd", side_effect=inspect):
                 with self.assertRaises(controller.SafetyError):
                     controller.writable_fio_flags(1, 10, 20, {101, 102},
                                                   directory=root)
+
+    def test_writable_descriptor_scan_admits_a_block_target_and_anonymous_fds(self):
+        block = types.SimpleNamespace(st_mode=stat.S_IFBLK, st_dev=10,
+                                      st_ino=20, st_rdev=7)
+        anon = lambda ino, name: (os.O_RDWR, types.SimpleNamespace(
+            st_mode=stat.S_IFREG, st_dev=0, st_ino=ino, st_rdev=0), name)
+        observations = {
+            "3": (os.O_RDONLY, types.SimpleNamespace(st_mode=stat.S_IFIFO,
+                                                     st_dev=0, st_ino=52,
+                                                     st_rdev=0), "pipe:[7]"),
+            "4": (os.O_RDWR | os.O_DIRECT, block, "/dev/nvme9n1"),
+            "5": anon(50, "anon_inode:[timerfd]"),
+            "6": anon(51, "anon_inode:[io_uring]"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in observations:
+                (root / name).touch()
+
+            def inspect(directory, entry, *, strict):
+                return observations[entry.name]
+
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect):
+                flags = controller.writable_fio_flags(1, 10, 20, set(),
+                                                      directory=root)
+            # A writable socket can reach another process; it stays refused.
+            (root / "7").touch()
+            observations["7"] = (os.O_RDWR, types.SimpleNamespace(
+                st_mode=stat.S_IFSOCK, st_dev=0, st_ino=60, st_rdev=0), "socket:[9]")
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect):
+                with self.assertRaises(controller.SafetyError):
+                    controller.writable_fio_flags(1, 10, 20, set(), directory=root)
+        self.assertEqual(flags, {"read_only": False, "direct": True})
 
     def test_run_writable_fio_refuses_a_read_only_target(self):
         class Process:

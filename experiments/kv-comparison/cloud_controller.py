@@ -648,6 +648,12 @@ def admit_fio_point(argv, target, writable):
     return argv
 
 
+# fio's io_uring engine holds these anonymous inodes; none can name a durable
+# destination. An anonymous inode of any other name stays refused.
+EPHEMERAL_ANON_INODES = frozenset({"anon_inode:[timerfd]", "anon_inode:[io_uring]",
+                                   "anon_inode:[eventfd]"})
+
+
 def writable_fio_flags(pid, device, inode, allowed_inodes, *, directory=None):
     """Writable descriptors of fio, rejecting every destination but the target."""
     directory = Path(directory) if directory is not None else Path("/proc") / str(pid) / "fd"
@@ -663,10 +669,17 @@ def writable_fio_flags(pid, device, inode, allowed_inodes, *, directory=None):
         if inspection is None:
             continue
         value, identity, target = inspection
-        if stat.S_ISREG(identity.st_mode) and (identity.st_dev, identity.st_ino) == (device, inode):
+        if ((stat.S_ISREG(identity.st_mode) or stat.S_ISBLK(identity.st_mode))
+                and (identity.st_dev, identity.st_ino) == (device, inode)):
             flags.append(value)
             continue
         if value & os.O_ACCMODE == os.O_RDONLY:
+            continue
+        if target in EPHEMERAL_ANON_INODES:
+            continue
+        if stat.S_ISFIFO(identity.st_mode):
+            # fio's io_uring engine keeps a private pipe pair. A pipe holds no
+            # durable bytes and cannot name another file.
             continue
         if (stat.S_ISREG(identity.st_mode) and entry.name in ("1", "2")
                 and identity.st_ino in allowed_inodes):
@@ -721,7 +734,7 @@ def run_writable_fio(argv, device, inode, timeout):
                 process.wait(timeout=10)
 
 
-def write_fio_flags(pid, device, inode, case_root, pipe_inodes):
+def write_fio_flags(pid, device, inode, case_root):
     """Inspect every writable descriptor, rejecting unowned destinations."""
     directory = Path("/proc") / str(pid) / "fd"
     try:
@@ -738,11 +751,15 @@ def write_fio_flags(pid, device, inode, case_root, pipe_inodes):
         flags, identity, target = inspection
         if flags & os.O_ACCMODE == os.O_RDONLY:
             continue
+        if target in EPHEMERAL_ANON_INODES:
+            continue
+        if stat.S_ISFIFO(identity.st_mode):
+            # fio's io_uring engine keeps a private pipe pair; stdout and stderr
+            # are pipes too. Neither holds durable bytes.
+            continue
         if stat.S_ISREG(identity.st_mode) and (identity.st_dev, identity.st_ino) == (device, inode):
             observed = {"direct": bool(flags & os.O_DIRECT)}
         elif stat.S_ISREG(identity.st_mode) and Path(target).is_absolute() and Path(target).resolve().is_relative_to(case_root.resolve()):
-            continue
-        elif stat.S_ISFIFO(identity.st_mode) and identity.st_ino in pipe_inodes and entry.name in ("1", "2"):
             continue
         elif stat.S_ISCHR(identity.st_mode) and identity.st_rdev == os.makedev(1, 3):
             continue
@@ -763,7 +780,6 @@ def run_write_fio(argv, identity, scratch_root, case_root, timeout):
         raise ValueError("invalid fio deadline")
     with open(os.devnull, "rb") as null:
         process = subprocess.Popen(argv, stdin=null, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    pipe_inodes = {os.fstat(process.stdout.fileno()).st_ino, os.fstat(process.stderr.fileno()).st_ino}
     captured = []
     collector = threading.Thread(target=lambda: captured.append(process.communicate()), daemon=True)
     collector.start()
@@ -774,7 +790,7 @@ def run_write_fio(argv, identity, scratch_root, case_root, timeout):
             elapsed = time.monotonic() - start
             if elapsed >= timeout:
                 raise FioFailure(f"SSD write helper timed out after {timeout} seconds")
-            flags = write_fio_flags(process.pid, identity["device"], identity["inode"], case_root, pipe_inodes)
+            flags = write_fio_flags(process.pid, identity["device"], identity["inode"], case_root)
             if flags is not None:
                 observed = flags
             elif observed is None and elapsed >= FD_GATE_SECONDS:
@@ -3329,6 +3345,21 @@ def perf_diagnostic_plan(config, case):
     return {"rdma_device": rdma, "peer_field": field, "requests": requests}
 
 
+def local_kernel_transport(local_mode):
+    """The kernel transport a local rehearsal host declares, else None.
+
+    A rehearsal host runs real nvmet as root on one machine, so the reviewed
+    kernel cells can run there too; a cloud guest never carries the attribute,
+    so local mode stays closed for export, cleanup and trace shells.
+    """
+    transport = getattr(local_mode, "kernel_transport", None) if local_mode is not None else None
+    if transport is None:
+        return None
+    if transport not in ("rdma", "tcp"):
+        raise SafetyError("invalid local kernel transport")
+    return transport
+
+
 def guest_operation(config, request, clients, *, local_mode=None):
     index = request.get("owner_index", request["index"])
     physical_index = request["index"]
@@ -3744,7 +3775,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
         kind = job.get("case_kind") if isinstance(job, dict) else None
         owner = (job.get("owner_index", 0)
                  if kind in ("nvmeof_floor", "nvmeof_stage_trace") else 0)
-        if (local_mode is not None or index != owner
+        local_transport = local_kernel_transport(local_mode)
+        if ((local_mode is not None and local_transport != job.get("transport"))
+                or index != owner
                 or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
                 or kind not in ("fio_floor", "nvmeof_floor", "nvmeof_stage_trace")
                 or (kind == "fio_floor" and job.get("fio", {}).get("location") != "nvmeof_namespace")
@@ -3757,6 +3790,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
             cloud_campaign.validate_floor_job(job)
         if job["case_id"] != request.get("case_id"):
             raise SafetyError("fio floor export case identity differs")
+        transport = (job["transport"] if kind in ("nvmeof_floor", "nvmeof_stage_trace")
+                     else "rdma")
         address = request.get("address")
         if not isinstance(address, str) or not re.fullmatch(r"[0-9.]{7,15}", address):
             raise SafetyError("fio floor export needs the owner data address")
@@ -3784,9 +3819,12 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 scratch = ("floor-scratch.bin"
                            if kind in ("nvmeof_floor", "nvmeof_stage_trace")
                            and job.get("workload", {}).get("rw") == "write" else "image.wal")
+                # One manifest shape always names its image. `manage.manifest`
+                # defaults a missing name to image.wal, and campaign_targets
+                # compares the raw file with that normalized dict, so an
+                # omitted key reads as a manifest changed during validation.
                 manifest = {"version": 1, "nqn": nqn, "nsid": 1, "image_len": image_bytes,
-                            "block_size": 4096, "export_uuid": ident,
-                            **({"file": scratch} if scratch != "image.wal" else {})}
+                            "block_size": 4096, "export_uuid": ident, "file": scratch}
                 write_floor_image(export / scratch, image_bytes)
                 manifest_path = export / "manifest.json"
                 manifest_path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
@@ -3802,7 +3840,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                                           "--ready", str(base / "ready.json"),
                                           "--export-root", str(base),
                                           "--state", str(base / "target-state"),
-                                          "--address", address, "--transport", "rdma",
+                                          "--address", address, "--transport", transport,
                                           "--base-port-id", "21000", "--base-service", "21100",
                                           "--target-kind", "kernel"], timeout=remaining))
             dump(base / "targets.json", targets)
@@ -3822,7 +3860,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         # disconnect receipt; its absence means the coordinator never
         # connected, so no controller can exist.
         case = request.get("case_id")
-        if (local_mode is not None
+        if ((local_mode is not None and local_kernel_transport(local_mode) is None)
                 or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
                 or not isinstance(case, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case)
                 or request.get("quiescent") is not True
@@ -3857,7 +3895,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
     if action == "trace_shell":
         # The probe owns both shell snippets; the guest rebuilds the exact
         # reviewed snippet from the request and never accepts arbitrary shell.
-        if (local_mode is not None
+        if ((local_mode is not None and local_kernel_transport(local_mode) is None)
                 or not isinstance(request.get("case_id"), str)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", request["case_id"])
                 or request.get("kind") not in ("arm", "collect")
@@ -6249,8 +6287,9 @@ class Controller:
             raise SafetyError("path probe requires a quiescent initiator")
         owner = job["owner_index"]
         geometry = job["queue_geometry"]
+        transport = job["transport"]
         host = self.config["fleet"]["nodes"][owner]
-        field = live_data_address_field(self.config, transport="rdma")
+        field = live_data_address_field(self.config, transport=transport)
         script = Path(self.config["repository_root"]) / "experiments/nvmeof/campaign_targets.py"
         host_state = directory / "nvme-path-host"
         exported = None
@@ -6308,7 +6347,7 @@ class Controller:
 
             connect = record_phase_span(spans, "target_setup", run_connect)
             requested = connect.get("queue_geometry_requested")
-            if (connect.get("phase") != "connected" or connect.get("transport") != "rdma"
+            if (connect.get("phase") != "connected" or connect.get("transport") != transport
                     or not isinstance(requested, dict)
                     or requested.get("nr_io_queues") != geometry["io_queues"]
                     or requested.get("queue_size") != geometry["queue_size"]
@@ -6320,7 +6359,7 @@ class Controller:
                 raise SafetyError("path floor controller count differs from the job")
             binding = bindings[0]
             target = binding.get("namespace_path")
-            if (binding.get("transport") != "rdma" or binding.get("target", "kernel") != "kernel"
+            if (binding.get("transport") != transport or binding.get("target", "kernel") != "kernel"
                     or not isinstance(target, str) or not target.startswith("/dev/")):
                 raise SafetyError("path floor namespace binding differs from admission")
             writable = job["workload"]["rw"] == "write"
