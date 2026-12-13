@@ -11,6 +11,8 @@ This is correctness evidence, not a measurement.  Run it only in a quiet
 desktop window; it refuses to start when another rehearsal fleet is up.
 Pass --source-revision and --source-sha256 from the binary package's
 ``source.json`` (``revision`` and ``tree_sha256``), not from the engine tree.
+For a get_many lane proof pass ``--require-comm wal-live-read-``: scalar
+inline reads cannot satisfy the gate.
 """
 
 import argparse
@@ -123,6 +125,11 @@ def host(args):
             and row["comm_complete"] not in ("<idle>",)
             and not row["comm_complete"].startswith("kworker")]
     by_qid = parsed["host"]["by_qid"]
+    required = list(args.require_comm)
+    required_rows = {
+        prefix: sum(1 for row in data if row["comm_complete"].startswith(prefix))
+        for prefix in required
+    }
     result = {
         "trace_lines": len(trace.splitlines()),
         "host_intervals": parsed["host"]["count"],
@@ -131,6 +138,7 @@ def host(args):
         "task_context": parsed["host"]["task_context"],
         "poll_qids": sorted(poll_qids),
         "polled_data_intervals": len(data),
+        "required_comm": required_rows,
         "polled_by_comm": {
             f"{opcode} {comm}": count
             for (opcode, comm), count in sorted(
@@ -145,7 +153,8 @@ def host(args):
     print(json.dumps(result, sort_keys=True))
     if code not in (None, 0):
         return code
-    return 0 if data else 1
+    lane_ok = all(count > 0 for count in required_rows.values())
+    return 0 if data and lane_ok else 1
 
 
 def main(argv=None):
@@ -161,6 +170,8 @@ def main(argv=None):
     parser.add_argument("--source-sha256")
     parser.add_argument("--buffer-kb", type=int, default=65536)
     parser.add_argument("--wait-seconds", type=int, default=900)
+    parser.add_argument("--require-comm", action="append", default=[],
+                        help="fail unless a polled data row has this comm prefix; repeatable")
     args = parser.parse_args(argv)
     if args.sidecar:
         return sidecar(args)
