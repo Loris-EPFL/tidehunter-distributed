@@ -95,13 +95,14 @@ def main():
         nodes = [{"index": index, "instance_id": f"offline-{index}",
                   "address": f"10.0.0.{10 + index}",
                   "rdma_address": f"10.1.0.{10 + index}"} for index in range(hosts)]
+        memory = spec.get("fleet_memory_mib", 16384)
         fleet = {"schema_version": 1, "run_id": "fair-cell-admission",
                  "data_root": str(work / "cells"), "replication_factor": 1,
                  "qualification_only": True,
                  "coordinator": {"instance_id": "offline-client",
                                  "address": "10.0.0.1"},
                  "nodes": nodes, "client_cpus": args.cpus, "server_cpus": args.cpus,
-                 "client_memory_mib": 16384, "server_memory_mib": 16384}
+                 "client_memory_mib": memory, "server_memory_mib": memory}
         return {"spec": spec, "fleet": fleet, "jobs": selection_jobs,
                 "bucket": "offline", "prefix": "fair-cell-admission",
                 "source_revision": args.revision, "binary": str(binary),
@@ -157,6 +158,22 @@ def main():
         case = job["case_id"]
         case_root = work / "cells" / case
         case_root.mkdir(parents=True, exist_ok=True)
+        if job.get("case_kind") in ("nvmeof_floor", "nvmeof_stage_trace"):
+            try:
+                cloud_campaign.validate_floor_job(job)
+                detail = "probe schema admitted; fleet admission runs in the controller"
+                admitted = True
+            except Exception as error:
+                admitted = False
+                detail = f"{type(error).__name__}: {error}"
+            outcomes.append({"case_id": case, "admitted": admitted,
+                             "stage": "controller", "backend": job["backend"],
+                             "case_kind": job["case_kind"], "detail": detail})
+            if not admitted:
+                failures.append({"case_id": case, "stage": "fabric",
+                                 "case_kind": job["case_kind"],
+                                 "error": detail})
+            continue
         try:
             if job["backend"] == "native":
                 options = {"path": str(case_root / "database"),

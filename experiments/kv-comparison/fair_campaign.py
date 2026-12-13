@@ -67,6 +67,46 @@ DESKTOP_LADDER_RATES = (1_000, 5_000, 20_000)
 # directly instead, so a fast backend cannot stretch its window.
 CEILING_MARGIN = 3
 LADDER_CEILING_MARGIN = 2
+# Next window (profile `next`): the capacity ladder must reach above both
+# engines' measured ceiling, so the generator must not be the limit. Eight
+# client shards of two callers each offer up to 800k calls/s. The run config
+# splits the total admission bound by shard, so 1024 keeps 128 per shard, the
+# same bound the earlier one-shard ladder used.
+NEXT_LADDER_READ_RATES = (400_000, 800_000)
+NEXT_LADDER_PUT_RATES = (400_000, 800_000)
+NEXT_LADDER_CONCURRENCY = 16
+NEXT_LADDER_CLIENT_SHARDS = 8
+NEXT_LADDER_QUEUE_CAPACITY = NEXT_LADDER_CLIENT_SHARDS * 128
+NEXT_LADDER_CEILING_MARGIN = 1.25
+# A 10 s window and a 3 s warm-up keep the 800k rung inside the 24M
+# raw-sample bound with the 4 GiB dataset: 4.19M preload rows + 3.75M warm-up
+# ceiling + 10M window = 17.9M. The rung still offers 8M calls.
+NEXT_LADDER_SECONDS = 10
+NEXT_LADDER_WARMUP_SECONDS = 3
+NEXT_IN_MEMORY_KEYS_MAX = 4_194_304
+NEXT_SCALING_CONCURRENCY = (8, 36)
+NEXT_PUBLICATION_CONCURRENCY = (36,)
+NEXT_POLL_CONCURRENCY = (1,)
+NEXT_POLL_QUEUES = 2
+# The get_many lane arm: one I/O queue and four lanes, polled against
+# interrupt-driven, so the lane ring's IOPOLL effect is isolated.
+NEXT_GET_MANY_POLL_QUEUES = 4
+# The small overnight diagnostic window `diag1`: one repetition, every fix
+# measured once. It runs on one 2-host distributed fleet and one 1-host native
+# fleet, with a USD 35 ceiling including requalification.
+DIAG_KERNEL_CASE_KINDS = ("nvmeof_floor", "nvmeof_stage_trace")
+DIAG_POLL_QUEUES = 4
+DIAG_POLL_MIXES = ("read-uniform", "put-new", "get-many-32")
+DIAG_POLL_CONCURRENCY = (1, 16)
+DIAG_FLOOR_POLL = (0, 4)
+DIAG_TRACE_POLL = (0, 4)
+# The whole next window runs with a 24 GiB process cap on both sides. The
+# 16 GiB default produced the measured artifacts (1-owner reads at the lease
+# bound, native 8 KiB put peak 15.26 GiB); every process of every fleet takes
+# the same cap, so the comparison stays equal.
+NEXT_MEMORY_MIB = 24 * 1024
+NEXT_MEMORY_SIZES = (64, 512, 1024, 8192)
+NEXT_MEMORY_PACK_SIZES = (64, 1024)
 ASSUMED_PEAK_CALLS = {
     ("read", 64): 300_000,
     ("read", 512): 200_000,
@@ -203,6 +243,154 @@ PROFILES = {
         "q1_concurrencies": (1,),
         "windows": {"default": None},
     },
+    # The next fair window: capacity above both engines, caller scaling to c36,
+    # the publication and polled-queue arms, the frame-size sweep, concurrent
+    # replay reads, and the 24 GiB reruns of the cap-limited cells. Every cell
+    # repeats three times. Q3 and Q4 stay omitted.
+    "next": {
+        "name": "next",
+        "launchable": True,
+        "repetitions": 3,
+        "sealed_repetitions": 3,
+        "owners": (1, 5),
+        "measurement_seconds": 0,
+        "warmup_seconds": 0,
+        "ladder_measurement_seconds": NEXT_LADDER_SECONDS,
+        "ladder_warmup_seconds": NEXT_LADDER_WARMUP_SECONDS,
+        "ladder_rates": NEXT_LADDER_READ_RATES,
+        "ladder_put_rates": NEXT_LADDER_PUT_RATES,
+        "ladder_concurrency": NEXT_LADDER_CONCURRENCY,
+        "ladder_client_shards": NEXT_LADDER_CLIENT_SHARDS,
+        "ladder_queue_capacity": NEXT_LADDER_QUEUE_CAPACITY,
+        "ladder_ceiling_margin": NEXT_LADDER_CEILING_MARGIN,
+        "scaling_concurrency": NEXT_SCALING_CONCURRENCY,
+        "publication_concurrency": NEXT_PUBLICATION_CONCURRENCY,
+        "publication_owners": (5,),
+        "poll_concurrency": NEXT_POLL_CONCURRENCY,
+        "scaling_mixes": ("read-uniform", "put-new"),
+        "poll_mixes": ("read-uniform",),
+        "get_many_poll": True,
+        # batch 32 at c1 is the 37 KiB frame and at c16 the 173 KiB frame;
+        # batch 256 at c16 is the 1.23 MB frame of the measured worst case.
+        "q5_cells": ((32, 1), (32, 16), (256, 16)),
+        "q6_cells": ((4, 1, 1), (4, 8, 1)),
+        "ladder_put_owners": (5,),
+        "memory_mib": NEXT_MEMORY_MIB,
+        "memory_sizes": NEXT_MEMORY_SIZES,
+        "memory_pack_sizes": NEXT_MEMORY_PACK_SIZES,
+        "replay_depths": (1, 4),
+        "replay_repetitions": REPLAY_REPETITIONS,
+        "replay_seconds": 60,
+        # Measured campaign-D replay cases spanned about 150 s each; 240 s is
+        # the planning bound of one replay case on this window.
+        "replay_cell_seconds": 240,
+        "in_memory_bytes": CLOUD_IN_MEMORY_BYTES,
+        "in_memory_keys_max": NEXT_IN_MEMORY_KEYS_MAX,
+        "closed_loop_calls": 1_000_000,
+        "closed_loop_warmup": CLOSED_LOOP_WARMUP_OPERATIONS,
+        "omit_questions": ("q3", "q4"),
+        "builder": "next",
+        # The six-host window carries the largest reservation ceiling; the
+        # route gate reads cumulated spend plus that ceiling, so it runs first.
+        "fleet_order": (("mem", 5), ("mem", 1), ("mem", 0)),
+        "windows": {"default": None},
+    },
+    # The overnight diagnostic window: one repetition, one 2-host distributed
+    # fleet and one 1-host native fleet. It measures each fix once.
+    "diag1": {
+        "name": "diag1",
+        "launchable": True,
+        "repetitions": 1,
+        "sealed_repetitions": 1,
+        "owners": (1,),
+        "measurement_seconds": 0,
+        "warmup_seconds": 0,
+        "ladder_measurement_seconds": 10,
+        "ladder_warmup_seconds": 3,
+        "ladder_rates": (800_000,),
+        "ladder_put_rates": (800_000,),
+        "ladder_concurrency": 16,
+        "ladder_client_shards": 8,
+        "ladder_queue_capacity": 1024,
+        "ladder_ceiling_margin": 1.25,
+        "ladder_put_owners": (1,),
+        "scaling_mixes": (),
+        "scaling_concurrency": (),
+        "publication_concurrency": (16,),
+        "publication_owners": (1,),
+        "publication_value_size": 64,
+        "poll_mixes": (),
+        "poll_concurrency": (),
+        "diag_poll": True,
+        "get_many_poll": False,
+        "q5_cells": (),
+        "q6_cells": ((1, 8, 1),),
+        "replay_depths": (1,),
+        "replay_repetitions": REPLAY_REPETITIONS,
+        "replay_seconds": 60,
+        "replay_cell_seconds": 240,
+        "memory_mib": NEXT_MEMORY_MIB,
+        "memory_sizes": (64,),
+        "memory_pack_sizes": (),
+        "memory_put": True,
+        "kernel_cells": True,
+        "in_memory_bytes": CLOUD_IN_MEMORY_BYTES,
+        "in_memory_keys_max": NEXT_IN_MEMORY_KEYS_MAX,
+        "closed_loop_calls": 200_000,
+        "closed_loop_warmup": 32_768,
+        "omit_questions": ("q3", "q4", "q5"),
+        "builder": "diag",
+        "fleet_order": (("mem", 1), ("mem", 0)),
+        "windows": {"default": None},
+    },
+    # The next-window rehearsal: the same cells and arms at desktop budgets.
+    # It is not launchable; the fleet rehearsal runs the prepared TCP route.
+    "next-desktop": {
+        "name": "next-desktop",
+        "launchable": False,
+        "repetitions": 3,
+        "sealed_repetitions": 3,
+        "owners": (1, 5),
+        "measurement_seconds": 0,
+        "warmup_seconds": 0,
+        "ladder_measurement_seconds": 2,
+        "ladder_warmup_seconds": 1,
+        # The desktop cannot serve the cloud rungs; the arm shape (8 shards,
+        # 1024 total admission) and the rejection path are what it exercises.
+        "ladder_rates": (5_000, 20_000),
+        "ladder_put_rates": (5_000, 20_000),
+        "ladder_concurrency": NEXT_LADDER_CONCURRENCY,
+        "ladder_client_shards": NEXT_LADDER_CLIENT_SHARDS,
+        "ladder_queue_capacity": NEXT_LADDER_QUEUE_CAPACITY,
+        "ladder_ceiling_margin": NEXT_LADDER_CEILING_MARGIN,
+        "scaling_concurrency": NEXT_SCALING_CONCURRENCY,
+        "publication_concurrency": NEXT_PUBLICATION_CONCURRENCY,
+        "publication_owners": (5,),
+        "poll_concurrency": NEXT_POLL_CONCURRENCY,
+        "scaling_mixes": ("read-uniform", "put-new"),
+        "poll_mixes": ("read-uniform",),
+        "q5_cells": ((32, 1), (32, 16), (256, 16)),
+        "q6_cells": ((4, 1, 1), (4, 8, 1)),
+        "ladder_put_owners": (5,),
+        "memory_mib": NEXT_MEMORY_MIB,
+        "memory_sizes": NEXT_MEMORY_SIZES,
+        "memory_pack_sizes": NEXT_MEMORY_PACK_SIZES,
+        "replay_depths": (1, 4),
+        # Measured: 4,096 checkpoints took about 6 min per distributed q6 k4
+        # c8 cell (tag n3c), so at most three such cells fit a 30-min chunk.
+        # This is the count the green 168-cell rehearsal used (4,096); a lower
+        # desktop count is a separate change that needs its own rehearsal.
+        "replay_repetitions": DESKTOP_REPLAY_REPETITIONS,
+        "replay_seconds": 5,
+        "replay_cell_seconds": 240,
+        "in_memory_bytes": CLOUD_IN_MEMORY_BYTES,
+        "in_memory_keys_max": NEXT_IN_MEMORY_KEYS_MAX,
+        "closed_loop_calls": 20_000,
+        "closed_loop_warmup": 4_096,
+        "omit_questions": ("q3", "q4"),
+        "builder": "next",
+        "windows": {"default": None},
+    },
     "desktop": {
         "name": "desktop",
         "launchable": False,
@@ -289,6 +477,18 @@ PACK_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
                            "fair_role", "fair_arm", "fair_label",
                            "fair_twin_source", "fair_control_case",
                            "frame_packing", "remote_config_overrides"})
+# Engine arms of the next window. Each arm copies its control document and
+# changes one switch, so every workload and dataset field is identical by
+# construction. A control is a source cell with its native twin; an arm gets no
+# twin of its own, and its control's twin is the comparison.
+PUBLICATION_ARM = "parallel_publication"
+PUBLICATION_ARM_OVERRIDES = dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
+POLL_ARM = "poll_queues"
+ARM_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
+                          "fair_role", "fair_arm", "fair_label",
+                          "fair_twin_source", "fair_control_case",
+                          "remote_config_overrides", "live_poll_queues",
+                          "live_polled_writes"})
 
 
 def profile_for(name):
@@ -318,19 +518,29 @@ def closed_loop_warmup(profile):
     return profile["closed_loop_warmup"]
 
 
-def cell_selection(profile, question, owners, backend):
+def family_for(question):
+    """The plan family of a question: Q4 and Q3 have their own host caps."""
+    if question == "q4":
+        return "q4"
+    if question == "q3":
+        return "q3"
+    return "mem"
+
+
+def cell_selection(profile, question, owners, backend, family=None):
     """The launch selection of one cell: its fleet and the plan family.
 
     `make_focused_matrix` resolves a fair selection back to this cell list, so
     the selection must name the profile, the family (Q4 has its own host
-    caps, Q3 is sealed) and the role (owner count or the native twin).
+    caps, Q3 is sealed, `mem` is the default plan family) and the role (owner
+    count or the native twin).
     """
     if profile["name"] == "desktop":
         return "fair_desktop"
     if profile["name"] == "desktop-final":
         return "fair_desktopfinal"
     tag = profile["name"].replace("-", "")
-    family = "q4" if question == "q4" else "q3" if question == "q3" else "mem"
+    family = family or family_for(question)
     role = "native" if backend == "native" else str(owners)
     return f"fair_{tag}_{family}_{role}"
 
@@ -361,9 +571,10 @@ def _base(backend, owners):
 
 
 def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
-          seconds=0, warmup_seconds=0, sealed=None, members=1):
+          seconds=0, warmup_seconds=0, sealed=None, members=1, family=None):
     job = _base(backend, owners)
     job.update(copy.deepcopy(shape))
+    family = family or family_for(question)
     if members == 1 and job.get("mix", {}).get("get_many"):
         # A get_many call carries its batch; divide the call budget by the
         # width so every Q1 cell does the same logical member work.
@@ -373,7 +584,12 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
         job["caller_dispatch"] = True
         job["client_shards"] = job["concurrency"]
     else:
-        job["client_shards"] = 1
+        # An open-loop cell keeps the profile's shard count and its total
+        # admission bound; the run config divides the bound by shard, so the
+        # per-shard queue matches the earlier one-shard ladder.
+        job["client_shards"] = profile.get("ladder_client_shards", 1)
+        if profile.get("ladder_queue_capacity"):
+            job["execution"] = {"queue_capacity": profile["ladder_queue_capacity"]}
     if sealed is not None:
         # A sealed dataset has no in-process preload; the controller prepares
         # it once per `source_id` and every cell of the group reopens it. The
@@ -423,7 +639,8 @@ def _cell(jobs, profile, question, label, *, owners, backend, shape, repeat=0,
     job["fair_question"] = question
     job["fair_label"] = label
     job["fair_role"] = "source"
-    selection = cell_selection(profile, question, owners, backend)
+    job["fair_family"] = family
+    selection = cell_selection(profile, question, owners, backend, family)
     return cloud_campaign._clone_job(
         jobs, selection, job, selection,
         case_label=f"{question}-{label}",
@@ -444,13 +661,18 @@ def _twin(jobs, source, profile):
         twin["minimum_measurement_seconds"] = NATIVE_REPLAY_MINIMUM_SECONDS
         twin["replay_source_minimum_seconds"] = source[
             "minimum_measurement_seconds"]
+        # The replay driver requires one client shard; its read concurrency is
+        # the scheduler's caller count, so the generic closed-loop twin rule
+        # (client_shards = concurrency) must not rewrite it.
+        twin["client_shards"] = source["client_shards"]
     mix = source.get("mix") or {}
     if (mix.get("put", 0) or 0) + (mix.get("put_batch", 0) or 0) > 0:
         # The native logical-WAL counter interval gives WAL bytes / payload for
         # write cells, the native side of the space evidence.
         twin["native_wal_sampling"] = True
     owners = source.get("owner_count", profile["owners"][0])
-    selection = cell_selection(profile, source["fair_question"], owners, "native")
+    selection = cell_selection(profile, source["fair_question"], owners, "native",
+                               source.get("fair_family"))
     return cloud_campaign._clone_job(
         jobs, selection, twin, selection,
         case_label=f"{source['fair_question']}-{source['fair_label']}-native",
@@ -462,6 +684,46 @@ def _paired(jobs, sources, profile):
     """Append the native twin of every source cell."""
     for source in sources:
         _twin(jobs, source, profile)
+
+
+def _publication_arm(jobs, control, question):
+    """One P-publication cell that differs from its D control only in the arm."""
+    if control.get("fair_role") != "source" or control["backend"] == "native":
+        raise ValueError("a publication arm needs a distributed source control")
+    arm = {key: copy.deepcopy(value) for key, value in control.items()
+           if key not in ARM_IDENTITY}
+    arm.update(fair_role="publication_arm", fair_arm=PUBLICATION_ARM,
+               fair_label=control["fair_label"] + "-par",
+               fair_control_case=control["case_id"],
+               remote_config_overrides=copy.deepcopy(PUBLICATION_ARM_OVERRIDES))
+    return cloud_campaign._clone_job(
+        jobs, control["selection"], arm, control["group"],
+        case_label=f"{question}-{arm['fair_label']}",
+        profile=(f"{control['selection']}-{question}-{arm['fair_label']}-"
+                 f"{control['backend']}-r{control['repeat']}"),
+        repeat=control["repeat"])
+
+
+def _poll_arm(jobs, control, question, queues=NEXT_POLL_QUEUES,
+              polled_writes=False):
+    """One polled-queue cell that differs from its interrupt control only in the arm."""
+    if control.get("fair_role") != "source" or control["backend"] == "native":
+        raise ValueError("a poll arm needs a distributed source control")
+    arm = {key: copy.deepcopy(value) for key, value in control.items()
+           if key not in ARM_IDENTITY}
+    arm.update(fair_role="poll_arm", fair_arm=POLL_ARM,
+               fair_label=control["fair_label"] + "-poll" + str(queues),
+               fair_control_case=control["case_id"],
+               live_poll_queues=queues)
+    # _clone_job resets the live write flags of a live-route clone, so the
+    # polled-write arm must state its switch in the overrides as well.
+    overrides = {"live_polled_writes": True} if polled_writes else {}
+    return cloud_campaign._clone_job(
+        jobs, control["selection"], arm, control["group"],
+        case_label=f"{question}-{arm['fair_label']}",
+        profile=(f"{control['selection']}-{question}-{arm['fair_label']}-"
+                 f"{control['backend']}-r{control['repeat']}"),
+        repeat=control["repeat"], **overrides)
 
 
 def _arm_cell(jobs, control, question):
@@ -565,11 +827,12 @@ def q2_jobs(profile):
     return jobs
 
 
-def ladder_ceiling(rate, seconds):
+def ladder_ceiling(rate, seconds, margin=None):
     """Hard ceiling above one ladder step's offered calls (H1 admits it)."""
     if seconds <= 0:
         return 0
-    return int(rate * seconds * LADDER_CEILING_MARGIN)
+    margin = LADDER_CEILING_MARGIN if margin is None else margin
+    return int(rate * seconds * margin)
 
 
 def q3_jobs(profile):
@@ -798,6 +1061,343 @@ def five_owner_jobs(profile):
     return jobs
 
 
+# ---------------------------------------------------------------------------
+# Next-window cells
+# ---------------------------------------------------------------------------
+
+def _repeat_range(profile):
+    return range(profile.get("repetitions", 1))
+
+
+def _scaling_shape(keys, mix, concurrency):
+    return {"keys": keys, "value_size": 1024, "concurrency": concurrency,
+            **copy.deepcopy(mix)}
+
+
+NEXT_MIXES = {
+    "read-uniform": {"distribution": "uniform",
+                     "mix": cloud_campaign.mix(read=100)},
+    "put-new": {"distribution": "uniform",
+                "mix": cloud_campaign.mix(put=100),
+                "put_key_policy": "new"},
+    "get-many-32": {"distribution": "uniform",
+                    "mix": cloud_campaign.mix(get_many=100),
+                    "batch_size": 32},
+}
+
+
+def next_q1_jobs(profile):
+    """Q1 caller scaling: reads, puts and get_many at the profile's callers."""
+    jobs = []
+    keys = in_memory_keys(profile, 1024)
+    for name in profile["scaling_mixes"]:
+        mix = NEXT_MIXES[name]
+        for concurrency in profile["scaling_concurrency"]:
+            label = f"{name}-s1024-c{concurrency}"
+            shape = _scaling_shape(keys, mix, concurrency)
+            for repeat in _repeat_range(profile):
+                sources = [
+                    _cell(jobs, profile, "q1", f"{label}-o{owners}",
+                          owners=owners, backend=distributed_backend(profile),
+                          shape=shape, repeat=repeat)
+                    for owners in profile["owners"]]
+                _paired(jobs, sources, profile)
+    return jobs
+
+
+def next_publication_jobs(profile):
+    """The P publication arm against the prepared D default at c16/c36 puts."""
+    jobs = []
+    value_size = profile.get("publication_value_size", 1024)
+    keys = in_memory_keys(profile, value_size)
+    for concurrency in profile["publication_concurrency"]:
+        for owners in profile.get("publication_owners", profile["owners"]):
+            label = f"pub-put-new-s{value_size}-c{concurrency}-o{owners}"
+            shape = _scaling_shape(
+                keys, {"distribution": "uniform",
+                       "mix": cloud_campaign.mix(put=100),
+                       "put_key_policy": "new"}, concurrency)
+            shape["value_size"] = value_size
+            for repeat in _repeat_range(profile):
+                control = _cell(jobs, profile, "q1", label, owners=owners,
+                                backend=distributed_backend(profile),
+                                shape=shape, repeat=repeat)
+                _paired(jobs, [control], profile)
+                _publication_arm(jobs, control, "q1")
+    return jobs
+
+
+def next_poll_jobs(profile):
+    """The polled completion-queue arm at the profile's callers."""
+    jobs = []
+    keys = in_memory_keys(profile, 1024)
+    for name in profile["poll_mixes"]:
+        mix = NEXT_MIXES[name]
+        for concurrency in profile["poll_concurrency"]:
+            label = f"poll-{name}-s1024-c{concurrency}-o1"
+            shape = _scaling_shape(keys, mix, concurrency)
+            shape.update(live_io_queues=4, live_inline_reads=True)
+            for repeat in _repeat_range(profile):
+                control = _cell(jobs, profile, "q1", label, owners=1,
+                                backend=distributed_backend(profile),
+                                shape=shape, repeat=repeat)
+                _paired(jobs, [control], profile)
+                _poll_arm(jobs, control, "q1")
+    return jobs
+
+
+def next_get_many_poll_jobs(profile):
+    """The get_many poll A/B: 64 B values at c1, one owner.
+
+    The control uses the finished campaign's live geometry (io_queues 4, queue
+    size 128, inline reads, automatic read lanes); the arm copies it and polls
+    four completion queues. Both carry 32 keys per call, with no puts.
+    """
+    if not profile.get("get_many_poll"):
+        return []
+    jobs = []
+    keys = in_memory_keys(profile, 64)
+    shape = {"keys": keys, "value_size": 64, "concurrency": 1,
+             "batch_size": 32, "distribution": "uniform",
+             "mix": cloud_campaign.mix(get_many=100)}
+    for repeat in _repeat_range(profile):
+        control = _cell(jobs, profile, "q1",
+                        "get-many-32-s64-c1-o1-poll", owners=1,
+                        backend=distributed_backend(profile),
+                        shape={**copy.deepcopy(shape),
+                               "live_io_queues": 4,
+                               "live_inline_reads": True,
+                               "live_poll_queues": 0,
+                               "live_polled_writes": False},
+                        repeat=repeat)
+        _paired(jobs, [control], profile)
+        _poll_arm(jobs, control, "q1",
+                  queues=NEXT_GET_MANY_POLL_QUEUES)
+    return jobs
+
+
+def next_q2_jobs(profile):
+    """Q2 capacity: an open-loop ladder above both engines' measured ceiling."""
+    jobs = []
+    seconds = profile["ladder_measurement_seconds"]
+    warmup_seconds = profile["ladder_warmup_seconds"]
+    margin = profile["ladder_ceiling_margin"]
+    shapes = (
+        ("read-1k", "read", 1024, profile["ladder_rates"],
+         {"distribution": "uniform", "mix": cloud_campaign.mix(read=100)}),
+        ("put-new-64", "put", 64,
+         profile.get("ladder_put_rates", profile["ladder_rates"]),
+         {"distribution": "uniform", "mix": cloud_campaign.mix(put=100),
+          "put_key_policy": "new"}),
+    )
+    for name, kind, value_size, rates, mix in shapes:
+        keys = in_memory_keys(profile, value_size)
+        ladder_owners = (profile["owners"] if kind == "read"
+                         else profile.get("ladder_put_owners", profile["owners"]))
+        for rate in rates:
+            for owners in ladder_owners:
+                label = f"{name}-{int(rate)}-o{owners}"
+                shape = {"keys": keys, "value_size": value_size,
+                         "concurrency": profile["ladder_concurrency"],
+                         "offered_ops_per_second": float(rate),
+                         **copy.deepcopy(mix)}
+                for repeat in _repeat_range(profile):
+                    source = _cell(
+                        jobs, profile, "q2", label, owners=owners,
+                        backend=distributed_backend(profile), shape=shape,
+                        seconds=seconds, warmup_seconds=warmup_seconds,
+                        repeat=repeat)
+                    source["measurement_operations"] = ladder_ceiling(
+                        rate, seconds, margin)
+                    source["warmup_operations"] = ladder_ceiling(
+                        rate, warmup_seconds, margin)
+                    _paired(jobs, [source], profile)
+    return jobs
+
+
+def next_q5_jobs(profile):
+    """Q5 frame-size sweep: the profile's batches at c1 and c16, one owner."""
+    jobs = []
+    keys = in_memory_keys(profile, 1024)
+    for batch_size, concurrency in profile["q5_cells"]:
+            label = f"put-batch{batch_size}-c{concurrency}-o1"
+            shape = {
+                "keys": keys, "value_size": 1024, "concurrency": concurrency,
+                "batch_size": batch_size, "distribution": "uniform",
+                "mix": cloud_campaign.mix(put_batch=100),
+                "batch_limits": {
+                    "max_operations": batch_size,
+                    "max_encoded_bytes": max(3 * 1024**2,
+                                             (1024 + 64) * batch_size + 4096)},
+            }
+            for repeat in _repeat_range(profile):
+                source = _cell(jobs, profile, "q5", label, owners=1,
+                               backend=distributed_backend(profile),
+                               shape=shape, members=batch_size,
+                               repeat=repeat)
+                _paired(jobs, [source], profile)
+    return jobs
+
+
+def next_q6_jobs(profile):
+    """Q6 Sui replay: concurrent read callers against the serial control.
+
+    A replay cell opens one node database on owner 0, so the owner count only
+    repeats campaign D's flat result; the cells stay at one owner where the
+    parallel read scheduler is exercised. Depth 4 runs the serial and the
+    eight-caller arm under identical conditions, and depth 1 states the eight
+    caller arm alone.
+    """
+    jobs = []
+    for depth, concurrency, owners in profile["q6_cells"]:
+            label = f"replay-k{depth}-c{concurrency}-o{owners}"
+            for repeat in _repeat_range(profile):
+                job = _base(distributed_backend(profile), owners)
+                job["case_kind"] = "mainnet_replay"
+                job["native_wal_geometry"] = "small"
+                job["checkpoint_pipeline_depth"] = depth
+                # `concurrency` is the replay scheduler's read-caller count;
+                # the scheduler alone owns the DAG and the commit caller.
+                job["concurrency"] = concurrency
+                job["caller_dispatch"] = True
+                job["client_shards"] = 1
+                job["measurement_operations"] = 1
+                job["warmup_operations"] = 0
+                job["measurement_seconds"] = 0
+                job["warmup_seconds"] = 0
+                job["repetitions"] = profile["replay_repetitions"]
+                job["minimum_measurement_seconds"] = profile["replay_seconds"]
+                job["fair_replay_cell_seconds"] = profile["replay_cell_seconds"]
+                job["replay_node_db_id"] = 0
+                job["measurement_sizing"] = {"case_deadline_seconds": 600}
+                job["cohort"] = "q6"
+                if job["backend"] in ("tidehunter_nvme_rdma",
+                                      "tidehunter_nvme_tcp"):
+                    job["nvmeof_route"] = "live"
+                    job["nvmeof_target"] = "kernel"
+                job["fair_question"] = "q6"
+                job["fair_label"] = label
+                job["fair_role"] = "source"
+                job["fair_family"] = family_for("q6")
+                selection = cell_selection(profile, "q6", owners,
+                                           distributed_backend(profile))
+                cloned = cloud_campaign._clone_job(
+                    jobs, selection, job, selection,
+                    case_label=f"q6-{label}",
+                    profile=(f"{selection}-q6-{label}-{job['backend']}"
+                             f"-r{repeat}"),
+                    repeat=repeat)
+                _twin(jobs, cloned, profile)
+    return jobs
+
+
+def next_memory_jobs(profile):
+    """The fixed cells under the window's 24 GiB cap: 1-owner reads and put."""
+    jobs = []
+    for value_size in profile["memory_sizes"]:
+        keys = in_memory_keys(profile, value_size)
+        shape = {"keys": keys, "value_size": value_size, "concurrency": 1,
+                 "distribution": "uniform",
+                 "mix": cloud_campaign.mix(read=100)}
+        for repeat in _repeat_range(profile):
+            source = _cell(jobs, profile, "q1",
+                           f"read-uniform-s{value_size}-c1-o1", owners=1,
+                           backend=distributed_backend(profile), shape=shape,
+                           repeat=repeat)
+            _paired(jobs, [source], profile)
+            if value_size in profile["memory_pack_sizes"]:
+                _arm_cell(jobs, source, "q1")
+    if not profile.get("memory_put", True):
+        return jobs
+    keys = in_memory_keys(profile, 8192)
+    shape = {"keys": keys, "value_size": 8192, "concurrency": 1,
+             "distribution": "uniform", "mix": cloud_campaign.mix(put=100),
+             "put_key_policy": "new"}
+    for repeat in _repeat_range(profile):
+        source = _cell(jobs, profile, "q1", "put-new-s8192-c1-o1", owners=1,
+                       backend=distributed_backend(profile), shape=shape,
+                       repeat=repeat)
+        _paired(jobs, [source], profile)
+    return jobs
+
+
+def diag_poll_jobs(profile):
+    """Polling A/B at c1 and c16: read, put and get_many on one owner."""
+    if not profile.get("diag_poll"):
+        return []
+    jobs = []
+    keys = in_memory_keys(profile, 1024)
+    for name in DIAG_POLL_MIXES:
+        mix = NEXT_MIXES[name]
+        for concurrency in DIAG_POLL_CONCURRENCY:
+            label = f"diag-poll-{name}-s1024-c{concurrency}-o1"
+            shape = _scaling_shape(keys, mix, concurrency)
+            shape.update(live_io_queues=4, live_inline_reads=True,
+                         live_poll_queues=0, live_polled_writes=False)
+            control = _cell(jobs, profile, "q1", label, owners=1,
+                            backend=distributed_backend(profile), shape=shape)
+            _paired(jobs, [control], profile)
+            _poll_arm(jobs, control, "q1", queues=DIAG_POLL_QUEUES,
+                      polled_writes=True)
+    return jobs
+
+
+def diag_kernel_jobs(profile):
+    """The NVMe-oF floor and stage-trace cells (KernelPath's schema)."""
+    if not profile.get("kernel_cells"):
+        return []
+    jobs = []
+
+    def add(case_kind, label, **fields):
+        job = _base(distributed_backend(profile), 1)
+        job.update(case_kind=case_kind, transport="rdma", owner_index=0,
+               nvmeof_route="live", nvmeof_target="kernel",
+                   measurement_operations=0, warmup_operations=0,
+                   measurement_seconds=0, warmup_seconds=0,
+                   fair_question="q1", fair_label=label, fair_role="source",
+                   fair_family="mem", cohort="q1", **fields)
+        selection = cell_selection(profile, "q1", 1,
+                                   distributed_backend(profile))
+        return cloud_campaign._clone_job(
+            jobs, selection, job, selection,
+            case_label=f"q1-{label}",
+            profile=f"{selection}-q1-{label}-{job['backend']}-r0", repeat=0)
+
+    for rw in ("read", "write"):
+        for poll in DIAG_FLOOR_POLL:
+            add("nvmeof_floor", f"kernel-floor-{rw}-poll{poll}",
+                io_mode="interrupt" if poll == 0 else "polled",
+                queue_geometry={"io_queues": 4, "queue_size": 128,
+                                "poll_queues": poll},
+                workload={"rw": rw, "bs": 4096, "iodepth": [1, 4, 16],
+                          "numjobs": 1, "direct": True, "runtime_s": 30,
+                          "ramp_s": 5},
+                warm={"namespace_bytes": 67108864}, timeout_s=180)
+    for rw in ("read",):
+        for poll in DIAG_TRACE_POLL:
+            add("nvmeof_stage_trace", f"kernel-trace-{rw}-poll{poll}",
+                roles=["coordinator", "owner"],
+                io_mode="interrupt" if poll == 0 else "polled",
+                queue_geometry={"io_queues": 4, "queue_size": 128,
+                                "poll_queues": poll},
+                workload={"rw": rw, "bs": 4096, "iodepth": 1,
+                          "numjobs": 1, "operations": 20000},
+                trace={"buffer_kb": 16384, "clock": "mono", "window_s": 10,
+                       "events": ["nvme_setup_cmd", "nvme_complete_rq",
+                                  "nvmet_req_init", "nvmet_req_complete"]},
+                timeout_s=300)
+    return jobs
+
+
+DIAG_BUILDERS = (diag_poll_jobs, next_q2_jobs, next_memory_jobs,
+                 next_q6_jobs, next_publication_jobs, diag_kernel_jobs)
+NEXT_BUILDERS = (next_q1_jobs, next_publication_jobs, next_poll_jobs,
+                 next_get_many_poll_jobs, next_q2_jobs, next_q5_jobs,
+                 next_q6_jobs, next_memory_jobs)
+DEFAULT_BUILDERS = (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs,
+                    five_owner_jobs)
+
+
 def matrix(profile_name, *, include_pack=True):
     """The exact cell list of one profile, sources and native twins.
 
@@ -807,12 +1407,22 @@ def matrix(profile_name, *, include_pack=True):
     profile = profile_for(profile_name)
     omitted = set(profile.get("omit_questions", ()))
     jobs = []
-    for builder in (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs,
-                    five_owner_jobs):
+    if profile.get("builder") == "next":
+        builders = NEXT_BUILDERS
+    elif profile.get("builder") == "diag":
+        builders = DIAG_BUILDERS
+    else:
+        builders = DEFAULT_BUILDERS
+    for builder in builders:
         jobs.extend(job for job in builder(profile)
                     if job["fair_question"] not in omitted)
     if not include_pack:
         jobs = [job for job in jobs if job.get("fair_role") != "pack_arm"]
+    if profile.get("builder") in ("next", "diag"):
+        # The window packer fills in order. Longest first keeps the residual
+        # window small, which is the difference between four and five windows
+        # on the same cells. Within a window the emitted order is kept.
+        jobs.sort(key=cell_slot_seconds, reverse=True)
     return jobs
 
 
@@ -841,6 +1451,22 @@ def cell_rows(job):
 
 
 def _validate_cell(profile, job):
+    if job.get("case_kind") in DIAG_KERNEL_CASE_KINDS:
+        if profile["name"] != "diag1":
+            raise ValueError("kernel path cells are admitted only in diag1")
+        if job.get("backend") not in ("tidehunter_nvme_rdma",
+                                      "tidehunter_nvme_tcp"):
+            raise ValueError("kernel path cell must use the distributed backend")
+        if job.get("owner_count") != 1 or job.get("measurement_operations") != 0:
+            raise ValueError("kernel path cell is one bounded one-owner cell")
+        required = ["transport", "owner_index", "io_mode", "queue_geometry",
+                    "workload", "timeout_s"]
+        required += (["roles", "trace"]
+                     if job["case_kind"] == "nvmeof_stage_trace" else ["warm"])
+        missing = [name for name in required if name not in job]
+        if missing:
+            raise ValueError("kernel path cell lacks: " + ", ".join(missing))
+        return
     if job.get("fair_question") not in ("q1", "q2", "q3", "q4", "q5", "q6"):
         raise ValueError("fair cell lacks a plan question")
     if job.get("backend") not in ("tidehunter_nvme_rdma", "tidehunter", "native"):
@@ -855,10 +1481,28 @@ def _validate_cell(profile, job):
     if job.get("frame_packing") is not None:
         if job["frame_packing"] != PACK_ARM or job.get("fair_role") != "pack_arm":
             raise ValueError("frame packing is admitted only on a pack arm")
-        if job.get("fair_question") not in ("q1", "q2") or mix.get("put") != 100:
-            raise ValueError("the pack arm covers single-put Q1 and Q2 cells only")
+        if job.get("fair_question") == "q2" and mix.get("put") != 100:
+            raise ValueError("the Q2 pack arm covers single-put cells only")
+        if (job.get("fair_question") == "q1"
+                and not (mix.get("read") == 100 or mix.get("put") == 100)):
+            raise ValueError("the Q1 pack arm covers pure-read or pure-put cells only")
     if job.get("fair_role") == "pack_arm" and "frame_packing" not in job:
         raise ValueError("a pack arm must state frame_packing")
+    if job.get("fair_role") in ("publication_arm", "poll_arm"):
+        arm = job.get("fair_arm")
+        if arm == PUBLICATION_ARM:
+            if job.get("remote_config_overrides") != PUBLICATION_ARM_OVERRIDES:
+                raise ValueError("publication arm lacks the reviewed P overrides")
+        elif arm == POLL_ARM:
+            if job.get("live_poll_queues") not in (NEXT_POLL_QUEUES,
+                                                   NEXT_GET_MANY_POLL_QUEUES):
+                raise ValueError("poll arm lacks the reviewed queue geometry")
+        else:
+            raise ValueError("engine arm role names no reviewed arm")
+    elif job.get("fair_arm") not in (None, PACK_ARM):
+        raise ValueError("an arm switch is admitted only on its arm role")
+    if job.get("fair_role") == "pack_arm" and job.get("fair_arm") != PACK_ARM:
+        raise ValueError("a pack arm must name the frame-packing switch")
     allowed_owners = set(profile["owners"])
     if job.get("fair_subset"):
         allowed_owners |= set(profile.get("subset_owners", ()))
@@ -883,6 +1527,12 @@ def _validate_cell(profile, job):
         raise ValueError("a warm-up window needs an operation ceiling")
     if rate and seconds and job["measurement_operations"] <= rate * seconds:
         raise ValueError("open-loop ceiling does not cover the window")
+    if rate and profile.get("ladder_client_shards"):
+        if job.get("client_shards") != profile["ladder_client_shards"]:
+            raise ValueError("open-loop cell must use the profile client shard count")
+        capacity = (job.get("execution") or {}).get("queue_capacity")
+        if capacity != profile["ladder_queue_capacity"]:
+            raise ValueError("open-loop cell must use the profile admission bound")
     if rate and warmup_seconds and job["warmup_operations"] <= rate * warmup_seconds:
         raise ValueError("open-loop warm-up ceiling does not cover the window")
     if job["measurement_operations"] <= 0:
@@ -925,7 +1575,9 @@ def _validate_twins(jobs):
         raise ValueError("duplicate native twin")
     # A distributed cell has exactly one native twin; a native cell is itself
     # the single-host comparison and needs none.
-    expected = {job["case_id"] for job in sources if job["backend"] != "native"}
+    expected = {job["case_id"] for job in sources
+                if job["backend"] != "native"
+                and job.get("case_kind") not in DIAG_KERNEL_CASE_KINDS}
     if twin_sources != expected:
         raise ValueError("every distributed fair cell needs exactly one native twin")
     for twin in twins:
@@ -934,8 +1586,10 @@ def _validate_twins(jobs):
             raise ValueError("native twin names an unknown source cell")
         _admit_twin_equality(source, twin)
     packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
-    if twin_sources & {job["case_id"] for job in packs}:
-        raise ValueError("a frame-packing arm must not carry a native twin")
+    arms = [job for job in jobs
+            if job.get("fair_role") in ("publication_arm", "poll_arm")]
+    if twin_sources & {job["case_id"] for job in packs + arms}:
+        raise ValueError("an engine arm must not carry a native twin")
     for pack in packs:
         control = by_id.get(pack.get("fair_control_case"))
         if control is None or control.get("fair_role") != "source":
@@ -943,6 +1597,25 @@ def _validate_twins(jobs):
         if control["case_id"] not in twin_sources:
             raise ValueError("frame-packing control lacks its native twin")
         _admit_pack_equality(control, pack)
+    for arm in arms:
+        control = by_id.get(arm.get("fair_control_case"))
+        if control is None or control.get("fair_role") != "source":
+            raise ValueError("engine arm names an unknown control")
+        if control["case_id"] not in twin_sources:
+            raise ValueError("engine arm control lacks its native twin")
+        _admit_arm_equality(control, arm)
+
+
+def _admit_arm_equality(control, arm):
+    """Only the arm switch and the identity may differ from the control."""
+    for field, value in control.items():
+        if field in ARM_IDENTITY:
+            continue
+        if arm.get(field) != value:
+            raise ValueError(f"engine arm differs in a matched field: {field}")
+    extra = set(arm) - set(control) - ARM_IDENTITY
+    if extra:
+        raise ValueError("engine arm added fields: " + ", ".join(sorted(extra)))
 
 
 def _admit_pack_equality(control, pack):
@@ -1245,7 +1918,7 @@ C1_BATCH = {("native", 32): 8_000, ("native", 256): 2_000,
 
 
 RELOCATION = cloud_campaign.RELOCATION_EVIDENCE
-FAMILY_ORDER = {"mem": 0, "q4": 1, "q3": 2}
+FAMILY_ORDER = {"mem": 0, "mem24": 1, "q4": 2, "q3": 3}
 
 
 def is_fair_selection(selection):
@@ -1295,8 +1968,7 @@ def admit_reviewed_case(job):
 
 def fleet_role(job):
     """(family, owner count) of a cell; the native twin has no owner count."""
-    family = ("q4" if job["fair_question"] == "q4"
-              else "q3" if job["fair_question"] == "q3" else "mem")
+    family = job.get("fair_family") or family_for(job["fair_question"])
     if job["backend"] == "native":
         return family, 0
     return family, job["owner_count"]
@@ -1312,8 +1984,19 @@ def ordered_fleets(profile_name, *, include_pack=True):
     groups = {}
     for job in matrix(profile_name, include_pack=include_pack):
         groups.setdefault(fleet_role(job), []).append(job)
-    order = sorted(groups, key=lambda key: (0 if key[1] else 1,
-                                           FAMILY_ORDER[key[0]], key[1]))
+    stated = profile_for(profile_name).get("fleet_order")
+    if stated:
+        rank = {key: index for index, key in enumerate(stated)}
+        order = sorted(groups, key=lambda key: rank.get(key, len(rank)))
+        # The first distributed window mints the focused image receipt that the
+        # one-host native windows pin, so no native fleet may precede one.
+        first_native = next((index for index, key in enumerate(order)
+                             if key[1] == 0), len(order))
+        if any(key[1] != 0 for key in order[first_native:]):
+            raise ValueError("a native fleet must follow every distributed fleet")
+    else:
+        order = sorted(groups, key=lambda key: (0 if key[1] else 1,
+                                               FAMILY_ORDER[key[0]], key[1]))
     return [{"family": key[0], "owners": key[1],
              "selection": cells[0]["selection"],
              "native": cells[0]["backend"] == "native",
@@ -1361,6 +2044,8 @@ def cloud_spec(selection):
         "selection": selection,
         "matrix_sha256": _canonical(cells),
         "job_count": len(cells), "max_cases": len(cells),
+        # The matrix carries repetitions as distinct case identities; the
+        # controller runs each case once.
         "seed": 1775, "repeats": 1,
         "backends": ["native"] if fleet["native"] else ["tidehunter_nvme_rdma"],
         "keys": 4096, "direct_control_arm": True,
@@ -1374,6 +2059,11 @@ def cloud_spec(selection):
         "case_telemetry": True,
         "host_setup": host_setup(fleet["family"]),
     }
+    memory = PROFILES[selection_profile(selection)].get("memory_mib")
+    if memory is not None:
+        # Every process of this window takes the same cap; the runtime applies
+        # it as server and client MemoryMax in MiB.
+        spec["fleet_memory_mib"] = int(memory)
     if fleet["native"]:
         spec["native_twin"] = {"native_wal_geometry": "native_default"}
     return spec
@@ -1436,8 +2126,10 @@ def cell_slot_seconds(job):
 
 def cell_seconds(job):
     """Planning bound of one cell's case wall-clock time on its fleet."""
+    if job.get("case_kind") in DIAG_KERNEL_CASE_KINDS:
+        return job["timeout_s"] + IN_MEMORY_CELL_OVERHEAD_SECONDS
     if job.get("case_kind") == "mainnet_replay":
-        return REPLAY_CELL_SECONDS
+        return job.get("fair_replay_cell_seconds", REPLAY_CELL_SECONDS)
     kind = "native" if job["backend"] == "native" else "distributed"
     preload = 0
     if job.get("dataset_kind") != "sealed":
