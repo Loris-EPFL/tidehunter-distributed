@@ -949,6 +949,44 @@ class FairMatrix(unittest.TestCase):
                     self.assertEqual(row["replay_minimum_seconds"], 15)
                     self.assertIn("15", row["replay_gate_deviation"])
 
+    def test_the_reduced_next_window_prices_to_the_approved_set(self):
+        document = fair_campaign.plan("next-reduced", spent_cents=16297)
+        self.assertEqual(document["cells"], 108)
+        self.assertEqual(len(document["windows"]), 4)
+        self.assertTrue(document["budget"]["fits"])
+        self.assertEqual(round(document["estimated_usd"], 2), 117.61)
+        self.assertEqual(round(document["total_ceiling_usd"], 2), 145.03)
+        counts = [window["case_count"] for window in document["windows"]]
+        self.assertEqual(counts, [18, 36, 12, 42])
+        kernel = document["windows"][2]
+        self.assertEqual(kernel["fleet"], "fair_nextreduced_kernel")
+        self.assertEqual(kernel["skip_case_ids"], [])
+        self.assertEqual(kernel["spec"]["job_count"], 12)
+
+    def test_the_reduced_window_keeps_the_fix_groups(self):
+        labels = {job.get("fair_label") for job in fair_campaign.matrix("next-reduced")}
+        self.assertIn("poll-read-uniform-s1024-c1-o1", labels)
+        self.assertIn("poll-read-uniform-s1024-c1-o1-poll2", labels)
+        self.assertIn("pub-put-new-s1024-c36-o5", labels)
+        self.assertIn("pub-put-new-s1024-c36-o5-par", labels)
+        self.assertIn("spin-put-new-s1024-c16-o1", labels)
+        self.assertIn("spin-put-new-s1024-c16-o1-inbox20", labels)
+        self.assertIn("put-batch32-c1-o1", labels)
+        self.assertIn("put-batch32-c16-o1", labels)
+        self.assertNotIn("put-batch256-c16-o1", labels)
+        self.assertFalse(any((job.get("fair_label") or "").endswith("-pack")
+                             for job in fair_campaign.matrix("next-reduced")))
+        self.assertFalse(any(job.get("fair_question") == "q5"
+                             and "256" in job["case_id"]
+                             for job in fair_campaign.matrix("next-reduced")))
+        kernel = [job for job in fair_campaign.matrix("next-reduced")
+                  if job.get("case_kind") in ("nvmeof_floor",
+                                              "nvmeof_stage_trace")]
+        self.assertEqual(len(kernel), 12)
+        self.assertTrue(all(job["case_id"].startswith("fair_nextreduced_kernel-")
+                            for job in kernel))
+        self.assertEqual({job["repeat"] for job in kernel}, {1, 2})
+
     def test_a_plan_starting_at_the_stop_admits_no_window(self):
         stop = fair_campaign.fair_budget_document()["campaign"]["watch_stop_usd"]
         document = fair_campaign.plan("next", spent_cents=int(stop * 100))
