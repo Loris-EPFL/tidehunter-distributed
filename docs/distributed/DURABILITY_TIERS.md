@@ -69,8 +69,9 @@ durable root and stops at the first shape-invalid or CRC-invalid frame; zero
 bytes are not a frame, so the unwritten tail of the last page terminates the
 scan. The `committed_witness` recovery contract bounds that scan at an exact
 frame end, not at a block boundary. Counters `leased_page_bytes` and
-`leased_pages` report device bytes and page writes next to `leased_bytes`
-(exact file bytes).
+`leased_pages` report bytes submitted in page writes (not the owner
+block-device delta) and the page-write count next to `leased_bytes` (exact
+file bytes).
 
 ## Frontiers
 

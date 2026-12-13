@@ -3968,8 +3968,9 @@ impl super::Client {
             if slot.frame_len != 0 {
                 if let Some(counters) = &self.live_counters {
                     counters.record_leased_frame(slot.frame_len as u64, slot.receipts.len() as u64);
-                    // Packed frames carry no block-rounded tail, so their page
-                    // fill is the device-side `leased_page_bytes`.
+                    // Packed frames carry no block-rounded tail, so they record
+                    // no last-block fill; their whole-page writes are counted
+                    // in the submitted `leased_page_bytes`.
                     let last_block_fill = if self.frame_packing.is_pack() {
                         None
                     } else {
@@ -5238,10 +5239,6 @@ impl super::Client {
             })?;
             if let Some(counters) = &self.live_counters {
                 counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
-                counters.record_leased_frame_shape(
-                    group.batches().len() as u64,
-                    self.live_leased.slots.len() as u64,
-                );
             }
             // The trigger counts the bytes no submission covers yet: bytes
             // below an in-flight write's fill point wait for its completion,
@@ -5254,6 +5251,16 @@ impl super::Client {
                     .can_flush(self.packed_page_inflight)
             {
                 self.flush_packed_page()?;
+            }
+            if let Some(counters) = &self.live_counters {
+                // The one seal-shape sample of this frame, after the page write
+                // this submission may have started: the flights count includes
+                // it, as the worker's post-return sample did. The members are
+                // the mutation values the frame sealed, not its batch count.
+                counters.record_leased_frame_shape(
+                    frame_members,
+                    self.leased_flights_in_flight() as u64,
+                );
             }
             let _ = (build_ns, build_completed, frame_selected, submit_started);
             return Ok(LeasedSubmit::Submitted(id));
@@ -5356,6 +5363,10 @@ impl super::Client {
         })?;
         if let Some(counters) = &self.live_counters {
             counters.record_max_leased_in_flight(self.live_leased.slots.len() as u64);
+            // The one seal-shape sample of this frame, for the block layout as
+            // well: `leased_seal_samples` counts sealed frames.
+            counters
+                .record_leased_frame_shape(frame_members, self.leased_flights_in_flight() as u64);
         }
         // Retain the group, not a copy of its bytes: `encode_into` is
         // deterministic, so a resume regenerates the identical frame, and the
