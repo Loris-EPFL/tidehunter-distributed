@@ -94,32 +94,40 @@ def configfs_inventory():
     }
 
 
-def force_configfs_cleanup(port_id, before):
-    """Remove only this run's target port and the subsystems it linked.
+def force_configfs_cleanup(port_id, before, database_ids=()):
+    """Remove only this run's target port and the subsystems it created.
 
     Another owner process on the desktop can create objects after our
     inventory.  The service pair is claimed for this cell, so a port with this
-    id and the subsystems linked to it can only be ours.
+    id and the subsystems linked to it can only be ours.  A subsystem can
+    outlive its port when the owner exits abnormally; remove a new subsystem
+    whose NQN carries this cell's database id even when the port is already
+    gone.  Never touch a subsystem present in the pre-owner inventory.
     """
     name = str(port_id)
     port = NVMET / "ports" / name
-    if not port.is_dir():
-        return
     created = []
-    if (port / "subsystems").is_dir():
-        created = [link.name for link in (port / "subsystems").iterdir()]
-        for link in (port / "subsystems").iterdir():
-            try:
-                link.unlink()
-            except OSError as error:
-                if error.errno not in (errno.ENOENT,):
-                    raise
-    try:
-        port.rmdir()
-    except OSError as error:
-        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY):
-            raise
-    for subsystem_name in created:
+    if port.is_dir():
+        if (port / "subsystems").is_dir():
+            created = [link.name for link in (port / "subsystems").iterdir()]
+            for link in (port / "subsystems").iterdir():
+                try:
+                    link.unlink()
+                except OSError as error:
+                    if error.errno not in (errno.ENOENT,):
+                        raise
+        try:
+            port.rmdir()
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                raise
+    extra = []
+    if database_ids and (NVMET / "subsystems").is_dir():
+        extra = [path.name for path in (NVMET / "subsystems").iterdir()
+                 if path.name not in before["subsystems"]
+                 and any("db-" + database_id + "-" in path.name
+                         for database_id in database_ids)]
+    for subsystem_name in dict.fromkeys(created + extra):
         if subsystem_name in before["subsystems"]:
             continue
         subsystem = NVMET / "subsystems" / subsystem_name
@@ -130,6 +138,14 @@ def force_configfs_cleanup(port_id, before):
                     entry.rmdir()
                 except OSError as error:
                     if error.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                        raise
+        allowed = subsystem / "allowed_hosts"
+        if allowed.is_dir():
+            for link in allowed.iterdir():
+                try:
+                    link.unlink()
+                except OSError as error:
+                    if error.errno not in (errno.ENOENT,):
                         raise
         try:
             subsystem.rmdir()
@@ -432,9 +448,13 @@ def run_tier(binary, args, prepared):
                 services, time.monotonic() + 30)
         except BaseException as error:
             record["errors"].append("controller cleanup: " + repr(error))
+        storage = prepared["guest"] / "node-0" / "storage"
+        database_ids = [path.name[3:] for path in storage.iterdir()
+                        if path.is_dir() and path.name.startswith("db-")
+                        and len(path.name) == 35] if storage.is_dir() else []
         for port in (prepared["service"], prepared["commissioning"]):
             try:
-                force_configfs_cleanup(port, prepared["configfs_before"])
+                force_configfs_cleanup(port, prepared["configfs_before"], database_ids)
             except BaseException as error:
                 record["errors"].append("configfs cleanup: " + repr(error))
         record["configfs_restored"] = not any(
