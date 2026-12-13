@@ -358,6 +358,30 @@ class KernelLogTests(unittest.TestCase):
             self.assertTrue(all(case == "CASE-1" for _, _, case, _ in calls))
 
 
+class PathProbeDispatchTests(unittest.TestCase):
+    def test_probe_kinds_reach_their_routes(self):
+        runtime = object.__new__(controller.Controller)
+        runtime.config = config_fixture()
+        runtime.run_nvmeof_floor = Mock(return_value="floor")
+        runtime.run_stage_trace = Mock(return_value="trace")
+        runtime.run_floor_case = Mock(return_value="other")
+        with patch.object(controller, "admit_case_setup"), \
+                patch.object(controller, "admit_case_fleet"), \
+                patch.object(controller, "native_twin_fleet", return_value=False), \
+                patch.object(controller.cloud_campaign, "FLOOR_CASE_KINDS",
+                             ("net_floor", "ssd_floor", "fio_floor", "ssd_write_floor",
+                              "nvmeof_floor", "nvmeof_stage_trace")):
+            self.assertEqual(runtime.run_case({"case_kind": "nvmeof_stage_trace",
+                                               "case_id": "trace-1"}), "trace")
+            # The floor kind enters the reviewed floor wrapper, which then
+            # selects the path sweep from the case kind.
+            self.assertEqual(runtime.run_case({"case_kind": "nvmeof_floor",
+                                               "case_id": "floor-1"}), "other")
+        runtime.run_stage_trace.assert_called_once()
+        runtime.run_nvmeof_floor.assert_not_called()
+        runtime.run_floor_case.assert_called_once()
+
+
 class F7PackageTests(unittest.TestCase):
     def test_focused_package_profile_is_selection_specific(self):
         for selection, expected, rejected in (

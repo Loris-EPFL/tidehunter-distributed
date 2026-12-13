@@ -2086,6 +2086,15 @@ def live_data_address_field(config, *, transport, live=True):
     return "address"
 
 
+def nvmeof_probe(config):
+    """Load the packaged path-probe module from the admitted source tree."""
+    root = str(Path(config["repository_root"]) / "experiments/gcp-rdma")
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    import nvmeof_path_probe
+    return nvmeof_path_probe
+
+
 def nic_counter_snapshot(index, config, job=None):
     """netdev byte and packet counters of the interfaces that carry the data plane.
 
@@ -3616,15 +3625,17 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 except Exception as exc:
                     raise InfrastructureError("fio scratch cleanup unconfirmed: " + repr(exc)) from exc
     if action == "nvmeof_floor_export":
-        # E2a: the fio floor live NVMe-oF export. Owner 0 provisions one
-        # bounded scratch image per controller and publishes a kernel nvmet
-        # target with buffered IO, so the coordinator's fio reads land in the
-        # owner page cache. This route has no KV dataset.
+        # The live NVMe-oF floor export. One owner provisions a bounded scratch
+        # image per controller and publishes a kernel nvmet target with
+        # buffered IO, so the coordinator's fio reads land in the owner page
+        # cache. This route has no KV dataset.
         job = request.get("job")
-        if (local_mode is not None or index != 0
+        kind = job.get("case_kind") if isinstance(job, dict) else None
+        owner = job.get("owner_index", 0) if kind == "nvmeof_floor" else 0
+        if (local_mode is not None or index != owner
                 or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
-                or not isinstance(job, dict) or job.get("case_kind") != "fio_floor"
-                or job.get("fio", {}).get("location") != "nvmeof_namespace"
+                or kind not in ("fio_floor", "nvmeof_floor")
+                or (kind == "fio_floor" and job.get("fio", {}).get("location") != "nvmeof_namespace")
                 or "sealed_dataset" in job
                 or request.get("quiescent") is not True):
             raise SafetyError("fio floor export requires an owned quiescent owner")
@@ -3643,8 +3654,10 @@ def guest_operation(config, request, clients, *, local_mode=None):
         exports, manifests = [], []
         try:
             base.mkdir(mode=0o700, parents=True, exist_ok=True)
-            controllers = job["fio"].get("controllers", 1)
+            controllers = job["fio"].get("controllers", 1) if kind == "fio_floor" else 1
             image_bytes = floor_image_bytes(root, controllers)
+            if kind == "nvmeof_floor":
+                image_bytes = max(image_bytes, job["warm"]["namespace_bytes"])
             for slot in range(controllers):
                 export = base / f"export-{slot}"
                 export.mkdir(mode=0o700)
@@ -3688,11 +3701,14 @@ def guest_operation(config, request, clients, *, local_mode=None):
         # disconnect receipt; its absence means the coordinator never
         # connected, so no controller can exist.
         case = request.get("case_id")
-        if (local_mode is not None or index != 0
+        owner = request.get("owner_index")
+        if (local_mode is not None or type(owner) is not int or not 0 <= owner <= 4
+                or index != owner
                 or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
                 or not isinstance(case, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case)
                 or request.get("quiescent") is not True
-                or set(request) != {"index", "action", "case_id", "proof", "quiescent", "timeout"}):
+                or set(request) != {"index", "action", "case_id", "owner_index", "proof",
+                                    "quiescent", "timeout"}):
             raise SafetyError("fio floor cleanup requires an owned quiescent owner")
         duration = request.get("timeout")
         if type(duration) is not int or not 15 <= duration <= 600:
@@ -3720,6 +3736,29 @@ def guest_operation(config, request, clients, *, local_mode=None):
             return {"cleaned": True, "case_id": case}
         except Exception as exc:
             raise InfrastructureError("fio floor cleanup unconfirmed: " + repr(exc)) from exc
+    if action == "trace_shell":
+        # The probe owns both shell snippets; the guest rebuilds the exact
+        # reviewed snippet from the request and never accepts arbitrary shell.
+        if (local_mode is not None
+                or not isinstance(request.get("case_id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", request["case_id"])
+                or request.get("kind") not in ("arm", "collect")
+                or type(request.get("timeout")) is not int
+                or not 1 <= request["timeout"] <= 120):
+            raise SafetyError("trace shell request differs from admission")
+        expected = ({"index", "action", "case_id", "kind", "timeout"}
+                    if request["kind"] == "collect"
+                    else {"index", "action", "case_id", "kind", "timeout",
+                          "buffer_kb", "filters"})
+        if set(request) != expected:
+            raise SafetyError("trace shell request keys differ")
+        probe = nvmeof_probe(config)
+        if request["kind"] == "arm":
+            shell = probe.trace_arm_shell(request["buffer_kb"], request["filters"])
+        else:
+            shell = probe.trace_collect_shell()
+        return bounded_capture(["sh", "-c", shell], max_bytes=16 * 1024 * 1024,
+                               timeout=request["timeout"])
     if action == "snapshot":
         observed = snapshot(config, request.get("unit"), drop=request.get("drop", False))
         resource_job = request.get("resource_job")
@@ -6065,15 +6104,258 @@ class Controller:
         timeout = min(600, int(self.remaining()))
         if timeout < 15:
             raise DeadlineError("insufficient time for fio floor cleanup")
+        owner = job["owner_index"] if job.get("case_kind") == "nvmeof_floor" else 0
         try:
-            cleaned = self.request(0, {"action": "nvmeof_floor_cleanup", "case_id": job["case_id"],
-                                       "proof": proof, "quiescent": True, "timeout": timeout},
+            cleaned = self.request(owner, {"action": "nvmeof_floor_cleanup", "case_id": job["case_id"],
+                                           "owner_index": owner, "proof": proof, "quiescent": True,
+                                           "timeout": timeout},
                                    case=job["case_id"], timeout=timeout)
         except Exception as exc:
             raise InfrastructureError("fio floor owner cleanup unconfirmed: " + repr(exc)) from exc
         if cleaned.get("cleaned") is not True:
             raise SafetyError("invalid fio floor cleanup receipt")
 
+
+    def _open_nvmeof_namespace(self, job, directory, spans):
+        """Export one owner namespace and connect it at the job's geometry."""
+        timeout = min(600, int(self.remaining()))
+        if timeout < 15:
+            raise DeadlineError("insufficient time for the NVMe-oF path case")
+        self.stop_tide()
+        self.shared_tide = None
+        if self.active_tide is not None or self.active_backend is not None:
+            raise SafetyError("path probe requires a quiescent owner")
+        owner = job["owner_index"]
+        geometry = job["queue_geometry"]
+        host = self.config["fleet"]["nodes"][owner]
+        field = live_data_address_field(self.config, transport="rdma")
+        script = Path(self.config["repository_root"]) / "experiments/nvmeof/campaign_targets.py"
+        host_state = directory / "nvme-path-host"
+        exported = None
+
+        def close():
+            self.teardown_fio_floor(job, exported, script, host_state, directory)
+
+        try:
+            exported = self.request(owner, {"action": "nvmeof_floor_export",
+                                            "case_id": job["case_id"], "job": job,
+                                            "quiescent": True, "timeout": timeout,
+                                            "address": host[field]},
+                                    case=job["case_id"], timeout=timeout)
+            if "fio_failed" in exported:
+                message = exported["fio_failed"]
+                if not isinstance(message, str) or len(message) > 4096:
+                    raise SafetyError("invalid path floor export receipt")
+                raise FioFailure(message)
+            for entry in exported.get("targets", {}).get("exports", []):
+                policy = entry.get("target_receipt", {})
+                if (policy.get("target_cache_verified") is not True
+                        or policy.get("target_cache") != "buffered_file_page_cache"
+                        or policy.get("buffered_io") != 1):
+                    raise SafetyError("kernel target buffered_io readback is unavailable")
+            ready_path = directory / "nvme-path-ready.json"
+            dump(ready_path, {"exports": exported["exports"]})
+            targets_path = directory / "nvme-path-targets.json"
+            dump(targets_path, exported["targets"])
+            mirror = directory / "nvme-path-mirrors"
+            mirror.mkdir(mode=0o700)
+            for entry in exported["manifests"]:
+                name = entry["name"]
+                if not re.fullmatch(r"export-[0-9]+", name):
+                    raise SafetyError("invalid path floor manifest name")
+                raw = base64.b64decode(entry["base64"], validate=True)
+                if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                    raise SafetyError("path floor manifest differs from owner bytes")
+                destination = mirror / name / "manifest.json"
+                destination.parent.mkdir(mode=0o700)
+                destination.write_bytes(raw)
+
+            def run_connect():
+                return json.loads(command([sys.executable, "-B", str(script), "host-connect",
+                                           "--ready", str(ready_path),
+                                           "--export-root", str(mirror),
+                                           "--state", str(host_state),
+                                           "--targets", str(targets_path),
+                                           "--nr-io-queues", str(geometry["io_queues"]),
+                                           "--queue-size", str(geometry["queue_size"]),
+                                           "--nr-poll-queues", str(geometry["poll_queues"])],
+                                          timeout=min(180, max(1, self.remaining()))))
+
+            connect = record_phase_span(spans, "target_setup", run_connect)
+            requested = connect.get("queue_geometry_requested")
+            if (connect.get("phase") != "connected" or connect.get("transport") != "rdma"
+                    or not isinstance(requested, dict)
+                    or requested.get("nr_io_queues") != geometry["io_queues"]
+                    or requested.get("queue_size") != geometry["queue_size"]
+                    or requested.get("nr_poll_queues", geometry["poll_queues"])
+                        != geometry["poll_queues"]):
+                raise InfrastructureError("path floor namespace connection incomplete")
+            bindings = connect.get("bindings")
+            if not isinstance(bindings, list) or len(bindings) != 1:
+                raise SafetyError("path floor controller count differs from the job")
+            binding = bindings[0]
+            target = binding.get("namespace_path")
+            if (binding.get("transport") != "rdma" or binding.get("target", "kernel") != "kernel"
+                    or not isinstance(target, str) or not target.startswith("/dev/")):
+                raise SafetyError("path floor namespace binding differs from admission")
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                identity = os.fstat(fd)
+            finally:
+                os.close(fd)
+            return exported, target, identity, host_state, script, owner, close
+        except BaseException:
+            if exported is not None:
+                try:
+                    close()
+                except BaseException:
+                    pass
+            raise
+
+    def run_nvmeof_floor(self, job, directory, spans):
+        """Sweep reviewed fio points over one live NVMe-oF namespace."""
+        probe = nvmeof_probe(self.config)
+        probe.validate_floor_job(job)
+        if job["workload"]["rw"] != "read":
+            raise SafetyError("write floor needs the separately reviewed writable arm")
+        exported, target, identity, host_state, _script, owner, close = \
+            self._open_nvmeof_namespace(job, directory, spans)
+        try:
+            def run(role, argv, timeout):
+                if role != "coordinator" or "--readonly" not in argv:
+                    raise SafetyError("path floor point is not a coordinator read")
+                raw, flags = run_readonly_fio(argv, identity.st_dev, identity.st_ino,
+                                              min(60, max(1, int(timeout))))
+                return subprocess.CompletedProcess(argv, 0, raw, "")
+
+            class Context:
+                def fio_binary(self):
+                    binary = shutil.which("fio")
+                    if binary is None:
+                        raise RuntimeError("fio binary unavailable")
+                    return binary
+
+                def namespace_path(self, index):
+                    if index != owner:
+                        raise SafetyError("path floor owner index differs")
+                    return target
+
+            Context.run = staticmethod(run)
+            return probe.run_floor_case(job, Context())
+        finally:
+            close()
+
+    def run_stage_trace(self, job):
+        """Capture one reviewed NVMe-oF workload with per-host tracepoints."""
+        probe = nvmeof_probe(self.config)
+        probe.validate_trace_job(job)
+        if job["workload"]["rw"] != "read":
+            raise SafetyError("trace cell needs the separately reviewed writable arm")
+        directory = guarded(self.root / "cases" / job["case_id"], self.root)
+        directory.mkdir(parents=True, exist_ok=False)
+        receipt = {"job": job, "status": "failed",
+                   "binary_blake2b512": self.config["binary_blake2b512"],
+                   "artifacts_sha256": {}, "measurement_evidence": {}, "counter_evidence": {},
+                   "raw_artifacts_validated": False}
+        spans, failure = [], None
+        self.select_monitoring(job, directory)
+        try:
+            self.guard()
+            exported, target, identity, host_state, _script, owner, close = \
+                self._open_nvmeof_namespace(job, directory, spans)
+            try:
+                state = json.loads((host_state / "export-000" / "state.json").read_text())
+                controller_name = state.get("controller")
+                if not isinstance(controller_name, str) or not re.fullmatch(r"nvme[0-9]+", controller_name):
+                    raise SafetyError("connected controller identity missing")
+                host_ctrl = int(controller_name.removeprefix("nvme"))
+                cntlid_path = Path("/sys/class/nvme") / controller_name / "cntlid"
+                target_ctrl = int(cntlid_path.read_text().strip())
+                filters = {
+                    "coordinator": {"nvme/nvme_setup_cmd": "ctrl_id == " + str(host_ctrl),
+                                    "nvme/nvme_complete_rq": "ctrl_id == " + str(host_ctrl)},
+                    "owner": {"nvmet/nvmet_req_init": "ctrl_id == " + str(target_ctrl),
+                              "nvmet/nvmet_req_complete": "ctrl_id == " + str(target_ctrl)},
+                }
+                arm = {role: probe.trace_arm_shell(job["trace"]["buffer_kb"], filters[role])
+                       for role in ("coordinator", "owner")}
+                collect = probe.trace_collect_shell()
+
+                def run(role, argv, timeout):
+                    if role not in ("coordinator", "owner") or len(argv) != 3 or argv[:2] != ["sh", "-c"]:
+                        raise SafetyError("trace shell role or argv differs")
+                    if argv[2] == collect:
+                        request = {"action": "trace_shell", "case_id": job["case_id"],
+                                   "kind": "collect"}
+                    elif argv[2] == arm[role]:
+                        request = {"action": "trace_shell", "case_id": job["case_id"],
+                                   "kind": "arm", "buffer_kb": job["trace"]["buffer_kb"],
+                                   "filters": filters[role]}
+                    else:
+                        raise SafetyError("trace shell differs from the reviewed snippet")
+                    request["timeout"] = max(1, min(120, int(timeout)))
+                    index = -1 if role == "coordinator" else owner
+                    result = self.request(index, request, case=job["case_id"],
+                                          timeout=min(150, max(15, self.remaining())))
+                    if result.get("truncated") is True:
+                        raise SafetyError("trace buffer exceeds the receipt bound")
+                    return subprocess.CompletedProcess(
+                        argv, int(result.get("returncode", 1)), result.get("text", ""), "")
+
+                def workload(role, job):
+                    if role != "coordinator":
+                        raise SafetyError("trace workload role differs")
+                    binary = shutil.which("fio")
+                    if binary is None:
+                        raise RuntimeError("fio binary unavailable")
+                    spec = job["workload"]
+                    argv = [binary, "--name=trace-" + job["case_id"], "--numjobs=1",
+                            "--output-format=json", "--direct=1", "--rw=rand" + spec["rw"],
+                            "--ioengine=io_uring", "--filename=" + target,
+                            "--bs=" + str(spec["bs"]),
+                            "--iodepth=" + str(spec["iodepth"]),
+                            "--size=" + str(exported["image_bytes"]),
+                            "--number_ios=" + str(spec["operations"]), "--thread=1"]
+                    if job["io_mode"] == "polled":
+                        argv.append("--hipri=1")
+                    argv.append("--readonly")
+                    run_readonly_fio(argv, identity.st_dev, identity.st_ino,
+                                     min(60, max(1, int(self.remaining()))))
+
+                class Context:
+                    pass
+
+                Context.run = staticmethod(run)
+                Context.workload = staticmethod(workload)
+                result = probe.run_trace_case(job, Context())
+                parsed = result.get("parsed", {})
+                if (parsed.get("coordinator", {}).get("host", {}).get("count", 0) == 0
+                        or parsed.get("owner", {}).get("target", {}).get("count", 0) == 0):
+                    raise RuntimeError("trace captured no host or target intervals")
+                path = directory / "trace_result.json"
+                dump(path, result)
+                receipt["trace_result"] = {"path": path.name, "sha256": digest(path)}
+                receipt["status"] = "completed"
+            finally:
+                close()
+        except Exception as exc:
+            failure = exc
+            receipt["error"] = (type(exc).__name__ + ": " + str(exc))[:4096]
+        finally:
+            phase = directory / "phase_timing.json"
+            dump(phase, {"schema_version": 1, "case_id": job["case_id"], "spans": spans})
+            receipt["phase_timing"] = {"path": phase.name, "sha256": digest(phase)}
+            dump(directory / "receipt.json", receipt)
+            self.finish_monitoring(job, directory, receipt)
+            receipt["monitoring"] = {"attempted": self.monitoring_attempted,
+                "events": [event for event in self.monitoring_events
+                           if event["operation"].endswith(":" + job["case_id"])]}
+            dump(directory / "receipt.json", receipt)
+        if isinstance(failure, (SafetyError, InfrastructureError, OSError, subprocess.TimeoutExpired)):
+            raise failure
+        if failure is not None and not isinstance(failure, (RuntimeError, ValueError)):
+            raise InfrastructureError("unexpected infrastructure/API failure: " + repr(failure)) from failure
+        return receipt
 
     def run_floor_case(self, job):
         """Run a network or SSD floor without starting a KV workload."""
@@ -6098,7 +6380,12 @@ class Controller:
             if timeout < 15:
                 raise DeadlineError("insufficient time for floor case")
             request = {"case_id": job["case_id"], "job": job, "quiescent": True, "timeout": timeout}
-            if job["case_kind"] == "ssd_write_floor":
+            if job["case_kind"] == "nvmeof_floor":
+                result = self.run_nvmeof_floor(job, directory, spans)
+                path = directory / "nvmeof_floor_result.json"
+                dump(path, result)
+                receipt["nvmeof_floor_result"] = {"path": path.name, "sha256": digest(path)}
+            elif job["case_kind"] == "ssd_write_floor":
                 spec = job["ssd_write"]
                 host_index = {"client": -1, "owner0": 0}[spec.get("host", "owner0")]
                 try:
@@ -6270,6 +6557,8 @@ class Controller:
             admit_case_fleet(self.config, job)
         if job.get("case_kind") == "fio_floor":
             return self.run_fio_case(job)
+        if job.get("case_kind") == "nvmeof_stage_trace":
+            return self.run_stage_trace(job)
         if job.get("case_kind") in cloud_campaign.FLOOR_CASE_KINDS:
             return self.run_floor_case(job)
         directory = guarded(self.root / "cases" / job["case_id"], self.root)

@@ -36,6 +36,7 @@ FOCUSED_SOURCE_CLOSURE = frozenset({
     "experiments/gcp-rdma/gcp_image_receipt.py", "experiments/gcp-rdma/gcp_qualify_bootstrap.py",
     "experiments/gcp-rdma/gcp_runtime.py", "experiments/gcp-rdma/gcp_bootstrap.py",
     "experiments/gcp-rdma/manual_campaign.py", "experiments/gcp-rdma/workflow_input.py",
+    "experiments/gcp-rdma/nvmeof_path_probe.py",
     "experiments/gcp-rdma/prepare.py", "experiments/gcp-rdma/build-container.sh",
     "experiments/kv-comparison/cloud_package.py", "experiments/kv-comparison/ci_prepare.py",
     "experiments/kv-comparison/cloud_controller.py",
