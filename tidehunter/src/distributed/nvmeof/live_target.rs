@@ -126,6 +126,14 @@ impl CommissioningController {
         }
     }
 
+    fn settle_namespace(&mut self, deadline: Instant) -> io::Result<()> {
+        match self {
+            Self::Live(controller) => controller.settle_namespace(deadline),
+            #[cfg(test)]
+            Self::Double(_) => Ok(()),
+        }
+    }
+
     fn disconnect(&mut self, deadline: Instant) -> io::Result<()> {
         match self {
             Self::Live(controller) => controller.disconnect(deadline),
@@ -935,6 +943,10 @@ impl LiveTargetManager {
         let checked = bindings.iter().try_for_each(|binding| {
             controller.set_read_only_member(binding.nsid, binding.uuid, deadline)
         });
+        // The kernel exposes the namespace disk from its own scan workqueue,
+        // which can run after the admin commands return. Settle it before the
+        // single disconnect, whose locks and in-flight drain cover the scan.
+        let settled = controller.settle_namespace(deadline);
         let disconnect = controller.disconnect(Instant::now() + Duration::from_secs(20));
         // A test double outlives its failed attempt, so the next one records
         // onto the same expectation.
@@ -943,6 +955,7 @@ impl LiveTargetManager {
             self.commissioning_double = Some(double);
         }
         checked?;
+        settled?;
         disconnect
     }
 

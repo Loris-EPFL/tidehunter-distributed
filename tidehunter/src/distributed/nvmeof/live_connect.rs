@@ -33,6 +33,12 @@ use registry::*;
 use sysfs::*;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a commissioning disconnect waits for the kernel's namespace scan
+/// to expose the expected disk. The scan runs on the driver's own workqueue
+/// after the fabrics connect returns, so the disk can appear after the caller
+/// already asked to remove the controller. A namespace that never appears is
+/// not an error: the removal then leaves nothing to scan.
+const NAMESPACE_APPEAR_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiveConnectTarget {
@@ -984,6 +990,39 @@ impl LiveController {
         );
         self.deletion = state;
         result
+    }
+    /// Waits, within a short bound, for the expected namespace disk to appear
+    /// before the controller is removed. The removal must not run before the
+    /// kernel's deferred namespace scan has created the disk, or the scan's
+    /// partition reads can find the last path gone.
+    pub(super) fn settle_namespace(&mut self, deadline: Instant) -> io::Result<()> {
+        let cap = deadline.min(Instant::now() + NAMESPACE_APPEAR_TIMEOUT);
+        let nsid = self.resolver.target.nsid.to_string();
+        loop {
+            let pinned = self.pinned();
+            let ctrl = match std::fs::canonicalize(&pinned) {
+                Ok(ctrl) => ctrl,
+                Err(error) if vanished(&error) => return Ok(()),
+                Err(error) => {
+                    return Err(with_context("resolve owned controller", &pinned, error));
+                }
+            };
+            for disk in
+                owned_visible_disks(Path::new("/sys/class/block"), &ctrl, &self.resolver.name)?
+            {
+                if scan_attribute(&disk.sysfs.join("nsid"))?.as_deref() == Some(nsid.as_str()) {
+                    return Ok(());
+                }
+            }
+            if self.resolver.lost() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= cap {
+                return Ok(());
+            }
+            std::thread::sleep((cap - now).min(Duration::from_millis(20)));
+        }
     }
     /// Locks the namespace disks (see `lock_controller_disks`) before issuing
     /// the delete, and releases them once the controller is gone.

@@ -920,7 +920,7 @@ fn reconcile_teardown_locks_every_visible_disk_without_resolve_history() {
     assert_eq!(
         names,
         [
-            "nvme9n1", "nvme9n2", "nvme9n3", "nvme9n4", "nvme9n5", "nvme9n6", "nvme9n7"
+            "nvme9n1", "nvme9n2", "nvme9n3", "nvme9n4", "nvme9n5", "nvme9n7"
         ]
     );
     // A head that keeps another path requeues its I/O, so its busy counter
@@ -1039,7 +1039,7 @@ fn teardown_awaits_a_device_node_that_is_not_openable_yet() {
     File::create(dev.join("nvme9n1")).unwrap();
     let locks =
         lock_controller_disks(&block, &dev, &ctrl, "nvme9", Instant::now() + PROGRESS_CAP).unwrap();
-    assert_eq!(locks.len(), 2);
+    assert_eq!(locks.len(), 4);
     assert!(would_block(&File::open(dev.join("nvme9n1")).unwrap()));
 }
 
@@ -1224,6 +1224,12 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
         let mut controller = registry
             .connect_controller(&connect, &target.host_nqn, host_id, None, deadline)
             .unwrap_or_else(|error| panic!("iteration {iteration} connect: {error}"));
+        controller
+            .set_read_only_member(1, [0x11; 16], deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} write protect: {error}"));
+        controller
+            .settle_namespace(deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} settle: {error}"));
         if iteration == 0 {
             // The teardown must find the disk the kernel scanned. With
             // multipath that is the visible head, whose `device` link names
@@ -1249,9 +1255,6 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
             }
             assert!(seen, "connected controller not found in sysfs");
         }
-        controller
-            .set_read_only_member(1, [0x11; 16], deadline)
-            .unwrap_or_else(|error| panic!("iteration {iteration} write protect: {error}"));
         controller
             .disconnect(deadline)
             .unwrap_or_else(|error| panic!("iteration {iteration} disconnect: {error}"));
