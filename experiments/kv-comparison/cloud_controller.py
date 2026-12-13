@@ -3701,14 +3701,11 @@ def guest_operation(config, request, clients, *, local_mode=None):
         # disconnect receipt; its absence means the coordinator never
         # connected, so no controller can exist.
         case = request.get("case_id")
-        owner = request.get("owner_index")
-        if (local_mode is not None or type(owner) is not int or not 0 <= owner <= 4
-                or index != owner
+        if (local_mode is not None
                 or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
                 or not isinstance(case, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case)
                 or request.get("quiescent") is not True
-                or set(request) != {"index", "action", "case_id", "owner_index", "proof",
-                                    "quiescent", "timeout"}):
+                or set(request) != {"index", "action", "case_id", "proof", "quiescent", "timeout"}):
             raise SafetyError("fio floor cleanup requires an owned quiescent owner")
         duration = request.get("timeout")
         if type(duration) is not int or not 15 <= duration <= 600:
@@ -6106,9 +6103,11 @@ class Controller:
             raise DeadlineError("insufficient time for fio floor cleanup")
         owner = job["owner_index"] if job.get("case_kind") == "nvmeof_floor" else 0
         try:
+            # The request is addressed to the owner host; no logical-owner key
+            # is sent, because guest_operation reserves owner_index for its
+            # logical partition check.
             cleaned = self.request(owner, {"action": "nvmeof_floor_cleanup", "case_id": job["case_id"],
-                                           "owner_index": owner, "proof": proof, "quiescent": True,
-                                           "timeout": timeout},
+                                           "proof": proof, "quiescent": True, "timeout": timeout},
                                    case=job["case_id"], timeout=timeout)
         except Exception as exc:
             raise InfrastructureError("fio floor owner cleanup unconfirmed: " + repr(exc)) from exc

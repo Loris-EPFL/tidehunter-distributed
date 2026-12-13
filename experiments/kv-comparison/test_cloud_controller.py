@@ -358,6 +358,26 @@ class KernelLogTests(unittest.TestCase):
             self.assertTrue(all(case == "CASE-1" for _, _, case, _ in calls))
 
 
+class PathProbeGuestTests(unittest.TestCase):
+    def test_floor_cleanup_runs_on_the_addressed_owner(self):
+        config = config_fixture()
+        config["spec"]["mode"] = "focused"
+        with tempfile.TemporaryDirectory() as tmp:
+            config["fleet"]["data_root"] = str(Path(tmp))
+            base = Path(tmp) / "floors" / "floor-1"
+            base.mkdir(parents=True)
+            request = {"index": 0, "action": "nvmeof_floor_cleanup", "case_id": "floor-1",
+                       "proof": None, "quiescent": True, "timeout": 60}
+            with patch.object(controller, "verify_local_identity",
+                              return_value={"instanceId": "i-1"}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, root, **kw: Path(path)), \
+                    patch.object(controller, "command", return_value=json.dumps({"phase": "cleaned"})):
+                result = controller.guest_operation(config, request, {})
+            self.assertEqual(result, {"cleaned": True, "case_id": "floor-1"})
+            self.assertFalse(base.exists())
+
+
 class PathProbeDispatchTests(unittest.TestCase):
     def test_probe_kinds_reach_their_routes(self):
         runtime = object.__new__(controller.Controller)
