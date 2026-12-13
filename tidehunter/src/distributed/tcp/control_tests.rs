@@ -698,8 +698,7 @@ pub(super) mod live_fencing {
         );
         // The first lease materializes its fragment: the only prewrite work a
         // fallocated fresh epoch pays.
-        let Response::LiveLeased(_) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        let Response::LiveLeased(_) = extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
             panic!("expected lease")
         };
@@ -716,7 +715,10 @@ pub(super) mod live_fencing {
             after_fence.0 >= leased.0,
             "the retired stream's fill survives the fence: {after_fence:?} >= {leased:?}"
         );
-        assert!(after_fence.1 > 0, "the fragment fill timed its data barrier");
+        assert!(
+            after_fence.1 > 0,
+            "the fragment fill timed its data barrier"
+        );
         assert!(after_fence.2 >= 1, "the fragment fill completed once");
         fence(&node, 3).unwrap();
         node.finish_live_target_shutdown().unwrap();

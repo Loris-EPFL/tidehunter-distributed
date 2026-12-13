@@ -78,9 +78,7 @@ fn get_many_64_of_64kib_reads_with_stock_batch_limits() {
     drop(original);
 
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
-    let keys: Vec<Vec<u8>> = (0..64u32)
-        .map(|key| key.to_be_bytes().to_vec())
-        .collect();
+    let keys: Vec<Vec<u8>> = (0..64u32).map(|key| key.to_be_bytes().to_vec()).collect();
     let values = db.get_many(KeySpace(0), &keys).unwrap();
     assert_eq!(values.len(), 64, "one result per requested key");
     for (slot, value) in values.iter().enumerate() {

@@ -128,8 +128,7 @@ fn wait_for_owner_prefault(wal: &Wal) -> Arc<WalMaps> {
             Instant::now() < deadline,
             "owner prefault did not complete: {} maps, {:?}",
             maps.len(),
-            maps
-                .maps
+            maps.maps
                 .values()
                 .map(|m| (!m.writeable, m.populated))
                 .collect::<Vec<_>>(),

@@ -3673,9 +3673,9 @@ mod durable_cut_tests;
 mod format_gate_tests;
 
 #[cfg(test)]
-mod frame_packing_tests;
-#[cfg(test)]
 mod admission_timeout_tests;
+#[cfg(test)]
+mod frame_packing_tests;
 #[cfg(test)]
 mod recovery_contract_tests;
 #[cfg(test)]

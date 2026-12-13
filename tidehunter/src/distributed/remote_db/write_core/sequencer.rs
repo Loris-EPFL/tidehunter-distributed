@@ -1,11 +1,11 @@
-use super::core::PendingExtent;
 use super::super::{CompleteBatch, MutationVersion, NativePublicationRouting};
 use super::Dependency;
-use smallvec::SmallVec;
+use super::core::PendingExtent;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
 use crate::lock_metrics::{LockClass, ProbedMutex};
 use parking_lot::Condvar;
+use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -284,9 +284,7 @@ impl Sequencer {
                 return Ok(true);
             }
         }
-        Err(LocalDbError::new(
-            "write slot claim changed repeatedly",
-        ))
+        Err(LocalDbError::new("write slot claim changed repeatedly"))
     }
 
     pub(super) fn complete_release(&self, sequence: u64) -> usize {

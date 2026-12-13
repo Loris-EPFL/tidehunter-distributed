@@ -772,7 +772,10 @@ fn retry_safe_set_matches_the_idempotent_protocol_requests() {
             },
         ),
         ("live_target_stats", Request::LiveTargetStats),
-        ("shutdown_live_target", Request::ShutdownLiveTarget { epoch: 1 }),
+        (
+            "shutdown_live_target",
+            Request::ShutdownLiveTarget { epoch: 1 },
+        ),
         ("lease_live_extent", Request::LeaseLiveExtent { epoch: 1 }),
         (
             "adopt_live_extent",

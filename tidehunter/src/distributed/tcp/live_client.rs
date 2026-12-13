@@ -1409,14 +1409,6 @@ fn lost_controller(
     false
 }
 
-/// Whether `poll` reported the leased worker's wake descriptor readable.
-///
-/// A timeout (`result` 0), an interrupt and an error event leave the eventfd
-/// counter empty, so only `POLLIN` justifies the drain read.
-fn leased_wake_readable(result: libc::c_int, revents: libc::c_short) -> bool {
-    result > 0 && revents & libc::POLLIN != 0
-}
-
 impl super::Client {
     pub(crate) fn set_live_pool(
         &mut self,
@@ -3408,7 +3400,6 @@ impl super::Client {
             .saturating_add(self.live_leased.packed.inflight.len())
     }
 
-
     /// Attach a submitted frame's caller groups to its slot. Called by the
     /// worker on the submitting thread, before the next harvest, so the slot
     /// owns the handles for the whole time they can be released.
@@ -3826,8 +3817,7 @@ impl super::Client {
                     && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
             })
             .is_some_and(|slot| harvested_at >= slot.deadline)
-            || packed_write_deadline(&self.live_leased.packed)
-                .is_some_and(|at| harvested_at >= at)
+            || packed_write_deadline(&self.live_leased.packed).is_some_and(|at| harvested_at >= at)
         {
             if let Some(counters) = &self.live_counters {
                 counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
@@ -4203,17 +4193,12 @@ impl super::Client {
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
         let result = (|| {
-            while !self.live_leased.slots.is_empty()
-                || !self.live_leased.packed.inflight.is_empty()
+            while !self.live_leased.slots.is_empty() || !self.live_leased.packed.inflight.is_empty()
             {
                 // A packed frame waits in its page until the flush policy
                 // fires. A drain is a lifecycle event, so flush the open page
                 // before waiting: otherwise its slots could never complete.
-                if self
-                    .live_leased
-                    .packed
-                    .can_flush(self.packed_page_inflight)
-                {
+                if self.live_leased.packed.can_flush(self.packed_page_inflight) {
                     self.flush_packed_page()?;
                 }
                 match self.wait_leased_flights(false) {
@@ -4351,11 +4336,7 @@ impl super::Client {
     pub(crate) fn wait_leased_flights(&mut self, worker_wake: bool) -> Result<(), super::TcpError> {
         // A wait is a pause in submission, so it is the flush point for an
         // open packed page: no frame may wait for an I/O that will not start.
-        if self
-            .live_leased
-            .packed
-            .can_flush(self.packed_page_inflight)
-        {
+        if self.live_leased.packed.can_flush(self.packed_page_inflight) {
             self.flush_packed_page()?;
         }
         let deadline = self.leased_wait_deadline();
@@ -4441,30 +4422,16 @@ impl super::Client {
                 let slice = window_end
                     .saturating_duration_since(now)
                     .min(LEASED_WAIT_POLL_SLICE);
-                let mut descriptor = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let timeout = libc::timespec {
-                    tv_sec: slice.as_secs() as libc::time_t,
-                    tv_nsec: slice.subsec_nanos() as libc::c_long,
-                };
-                // SAFETY: descriptor points to one valid pollfd and timeout to
-                // one valid timespec; ppoll retains neither.
-                let result = unsafe { libc::ppoll(&mut descriptor, 1, &timeout, std::ptr::null()) };
                 polls += 1;
-                if result < 0 {
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(super::TcpError::component(error));
-                }
-                // A timeout or an interrupt leaves the counter empty: a read
-                // would pay a syscall for nothing, and the ring re-check above
-                // harvests whatever posted.
-                if leased_wake_readable(result, descriptor.revents) {
+                let ready = match crate::distributed::sys::wait_readable(fd, slice) {
+                    Ok(ready) => ready,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(super::TcpError::component(error)),
+                };
+                // A timeout leaves the counter empty: a read would pay a
+                // syscall for nothing, and the ring re-check above harvests
+                // whatever posted.
+                if ready {
                     #[cfg(test)]
                     {
                         self.live_leased.wake_pollins += 1;
@@ -4959,8 +4926,8 @@ impl super::Client {
             if self.frame_packing.is_pack() {
                 self.flush_packed_page()?;
                 let writing = !self.live_leased.packed.inflight.is_empty();
-                let unwritten = self.live_leased.packed.appended_end()
-                    > self.live_leased.packed.written_end;
+                let unwritten =
+                    self.live_leased.packed.appended_end() > self.live_leased.packed.written_end;
                 let owed =
                     current_token.is_some_and(|token| self.live_leased.slots.has_token(token));
                 if writing || unwritten || owed {
@@ -5245,10 +5212,7 @@ impl super::Client {
             // and a page's worth above it starts a fresh page write at once.
             let unwritten = self.live_leased.packed.unwritten_bytes();
             if (queue_empty || unwritten >= crate::distributed::group::packed::PACKED_PAGE_BYTES)
-                && self
-                    .live_leased
-                    .packed
-                    .can_flush(self.packed_page_inflight)
+                && self.live_leased.packed.can_flush(self.packed_page_inflight)
             {
                 self.flush_packed_page()?;
             }

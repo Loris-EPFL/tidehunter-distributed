@@ -1089,21 +1089,25 @@ impl LiveNvmeCounters {
     /// publisher already claimed or resolved the generation.
     pub(crate) fn record_claim_contention(&self) {
         // Relaxed: evidence only, nothing orders against it.
-        self.parallel_claim_contentions.fetch_add(1, Ordering::Relaxed);
+        self.parallel_claim_contentions
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// One harvested frame's `publish_one` wall time.
     pub(crate) fn record_publish_one(&self, elapsed_ns: u64) {
         // Relaxed: evidence only.
-        self.parallel_publish_one_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
-        self.parallel_publish_one_samples.fetch_add(1, Ordering::Relaxed);
+        self.parallel_publish_one_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.parallel_publish_one_samples
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// One tracker pass's lag: the sequencer window above the cursor.
     pub(crate) fn record_tracker_lag(&self, lag: u64) {
         // Relaxed: evidence only.
         self.parallel_tracker_lag.fetch_add(lag, Ordering::Relaxed);
-        self.parallel_tracker_lag_samples.fetch_add(1, Ordering::Relaxed);
+        self.parallel_tracker_lag_samples
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// One dependent-mailbox depth: the per-slot dependent list a gate
@@ -1111,7 +1115,8 @@ impl LiveNvmeCounters {
     /// window, not a sum).
     pub(crate) fn record_dependent_mailbox(&self, depth: u64) {
         // Relaxed: a gauge peak, not an event sum.
-        self.max_parallel_dependents.fetch_max(depth, Ordering::Relaxed);
+        self.max_parallel_dependents
+            .fetch_max(depth, Ordering::Relaxed);
     }
 
     /// The per-owner receipt backlog at a hand-off: a gauge peak.

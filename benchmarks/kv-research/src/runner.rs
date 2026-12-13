@@ -3775,9 +3775,7 @@ async fn run_client_phase<B: KvBackend>(
     // The window stays open until its bound even when the last permitted
     // arrival was offered one inter-arrival period earlier; drain starts when
     // the window closes, so the recorded exposure is the offered window.
-    if window_ended
-        && let Some(end) = phase_end
-    {
+    if window_ended && let Some(end) = phase_end {
         sleep_until(TokioInstant::from_std(end.min(deadline))).await;
     }
     let drain_started = Instant::now();

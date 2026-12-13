@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::distributed::codec::Mutation;
-use crate::distributed::remote_db::pipeline_tests::Fixture;
 use crate::distributed::remote_db::RemoteDatabase;
+use crate::distributed::remote_db::pipeline_tests::Fixture;
 use crate::distributed::types::BatchId;
 use crate::key_shape::KeySpace;
 use std::sync::mpsc;
@@ -188,7 +188,11 @@ fn parallel_same_key_chain_orders_writes() {
         .expect("the first write acknowledges");
     db.write_batch(fixture.operation(0, 2), vec![put(11, 2)])
         .expect("the second write acknowledges");
-    assert_eq!(value(&mut db, 11), Some(vec![2; 32]), "the later write wins");
+    assert_eq!(
+        value(&mut db, 11),
+        Some(vec![2; 32]),
+        "the later write wins"
+    );
     // Two concurrent writers of one key: both must ack, hold distinct
     // sequences, and settle.
     let (first_sender, first) = mpsc::sync_channel(1);
@@ -448,9 +452,11 @@ fn parallel_gating_wake_prevents_slot_reuse_deadlock() {
     std::thread::spawn(move || {
         let mut outcome: Result<(), String> = Ok(());
         for (seed, operation) in operations.iter().enumerate() {
-            if let Err(error) =
-                writer.write(*operation, vec![put((50 + seed) as u32, (seed + 1) as u8)], None)
-            {
+            if let Err(error) = writer.write(
+                *operation,
+                vec![put((50 + seed) as u32, (seed + 1) as u8)],
+                None,
+            ) {
                 outcome = Err(error.message().to_owned());
                 break;
             }
@@ -572,12 +578,23 @@ fn a_recycled_slot_proves_its_previous_generation_resolved() {
         operation: [1; 16],
     });
     sequencer
-        .transition(first, Resolution::Allocated, super::super::sequencer::Resolution::Durable)
+        .transition(
+            first,
+            Resolution::Allocated,
+            super::super::sequencer::Resolution::Durable,
+        )
         .expect("durable");
     sequencer
-        .transition(first, super::super::sequencer::Resolution::Durable, super::super::sequencer::Resolution::Published)
+        .transition(
+            first,
+            super::super::sequencer::Resolution::Durable,
+            super::super::sequencer::Resolution::Published,
+        )
         .expect("published");
-    assert!(sequencer.resolved(first), "the published generation resolved");
+    assert!(
+        sequencer.resolved(first),
+        "the published generation resolved"
+    );
     // Recycle the only slot with a newer generation.
     let second = sequencer.allocate(BatchId {
         database: [1; 16],
@@ -636,7 +653,11 @@ fn a_dependent_batch_over_a_queued_window_publishes_within_the_stall_bound() {
         "stalled {stalled} inside the stall bound"
     );
     for key in 1..=4u32 {
-        assert_eq!(value(&mut db, key), Some(vec![2; 32]), "key {key} is visible");
+        assert_eq!(
+            value(&mut db, key),
+            Some(vec![2; 32]),
+            "key {key} is visible"
+        );
     }
     db.shutdown().expect("the database shuts down");
 }

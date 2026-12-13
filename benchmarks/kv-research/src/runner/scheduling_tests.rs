@@ -68,7 +68,12 @@ impl KvBackend for GatedBackend {
         self.threads
             .lock()
             .expect("the thread log is unpoisoned")
-            .push(std::thread::current().name().unwrap_or("unnamed").to_owned());
+            .push(
+                std::thread::current()
+                    .name()
+                    .unwrap_or("unnamed")
+                    .to_owned(),
+            );
         let call = self.started.fetch_add(1, Ordering::AcqRel) + 1;
         if self.block_first && call == 1 {
             let mut guard = self.gate.lock().expect("the gate mutex is unpoisoned");
@@ -97,8 +102,8 @@ impl KvBackend for GatedBackend {
 }
 
 fn test_config(caller_dispatch: bool, mode: ExecutionMode) -> RunConfig {
-    let mut config: RunConfig =
-        serde_json::from_str(include_str!("../../example.json")).expect("the example configuration parses");
+    let mut config: RunConfig = serde_json::from_str(include_str!("../../example.json"))
+        .expect("the example configuration parses");
     config.execution.mode = mode;
     config.execution.concurrency = 1;
     config.execution.queue_capacity = 2;
@@ -125,8 +130,15 @@ async fn worker_pool_scheduling_ns_captures_the_queue_hop() {
     let mut pool = WorkerPool::new(&backend, &config, &[7; 16], origin, &oracle, &recorder)
         .expect("the pool opens");
     let scheduled_first = duration_ns(origin.elapsed());
-    pool.try_dispatch(read_work(), "measurement", scheduled_first, deadline, false, None)
-        .expect("the first call admits");
+    pool.try_dispatch(
+        read_work(),
+        "measurement",
+        scheduled_first,
+        deadline,
+        false,
+        None,
+    )
+    .expect("the first call admits");
     let mut started = 0;
     for _ in 0..1_000 {
         started = backend.started.load(Ordering::Acquire);
@@ -137,8 +149,15 @@ async fn worker_pool_scheduling_ns_captures_the_queue_hop() {
     }
     assert_eq!(started, 1, "the worker reached the gated call");
     let scheduled_second = duration_ns(origin.elapsed());
-    pool.try_dispatch(read_work(), "measurement", scheduled_second, deadline, false, None)
-        .expect("the queued call admits");
+    pool.try_dispatch(
+        read_work(),
+        "measurement",
+        scheduled_second,
+        deadline,
+        false,
+        None,
+    )
+    .expect("the queued call admits");
     // The worker stays blocked on the gate while the second call waits in its
     // channel, so the queued call's scheduling term spans the block.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -158,17 +177,26 @@ async fn worker_pool_scheduling_ns_captures_the_queue_hop() {
         second.sample.scheduling_ns
     );
     for sample in [&first.sample, &second.sample] {
-        assert!(sample.dispatch_observed, "every executed call reports its dispatch");
+        assert!(
+            sample.dispatch_observed,
+            "every executed call reports its dispatch"
+        );
         assert_eq!(
             sample.scheduling_ns,
             sample.dispatched_ns.saturating_sub(sample.scheduled_ns),
             "scheduling_ns is dispatched minus scheduled"
         );
     }
-    let threads = backend.threads.lock().expect("the thread log is unpoisoned").clone();
+    let threads = backend
+        .threads
+        .lock()
+        .expect("the thread log is unpoisoned")
+        .clone();
     assert_eq!(threads.len(), 2);
     assert!(
-        threads.iter().all(|name| name.starts_with("kv-research-worker-")),
+        threads
+            .iter()
+            .all(|name| name.starts_with("kv-research-worker-")),
         "the worker pool runs calls on its workers: {threads:?}"
     );
 }
@@ -183,7 +211,10 @@ async fn direct_pool_runs_the_call_on_the_caller_thread() {
     let recorder = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
     let mut pool = WorkerPool::new(&backend, &config, &[7; 16], origin, &oracle, &recorder)
         .expect("the pool opens");
-    assert!(pool.is_direct(), "a single-flight shard dispatches on its caller");
+    assert!(
+        pool.is_direct(),
+        "a single-flight shard dispatches on its caller"
+    );
     let scheduled = duration_ns(origin.elapsed());
     pool.try_dispatch(read_work(), "measurement", scheduled, deadline, false, None)
         .expect("the call admits");
@@ -193,19 +224,29 @@ async fn direct_pool_runs_the_call_on_the_caller_thread() {
     let completion = pool.receive().await.expect("the call completes");
     pool.shutdown(true);
     let sample = &completion.sample;
-    assert!(sample.dispatch_observed, "the direct call reports its dispatch");
+    assert!(
+        sample.dispatch_observed,
+        "the direct call reports its dispatch"
+    );
     assert_eq!(
         sample.scheduling_ns,
         sample.dispatched_ns.saturating_sub(sample.scheduled_ns),
         "scheduling_ns is dispatched minus scheduled"
     );
-    assert_eq!(sample.scheduled_ns, scheduled, "the row keeps the admission clock");
+    assert_eq!(
+        sample.scheduled_ns, scheduled,
+        "the row keeps the admission clock"
+    );
     assert!(
         sample.scheduling_ns >= 20_000_000,
         "the row counts the delay from admission to execution: {} ns",
         sample.scheduling_ns
     );
-    let threads = backend.threads.lock().expect("the thread log is unpoisoned").clone();
+    let threads = backend
+        .threads
+        .lock()
+        .expect("the thread log is unpoisoned")
+        .clone();
     assert_eq!(threads.len(), 1);
     assert!(
         !threads[0].starts_with("kv-research-worker-"),

@@ -675,8 +675,7 @@ impl WriteCore {
             // of the ring, never per write at low concurrency.
             if self.config.parallel_publication {
                 let live = self.sequencer.next() - self.sequencer.reuse_next();
-                if live + self.publisher.cursor_wake_k() as u64
-                    >= self.sequencer.capacity() as u64
+                if live + self.publisher.cursor_wake_k() as u64 >= self.sequencer.capacity() as u64
                 {
                     self.publisher.wake();
                 }
