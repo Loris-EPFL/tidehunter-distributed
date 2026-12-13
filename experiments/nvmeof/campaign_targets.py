@@ -204,6 +204,7 @@ def connect(a):
     # Default 4x128 unless both overrides are given; validated before any connection.
     requested = manage.queue_geometry_request(a)
     poll_queues = manage.poll_queues_request(a)
+    writable = bool(getattr(a, 'writable', False))
     want = {'nr_io_queues': requested[0], 'queue_size': requested[1]}
     if poll_queues:
         want['nr_poll_queues'] = poll_queues
@@ -218,13 +219,14 @@ def connect(a):
             result = manage.host_connect(SimpleNamespace(manifest=e['manifest'], state=e['state'], transport=transport,
                 address=e['address'], service=e['service'], hostnqn=e['hostnqn'], export_target=e['target'],
                 nr_io_queues=requested[0], queue_size=requested[1],
-                nr_poll_queues=poll_queues))
+                nr_poll_queues=poll_queues, writable=writable))
             geometry = result.get('queue_geometry')
             if (not isinstance(geometry, dict) or geometry.get('requested') != want or
                     geometry.get('observed') != {'queue_count': requested[0] + poll_queues + 1,
                                                  'sqsize': requested[1] - 1}):
                 raise ValueError('controller queue geometry mismatch')
-            if result['hostid'] != e['hostid'] or result['phase'] != 'protected':
+            if (result['hostid'] != e['hostid']
+                    or result['phase'] != ('writable' if writable else 'protected')):
                 raise ValueError('host protection or identity mismatch')
             e['host_receipt'] = result; e['device'] = result['device']; e['status'] = 'connected'; manage.save(directory, s)
         s['phase'] = 'connected' if all(e['status'] == 'connected' for e in entries) else 'partial'
@@ -331,6 +333,8 @@ def main():
                            help='I/O queue depth (default 128; set together with --nr-io-queues); sysfs readback must match')
             c.add_argument('--nr-poll-queues', type=int, default=0,
                            help='poll queues to request (0..4); queue_count readback includes them')
+            c.add_argument('--writable', action='store_true',
+                           help='connect a dedicated scratch namespace writable (reviewed writable floor arm)')
     for name in ('host-disconnect', 'target-cleanup'):
         c = sub.add_parser(name); c.add_argument('--state', required=True)
         c.add_argument('--readers-drained', action='store_true', required=True)

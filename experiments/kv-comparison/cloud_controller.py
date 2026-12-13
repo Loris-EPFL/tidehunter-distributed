@@ -619,6 +619,46 @@ def run_readonly_fio(argv, device, inode, timeout):
                 process.wait(timeout=10)
 
 
+def run_writable_fio(argv, device, inode, timeout):
+    """Run bounded fio and require an observed writable direct target fd."""
+    if type(timeout) not in (int, float) or not 0 < timeout <= 60:
+        raise ValueError("invalid fio deadline")
+    start = time.monotonic()
+    observed = None
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        process = subprocess.Popen(argv, stdout=stdout, stderr=stderr)
+        try:
+            while process.poll() is None:
+                if time.monotonic() - start >= timeout:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                flags = fio_open_flags(process.pid, device, inode)
+                if flags is not None:
+                    if flags["read_only"]:
+                        raise SafetyError("fio opened the writable target read-only")
+                    if flags["direct"]:
+                        observed = flags
+                time.sleep(0.02)
+            if process.returncode != 0 or observed is None:
+                stderr.seek(0, os.SEEK_END)
+                stderr.seek(max(0, stderr.tell() - 2048))
+                error_text = stderr.read(2048).decode("utf-8", errors="replace")
+                stdout.seek(0)
+                output_text = stdout.read(1024).decode("utf-8", errors="replace")
+                reason = ("fio failed" if process.returncode != 0 else
+                          "fio direct writable target fd was not observed")
+                raise FioFailure(f"{reason}; exit status {process.returncode}; "
+                                 f"stderr tail: {error_text}; stdout prefix: {output_text}")
+            stdout.seek(0)
+            raw = stdout.read(MAX_JSON_BYTES + 1)
+            if len(raw) > MAX_JSON_BYTES:
+                raise ValueError("fio output exceeds the bound")
+            return raw, observed
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+
 def write_fio_flags(pid, device, inode, case_root, pipe_inodes):
     """Inspect every writable descriptor, rejecting unowned destinations."""
     directory = Path("/proc") / str(pid) / "fd"
@@ -3668,9 +3708,12 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 ident = list(uuid.uuid4().bytes)
                 nqn = ("nqn.2026-12.org.tidehunter:fio-floor-"
                        + hashlib.sha256((job["case_id"] + "-" + str(slot)).encode()).hexdigest()[:24])
+                scratch = ("floor-scratch.bin" if kind == "nvmeof_floor"
+                           and job.get("workload", {}).get("rw") == "write" else "image.wal")
                 manifest = {"version": 1, "nqn": nqn, "nsid": 1, "image_len": image_bytes,
-                            "block_size": 4096, "export_uuid": ident}
-                write_floor_image(export / "image.wal", image_bytes)
+                            "block_size": 4096, "export_uuid": ident,
+                            **({"file": scratch} if scratch != "image.wal" else {})}
+                write_floor_image(export / scratch, image_bytes)
                 manifest_path = export / "manifest.json"
                 manifest_path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
                 exports.append({"manifest_path": str(manifest_path), "export_uuid": ident,
@@ -6174,15 +6217,18 @@ class Controller:
                 destination.write_bytes(raw)
 
             def run_connect():
-                return json.loads(command([sys.executable, "-B", str(script), "host-connect",
-                                           "--ready", str(ready_path),
-                                           "--export-root", str(mirror),
-                                           "--state", str(host_state),
-                                           "--targets", str(targets_path),
-                                           "--nr-io-queues", str(geometry["io_queues"]),
-                                           "--queue-size", str(geometry["queue_size"]),
-                                           "--nr-poll-queues", str(geometry["poll_queues"])],
-                                          timeout=min(180, max(1, self.remaining()))))
+                argv = [sys.executable, "-B", str(script), "host-connect",
+                        "--ready", str(ready_path),
+                        "--export-root", str(mirror),
+                        "--state", str(host_state),
+                        "--targets", str(targets_path),
+                        "--nr-io-queues", str(geometry["io_queues"]),
+                        "--queue-size", str(geometry["queue_size"])]
+                if geometry["poll_queues"]:
+                    argv += ["--nr-poll-queues", str(geometry["poll_queues"])]
+                if job["workload"]["rw"] == "write":
+                    argv.append("--writable")
+                return json.loads(command(argv, timeout=min(180, max(1, self.remaining()))))
 
             connect = record_phase_span(spans, "target_setup", run_connect)
             requested = connect.get("queue_geometry_requested")
@@ -6201,11 +6247,21 @@ class Controller:
             if (binding.get("transport") != "rdma" or binding.get("target", "kernel") != "kernel"
                     or not isinstance(target, str) or not target.startswith("/dev/")):
                 raise SafetyError("path floor namespace binding differs from admission")
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            writable = job["workload"]["rw"] == "write"
+            fd = os.open(target, (os.O_RDWR if writable else os.O_RDONLY)
+                         | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
                 identity = os.fstat(fd)
             finally:
                 os.close(fd)
+            state_path = host_state / "export-000" / "state.json"
+            if state_path.is_file():
+                host = json.loads(state_path.read_text())
+                protected = host.get("write_protected", True)
+                if bool(protected) == writable:
+                    raise SafetyError("writable connect did not set the expected host guard")
+            elif writable:
+                raise SafetyError("writable connect has no host guard receipt")
             return exported, target, identity, host_state, script, owner, close
         except BaseException:
             if exported is not None:
@@ -6215,20 +6271,45 @@ class Controller:
                     pass
             raise
 
+    def _prewrite_namespace(self, job, target, spans):
+        """Warm the scratch namespace page cache before a write measurement."""
+        if job["workload"]["rw"] != "write":
+            return
+        size = job.get("warm", {}).get("namespace_bytes")
+        if size is None:
+            size = job["workload"].get("operations", 0) * job["workload"]["bs"]
+        size = min(int(size), 64 * 1024 * 1024)
+
+        def write():
+            fd = os.open(target, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                block = bytes([0x5A]) * 4096
+                for offset in range(0, size, 4096):
+                    if os.pwrite(fd, block, offset) != len(block):
+                        raise OSError("short prewrite")
+            finally:
+                os.close(fd)
+
+        record_phase_span(spans, "prewrite", write)
+
     def run_nvmeof_floor(self, job, directory, spans):
         """Sweep reviewed fio points over one live NVMe-oF namespace."""
         probe = nvmeof_probe(self.config)
         probe.validate_floor_job(job)
-        if job["workload"]["rw"] != "read":
-            raise SafetyError("write floor needs the separately reviewed writable arm")
         exported, target, identity, host_state, _script, owner, close = \
             self._open_nvmeof_namespace(job, directory, spans)
         try:
+            writable = job["workload"]["rw"] == "write"
+            self._prewrite_namespace(job, target, spans)
+
             def run(role, argv, timeout):
-                if role != "coordinator" or "--readonly" not in argv:
-                    raise SafetyError("path floor point is not a coordinator read")
-                raw, flags = run_readonly_fio(argv, identity.st_dev, identity.st_ino,
-                                              min(60, max(1, int(timeout))))
+                if role != "coordinator":
+                    raise SafetyError("path floor point is not on the coordinator")
+                if ("--readonly" in argv) == writable:
+                    raise SafetyError("path floor point direction differs from the gate")
+                gate = run_writable_fio if writable else run_readonly_fio
+                raw, flags = gate(argv, identity.st_dev, identity.st_ino,
+                                  min(60, max(1, int(timeout))))
                 return subprocess.CompletedProcess(argv, 0, raw, "")
 
             class Context:
@@ -6252,8 +6333,6 @@ class Controller:
         """Capture one reviewed NVMe-oF workload with per-host tracepoints."""
         probe = nvmeof_probe(self.config)
         probe.validate_trace_job(job)
-        if job["workload"]["rw"] != "read":
-            raise SafetyError("trace cell needs the separately reviewed writable arm")
         directory = guarded(self.root / "cases" / job["case_id"], self.root)
         directory.mkdir(parents=True, exist_ok=False)
         receipt = {"job": job, "status": "failed",
@@ -6267,6 +6346,8 @@ class Controller:
             exported, target, identity, host_state, _script, owner, close = \
                 self._open_nvmeof_namespace(job, directory, spans)
             try:
+                writable = job["workload"]["rw"] == "write"
+                self._prewrite_namespace(job, target, spans)
                 state = json.loads((host_state / "export-000" / "state.json").read_text())
                 controller_name = state.get("controller")
                 if not isinstance(controller_name, str) or not re.fullmatch(r"nvme[0-9]+", controller_name):
@@ -6321,9 +6402,11 @@ class Controller:
                             "--number_ios=" + str(spec["operations"]), "--thread=1"]
                     if job["io_mode"] == "polled":
                         argv.append("--hipri=1")
-                    argv.append("--readonly")
-                    run_readonly_fio(argv, identity.st_dev, identity.st_ino,
-                                     min(60, max(1, int(self.remaining()))))
+                    if not writable:
+                        argv.append("--readonly")
+                    gate = run_writable_fio if writable else run_readonly_fio
+                    gate(argv, identity.st_dev, identity.st_ino,
+                         min(60, max(1, int(self.remaining()))))
 
                 class Context:
                     pass
