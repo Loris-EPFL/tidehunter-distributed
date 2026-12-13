@@ -780,8 +780,14 @@ class FairMatrix(unittest.TestCase):
         controls = {job["case_id"]: job for job in jobs
                     if job.get("fair_role") == "source"}
         for arm in arms:
-            self.assertNotIn("remote_config_overrides",
-                             controls[arm["fair_control_case"]])
+            control = controls[arm["fair_control_case"]]
+            self.assertEqual(control["remote_config_overrides"],
+                             fair_campaign.PUBLICATION_CONTROL_OVERRIDES)
+            differing = {key for key in fair_campaign.PUBLICATION_ARM_OVERRIDES
+                         if fair_campaign.PUBLICATION_ARM_OVERRIDES[key]
+                         != fair_campaign.PUBLICATION_CONTROL_OVERRIDES[key]}
+            self.assertEqual(differing,
+                             {"parallel_publication", "publication_defer_finalize"})
         twin_sources = {job["fair_twin_source"] for job in jobs
                         if job.get("fair_role") == "native_twin"}
         self.assertFalse({arm["case_id"] for arm in arms} & twin_sources)
@@ -814,7 +820,9 @@ class FairMatrix(unittest.TestCase):
             configs[job["case_id"]] = config["backend"]["options"]["external_remote_config"]
         self.assertIs(configs[arm["case_id"]]["parallel_publication"], True)
         self.assertIs(configs[arm["case_id"]]["publication_defer_finalize"], True)
+        self.assertIs(configs[arm["case_id"]]["leased_seal_mode"], "work_conserving")
         self.assertIs(configs[control["case_id"]]["parallel_publication"], False)
+        self.assertIs(configs[control["case_id"]]["publication_defer_finalize"], False)
         cloud_campaign.admit_publication_arm(arm, configs[arm["case_id"]])
         with self.assertRaises(ValueError):
             cloud_campaign.admit_publication_arm(arm, prepared)
@@ -824,7 +832,7 @@ class FairMatrix(unittest.TestCase):
         self.assertEqual(len(jobs), 37)
         self.assertEqual({job["repeat"] for job in jobs}, {0})
         self.assertEqual({job["fair_question"] for job in jobs},
-                         {"q1", "q2", "q6"})
+                         {"q1", "q2", "q5", "q6"})
         kernel = [job for job in jobs
                   if job.get("case_kind") in fair_campaign.DIAG_KERNEL_CASE_KINDS]
         self.assertEqual(len(kernel), 6)
@@ -842,8 +850,30 @@ class FairMatrix(unittest.TestCase):
         publication = [job for job in jobs
                        if job.get("fair_role") == "publication_arm"]
         self.assertEqual(len(publication), 1)
-        self.assertEqual(publication[0]["value_size"], 64)
-        self.assertEqual(publication[0]["concurrency"], 16)
+        batch = publication[0]
+        self.assertEqual(batch["fair_question"], "q5")
+        self.assertEqual(batch["value_size"], 1024)
+        self.assertEqual(batch["concurrency"], 16)
+        self.assertEqual(batch["batch_size"], 32)
+        self.assertEqual(batch["fair_arm"], fair_campaign.PUBLICATION_ARM)
+        self.assertEqual(batch["remote_config_overrides"],
+                         fair_campaign.PUBLICATION_ONLY_OVERRIDES)
+        differing = {key for key in fair_campaign.PUBLICATION_ONLY_OVERRIDES
+                     if fair_campaign.PUBLICATION_ONLY_OVERRIDES[key]
+                     != fair_campaign.PUBLICATION_CONTROL_OVERRIDES[key]}
+        self.assertEqual(differing, {"parallel_publication"})
+        self.assertFalse([job for job in jobs
+                          if job.get("fair_role") == "spin_arm"])
+        # The hand-off spin cells are prepared behind the profile flag.
+        enabled = dict(fair_campaign.PROFILES["diag1"])
+        enabled["spin_arm"] = True
+        spin = [job for job in fair_campaign.diag_poll_jobs(enabled)
+                if job.get("fair_role") == "spin_arm"]
+        self.assertEqual(len(spin), 3)
+        for job in spin:
+            self.assertEqual(job["remote_config_overrides"],
+                             fair_campaign.SPIN_ARM_OVERRIDES)
+            self.assertEqual(job.get("live_poll_queues", 0), 0)
 
     def test_poll_arm_copies_the_control_geometry(self):
         for profile in ("next", "diag1"):
