@@ -2571,6 +2571,13 @@ impl LiveReadCache {
                     config.queue_geometry.poll_queues
                 )));
             };
+            eprintln!(
+                "polled lane geometry: nqn={} namespace={} queue_count={} sqsize={}",
+                lease.binding().nqn,
+                opened.namespace_path.display(),
+                controller.queue_count,
+                controller.sqsize
+            );
             if !polled_geometry_matches(&config.queue_geometry, &controller) {
                 return Err(failed(format!(
                     "polled lane ring refused for controller {} namespace {}: controller has                      queue_count={} sqsize={}, expected {} and {} (nr_poll_queues={})",
