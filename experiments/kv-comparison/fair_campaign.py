@@ -20,6 +20,7 @@ import copy
 import functools
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -184,8 +185,36 @@ NATIVE_REPLAY_MINIMUM_SECONDS = 5
 # declares 15 s; the native twin keeps its 5 s gate and comparison.csv states
 # the pair. Repetitions are unchanged on both sides.
 DISTRIBUTED_REPLAY_MINIMUM_SECONDS = 15
+# The depth-4 concurrent cell ran 14.531 s at those 4,096 repetitions
+# (q6-replay-k4-c8-o1-r0, window 2 of the reduced campaign: 143,755 calls/s,
+# measurement_elapsed_seconds), below its own 15 s gate and far from half of it.
+# Same work on both backends, so the count moves on both: 6,144 is 1.5x of
+# 4,096 and stays inside the reviewed engine limits. The packaged trace costs
+# 710 keys and 1,217 operations per repetition, so 6,144 admits 4,362,240 keys
+# and 7,478,848 operations against the 8,000,000 ceilings both builders ship;
+# 6,573 is the highest admitted count, and 6,144 keeps 6.5% headroom. The gates
+# then sit at half the duration at most: 21.8 s predicted distributed against a
+# 10 s gate, and 6.7 s to 16.9 s predicted native against a 2 s gate (the
+# native depth-1 case measured 11.259 s at 4,096). The count is equal on both
+# backends because `_twin` copies it.
+CONCURRENT_REPLAY_REPETITIONS = 6_144
+CONCURRENT_REPLAY_DISTRIBUTED_SECONDS = 10
+CONCURRENT_REPLAY_NATIVE_SECONDS = 2
+# Measured client lifetime of the serial depth-4 case at 4,096 repetitions
+# (q6-replay-k4-c1-o1-r0: 264.5 s from unit start to stop, 72.157 s of it the
+# measured window and 4.37 s the preload). Preload, the measured window and the
+# final verification of every row repeat with the count, so its planning bound
+# scales with it; a concurrent case stays inside the profile bound.
+REPLAY_SERIAL_CASE_SECONDS = 264.5
 TWIN_GATE_ONLY = frozenset({"minimum_measurement_seconds",
                             "replay_source_minimum_seconds"})
+
+
+def replay_native_gate(profile):
+    """The reviewed native replay gate of one profile."""
+    return profile.get("replay_native_seconds", NATIVE_REPLAY_MINIMUM_SECONDS)
+
+
 # Identity and matrix markers are expected to differ between a cell and its twin.
 TWIN_IDENTITY = frozenset({"case_id", "profile", "selection", "group",
                            "fair_role", "fair_twin_source"})
@@ -290,10 +319,12 @@ PROFILES = {
         "memory_sizes": NEXT_MEMORY_SIZES,
         "memory_pack_sizes": NEXT_MEMORY_PACK_SIZES,
         "replay_depths": (1, 4),
-        "replay_repetitions": REPLAY_REPETITIONS,
+        "replay_repetitions": CONCURRENT_REPLAY_REPETITIONS,
         "replay_seconds": 60,
+        "replay_distributed_seconds": CONCURRENT_REPLAY_DISTRIBUTED_SECONDS,
+        "replay_native_seconds": CONCURRENT_REPLAY_NATIVE_SECONDS,
         # Measured campaign-D replay cases spanned about 150 s each; 240 s is
-        # the planning bound of one replay case on this window.
+        # the planning bound of one concurrent replay case on this window.
         "replay_cell_seconds": 240,
         "in_memory_bytes": CLOUD_IN_MEMORY_BYTES,
         "in_memory_keys_max": NEXT_IN_MEMORY_KEYS_MAX,
@@ -712,7 +743,7 @@ def _twin(jobs, source, profile):
         # The native replay completes the same repetitions sooner; only its
         # wall-clock sanity gate moves. The leased value is kept beside it so
         # comparison.csv can state the pair.
-        twin["minimum_measurement_seconds"] = NATIVE_REPLAY_MINIMUM_SECONDS
+        twin["minimum_measurement_seconds"] = replay_native_gate(profile)
         twin["replay_source_minimum_seconds"] = source[
             "minimum_measurement_seconds"]
         # The replay driver requires one client shard; its read concurrency is
@@ -1369,6 +1400,22 @@ def next_q5_jobs(profile):
     return jobs
 
 
+def replay_case_bound(job, profile):
+    """Planning bound of one replay case at the profile's repetitions.
+
+    The serial depth-4 case is the measured worst shape, and the whole client
+    lifetime scales with the count: preload, the measured window and the final
+    verification of every row all repeat. A concurrent case stays inside the
+    profile's planning bound.
+    """
+    bound = profile["replay_cell_seconds"]
+    if job["concurrency"] == 1:
+        bound = max(bound, math.ceil(REPLAY_SERIAL_CASE_SECONDS
+                                     * profile["replay_repetitions"]
+                                     / REPLAY_REPETITIONS))
+    return bound
+
+
 def next_q6_jobs(profile):
     """Q6 Sui replay: concurrent read callers against the serial control.
 
@@ -1399,15 +1446,22 @@ def next_q6_jobs(profile):
                 if is_desktop(profile):
                     job["minimum_measurement_seconds"] = profile["replay_seconds"]
                 else:
-                    job["minimum_measurement_seconds"] = (
-                        DISTRIBUTED_REPLAY_MINIMUM_SECONDS)
+                    # The gate is at most half the measured duration of the same
+                    # shape: 36.5 s measured for depth 1 with 8 callers and
+                    # 14.531 s for depth 4, both at 4,096 repetitions, so a
+                    # raised count moves the gate with the measurement.
+                    gate = profile.get("replay_distributed_seconds",
+                                       DISTRIBUTED_REPLAY_MINIMUM_SECONDS)
+                    native_gate = replay_native_gate(profile)
+                    job["minimum_measurement_seconds"] = gate
                     job["replay_gate_deviation"] = (
-                        "declared:minimum_measurement_seconds="
-                        f"{DISTRIBUTED_REPLAY_MINIMUM_SECONDS} (gate at most "
-                        "half the measured 36.5 s of q6-replay-k1-c8-o1); "
-                        f"repetitions={profile['replay_repetitions']} unchanged; "
-                        f"native twin stays {NATIVE_REPLAY_MINIMUM_SECONDS} s")
-                job["fair_replay_cell_seconds"] = profile["replay_cell_seconds"]
+                        f"declared:minimum_measurement_seconds={gate} (gate at "
+                        "most half the measured duration of this shape: 36.5 s "
+                        "for depth 1 and 14.531 s for depth 4, both with 8 "
+                        "callers at 4,096 repetitions); "
+                        f"repetitions={profile['replay_repetitions']} equal on "
+                        f"both backends; native twin stays {native_gate} s")
+                job["fair_replay_cell_seconds"] = replay_case_bound(job, profile)
                 job["replay_node_db_id"] = 0
                 job["measurement_sizing"] = {"case_deadline_seconds": 600}
                 job["cohort"] = "q6"
@@ -1620,7 +1674,7 @@ def validate_matrix(profile_name, jobs=None):
         raise ValueError("duplicate fair case ID")
     for job in jobs:
         _validate_cell(profile, job)
-    _validate_twins(jobs)
+    _validate_twins(jobs, profile)
     _validate_profile(profile, jobs)
     return {"profile": profile_name, "launchable": profile["launchable"],
             "cells": len(jobs)}
@@ -1762,7 +1816,7 @@ def _validate_cell(profile, job):
             raise ValueError("a put_batch cell must admit its batch in the owner limits")
 
 
-def _validate_twins(jobs):
+def _validate_twins(jobs, profile):
     by_id = {job["case_id"]: job for job in jobs}
     sources = [job for job in jobs if job.get("fair_role") == "source"]
     twins = [job for job in jobs if job.get("fair_role") == "native_twin"]
@@ -1780,7 +1834,7 @@ def _validate_twins(jobs):
         source = by_id.get(twin["fair_twin_source"])
         if source is None:
             raise ValueError("native twin names an unknown source cell")
-        _admit_twin_equality(source, twin)
+        _admit_twin_equality(source, twin, profile)
     packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
     arms = [job for job in jobs
             if job.get("fair_role") in ("publication_arm", "poll_arm")]
@@ -1830,7 +1884,7 @@ def _admit_pack_equality(control, pack):
         raise ValueError("frame-packing arm added fields: " + ", ".join(sorted(extra)))
 
 
-def _admit_twin_equality(source, twin):
+def _admit_twin_equality(source, twin, profile):
     """Twins differ only in the documented backend and identity fields."""
     for field, value in TWIN_REPLACED.items():
         if twin.get(field) != value:
@@ -1841,11 +1895,12 @@ def _admit_twin_equality(source, twin):
     # The one reviewed deviation: a native replay's wall-clock gate is lower
     # while repetitions, trace and every work field stay matched.
     gate = twin.get("case_kind") == "mainnet_replay" and twin["backend"] == "native"
+    native_gate = replay_native_gate(profile)
     for field in source:
         if field in TWIN_DROPPED or field in TWIN_REPLACED or field in TWIN_IDENTITY:
             continue
         if gate and field == "minimum_measurement_seconds":
-            if twin.get(field) != NATIVE_REPLAY_MINIMUM_SECONDS:
+            if twin.get(field) != native_gate:
                 raise ValueError("native replay minimum differs from the reviewed gate")
             continue
         if twin.get(field) != source[field]:
@@ -2380,6 +2435,13 @@ def _reservation_hours(cell_seconds_total):
 REMAINDER_WINDOWS = {
     "fair_cloudfit_mem_native": (("fair_question", "q6"),
                                  ("case_kind", "mainnet_replay")),
+    # Window 2 of the reduced campaign stopped at the first depth-4
+    # eight-caller cell: its 14.531 s measurement was shorter than the 15 s
+    # gate. Depth 4 compares its serial arm with the eight-caller arm under
+    # identical conditions, so both arms repeat at the raised count instead of
+    # pairing 4,096 repetitions against 6,144; the other 30 cells are skipped.
+    "fair_nextreduced_mem_1": (("fair_question", "q6"),
+                               ("case_kind", "mainnet_replay")),
 }
 # The exact native replay labels the reviewed remainder still needs. The first
 # remainder window was stopped by the native duration gate; this list is
@@ -2391,6 +2453,7 @@ REMAINDER_LABELS = {
         "replay-k4-o1", "replay-k4-o2", "replay-k4-o5",
         "replay-k8-o1", "replay-k8-o2", "replay-k8-o5",
     ),
+    "fair_nextreduced_mem_1": ("replay-k4-c1-o1", "replay-k4-c8-o1"),
 }
 
 
@@ -2947,8 +3010,9 @@ def twin_parity(profile_name):
             # The one reviewed deviation: the native replay's wall-clock
             # minimum is lower, while repetitions and every work field match.
             gate = delta.pop("minimum_measurement_seconds", None)
+            native_gate = replay_native_gate(profile_for(profile_name))
             if gate is not None and not (
-                    gate.get("native") == NATIVE_REPLAY_MINIMUM_SECONDS
+                    gate.get("native") == native_gate
                     and gate.get("distributed") == source.get(
                         "minimum_measurement_seconds")):
                 delta["minimum_measurement_seconds"] = gate
