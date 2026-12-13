@@ -508,6 +508,11 @@ impl Admission {
         }
         let deadline = Instant::now() + self.timeout;
         let mut budget = self.budget.lock();
+        debug_assert_eq!(
+            self.partitions,
+            budget.checkpoint.partition_batches.len(),
+            "the partition count cached at open matches the admission ledger"
+        );
         healthy()?;
         if budget.closed {
             return Err(self.closed_error());

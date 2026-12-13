@@ -568,8 +568,9 @@ fn check_members(batches: &[CompleteBatch]) -> Result<(), GroupError> {
     // check must not allocate for the usual one- to eight-member frame. The
     // sort keeps the bounded-group bound (max_batches is a caller-supplied
     // limit) without the two tree allocations a BTreeSet pair paid per frame.
-    // Both duplicate classes reject the group; a group that carries both
-    // reports the identity class.
+    // A group that mixes database or epoch reports `MixedAuthority` first;
+    // otherwise a group that carries both duplicate classes reports the
+    // identity class.
     let mut identities: SmallVec<[BatchId; 8]> = SmallVec::new();
     let mut versions: SmallVec<[BatchVersion; 8]> = SmallVec::new();
     for batch in batches {

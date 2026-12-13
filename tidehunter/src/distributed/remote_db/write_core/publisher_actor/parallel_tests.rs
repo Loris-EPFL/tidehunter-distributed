@@ -557,3 +557,86 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let _ = hole.join();
     db.shutdown().expect("the database shuts down");
 }
+
+/// The publication gate re-checks its predecessor under that predecessor's
+/// guard. The re-check must be generation aware: a resolved sequence whose slot
+/// was recycled reads `None` from `resolution` (the slot now names another
+/// generation) but `resolved` must report it resolved, because a newer
+/// generation proves the sequence returned its credit. This pins the predicate
+/// the gate depends on.
+#[test]
+fn a_recycled_slot_proves_its_previous_generation_resolved() {
+    let sequencer = crate::distributed::remote_db::write_core::sequencer::Sequencer::new(1);
+    let first = sequencer.allocate(BatchId {
+        database: [1; 16],
+        operation: [1; 16],
+    });
+    sequencer
+        .transition(first, Resolution::Allocated, super::super::sequencer::Resolution::Durable)
+        .expect("durable");
+    sequencer
+        .transition(first, super::super::sequencer::Resolution::Durable, super::super::sequencer::Resolution::Published)
+        .expect("published");
+    assert!(sequencer.resolved(first), "the published generation resolved");
+    // Recycle the only slot with a newer generation.
+    let second = sequencer.allocate(BatchId {
+        database: [1; 16],
+        operation: [2; 16],
+    });
+    assert_eq!(second, first + 1);
+    assert_eq!(
+        sequencer.resolution(first),
+        None,
+        "a recycled slot names no state for the previous generation"
+    );
+    assert!(
+        sequencer.resolved(first),
+        "the newer generation proves the previous one resolved"
+    );
+}
+
+/// A dependent batch over four keys whose predecessors are four one-key
+/// generations submitted without waiting for publication. Every generation must
+/// publish, every key must show the later value, and the stall bound must hold.
+///
+/// The per-pass pop and stall high-water marks are recorded by the tracker
+/// pass, not by the inline per-frame path, so this test asserts the outcome
+/// rather than forcing one interleaving. The c16 batch-32 cell is the forcing
+/// case for the bound.
+#[test]
+fn a_dependent_batch_over_a_queued_window_publishes_within_the_stall_bound() {
+    let fixture = Fixture::new_with_capacity(8).parallel();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let mut queued = Vec::new();
+    for key in 1..=4u32 {
+        queued.push(
+            core.submit(fixture.operation(0, u64::from(key)), vec![put(key, 1)])
+                .expect("the generation is queued"),
+        );
+    }
+    queued.push(
+        core.submit(
+            fixture.operation(0, 9),
+            (1..=4u32).map(|key| put(key, 2)).collect(),
+        )
+        .expect("the dependent batch is queued"),
+    );
+    core.wait_settled().expect("every generation settles");
+    for sequence in 0..queued.len() as u64 {
+        assert_eq!(
+            core.sequencer.resolution(sequence),
+            Some(super::super::sequencer::Resolution::Published),
+            "generation {sequence} published"
+        );
+    }
+    let (_, _, stalled) = core.publication_pops();
+    assert!(
+        stalled <= core.sequencer.capacity().saturating_add(1),
+        "stalled {stalled} inside the stall bound"
+    );
+    for key in 1..=4u32 {
+        assert_eq!(value(&mut db, key), Some(vec![2; 32]), "key {key} is visible");
+    }
+    db.shutdown().expect("the database shuts down");
+}

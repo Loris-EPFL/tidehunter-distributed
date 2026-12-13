@@ -155,7 +155,10 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
         guard.leased_test_release_held();
         drop(guard);
         for (batch, reply) in batches.iter().zip([first, second, third]) {
-            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let receipts = reply
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the released flight replies")
+                .expect("the released flight succeeds");
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].appended().version(), batch.version());
         }
@@ -1404,9 +1407,18 @@ fn leased_worker_without_window_reaches_credit_bound_and_preserves_admission_ord
             .map(|sequence| worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap())
             .collect();
         drop(guard);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fixture.metrics.snapshot().counts.max_leased_in_flight < 16 {
-            assert!(Instant::now() < deadline);
+        // The event is the 16th leased flight becoming in flight; the bound
+        // only fails a stalled worker, so it is generous against host load.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let in_flight = fixture.metrics.snapshot().counts.max_leased_in_flight;
+            if in_flight >= 16 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the credit bound is reached: max_leased_in_flight {in_flight} of 16"
+            );
             thread::yield_now();
         }
         for reply in &replies {

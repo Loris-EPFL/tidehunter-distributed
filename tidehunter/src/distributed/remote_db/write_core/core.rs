@@ -300,6 +300,10 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// the cold-consumer wakes still fire — this proves slot reuse never
     /// deadlocks on a sleeping tracker.
     pub suppress_backlog_wakes: bool,
+    /// Highest `(pops, published, stalled pops)` one publication pass reached. The work bound
+    /// is expressed in dependency edges, so a test asserts pops stay inside it.
+    #[cfg(test)]
+    pub publication_pops: (usize, usize, usize),
     /// One-shot: the next caller's resolution deadline is already expired, so a
     /// held resolution times that caller out on an observed event instead of
     /// after a real delay.
@@ -1102,6 +1106,29 @@ impl WriteCore {
             .as_ref()
             .map(|publication| publication.batch.encoded().len())
             .or_else(|| data.pending.as_ref().map(|pending| pending.encoded_len))
+    }
+
+    /// Highest pop, publication and stall counts one publication pass
+    /// reached, so a test can check the dependency-edge stall bound instead of
+    /// inferring it.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn note_publication_pops(
+        &self,
+        pops: usize,
+        published: usize,
+        stalled: usize,
+    ) {
+        let mut hooks = self.test_hooks.lock();
+        hooks.publication_pops.0 = hooks.publication_pops.0.max(pops);
+        hooks.publication_pops.1 = hooks.publication_pops.1.max(published);
+        hooks.publication_pops.2 = hooks.publication_pops.2.max(stalled);
+    }
+
+    /// Recorded pop, publication and stall high-water marks (see
+    /// [`Self::note_publication_pops`]).
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn publication_pops(&self) -> (usize, usize, usize) {
+        self.test_hooks.lock().publication_pops
     }
 
     /// True once the owner worker has fully processed this generation under
