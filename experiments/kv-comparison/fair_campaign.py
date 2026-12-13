@@ -99,6 +99,8 @@ DIAG_POLL_QUEUES = 4
 DIAG_POLL_MIXES = ("read-uniform", "put-new", "get-many-32")
 DIAG_POLL_CONCURRENCY = (1, 16)
 DIAG_FLOOR_POLL = (0, 4)
+# The poll-0 controls that receive the hand-off spin arm (PR #318).
+DIAG_SPIN_TARGETS = {("put-new", 1), ("put-new", 16), ("read-uniform", 1)}
 DIAG_TRACE_POLL = (0, 4)
 # The whole next window runs with a 24 GiB process cap on both sides. The
 # 16 GiB default produced the measured artifacts (1-owner reads at the lease
@@ -319,6 +321,13 @@ PROFILES = {
         "publication_concurrency": (16,),
         "publication_owners": (1,),
         "publication_value_size": 64,
+        # diag1 measures the batch publication arm; the scalar put-new arm is
+        # redundant with it and with the Q2 put rung.
+        "publication_scalar": False,
+        "publication_batch": True,
+        # The hand-off spin cells are built only when the profile sets this
+        # flag, i.e. after PR #318 merges.
+        "spin_arm": False,
         "poll_mixes": (),
         "poll_concurrency": (),
         "diag_poll": True,
@@ -338,7 +347,7 @@ PROFILES = {
         "in_memory_keys_max": NEXT_IN_MEMORY_KEYS_MAX,
         "closed_loop_calls": 200_000,
         "closed_loop_warmup": 32_768,
-        "omit_questions": ("q3", "q4", "q5"),
+        "omit_questions": ("q3", "q4"),
         "builder": "diag",
         "fleet_order": (("mem", 1), ("mem", 0)),
         "windows": {"default": None},
@@ -482,7 +491,18 @@ PACK_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
 # construction. A control is a source cell with its native twin; an arm gets no
 # twin of its own, and its control's twin is the comparison.
 PUBLICATION_ARM = "parallel_publication"
-PUBLICATION_ARM_OVERRIDES = dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
+# The exact W1 control document and the P arm that flips only the publication
+# switch, so the seal mode and finalization cannot enter the comparison.
+PUBLICATION_CONTROL_OVERRIDES = {"parallel_publication": False,
+                                 "publication_defer_finalize": False,
+                                 "leased_seal_mode": "work_conserving"}
+PUBLICATION_ARM_OVERRIDES = {"parallel_publication": True,
+                             "publication_defer_finalize": False,
+                             "leased_seal_mode": "work_conserving"}
+# The opt-in bounded spin on the two write hand-off waits (PR #318), 20 us,
+# against the poll-0 control.
+SPIN_ARM = "handoff_spin"
+SPIN_ARM_OVERRIDES = {"inbox_spin_us": 20, "ack_spin_us": 20}
 POLL_ARM = "poll_queues"
 ARM_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
                           "fair_role", "fair_arm", "fair_label",
@@ -724,6 +744,25 @@ def _poll_arm(jobs, control, question, queues=NEXT_POLL_QUEUES,
         profile=(f"{control['selection']}-{question}-{arm['fair_label']}-"
                  f"{control['backend']}-r{control['repeat']}"),
         repeat=control["repeat"], **overrides)
+
+
+def _spin_arm(jobs, control, question):
+    """One hand-off-spin cell that differs from its poll-0 control only in the
+    two opt-in spin budgets."""
+    if control.get("fair_role") != "source" or control["backend"] == "native":
+        raise ValueError("a spin arm needs a distributed source control")
+    arm = {key: copy.deepcopy(value) for key, value in control.items()
+           if key not in ARM_IDENTITY}
+    arm.update(fair_role="spin_arm", fair_arm=SPIN_ARM,
+               fair_label=control["fair_label"] + "-spin20",
+               fair_control_case=control["case_id"],
+               remote_config_overrides=copy.deepcopy(SPIN_ARM_OVERRIDES))
+    return cloud_campaign._clone_job(
+        jobs, control["selection"], arm, control["group"],
+        case_label=f"{question}-{arm['fair_label']}",
+        profile=(f"{control['selection']}-{question}-{arm['fair_label']}-"
+                 f"{control['backend']}-r{control['repeat']}"),
+        repeat=control["repeat"])
 
 
 def _arm_cell(jobs, control, question):
@@ -1106,7 +1145,9 @@ def next_q1_jobs(profile):
 
 
 def next_publication_jobs(profile):
-    """The P publication arm against the prepared D default at c16/c36 puts."""
+    """The P publication arm against the explicit D control at c16/c36 puts."""
+    if profile.get("publication_scalar") is False:
+        return []
     jobs = []
     value_size = profile.get("publication_value_size", 1024)
     keys = in_memory_keys(profile, value_size)
@@ -1118,6 +1159,8 @@ def next_publication_jobs(profile):
                        "mix": cloud_campaign.mix(put=100),
                        "put_key_policy": "new"}, concurrency)
             shape["value_size"] = value_size
+            shape["remote_config_overrides"] = copy.deepcopy(
+                PUBLICATION_CONTROL_OVERRIDES)
             for repeat in _repeat_range(profile):
                 control = _cell(jobs, profile, "q1", label, owners=owners,
                                 backend=distributed_backend(profile),
@@ -1339,6 +1382,9 @@ def diag_poll_jobs(profile):
             _paired(jobs, [control], profile)
             _poll_arm(jobs, control, "q1", queues=DIAG_POLL_QUEUES,
                       polled_writes=True)
+            if (profile.get("spin_arm")
+                    and (name, concurrency) in DIAG_SPIN_TARGETS):
+                _spin_arm(jobs, control, "q1")
     return jobs
 
 
@@ -1389,8 +1435,39 @@ def diag_kernel_jobs(profile):
     return jobs
 
 
+def diag_publication_batch_jobs(profile):
+    """The Q5 batch-32 c16 publication arm: D control, P arm, native twin.
+
+    The frame-write analysis found no frame-write defect and put the client
+    share on the serial publication arm, so this is the batch shape that
+    carried the 555 us frame write at c16.
+    """
+    if not profile.get("publication_batch"):
+        return []
+    jobs = []
+    keys = in_memory_keys(profile, 1024)
+    shape = {"keys": keys, "value_size": 1024, "concurrency": 16,
+             "batch_size": 32, "distribution": "uniform",
+             "mix": cloud_campaign.mix(put_batch=100),
+             # The owner completes batches up to 32 operations by default.
+             "batch_limits": {"max_operations": 32,
+                              "max_encoded_bytes": max(3 * 1024**2,
+                                                       (1024 + 64) * 32 + 4096)},
+             "put_key_policy": "new",
+             "remote_config_overrides": copy.deepcopy(
+                 PUBLICATION_CONTROL_OVERRIDES)}
+    for repeat in _repeat_range(profile):
+        control = _cell(jobs, profile, "q5", "diag-pub-batch32-c16-o1",
+                        owners=1, backend=distributed_backend(profile),
+                        shape=shape, repeat=repeat)
+        _paired(jobs, [control], profile)
+        _publication_arm(jobs, control, "q5")
+    return jobs
+
+
 DIAG_BUILDERS = (diag_poll_jobs, next_q2_jobs, next_memory_jobs,
-                 next_q6_jobs, next_publication_jobs, diag_kernel_jobs)
+                 next_q6_jobs, next_publication_jobs,
+                 diag_publication_batch_jobs, diag_kernel_jobs)
 NEXT_BUILDERS = (next_q1_jobs, next_publication_jobs, next_poll_jobs,
                  next_get_many_poll_jobs, next_q2_jobs, next_q5_jobs,
                  next_q6_jobs, next_memory_jobs)
@@ -1488,11 +1565,16 @@ def _validate_cell(profile, job):
             raise ValueError("the Q1 pack arm covers pure-read or pure-put cells only")
     if job.get("fair_role") == "pack_arm" and "frame_packing" not in job:
         raise ValueError("a pack arm must state frame_packing")
-    if job.get("fair_role") in ("publication_arm", "poll_arm"):
+    if job.get("fair_role") in ("publication_arm", "poll_arm", "spin_arm"):
         arm = job.get("fair_arm")
         if arm == PUBLICATION_ARM:
             if job.get("remote_config_overrides") != PUBLICATION_ARM_OVERRIDES:
                 raise ValueError("publication arm lacks the reviewed P overrides")
+        elif arm == SPIN_ARM:
+            if job.get("remote_config_overrides") != SPIN_ARM_OVERRIDES:
+                raise ValueError("spin arm lacks the reviewed spin budgets")
+            if job.get("live_poll_queues") not in (None, 0):
+                raise ValueError("spin arm must keep its poll-0 control")
         elif arm == POLL_ARM:
             if job.get("live_poll_queues") not in (NEXT_POLL_QUEUES,
                                                    NEXT_GET_MANY_POLL_QUEUES):
