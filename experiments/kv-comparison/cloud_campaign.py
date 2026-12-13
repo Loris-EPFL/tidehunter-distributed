@@ -5819,7 +5819,8 @@ def replay_gate_columns(job):
         return {"replay_minimum_seconds": None, "replay_gate_deviation": None}
     minimum = job.get("minimum_measurement_seconds")
     if job.get("backend") != "native":
-        return {"replay_minimum_seconds": minimum, "replay_gate_deviation": None}
+        return {"replay_minimum_seconds": minimum,
+                "replay_gate_deviation": job.get("replay_gate_deviation")}
     source = job.get("replay_source_minimum_seconds")
     return {"replay_minimum_seconds": minimum,
             "replay_gate_deviation": (

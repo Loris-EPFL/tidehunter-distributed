@@ -914,6 +914,41 @@ class FairMatrix(unittest.TestCase):
                 self.assertEqual(job["workload"]["iodepth"], 1)
                 self.assertEqual(set(job["roles"]), {"coordinator", "owner"})
 
+    def test_the_diag1_window_runs_all_25_cells(self):
+        document = fair_campaign.plan("diag1")
+        window = next(row for row in document["windows"]
+                      if row["fleet"] == "fair_diag1_mem_1")
+        self.assertEqual(window["case_count"], 25)
+        self.assertEqual(window["skip_case_ids"], [])
+        self.assertFalse(window.get("reviewed_remainder", False))
+        self.assertEqual(window["spec"]["matrix_sha256"],
+                         fair_campaign.cloud_spec(
+                             "fair_diag1_mem_1")["matrix_sha256"])
+
+    def test_the_concurrent_get_replay_declares_the_fifteen_second_gate(self):
+        for profile in ("diag1", "next"):
+            jobs = fair_campaign.matrix(profile)
+            replay = [job for job in jobs
+                      if job.get("case_kind") == "mainnet_replay"]
+            self.assertTrue(replay)
+            sources = {job["case_id"]: job for job in replay}
+            for job in replay:
+                self.assertEqual(job["repetitions"], 4096)
+                if job["backend"] == "native":
+                    self.assertEqual(job["minimum_measurement_seconds"], 5)
+                    source = sources[job["fair_twin_source"]]
+                    self.assertEqual(source["minimum_measurement_seconds"], 15)
+                    row = cloud_campaign.replay_gate_columns(job)
+                    self.assertIn("native=5", row["replay_gate_deviation"])
+                    self.assertIn("distributed=15", row["replay_gate_deviation"])
+                else:
+                    self.assertEqual(job["minimum_measurement_seconds"], 15)
+                    self.assertIn("repetitions=4096",
+                                  job["replay_gate_deviation"])
+                    row = cloud_campaign.replay_gate_columns(job)
+                    self.assertEqual(row["replay_minimum_seconds"], 15)
+                    self.assertIn("15", row["replay_gate_deviation"])
+
     def test_a_plan_starting_at_the_stop_admits_no_window(self):
         stop = fair_campaign.fair_budget_document()["campaign"]["watch_stop_usd"]
         document = fair_campaign.plan("next", spent_cents=int(stop * 100))
@@ -924,16 +959,8 @@ class FairMatrix(unittest.TestCase):
                             or not row["launchable"]
                             for row in document["windows"]))
 
-    def test_the_inbox_spin_arm_is_opt_in_and_inbox_only(self):
-        self.assertFalse(any(job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM
-                             for job in fair_campaign.matrix("next")))
-        profile = dict(fair_campaign.PROFILES["next"])
-        profile["spin_ab"] = True
-        fair_campaign.PROFILES["tmp-spin"] = profile
-        try:
-            jobs = fair_campaign.matrix("tmp-spin")
-        finally:
-            del fair_campaign.PROFILES["tmp-spin"]
+    def test_the_next_profile_runs_the_inbox_spin_arm(self):
+        jobs = fair_campaign.matrix("next")
         arms = [job for job in jobs
                 if job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM]
         self.assertEqual(len(arms), 3)
@@ -944,6 +971,15 @@ class FairMatrix(unittest.TestCase):
                              {"inbox_spin_us": 20, "ack_spin_us": 0})
             self.assertIn(arm["fair_control_case"], controls)
             self.assertIn(arm.get("live_poll_queues"), (None, 0))
+        profile = dict(fair_campaign.PROFILES["next"])
+        profile["spin_ab"] = False
+        fair_campaign.PROFILES["tmp-no-spin"] = profile
+        try:
+            plain = fair_campaign.matrix("tmp-no-spin")
+        finally:
+            del fair_campaign.PROFILES["tmp-no-spin"]
+        self.assertFalse(any(job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM
+                             for job in plain))
 
     def test_poll_qualification_reads_the_lane_grant_counter(self):
         self.assertEqual(cloud_campaign.poll_unsupported_grants(
