@@ -2662,7 +2662,9 @@ def admit_redrain_arm(job, backend_info):
 
 def admit_publication_arm(job, executed_remote):
     """Verify the executed remote document, not just the plan, selected the arm."""
-    if job.get("selection") not in CAMPAIGN_B_SELECTIONS:
+    fair_selection = (isinstance(job.get("selection"), str)
+                      and job["selection"].startswith("fair_"))
+    if job.get("selection") not in CAMPAIGN_B_SELECTIONS and not fair_selection:
         return
     mismatch = ValueError("executed remote config does not match the planned publication arm")
     overrides = job.get("remote_config_overrides") or {}
@@ -3473,6 +3475,8 @@ def _focused_exact(actual, expected):
     return actual == expected
 
 
+# The nvmeof kinds run a fabric floor or a stage trace on a prepared namespace;
+# their schema is owned by experiments/gcp-rdma/nvmeof_path_probe.py.
 FLOOR_CASE_KINDS = ("net_floor", "ssd_floor", "fio_floor", "ssd_write_floor",
                     "nvmeof_floor", "nvmeof_stage_trace")
 NET_FLOOR_TOOLS = ("ib_send_lat", "ib_read_lat", "ib_write_lat", "fi_pingpong", "tcp_rtt",
@@ -3787,8 +3791,14 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         if protocol_key(selected) != protocol_key(expected):
             raise ValueError("runtime transport differs from research case provider/security")
         options["transport"] = selected
-    if job.get("selection") in (REDRAIN_AB_SELECTION, *CAMPAIGN_B_SELECTIONS) and "remote_config_overrides" in job:
-        # The exact focused job binds the override. Keep unrelated typed options.
+    fair_selection = (isinstance(job.get("selection"), str)
+                      and job["selection"].startswith("fair_"))
+    if (fair_selection
+            or job.get("selection") in (REDRAIN_AB_SELECTION, *CAMPAIGN_B_SELECTIONS)) \
+            and "remote_config_overrides" in job:
+        # The exact reviewed job binds the override. The prepared document
+        # carries the prepare-process defaults (the single-writer publication),
+        # so an engine arm states its switches here and the engine opens them.
         remote = dict(options["external_remote_config"])
         for key, value in job["remote_config_overrides"].items():
             remote[key] = {**remote.get(key, {}), **value} if isinstance(value, dict) else value
@@ -5777,11 +5787,58 @@ def replay_gate_columns(job):
                 f"; repetitions={job.get('repetitions')} unchanged")}
 
 
+def repeat_spread(results):
+    """Per-cell min/max of the case rate and API p99 across repetitions.
+
+    A cell is one fair label on one evaluated backend; its repetitions are the
+    `repeat` rows. Rows are per population, so the spread repeats on every
+    population row of the cell. The ratio is stated only when at least two
+    repetitions carry a rate.
+    """
+    cells = {}
+    for result in results:
+        job, metrics = result["job"], result.get("metrics") or {}
+        label = job.get("fair_label")
+        if not label:
+            continue
+        entry = cells.setdefault((label, comparison_backend(job)),
+                                 {"repeats": set(), "rates": [], "p99": []})
+        entry["repeats"].add(job["repeat"])
+        rate = metrics.get("success_calls_per_second")
+        if isinstance(rate, (int, float)):
+            entry["rates"].append(float(rate))
+        p99 = [population["api_ns"]["p99"]
+               for population in metrics.get("populations") or []
+               if isinstance(population.get("api_ns"), dict)
+               and population["api_ns"].get("p99") is not None]
+        if p99:
+            entry["p99"].append(max(p99) / 1000)
+    spread = {}
+    for key, entry in cells.items():
+        rates, p99 = entry["rates"], entry["p99"]
+        spread[key] = {
+            "repeat_count": len(entry["repeats"]),
+            "repeat_calls_per_second_min": min(rates) if rates else None,
+            "repeat_calls_per_second_max": max(rates) if rates else None,
+            "repeat_calls_per_second_spread_ratio": (
+                max(rates) / min(rates)
+                if len(rates) >= 2 and min(rates) > 0 else None),
+            "repeat_api_p99_us_min": min(p99) if p99 else None,
+            "repeat_api_p99_us_max": max(p99) if p99 else None,
+        }
+    return spread
+
+
 def write_csv_report(root, results):
     planned_repeats = sorted({row["job"]["repeat"] for row in results})
     repetition_mode = "single" if len(planned_repeats) == 1 else "multiple"
+    spread = repeat_spread(results)
     fields = ["case_id", "status", "backend", "ack_contract", "durability_tier", "native_durability", "nvmeof_target", "requested_target_cache", "cohort", "profile", "repeat",
-              "planned_independent_repetitions", "repetition_mode", "timing_stddev_scope", "value_bytes", "keys",
+              "planned_independent_repetitions", "repetition_mode", "timing_stddev_scope",
+              "repeat_count", "repeat_calls_per_second_min", "repeat_calls_per_second_max",
+              "repeat_calls_per_second_spread_ratio",
+              "repeat_api_p99_us_min", "repeat_api_p99_us_max",
+              "value_bytes", "keys",
               "concurrency", "offered_ops_per_second", "coordinator_cache_bytes",
               "value_cache_size", "observed_calls", "planned_calls",
               "measurement_rows_complete", "measurement_seconds", "measurement_end",
@@ -5830,6 +5887,7 @@ def write_csv_report(root, results):
                 row["placement_policy_name"] = policy.get("name")
                 row["placement_policy_id"] = policy.get("id")
                 row["placement_instances"] = json.dumps(placement.get("instances"), sort_keys=True)
+            row.update(spread.get((job.get("fair_label"), comparison_backend(job)), {}))
             row["ack_contract"] = ack_contract.selected(job["backend"], job.get("ack_contract", "synced"))
             row["durability_tier"] = reported_durability_tier(job)
             row["native_durability"] = job.get("native_durability") if job["backend"] == "native" else None

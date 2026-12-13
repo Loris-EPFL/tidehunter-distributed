@@ -769,5 +769,136 @@ class FairMatrix(unittest.TestCase):
                 total, 0.85 * window["reservation_hours"] * 3600,
                 f"{window['fleet']} models {total / 3600:.2f}h")
 
+    def test_next_matrix_carries_arms_caps_and_repetitions(self):
+        jobs = fair_campaign.matrix("next")
+        self.assertEqual({job["repeat"] for job in jobs}, {0, 1, 2})
+        arms = [job for job in jobs if job.get("fair_role") == "publication_arm"]
+        self.assertTrue(arms)
+        for arm in arms:
+            self.assertEqual(arm["remote_config_overrides"],
+                             fair_campaign.PUBLICATION_ARM_OVERRIDES)
+        controls = {job["case_id"]: job for job in jobs
+                    if job.get("fair_role") == "source"}
+        for arm in arms:
+            self.assertNotIn("remote_config_overrides",
+                             controls[arm["fair_control_case"]])
+        twin_sources = {job["fair_twin_source"] for job in jobs
+                        if job.get("fair_role") == "native_twin"}
+        self.assertFalse({arm["case_id"] for arm in arms} & twin_sources)
+        packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
+        self.assertTrue(any((job.get("mix") or {}).get("read") == 100
+                            for job in packs))
+        ladder = [job for job in jobs if job["fair_question"] == "q2"]
+        self.assertTrue(ladder)
+        for job in ladder:
+            self.assertEqual(job["client_shards"], 8)
+            self.assertEqual(job["execution"], {"queue_capacity": 1024})
+        self.assertEqual(
+            fair_campaign.cloud_spec("fair_next_mem_1")["fleet_memory_mib"],
+            24 * 1024)
+
+    def test_fair_publication_arm_binds_the_prepared_document(self):
+        jobs = fair_campaign.matrix("next")
+        arm = next(job for job in jobs
+                   if job.get("fair_role") == "publication_arm")
+        control = next(job for job in jobs
+                       if job["case_id"] == arm["fair_control_case"])
+        prepared = {"parallel_publication": False,
+                    "publication_defer_finalize": False,
+                    "leased_seal_mode": "work_conserving"}
+        configs = {}
+        for job in (arm, control):
+            config = cloud_campaign.make_run_config(
+                job, Path("/tmp/fair-publication-arm"),
+                {"external_remote_config": dict(prepared)}, "revision")
+            configs[job["case_id"]] = config["backend"]["options"]["external_remote_config"]
+        self.assertIs(configs[arm["case_id"]]["parallel_publication"], True)
+        self.assertIs(configs[arm["case_id"]]["publication_defer_finalize"], True)
+        self.assertIs(configs[control["case_id"]]["parallel_publication"], False)
+        cloud_campaign.admit_publication_arm(arm, configs[arm["case_id"]])
+        with self.assertRaises(ValueError):
+            cloud_campaign.admit_publication_arm(arm, prepared)
+
+    def test_diag1_measures_each_fix_once(self):
+        jobs = fair_campaign.matrix("diag1")
+        self.assertEqual(len(jobs), 37)
+        self.assertEqual({job["repeat"] for job in jobs}, {0})
+        self.assertEqual({job["fair_question"] for job in jobs},
+                         {"q1", "q2", "q6"})
+        kernel = [job for job in jobs
+                  if job.get("case_kind") in fair_campaign.DIAG_KERNEL_CASE_KINDS]
+        self.assertEqual(len(kernel), 6)
+        floors = [job for job in kernel if job["case_kind"] == "nvmeof_floor"]
+        self.assertEqual(len(floors), 4)
+        self.assertEqual({job["queue_geometry"]["poll_queues"] for job in floors},
+                         {0, 4})
+        self.assertEqual({job["io_mode"] for job in floors},
+                         {"interrupt", "polled"})
+        poll_arms = [job for job in jobs if job.get("fair_role") == "poll_arm"]
+        self.assertEqual(len(poll_arms), 6)
+        for job in poll_arms:
+            self.assertEqual(job["live_poll_queues"], 4)
+            self.assertTrue(job["live_polled_writes"])
+        publication = [job for job in jobs
+                       if job.get("fair_role") == "publication_arm"]
+        self.assertEqual(len(publication), 1)
+        self.assertEqual(publication[0]["value_size"], 64)
+        self.assertEqual(publication[0]["concurrency"], 16)
+
+    def test_poll_arm_copies_the_control_geometry(self):
+        for profile in ("next", "diag1"):
+            jobs = fair_campaign.matrix(profile)
+            arms = [job for job in jobs if job.get("fair_role") == "poll_arm"]
+            self.assertTrue(arms)
+            for arm in arms:
+                control = next(job for job in jobs
+                               if job["case_id"] == arm["fair_control_case"])
+                for name in ("read_lanes", "live_io_queues",
+                             "live_inline_reads"):
+                    self.assertEqual(arm.get(name), control.get(name))
+                self.assertEqual(control.get("live_io_queues"), 4)
+                self.assertTrue(control.get("live_inline_reads"))
+            diag = [job for job in fair_campaign.matrix("diag1")
+                    if job.get("fair_role") == "poll_arm"]
+            for arm in diag:
+                self.assertEqual(arm["live_poll_queues"],
+                                 fair_campaign.DIAG_POLL_QUEUES)
+                self.assertTrue(arm["live_polled_writes"])
+
+    def test_kernel_cells_match_the_probe_schema(self):
+        jobs = [job for job in fair_campaign.matrix("diag1")
+                if job.get("case_kind") in fair_campaign.DIAG_KERNEL_CASE_KINDS]
+        self.assertEqual(len(jobs), 6)
+        for job in jobs:
+            self.assertEqual(job["nvmeof_route"], "live")
+            self.assertEqual(job["nvmeof_target"], "kernel")
+            self.assertEqual(job["workload"]["bs"], 4096)
+            if job["case_kind"] == "nvmeof_floor":
+                self.assertIs(job["workload"]["direct"], True)
+                self.assertEqual(job["workload"]["iodepth"], [1, 4, 16])
+                self.assertIn("namespace_bytes", job["warm"])
+            else:
+                self.assertEqual(job["workload"]["iodepth"], 1)
+                self.assertEqual(set(job["roles"]), {"coordinator", "owner"})
+
+    def test_repeat_spread_states_each_cell_min_max(self):
+        def case(repeat, rate, p99_ns):
+            return {"job": {"fair_label": "read-uniform-s1024-c8-o1",
+                            "backend": "native", "repeat": repeat},
+                    "metrics": {"success_calls_per_second": rate,
+                                "populations": [{"api_ns": {"p99": p99_ns}}]}}
+        key = ("read-uniform-s1024-c8-o1", "native")
+        entry = cloud_campaign.repeat_spread(
+            [case(0, 100.0, 2000), case(1, 80.0, 3000)])[key]
+        self.assertEqual(entry["repeat_count"], 2)
+        self.assertEqual(entry["repeat_calls_per_second_min"], 80.0)
+        self.assertEqual(entry["repeat_calls_per_second_max"], 100.0)
+        self.assertEqual(entry["repeat_calls_per_second_spread_ratio"], 1.25)
+        self.assertEqual(entry["repeat_api_p99_us_min"], 2.0)
+        self.assertEqual(entry["repeat_api_p99_us_max"], 3.0)
+        single = cloud_campaign.repeat_spread([case(0, 100.0, 2000)])[key]
+        self.assertEqual(single["repeat_count"], 1)
+        self.assertIsNone(single["repeat_calls_per_second_spread_ratio"])
+
 if __name__ == "__main__":
     unittest.main()
