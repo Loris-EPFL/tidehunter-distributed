@@ -184,7 +184,6 @@ def prepare_tier(binary, args, tier, poll_queues, index):
         "transport": {"kind": "tcp"},
         "durability_tier": tier,
         "owner_wal_geometry": "research",
-        "owner_wal_file_bytes": args.owner_wal_bytes,
         "max_batches_per_partition": 16384,
         "max_admitted_batches": 16384,
         "coordinator_cache_bytes": 4 * 1024 * 1024,
@@ -205,6 +204,8 @@ def prepare_tier(binary, args, tier, poll_queues, index):
             "queue_geometry": geometry,
         },
     }
+    if args.owner_wal_bytes is not None:
+        prep["owner_wal_file_bytes"] = args.owner_wal_bytes
     prep_path = directory / "prepare.json"
     dump(prep_path, prep)
     run([binary, "--prepare-external-case", prep_path, "--output", prepared],
@@ -456,7 +457,8 @@ def main(argv=None):
     parser.add_argument("--poll-queues", default="1,2,4")
     parser.add_argument("--tiers", default="native,synchronous")
     parser.add_argument("--seconds", type=int, default=180)
-    parser.add_argument("--owner-wal-bytes", type=int, default=8 * 1024 * 1024)
+    parser.add_argument("--owner-wal-bytes", type=int, default=None,
+                        help="owner WAL member bytes; default uses the engine's admitted size")
     parser.add_argument("--polled-writes", action="store_true")
     parser.add_argument("--no-controller-loss", action="store_true")
     parser.add_argument("--keep", action="store_true")
