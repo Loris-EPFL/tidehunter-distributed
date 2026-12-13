@@ -153,6 +153,18 @@ class CampaignTargetsTests(unittest.TestCase):
         result, _ = self.connect_with({}, {'requested': None, 'observed': good['observed']})
         self.assertRegex(str(result), 'queue geometry')
 
+    def test_connect_requests_poll_queues_and_verifies_them(self):
+        want = {'nr_io_queues': 1, 'nr_poll_queues': 4, 'queue_size': 32}
+        result, connect = self.connect_with(
+            {'nr_io_queues': 1, 'queue_size': 32, 'nr_poll_queues': 4},
+            {'requested': want, 'observed': {'queue_count': 6, 'sqsize': 31}})
+        self.assertEqual(result['queue_geometry_requested'], want)
+        self.assertEqual(connect.call_args.args[0].nr_poll_queues, 4)
+        result, _ = self.connect_with(
+            {'nr_io_queues': 1, 'queue_size': 32, 'nr_poll_queues': 4},
+            {'requested': want, 'observed': {'queue_count': 5, 'sqsize': 31}})
+        self.assertRegex(str(result), 'queue geometry')
+
     def test_connect_override_is_paired_and_verified(self):
         want = {'nr_io_queues': 1, 'queue_size': 32}
         result, connect = self.connect_with(want, {'requested': want, 'observed': {'queue_count': 2, 'sqsize': 31}})

@@ -337,6 +337,26 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 manage.verify_queue_geometry(ctrl, (4, 128))
 
+    def test_poll_queues_request_is_bounded(self):
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace()), 0)
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace(nr_poll_queues=None)), 0)
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace(nr_poll_queues=4)), 4)
+        for bad in (5, -1, True, '4'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                manage.poll_queues_request(SimpleNamespace(nr_poll_queues=bad))
+
+    def test_requested_geometry_includes_poll_queues_in_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = Path(tmp)
+            (ctrl / 'queue_count').write_text('6\n')
+            (ctrl / 'sqsize').write_text('31\n')
+            self.assertEqual(manage.verify_queue_geometry(ctrl, (1, 32), 4), {
+                'requested': {'nr_io_queues': 1, 'nr_poll_queues': 4, 'queue_size': 32},
+                'observed': {'queue_count': 6, 'sqsize': 31}})
+            (ctrl / 'queue_count').write_text('5\n')
+            with self.assertRaises(ValueError):
+                manage.verify_queue_geometry(ctrl, (1, 32), 4)
+
     def test_queue_geometry_request_defaults_to_4x128_and_overrides_are_paired_and_bounded(self):
         self.assertEqual(manage.queue_geometry_request(SimpleNamespace()), (4, 128))
         self.assertEqual(manage.queue_geometry_request(SimpleNamespace(nr_io_queues=None, queue_size=None)), (4, 128))
@@ -405,6 +425,16 @@ class SafetyTests(unittest.TestCase):
         self.assertIn('queue geometry', error)
         connect = next(c for c in commands if c[1] == 'connect')
         self.assertEqual((connect[connect.index('-i') + 1], connect[connect.index('-Q') + 1]), ('1', '32'))
+
+    def test_host_connect_poll_override_sends_minus_p_and_records_it(self):
+        error, state, commands, disconnect = self.host_connect_with(
+            6, 31, nr_io_queues=1, queue_size=32, nr_poll_queues=4)
+        self.assertIn('write protection', error)
+        connect = next(c for c in commands if c[1] == 'connect')
+        self.assertEqual(connect[connect.index('-P') + 1], '4')
+        self.assertEqual(state['queue_geometry']['requested'],
+                         {'nr_io_queues': 1, 'queue_size': 32, 'nr_poll_queues': 4})
+        disconnect.assert_called_once()
 
     def test_trace_recovery_refuses_replaced_instance(self):
         with tempfile.TemporaryDirectory() as tmp:
