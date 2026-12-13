@@ -274,6 +274,34 @@ class PermissionQuotaRetry(unittest.TestCase):
             api._request('GET', 'https://storage.googleapis.com/x')
         self.assertEqual(len(calls), 1)
 
+    def test_a_local_deadline_stops_the_request_without_a_retry(self):
+        # A caller-owned deadline is not a transient failure: the provider
+        # raises it once, nothing retries it, and it is not wrapped.
+        open_, calls = self.opener([200])
+        tokens = []
+        def token():
+            tokens.append('mint')
+            raise gcp_api.DeadlineExpired('artifact transfer deadline expired')
+        api = gcp_api.GoogleApi('mysten-research', token_provider=token, opener=open_)
+        with mock.patch.object(gcp_api.time, 'sleep') as sleep:
+            with self.assertRaisesRegex(gcp_api.DeadlineExpired, 'deadline expired'):
+                api._request('GET', 'https://storage.googleapis.com/x', read_retries=3)
+        self.assertEqual(tokens, ['mint'])
+        sleep.assert_not_called()
+        self.assertEqual(calls, [])
+
+    def test_a_transient_download_timeout_is_retried_and_wrapped(self):
+        calls = []
+        def open_(req, timeout):
+            calls.append(req.full_url)
+            raise TimeoutError('tls handshake timed out')
+        api = gcp_api.GoogleApi('mysten-research', token_provider=lambda: 't', opener=open_)
+        with mock.patch.object(gcp_api.time, 'sleep') as sleep:
+            with self.assertRaisesRegex(gcp_api.ApiError, 'tls handshake timed out'):
+                api._request('GET', 'https://storage.googleapis.com/x', read_retries=3)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+
 
 if __name__ == '__main__':
     unittest.main()

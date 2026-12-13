@@ -49,6 +49,10 @@ class ApiError(RuntimeError):
         super().__init__(f'Google API {status}: {message}')
 
 
+class DeadlineExpired(TimeoutError):
+    """A caller-owned deadline expired; the request is not retried."""
+
+
 class _TransientUploadError(RuntimeError):
     """A resumable request that can be retried without losing committed bytes."""
 
@@ -290,6 +294,10 @@ class GoogleApi:
                 detail = exc.read().decode('utf-8', 'replace')
                 if exc.code not in (429, 500, 502, 503, 504) or n + 1 == attempts:
                     raise ApiError(exc.code, detail) from exc
+            # A local deadline is not a transient network failure: the token
+            # provider raises it, and retrying only delays the caller's stop.
+            except DeadlineExpired:
+                raise
             # urlopen wraps only connect/send errors as URLError; a peer close
             # while waiting for the response surfaces as a raw ConnectionError.
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:

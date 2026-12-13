@@ -114,7 +114,7 @@ class DelegatedArtifacts(ObjectStore):
     def _remaining(self):
         remaining = self.deadline - time.time()
         if remaining <= 0:
-            raise TimeoutError('artifact transfer deadline expired')
+            raise gcp_api.DeadlineExpired('artifact transfer deadline expired')
         return remaining
 
     def _token(self):
