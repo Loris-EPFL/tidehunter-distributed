@@ -911,6 +911,44 @@ class FairMatrix(unittest.TestCase):
                 self.assertEqual(job["workload"]["iodepth"], 1)
                 self.assertEqual(set(job["roles"]), {"coordinator", "owner"})
 
+    def test_poll_qualification_reads_the_lane_grant_counter(self):
+        self.assertEqual(cloud_campaign.poll_unsupported_grants(
+            {"end": {"live_nvmeof": {"counters": {"lane_poll_unsupported_grants": 0}}}}), 0)
+        self.assertEqual(cloud_campaign.poll_unsupported_grants(
+            {"qualification": {"live_nvmeof": {"samples": {"lane_poll_unsupported_grants": 3}}}}), 3)
+        self.assertIsNone(cloud_campaign.poll_unsupported_grants(
+            {"end": {"live_nvmeof": {"counters": {}}}}))
+        # The scalar qualification sample nests the counter beside queue_count.
+        self.assertEqual(cloud_campaign.poll_unsupported_grants(
+            {"native": {"qualification": {"live_nvmeof": {
+                "samples": {"queue_count": 4,
+                            "lane_poll_unsupported_grants": 1}}}}}), 1)
+        self.assertEqual(cloud_campaign.poll_unsupported_grants(
+            {"receipt": {"counters": {"lane_poll_unsupported_grants_total": 2}}}), 2)
+        self.assertEqual(cloud_campaign.poll_unsupported_grants(
+            {"prom": "# TYPE x gauge\nlane_poll_unsupported_grants_total 0\n"}), 0)
+        self.assertEqual(cloud_campaign.poll_unsupported_grants(
+            {"a": {"lane_poll_unsupported_grants": 0},
+             "b": {"lane_poll_unsupported_grants": 3}}), 3)
+        polled = {"backend": "tidehunter_nvme_rdma", "live_poll_queues": 4}
+        zero = cloud_campaign.qualify_live_nvme_route(
+            {"end": {"live_nvmeof": {"counters": {
+                "lane_poll_unsupported_grants": 0}}}}, polled, {})
+        self.assertFalse(any("lane_poll_unsupported_grants" in reason
+                             or "could not use IOPOLL" in reason
+                             for reason in zero["reasons"]))
+        for evidence, needle in (({}, "lane_poll_unsupported_grants"),
+                                 ({"end": {"live_nvmeof": {"counters": {
+                                     "lane_poll_unsupported_grants": 1}}}},
+                                  "could not use IOPOLL")):
+            result = cloud_campaign.qualify_live_nvme_route(evidence, polled, {})
+            self.assertFalse(result["qualified"])
+            self.assertTrue(any(needle in reason for reason in result["reasons"]))
+        non_polled = cloud_campaign.qualify_live_nvme_route(
+            {}, {"backend": "tidehunter_nvme_rdma", "live_poll_queues": 0}, {})
+        self.assertFalse(any("lane_poll_unsupported_grants" in reason
+                             for reason in non_polled["reasons"]))
+
     def test_repeat_spread_states_each_cell_min_max(self):
         def case(repeat, rate, p99_ns):
             return {"job": {"fair_label": "read-uniform-s1024-c8-o1",
