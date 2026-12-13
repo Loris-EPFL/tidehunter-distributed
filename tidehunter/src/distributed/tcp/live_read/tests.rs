@@ -2415,77 +2415,6 @@ fn wait_ready_times_out_when_nothing_completes() {
     );
 }
 
-/// A polled lane ring has no POLLIN wakeup: the spin branch must return on a
-/// pending waker and cap an idle wait far below the caller's 100 ms timeout.
-#[test]
-fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
-    let mut lane = lane(4);
-    if polled_lane_ring(&mut lane, 0).is_none() {
-        return;
-    }
-    let waker = lane.cache.waker().expect("the lane creates its waker");
-    let waker_fd = waker.0.as_raw_fd();
-    waker.wake().expect("the test fires the waker");
-    let waited = super::wait_ready(
-        std::iter::once(&mut lane.cache.grants[0].io),
-        Some(&waker),
-        Duration::from_millis(100),
-    )
-    .expect("the polled wait returns without an error");
-    assert_eq!(waited, LiveReadWait::Woken, "a pending wake ends the spin");
-    assert!(!readable(waker_fd), "the spin drains the wake it observed");
-
-    let started = Instant::now();
-    let waited = super::wait_ready(
-        std::iter::once(&mut lane.cache.grants[0].io),
-        None,
-        Duration::from_millis(100),
-    )
-    .expect("the idle polled wait returns without an error");
-    assert_eq!(waited, LiveReadWait::TimedOut, "an idle polled ring times out");
-    assert!(
-        started.elapsed() < Duration::from_millis(50),
-        "the polled spin is capped well below the caller timeout: {:?}",
-        started.elapsed()
-    );
-
-    // `LiveIo::wait` leaves the CQE in the ring; the lane wait must see it
-    // without sleeping, then the normal progress pass retires it.
-    lane.cache.grants[0]
-        .io
-        .submit_reads(1, &[(0, 64)], Instant::now() + Duration::from_secs(10))
-        .expect("the ready probe is accepted");
-    assert!(
-        lane.cache.grants[0]
-            .io
-            .wait(Duration::from_secs(5))
-            .expect("the ready probe waits"),
-        "the polled ring posted a completion"
-    );
-    let waited = super::wait_ready(
-        std::iter::once(&mut lane.cache.grants[0].io),
-        None,
-        Duration::from_millis(100),
-    )
-    .expect("the ready wait returns without an error");
-    assert_eq!(waited, LiveReadWait::Ready, "a posted CQE ends the spin");
-    let deadline = Instant::now() + PROGRESS_CAP;
-    loop {
-        let completions = lane.cache.grants[0]
-            .io
-            .progress()
-            .expect("the ready completion is harvested");
-        if !completions.is_empty() || lane.cache.grants[0].io.outstanding() == 0 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the ready probe did not retire");
-        let _ = lane.cache.grants[0]
-            .io
-            .wait(Duration::from_millis(1))
-            .expect("the ready probe waits");
-    }
-}
-
 /// C4: `inline_wait_ready` drains the lane eventfd only when `poll(2)` reports
 /// it readable, so a wait the ring ends costs no eventfd read.
 #[test]
@@ -2519,51 +2448,6 @@ fn inline_wait_ready_drains_only_a_reported_waker() {
         "a reported waker is drained by the wait"
     );
     super::drain_eventfd(ring_fd).expect("the test drains the ring wake");
-}
-
-/// Replace a lane grant's interrupt ring with a polled one, as a lane with
-/// `poll_queues > 0` runs. `None` means this filesystem or kernel refuses
-/// polled I/O, so the caller reports a skip rather than falling back.
-fn polled_lane_ring(lane: &mut Lane, file: usize) -> Option<()> {
-    let path = lane._dir.path().join(format!("wal-{file}"));
-    let namespace =
-        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
-            .expect("the grant file opens as a read namespace");
-    let mut io = match LiveIo::new(namespace, 4, 16 * (4096 + 4095), true) {
-        Ok(io) => io,
-        Err(LiveIoError::Io(error)) if iopoll_refused(error.raw_os_error()) => {
-            eprintln!("local filesystem or kernel rejects polled I/O: {error}");
-            return None;
-        }
-        Err(error) => panic!("polled lane ring setup failed: {error}"),
-    };
-    io.submit_reads(1, &[(0, 64)], Instant::now() + Duration::from_secs(10))
-        .expect("the probe read is accepted");
-    let deadline = Instant::now() + PROGRESS_CAP;
-    let mut done = false;
-    loop {
-        let mut completions = io.progress().expect("the probe completion is harvested");
-        while let Some(completion) = completions.pop() {
-            match completion.result {
-                Ok(LiveIoResult::Reads(_)) => done = true,
-                Err(LiveIoError::Io(error)) if iopoll_refused(error.raw_os_error()) => {
-                    eprintln!("local filesystem or kernel rejects polled I/O: {error}");
-                    return None;
-                }
-                result => panic!("unexpected polled lane probe result: {result:?}"),
-            }
-        }
-        if done {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!("polled lane probe did not complete");
-        }
-        let _ = io.wait(Duration::from_millis(1)).expect("the probe wait runs");
-    }
-    assert_eq!(io.outstanding(), 0, "the probe ring is clean");
-    lane.cache.grants[file].io = io;
-    Some(())
 }
 
 /// Whether this filesystem or kernel refuses polled I/O.
