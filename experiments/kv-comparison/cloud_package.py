@@ -36,9 +36,11 @@ FOCUSED_SOURCE_CLOSURE = frozenset({
     "experiments/gcp-rdma/gcp_image_receipt.py", "experiments/gcp-rdma/gcp_qualify_bootstrap.py",
     "experiments/gcp-rdma/gcp_runtime.py", "experiments/gcp-rdma/gcp_bootstrap.py",
     "experiments/gcp-rdma/manual_campaign.py", "experiments/gcp-rdma/workflow_input.py",
+    "experiments/gcp-rdma/nvmeof_path_probe.py",
     "experiments/gcp-rdma/prepare.py", "experiments/gcp-rdma/build-container.sh",
     "experiments/kv-comparison/cloud_package.py", "experiments/kv-comparison/ci_prepare.py",
     "experiments/kv-comparison/cloud_controller.py",
+    "experiments/kv-comparison/kernel_logs.py",
     "experiments/kv-comparison/ack_contract.py",
 })
 VALKEY_COMMIT = "fe8d406c0b5a64ec897f6455e4de684629883764"
@@ -77,6 +79,7 @@ REQUIRED = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.to
             "experiments/gcp-rdma/gcp_live_qualification.py", "experiments/gcp-rdma/gcp_worker.py",
             "experiments/gcp-rdma/gcp_qualify_bootstrap.py", "experiments/kv-comparison/control_execution.py",
             "experiments/kv-comparison/cloud_package.py", "experiments/kv-comparison/cloud_controller.py",
+            "experiments/kv-comparison/kernel_logs.py",
             "experiments/kv-comparison/cloud_campaign.py", "experiments/kv-comparison/cloud_layout.py",
             "experiments/kv-comparison/analyze.py", "experiments/kv-comparison/campaign.py",
             "experiments/kv-comparison/ack_contract.py",

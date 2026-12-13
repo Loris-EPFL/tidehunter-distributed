@@ -102,6 +102,8 @@ async def execute(argv):
 
 
 async def main():
+    shutdown = manual_campaign.Shutdown()
+    shutdown.install()
     try:
         receipt, source = manual_campaign._admit_package(args['package_dir'], args['revision'], args['spec'])
         for field in ('source_sha256', 'binary_sha256', 'manifest_sha256', 'sha256'):
@@ -110,8 +112,10 @@ async def main():
         if source['tree_sha256'] != go['source_tree_sha256']:
             raise ValueError('authorized source tree differs')
         result = await manual_campaign.run(config, execute=execute, watch_stop_usd=watch_stop_usd,
-                                           budget_value=budget_value, **args)
+                                           budget_value=budget_value, shutdown=shutdown, **args)
     except BaseException as error:
+        if isinstance(error, asyncio.CancelledError) and shutdown.signum is not None:
+            error = manual_campaign.CampaignInterrupted(shutdown.signum)
         record(logs / 'original-error.json', {'type': type(error).__name__, 'message': str(error),
                                              'traceback': traceback.format_exc()})
         state_path = output / 'state.json'
@@ -124,10 +128,26 @@ async def main():
                 except BaseException as cleanup_error:
                     record(logs / 'recovery-error.json', {'type': type(cleanup_error).__name__,
                         'message': str(cleanup_error), 'traceback': traceback.format_exc()})
+        if shutdown.signum is not None:
+            # A bare raise would re-raise the original CancelledError or group
+            # and the wrapper would exit 1 with a traceback.
+            raise manual_campaign.CampaignInterrupted(shutdown.signum) from None
         raise
     record(output / 'full-result.json', result)
     print(json.dumps({'complete': True, 'parent_run_id': result['parent_run_id'],
                       'output': str(output)}, sort_keys=True), flush=True)
 
 
-asyncio.run(main())
+def entry():
+    try:
+        asyncio.run(main())
+    except manual_campaign.CampaignInterrupted as error:
+        print(json.dumps({'complete': False, 'interrupted': error.signum,
+                          'exit_code': error.exit_code}, sort_keys=True),
+              file=sys.stderr, flush=True)
+        return error.exit_code
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(entry())

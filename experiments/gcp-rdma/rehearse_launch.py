@@ -335,6 +335,9 @@ def parse_args(argv):
     parser.add_argument('--no-keep', dest='keep', action='store_false')
     parser.add_argument('--inside', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--signals', action='store_true',
+                        help='desktop signal rehearsal of the launcher teardown path; '
+                             'no cloud call, container or kernel object')
     parser.set_defaults(keep=False)
     return parser.parse_args(argv)
 
@@ -342,6 +345,9 @@ def parse_args(argv):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
+    if args.signals:
+        import rehearse_signals
+        return rehearse_signals.main(['--work', str(args.work / 'signals')])
     if args.staged or args.from_stage or args.only:
         return staged(args)
     if args.dry_run and not args.inside:

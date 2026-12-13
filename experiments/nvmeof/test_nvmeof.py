@@ -784,5 +784,52 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaises(SystemExit): manage.main()
 
 
+
+class WritableArmTests(unittest.TestCase):
+    def test_manifest_names_a_bounded_scratch_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "manifest.json"
+            value = {"version": 1, "nqn": "nqn.2026-12.org.tidehunter:test",
+                     "nsid": 1, "image_len": 4096, "block_size": 4096,
+                     "export_uuid": [0] * 16, "file": "floor-scratch.bin"}
+            path.write_text(json.dumps(value))
+            self.assertEqual(manage.manifest(path)["file"], "floor-scratch.bin")
+            for name in ("../wal", "a/b", ".hidden", ""):
+                path.write_text(json.dumps({**value, "file": name}))
+                with self.assertRaises(ValueError):
+                    manage.manifest(path)
+
+    def test_writable_connect_requires_the_scratch_export(self):
+        manage.admit_writable_manifest({"file": "floor-scratch.bin"}, True)
+        manage.admit_writable_manifest({"file": "image.wal"}, False)
+        manage.admit_writable_manifest({}, False)
+        for value in ({}, {"file": "image.wal"}, {"file": "other.bin"}):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    manage.admit_writable_manifest(value, True)
+
+    def test_host_guard_switches_between_read_only_and_writable(self):
+        state = {"read_only": 1}
+
+        def ioctl(fd, request, value, mutate=False):
+            if request == 0x125E:
+                struct.pack_into("i", value, 0, state["read_only"])
+            elif request == 0x125D:
+                state["read_only"] = struct.unpack("i", value)[0]
+            else:
+                raise AssertionError("unexpected ioctl")
+            return 0
+
+        with patch.object(manage.os, "open", return_value=7), \
+                patch.object(manage.os, "fstat",
+                             return_value=SimpleNamespace(st_mode=stat.S_IFBLK)), \
+                patch.object(manage.fcntl, "ioctl", side_effect=ioctl), \
+                patch.object(manage.os, "close"):
+            manage.ensure_host_writable("/dev/nvme9n1")
+            self.assertEqual(state["read_only"], 0)
+            manage.ensure_host_readonly("/dev/nvme9n1")
+            self.assertEqual(state["read_only"], 1)
+
+
 if __name__ == '__main__':
     unittest.main()
