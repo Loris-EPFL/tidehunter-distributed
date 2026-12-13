@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1614,3 +1615,34 @@ class KernelStageTests(unittest.TestCase):
         self.assertEqual(driver.call_count, 1)
         self.assertFalse(driver.call_args.kwargs['kernel'])
         self.assertEqual(driver.call_args.args[5:], ('S2', 'S3'))
+
+
+class SignalRehearsalTests(unittest.TestCase):
+    def test_each_signal_point_cleans_up_and_parses_kernel_logs(self):
+        import rehearse_signals
+        with tempfile.TemporaryDirectory() as tmp:
+            for phase in rehearse_signals.PHASES:
+                with self.subTest(phase=phase):
+                    result = rehearse_signals.run_phase(phase, signal.SIGINT,
+                                                        work=Path(tmp), timeout=120)
+                    self.assertEqual(result['problems'], [])
+                    self.assertEqual(result['exit_code'], 130)
+                    self.assertTrue(result['cleanup_verified'])
+                    self.assertEqual(result['resources']['instances'], [])
+                    self.assertEqual(result['resources']['disks'], [])
+                    self.assertEqual(result['resources']['policies'], [])
+                    self.assertIs(result['resources']['lease'], False)
+                    if phase != 'before-fleet':
+                        self.assertEqual(result['kernel_counts']['bad_page'], 1)
+                        run = Path(result['work'])
+                        self.assertTrue((run / 'out/kernel-logs/launcher-summary.json').is_file())
+
+    def test_sigterm_takes_the_same_path(self):
+        import rehearse_signals
+        with tempfile.TemporaryDirectory() as tmp:
+            result = rehearse_signals.run_phase('before-fleet', signal.SIGTERM,
+                                                work=Path(tmp), timeout=120)
+            self.assertEqual(result['problems'], [])
+            self.assertEqual(result['exit_code'], 143)
+            self.assertTrue(result['cleanup_verified'])
+            self.assertIs(result['resources']['lease'], False)

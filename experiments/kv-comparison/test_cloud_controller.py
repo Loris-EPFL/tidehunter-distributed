@@ -207,6 +207,7 @@ class ContinuedWindowTests(unittest.TestCase):
         runtime.start_backend = Mock()
         runtime.export = Mock(return_value={"complete": False})
         runtime.terminate = Mock(return_value={})
+        runtime.collect_kernel_logs = Mock()
         runtime.root = Path(tmp)
         runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
         return runtime
@@ -274,6 +275,87 @@ class ContinuedWindowTests(unittest.TestCase):
             self.assertEqual(runtime.run_case.call_count, len(jobs) - 1)
             ran = {call.args[0]["case_id"] for call in runtime.run_case.call_args_list}
             self.assertNotIn(jobs[0]["case_id"], ran)
+
+
+    def test_stop_marker_ends_before_the_next_case(self):
+        config = self._continued_config()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(controller, "validate_config", side_effect=lambda value: value):
+            runtime = self._runtime(config, tmp, [])
+            (Path(tmp) / "campaign-stop").write_text("operator stop\n")
+            with patch.object(controller, "platform_module", return_value=None):
+                report = runtime.run()
+            runtime.run_case.assert_not_called()
+            self.assertTrue(runtime.stop_requested)
+            self.assertFalse(report["complete"])
+            self.assertTrue((Path(tmp) / "campaign-outcome.json").is_file())
+
+
+class KernelLogTests(unittest.TestCase):
+    def test_document_counts_every_rule(self):
+        import kernel_logs
+        text = ("kernel: BUG: unable to handle page fault\n"
+                "kernel: Oops: 0002 [#1]\n"
+                "kernel: general protection fault, probably for non-canonical address\n"
+                "kernel: Internal Error: Oops: 96000004\n"
+                "kernel: blk_update_request: I/O error, dev nvme0n1, sector 1\n"
+                "kernel: nvme nvme0: resetting controller\n"
+                "kernel: Bad page state in process kv-research\n"
+                "kernel: ordinary line\n")
+        document = kernel_logs.document(runner=lambda argv: (text.encode(), len(text)))
+        self.assertEqual(document["source"], "journalctl")
+        self.assertEqual(document["counts"], {
+            "bad_page": 1, "bug": 1, "oops": 2, "general_protection": 1,
+            "internal_error": 1, "io_error": 1, "nvme_reset_or_timeout": 1})
+        self.assertFalse(document["truncated"])
+
+    def test_journal_failure_falls_back_to_dmesg(self):
+        import kernel_logs
+
+        def runner(argv):
+            if argv[0] == "journalctl":
+                raise FileNotFoundError("journalctl missing")
+            return b"kernel: I/O error, dev nvme0n1\n", 31
+
+        document = kernel_logs.document(runner=runner)
+        self.assertEqual(document["source"], "dmesg")
+        self.assertEqual(document["counts"]["io_error"], 1)
+        self.assertEqual(document["errors"][0]["command"], "journalctl")
+
+    def test_oversized_text_keeps_the_newest_tail(self):
+        import kernel_logs
+        text = b"old\n" + b"x" * (kernel_logs.MAX_TEXT_BYTES + 10) + b"\nBUG: tail\n"
+        document = kernel_logs.document(runner=lambda argv: (text, len(text)))
+        self.assertTrue(document["truncated"])
+        self.assertLessEqual(document["bytes"], kernel_logs.MAX_TEXT_BYTES)
+        self.assertTrue(document["text"].endswith("BUG: tail\n"))
+        self.assertEqual(document["counts"]["bug"], 1)
+
+    def test_controller_writes_host_files_and_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def request(index, payload, *, case, timeout):
+                calls.append((index, payload, case, timeout))
+                if index == 1:
+                    raise RuntimeError("host unreachable")
+                return {"source": "journalctl", "text": "kernel: Bad page state\n",
+                        "counts": {"bad_page": 1}, "truncated": False, "errors": []}
+
+            runtime = types.SimpleNamespace(
+                config={"fleet": {"nodes": [{}, {}]}}, root=Path(tmp), request=request)
+            summary = controller.Controller.collect_kernel_logs(runtime, "case-failure", case="CASE-1")
+            case_root = Path(tmp) / "cases" / "CASE-1" / "kernel-logs"
+            self.assertEqual(summary["counts"]["bad_page"], 2)
+            self.assertTrue(summary["kernel_errors"])
+            self.assertEqual([row["host"] for row in summary["hosts"]], [-1 + 1, 1, 2])
+            self.assertFalse(summary["hosts"][2]["collected"])
+            self.assertIn("host unreachable", summary["hosts"][2]["error"])
+            self.assertEqual((case_root / "host-0.txt").read_text(), "kernel: Bad page state\n")
+            self.assertEqual((case_root / "host-1.txt").read_text(), "kernel: Bad page state\n")
+            self.assertFalse((case_root / "host-2.txt").exists())
+            self.assertTrue((case_root / "summary.json").is_file())
+            self.assertTrue(all(case == "CASE-1" for _, _, case, _ in calls))
 
 
 class F7PackageTests(unittest.TestCase):

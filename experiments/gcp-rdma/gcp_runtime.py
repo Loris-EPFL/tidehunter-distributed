@@ -1,4 +1,5 @@
 """GCP runtime identities and immutable, source-bound guest mailbox."""
+import asyncio
 import copy
 import base64
 import hashlib
@@ -535,9 +536,11 @@ class RemoteMailbox:
         return {'key': key, 'generation': str(metadata['generation']), 'request_sha256': hashlib.sha256(raw).hexdigest(),
                 'instance_id': str(host['id']), 'index': index, 'operation_id': operation_id}
 
-    def wait(self, reference, *, timeout_seconds):
+    def wait(self, reference, *, timeout_seconds, cancel=None):
         if type(timeout_seconds) not in (int, float) or timeout_seconds <= 0:
             raise RuntimeSafetyError('positive wait timeout required')
+        if cancel is not None and not hasattr(cancel, 'is_set'):
+            raise RuntimeSafetyError('invalid wait cancellation event')
         index = reference.get('index')
         if type(index) is not int or index not in range(len(self.fleet)) or str(self.fleet[index]['id']) != reference.get('instance_id'):
             raise RuntimeSafetyError('reference host mismatch')
@@ -552,7 +555,17 @@ class RemoteMailbox:
         request_verified = False
         failures = 0
         backoff = 5
+        def pause(seconds):
+            """Sleep, but return control at once when the launcher is stopping."""
+            if cancel is not None:
+                if cancel.wait(max(0, seconds)):
+                    raise asyncio.CancelledError('campaign wait cancelled')
+            else:
+                time.sleep(max(0, seconds))
+
         while time.time() < end:
+            if cancel is not None and cancel.is_set():
+                raise asyncio.CancelledError('campaign wait cancelled')
             try:
                 if not request_verified:
                     request = _object_get(self.store, expected, generation=reference['generation'])
@@ -564,13 +577,13 @@ class RemoteMailbox:
             except CredentialUnavailable:
                 failures += 1
                 print(f'credential attempt {failures} failed; re-authenticate gcloud', file=sys.stderr)
-                time.sleep(min(backoff, max(0, end - time.time())))
+                pause(min(backoff, max(0, end - time.time())))
                 backoff = min(backoff * 2, 60)
                 continue
             except Exception as exc:
                 if getattr(exc, 'status', None) != 404:
                     raise
-                time.sleep(min(0.5, max(0, end - time.time())))
+                pause(min(0.5, max(0, end - time.time())))
                 continue
             if (not isinstance(receipt, dict) or receipt.get('request_sha256') != reference['request_sha256']
                 or receipt.get('instance_id') != reference['instance_id'] or receipt.get('operation_id') != op
@@ -1098,15 +1111,17 @@ def _controller_config(runtime, *, package_root=None):
     # The W4 paper replica caps no host: an owner gets the host RAM minus the
     # host reserve, not the 16 GiB campaign default. At 16 GiB every owner of
     # the distributed 64 B fill reached its cap, re-read 24-43 GB from disk,
-    # and a write outcome missed its deadline at 470M of 1.56B entries.
+    # and a write outcome missed its deadline at 470M of 1.56B entries. A fair
+    # family states its own cap, so one fleet size covers the 24 GiB point.
+    fleet_memory_mib = runtime['spec'].get('fleet_memory_mib', 16384)
     server_memory_mib = (MACHINE_RAM_MIB[runtime['machine_type']] - REPLAY_HOST_RESERVE_MIB
                          if str(runtime['spec'].get('selection', '')).startswith('campaign_b_w4_paper')
-                         else 16384)
+                         else fleet_memory_mib)
     fleet = {'schema_version': 1, 'run_id': runtime['run_id'], 'provider': 'gcp', 'replication_factor': 1,
              'qualification_only': False, 'data_root': RUN_DATA_ROOT + '/' + runtime['run_id'],
              'region': region, 'instance_type': runtime['machine_type'], 'coordinator': host(raw_hosts[0]), 'nodes': nodes,
              'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
-             'client_memory_mib': 16384}
+             'client_memory_mib': fleet_memory_mib}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True
     if runtime['spec'].get('native_twin') is not None:

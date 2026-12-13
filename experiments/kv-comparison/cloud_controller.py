@@ -1082,6 +1082,10 @@ class CampaignTimeLimit(DeadlineError):
     """Normal scheduling exhaustion, not an infrastructure failure."""
 
 
+class CampaignStopRequested(DeadlineError):
+    """The operator asked the launcher to stop before the next case."""
+
+
 def utc():
     return datetime.now(timezone.utc)
 
@@ -3220,6 +3224,12 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 else local_mode.identity(physical_index))
     root = guarded(config["fleet"]["data_root"], Path("/mnt/tidehunter-kv-comparison"), must_exist=True)
     action = request["action"]
+    if action == "kernel_log":
+        # Current-boot kernel evidence for the window receipt. Read-only.
+        if set(request) != {"index", "action"}:
+            raise SafetyError("kernel_log request keys")
+        import kernel_logs
+        return kernel_logs.document()
     if local_mode is not None and action in ("cold_trace_probe", "cold_trace_start", "cold_trace_stop",
                                              "nvme_trace_start", "nvme_trace_stop", "owner_ftrace_start", "owner_ftrace_stop"):
         raise SafetyError("local physical-device tracing is not permitted")
@@ -7261,6 +7271,52 @@ class Controller:
             return list(pool.map(capture, range(owner_count)))
 
 
+    def collect_kernel_logs(self, label="final", *, case=None):
+        """Capture every host's current-boot kernel log before teardown.
+
+        Collection never fails a case or a window: an unreachable host is an
+        error row. The journal text is kept per host and the counts are small:
+        a non-zero count marks ``kernel_errors`` in the receipt and the report.
+        """
+        import kernel_logs
+        directory = (self.root / "cases" / case / "kernel-logs" if case is not None
+                     else self.root / "kernel-logs")
+        directory.mkdir(parents=True, exist_ok=True)
+
+        def capture(index):
+            try:
+                value = self.request(index, {"action": "kernel_log"},
+                                     case=case or "startup", timeout=30)
+                if (not isinstance(value, dict) or not isinstance(value.get("text"), str)
+                        or not isinstance(value.get("counts"), dict)):
+                    raise SafetyError("kernel log response is not a document")
+                text = value["text"]
+                (directory / ("host-%d.txt" % (index + 1))).write_text(text)
+                return {"host": index + 1, "collected": value.get("source") is not None,
+                        "source": value.get("source"), "bytes": len(text.encode()),
+                        "truncated": value.get("truncated") is True,
+                        "counts": {name: int(value["counts"].get(name, 0))
+                                   for name in kernel_logs.PATTERNS},
+                        "errors": value.get("errors", [])}
+            except BaseException as exc:
+                return {"host": index + 1, "collected": False,
+                        "error": type(exc).__name__ + ": " + str(exc)[:300]}
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            rows = list(pool.map(capture, range(-1, len(self.config["fleet"]["nodes"]))))
+        totals = {name: sum(row.get("counts", {}).get(name, 0) for row in rows)
+                  for name in kernel_logs.PATTERNS}
+        summary = {"schema_version": 1, "label": label, "case_id": case,
+                   "observed_utc": utc().isoformat(), "hosts": rows,
+                   "counts": totals, "kernel_errors": any(totals.values())}
+        dump(directory / "summary.json", summary)
+        if case is None:
+            self.kernel_log_summary = summary
+        else:
+            self.kernel_log_cases = getattr(self, "kernel_log_cases", [])
+            self.kernel_log_cases.append(summary)
+        return summary
+
     def snapshot_case_telemetry(self, job, phase):
         """Record every host's device and pressure state around one case.
 
@@ -7352,6 +7408,14 @@ class Controller:
             native = json.loads(native_path.read_text()) if native_path.is_file() else {"complete": False, "reason": "native control receipt missing"}
             report["native_valkey_reproduction"] = native
             report["complete"] = report["complete"] and native.get("complete") is True
+        if getattr(self, "stop_requested", False):
+            report["stop_requested"] = True
+        kernel_summary = getattr(self, "kernel_log_summary", None)
+        if kernel_summary is not None:
+            # A non-zero count marks the window; it never fails the workload.
+            report["kernel_errors"] = kernel_summary["kernel_errors"]
+            report["kernel_log_counts"] = kernel_summary["counts"]
+            report["kernel_log_summary"] = "kernel-logs/summary.json"
         # Each observer step is independently contained: failed snapshot/stop
         # must never skip the authoritative raw-result archive below.
         for operation, action in (("session_export", self.export_monitoring), ("session_stop", self.stop_monitoring)):
@@ -7405,6 +7469,11 @@ class Controller:
             # Analysis qualification stays visible without making an executed
             # window look like a failed one.
             "analysis_classifications": report.get("analysis_classifications", []),
+            **({"kernel_logs": {"summary": "kernel-logs/summary.json",
+                                "counts": kernel_summary["counts"],
+                                "kernel_errors": kernel_summary["kernel_errors"]}}
+               if kernel_summary is not None else {}),
+            **({"stop_requested": True} if getattr(self, "stop_requested", False) else {}),
             **({"export_omitted": omitted, "export_bound_bytes": FAILURE_EXPORT_BOUND_BYTES}
                if omitted else {}),
             **({"export_checkpointed": {"files": len(checkpointed),
@@ -7590,6 +7659,7 @@ class Controller:
         export_error = None
         report = {"complete": False}
         time_limit_reached = False
+        self.stop_requested = False
         continue_on_case_failure = self.config["spec"].get("continue_on_case_failure", False)
         max_failed_cases = self.config["spec"].get("max_failed_cases", 0)
         try:
@@ -7653,6 +7723,8 @@ class Controller:
                     dump(directory / ("host-%d.json" % (index + 1)), result)
             active_block = None
             for position, job in enumerate(jobs):
+                if (self.root / "campaign-stop").is_file():
+                    raise CampaignStopRequested("campaign stop requested by the operator")
                 if job["case_id"] in skip_case_ids:
                     print("case " + job["case_id"] + " skipped: completed in an earlier window", flush=True)
                     self.skipped_case_ids.append(job["case_id"])
@@ -7713,6 +7785,11 @@ class Controller:
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
                         self.admit_case_summary(job, receipt)
+                        if case_failed or receipt.get("status") != "completed":
+                            try:
+                                self.collect_kernel_logs("case-failure", case=job["case_id"])
+                            except BaseException:
+                                pass
                         checkpoint = self.checkpoint_case(job, receipt) if platform_module(self.config) else None
                         self.persist("progress.json", {"observed_utc": utc().isoformat(), "case_index": position,
                             "total_cases": len(jobs), "case_id": job["case_id"], "status": receipt["status"],
@@ -7745,6 +7822,12 @@ class Controller:
             self.persist("campaign-outcome.json", {"outcome": "campaign time limit reached"})
             if case_finalization_error:
                 error = "case finalization: " + case_finalization_error
+        except CampaignStopRequested:
+            self.stop_requested = True
+            self.persist("campaign-outcome.json",
+                         {"outcome": "campaign stop requested by the operator"})
+            if case_finalization_error:
+                error = "case finalization: " + case_finalization_error
         except BaseException as exc:
             error = type(exc).__name__ + ": " + str(exc)
             if case_finalization_error:
@@ -7753,6 +7836,12 @@ class Controller:
             if self.perf_trace_pending:
                 if not self.confirm_perf_trace_stopped(attempts=1):
                     error = (error + "; " if error else "") + "perf tracer exit unconfirmed"
+            # Every host is deleted by the launcher after this method returns,
+            # so its current-boot kernel evidence is captured before teardown.
+            try:
+                self.collect_kernel_logs("final")
+            except BaseException as exc:
+                self.kernel_log_error = type(exc).__name__ + ": " + str(exc)[:300]
             for cleanup in (self.stop_tide, self.stop_backend):
                 try:
                     cleanup()
@@ -7786,7 +7875,8 @@ class Controller:
                      and len(self.failed_cases) <= max_failed_cases
                      and len(self.completed_case_ids) + len(self.failed_cases)
                          + len(self.skipped_case_ids) == len(jobs))
-        if error or export_error or (not report.get("complete") and not time_limit_reached and not tolerated):
+        if error or export_error or (not report.get("complete") and not time_limit_reached
+                                     and not self.stop_requested and not tolerated):
             raise InfrastructureError(json.dumps({"controller_error": error, "export_error": export_error,
                                                   "complete": report.get("complete", False)}))
         return report

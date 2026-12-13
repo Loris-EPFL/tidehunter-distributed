@@ -3651,5 +3651,151 @@ class FairCampaignRoute(unittest.TestCase):
         self.assertFalse(gcp_runtime.live_mode(native["spec"]))
 
 
+def signal_fleet(count=6):
+    return [{'index': index, 'role': 'coordinator' if index == 0 else 'owner',
+             'name': 'bench-' + '1' * 16 + '-' + str(index), 'id': str(400 + index),
+             'zone': 'us-central1-a', 'internal_ip': '10.9.0.' + str(index + 1),
+             'rdma_ip': '10.10.0.' + str(index + 1)} for index in range(count)]
+
+
+class GracefulStopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inherited_sigint_ignore_is_replaced(self):
+        import signal
+        loop = asyncio.get_running_loop()
+        previous = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        shutdown = manual.Shutdown()
+        try:
+            shutdown.install()
+            shutdown._task = asyncio.create_task(asyncio.sleep(60))
+            os.kill(os.getpid(), signal.SIGINT)
+            for _ in range(100):
+                if shutdown.signum is not None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(shutdown.signum, signal.SIGINT)
+            self.assertTrue(shutdown.cancel.is_set())
+            self.assertTrue(shutdown._task.cancelled() or shutdown._task.cancelling())
+            error = shutdown.interrupt(asyncio.CancelledError())
+            self.assertIsInstance(error, manual.CampaignInterrupted)
+            self.assertEqual((error.signum, error.exit_code), (signal.SIGINT, 130))
+            self.assertEqual(manual.CampaignInterrupted(signal.SIGTERM).exit_code, 143)
+        finally:
+            loop.remove_signal_handler(signal.SIGINT)
+            loop.remove_signal_handler(signal.SIGTERM)
+            signal.signal(signal.SIGINT, previous)
+            shutdown._task.cancel()
+            try:
+                await shutdown._task
+            except asyncio.CancelledError:
+                pass
+
+    async def test_campaign_mailbox_wait_ends_soon_after_the_stop_flag(self):
+        import gcp_runtime
+        store, fleet = Store(), signal_fleet()
+        mailbox = gcp_runtime.RemoteMailbox(
+            manual._StoreApi(store, CONFIG['bucket']), CONFIG['bucket'], parent()['run_id'],
+            fleet, 'a' * 64, manual._utc(time.time() + 7200))
+        reference = mailbox.submit(0, ['/bin/sh', '-c', 'true'],
+                                   operation_id='wait-probe', timeout_seconds=60)
+        cancel = threading.Event()
+        task = asyncio.create_task(manual._blocking(
+            mailbox.wait, reference, timeout_seconds=3600, cancel=cancel))
+        await asyncio.sleep(0.3)
+        started = time.monotonic()
+        cancel.set()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    async def test_operator_stop_writes_the_next_case_marker(self):
+        calls = []
+
+        class Mailbox:
+            def submit(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                return {}
+
+        state = {'run_id': parent()['run_id'], 'deadline': parent()['deadline']}
+        await manual._request_campaign_stop(Mailbox(), state)
+        self.assertEqual(len(calls), 1)
+        args, kwargs = calls[0]
+        self.assertEqual(args[0], 0)
+        self.assertEqual(args[1][:2], ['/bin/sh', '-c'])
+        self.assertIn('results/campaign-stop', args[1][2])
+        self.assertEqual(kwargs['operation_id'], 'stop-request')
+
+    async def test_signal_during_export_finishes_collection_before_cleanup(self):
+        actions, release = [], threading.Event()
+        expected = {'pointer': {'generation': '1', 'size': 0, 'sha256': '0' * 64}}
+        state = {'run_id': parent()['run_id'], 'lease_token': 'owner', 'children': {
+            'fleet': {'run_id': parent()['run_id'], 'terminal_export': expected}}}
+
+        async def cleanup(*args):
+            actions.append('cleanup')
+
+        def qualification(*args):
+            actions.append('qualification')
+
+        def collect(*args):
+            actions.append('collect-start')
+            release.wait(5)
+            actions.append('collect-end')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(manual, '_cleanup_joined', side_effect=cleanup), \
+                 patch.object(manual, '_collect_qualification', side_effect=qualification), \
+                 patch.object(manual, '_restore_inventory', return_value=expected), \
+                 patch.object(manual, '_collect', side_effect=collect):
+                task = asyncio.create_task(manual._finish_campaign(
+                    CONFIG, state, None, Store(), None, tmp, None))
+                await asyncio.sleep(0.2)
+                task.cancel()
+                await asyncio.sleep(0.2)
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+        self.assertEqual(actions, ['cleanup', 'qualification', 'collect-start', 'collect-end'])
+
+    def test_launcher_kernel_logs_are_bounded_counted_and_uploaded(self):
+        import gcp_runtime
+        store, state = Store(), parent()
+        child = {**state, 'campaign_submitted': True, 'source_sha256': 'a' * 64,
+                 'instances': [{'fleet': host} for host in signal_fleet()],
+                 'package': {'manifest_sha256': 'c' * 64}}
+        documents = []
+        for index in range(len(child['instances'])):
+            text = 'kernel: Bad page state' if index == 0 else 'kernel: clean boot'
+            documents.append({'schema_version': 1, 'source': 'journalctl',
+                              'text': text, 'counts': {'bad_page': 1 if index == 0 else 0},
+                              'errors': [], 'truncated': False})
+
+        class Mailbox:
+            def __init__(self, api, bucket, run_id, fleet, source, deadline):
+                self.calls = []
+
+            def submit(self, index, argv, **kwargs):
+                self.calls.append(index)
+                return {'index': index, 'operation_id': kwargs['operation_id']}
+
+            def wait(self, reference, *, timeout_seconds, cancel=None):
+                return {'stdout': json.dumps(documents[reference['index']])}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(gcp_runtime, 'RemoteMailbox', Mailbox):
+            summary = manual._collect_kernel_logs(CONFIG, child, store, tmp)
+            self.assertTrue(summary['kernel_errors'])
+            self.assertEqual(summary['counts']['bad_page'], 1)
+            self.assertEqual(len(summary['hosts']), 6)
+            self.assertTrue(all(row['collected'] for row in summary['hosts']))
+            for index in range(1, 7):
+                self.assertTrue((Path(tmp) / 'kernel-logs' / ('launcher-host-%d.json' % index)).is_file())
+            self.assertTrue((Path(tmp) / 'kernel-logs' / 'launcher-summary.json').is_file())
+            self.assertIn('runs/' + state['run_id'] + '/results/kernel-logs/launcher-summary.json',
+                          store.objects)
+        self.assertIs(child['kernel_logs'], summary)
+
+
 if __name__ == '__main__':
     unittest.main()

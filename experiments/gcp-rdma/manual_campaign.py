@@ -15,9 +15,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import signal
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import uuid
@@ -58,6 +60,76 @@ EXPORT_RESERVE_SECONDS = 900
 # Export reserve is inside the campaign; this margin leaves time after its
 # deadline for the terminal receipt and cleanup before VM expiry.
 CAMPAIGN_MARGIN_SECONDS = 720  # 600 s bounded Compute cleanup + 120 s terminal receipt.
+# One host request for the pre-teardown kernel evidence; the fleet is deleted
+# after that collection, so a missing response is recorded, never waited on.
+KERNEL_LOG_SECONDS = 20
+# A stop request to the coordinator is tiny and one-way; it only has to land
+# before the fleet deletion, and it never blocks the shutdown path.
+STOP_REQUEST_SECONDS = 15
+
+
+class CampaignInterrupted(Exception):
+    """A SIGINT or SIGTERM took the graceful teardown path."""
+
+    def __init__(self, signum):
+        self.signum = int(signum)
+        super().__init__('campaign interrupted by ' + signal.Signals(self.signum).name)
+
+    @property
+    def exit_code(self):
+        return 128 + self.signum
+
+
+class Shutdown:
+    """One graceful-stop request shared by the launcher and the campaign.
+
+    Signal dispositions are installed explicitly, so an inherited SIG_IGN
+    (an asynchronous shell start) cannot swallow the operator's SIGINT.
+    ``cancel`` unblocks the hours-long mailbox wait; cleanup disarms the
+    cancellation so a signal during export never abandons the teardown.
+    """
+
+    def __init__(self):
+        self.signum = None
+        self.requests = 0
+        self.cancel = threading.Event()
+        self.armed = True
+        self.installed = False
+        self._task = None
+        self._loop = None
+
+    def install(self):
+        if self.installed:
+            return self
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGINT, self.request, signal.SIGINT)
+        loop.add_signal_handler(signal.SIGTERM, self.request, signal.SIGTERM)
+        self._loop, self._task, self.installed = loop, asyncio.current_task(), True
+        return self
+
+    def request(self, signum):
+        self.requests += 1
+        if self.signum is not None:
+            # Cleanup and export are already on their way; absorb repeats and
+            # never cancel the task that performs them.
+            return
+        self.signum = int(signum)
+        self.cancel.set()
+        if self.armed and self._task is not None:
+            self._task.cancel()
+
+    def disarm(self):
+        self.armed = False
+
+    def interrupt(self, error):
+        """Map the delivered cancellation to the operator's signal."""
+        if isinstance(error, CampaignInterrupted):
+            return error
+        if isinstance(error, asyncio.CancelledError) and self.signum is not None:
+            return CampaignInterrupted(self.signum)
+        return error
+
+
 CEILING_CENTS = 14500
 # Rounded-up compute for six six-hour guests at $3.287109973 per host-hour.
 # Iowa on-demand: https://cloud.google.com/products/compute/pricing/storage-optimized
@@ -893,6 +965,10 @@ async def _blocking(function, *args, **kwargs):
                 break
         try:
             task.result()
+        except asyncio.CancelledError:
+            # The worker saw the stop flag (for example the campaign mailbox
+            # wait) and ended itself; the caller's cancellation is the result.
+            raise cancelled
         except BaseException as failure:
             raise BaseExceptionGroup('cancelled while artifact I/O failed', [cancelled, failure])
         raise
@@ -2027,6 +2103,89 @@ def _cleanup_live_capsules(store, child):
         store.delete(key, if_generation_match=generation)
 
 
+def _collect_kernel_logs(config, child, store, output):
+    """Fetch every host's kernel log over the worker mailbox before deletion.
+
+    This is the launcher's safety net for a window whose controller did not
+    export. It is bounded per host and never raises: a missing host is an
+    error row and the teardown proceeds.
+    """
+    if (store is None or child.get('campaign_submitted') is not True
+            or not child.get('instances') or config.get('bucket') is None):
+        return None
+    import kernel_logs
+    fleet = [record.get('fleet') for record in child['instances']]
+    if any(not isinstance(item, dict) or 'id' not in item for item in fleet):
+        return {'schema_version': 1, 'label': 'launcher', 'hosts': [],
+                'counts': {name: 0 for name in kernel_logs.PATTERNS},
+                'kernel_errors': False, 'error': 'incomplete fleet inventory'}
+    root = '/mnt/tidehunter/' + child['run_id'] + '/package'
+    script = root + '/source/experiments/kv-comparison/kernel_logs.py'
+    try:
+        mailbox = gcp_runtime.RemoteMailbox(
+            _StoreApi(store, config['bucket']), config['bucket'], child['run_id'],
+            fleet, child['source_sha256'], child['deadline'])
+    except Exception as exc:
+        return {'schema_version': 1, 'label': 'launcher', 'hosts': [],
+                'counts': {name: 0 for name in kernel_logs.PATTERNS},
+                'kernel_errors': False,
+                'error': type(exc).__name__ + ': ' + str(exc)[:300]}
+
+    def fetch(index):
+        operation = 'kernel-log-launcher-%d' % (index + 1)
+        try:
+            reference = mailbox.submit(index, [gcp_runtime.GUEST_PYTHON, script],
+                                       operation_id=operation,
+                                       timeout_seconds=KERNEL_LOG_SECONDS + 10, cwd=root)
+            receipt = mailbox.wait(reference, timeout_seconds=KERNEL_LOG_SECONDS)
+            document = json.loads(receipt['stdout'])
+            if (not isinstance(document, dict) or not isinstance(document.get('text'), str)
+                    or not isinstance(document.get('counts'), dict)
+                    or len(document['text'].encode()) > 1024 * 1024):
+                raise ValueError('kernel log document is not bounded')
+            return {'host': index + 1, 'document': document}
+        except BaseException as exc:
+            return {'host': index + 1, 'collected': False,
+                    'error': type(exc).__name__ + ': ' + str(exc)[:300]}
+
+    with ThreadPoolExecutor(max_workers=max(1, len(fleet))) as pool:
+        rows = list(pool.map(fetch, range(len(fleet))))
+    directory = Path(output) / 'kernel-logs'
+    directory.mkdir(parents=True, exist_ok=True)
+    hosts = []
+    for row in rows:
+        if 'document' not in row:
+            hosts.append(row)
+            continue
+        document = row.pop('document')
+        name = 'launcher-host-%d.json' % row['host']
+        (directory / name).write_bytes(_json(document))
+        row.update({'collected': document.get('source') is not None,
+                    'source': document.get('source'),
+                    'bytes': len(document['text'].encode()),
+                    'truncated': document.get('truncated') is True,
+                    'counts': {key: int(document['counts'].get(key, 0))
+                               for key in kernel_logs.PATTERNS},
+                    'errors': document.get('errors', []), 'file': name})
+        hosts.append(row)
+    totals = {name: sum(row.get('counts', {}).get(name, 0) for row in hosts)
+              for name in kernel_logs.PATTERNS}
+    summary = {'schema_version': 1, 'label': 'launcher',
+               'observed_utc': _utc(time.time()), 'hosts': hosts,
+               'counts': totals, 'kernel_errors': any(totals.values())}
+    (directory / 'launcher-summary.json').write_bytes(_json(summary))
+    for leaf, value in [('launcher-summary.json', summary)] + [
+            (row['file'], json.loads((directory / row['file']).read_bytes()))
+            for row in hosts if 'file' in row]:
+        try:
+            store.put('runs/' + child['run_id'] + '/results/kernel-logs/' + leaf,
+                      _json(value), content_type='application/json')
+        except BaseException:
+            pass
+    child['kernel_logs'] = summary
+    return summary
+
+
 async def _cleanup(config, parent, path, store, execute):
     from gcp_manual_compute import Compute
     from gcp_manual_image import cleanup_image
@@ -2039,6 +2198,15 @@ async def _cleanup(config, parent, path, store, execute):
             continue
         child_path = _ChildFile(path, parent, name)
         await _blocking(_lease_owned, store, parent)
+        if name in ('fleet', 'pair') and path is not None:
+            try:
+                await _blocking(_collect_kernel_logs, config, child, store,
+                                Path(path.path).parent)
+            except BaseException as exc:
+                child['kernel_logs'] = {'schema_version': 1, 'label': 'launcher',
+                                        'hosts': [], 'counts': {},
+                                        'kernel_errors': False,
+                                        'error': type(exc).__name__ + ': ' + str(exc)[:300]}
         try:
             await Compute(config, child, child_path, execute).cleanup()
             if name in ('fleet', 'pair'):
@@ -2277,7 +2445,21 @@ def _fleet_runtime(config, fleet, package, spec, state):
     return runtime
 
 
-async def _suite(store, config, state, path, fleet, package, spec, output, rdma_device, expected_cases=None):
+async def _request_campaign_stop(mailbox, state):
+    """Tell the coordinator to stop before its next case; never wait on it."""
+    marker = gcp_runtime.RUN_DATA_ROOT + '/' + state['run_id'] + '/results/campaign-stop'
+    command = "printf 'operator stop request' > " + marker
+    try:
+        async with asyncio.timeout(STOP_REQUEST_SECONDS):
+            await _blocking(mailbox.submit, 0, ['/bin/sh', '-c', command],
+                            operation_id='stop-request', timeout_seconds=60)
+    except BaseException:
+        # The fleet deletion is the backstop; a lost marker cannot block it.
+        pass
+
+
+async def _suite(store, config, state, path, fleet, package, spec, output, rdma_device,
+                 expected_cases=None, shutdown=None):
     runtime = _fleet_runtime(config, fleet, package, spec, state)
     state['runtime_sha256'] = _digest(_json(runtime))
     await _blocking(campaign.save, path, state)
@@ -2322,8 +2504,12 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             timeout = campaign.parse_time(state['deadline']).timestamp() - 60 - time.time()
             if timeout <= 0:
                 raise TimeoutError('terminal response missing before deadline; operation outcome unknown')
-            terminal = await _blocking(mailbox.wait, ref, timeout_seconds=timeout)
+            terminal = await _blocking(mailbox.wait, ref, timeout_seconds=timeout,
+                                       cancel=shutdown.cancel if shutdown is not None else None)
             break
+        except asyncio.CancelledError:
+            await _request_campaign_stop(mailbox, state)
+            raise
         except TimeoutError:
             if time.time() >= campaign.parse_time(state['deadline']).timestamp() - 60:
                 raise
@@ -2471,6 +2657,30 @@ def publish_ledger(store, ledger, run_id):
 
 
 async def _finish_campaign(config, parent, path, store, execute, output, error):
+    """Finish teardown and export despite a signal delivered mid-way."""
+    task = asyncio.create_task(
+        _finish_campaign_body(config, parent, path, store, execute, output, error))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError as cancelled:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            raise cancelled
+        except BaseException as failure:
+            raise BaseExceptionGroup('cancelled while campaign teardown failed',
+                                     [cancelled, failure])
+        raise
+
+
+async def _finish_campaign_body(config, parent, path, store, execute, output, error):
     """Use early teardown only after a terminal, durably bound export."""
     failures = [error] if error is not None else []
 
@@ -2520,7 +2730,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
               surcharge_cents, preflight_api=None, ledger_path=None,
               resume=False, qualification_only=False,
               watch_stop_usd=CAMPAIGN_CAP_WATCH_STOP_USD, rehearsal=None, skip_case_ids=(),
-              budget_value=None, resume_from=None):
+              budget_value=None, resume_from=None, shutdown=None):
     """Run one reviewed campaign; never creates a replacement on failure.
 
     ``execute`` is an async callback accepting gcloud argv without ``gcloud``.
@@ -2536,6 +2746,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     """
     from gcp_manual_compute import Compute, _json_response
 
+    shutdown = shutdown or Shutdown()
+    shutdown.install()
     fair = (isinstance(spec.get('selection'), str)
             and spec['selection'].startswith('fair_'))
     if fair:
@@ -2832,11 +3044,28 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                                  unit='suite')
             publish_ledger(store, ledger, parent['run_id'])
             result = await _suite(store, admitted_config, fleet_state, fleet_path, fleet, package, spec, out,
-                                  rdma_device, expected_cases)
+                                  rdma_device, expected_cases, shutdown=shutdown)
             await _blocking(_record, path, parent, 'complete')
     except BaseException as exc:
-        error = exc
-    await _finish_campaign(config, parent, path, store, execute, out, error)
+        # The signal is delivered as a task cancellation; cleanup must run
+        # before the operator's error reaches the wrapper.
+        error = shutdown.interrupt(exc)
+    shutdown.disarm()
+    stop_error = None
+    try:
+        await _finish_campaign(config, parent, path, store, execute, out, error)
+    except asyncio.CancelledError:
+        if shutdown.signum is None:
+            raise
+        stop_error = CampaignInterrupted(shutdown.signum)
+    if stop_error is None and shutdown.signum is not None and error is None:
+        # The signal arrived during a normal export; teardown already finished.
+        stop_error = CampaignInterrupted(shutdown.signum)
+    if stop_error is not None:
+        if entry is not None:
+            ledger.fail(entry, stop_error)
+            publish_ledger(store, ledger, parent['run_id'])
+        raise stop_error
     if entry is not None:
         if error is None:
             ledger.mark_passed(entry, output_artifacts(out))
