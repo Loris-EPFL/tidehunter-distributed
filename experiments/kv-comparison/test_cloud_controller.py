@@ -5,6 +5,7 @@ import copy
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -461,7 +462,7 @@ class PathProbeRouteTests(unittest.TestCase):
         runtime.config["spec"]["mode"] = "focused"
         runtime.stop_tide = Mock()
         runtime.shared_tide = None
-        runtime.active_tide = runtime.active_backend = None
+        runtime.active_tide = runtime.active_backend = runtime.active_nvme = None
         runtime.remaining = Mock(return_value=600)
         runtime.request = Mock(side_effect=request)
 
@@ -546,7 +547,7 @@ class PathProbeRouteTests(unittest.TestCase):
         runtime.config["spec"]["mode"] = "focused"
         runtime.stop_tide = Mock()
         runtime.shared_tide = None
-        runtime.active_tide = runtime.active_backend = None
+        runtime.active_tide = runtime.active_backend = runtime.active_nvme = None
         runtime.remaining = Mock(return_value=600)
         runtime.request = Mock(side_effect=request)
 
@@ -704,6 +705,114 @@ class FioPointGateTests(unittest.TestCase):
                 controller.run_writable_fio(["fio"], 1, 2, 5)
 
 
+TRACE_TEXT = """\
+        kv-research-1234  [002] ..... 12345.000001: nvme_setup_cmd: nvme0: nvme0n1 qid=1, cmdid=7, nsid=1, flags=0x0, meta=0x0, cmd=(nvme_cmd_read slba=0, len=0)
+        kv-research-1234  [002] ..... 12345.000026: nvme_complete_rq: nvme0: nvme0n1 qid=1, cmdid=7, res=0x0, retries=0, flags=0x0, status=0x0
+        kworker/1:2-90  [001] ..... 12345.000010: nvmet_req_init: nvmet1: (disk) qid=1, cmdid=7, nsid=1, flags=0x0, meta=0x0, cmd=(nvme_cmd_read, slba=0)
+        kworker/1:2-90  [001] ..... 12345.000019: nvmet_req_complete: nvmet1: qid=1, cmdid=7, res=0x0, status=0x0
+"""
+
+
+@unittest.skipUnless(
+    (HERE.parent / "gcp-rdma" / "nvmeof_path_probe.py").is_file(),
+    "requires the path probe from PR #311")
+class RealProbeHandshakeTests(unittest.TestCase):
+    def test_trace_filters_reach_the_real_probe_arm(self):
+        probe_path = HERE.parent / "gcp-rdma" / "nvmeof_path_probe.py"
+        spec = importlib.util.spec_from_file_location(
+            "nvmeof_path_probe_handshake", probe_path)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        job = {"case_kind": probe.TRACE_CASE_KIND, "case_id": "trace-1",
+               "backend": "tidehunter_nvmeof", "transport": "rdma",
+               "roles": ["coordinator", "owner"], "owner_index": 0,
+               "io_mode": "polled",
+               "queue_geometry": {"io_queues": 4, "queue_size": 128, "poll_queues": 4},
+               "workload": {"rw": "read", "bs": 4096, "iodepth": 4,
+                            "numjobs": 1, "operations": 100},
+               "trace": {"buffer_kb": 1024, "clock": "mono", "window_s": 10,
+                         "events": ["nvme_setup_cmd", "nvme_complete_rq",
+                                    "nvmet_req_init", "nvmet_req_complete"]},
+               "timeout_s": 300}
+        requests, commands = [], []
+        manifest = json.dumps({"version": 1, "nqn": "nqn.test", "nsid": 1,
+                               "image_len": 4096, "block_size": 4096,
+                               "export_uuid": [0] * 16}).encode()
+
+        def request(index, body, **kwargs):
+            requests.append((index, body))
+            if body["action"] == "nvmeof_floor_export":
+                return {"exports": [{"name": "export-0"}],
+                        "targets": {"exports": [{"target_receipt": {
+                            "target_cache_verified": True,
+                            "target_cache": "buffered_file_page_cache",
+                            "buffered_io": 1}}]},
+                        "manifests": [{"name": "export-0",
+                                       "sha256": hashlib.sha256(manifest).hexdigest(),
+                                       "base64": base64.b64encode(manifest).decode()}],
+                        "image_bytes": 4096}
+            if body["action"] == "trace_shell":
+                return {"returncode": 0, "truncated": False,
+                        "text": TRACE_TEXT if body["kind"] == "collect" else ""}
+            return {"cleaned": True}
+
+        def command(argv, **kwargs):
+            commands.append(list(argv))
+            if "host-connect" in argv:
+                state = Path(argv[argv.index("--state") + 1]) / "export-000"
+                state.mkdir(parents=True)
+                (state / "state.json").write_text(
+                    json.dumps({"controller": "nvme5", "write_protected": True}))
+                return json.dumps({"phase": "connected", "transport": "rdma",
+                                   "queue_geometry_requested": {
+                                       "nr_io_queues": 4, "queue_size": 128,
+                                       "nr_poll_queues": 4},
+                                   "bindings": [{"namespace_path": "/dev/nvme9n1",
+                                                 "transport": "rdma", "target": "kernel",
+                                                 "export_uuid": [0] * 16}]})
+            return json.dumps({"phase": "disconnected"})
+
+        runtime = object.__new__(controller.Controller)
+        runtime.config = config_fixture()
+        runtime.config["spec"]["mode"] = "focused"
+        runtime.config["repository_root"] = str(HERE.parents[2])
+        runtime.stop_tide = Mock()
+        runtime.shared_tide = None
+        runtime.active_tide = runtime.active_backend = runtime.active_nvme = None
+        runtime.select_monitoring = Mock()
+        runtime.finish_monitoring = Mock()
+        runtime.guard = Mock()
+        runtime.monitoring_attempted = False
+        runtime.monitoring_events = []
+        runtime.remaining = Mock(return_value=600)
+        runtime.request = Mock(side_effect=request)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime.root = root
+            with patch.object(controller, "command", side_effect=command), \
+                    patch.object(controller, "nvme_cntlid", return_value=7), \
+                    patch.object(controller.shutil, "which", return_value="/usr/bin/fio"), \
+                    patch.object(controller.os, "open", return_value=3), \
+                    patch.object(controller.os, "fstat",
+                                 return_value=types.SimpleNamespace(st_dev=1, st_ino=2)), \
+                    patch.object(controller.os, "close"), \
+                    patch.object(controller, "run_readonly_fio",
+                                 return_value=("{}", {"read_only": True, "direct": True})):
+                receipt = runtime.run_stage_trace(job)
+            self.assertEqual(receipt["status"], "completed", receipt.get("error"))
+            result = json.loads((root / "cases" / "trace-1" / "trace_result.json").read_text())
+            self.assertEqual(result["parsed"]["coordinator"]["host"]["count"], 1)
+            self.assertEqual(result["parsed"]["owner"]["target"]["count"], 1)
+            self.assertTrue((root / "cases" / "trace-1" / "trace-coordinator.txt").is_file())
+        arm = [body for _, body in requests
+               if body["action"] == "trace_shell" and body["kind"] == "arm"]
+        self.assertEqual(len(arm), 2)
+        self.assertTrue(any(body["filters"].get("nvme/nvme_setup_cmd") == "ctrl_id == 5"
+                            for body in arm))
+        self.assertTrue(any(body["filters"].get("nvmet/nvmet_req_init") == "ctrl_id == 7"
+                            for body in arm), arm)
+
+
 class PathProbeDispatchTests(unittest.TestCase):
     def test_probe_kinds_reach_their_routes(self):
         runtime = object.__new__(controller.Controller)
@@ -713,10 +822,7 @@ class PathProbeDispatchTests(unittest.TestCase):
         runtime.run_floor_case = Mock(return_value="other")
         with patch.object(controller, "admit_case_setup"), \
                 patch.object(controller, "admit_case_fleet"), \
-                patch.object(controller, "native_twin_fleet", return_value=False), \
-                patch.object(controller.cloud_campaign, "FLOOR_CASE_KINDS",
-                             ("net_floor", "ssd_floor", "fio_floor", "ssd_write_floor",
-                              "nvmeof_floor", "nvmeof_stage_trace")):
+                patch.object(controller, "native_twin_fleet", return_value=False):
             self.assertEqual(runtime.run_case({"case_kind": "nvmeof_stage_trace",
                                                "case_id": "trace-1"}), "trace")
             # The floor kind enters the reviewed floor wrapper, which then

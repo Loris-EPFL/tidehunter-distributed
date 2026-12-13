@@ -180,6 +180,11 @@ def _patches(stack, store, cloud, plan):
         stack.enter_context(patch_object(manual, '_stage',
                                          return_value=({'manifest_sha256': 'c' * 64}, 'e' * 64))),
         stack.enter_context(patch_object(manual, '_wait_status', side_effect=status)),
+        stack.enter_context(patch_object(
+            manual, '_fleet_runtime',
+            side_effect=lambda config, fleet, package, spec, state: {
+                'package_root': '/mnt/tidehunter/' + state['run_id'] + '/package'})),
+        stack.enter_context(patch_object(manual, '_headroom', return_value={})),
         stack.enter_context(patch_object(manual, '_evidence', side_effect=evidence)),
         stack.enter_context(patch_object(manual, '_collect_qualification', return_value=None)),
         stack.enter_context(patch_object(manual, 'admit_campaign_cap', return_value={})),
@@ -317,8 +322,23 @@ def child(args):
                     manual, '_restore_inventory',
                     return_value={'pointer': {'generation': '1', 'size': 0,
                                               'sha256': '0' * 64}}))
-            stack.enter_context(patch_object(
-                manual, '_suite', new=_suite_for(args.phase, work, shutdown)))
+            if args.phase == 'during-export':
+                stack.enter_context(patch_object(
+                    manual, '_suite', new=_suite_for(args.phase, work, shutdown)))
+            elif args.phase == 'during-case':
+                # The real _suite runs; the marker appears when the campaign
+                # request is submitted, so the signal lands in its long wait.
+                real_submit = gcp_runtime.RemoteMailbox.submit
+
+                def submit(self, index, argv, *, operation_id, **kwargs):
+                    result = real_submit(self, index, argv,
+                                         operation_id=operation_id, **kwargs)
+                    if operation_id == 'campaign':
+                        _marker(work, 'during-case')
+                    return result
+
+                stack.enter_context(patch_object(
+                    gcp_runtime.RemoteMailbox, 'submit', new=submit))
         try:
             asyncio.run(campaign())
         except manual.CampaignInterrupted as error:

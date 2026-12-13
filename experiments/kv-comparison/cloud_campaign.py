@@ -3473,7 +3473,8 @@ def _focused_exact(actual, expected):
     return actual == expected
 
 
-FLOOR_CASE_KINDS = ("net_floor", "ssd_floor", "fio_floor", "ssd_write_floor")
+FLOOR_CASE_KINDS = ("net_floor", "ssd_floor", "fio_floor", "ssd_write_floor",
+                    "nvmeof_floor", "nvmeof_stage_trace")
 NET_FLOOR_TOOLS = ("ib_send_lat", "ib_read_lat", "ib_write_lat", "fi_pingpong", "tcp_rtt",
                    "ib_read_bw", "ib_send_bw")
 FLOOR_BLOCK_BYTES = (4096, 8192, 65536)
@@ -3504,6 +3505,17 @@ def validate_floor_job(job):
     if not _floor_uint(owner_count, minimum=1, maximum=5):
         raise ValueError("floor job requires a valid owner_count")
     kind = job["case_kind"]
+    if kind in ("nvmeof_floor", "nvmeof_stage_trace"):
+        # The path probe owns the exact floor/trace schema; it ships with the
+        # package when these cells are emitted.
+        import sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parent.parent / "gcp-rdma"
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        import nvmeof_path_probe
+        return (nvmeof_path_probe.validate_floor_job(job) if kind == "nvmeof_floor"
+                else nvmeof_path_probe.validate_trace_job(job))
     if kind == "net_floor":
         net = job.get("net")
         # The bandwidth tools add one dimension: the queue (QP) count.

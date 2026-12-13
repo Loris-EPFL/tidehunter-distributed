@@ -2181,6 +2181,11 @@ def live_data_address_field(config, *, transport, live=True):
     return "address"
 
 
+def nvme_cntlid(controller):
+    """The target controller id carried by the connected initiator controller."""
+    return int((Path("/sys/class/nvme") / controller / "cntlid").read_text().strip())
+
+
 def nvmeof_probe(config):
     """Load the packaged path-probe module from the admitted source tree."""
     root = (Path(config["repository_root"]) / "experiments/gcp-rdma").resolve()
@@ -3756,6 +3761,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
             controllers = job["fio"].get("controllers", 1) if kind == "fio_floor" else 1
             image_bytes = floor_image_bytes(root, controllers)
             if kind == "nvmeof_floor":
+                if job["warm"]["namespace_bytes"] > FLOOR_IMAGE_MAX_BYTES:
+                    raise SafetyError("floor namespace exceeds the image bound")
                 image_bytes = max(image_bytes, job["warm"]["namespace_bytes"])
             for slot in range(controllers):
                 export = base / f"export-{slot}"
@@ -6226,6 +6233,8 @@ class Controller:
         self.shared_tide = None
         if self.active_tide is not None or self.active_backend is not None:
             raise SafetyError("path probe requires a quiescent owner")
+        if self.active_nvme is not None:
+            raise SafetyError("path probe requires a quiescent initiator")
         owner = job["owner_index"]
         geometry = job["queue_geometry"]
         host = self.config["fleet"]["nodes"][owner]
@@ -6407,8 +6416,7 @@ class Controller:
                 if not isinstance(controller_name, str) or not re.fullmatch(r"nvme[0-9]+", controller_name):
                     raise SafetyError("connected controller identity missing")
                 host_ctrl = int(controller_name.removeprefix("nvme"))
-                cntlid_path = Path("/sys/class/nvme") / controller_name / "cntlid"
-                target_ctrl = int(cntlid_path.read_text().strip())
+                target_ctrl = nvme_cntlid(controller_name)
                 filters = {
                     "coordinator": {"nvme/nvme_setup_cmd": "ctrl_id == " + str(host_ctrl),
                                     "nvme/nvme_complete_rq": "ctrl_id == " + str(host_ctrl)},
@@ -6468,6 +6476,7 @@ class Controller:
 
                 Context.run = staticmethod(run)
                 Context.workload = staticmethod(workload)
+                Context.trace_filters = staticmethod(lambda role: filters[role])
                 result = probe.run_trace_case(job, Context())
                 parsed = result.get("parsed", {})
                 if (parsed.get("coordinator", {}).get("host", {}).get("count", 0) == 0
