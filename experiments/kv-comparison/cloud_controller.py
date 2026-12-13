@@ -6741,7 +6741,10 @@ class Controller:
             if self.config["spec"].get("selection") != job["selection"]:
                 raise SafetyError("F9 tool selection differs from admitted fleet")
             return fleet_tools.run_case(self, job, sys.modules[__name__])
-        if job.get("selection") in cloud_campaign.PAPER_SELECTIONS:
+        if (job.get("case_kind") == "paper_case"
+                and cloud_campaign.requires_paper_client(job.get("selection"))):
+            # The parallel fair windows run the same paper client; their replay
+            # cells carry another case kind and keep the normal replay path.
             import paper_campaign
             if self.config["spec"].get("selection") != job["selection"]:
                 raise SafetyError("paper selection differs from admitted fleet")

@@ -77,6 +77,21 @@ CAMPAIGN_B_ARM_D_OVERRIDES = {"parallel_publication": False, "leased_seal_mode":
 CAMPAIGN_B_REHEARSAL_SELECTION = "campaign_b_twin_rehearsal"
 PAPER_SELECTIONS = ("campaign_b_w4_paper_native", "campaign_b_w4_paper_dist",
                     "campaign_b_w4_paper_rehearsal")
+
+
+def is_parallel_selection(selection):
+    """True for one of the three parallel-regime fair windows."""
+    if not (isinstance(selection, str) and selection.startswith("fair_parallel_")):
+        return False
+    import parallel_campaign
+    return selection in parallel_campaign.SELECTIONS
+
+
+def requires_paper_client(selection):
+    """True when a window runs the paper stress client and needs its binary."""
+    return selection in PAPER_SELECTIONS or is_parallel_selection(selection)
+
+
 CAMPAIGN_B_REHEARSAL_KEYS = 81_920
 # Engine limits of the 320 GiB larger-than-memory dataset: a 352 GiB byte
 # bound, 6 million keys and a one-hour case deadline.
@@ -6349,15 +6364,13 @@ def report(root):
     root = Path(root)
     planned = json.loads((root / "matrix.json").read_text())
     q0_spec = planned.get("spec", {})
-    if q0_spec.get("selection") in PAPER_SELECTIONS:
+    if requires_paper_client(q0_spec.get("selection")):
         # A paper case holds the paper client's phases (paper_result.json),
-        # not kv-research samples; summarize_case cannot read it. Its report
-        # is the case receipts.
-        receipts = aborted_report(root)
-        complete = receipts["completed_cases"] == receipts["planned_cases"]
-        return {**receipts, "complete": complete, "aborted": False,
-                "interpretation": ["Each paper case records its phases in paper_result.json; "
-                                   "this report lists the case receipts."]}
+        # not kv-research samples; summarize_case cannot read it. The paper
+        # report states throughput, per-host and per-USD rates, the derived
+        # in-flight, reopen spans, fill rate and the owner hit ratio.
+        import paper_campaign
+        return paper_campaign.report(root)
     q0_seals = None
     if q0_spec.get("selection") == Q0_SELECTION:
         q0_seals = q0_spec["case_binaries"]

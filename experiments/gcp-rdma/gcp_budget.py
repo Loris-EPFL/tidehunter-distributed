@@ -29,6 +29,14 @@ def _campaign(value):
     for key in ('cap_usd', 'spent_usd'):
         if type(campaign[key]) not in (int, float) or campaign[key] < 0:
             raise ValueError('budget.json campaign ' + key + ' must be nonnegative USD')
+    rates = campaign.get('machine_nanodollars_per_host_hour')
+    if rates is not None:
+        if (not isinstance(rates, dict) or not rates
+                or any(not isinstance(name, str) or not name
+                       or type(rate) is not int or rate <= 0
+                       for name, rate in rates.items())):
+            raise ValueError('budget.json campaign machine rates must be positive integers '
+                             'keyed by machine type')
     return campaign
 
 

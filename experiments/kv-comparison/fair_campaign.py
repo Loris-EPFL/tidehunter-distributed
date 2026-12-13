@@ -225,6 +225,19 @@ TWIN_IDENTITY = frozenset({"case_id", "profile", "selection", "group",
                            "fair_role", "fair_twin_source"})
 
 PROFILES = {
+    # The parallel-regime campaign (PARALLEL-PLAN): three windows over one
+    # dataset, owned by `parallel_campaign`. The entry exists so the fair
+    # selection prefix and the owner-count lookup resolve; the plan and matrix
+    # of this profile delegate to that module.
+    "parallel": {
+        "name": "parallel",
+        "launchable": True,
+        "repeats": 1,
+        "owners": (5,),
+        "builder": "parallel",
+        "replay_repetitions": CONCURRENT_REPLAY_REPETITIONS,
+        "windows": {"default": None},
+    },
     "cloud": {
         "name": "cloud",
         "launchable": True,
@@ -1644,6 +1657,9 @@ def matrix(profile_name, *, include_pack=True):
     `include_pack=False` prices the campaign without its frame-packing arm; the
     arm's delta is then exact rather than an estimate.
     """
+    if profile_name == "parallel":
+        import parallel_campaign
+        return parallel_campaign.matrix(include_pack=include_pack)
     profile = profile_for(profile_name)
     omitted = set(profile.get("omit_questions", ()))
     jobs = []
@@ -2262,6 +2278,9 @@ def selection_profile(selection):
 def fleet_cells(selection):
     """The exact ordered cells of one fleet, from the profile matrix."""
     profile_name = selection_profile(selection)
+    if profile_name == "parallel":
+        import parallel_campaign
+        return parallel_campaign.fleet_cells(selection)
     jobs = [job for job in matrix(profile_name) if job["selection"] == selection]
     if not jobs:
         raise ValueError("fair selection has no cells: " + selection)
@@ -2352,8 +2371,12 @@ def cloud_spec(selection):
     """The reviewed specification of one fair fleet for `manual_campaign.run`.
 
     A window of this fleet states its own `reservation_hours` and
-    `hard_deadline_seconds`; every other field is pinned here.
+    `hard_deadline_seconds`; every other field is pinned here. The parallel
+    profile owns its three window documents in `parallel_campaign`.
     """
+    if selection_profile(selection) == "parallel":
+        import parallel_campaign
+        return parallel_campaign.cloud_spec(selection)
     cells = fleet_cells(selection)
     fleet = next(item for item in ordered_fleets(selection_profile(selection))
                  if item["selection"] == selection)
@@ -2396,6 +2419,9 @@ def admit_spec(spec):
     if not isinstance(spec, dict) or not is_fair_selection(spec.get("selection")):
         raise ValueError("fair window specification required")
     selection = spec["selection"]
+    if selection_profile(selection) == "parallel":
+        import parallel_campaign
+        return parallel_campaign.admit_spec(spec)
     base = cloud_spec(selection)
     hours = spec.get("reservation_hours")
     if type(hours) is not int or not WINDOW_MIN_HOURS <= hours <= WINDOW_MAX_HOURS:
@@ -2725,7 +2751,8 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
     gcp_budget._campaign({"campaign": campaign})
     reviewed = fair_budget_document()["campaign"]
     for key in ("cap_usd", "watch_stop_usd", "hosts",
-                "nanodollars_per_host_hour", "ceiling_numer", "ceiling_denom"):
+                "nanodollars_per_host_hour", "machine_nanodollars_per_host_hour",
+                "ceiling_numer", "ceiling_denom"):
         if campaign.get(key) != reviewed[key]:
             raise ValueError(
                 f"fair budget {key} differs from the reviewed budget.json")
@@ -2826,6 +2853,9 @@ def plan(profile_name="cloud", *, value=None, include_pack=True,
     planned window; the gates admit each window against `spent_cents + this
     window`, and after every window the estimated spend accumulates.
     """
+    if profile_name == "parallel":
+        import parallel_campaign
+        return parallel_campaign.plan(value=value, spent_cents=spent_cents)
     profile = profile_for(profile_name)
     jobs = matrix(profile_name, include_pack=include_pack)
     validate_matrix(profile_name, jobs)
@@ -2941,6 +2971,9 @@ def _pack_delta(profile_name, value, host_hours, estimated):
 
 def format_plan(document):
     """Text report: every fleet, window and cell in execution order."""
+    if document.get("profile") == "parallel":
+        import parallel_campaign
+        return parallel_campaign.format_plan(document)
     lines = [f"fair campaign plan: profile {document['profile']}, "
              f"{document['cells']} cells, {document['launchable_windows']} windows",
              ""]

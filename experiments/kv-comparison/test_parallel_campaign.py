@@ -1,0 +1,234 @@
+"""Offline gates for the parallel-regime profile: three fleets, one dataset.
+
+No fleet, no cloud, no client binary: the plan, the reviewed window documents,
+the case list and the per-machine price are checked against the plan table.
+"""
+import json
+import sys
+import unittest
+from unittest import mock
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gcp-rdma"))
+import cloud_campaign
+import cloud_controller
+import fair_campaign
+import manual_campaign
+import parallel_campaign
+import paper_campaign
+import gcp_runtime
+
+GIB = 1024**3
+
+
+class PlanTest(unittest.TestCase):
+    def test_plan_matches_the_reviewed_windows(self):
+        document = fair_campaign.plan("parallel")
+        self.assertEqual(document["cells"], 77)
+        self.assertEqual(document["harness_cases"], 14)
+        self.assertEqual(document["launchable_windows"], 3)
+        by_window = {row["window"]: row for row in document["windows"]}
+        # window, workloads, harness cases, ceiling cents at 4 h
+        expected = {1: (23, 2, 9668), 2: (31, 10, 1612), 3: (23, 2, 4834)}
+        for number, (workloads, cases, ceiling) in expected.items():
+            row = by_window[number]
+            self.assertEqual(row["workloads"], workloads)
+            self.assertEqual(row["case_count"], cases)
+            self.assertEqual(row["budget"]["ceiling_cents"], ceiling)
+            self.assertEqual(row["reservation_hours"], 4)
+        self.assertEqual(document["total_ceiling_cents"], 9668 + 1612 + 4834)
+        self.assertTrue(document["budget"]["fits"])
+
+    def test_launch_order_is_the_distributed_then_the_48_window(self):
+        document = fair_campaign.plan("parallel")
+        self.assertEqual(document["launch_order"],
+                         [parallel_campaign.DIST, parallel_campaign.NATIVE48,
+                          parallel_campaign.NATIVE])
+        self.assertEqual(document["image_receipt"]["minted_by"],
+                         parallel_campaign.DIST)
+
+    def test_48_window_prices_at_the_three_x_rate(self):
+        document = fair_campaign.plan("parallel")
+        row = next(item for item in document["windows"]
+                   if item["fleet"] == parallel_campaign.NATIVE48)
+        self.assertEqual(row["machine"], "z4m-highmem-48")
+        # 4 h x 1 host x 3.287109973 x 3 = USD 39.45 compute, x 1.2253 ceiling.
+        self.assertGreater(row["budget"]["ceiling_cents"], 4800)
+        self.assertLess(row["budget"]["ceiling_cents"], 4900)
+
+    def test_format_plan_states_windows_and_ceilings(self):
+        text = fair_campaign.format_plan(fair_campaign.plan("parallel"))
+        self.assertIn("fair_parallel_dist", text)
+        self.assertIn("z4m-highmem-48", text)
+        self.assertIn("77 cells", text)
+
+
+class SpecTest(unittest.TestCase):
+    def test_distributed_caps(self):
+        spec = parallel_campaign.cloud_spec(parallel_campaign.DIST)
+        setup = spec["host_setup"]
+        self.assertEqual(spec["machine_type"], "z4m-highmem-16")
+        self.assertEqual(spec["owner_hosts"], 5)
+        self.assertEqual(setup["coordinator_page_cache_bytes"], 112 * GIB)
+        self.assertEqual(setup["owner_page_cache_bytes"], 80 * GIB)
+        self.assertIsNone(setup["twin_page_cache_bytes"])
+        self.assertEqual(spec["mode"], "standard-with-live-nvmeof")
+
+    def test_native_caps(self):
+        spec = parallel_campaign.cloud_spec(parallel_campaign.NATIVE)
+        setup = spec["host_setup"]
+        self.assertEqual(spec["owner_hosts"], 0)
+        self.assertEqual(setup["twin_page_cache_bytes"], 112 * GIB)
+        self.assertIsNone(setup["owner_page_cache_bytes"])
+        self.assertEqual(spec["native_twin"],
+                         {"native_wal_geometry":
+                          cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY})
+
+    def test_48_cap_and_ssds(self):
+        spec = parallel_campaign.cloud_spec(parallel_campaign.NATIVE48)
+        self.assertEqual(spec["machine_type"], "z4m-highmem-48")
+        self.assertEqual(spec["host_setup"]["twin_page_cache_bytes"], 350 * GIB)
+        window = next(row for row in parallel_campaign.plan()["windows"]
+                      if row["fleet"] == parallel_campaign.NATIVE48)
+        self.assertEqual(window["local_ssds"], 3)
+        self.assertEqual(window["local_ssd_gib"], 42_000)
+
+    def test_admit_spec_accepts_the_reviewed_document(self):
+        for selection in parallel_campaign.SELECTIONS:
+            spec = parallel_campaign.cloud_spec(selection)
+            cells = parallel_campaign.admit_spec(spec)
+            self.assertEqual(len(cells), spec["job_count"])
+            self.assertEqual(fair_campaign.admit_spec(spec), cells)
+
+    def test_admit_spec_refuses_a_changed_cap_or_window(self):
+        spec = parallel_campaign.cloud_spec(parallel_campaign.DIST)
+        changed = json.loads(json.dumps(spec))
+        changed["host_setup"]["owner_page_cache_bytes"] = 72 * GIB
+        with self.assertRaises(ValueError):
+            parallel_campaign.admit_spec(changed)
+        changed = json.loads(json.dumps(spec))
+        changed["reservation_hours"] = 5
+        changed["hard_deadline_seconds"] = 5 * 3600
+        with self.assertRaises(ValueError):
+            parallel_campaign.admit_spec(changed)
+
+    def test_reviewed_specs_use_the_window_documents(self):
+        for selection in parallel_campaign.SELECTIONS:
+            self.assertEqual(manual_campaign.REVIEWED_SPECS[selection],
+                             parallel_campaign.cloud_spec(selection))
+            self.assertEqual(
+                manual_campaign.MACHINE_RATE_NANODOLLARS[
+                    manual_campaign.REVIEWED_SPECS[selection]["machine_type"]],
+                parallel_campaign._rate(
+                    fair_campaign.fair_budget_document()["campaign"],
+                    manual_campaign.REVIEWED_SPECS[selection]["machine_type"]))
+
+
+class CaseListTest(unittest.TestCase):
+    def test_one_paper_case_per_value_size(self):
+        for selection, cases in ((parallel_campaign.DIST, 2),
+                                 (parallel_campaign.NATIVE48, 2),
+                                 (parallel_campaign.NATIVE, 10)):
+            jobs = parallel_campaign.fleet_cells(selection)
+            self.assertEqual(len(jobs), cases)
+            paper = [job for job in jobs if job["case_kind"] == "paper_case"]
+            self.assertEqual([job["value_size"] for job in paper], [1024, 65536])
+            for job in paper:
+                self.assertEqual(job["paper"]["write_threads"], 12)
+                self.assertEqual(job["paper"]["cooldown_seconds"], 0)
+                self.assertEqual(job["paper"]["measurement_seconds"], 60)
+                self.assertEqual(job["paper"]["gap_seconds"], 30)
+                self.assertTrue(job["paper"]["measure_open"])
+
+    def test_replay_cells_carry_the_reviewed_count_and_gate(self):
+        jobs = [job for job in parallel_campaign.fleet_cells(parallel_campaign.NATIVE)
+                if job["case_kind"] == "mainnet_replay"]
+        self.assertEqual(len(jobs), 8)
+        self.assertEqual({job["checkpoint_pipeline_depth"] for job in jobs}, {4, 16})
+        self.assertEqual({job["concurrency"] for job in jobs}, {8, 16, 32, 64})
+        for job in jobs:
+            self.assertEqual(job["backend"], "native")
+            self.assertNotIn("owner_count", job)
+            self.assertEqual(job["repetitions"],
+                             fair_campaign.CONCURRENT_REPLAY_REPETITIONS)
+            self.assertEqual(job["repetitions"], 6144)
+            self.assertEqual(job["minimum_measurement_seconds"], 2)
+
+    def test_cells_pass_the_fair_review(self):
+        for selection in parallel_campaign.SELECTIONS:
+            for job in parallel_campaign.fleet_cells(selection):
+                cloud_campaign.validate_focused_job(job)
+                self.assertEqual(
+                    cloud_campaign.make_focused_matrix(selection),
+                    parallel_campaign.fleet_cells(selection))
+
+    def test_replay_shapes_are_identical_across_rebuilds(self):
+        first = parallel_campaign.fleet_cells(parallel_campaign.NATIVE)
+        second = parallel_campaign.fleet_cells(parallel_campaign.NATIVE)
+        self.assertEqual(json.dumps(first, sort_keys=True),
+                         json.dumps(second, sort_keys=True))
+
+
+class RouteTest(unittest.TestCase):
+    def test_each_window_requires_the_paper_client(self):
+        for selection in parallel_campaign.SELECTIONS:
+            self.assertTrue(cloud_campaign.requires_paper_client(selection))
+        self.assertFalse(cloud_campaign.requires_paper_client("fair_parallel_other"))
+        self.assertFalse(cloud_campaign.requires_paper_client("fair_cloud_mem_5"))
+
+
+class DryRunTest(unittest.TestCase):
+    def test_route_dry_run_states_the_window(self):
+        document = manual_campaign.dry_run(
+            parallel_campaign.cloud_spec(parallel_campaign.DIST))
+        self.assertEqual(document["cells"], 23)
+        self.assertEqual(document["harness_cases"], 2)
+        self.assertEqual(document["ceiling_cents"], 9668)
+        self.assertEqual(document["reservation_hours"], 4)
+        self.assertTrue(document["fits_window"])
+
+
+class DispatchTest(unittest.TestCase):
+    def _controller(self, selection):
+        controller = cloud_controller.Controller.__new__(cloud_controller.Controller)
+        controller.config = {"spec": {"selection": selection}}
+        return controller
+
+    def test_parallel_paper_case_reaches_the_paper_runner(self):
+        job = next(job for job in parallel_campaign.fleet_cells(
+            parallel_campaign.NATIVE) if job["case_kind"] == "paper_case")
+        controller = self._controller(parallel_campaign.NATIVE)
+        with mock.patch.object(paper_campaign, "run_case",
+                               return_value={"paper": True}) as run:
+            self.assertEqual(cloud_controller.Controller.run_case(controller, job),
+                             {"paper": True})
+        run.assert_called_once()
+
+    def test_parallel_replay_case_takes_the_normal_path(self):
+        job = next(job for job in parallel_campaign.fleet_cells(
+            parallel_campaign.NATIVE) if job["case_kind"] == "mainnet_replay")
+        controller = self._controller(parallel_campaign.NATIVE)
+        with mock.patch.object(cloud_controller, "admit_case_setup",
+                               side_effect=RuntimeError("normal path")):
+            with self.assertRaisesRegex(RuntimeError, "normal path"):
+                cloud_controller.Controller.run_case(controller, job)
+
+
+class MachineTest(unittest.TestCase):
+    def test_48_has_three_local_ssds_and_a_memory_floor(self):
+        self.assertEqual(gcp_runtime.LOCAL_SSD_COUNTS["z4m-highmem-48"], 3)
+        self.assertGreater(gcp_runtime.MACHINE_RAM_MIB["z4m-highmem-48"], 340_000)
+        self.assertGreater(
+            gcp_runtime.replay_client_memory_mib("z4m-highmem-48"), 0)
+
+    def test_budget_carries_the_48_rate(self):
+        campaign = fair_campaign.fair_budget_document()["campaign"]
+        self.assertEqual(campaign["machine_nanodollars_per_host_hour"]
+                         ["z4m-highmem-48"], 9861329919)
+        self.assertEqual(parallel_campaign._rate(campaign, "z4m-highmem-48"),
+                         3 * parallel_campaign._rate(campaign, "z4m-highmem-16"))
+
+
+if __name__ == "__main__":
+    unittest.main()

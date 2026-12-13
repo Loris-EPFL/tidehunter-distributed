@@ -135,7 +135,11 @@ CEILING_CENTS = 14500
 # Iowa on-demand: https://cloud.google.com/products/compute/pricing/storage-optimized
 Z4M_HIGHMEM_16_USD_PER_HOUR = 3.287109973
 Z4M_HIGHMEM_32_USD_PER_HOUR = 6.574219945
-MACHINE_RATE_NANODOLLARS = {'z4m-highmem-16': 3287109973, 'z4m-highmem-32': 6574219945}
+# The -48 rate is linear in vCPU, the same rule that prices -32 at exactly
+# 2 x -16 (PARALLEL-PLAN section 7); the on-demand table has no -48 row.
+Z4M_HIGHMEM_48_USD_PER_HOUR = 9.861329919
+MACHINE_RATE_NANODOLLARS = {'z4m-highmem-16': 3287109973, 'z4m-highmem-32': 6574219945,
+                            'z4m-highmem-48': 9861329919}
 COMPUTE_CENTS = (3287109973 * 6 * FLEET_SECONDS * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
 COMPACT_COMPUTE_CENTS = (3287109973 * 2 * FLEET_SECONDS * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
 COMPACT_CEILING_CENTS = (COMPACT_COMPUTE_CENTS * CEILING_CENTS + COMPUTE_CENTS - 1) // COMPUTE_CENTS
@@ -842,6 +846,17 @@ REVIEWED_SPECS["campaign_b_w4_paper_rehearsal"] = {
                    'twin_page_cache_bytes': None},
 }
 
+# Parallel-regime windows (PARALLEL-PLAN section 1): three fleets over one
+# 360 GB dataset, each with a 4 h reservation. The window documents (matrix,
+# machine type, host caps, cell list) are owned by parallel_campaign, so this
+# route and the plan cannot describe different fleets.
+def _reviewed_parallel_specs():
+    import parallel_campaign
+    return {selection: parallel_campaign.cloud_spec(selection)
+            for selection in parallel_campaign.SELECTIONS}
+
+
+REVIEWED_SPECS.update(_reviewed_parallel_specs())
 # W4-K: the kv-research decomposition and A/B on the leased six-host fleet.
 # Every cell runs the P-default binary except the explicit D-arm overrides;
 # the window dataset is 64 GiB at 1 KiB and the owners are capped so their
@@ -1399,6 +1414,11 @@ def _window_quote(jobs, duration, cell_minutes, fleet_minutes):
 def dry_run(spec=None, *, machine='z4m-highmem-16'):
     """Plan a reviewed matrix without any cloud client, allocation or write."""
     submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
+    if (isinstance(submitted, dict)
+            and workflow_input.cloud_campaign.is_parallel_selection(
+                submitted.get('selection'))):
+        import parallel_campaign
+        return parallel_campaign.dry_run(submitted)
     if isinstance(submitted, dict) and submitted.get('selection') in (
             *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
             workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
@@ -1616,7 +1636,7 @@ def _admit_package(package_dir, revision, spec):
     if (spec.get('selection') == 'nvmeof_f9_tools'
             and 'runtime/bin/admission-options' not in manifest.get('files', {})):
         raise ValueError('F9 tools require sealed runtime/bin/admission-options')
-    if (spec.get('selection') in workflow_input.cloud_campaign.PAPER_SELECTIONS
+    if (workflow_input.cloud_campaign.requires_paper_client(spec.get('selection'))
             and 'runtime/bin/paper-benchmark' not in manifest.get('files', {})):
         raise ValueError('paper windows require sealed runtime/bin/paper-benchmark')
     if focused and expected_profile != 'focused_valkey' and (

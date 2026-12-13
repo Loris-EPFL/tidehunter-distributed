@@ -110,8 +110,15 @@ pub fn main() {
     );
     let print_report = config.stress_client_parameters.report;
     let measure_open = config.stress_client_parameters.measure_open;
-    if measure_open && !matches!(config.stress_client_parameters.backend, Backend::Tidehunter) {
-        panic!("--measure-open is only supported for the Tidehunter backend");
+    // Both Tidehunter backends own the open they measure: the in-process
+    // native engine and the coordinator of the distributed client.
+    if measure_open
+        && !matches!(
+            config.stress_client_parameters.backend,
+            Backend::Tidehunter | Backend::Dist
+        )
+    {
+        panic!("--measure-open is only supported for the Tidehunter backends");
     }
     if measure_open && config.stress_client_parameters.crash_after_secs.is_some() {
         panic!("--measure-open and --crash-after-secs are mutually exclusive");
@@ -152,7 +159,7 @@ pub fn main() {
     // workspace's `tidehunter` revision has no phase-level
     // `RecoveryTimings`, so `--measure-open` reports the total only (see
     // `README.md`, Adaptations).
-    let (storage, open_elapsed): (Arc<dyn Storage>, Duration) = match config
+    let (mut storage, open_elapsed): (Arc<dyn Storage>, Duration) = match config
         .stress_client_parameters
         .backend
     {
@@ -428,9 +435,31 @@ pub fn main() {
         } else {
             None
         };
-        // Drop the storage (and the underlying Db) so the lock is released and
-        // mmaps unmapped before we delete files.
-        drop(storage);
+        // Close exactly as a measured run does: the distributed owner deletes
+        // its NVMe-oF controllers on close, so a probe cannot leak them, and
+        // the runner sees the same close marker and BENCHMARK_END.
+        let mut close_failed = false;
+        if matches!(config.stress_client_parameters.backend, Backend::Dist) {
+            match Arc::get_mut(&mut storage) {
+                None => {
+                    report!(
+                        report,
+                        "DISTRIBUTED_CLOSE_FAILED: storage handle still shared"
+                    );
+                    close_failed = true;
+                }
+                Some(storage) => match storage.close() {
+                    Ok(()) => {
+                        report!(report, "DISTRIBUTED_CLOSE_OK");
+                    }
+                    Err(error) => {
+                        report!(report, "DISTRIBUTED_CLOSE_FAILED: {error}");
+                        close_failed = true;
+                    }
+                },
+            }
+        }
+        report!(report, "BENCHMARK_END");
         if let Some(p) = clean_path {
             report!(report, "CLEAN: removing {p}");
             if let Err(e) = fs::remove_dir_all(&p) {
@@ -440,6 +469,9 @@ pub fn main() {
         if print_report {
             report!(report, "Writing report file");
             fs::write("report.txt", &report.lines).unwrap();
+        }
+        if close_failed {
+            std::process::exit(1);
         }
         if config.stress_client_parameters.preserve {
             temp_dir.into_path();
@@ -921,7 +953,7 @@ impl Stress {
         n: usize,
         f: F,
     ) -> Arc<AtomicBool> {
-        let (_, manual_stop, _, _, _) = self.start_threads(n, f);
+        let (_, manual_stop, _, _, _, _) = self.start_threads(n, f);
         manual_stop
     }
 
@@ -931,7 +963,8 @@ impl Stress {
         f: F,
         report: &mut Report,
     ) -> (Duration, usize) {
-        let (threads, _, latency, latency_errors, operations_counter) = self.start_threads(n, f);
+        let (threads, _, latency, latency_errors, operations_counter, latency_sums) =
+            self.start_threads(n, f);
         let start = Instant::now();
         for t in threads {
             t.join().unwrap();
@@ -943,6 +976,21 @@ impl Stress {
             .unwrap()
             .unwrap();
         let p = move |i: usize| percentiles.get(i).unwrap().1.range();
+        // The mean is the exact closed-loop in-flight source: Little's law
+        // states in-flight = ops/s x mean latency. Each thread adds its exact
+        // microsecond sum at the record site; the log-linear histogram buckets
+        // cannot reproduce it. It is reported on its own line so the
+        // percentile consumers keep their format.
+        let micros_sum: u64 = latency_sums
+            .iter()
+            .map(|slot| slot.load(Ordering::Relaxed))
+            .sum();
+        let mean_micros = if total_ops > 0 {
+            micros_sum as f64 / total_ops as f64
+        } else {
+            0.0
+        };
+        report!(report, "Mean latency(mcs): {mean_micros:.3}");
         let latency_errors = latency_errors.load(Ordering::Relaxed);
         let latency_errors = if latency_errors > 0 {
             format!(", {latency_errors} out of bound")
@@ -973,6 +1021,7 @@ impl Stress {
         Arc<AtomicHistogram>,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
+        Arc<Vec<AtomicU64>>,
     ) {
         let mut threads = Vec::with_capacity(n);
         let start_lock = Arc::new(RwLock::new(()));
@@ -982,6 +1031,7 @@ impl Stress {
         let latency = Arc::new(latency);
         let latency_errors = Arc::new(AtomicUsize::default());
         let operations_counter = Arc::new(AtomicUsize::new(0));
+        let latency_sums = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
         for index in 0..n {
             let thread = StressThread {
                 db: self.storage.clone(),
@@ -992,6 +1042,7 @@ impl Stress {
 
                 latency: latency.clone(),
                 latency_errors: latency_errors.clone(),
+                latency_sums: latency_sums.clone(),
                 benchmark_metrics: self.benchmark_metrics.clone(),
                 operations_counter: operations_counter.clone(),
                 app_bytes_written: self.app_bytes_written.clone(),
@@ -1007,6 +1058,7 @@ impl Stress {
             latency,
             latency_errors,
             operations_counter,
+            latency_sums,
         )
     }
 }
@@ -1044,6 +1096,10 @@ struct StressThread {
 
     latency: Arc<AtomicHistogram>,
     latency_errors: Arc<AtomicUsize>,
+    /// One slot per measured thread holds that thread's exact latency sum in
+    /// microseconds. A thread writes its slot once at exit, so the hot loop
+    /// pays one register add and no shared atomic.
+    latency_sums: Arc<Vec<AtomicU64>>,
     benchmark_metrics: Arc<BenchmarkMetrics>,
     operations_counter: Arc<AtomicUsize>,
     app_bytes_written: Arc<AtomicU64>,
@@ -1074,6 +1130,7 @@ impl StressThread {
         #[allow(clippy::let_underscore_lock)] // RWLock here acts as a barrier
         let _ = self.start_lock.read();
         let bytes_per_op = (self.parameters.key_len + self.parameters.write_size) as u64;
+        let mut latency_sum: u64 = 0;
         for pos in 0..self.parameters.writes {
             let pos = self.global_pos(pos);
             let (key, value) = self.key_value(pos);
@@ -1091,10 +1148,12 @@ impl StressThread {
             if self.latency.increment(latency as u64).is_err() {
                 self.latency_errors.fetch_add(1, Ordering::Relaxed);
             }
+            latency_sum += latency as u64;
             self.operations_counter.fetch_add(1, Ordering::Relaxed);
             self.app_bytes_written
                 .fetch_add(bytes_per_op, Ordering::Relaxed);
         }
+        self.latency_sums[self.index as usize].store(latency_sum, Ordering::Relaxed);
     }
 
     pub fn run_background_writes(self) {
@@ -1129,6 +1188,7 @@ impl StressThread {
         let mut local_write_pos_counter = self.parameters.writes;
 
         let deadline = Instant::now() + Duration::from_secs(self.parameters.mixed_duration_secs);
+        let mut latency_sum: u64 = 0;
 
         loop {
             if Instant::now() >= deadline {
@@ -1205,6 +1265,7 @@ impl StressThread {
                 if self.latency.increment(latency as u64).is_err() {
                     self.latency_errors.fetch_add(1, Ordering::Relaxed);
                 }
+                latency_sum += latency as u64;
             } else {
                 // Pick one of: delete an existing key, overwrite an existing key, or
                 // insert a fresh key. The two ratios share a single random draw so
@@ -1251,6 +1312,7 @@ impl StressThread {
                 if self.latency.increment(latency as u64).is_err() {
                     self.latency_errors.fetch_add(1, Ordering::Relaxed);
                 }
+                latency_sum += latency as u64;
                 self.app_bytes_written
                     .fetch_add(bytes_this_op, Ordering::Relaxed);
             }
@@ -1258,6 +1320,7 @@ impl StressThread {
             // Track operations for reporting
             self.operations_counter.fetch_add(1, Ordering::Relaxed);
         }
+        self.latency_sums[self.index as usize].store(latency_sum, Ordering::Relaxed);
     }
 
     #[allow(dead_code)]

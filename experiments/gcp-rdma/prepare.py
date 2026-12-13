@@ -181,9 +181,10 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
         raise ValueError('F9 admission-options requires --build-container for guest-compatible glibc')
     import cloud_campaign
     # A seal builds one package for several windows from a non-paper build
-    # spec, so its driver states the paper client explicitly.
+    # spec, so its driver states the paper client explicitly. The parallel fair
+    # windows run the same client and need the same staged binary.
     if paper_client is None:
-        paper_client = spec.get('selection') in cloud_campaign.PAPER_SELECTIONS
+        paper_client = cloud_campaign.requires_paper_client(spec.get('selection'))
     build_args = {}
     if admission_options:
         build_args['admission_options'] = True
