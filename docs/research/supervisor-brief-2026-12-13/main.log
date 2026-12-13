@@ -1,4 +1,4 @@
-This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex 2026.10.25)  13 DEC 2026 01:40
+This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex 2026.10.25)  13 DEC 2026 01:41
 entering extended mode
  restricted \write18 enabled.
  %&-line parsing enabled.
@@ -646,10 +646,10 @@ File: figures/gap.pdf Graphic file (type pdf)
 Package pdftex.def Info: figures/gap.pdf  used on input line 14.
 (pdftex.def)             Requested size: 484.76688pt x 230.7089pt.
  [11]
-(./tab-gap.tex) [12 <./figures/gap.pdf>]) (./section-packdiff.tex [13] [14{/usr
+(./tab-gap.tex) [12 <./figures/gap.pdf>] [13]) (./section-packdiff.tex [14{/usr
 /share/texmf/fonts/enc/dvips/lm/lm-rm.enc}]) (./section-fixes.tex
 (./tab-fixes.tex) [15]) (./section-next.tex [16] [17]) (./section-defects.tex)
-(./section-provenance.tex [18]) [19] (./main.aux)
+(./section-provenance.tex [18]) [19] [20] (./main.aux)
  ***********
 LaTeX2e <2023-11-01> patch level 1
 L3 programming layer <2024-01-22>
@@ -658,8 +658,8 @@ Package rerunfilecheck Info: File `main.out' has not changed.
 (rerunfilecheck)             Checksum: 7D3E1AA9F52662961727A0C98C969C0B;8310.
  ) 
 Here is how much of TeX's memory you used:
- 14853 strings out of 476182
- 238062 string characters out of 5795594
+ 14854 strings out of 476182
+ 238069 string characters out of 5795594
  1949975 words of memory out of 5000000
  36341 multiletter control sequences out of 15000+600000
  614771 words of font info for 143 fonts, out of 8000000 for 9000
@@ -673,10 +673,10 @@ blic/lm/lmmi9.pfb></usr/share/texmf/fonts/type1/public/lm/lmr10.pfb></usr/share
 lmr9.pfb></usr/share/texmf/fonts/type1/public/lm/lmsy10.pfb></usr/share/texmf/f
 onts/type1/public/lm/lmsy9.pfb></usr/share/texmf/fonts/type1/public/lm/lmtt10.p
 fb></usr/share/texmf/fonts/type1/public/lm/lmtt9.pfb>
-Output written on main.pdf (19 pages, 438202 bytes).
+Output written on main.pdf (20 pages, 439582 bytes).
 PDF statistics:
- 518 PDF objects out of 1000 (max. 8388607)
- 409 compressed objects within 5 object streams
- 99 named destinations out of 1000 (max. 500000)
+ 522 PDF objects out of 1000 (max. 8388607)
+ 412 compressed objects within 5 object streams
+ 100 named destinations out of 1000 (max. 500000)
  34183 words of extra memory for PDF output out of 35830 (max. 10000000)
 

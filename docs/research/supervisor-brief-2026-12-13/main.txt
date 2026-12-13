@@ -795,17 +795,17 @@ ratios at that rung are not engine parity. A 100k cell with 4–8 client shards 
 The earlier 4.2-times read bound assumed a one-sided RDMA read at the verbs round trip. That bound is
 withdrawn: one-sided reads cannot use owner page-cache pages, which are evictable and therefore not pinned or
 registered. The viable userspace path is a two-sided owner RPC reading that cache. Run 10 measured it at
-1 KiB c1: p50 27.5 µs adaptive and 21.8 µs Busy, against the current 26.55 µs completion wait
-(../supervisor-brief-2026-11-10/rwc10/generated/tab-rwc10-warm.tex). [INFERENCE] Polling
-saves about 5 µs (1.1–1.3 times) and the two-sided userspace RPC saves 1.1–1.5 times at 1 KiB in memory, so
-the read API moves from 31.35 toward roughly 26–28 µs, about 14–16 times native, not 4.2. A cold SSD read
-gains nothing: it is 108.89–122.55 µs on every path. Puts could approach one send round trip plus the owner
-
+1 KiB c1: p50 27.5–27.6 µs adaptive and 21.8–22.0 µs Busy, against the current 26.55 µs completion wait
+(evidence/ab_warm.csv). That is context on an older engine and a different placement, not an option D row;
+its caption forbids subtracting the floor from an engine mean. [INFERENCE] Polling saves about 5 µs
+(1.1–1.3 times) and the two-sided userspace RPC saves 1.1–1.5 times at 1 KiB in memory, so the read API moves
+from 31.35 toward roughly 26–28 µs, about 14–16 times native, not 4.2. A cold SSD read gains nothing: it is
+108.89–122.55 µs on every path. Puts could approach one send round trip plus the owner append, roughly 2.8–3
 
 
                                                         13
-append, roughly 2.8–3 times native instead of 11.2 times, but that also awaits a userspace put path. None of
-these bounds is measured in this campaign.
+times native instead of 11.2 times, but that also awaits a userspace put path. None of these bounds is measured
+in this campaign.
 Two measured modifiers belong here. Every fair cell ran parallel_publication=false (the D arm); campaign
 B measured the P arm 2.07 times faster at 36 callers with p99 470 µs against 1,236 µs
 (evidence/campaign-b-report.md:80-86). That is a throughput effect, not a one-caller latency effect, but the
@@ -1019,37 +1019,41 @@ campaign B measured 7,651 calls/s with eight lanes against 7,928 base and p50 1,
                              cell                                                               24 GiB cap (free)
 7    Initiator polled        About 5 µs off the read     Campaign ran poll_queues=0             One GCP Q1
      completions             completion and 5–11 µs off (live_connect.rs:120-121;               read and put cell
-     (poll_queues above 0) the write completion;         live_io.rs:147,151). Run 8: 4 KiB with poll_queues
-                             1.1–1.3 times               read 8.12–8.29 µs polled against       4 and the
-                                                         13.47–14.06 event; send 12.6 against IOPOLL ring,
-                                                         23.7. Run 10: busy 21.96 against       about USD 2
-                                                         adaptive 27.56
+     (poll_queues above 0) the write completion;         live_io.rs:147,151). Run 8 context: with poll_queues
+                             1.1–1.3 times               4 KiB read 8.12–8.29 µs polled         4 and the
+                                                         against 13.47–14.06 event; send 12.6 IOPOLL ring,
+                                                         against 23.7. run 10 context: busy     about USD 2
+                                                         21.96 against adaptive 27.56
 8    Target completion       Unknown until               Target writes into the page cache      KERNEL-PATH.md
      context and workqueue KERNEL-PATH.md lands          with buffered_io=1                     pending; then one
      hops                                                (live_target.rs:863); one              GCP cell, about
                                                          completion context per queue           USD 3
-9    Two-sided userspace     About 1.1–1.5 times at      Run 8 1 KiB c1 memory: owner verbs One GCP host
-     owner RPC that reads 1 KiB in memory; cold          RPC 37.53 µs against kernel buffered pair, two-sided
-     the owner page cache    SSD gains nothing           42.09 and TCP 46.47. Run 10            RPC at 1 KiB
-                                                         busy-poll 21.96 against TCP            and 4 KiB, about
-                                                         33.16–33.58; cold 108.89–122.55 on     USD 1
-                                                         every path
+9    Two-sided userspace     About 1.1–1.5 times at      Run 8/run 10 context, older engine One GCP host
+     owner RPC that reads 1 KiB in memory; cold          and placement, not option D rows:      pair, two-sided
+     the owner page cache    SSD gains nothing           1 KiB c1 memory owner verbs RPC RPC at 1 KiB
+                                                         37.53 µs against kernel buffered 42.09 and 4 KiB, about
+                                                         and TCP 46.47; run 10 busy-poll        USD 1
+                                                         21.96 against TCP 33.16–33.58; cold
+                                                         108.89–122.55 on every path
+                                                         (evidence/GAPS.md §1.1)
 Items 7–9 are the userspace path, in three separable steps rather than one rewrite. A one-sided RDMA read
 cannot use the owner page cache: its pages are evictable, so they are not pinned or registered. The path must
 therefore keep a two-sided owner RPC that copies from the page cache, while polling completions on the
 initiator and shortening the target’s completion path. Run 10 measured the two-sided RPC at 1 KiB c1: p50
-27.5 µs adaptive and 21.8 µs Busy (owner and coordinator spin in user space), against the current 26.55 µs
-kernel NVMe-oF completion wait and 33.2–33.6 µs for trusted TCP. Polling recovers about 6 µs; it does not
-recover the approximately 19 µs between the completion wait and the verbs round trip, because that interval is
-not attributed. The earlier 4.3-times read bound assumed a one-sided read and is withdrawn.
-Items 1–6 are harness, configuration and layout. Item 4 does not change the read path: it removes the 4 KiB
-block from the lease and therefore the one-owner cap hit, which is the source of the 113.7 µs p99 at that point.
-It gives no read gain where the target cache already serves the read and no batch-write gain, because the batch
-
+27.5–27.6 µs adaptive and 21.8–22.0 µs Busy (owner and coordinator spin in user space), against the
+current 26.55 µs kernel NVMe-oF completion wait and 33.2–33.6 µs for trusted TCP. Polling recovers about
+6 µs; it does not recover the approximately 19 µs between the completion wait and the verbs round trip, because
+that interval is not attributed. The earlier 4.3-times read bound assumed a one-sided read and is withdrawn.
+These run-8 and run-10 values are context on an older engine and a different placement; their own captions
+forbid subtracting the floors from engine means. The expected gain in the table is therefore [INFERENCE],
 
 
                                                          17
-frame is already 1.027 times its payload.
+not a measured saving. The host-pair test named in the table is what would measure it.
+Items 1–6 are harness, configuration and layout. Item 4 does not change the read path: it removes the 4 KiB
+block from the lease and therefore the one-owner cap hit, which is the source of the 113.7 µs p99 at that point.
+It gives no read gain where the target cache already serves the read and no batch-write gain, because the batch
+frame is already 1.027 times its payload.
 
 
 8.1    Not closable by software
@@ -1070,7 +1074,7 @@ packing to reduce read bytes.
   plus open loop.
 
 
-9      Open defects and the next window
+9     Open defects and the next window
 The fair campaign answered its questions, but six defects or limitations remain. None invalidates a reported row;
 each limits what the next window can claim.
 1. Counters. The exporter divides leased_seal_members by leased_seal_samples, and the pack cells
@@ -1099,15 +1103,15 @@ launched and no cell is booked. Until that approval, the 19-page PDF is the fina
 in it remains a one-repetition, one-shard, 16 GiB-per-cgroup measurement.
 
 
-10      Provenance and limits
+
+
+                                                       18
+10     Provenance and limits
 10.1    Sources and hashes
 The report of record is copied byte for byte to evidence/RESULTS.md (SHA-256 a6a5a622...e240, 1,529 lines).
 Campaign B is evidence/campaign-b-report.md; the pack analysis is evidence/PACK.md with its matrix
 evidence/pack-pairs.csv; the gap analysis is evidence/GAPS.md with evidence/gap-decomposition.csv;
-
-
-                                                       18
-the launch cut is evidence/LAUNCH-PLAN.md. inputs.json stores the source and output hashes. Every
+the launch cut is evidence/LAUNCH-PLAN.md. inputs.json stores the source and output hashes. Every
 extracted table keeps the 1-based line of its source row in a source_line column; no value is typed by hand.
 
 
@@ -1160,12 +1164,16 @@ manifests, and checks the compiled PDF text and page count. It imports no genera
   a reviewed admission, and it is not a mainnet live-traffic measurement.
 
 
-10.4    What this brief changes
+
+                                                      19
+10.4    What this brief changes
 It supersedes the 10 November 2026 brief for the question of distributed against native performance. It does not
 supersede that brief’s run-7, run-8, run-9 and run-10 stage measurements, which remain the detailed source for
 where a single distributed call spends its time on the older fleet. The 10 November directory now carries
 SUPERSEDED.md, which names the replaced claims and the retained ones.
 
 
-                                                      19
+
+
+                                                      20
 

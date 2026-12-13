@@ -20,6 +20,9 @@
       "lines": 1529,
       "sha256": "a6a5a62215160a10ad924f0ab2f2acef5a670507553c24acc590021cb198e240"
     },
+    "evidence/ab_warm.csv": {
+      "sha256": "325744457ce0f21c4e67f47a835979378bcb91eab1c4d6ba7037d6b0f50a06d2"
+    },
     "evidence/campaign-b-report.md": {
       "lines": 139,
       "sha256": "60c4bc95177c5637f604ddb549332f359a150daba4418b4e4544ed8407647dc2"
@@ -32,6 +35,9 @@
     },
     "evidence/perftest-1024.txt": {
       "sha256": "b723b58aaedb17988abf357328a11ff7bc74137d208045bee3b264347c499e79"
+    },
+    "evidence/run8-net_floor.csv": {
+      "sha256": "41dfef9568a9b7a42c04088289f54b9c4eb2aa183b650a4dbaa2eadaee04a255"
     }
   },
   "outputs": {

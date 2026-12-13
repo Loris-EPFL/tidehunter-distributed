@@ -127,9 +127,11 @@ The earlier 4.2-times read bound assumed a one-sided RDMA read at the verbs
 round trip. That bound is withdrawn: one-sided reads cannot use owner page-cache
 pages, which are evictable and therefore not pinned or registered. The viable
 userspace path is a two-sided owner RPC reading that cache. Run 10 measured it
-at 1~KiB c1: p50 27.5~\us\ adaptive and 21.8~\us\ Busy, against the current
-\N{gap.read_cq_5o}~\us\ completion wait
-(\path{../supervisor-brief-2026-11-10/rwc10/generated/tab-rwc10-warm.tex}).
+at 1~KiB c1: p50 27.5--27.6~\us\ adaptive and 21.8--22.0~\us\ Busy, against the
+current \N{gap.read_cq_5o}~\us\ completion wait
+(\path{evidence/ab_warm.csv}). That is context on an older engine and a different
+placement, not an option D row; its caption forbids subtracting the floor from an
+engine mean.
 \inference\ Polling saves about 5~\us\ (1.1--1.3 times) and the two-sided
 userspace RPC saves 1.1--1.5 times at 1~KiB in memory, so the read API moves
 from \N{gap.read_api_5o} toward roughly 26--28~\us, about 14--16 times native,

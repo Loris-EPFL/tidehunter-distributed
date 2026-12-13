@@ -292,6 +292,8 @@ manifest = {
         'evidence/gap-decomposition.csv': {'sha256': digest(EVIDENCE / 'gap-decomposition.csv')},
         'evidence/perftest-1024.txt': {'sha256': digest(EVIDENCE / 'perftest-1024.txt')},
         'evidence/GAPS.md': {'sha256': digest(EVIDENCE / 'GAPS.md')},
+        'evidence/run8-net_floor.csv': {'sha256': digest(EVIDENCE / 'run8-net_floor.csv')},
+        'evidence/ab_warm.csv': {'sha256': digest(EVIDENCE / 'ab_warm.csv')},
     },
     'outputs': {p.name: {'sha256': digest(p)} for p in sorted(DATA.glob('*.csv'))},
     'totals': totals,
