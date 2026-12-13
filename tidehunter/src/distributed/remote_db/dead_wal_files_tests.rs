@@ -243,6 +243,8 @@ impl Fixture {
             max_admitted_batches: 8192,
             max_pending_batches: 64,
             max_pending_bytes: 32 * 1024 * KIB as usize,
+            inbox_spin_us: 0,
+            ack_spin_us: 0,
             owner_append_occupancy: 16,
             pipelined_writes: true,
             leased_submit_redrain: true,

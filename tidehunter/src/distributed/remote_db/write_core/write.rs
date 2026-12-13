@@ -155,7 +155,12 @@ impl WriteCore {
                 .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
             let result = if queued.owned.contains(&version.sequence) && version.epoch == self.epoch
             {
-                self.sequencer.wait(version, deadline)
+                self.sequencer.wait_spinning(
+                    version,
+                    deadline,
+                    self.config.ack_spin(),
+                    self.publication_counters.as_deref(),
+                )
             } else {
                 match self.wait_retry(operation, version, deadline)? {
                     Retried::Published(version) => Ok(version),

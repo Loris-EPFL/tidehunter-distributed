@@ -249,6 +249,46 @@ impl OwnerQueue {
         }
     }
 
+    /// Whether the head entry is drainable now (READY or ABORTED), without
+    /// taking a lock.
+    ///
+    /// `Acquire` pairs with the producer's READY store, so a worker that sees
+    /// READY and then takes the batch observes the payload written before it.
+    /// Only this queue's worker moves `head`, so a racing producer can change
+    /// the entry at the head, never its order.
+    pub(crate) fn ready_head(&self) -> bool {
+        let head = self.head.load(Ordering::Acquire);
+        let state = self.entry(head).state.load(Ordering::Acquire);
+        // ABORTED drains like READY: `park` already exits on it, so a spin that
+        // ignored it would park on an entry the worker must consume.
+        state >> 2 == head && matches!(state & 3, READY | ABORTED)
+    }
+
+    /// Spin up to `budget` for the head to become READY. Bounded by the clock
+    /// and by a fixed iteration count, so a stalled wake or a slow clock can
+    /// never hold the worker here. `true` means drain instead of parking.
+    ///
+    /// A spin pays off only when a producer publishes in this window; it
+    /// occupies the worker, so the caller's budget is what limits the cost
+    /// (`RemoteDatabaseConfig::inbox_spin_us`, zero by default).
+    pub(crate) fn spin_ready(&self, budget: std::time::Duration) -> bool {
+        const MAX_ITERATIONS: u32 = 100_000;
+        const CLOCK_STRIDE: u32 = 256;
+        let until = std::time::Instant::now() + budget;
+        for iteration in 0..MAX_ITERATIONS {
+            if self.ready_head() {
+                return true;
+            }
+            // The head load is cheap; the clock is not. Sample it every
+            // `CLOCK_STRIDE` spins so the spin is mostly loads and pauses.
+            if iteration.is_multiple_of(CLOCK_STRIDE) && std::time::Instant::now() >= until {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
+
     pub(crate) fn unpark(&self) {
         // SeqCst preserves the same parking/wakeup order on every wake route.
         self.parked.store(false, Ordering::SeqCst);

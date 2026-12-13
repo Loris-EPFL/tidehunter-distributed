@@ -201,6 +201,8 @@ pub fn prepare_external_case(
         max_admitted_batches,
         max_pending_batches: 128,
         max_pending_bytes: 64 * 1024 * 1024,
+        inbox_spin_us: 0,
+        ack_spin_us: 0,
         owner_append_occupancy: RemoteDatabaseConfig::DEFAULT_OWNER_APPEND_OCCUPANCY,
         live_nvme,
         pipelined_writes: true,

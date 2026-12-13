@@ -385,3 +385,64 @@ fn claim_loses_quietly_on_a_non_durable_generation() {
         "a lost claim must not change an allocated generation"
     );
 }
+
+/// The opt-in acknowledgement spin takes an outcome already installed, and the
+/// hit is counted. A hit still reads the outcome under the slot guard.
+#[test]
+fn wait_spinning_takes_an_outcome_installed_before_the_spin() {
+    let sequencer = Sequencer::new(4);
+    let version = BatchVersion {
+        epoch: 1,
+        sequence: sequencer.allocate(BatchId {
+            database: [3; 16],
+            operation: [4; 16],
+        }),
+    };
+    let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
+    {
+        let slot = sequencer.slot(version.sequence);
+        let mut data = slot.data.lock();
+        data.outcome = Some(Ok(version));
+        slot.mark_outcome_installed();
+    }
+    let got = sequencer
+        .wait_spinning(
+            version,
+            Instant::now() + PROGRESS_CAP,
+            std::time::Duration::from_micros(200),
+            Some(&counters),
+        )
+        .expect("the installed outcome answers");
+    assert_eq!(got, version);
+    assert_eq!(
+        counters.counts().leased_ack_spin_hits,
+        1,
+        "the spin took the installed outcome"
+    );
+    assert_eq!(counters.counts().leased_ack_spin_skips, 0);
+}
+
+/// A caller that spins and finds nothing counts a skip and falls through to the
+/// ordinary park; an expired deadline makes that fall-through immediate.
+#[test]
+fn wait_spinning_without_an_outcome_counts_a_skip() {
+    let sequencer = Sequencer::new(4);
+    let version = BatchVersion {
+        epoch: 1,
+        sequence: sequencer.allocate(BatchId {
+            database: [3; 16],
+            operation: [5; 16],
+        }),
+    };
+    let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
+    sequencer
+        .wait_spinning(
+            version,
+            Instant::now(),
+            std::time::Duration::from_micros(200),
+            Some(&counters),
+        )
+        .expect_err("no outcome is installed");
+    assert_eq!(counters.counts().leased_ack_spin_skips, 1);
+    assert_eq!(counters.counts().leased_ack_spin_hits, 0);
+}

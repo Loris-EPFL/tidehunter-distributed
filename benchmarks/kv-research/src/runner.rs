@@ -1418,8 +1418,9 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "lock_owner_queue_hold_ns",
     "lock_owner_queue_hold_samples",
     // Parallel publication tracker and flat-combining evidence: the
-    // harvester's per-frame publication cost, the tracker pass lag, bounded
-    // claim CAS losses, and the combine hits and give-ups.
+    // per-publication cost on both the harvester and the tracker pass (one
+    // sample per published sequence), the tracker pass lag, bounded claim CAS
+    // losses, and the combine hits and give-ups.
     "publication_combine_hits",
     "publication_combine_gives_up",
     "parallel_claim_contentions",

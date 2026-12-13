@@ -972,6 +972,7 @@ impl WriteCore {
                     },
                     failure_context(&self.first_failure, "write outcome requires recovery"),
                 )));
+                slot.mark_outcome_installed();
                 debug_assert!(
                     data.outcome.as_ref().is_some_and(|outcome| outcome
                         .as_ref()

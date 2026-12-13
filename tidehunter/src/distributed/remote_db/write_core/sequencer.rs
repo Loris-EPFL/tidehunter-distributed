@@ -6,7 +6,7 @@ use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
 use crate::lock_metrics::{LockClass, ProbedMutex};
 use parking_lot::Condvar;
 use smallvec::SmallVec;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 const SHIFT: u32 = 5;
@@ -80,8 +80,23 @@ pub(super) struct SlotData {
     pub(super) outcome: Option<Result<BatchVersion, LocalDbError>>,
 }
 
+impl Slot {
+    /// Publishes that this generation's caller-visible outcome is installed.
+    /// Every install site calls it immediately after writing `data.outcome`,
+    /// under the slot guard, so a spun caller that sees it takes the guard and
+    /// finds the outcome. `Release` publishes the outcome write.
+    pub(super) fn mark_outcome_installed(&self) {
+        self.outcome_ready.store(true, Ordering::Release);
+    }
+}
+
 pub(super) struct Slot {
     state: AtomicU64,
+    /// Set (Release) once `data.outcome` is installed, cleared when the slot is
+    /// allocated again. A caller's opt-in acknowledgement spin reads it without
+    /// the data guard; the guard is still taken to read the outcome, so this is
+    /// a wake-up hint and never the authority for what the outcome is.
+    outcome_ready: AtomicBool,
     /// The generation payload and its caller-visible outcome. Two to three
     /// acquisitions per put, so its class times every hold; a section that
     /// parks on `done` takes it through `lock_parking`.
@@ -112,6 +127,7 @@ impl Sequencer {
             slots: (0..capacity)
                 .map(|_| Slot {
                     state: AtomicU64::new(0),
+                    outcome_ready: AtomicBool::new(false),
                     data: ProbedMutex::new(
                         SlotData {
                             id: BatchId {
@@ -162,6 +178,7 @@ impl Sequencer {
         data.last_mutation = None;
         // Release publishes the matching generation only after clearing all old
         // metadata. Admission plus AcqRel allocation orders the previous reuse.
+        slot.outcome_ready.store(false, Ordering::Relaxed);
         slot.state.store(
             (sequence << SHIFT) | Resolution::Allocated as u64,
             Ordering::Release,
@@ -333,6 +350,51 @@ impl Sequencer {
             }
         }
         retired
+    }
+
+    /// [`Self::wait`], but first spins up to `spin` for the outcome flag.
+    ///
+    /// The spin pays off when the outcome lands in the next few microseconds;
+    /// it costs CPU otherwise, so the budget comes from configuration and is
+    /// zero by default. A hit still reads the outcome under the slot guard:
+    /// the flag only tells the caller that parking is unnecessary.
+    pub(super) fn wait_spinning(
+        &self,
+        version: BatchVersion,
+        deadline: Instant,
+        spin: std::time::Duration,
+        counters: Option<&crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
+    ) -> Result<BatchVersion, LocalDbError> {
+        if !spin.is_zero() {
+            const CLOCK_STRIDE: u32 = 256;
+            let until = Instant::now() + spin;
+            let slot = self.slot(version.sequence);
+            let mut hit = false;
+            // The budget bounds the spin; the clock is sampled every
+            // `CLOCK_STRIDE` iterations so the loop is mostly loads and pauses.
+            let mut iteration = 0u32;
+            loop {
+                // Acquire pairs with the install site's Release, so a hit makes
+                // the guarded outcome read observe the installed outcome.
+                if slot.outcome_ready.load(Ordering::Acquire) {
+                    hit = true;
+                    break;
+                }
+                if iteration.is_multiple_of(CLOCK_STRIDE) && Instant::now() >= until {
+                    break;
+                }
+                iteration = iteration.saturating_add(1);
+                std::hint::spin_loop();
+            }
+            if let Some(counters) = counters {
+                if hit {
+                    counters.record_leased_ack_spin_hit();
+                } else {
+                    counters.record_leased_ack_spin_skip();
+                }
+            }
+        }
+        self.wait(version, deadline)
     }
 
     pub(super) fn wait(

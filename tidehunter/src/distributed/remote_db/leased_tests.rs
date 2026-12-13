@@ -49,6 +49,31 @@ fn worker_with_failure_context(
     )
 }
 
+/// The same worker with an explicit inbox spin budget, for the spin tests.
+fn worker_with_spin(
+    fixture: &Fixture,
+    client: Client,
+    capacity: usize,
+    inbox_spin: Duration,
+) -> (ClientWorker, Arc<AtomicBool>) {
+    let max_pending = capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW);
+    let completion = write_core::test_completion::TestCompletion::new(max_pending);
+    worker_with_completion_spin(
+        fixture,
+        client,
+        capacity,
+        Arc::new(std::sync::OnceLock::new()),
+        (completion.clone(), completion),
+        true,
+        None,
+        LeasedSealPolicy {
+            mode: LeasedSealMode::Adaptive,
+            ..LeasedSealPolicy::default()
+        },
+        inbox_spin,
+    )
+}
+
 /// `completion` is the test reply sink and the route the worker calls.
 #[allow(
     clippy::too_many_arguments,
@@ -66,6 +91,38 @@ fn worker_with_completion(
     leased_submit_redrain: bool,
     before_submit: Option<SubmitSeam>,
     seal: LeasedSealPolicy,
+) -> (ClientWorker, Arc<AtomicBool>) {
+    worker_with_completion_spin(
+        fixture,
+        client,
+        capacity,
+        first_failure,
+        completion,
+        leased_submit_redrain,
+        before_submit,
+        seal,
+        Duration::ZERO,
+    )
+}
+
+/// `worker_with_completion` with an explicit inbox spin budget.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper: each argument is one independent worker knob a test sets directly"
+)]
+fn worker_with_completion_spin(
+    fixture: &Fixture,
+    client: Client,
+    capacity: usize,
+    first_failure: Arc<std::sync::OnceLock<FirstFailure>>,
+    completion: (
+        Arc<write_core::test_completion::TestCompletion>,
+        Arc<dyn write_core::completion::AppendCompletion>,
+    ),
+    leased_submit_redrain: bool,
+    before_submit: Option<SubmitSeam>,
+    seal: LeasedSealPolicy,
+    inbox_spin: Duration,
 ) -> (ClientWorker, Arc<AtomicBool>) {
     let (sink, route) = completion;
     let failure = Arc::new(AtomicBool::new(false));
@@ -87,6 +144,7 @@ fn worker_with_completion(
                 crate::distributed::tcp::APPEND_COMMAND_WINDOW,
                 leased_submit_redrain,
                 seal,
+                inbox_spin,
             )
             .unwrap(),
             before_submit,
@@ -100,6 +158,58 @@ fn worker_with_completion(
     .unwrap();
     worker.test_completion = Some(sink);
     (worker, failure)
+}
+
+/// The opt-in inbox spin replaces a park with a re-check. A worker started with
+/// a generous budget is still spinning when the batch lands, so the batch is
+/// drained without a park and the hit is counted.
+#[test]
+fn a_worker_spinning_on_its_inbox_drains_a_batch_without_a_park() {
+    let fixture = Fixture::new(DurabilityTier::Native, 128 * 1024);
+    let client = fixture.writer();
+    let (worker, failure) = worker_with_spin(&fixture, client, 16, Duration::from_secs(30));
+    // Enqueue until one batch lands inside the worker's spin. The first batches
+    // only drive it into the idle branch; with a 30 s budget one of them must
+    // meet the spin, so a full loop means the spin itself is broken.
+    for sequence in 0..50u64 {
+        if fixture.metrics.snapshot().counts.leased_inbox_spin_hits >= 1 {
+            break;
+        }
+        let reply = worker
+            .enqueue(1, vec![fixture.batch(sequence)])
+            .expect("queued");
+        let receipts = reply
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the spun worker answers")
+            .expect("the write succeeds");
+        assert_eq!(receipts.len(), 1);
+    }
+    let counts = fixture.metrics.snapshot().counts;
+    assert!(
+        counts.leased_inbox_spin_hits >= 1,
+        "the spin drained an entry: hits {} skips {}",
+        counts.leased_inbox_spin_hits,
+        counts.leased_inbox_spin_skips
+    );
+    assert!(!failure.load(Ordering::Acquire));
+}
+
+/// Without a budget the worker parks as before, so neither spin counter moves.
+#[test]
+fn a_worker_without_a_spin_budget_records_no_spin() {
+    let fixture = Fixture::new(DurabilityTier::Native, 128 * 1024);
+    let client = fixture.writer();
+    let (worker, failure) = worker_with_spin(&fixture, client, 16, Duration::ZERO);
+    let reply = worker.enqueue(1, vec![fixture.batch(0)]).expect("queued");
+    let receipts = reply
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the parked worker answers")
+        .expect("the write succeeds");
+    assert_eq!(receipts.len(), 1);
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(counts.leased_inbox_spin_hits, 0);
+    assert_eq!(counts.leased_inbox_spin_skips, 0);
+    assert!(!failure.load(Ordering::Acquire));
 }
 
 /// A group that becomes READY after the top-of-turn drain but before the frame

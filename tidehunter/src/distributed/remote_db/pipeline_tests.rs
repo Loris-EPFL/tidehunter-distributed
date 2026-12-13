@@ -94,6 +94,8 @@ pub(super) fn coordinator_config(
         max_admitted_batches: max_batches,
         max_pending_batches: 64,
         max_pending_bytes: 1024 * 1024,
+        inbox_spin_us: 0,
+        ack_spin_us: 0,
         owner_append_occupancy: DEFAULT_OWNER_APPEND_OCCUPANCY,
         pipelined_writes: true,
         leased_submit_redrain: true,

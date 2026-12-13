@@ -461,6 +461,24 @@ pub struct RemoteDatabaseConfig {
     /// budget for its next turn (its seal). Zero is the non-waiting option.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub publication_combine_budget_us: u64,
+    /// Opt-in bounded spin before the owner worker blocks on its inbox, in
+    /// microseconds. The worker has just found its queue empty; instead of
+    /// paying a park and the producer's unpark, it re-reads the queue head for
+    /// this long and drains what a producer publishes meanwhile. Zero (the
+    /// default) keeps the park path byte-identical: one re-check, then block.
+    /// The spin occupies the worker, so a budget above about 50 us costs more
+    /// CPU than the wake it removes.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub inbox_spin_us: u64,
+    /// Opt-in bounded spin before a caller blocks on its write outcome, in
+    /// microseconds. The caller has queued its batch; instead of parking on
+    /// the slot condvar it retries the slot guard for this long, so an outcome
+    /// installed in that window returns without a park and a wake. Zero (the
+    /// default) keeps the condvar path byte-identical. A closed-loop caller
+    /// usually waits far longer than any useful budget, so this trades idle
+    /// CPU for latency only at low caller counts.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ack_spin_us: u64,
     /// Defer the finalize work that does not order publication: the
     /// read-cache warm moves to a bounded queue drained outside the
     /// publication lock, and the caller notify, dependency cleanup and
@@ -762,6 +780,19 @@ impl RemoteDatabaseConfig {
 
     /// The admission wait budget: [`Self::admission_timeout`] when configured,
     /// else the effective outcome timeout ([`Self::effective_outcome_timeout`]).
+    /// Worker inbox spin budget; zero disables it.
+    pub(crate) fn inbox_spin(&self) -> Duration {
+        Duration::from_micros(self.inbox_spin_us)
+    }
+
+    /// Caller acknowledgement spin budget; zero disables it.
+    pub(crate) fn ack_spin(&self) -> Duration {
+        Duration::from_micros(self.ack_spin_us)
+    }
+
+    /// Deadline an admission wait may spend before it fails. An explicit
+    /// `admission_timeout` wins; otherwise it is the resolved outcome timeout, so
+    /// a caller never waits for a slot longer than it would wait for the result.
     pub fn effective_admission_timeout(&self) -> Duration {
         self.admission_timeout
             .unwrap_or_else(|| self.effective_outcome_timeout())
@@ -931,6 +962,14 @@ impl RemoteDatabaseConfig {
                     "max_wait_us {} exceeds 1000000",
                     self.max_wait_us
                 )));
+            }
+            for (name, budget) in [
+                ("inbox_spin_us", self.inbox_spin_us),
+                ("ack_spin_us", self.ack_spin_us),
+            ] {
+                if budget > 1_000 {
+                    return Err(LocalDbError::new(format!("{name} {budget} exceeds 1000")));
+                }
             }
             if !self.leased_min_batches_per_frame.is_finite()
                 || self.leased_min_batches_per_frame < 0.0
@@ -2139,6 +2178,7 @@ impl RemoteDatabase {
                         config.effective_owner_append_occupancy(),
                         config.leased_submit_redrain,
                         config.leased_seal_policy(),
+                        config.inbox_spin(),
                     )?,
                     #[cfg(test)]
                     before_submit: None,
@@ -3681,6 +3721,8 @@ mod recovery_contract_tests;
 #[cfg(test)]
 mod seal_mode_config_tests;
 
+#[cfg(test)]
+mod spin_config_tests;
 #[cfg(test)]
 mod visibility_config_tests;
 
