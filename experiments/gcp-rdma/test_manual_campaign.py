@@ -840,6 +840,8 @@ class ManualCampaignTest(unittest.TestCase):
                     'runtime_sha256': 'a' * 64, 'service_account': CONFIG['service_account'], 'evidence': entries})
 
 
+
+
 class CampaignBWindowTest(unittest.TestCase):
     """The reviewed campaign-B specifications, their matrices and dry runs."""
 
@@ -2482,6 +2484,79 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(window, manual.QUALIFICATION_SECONDS + 5)
             self.assertGreater(window, manual.QUALIFICATION_SECONDS - 120)
             self.assertEqual(manual.QUALIFICATION_SECONDS, 3600)
+
+
+    async def test_verified_fleet_teardown_records_measured_spend(self):
+        import gcp_budget
+        import gcp_lease
+        store, state = Store(), parent()
+        child_run = 'bench-' + '2' * 16
+        state['budget'] = {'ceiling_cents': 1000}
+        state['children']['fleet'] = {
+            'run_id': child_run, 'host_count': 2, 'instances': [
+                {'name': child_run + '-0', 'deleted': True, 'disk_deleted': True,
+                 'created_utc': '2026-12-13T06:00:00Z',
+                 'deleted_utc': '2026-12-13T06:10:00Z'},
+                {'name': child_run + '-1', 'deleted': True, 'disk_deleted': True,
+                 'created_utc': '2026-12-13T06:00:00Z',
+                 'deleted_utc': '2026-12-13T06:05:00Z'}]}
+
+        class FleetCompute:
+            def __init__(self, config, child, path, execute):
+                self.child = child
+
+            async def cleanup(self):
+                return {'errors': []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = gcp_campaign.StateFile(Path(tmp) / 'state.json', store,
+                                          state['run_id'])
+            gcp_campaign.save(path, state)
+            lease, _ = gcp_lease.acquire(store, state)
+            state['lease_token'] = lease['token']
+            gcp_campaign.save(path, state)
+            with patch('gcp_manual_compute.Compute', FleetCompute), \
+                    patch.object(manual, '_collect_kernel_logs', return_value=None), \
+                    patch.object(manual, '_cleanup_live_capsules', return_value=None):
+                await manual._cleanup(CONFIG, state, path, store, AsyncMock())
+        spend = json.loads(store.get('budget/spend/' + state['run_id'] + '/fleet.json'))
+        self.assertEqual(spend['host_seconds'], 900)
+        self.assertEqual(spend['hosts'], 2)
+        self.assertEqual(spend['estimated_cents'], gcp_budget.lifetime_cents(900))
+        self.assertEqual(spend['ceiling_cents'], 1000)
+        self.assertEqual(state['children']['fleet']['budget_spend']['host_seconds'], 900)
+        self.assertTrue(state['cleanup_verified'])
+
+    async def test_teardown_without_instance_times_keeps_the_reservation(self):
+        import gcp_lease
+        store, state = Store(), parent()
+        child_run = 'bench-' + '3' * 16
+        state['budget'] = {'ceiling_cents': 1000}
+        state['children']['fleet'] = {
+            'run_id': child_run, 'host_count': 1, 'instances': [
+                {'name': child_run + '-0', 'deleted': True, 'disk_deleted': True}]}
+
+        class FleetCompute:
+            def __init__(self, config, child, path, execute):
+                self.child = child
+
+            async def cleanup(self):
+                return {'errors': []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = gcp_campaign.StateFile(Path(tmp) / 'state.json', store,
+                                          state['run_id'])
+            gcp_campaign.save(path, state)
+            lease, _ = gcp_lease.acquire(store, state)
+            state['lease_token'] = lease['token']
+            gcp_campaign.save(path, state)
+            with patch('gcp_manual_compute.Compute', FleetCompute), \
+                    patch.object(manual, '_collect_kernel_logs', return_value=None), \
+                    patch.object(manual, '_cleanup_live_capsules', return_value=None):
+                await manual._cleanup(CONFIG, state, path, store, AsyncMock())
+        self.assertNotIn('budget_spend', state['children']['fleet'])
+        self.assertIn('verified', state['children']['fleet']['budget_spend_error'])
+        self.assertFalse(any(key.startswith('budget/spend/') for key in store.objects))
 
 
 class ReviewedKvMatrixRegressionTests(unittest.TestCase):

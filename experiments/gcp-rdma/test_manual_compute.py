@@ -170,6 +170,7 @@ class FakeMcp:
                     nics[1]['networkIP'] = '10.1.0.2'
                     source = 'projects/mysten-research/zones/us-central1-a/disks/' + disk['name']
                     vm = {'name': name, 'id': '200', 'zone': 'zones/' + flag(argv, '--zone'), 'status': 'RUNNING',
+                          'creationTimestamp': '2026-12-13T06:00:00.000-08:00',
                           'machineType': 'zones/us-central1-a/machineTypes/' + flag(argv, '--machine-type'),
                           'metadata': {'items': [{'key': k, 'value': v} for k, v in metadata.items()]},
                           'labels': dictionary(flag(argv, '--labels')),
@@ -375,6 +376,27 @@ class ManualComputeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state['cleanup_errors'], [])
         self.assertTrue(self.state['instances'][0]['disk_deleted'])
         self.assertTrue(self.state['policy']['deleted'])
+
+    async def test_create_and_cleanup_record_verified_lifetimes(self):
+        await self.make_vm()
+        rec = self.state['instances'][0]
+        self.assertEqual(rec['created_utc'], '2026-12-13T06:00:00.000-08:00')
+        self.assertNotIn('deleted_utc', rec)
+        await self.compute.cleanup()
+        self.assertTrue(rec['deleted'])
+        self.assertIsInstance(rec['deleted_utc'], str)
+        first = rec['deleted_utc']
+        await self.compute._cleanup_instance(rec)
+        self.assertEqual(rec['deleted_utc'], first)
+
+    async def test_a_retried_cleanup_does_not_stamp_the_delete(self):
+        await self.make_vm()
+        rec = self.state['instances'][0]
+        self.api.resources['instance'].pop(rec['name'])
+        rec['delete_requested'] = True
+        await self.compute._cleanup_instance(rec)
+        self.assertTrue(rec['deleted'])
+        self.assertNotIn('deleted_utc', rec)
 
     async def test_compact_owned_creation_and_cleanup_boundaries(self):
         self.state['host_count'] = 2

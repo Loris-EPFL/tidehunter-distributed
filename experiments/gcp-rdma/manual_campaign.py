@@ -2186,6 +2186,19 @@ def _collect_kernel_logs(config, child, store, output):
     return summary
 
 
+def _record_verified_spend(store, parent, child):
+    """Write the measured lifetimes of one verified fleet teardown."""
+    lifetimes = gcp_budget.verified_lifetimes(child.get('instances'))
+    if lifetimes is None:
+        raise ValueError('instance create and delete times are not both verified')
+    hosts, host_seconds = lifetimes
+    ceiling = (parent.get('budget') or {}).get('ceiling_cents')
+    if type(ceiling) is not int or ceiling <= 0:
+        raise ValueError('parent budget has no reviewed ceiling')
+    return gcp_budget.record_lifetime_spend(
+        store, parent['run_id'], 'fleet', host_seconds, hosts, ceiling)
+
+
 async def _cleanup(config, parent, path, store, execute):
     from gcp_manual_compute import Compute
     from gcp_manual_image import cleanup_image
@@ -2209,6 +2222,12 @@ async def _cleanup(config, parent, path, store, execute):
                                         'error': type(exc).__name__ + ': ' + str(exc)[:300]}
         try:
             await Compute(config, child, child_path, execute).cleanup()
+            if name == 'fleet':
+                try:
+                    child['budget_spend'] = await _blocking(
+                        _record_verified_spend, store, parent, child)
+                except (ValueError, gcp_api.ApiError) as exc:
+                    child['budget_spend_error'] = type(exc).__name__ + ': ' + str(exc)
             if name in ('fleet', 'pair'):
                 await _blocking(_lease_owned, store, parent)
                 await _blocking(_cleanup_live_capsules, store, child)
