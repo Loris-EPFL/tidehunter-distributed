@@ -847,7 +847,7 @@ fn the_unlocked_probe_sees_a_disk_held_by_another_description() {
 /// Fake sysfs and /dev for controller `nvme9`: a plain disk `nvme9n1`, a
 /// multipath head `nvme9n2` linking to it, a hidden path disk, a disk of
 /// `nvme8`, a node `nvme9n3` now naming another device, and a visible disk
-/// `nvme9n4` whose node vanished. Returns `(block, dev, ctrl)`.
+/// `nvme9n4` whose device entry vanished. Returns `(block, dev, ctrl)`.
 fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let (block, dev) = (root.join("block"), root.join("dev"));
     for dir in ["ctrl/nvme9", "ctrl/nvme8", "subsys", "block", "dev"] {
@@ -869,10 +869,14 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         std::fs::write(disk.join("hidden"), hidden).unwrap();
         // Regular files stand in for nodes: their device number is 0:0.
         std::fs::write(disk.join("dev"), number).unwrap();
+        std::fs::write(disk.join("inflight"), "       0        0\n").unwrap();
         if node {
             File::create(dev.join(name)).unwrap();
         }
     }
+    // A disk whose device entry vanished cannot be locked by name; the
+    // teardown skips it instead of waiting on a path that cannot appear.
+    std::fs::remove_file(block.join("nvme9n4/dev")).unwrap();
     (block, dev, ctrl)
 }
 
@@ -945,6 +949,241 @@ fn disk_lock_is_taken_only_at_teardown_and_released_after_deletion() {
     .unwrap();
     assert!(locks.is_empty());
     udev.try_lock().unwrap();
+}
+
+#[test]
+fn teardown_waits_for_inflight_and_issues_no_delete() {
+    let temp = tempdir::TempDir::new("teardown-inflight").unwrap();
+    let (block, dev, ctrl) = fake_controller_disks(temp.path());
+    std::fs::write(block.join("nvme9n1/inflight"), "       1        0\n").unwrap();
+    let mut locks = Vec::new();
+    let mut deleted = false;
+    // The deadline is already expired: a busy disk fails the attempt at its
+    // first deadline check, so the test never waits on a clock. The outcome
+    // proves that in-flight readahead blocks the delete, not how long the
+    // attempt waited.
+    let deadline = Instant::now() - Duration::from_millis(1);
+    let error = retire_locked(
+        &mut locks,
+        true,
+        || lock_controller_disks(&block, &dev, &ctrl, "nvme9", deadline),
+        || {
+            deleted = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(!deleted, "delete issued with readahead still in flight");
+    assert!(locks.is_empty());
+    // The disk lock is released, so a later attempt can retry.
+    assert!(unlocked(&dev.join("nvme9n1")));
+}
+
+#[test]
+fn teardown_awaits_a_device_node_that_is_not_openable_yet() {
+    let temp = tempdir::TempDir::new("teardown-node").unwrap();
+    let (block, dev, ctrl) = fake_controller_disks(temp.path());
+    std::fs::remove_file(dev.join("nvme9n1")).unwrap();
+    let expired = Instant::now() - Duration::from_millis(1);
+    let error = lock_controller_disks(&block, &dev, &ctrl, "nvme9", expired).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    // The node appears within the deadline: the teardown locks it then.
+    File::create(dev.join("nvme9n1")).unwrap();
+    let locks =
+        lock_controller_disks(&block, &dev, &ctrl, "nvme9", Instant::now() + PROGRESS_CAP).unwrap();
+    assert_eq!(locks.len(), 2);
+    assert!(would_block(&File::open(dev.join("nvme9n1")).unwrap()));
+}
+
+#[test]
+fn inflight_zero_is_idle_and_invalid_counters_are_refused() {
+    let temp = tempdir::TempDir::new("inflight-idle").unwrap();
+    let disk = temp.path().join("nvme9n1");
+    std::fs::create_dir(&disk).unwrap();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    std::fs::write(disk.join("inflight"), "       0        0\n").unwrap();
+    wait_for_inflight_idle(&disk, deadline).unwrap();
+    for text in ["1 0\n", "0 1\n"] {
+        std::fs::write(disk.join("inflight"), text).unwrap();
+        assert_eq!(
+            wait_for_inflight_idle(&disk, Instant::now() - Duration::from_millis(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+    for text in ["\n", "0\n", "0 0 0\n", "x 0\n", "0 x\n"] {
+        std::fs::write(disk.join("inflight"), text).unwrap();
+        assert_eq!(
+            wait_for_inflight_idle(&disk, deadline).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "{text:?}"
+        );
+    }
+    // A vanished disk entry cannot carry a read; a missing attribute on a
+    // present disk is not proof of idleness and keeps the bounded wait.
+    std::fs::write(disk.join("inflight"), "0 0\n").unwrap();
+    wait_for_inflight_idle(&disk, deadline).unwrap();
+    std::fs::remove_dir_all(&disk).unwrap();
+    wait_for_inflight_idle(&disk, deadline).unwrap();
+}
+
+/// A loopback nvmet export with one 128 MiB file namespace, owned by this
+/// test. Global configfs and port 1001 are unique to one root test at a time;
+/// the test refuses a host that already exports anything.
+struct LoopbackTarget {
+    configfs: PathBuf,
+    subsystem: String,
+    host_nqn: String,
+    image: PathBuf,
+    registry: PathBuf,
+}
+
+impl LoopbackTarget {
+    fn create() -> Self {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let configfs = PathBuf::from("/sys/kernel/config/nvmet");
+        assert!(
+            std::fs::metadata("/").unwrap().uid() == 0,
+            "this proof test requires root"
+        );
+        for name in ["ports", "subsystems"] {
+            assert!(
+                std::fs::read_dir(configfs.join(name))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+                "the nvmet {name} directory must be empty"
+            );
+        }
+        let suffix = std::process::id();
+        let subsystem = format!("nqn.2026-12.test:commission-race-{suffix}");
+        let host_nqn = format!("nqn.2026-12.test:commission-race-{suffix}-host");
+        let image = PathBuf::from(format!("/tmp/commission-race-{suffix}.img"));
+        let registry = PathBuf::from(format!("/tmp/commission-race-registry-{suffix}"));
+        let _ = std::fs::remove_dir_all(&registry);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&registry)
+            .unwrap();
+        let file = File::create(&image).unwrap();
+        file.set_len(128 << 20).unwrap();
+        std::fs::create_dir_all(configfs.join("hosts").join(&host_nqn)).unwrap();
+        std::fs::create_dir_all(configfs.join("ports/1001")).unwrap();
+        let sub = configfs.join("subsystems").join(&subsystem);
+        std::fs::create_dir_all(sub.join("namespaces/1")).unwrap();
+        for (attribute, value) in [
+            ("addr_trtype", "tcp"),
+            ("addr_adrfam", "ipv4"),
+            ("addr_traddr", "127.0.0.1"),
+            ("addr_trsvcid", "4421"),
+        ] {
+            std::fs::write(configfs.join("ports/1001").join(attribute), value).unwrap();
+        }
+        std::fs::write(
+            sub.join("namespaces/1/device_path"),
+            image.to_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            sub.join("namespaces/1/device_uuid"),
+            "11111111-1111-1111-1111-111111111111",
+        )
+        .unwrap();
+        std::fs::write(sub.join("namespaces/1/enable"), "1").unwrap();
+        std::os::unix::fs::symlink(
+            &sub,
+            configfs.join("ports/1001/subsystems").join(&subsystem),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            configfs.join("hosts").join(&host_nqn),
+            sub.join("allowed_hosts").join(&host_nqn),
+        )
+        .unwrap();
+        Self {
+            configfs,
+            subsystem,
+            host_nqn,
+            image,
+            registry,
+        }
+    }
+
+    fn teardown(&self) {
+        let sub = self.configfs.join("subsystems").join(&self.subsystem);
+        let _ = std::fs::remove_file(
+            self.configfs
+                .join("ports/1001/subsystems")
+                .join(&self.subsystem),
+        );
+        let _ = std::fs::remove_file(sub.join("allowed_hosts").join(&self.host_nqn));
+        let _ = std::fs::write(sub.join("namespaces/1/enable"), "0");
+        let _ = std::fs::remove_dir(sub.join("namespaces/1"));
+        let _ = std::fs::remove_dir(sub.join("namespaces"));
+        let _ = std::fs::remove_dir(&sub);
+        let _ = std::fs::remove_dir(self.configfs.join("ports/1001"));
+        let _ = std::fs::remove_dir(self.configfs.join("hosts").join(&self.host_nqn));
+        // A failed iteration must not leave its controller attached.
+        for entry in std::fs::read_dir("/sys/class/nvme")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let host = std::fs::read_to_string(path.join("hostnqn")).unwrap_or_default();
+            let transport = std::fs::read_to_string(path.join("transport")).unwrap_or_default();
+            if host.trim() == self.host_nqn && transport.trim() == "tcp" {
+                let _ = std::fs::write(path.join("delete_controller"), "1");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.registry);
+        let _ = std::fs::remove_file(&self.image);
+    }
+}
+
+impl Drop for LoopbackTarget {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+/// Root-only proof of the fleet failure: connect the commissioning controller,
+/// write-protect through its admin queue, and remove it in one cycle, 200
+/// times. The kernel log around the run must show no `no available path` or
+/// `Buffer I/O error` line. Run with
+/// `cargo test ... real_commissioning -- --ignored --test-threads=1`.
+#[test]
+#[ignore = "root only: creates the nvmet loopback export on 127.0.0.1:4421"]
+fn real_commissioning_disconnect_repeats_without_failed_block_io() {
+    let target = LoopbackTarget::create();
+    let registry = LiveConnectionRegistry::open(&target.registry, RegistryMode::Retire).unwrap();
+    let nqn = target.subsystem.clone();
+    let connect = LiveConnectTarget {
+        nqn: nqn.clone(),
+        uuid: [0x11; 16],
+        nsid: 1,
+        bytes: 128 << 20,
+        block_size: 512,
+        address: "127.0.0.1".into(),
+        service: 4421,
+        transport: NvmeofTransport::Tcp,
+        geometry: LiveQueueGeometry::default(),
+    };
+    let host_id = [0x22; 16];
+    for iteration in 0..200 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut controller = registry
+            .connect_controller(&connect, &target.host_nqn, host_id, None, deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} connect: {error}"));
+        controller
+            .set_read_only_member(1, [0x11; 16], deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} write protect: {error}"));
+        controller
+            .disconnect(deadline)
+            .unwrap_or_else(|error| panic!("iteration {iteration} disconnect: {error}"));
+    }
 }
 
 #[test]

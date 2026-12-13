@@ -907,9 +907,10 @@ impl LiveTargetManager {
         Ok(binding)
     }
 
-    /// Commission every binding of one subsystem through one controller. All
-    /// namespace devices are resolved and write-protected before the single
-    /// disconnect, so a namespace scan cannot outlive the controller removal.
+    /// Commission every binding of one subsystem through one controller. The
+    /// namespaces are write-protected through the admin queue, and the single
+    /// disconnect locks every namespace disk and drains its in-flight I/O
+    /// before the removal, so the kernel's initial scan cannot outlive it.
     fn commission(&mut self, bindings: &[&LiveTargetBinding]) -> io::Result<()> {
         let first = bindings
             .first()

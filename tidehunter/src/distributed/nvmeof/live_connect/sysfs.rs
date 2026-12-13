@@ -487,6 +487,92 @@ pub(super) fn wait_for_udev_idle_at(queue: &Path, deadline: Instant) -> io::Resu
     }
 }
 
+/// Waits until the disk at `sysfs` reports no buffered I/O in flight. The
+/// kernel's initial partition scan runs before the connect returns, but its
+/// readahead can still be in flight when the commissioning controller is
+/// removed; the failed reads are the `no available path` kernel errors. The
+/// teardown lock keeps udev from starting a probe, so a zero count is final
+/// for the life of this attempt. The counter is `part_in_flight`: it covers a
+/// request from creation to completion, including a request the scheduler has
+/// not dispatched yet.
+pub(super) fn wait_for_inflight_idle(sysfs: &Path, deadline: Instant) -> io::Result<()> {
+    let path = sysfs.join("inflight");
+    loop {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let mut counts = text.split_whitespace();
+                let read = counts.next().and_then(|value| value.parse::<u64>().ok());
+                let write = counts.next().and_then(|value| value.parse::<u64>().ok());
+                if counts.next().is_some() || read.is_none() || write.is_none() {
+                    return Err(with_context(
+                        "read namespace inflight",
+                        &path,
+                        invalid("invalid namespace inflight counters"),
+                    ));
+                }
+                if read == Some(0) && write == Some(0) {
+                    return Ok(());
+                }
+            }
+            Err(error) if vanished(&error) => {
+                // A removed disk entry cannot carry a read; an attribute that
+                // the kernel has not exposed yet must not be read as idle.
+                if std::fs::metadata(sysfs).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(error) => {
+                return Err(with_context("read namespace inflight", &path, error));
+            }
+        }
+        let delay = remaining(deadline)
+            .map_err(|error| with_context("wait for namespace inflight to drain", &path, error))?;
+        std::thread::sleep(delay.min(Duration::from_millis(20)));
+    }
+}
+
+/// Opens the namespace node for teardown. `owned_visible_disks` can name a
+/// disk before its `/dev` entry exists or is openable; skipping the lock then
+/// is what lets an initial scan race the removal. The wait is bounded, and it
+/// stops as soon as the sysfs entry vanishes or names another device, because
+/// no path of this controller is left to quiesce.
+fn open_disk_for_teardown(
+    path: &Path,
+    sysfs: &Path,
+    dev: &str,
+    deadline: Instant,
+) -> io::Result<Option<File>> {
+    loop {
+        match File::open(path) {
+            Ok(disk) => {
+                // A node that names another device has been reused, so it
+                // cannot lock this disk; the kernel's device number is the
+                // identity, not the path.
+                if sys::device_number(disk.metadata()?.rdev()) != dev {
+                    return Ok(None);
+                }
+                return Ok(Some(disk));
+            }
+            Err(error) if vanished(&error) || error.raw_os_error() == Some(libc::ENXIO) => {
+                match scan_attribute(&sysfs.join("dev"))? {
+                    Some(current) if current == dev => {}
+                    _ => return Ok(None),
+                }
+            }
+            Err(error) => {
+                return Err(with_context(
+                    "open namespace device for teardown",
+                    path,
+                    error,
+                ));
+            }
+        }
+        let delay = remaining(deadline)
+            .map_err(|error| with_context("wait for namespace device", path, error))?;
+        std::thread::sleep(delay.min(Duration::from_millis(20)));
+    }
+}
+
 /// Takes BSD `LOCK_EX` on every visible namespace disk of a controller before
 /// it is deleted. systemd-udevd watches NVMe disks: after any close of a
 /// descriptor opened for writing it runs `BLKRRPART` under `LOCK_EX|LOCK_NB`,
@@ -498,6 +584,10 @@ pub(super) fn wait_for_udev_idle_at(queue: &Path, deadline: Instant) -> io::Resu
 /// never triggers a rescan. A node that vanished, or that now names another
 /// device, belongs to a disk already deleted. Locks are taken in device-number
 /// order, so two teardowns sharing a multipath head cannot wait on each other.
+///
+/// After each lock is taken, the in-flight count of that disk must reach zero
+/// (see `wait_for_inflight_idle`). `controller` names the disk lock's owner in
+/// every error.
 pub(super) fn lock_controller_disks(
     block_root: &Path,
     dev_root: &Path,
@@ -511,29 +601,20 @@ pub(super) fn lock_controller_disks(
             continue;
         };
         let path = dev_root.join(name);
-        let disk = match File::open(&path) {
-            Ok(disk) => disk,
-            // ENXIO: the disk is no longer live, so nothing can scan it.
-            Err(error) if vanished(&error) || error.raw_os_error() == Some(libc::ENXIO) => {
-                continue;
-            }
-            Err(error) => {
-                return Err(with_context(
-                    "open namespace device for teardown",
-                    &path,
-                    error,
-                ));
-            }
+        let Some(disk) = open_disk_for_teardown(&path, &sysfs, &dev, deadline)? else {
+            continue;
         };
         let rdev = disk.metadata()?.rdev();
-        if sys::device_number(rdev) == dev {
-            opened.push((rdev, path, disk));
-        }
+        opened.push((rdev, path, sysfs, disk));
     }
     opened.sort_unstable_by_key(|(rdev, ..)| *rdev);
     opened
         .into_iter()
-        .map(|(_, path, disk)| lock_disk(disk, &path, controller, deadline))
+        .map(|(_, path, sysfs, disk)| {
+            let locked = lock_disk(disk, &path, controller, deadline)?;
+            wait_for_inflight_idle(&sysfs, deadline)?;
+            Ok(locked)
+        })
         .collect()
 }
 
