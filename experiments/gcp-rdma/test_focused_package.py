@@ -57,7 +57,8 @@ class FocusedPackageTest(unittest.TestCase):
             receipt = {'schema_version': 1, 'source_sha256': source['snapshot_sha256'],
                        'source_tree_sha256': source['tree_sha256'],
                        'features': package.FOCUSED_VALKEY_FEATURES, 'valkey_rdma': valkey,
-                       'target': package.TARGET, 'cpu': 'x86-64', 'runtime_efa': package.EFA,
+                       'target': package.TARGET, 'cpu': package.TARGET_CPU, 'codegen': dict(package.CODEGEN),
+                       'runtime_efa': package.EFA,
                        'binary': binary, 'fdb': None, 'build_log': package.identity(root / 'build.log'),
                        'build_profile': 'focused_valkey',
                        'build_command': ['cargo', '--no-default-features', '--features',
@@ -84,7 +85,8 @@ class FocusedPackageTest(unittest.TestCase):
             source = {'snapshot_sha256': 'a' * 64, 'tree_sha256': 'b' * 64}
             receipt = {'schema_version': 1, 'source_sha256': source['snapshot_sha256'],
                        'source_tree_sha256': source['tree_sha256'], 'features': package.FOCUSED_FEATURES,
-                       'valkey_rdma': None, 'target': package.TARGET, 'cpu': 'x86-64', 'runtime_efa': package.EFA,
+                       'valkey_rdma': None, 'target': package.TARGET, 'cpu': package.TARGET_CPU,
+                       'codegen': dict(package.CODEGEN), 'runtime_efa': package.EFA,
                        'binary': binary, 'fdb': None, 'build_log': package.identity(root / 'build.log'),
                        'build_profile': 'focused',
                        'build_command': ['cargo', '--no-default-features', '--features', ','.join(package.FOCUSED_FEATURES)]}
@@ -117,7 +119,8 @@ class FocusedPackageTest(unittest.TestCase):
                       'sha256': dict.fromkeys(package.FOCUSED_SOURCE_CLOSURE, 'd' * 64)}
             build = {'schema_version': 1, 'source_sha256': source['snapshot_sha256'],
                      'source_tree_sha256': source['tree_sha256'], 'features': package.FOCUSED_FEATURES,
-                     'target': package.TARGET, 'cpu': 'x86-64', 'runtime_efa': package.EFA,
+                     'target': package.TARGET, 'cpu': package.TARGET_CPU, 'runtime_efa': package.EFA,
+                     'codegen': dict(package.CODEGEN),
                      'binary': elf(binary), 'fdb': None, 'valkey_rdma': None,
                      'build_profile': 'focused',
                      'build_command': ['cargo', '--no-default-features', '--features', ','.join(package.FOCUSED_FEATURES)]}
@@ -127,7 +130,8 @@ class FocusedPackageTest(unittest.TestCase):
                         'dirty': False, 'source_sha256': source['snapshot_sha256'],
                         'source_tree_sha256': source['tree_sha256'], 'binary_sha256': package.identity(binary)['sha256'],
                         'binary_blake2b512': package.identity(binary)['blake2b512'],
-                        'features': package.FOCUSED_FEATURES, 'build_profile': 'focused', 'runtime_efa': package.EFA,
+                        'features': package.FOCUSED_FEATURES, 'build_profile': 'focused',
+                        'codegen': dict(package.CODEGEN), 'runtime_efa': package.EFA,
                         'paths': {'repository_root': 'source', 'binary': 'runtime/bin/kv-research',
                                   'fdb_library_dir': 'runtime/lib'}, 'files': files}
             (root / 'manifest.json').write_text(json.dumps(manifest))

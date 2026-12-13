@@ -44,8 +44,9 @@ BINARY = Path(os.environ.get('KV_RESEARCH_BIN', ROOT / 'target' / 'debug' / 'kv-
 
 def _offline_config():
     """The controller fields the prepare document needs; no cloud client is read."""
-    return {'spec': {'mode': 'standard-with-live-nvmeof',
-                     'backends': ['tidehunter_nvme_rdma']},
+    # live_nvme_preparation resolves this case's owner count from the matrix,
+    # so the config states the reviewed spec, not a standard-mode stub.
+    return {'spec': manual.perf_spec(),
             'fleet': {'coordinator': {'address': '127.0.0.10'},
                       # The campaign prepares on the coordinator host, so the
                       # client CPU count is the preparing host's count here.
@@ -183,9 +184,13 @@ class PerfSpecTest(unittest.TestCase):
         self.assertEqual(admitted['total_cents'], 37163 + CEILING_CENTS)
         self.assertLessEqual(admitted['total_cents'], admitted['limit_cents'])
         refused = json.loads(json.dumps(budget))
-        refused['campaign']['spent_usd'] = 1050.00
+        # One cent past the admitted limit: the gate refuses above it, not at it.
+        refused['campaign']['spent_usd'] = (admitted['limit_cents'] - CEILING_CENTS + 1) / 100
         with self.assertRaises(ValueError):
             manual.admit_campaign_cap(CEILING_CENTS, value=refused)
+        refused['campaign']['spent_usd'] = (admitted['limit_cents'] - CEILING_CENTS) / 100
+        self.assertEqual(manual.admit_campaign_cap(CEILING_CENTS, value=refused)['total_cents'],
+                         admitted['limit_cents'])
 
 
 class PreparedAdmissionTest(unittest.TestCase):
