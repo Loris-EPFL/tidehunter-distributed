@@ -91,8 +91,10 @@ def verify_queue_geometry(ctrl, requested, poll_queues=0):
         fail('unexpected controller queue geometry: queue_count=%d, sqsize=%d (requested nr_io_queues=%d, '
              'nr_poll_queues=%d, queue_size=%d)'
              % (observed['queue_count'], observed['sqsize'], queues, poll_queues, size))
-    return {'requested': {'nr_io_queues': queues, 'nr_poll_queues': poll_queues,
-                          'queue_size': size}, 'observed': observed}
+    row = {'nr_io_queues': queues, 'queue_size': size}
+    if poll_queues:
+        row['nr_poll_queues'] = poll_queues
+    return {'requested': row, 'observed': observed}
 
 
 def export_target(value):
@@ -703,13 +705,15 @@ def host_connect(args):
          'nqn': m['nqn'], 'uuid': m['uuid_string'], 'nsid': m['nsid'], 'hostnqn': hostnqn, 'hostid': hostid,
          'address': addr, 'service': args.service, 'transport': args.transport,
          'created_at_unix_ns': time.time_ns(), 'initiator_cache': 'O_DIRECT required by reader',
-         'target': target, 'queue_geometry': {'requested': {'nr_io_queues': requested[0],
-             'nr_poll_queues': poll_queues, 'queue_size': requested[1]}}}
+         'target': target, 'queue_geometry': {'requested': {
+             'nr_io_queues': requested[0], 'queue_size': requested[1],
+             **({'nr_poll_queues': poll_queues} if poll_queues else {})}}}
     s['preflight'] = readiness_evidence
     directory = new_state(args.state, s)
     try:
+        poll_option = ['-P', str(poll_queues)] if poll_queues else []
         run(['nvme', 'connect', *common, '-n', m['nqn'], '-l', '0',
-             '-i', str(requested[0]), '-Q', str(requested[1]), '-P', str(poll_queues)])
+             '-i', str(requested[0]), '-Q', str(requested[1]), *poll_option])
         deadline = time.monotonic() + 20
         while True:
             remaining = deadline - time.monotonic()

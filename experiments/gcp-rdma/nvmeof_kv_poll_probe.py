@@ -9,6 +9,8 @@ the trace, and the host parses it with `nvmeof_path_probe.parse_trace`.
 
 This is correctness evidence, not a measurement.  Run it only in a quiet
 desktop window; it refuses to start when another rehearsal fleet is up.
+Pass --source-revision and --source-sha256 from the binary package's
+``source.json`` (``revision`` and ``tree_sha256``), not from the engine tree.
 """
 
 import argparse

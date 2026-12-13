@@ -204,8 +204,9 @@ def connect(a):
     # Default 4x128 unless both overrides are given; validated before any connection.
     requested = manage.queue_geometry_request(a)
     poll_queues = manage.poll_queues_request(a)
-    want = {'nr_io_queues': requested[0], 'nr_poll_queues': poll_queues,
-            'queue_size': requested[1]}
+    want = {'nr_io_queues': requested[0], 'queue_size': requested[1]}
+    if poll_queues:
+        want['nr_poll_queues'] = poll_queues
     s = {'version': 1, 'kind': 'campaign-host', 'phase': 'connecting', 'campaign_id': campaign,
          'transport': transport, 'exports': entries, 'queue_geometry_requested': want}
     directory = new_campaign_state(state_path, s)

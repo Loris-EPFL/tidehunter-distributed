@@ -325,7 +325,7 @@ class SafetyTests(unittest.TestCase):
                 return manage.verify_queue_geometry(ctrl, (4, 128))
             # queue_count includes the admin queue; sqsize is zero-based.
             self.assertEqual(readback('5\n', '127\n'), {
-                'requested': {'nr_io_queues': 4, 'nr_poll_queues': 0, 'queue_size': 128},
+                'requested': {'nr_io_queues': 4, 'queue_size': 128},
                 'observed': {'queue_count': 5, 'sqsize': 127}})
             for count, size in (('4\n', '127\n'), ('6\n', '127\n'), ('5\n', '128\n'), ('5\n', '31\n'),
                                 ('2\n', '31\n'), ('5\n', '-1\n'), ('five\n', '127\n'), ('5\n', '\n'),
@@ -417,7 +417,7 @@ class SafetyTests(unittest.TestCase):
         # Admission passed geometry and reached write protection (the stub fails there).
         self.assertIn('write protection', error)
         self.assertEqual(state['queue_geometry'], {
-            'requested': {'nr_io_queues': 4, 'nr_poll_queues': 0, 'queue_size': 128},
+            'requested': {'nr_io_queues': 4, 'queue_size': 128},
             'observed': {'queue_count': 5, 'sqsize': 127}})
 
     def test_host_connect_override_requests_and_verifies_that_geometry(self):
