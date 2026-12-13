@@ -914,6 +914,16 @@ class FairMatrix(unittest.TestCase):
                 self.assertEqual(job["workload"]["iodepth"], 1)
                 self.assertEqual(set(job["roles"]), {"coordinator", "owner"})
 
+    def test_a_plan_starting_at_the_stop_admits_no_window(self):
+        stop = fair_campaign.fair_budget_document()["campaign"]["watch_stop_usd"]
+        document = fair_campaign.plan("next", spent_cents=int(stop * 100))
+        self.assertEqual(document["launchable_windows"], 0)
+        self.assertFalse(document["budget"]["fits"])
+        self.assertEqual(document["budget"]["spent_before_usd"], stop)
+        self.assertTrue(all("stop" in row["budget"].get("error", "")
+                            or not row["launchable"]
+                            for row in document["windows"]))
+
     def test_the_inbox_spin_arm_is_opt_in_and_inbox_only(self):
         self.assertFalse(any(job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM
                              for job in fair_campaign.matrix("next")))
