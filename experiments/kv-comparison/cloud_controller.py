@@ -153,25 +153,32 @@ def admit_case_setup(config, job):
 
     `run_case` reaches `coordinator_cache_bytes`, the owner layout, the run
     config and the counter verification before it starts a process; listing the
-    unconditional reads here turns a guest KeyError into a named refusal.
+    unconditional reads here turns a guest KeyError into a named refusal. A
+    floor cell carries its own schema, which `validate_floor_job` admits before
+    either floor runner starts a process. Only a fair cell pins
+    `value_cache_size`: the reviewed fair fleet states its cache arm, and every
+    other planner resolves the arm from its spec.
     """
-    required = ("case_id", "selection", "backend", "profile", "cohort", "repeat",
+    if job.get("case_kind") in cloud_campaign.FLOOR_CASE_KINDS:
+        return
+    required = ("case_id", "backend", "profile", "cohort", "repeat",
                 "keys", "value_size", "concurrency", "mix",
-                "measurement_operations", "warmup_operations",
-                "coordinator_cache_bytes", "value_cache_size", "drop_os_caches")
+                "measurement_operations", "warmup_operations", "drop_os_caches")
     if job.get("backend") == "native":
         required += ("native_durability",)
-    else:
-        required += ("durability_tier",)
-    missing = [name for name in required if name not in job]
+    elif job.get("backend") in cloud_campaign.TRANSPORTS:
+        # The planned tier defaults to the spec's tier; only Q0 reads it directly.
+        required += ("coordinator_cache_bytes",)
+    if isinstance(job.get("selection"), str) and job["selection"].startswith("fair_"):
+        # The reviewed fair fleet pins both cache arms in its own document.
+        required += ("coordinator_cache_bytes", "value_cache_size")
+    missing = [name for name in dict.fromkeys(required) if name not in job]
     if missing:
-        raise ValueError("fair cell lacks setup fields: " + ", ".join(missing))
+        raise ValueError("case lacks setup fields: " + ", ".join(missing))
     cloud_campaign.active_owner_count(job)
-    if (type(job["coordinator_cache_bytes"]) is not int
-            or job["coordinator_cache_bytes"] < 0):
-        raise ValueError("coordinator_cache_bytes must be a nonnegative integer")
-    if (type(job["value_cache_size"]) is not int or job["value_cache_size"] < 0):
-        raise ValueError("value_cache_size must be a nonnegative integer")
+    for name in ("coordinator_cache_bytes", "value_cache_size"):
+        if name in job and (type(job[name]) is not int or job[name] < 0):
+            raise ValueError(name + " must be a nonnegative integer")
 
 
 def admit_case_fleet(config, job):
