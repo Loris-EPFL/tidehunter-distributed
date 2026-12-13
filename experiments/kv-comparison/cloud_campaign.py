@@ -4397,10 +4397,51 @@ def backend_live_database(backend_info):
     return config.get("database") if isinstance(config, dict) else None
 
 
+def poll_unsupported_grants(evidence):
+    """The lane grants that could not use IOPOLL, from the live evidence.
+
+    KernelPath's #319 emits `lane_poll_unsupported_grants` in the live
+    receipts and the qualification `live_nvmeof` samples. The value is
+    searched in the end evidence and the qualification block; a missing value
+    is distinct from zero, because poll qualification must never be inferred
+    from the queue count alone.
+    """
+    name = "lane_poll_unsupported_grants"
+    found = []
+
+    def visit(node, depth=0):
+        if depth > 5:
+            return
+        if isinstance(node, dict):
+            for key in (name, name + "_total"):
+                value = node.get(key)
+                if type(value) is int:
+                    found.append(value)
+            for value in node.values():
+                visit(value, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                visit(item, depth + 1)
+        elif isinstance(node, str):
+            for match in re.finditer(re.escape(name) + r"(?:_total)?\s+(\d+)", node):
+                found.append(int(match.group(1)))
+
+    visit(evidence)
+    # Deterministic and conservative: if any copy of the counter reports an
+    # unsupported grant, the cell is not poll-qualified.
+    return max(found) if found else None
+
+
 def qualify_live_nvme_route(evidence, job, expected, backend_info=None):
     """Bind verified initiator namespaces and target implementations to the fleet."""
     result = qualify_live_nvme_measurement(evidence, job, backend_info)
     reasons = result["reasons"]
+    if int(job.get("live_poll_queues") or 0) > 0:
+        grants = poll_unsupported_grants(evidence)
+        if grants is None:
+            reasons.append("poll qualification counter lane_poll_unsupported_grants is missing")
+        elif grants != 0:
+            reasons.append(f"lane grants could not use IOPOLL: {grants}")
     transport = "rdma" if job["backend"] == "tidehunter_nvme_rdma" else "tcp"
     if not isinstance(expected, dict) or expected.get("transport") != transport:
         reasons.append("live NVMe expected transport unavailable or mismatched")
