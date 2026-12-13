@@ -203,7 +203,7 @@ class RehearsalEndpointTests(unittest.TestCase):
     def test_unset_endpoints_stay_on_cloud_urls(self):
         captured = []
 
-        def request(self, method, url, body=None, headers=None, read_retries=3):
+        def request(self, method, url, body=None, headers=None, read_retries=3, **_retry):
             captured.append(url)
             return b'{}'
 

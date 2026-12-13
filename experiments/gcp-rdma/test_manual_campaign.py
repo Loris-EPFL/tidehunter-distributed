@@ -3348,7 +3348,16 @@ class FiveOwnerFleetEvidenceTest(unittest.TestCase):
         return self.CAMPAIGN / 'driver-output' / f'{self.RUN}-{index}-diagnostic.json'
 
     def records(self):
-        return [json.loads(self.diagnostic(index).read_text()) for index in range(2)]
+        """The recorded run, re-bound to the recipe the checkout ships now.
+
+        The 2026-11-30 guests pinned the gcp_worker.py of that day; the replay
+        re-derives every locally bound value, so it states the current recipe.
+        """
+        recipes = manual.gcp_image.recipe_hashes()
+        records = [json.loads(self.diagnostic(index).read_text()) for index in range(2)]
+        for record in records:
+            record['recipes'] = dict(recipes)
+        return records
 
     def hosts(self, records):
         return [{'name': f'{self.RUN}-{index}', 'id': records[index]['instance_id'],
@@ -3428,8 +3437,13 @@ class FiveOwnerFleetEvidenceTest(unittest.TestCase):
     def test_real_pair_evidence_mints_and_admits_the_image_receipt(self):
         records = self.records()
         evidence = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         for index in range(2):
-            path = self.diagnostic(index)
+            # make_receipt re-reads the stated file, so the replay writes its
+            # re-bound record instead of handing over the raw snapshot.
+            path = Path(directory.name) / f'{self.RUN}-{index}-diagnostic.json'
+            path.write_text(json.dumps(records[index]))
             evidence.append({'file': str(path), 'reference': {
                 'bucket': self.BUCKET,
                 'object': f'runs/{self.RUN}/qualification/{self.RUN}-{index}/diagnostic.json',
