@@ -334,7 +334,7 @@ pub(crate) fn block_io_poll_at(
 /// caller gives `cfg(test)` fixtures without a sysfs device their configured
 /// ring; the fake-sysfs test still exercises `None` explicitly.
 pub(crate) fn grant_ring_polled(requested: bool, device_poll: Option<bool>) -> bool {
-    requested && device_poll.unwrap_or(cfg!(test))
+    requested && device_poll == Some(true)
 }
 
 /// A polled lane ring is admitted only when the controller readback carries the
