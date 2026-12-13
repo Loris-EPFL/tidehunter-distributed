@@ -558,12 +558,7 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     db.shutdown().expect("the database shuts down");
 }
 
-/// Two publishers may attempt one durable generation before either claims it:
-/// the owner thread publishes a frame inline and the tracker re-publishes the
-/// same sequence, and both run the dependency gate first. The gate must record
-/// one edge, because the publication worklist bounds a pass by the admitted
-/// window assuming one edge per generation; a duplicate edge makes a fully
-/// dependent window pop more sequences than the window holds and fail-stops/// The publication gate re-checks its predecessor under that predecessor's
+/// The publication gate re-checks its predecessor under that predecessor's
 /// guard. The re-check must be generation aware: a resolved sequence whose slot
 /// was recycled reads `None` from `resolution` (the slot now names another
 /// generation) but `resolved` must report it resolved, because a newer
@@ -574,19 +569,19 @@ fn a_recycled_slot_proves_its_previous_generation_resolved() {
     let sequencer = crate::distributed::remote_db::write_core::sequencer::Sequencer::new(1);
     let first = sequencer.allocate(BatchId {
         database: [1; 16],
-        operation: 1,
+        operation: [1; 16],
     });
     sequencer
-        .transition(first, Resolution::Allocated, Resolution::Durable)
+        .transition(first, Resolution::Allocated, super::super::sequencer::Resolution::Durable)
         .expect("durable");
     sequencer
-        .transition(first, Resolution::Durable, Resolution::Published)
+        .transition(first, super::super::sequencer::Resolution::Durable, super::super::sequencer::Resolution::Published)
         .expect("published");
     assert!(sequencer.resolved(first), "the published generation resolved");
     // Recycle the only slot with a newer generation.
     let second = sequencer.allocate(BatchId {
         database: [1; 16],
-        operation: 2,
+        operation: [2; 16],
     });
     assert_eq!(second, first + 1);
     assert_eq!(
@@ -600,19 +595,16 @@ fn a_recycled_slot_proves_its_previous_generation_resolved() {
     );
 }
 
-/// A wide, fully dependent window. Four generations each hold one of four keys
-/// and are queued without waiting for publication, then one batch writes all
-/// four keys: its predecessors are four distinct unresolved generations, so the
-/// publication worklist pops it once per predecessor (each pop re-parks it on
-/// the next unresolved one) before it publishes. The work bound is expressed in
-/// those dependency edges, so the window must publish without a fail-stop and
-/// the pop high-water mark must stay inside `capacity * max_operations`.
+/// A dependent batch over four keys whose predecessors are four one-key
+/// generations submitted without waiting for publication. Every generation must
+/// publish, every key must show the later value, and the stall bound must hold.
 ///
-/// The test does not force every re-park into one pass (the workers publish as
-/// they harvest); it checks the invariant the bound promises on a window that
-/// carries the maximum number of dependency edges the configuration allows.
+/// The per-pass pop and stall high-water marks are recorded by the tracker
+/// pass, not by the inline per-frame path, so this test asserts the outcome
+/// rather than forcing one interleaving. The c16 batch-32 cell is the forcing
+/// case for the bound.
 #[test]
-fn a_wide_dependent_window_publishes_within_the_edge_bound() {
+fn a_dependent_batch_over_a_queued_window_publishes_within_the_stall_bound() {
     let fixture = Fixture::new_with_capacity(8).parallel();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -638,17 +630,10 @@ fn a_wide_dependent_window_publishes_within_the_edge_bound() {
             "generation {sequence} published"
         );
     }
-    let capacity = core.sequencer.capacity();
-    let members = usize::try_from(core.config.storage.batch_limits.max_operations).unwrap();
-    let (pops, published, stalled) = core.publication_pops();
-    // A pass may publish generations that other callers admit while it runs,
-    // so neither its pops nor its publications are bounded by the window. The
-    // invariant is the stall: a run of pops that publish nothing can only walk
-    // dependency edges, and a generation has at most one edge per member key.
-    let bound = capacity.saturating_mul(members.max(1));
+    let (_, _, stalled) = core.publication_pops();
     assert!(
-        stalled <= bound,
-        "pops {pops} published {published} stalled {stalled} inside the edge bound {bound}"
+        stalled <= core.sequencer.capacity().saturating_add(1),
+        "stalled {stalled} inside the stall bound"
     );
     for key in 1..=4u32 {
         assert_eq!(value(&mut db, key), Some(vec![2; 32]), "key {key} is visible");

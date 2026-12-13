@@ -488,18 +488,13 @@ impl Drop for ColdWaiterGuard<'_> {
 /// generation that now owns the recycled slot, record an edge no predecessor
 /// resolution consumes, and push the dependent on an unrelated generation.
 ///
-/// A pop publishes nothing when the durable generation is still parked on
-/// another predecessor: an earlier same-key predecessor has just resolved, the
-/// generation is pushed again, and the gate parks it on the next unresolved
-/// one. A batch carries at most `max_operations` members, so one generation can
-/// be popped once per member before it publishes. The publication count itself
-/// stays bounded by the admitted window; this bound covers the edges those
-/// publications walk.
-fn publication_pop_bound(core: &WriteCore) -> usize {
-    let members = usize::try_from(core.config.storage.batch_limits.max_operations)
-        .unwrap_or(usize::MAX)
-        .max(1);
-    core.sequencer.capacity().saturating_mul(members)
+fn publication_stall_bound(core: &WriteCore) -> usize {
+    // One non-publishing pop walks one dependency edge of one generation. A
+    // generation records at most one edge per predecessor representation
+    // (`park_on_predecessor`), and every generation in the window is re-parked
+    // at most once before another generation publishes, so a stall is bounded
+    // by the window. The bound is tight: a livelock, not slow progress, trips it.
+    core.sequencer.capacity().saturating_add(1)
 }
 
 fn park_on_predecessor(
@@ -527,6 +522,14 @@ fn park_on_predecessor(
             if core.sequencer.resolved(predecessor) {
                 drop(pred_data);
                 continue;
+            }
+            // One edge per predecessor per generation: the tracker and the
+            // owning worker both run this gate before the claim arbitrates, so
+            // the second attempt must not append a second edge. The check is
+            // under the predecessor's guard, so the other append is either
+            // visible here or ordered after this one.
+            if pred_data.dependents.contains(&sequence) {
+                return Ok(true);
             }
             pred_data.dependents.push(sequence);
             // Mailbox depth evidence (design §5.10): the per-slot dependent
@@ -1260,20 +1263,20 @@ impl PublisherHandle {
         park_on_predecessor(self.shared.counters.as_deref(), core, sequence)
     }
 
-    /// Drains the dependent worklist, bounded by the sequencer capacity: each
-    /// entry re-runs the dependency gate, so a dependent whose other
-    /// predecessors are still unresolved registers on them instead of
-    /// publishing. Exceeding the bound is an invariant violation and fail-
-    /// stops, as in the default pass. Partition charges of the published
-    /// dependents accumulate into `charges` for the caller's single
-    /// `release_publication`.
+    /// Drains the dependent worklist. Each entry re-runs the dependency gate,
+    /// so a dependent whose other predecessors are still unresolved registers
+    /// on them instead of publishing. A run of pops that publish nothing walks
+    /// dependency edges; one longer than the stall bound is an invariant
+    /// violation and fail-stops, as in the default pass. Partition charges of
+    /// the published dependents accumulate into `charges` for the caller's
+    /// single `release_publication`.
     fn drain_work(
         &self,
         core: &WriteCore,
         work: &mut SmallVec<[u64; 16]>,
         charges: &mut [(usize, usize)],
     ) -> Result<(), LocalDbError> {
-        let bound = publication_pop_bound(core);
+        let bound = publication_stall_bound(core);
         let mut pops = 0usize;
         let mut published = 0usize;
         let mut since_publish = 0usize;
@@ -2726,7 +2729,7 @@ fn publish_pass(
     // [reuse_next, next), whose length is at most the ring capacity. The bound
     // therefore covers all work; leftover work or a non-increasing pop is an
     // invariant violation and fail-stops.
-    let pop_bound = publication_pop_bound(core);
+    let stall_bound = publication_stall_bound(core);
     for _pass in 0..3 {
         let mut previous = None;
         let mut pops = 0usize;
@@ -2735,11 +2738,11 @@ fn publish_pass(
         let mut stalled_high = 0usize;
         loop {
             let Some(sequence) = work.pop() else { break };
-            if since_publish >= pop_bound {
+            if since_publish >= stall_bound {
                 return Err(LocalDbError::new(format!(
                     "publication dependency work exceeded the admitted window: \
                      pops={pops} published={published_count} since_publish={since_publish} \
-                     bound={pop_bound} capacity={}",
+                     bound={stall_bound} capacity={}",
                     core.sequencer.capacity()
                 )));
             }
@@ -2889,14 +2892,6 @@ fn publish_pass(
         }
         #[cfg(test)]
         core.note_publication_pops(pops, published_count, stalled_high);
-        if !work.is_empty() {
-            return Err(LocalDbError::new(format!(
-                "publication dependency work exceeded the admitted window: \
-                 pass work left={} pops={pops} bound={pop_bound} capacity={}",
-                work.0.len(),
-                core.sequencer.capacity()
-            )));
-        }
         advance_prefix(core, state)?;
         match shared.range.sequence() {
             // The range published: release it and requeue its suffix.

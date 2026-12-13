@@ -1108,15 +1108,9 @@ impl WriteCore {
             .or_else(|| data.pending.as_ref().map(|pending| pending.encoded_len))
     }
 
-    /// True once the owner worker has fully processed this generation under
-    /// writer→publisher: PUBLISHED or ABORTED, or DURABLE and parked behind an
-    /// unresolved predecessor. The actor answers one control request, which is
-    /// ordered after the view install of the pass it reports. Parallel
-    /// publication parks dependents on their predecessor's slot, so the
-    /// parked check reads those lists instead (each predecessor guard is a
-    /// leaf lock, taken one at a time).
-    /// Highest pop and publication counts one publication pass reached, so a
-    /// test can check the dependency-edge bound instead of inferring it.
+    /// Highest pop, publication and stall counts one publication pass
+    /// reached, so a test can check the dependency-edge stall bound instead of
+    /// inferring it.
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn note_publication_pops(
         &self,
@@ -1130,13 +1124,20 @@ impl WriteCore {
         hooks.publication_pops.2 = hooks.publication_pops.2.max(stalled);
     }
 
-    /// Recorded pop and publication high-water marks (see
+    /// Recorded pop, publication and stall high-water marks (see
     /// [`Self::note_publication_pops`]).
     #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn publication_pops(&self) -> (usize, usize) {
+    pub(in crate::distributed::remote_db) fn publication_pops(&self) -> (usize, usize, usize) {
         self.test_hooks.lock().publication_pops
     }
 
+    /// True once the owner worker has fully processed this generation under
+    /// writer→publisher: PUBLISHED or ABORTED, or DURABLE and parked behind an
+    /// unresolved predecessor. The actor answers one control request, which is
+    /// ordered after the view install of the pass it reports. Parallel
+    /// publication parks dependents on their predecessor's slot, so the
+    /// parked check reads those lists instead (each predecessor guard is a
+    /// leaf lock, taken one at a time).
     pub(in crate::distributed::remote_db) fn publication_settled(&self, sequence: u64) -> bool {
         if self.sequencer.resolved(sequence) {
             return true;
