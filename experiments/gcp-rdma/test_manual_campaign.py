@@ -2527,6 +2527,14 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['children']['fleet']['budget_spend']['host_seconds'], 900)
         self.assertTrue(state['cleanup_verified'])
 
+    async def test_empty_fleet_teardown_is_refused(self):
+        store, state = Store(), parent()
+        state['budget'] = {'ceiling_cents': 1000}
+        child = {'run_id': 'bench-' + '4' * 16, 'host_count': 0, 'instances': []}
+        with self.assertRaisesRegex(ValueError, 'no instance records'):
+            manual._record_verified_spend(store, state, child)
+        self.assertFalse(any(key.startswith('budget/spend/') for key in store.objects))
+
     async def test_teardown_without_instance_times_keeps_the_reservation(self):
         import gcp_lease
         store, state = Store(), parent()

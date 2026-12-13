@@ -145,7 +145,8 @@ def _child_runs(store, run_id):
         raise ValueError('lifecycle state does not match the ledger run')
     children = entry.get('children')
     if not isinstance(children, dict):
-        raise ValueError('lifecycle state carries no children')
+        # A flat child state has no children; it is not a parent mapping.
+        return ()
     return tuple(child['run_id'] for child in children.values()
                  if isinstance(child, dict) and isinstance(child.get('run_id'), str))
 
@@ -183,6 +184,15 @@ def effective_cents(store, run_id, row):
 def _amounts(store, runs):
     return {run_id: effective_cents(store, run_id, row)
             for run_id, row in runs.items()}
+
+
+def week_amounts(store, runs, week, cache=None):
+    """Effective amounts for one week only; other weeks keep their reservations."""
+    amounts = cache if cache is not None else {}
+    for run_id, row in runs.items():
+        if row['week'] == week and run_id not in amounts:
+            amounts[run_id] = effective_cents(store, run_id, row)
+    return amounts
 
 
 def reservation_cents(store, run_id, stage):
@@ -300,7 +310,7 @@ def lifetime_cents(host_seconds):
 
 def verified_lifetimes(instances):
     """(hosts, host_seconds) from verified create/delete records, or None."""
-    if not isinstance(instances, list):
+    if not isinstance(instances, list) or not instances:
         return None
     total = 0.0
     for rec in instances:
@@ -358,6 +368,7 @@ def reserve(store, run_id, cents, weekly_limit_cents, now=None):
     week = now.date().isocalendar()
     week_key = f'{week.year}-W{week.week:02d}'
     entry = {'date': date, 'week': week_key, 'month': date[:7], 'estimated_cents': cents}
+    week_cache = {}
     for _ in range(30):
         try:
             meta = store.head(KEY)
@@ -368,21 +379,20 @@ def reserve(store, run_id, cents, weekly_limit_cents, now=None):
                 raise
             ledger, generation = {'version': 1, 'runs': {}}, 0
         runs = ledger['runs']
-        amounts = _amounts(store, runs)
+        amounts = week_amounts(store, runs, week_key, week_cache)
         if run_id in runs:
             if runs[run_id]['estimated_cents'] != cents:
                 raise ValueError('run already reserved with different estimate')
             immutable_receipt(store, run_id, runs[run_id])
-            return _report(ledger, date, week_key, amounts)
+            return report(ledger, date, week_key, store)
         total = sum(amounts[key] for key, row in runs.items() if row['week'] == week_key)
         if total + cents > weekly_limit_cents:
             raise ValueError('weekly budget exceeded by conservative reservation')
         runs[run_id] = entry
-        amounts[run_id] = cents
         try:
             store.put(KEY, json.dumps(ledger, sort_keys=True).encode(), content_type='application/json', if_generation_match=generation)
             immutable_receipt(store, run_id, entry)
-            return _report(ledger, date, week_key, amounts)
+            return report(ledger, date, week_key, store)
         except ApiError as exc:
             if exc.status != 412:
                 raise

@@ -110,6 +110,81 @@ class SettlementTests(unittest.TestCase):
                          gcp_budget.lifetime_cents(1200))
         self.assertEqual(receipt['ceiling_cents'], 1000)
 
+    def test_a_fleet_state_applies_the_cleanup_guard(self):
+        store = Store()
+        instances = [{'name': 'bench-' + '5' * 16 + '-0', 'deleted': True,
+                      'created_utc': '2026-12-13T06:00:00Z',
+                      'deleted_utc': '2026-12-13T06:10:00Z'}]
+        runs = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, verified, errors in (
+                    ('good', True, []), ('errors', True, ['stale resource']),
+                    ('unverified', False, [])):
+                run_id = 'bench-' + ('5' if name == 'good' else
+                                     '6' if name == 'errors' else '7') * 16
+                runs[run_id] = {'date': '2026-12-13', 'week': '2026-W50',
+                                'month': '2026-12', 'estimated_cents': 1000}
+                fleet = {'run_id': run_id, 'cleanup_verified': verified,
+                         'cleanup_errors': errors, 'host_count': len(instances),
+                         'instances': instances}
+                (root / (name + '.json')).write_text(json.dumps(fleet))
+            parents, fleets, control_entries = settle_weekly_ledger.index_evidence(
+                [root])
+            rows = settle_weekly_ledger.settle(
+                {'version': 1, 'runs': runs}, parents, fleets, control_entries,
+                store=store, write=True)
+        by_run = {row['run_id']: row for row in rows}
+        self.assertEqual(by_run['bench-' + '5' * 16]['status'], 'settled')
+        self.assertEqual(by_run['bench-' + '6' * 16]['status'], 'skipped')
+        self.assertIn('cleanup errors', by_run['bench-' + '6' * 16]['reason'])
+        self.assertEqual(by_run['bench-' + '7' * 16]['status'], 'skipped')
+        self.assertIn('not verified', by_run['bench-' + '7' * 16]['reason'])
+        self.assertEqual(len([key for key in store.objects
+                              if key.startswith('budget/spend/')]), 1)
+
+    def test_an_empty_fleet_is_skipped(self):
+        store = Store()
+        run_id = 'bench-' + '8' * 16
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'empty.json').write_text(json.dumps(
+                {'run_id': run_id, 'cleanup_verified': True, 'cleanup_errors': [],
+                 'host_count': 0, 'instances': []}))
+            parents, fleets, control_entries = settle_weekly_ledger.index_evidence(
+                [root])
+            rows = settle_weekly_ledger.settle(
+                {'version': 1, 'runs': {run_id: {
+                    'date': '2026-12-13', 'week': '2026-W50',
+                    'month': '2026-12', 'estimated_cents': 1000}}},
+                parents, fleets, control_entries, store=store, write=True)
+        self.assertEqual(rows[0]['status'], 'skipped')
+        self.assertIn('no instance', rows[0]['reason'])
+        self.assertEqual(store.objects, {})
+
+    def test_the_complete_snapshot_wins(self):
+        store = Store()
+        run_id, child_id = 'bench-' + '9' * 16, 'bench-' + 'a' * 16
+        instance = {'name': child_id + '-0', 'deleted': True,
+                    'created_utc': '2026-12-13T06:00:00Z',
+                    'deleted_utc': '2026-12-13T06:10:00Z'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'a-full.json').write_text(json.dumps(
+                parent_state(run_id, child_id, [instance])))
+            (root / 'z-empty.json').write_text(json.dumps(
+                parent_state(run_id, child_id, [])))
+            parents, fleets, control_entries = settle_weekly_ledger.index_evidence(
+                [root])
+            rows = settle_weekly_ledger.settle(
+                {'version': 1, 'runs': {run_id: {
+                    'date': '2026-12-13', 'week': '2026-W50',
+                    'month': '2026-12', 'estimated_cents': 1000}}},
+                parents, fleets, control_entries, store=store, write=True)
+        self.assertEqual(rows[0]['status'], 'settled')
+        self.assertEqual(rows[0]['host_seconds'], 600)
+        self.assertIn('budget/spend/' + run_id + '/fleet.json', store.objects)
+
     def test_a_settled_run_is_not_written_again(self):
         store = Store()
         with tempfile.TemporaryDirectory() as tmp:

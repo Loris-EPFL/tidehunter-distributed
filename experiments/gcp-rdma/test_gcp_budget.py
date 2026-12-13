@@ -40,6 +40,24 @@ class Store:
                      if key.startswith(prefix)])
 
 
+class TrackingStore(Store):
+    def __init__(self):
+        super().__init__()
+        self.reads = []
+
+    def head(self, key):
+        self.reads.append(key)
+        return super().head(key)
+
+    def get(self, key, *, generation=None):
+        self.reads.append(key)
+        return super().get(key, generation=generation)
+
+    def list(self, prefix):
+        self.reads.append(prefix)
+        return super().list(prefix)
+
+
 class CampaignCap(unittest.TestCase):
     def test_the_reviewed_cap_and_spent_total_are_in_the_document(self):
         campaign = gcp_budget.load()['campaign']
@@ -163,6 +181,26 @@ class WeeklySettlement(unittest.TestCase):
         self.assertEqual(spend['estimated_cents'], 7)
         report = gcp_budget.reserve(store, new, 500, 2000, now=now)
         self.assertEqual(report['weekly'], 1000 + 7 + 500)
+
+    def test_verified_lifetimes_refuses_an_empty_fleet(self):
+        self.assertIsNone(gcp_budget.verified_lifetimes([]))
+
+    def test_a_flat_lifecycle_state_is_not_a_parent(self):
+        store = Store()
+        run = 'bench-' + '6' * 16
+        store.put('runs/' + run + '/lifecycle/state.json', json.dumps(
+            {'run_id': run, 'instances': []}).encode())
+        self.assertIsNone(gcp_budget.recorded_spend_cents(store, run))
+        self.assertEqual(gcp_budget.effective_cents(store, run, self._row()), 1000)
+
+    def test_only_the_current_week_is_computed(self):
+        store = TrackingStore()
+        older, current = 'bench-' + '7' * 16, 'bench-' + '8' * 16
+        runs = {older: {**self._row(date='2026-12-04'), 'week': '2026-W49'},
+                current: self._row(date='2026-12-11')}
+        amounts = gcp_budget.week_amounts(store, runs, '2026-W50')
+        self.assertEqual(amounts, {current: 1000})
+        self.assertFalse(any(older in key for key in store.reads))
 
     def test_a_repeated_lifetime_receipt_is_identical(self):
         store = Store()

@@ -78,6 +78,29 @@ def normalize_ledger(document):
     raise ValueError('ledger carries neither runs nor entries')
 
 
+def _fleet_rank(entry):
+    instances = entry.get('instances')
+    count = entry.get('host_count')
+    if not isinstance(instances, list) or not instances:
+        return (-1, 0)
+    deleted = all(isinstance(record, dict) and record.get('deleted') is True
+                  for record in instances)
+    complete = type(count) is int and count == len(instances)
+    return (1 if complete and deleted else 0,
+            1 if entry.get('cleanup_verified') is True else 0,
+            len(instances))
+
+
+def _parent_rank(entry):
+    fleet = entry['children'].get('fleet')
+    return _fleet_rank(fleet) if isinstance(fleet, dict) else (-1, 0)
+
+
+def _remember(index, key, entry, rank):
+    if key not in index or rank(entry) > rank(index[key]):
+        index[key] = entry
+
+
 def index_evidence(paths, *, max_files=MAX_FILES, max_bytes=MAX_BYTES):
     """Index parent states, fleet states and instance control entries."""
     parents, fleets, control = {}, {}, {}
@@ -119,21 +142,33 @@ def index_evidence(paths, *, max_files=MAX_FILES, max_bytes=MAX_BYTES):
                     continue
                 children = document.get('children')
                 if isinstance(children, dict):
-                    parents[run_id] = {'file': str(path), 'children': children,
-                                       'cleanup_verified': document.get('cleanup_verified')}
+                    _remember(parents, run_id,
+                              {'file': str(path), 'children': children,
+                               'cleanup_verified': document.get('cleanup_verified')},
+                              _parent_rank)
                     for child in children.values():
                         if (isinstance(child, dict) and isinstance(child.get('run_id'), str)
                                 and isinstance(child.get('instances'), list)):
-                            fleets.setdefault(child['run_id'],
-                                              {'file': str(path), 'instances': child['instances']})
+                            _remember(fleets, child['run_id'],
+                                      {'file': str(path), 'instances': child['instances'],
+                                       'host_count': child.get('host_count'),
+                                       'cleanup_errors': child.get('cleanup_errors'),
+                                       'cleanup_verified': document.get('cleanup_verified')},
+                                      _fleet_rank)
                 if isinstance(document.get('instances'), list):
-                    fleets.setdefault(run_id, {'file': str(path),
-                                               'instances': document['instances']})
+                    _remember(fleets, run_id,
+                              {'file': str(path), 'instances': document['instances'],
+                               'host_count': document.get('host_count'),
+                               'cleanup_errors': document.get('cleanup_errors'),
+                               'cleanup_verified': document.get('cleanup_verified')},
+                              _fleet_rank)
     return parents, fleets, control
 
 
 def _control_lifetime(instances, control):
     """(hosts, host_seconds, evidence files) from successful create/delete entries."""
+    if not instances:
+        return None
     total = 0.0
     evidence = []
     for record in instances:
@@ -186,9 +221,14 @@ def settle(ledger, parents, fleets, control, *, store=None, write=False):
                              'reason': 'fleet cleanup errors are not empty'})
                 continue
             instances = fleet.get('instances')
-            if not isinstance(instances, list):
+            if not isinstance(instances, list) or not instances:
                 rows.append({'run_id': run_id, 'status': 'skipped',
                              'reason': 'fleet state has no instance list'})
+                continue
+            host_count = fleet.get('host_count')
+            if type(host_count) is not int or host_count != len(instances):
+                rows.append({'run_id': run_id, 'status': 'skipped',
+                             'reason': 'fleet host count does not match the instances'})
                 continue
             evidence.append(parent['file'])
         else:
@@ -197,7 +237,24 @@ def settle(ledger, parents, fleets, control, *, store=None, write=False):
                 rows.append({'run_id': run_id, 'status': 'skipped',
                              'reason': 'no lifecycle or fleet state'})
                 continue
+            if fleet.get('cleanup_verified') is not True:
+                rows.append({'run_id': run_id, 'status': 'skipped',
+                             'reason': 'fleet cleanup is not verified'})
+                continue
+            if fleet.get('cleanup_errors') != []:
+                rows.append({'run_id': run_id, 'status': 'skipped',
+                             'reason': 'fleet cleanup errors are not empty'})
+                continue
             instances = fleet['instances']
+            if not isinstance(instances, list) or not instances:
+                rows.append({'run_id': run_id, 'status': 'skipped',
+                             'reason': 'fleet state has no instance list'})
+                continue
+            host_count = fleet.get('host_count')
+            if type(host_count) is not int or host_count != len(instances):
+                rows.append({'run_id': run_id, 'status': 'skipped',
+                             'reason': 'fleet host count does not match the instances'})
+                continue
             evidence.append(fleet['file'])
         if any(not isinstance(record, dict) or record.get('deleted') is not True
                for record in instances):

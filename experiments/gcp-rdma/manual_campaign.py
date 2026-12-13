@@ -2188,7 +2188,13 @@ def _collect_kernel_logs(config, child, store, output):
 
 def _record_verified_spend(store, parent, child):
     """Write the measured lifetimes of one verified fleet teardown."""
-    lifetimes = gcp_budget.verified_lifetimes(child.get('instances'))
+    instances = child.get('instances')
+    if not isinstance(instances, list) or not instances:
+        raise ValueError('verified fleet teardown has no instance records')
+    host_count = child.get('host_count')
+    if type(host_count) is not int or host_count != len(instances):
+        raise ValueError('fleet host count does not match the instance records')
+    lifetimes = gcp_budget.verified_lifetimes(instances)
     if lifetimes is None:
         raise ValueError('instance create and delete times are not both verified')
     hosts, host_seconds = lifetimes
