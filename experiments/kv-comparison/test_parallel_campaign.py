@@ -5,6 +5,7 @@ the case list and the per-machine price are checked against the plan table.
 """
 import json
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -76,6 +77,26 @@ class PlanTest(unittest.TestCase):
                              manual_campaign.MACHINE_RATE_NANODOLLARS[machine])
             self.assertEqual(paper_campaign.PARALLEL_MACHINE_RATES[machine],
                              parallel_campaign._rate(campaign, machine))
+
+    def test_replay_cells_admit_the_packaged_trace(self):
+        replay = [job for job in parallel_campaign.matrix()
+                  if job.get("case_kind") == "mainnet_replay"]
+        self.assertEqual(len(replay), 8)
+        exact = {"max_keys": 6_328_320, "max_operations": 9_443_328,
+                 "max_bytes": 4_487_651_328}
+        with tempfile.TemporaryDirectory() as directory:
+            for job in replay:
+                for key, value in exact.items():
+                    self.assertGreaterEqual(job["case_limits"][key] * 10,
+                                            value * 11)
+                config = cloud_campaign.make_run_config(
+                    job, Path(directory), {}, "a" * 40)
+                for key, value in exact.items():
+                    self.assertGreaterEqual(config["limits"][key], value)
+                    self.assertEqual(config["limits"][key], job["case_limits"][key])
+            with self.assertRaisesRegex(ValueError, "positive integer"):
+                cloud_campaign.apply_case_limits(
+                    {}, {"case_limits": {"max_operations": 0}})
 
     def test_drop_switch_moves_the_counts_and_cap(self):
         saved = paper_campaign.PARALLEL_DROPPED_RANKS

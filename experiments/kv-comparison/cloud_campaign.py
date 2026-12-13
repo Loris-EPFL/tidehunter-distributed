@@ -3751,6 +3751,20 @@ def replay_limits(repetitions, fixture, selected=(0,)):
     cost = replay_trace_cost(str(fixture), tuple(selected))
     return {f"max_{name}": (cost[name] * repetitions * REPLAY_LIMIT_TENTHS + 9) // 10
             for name in ("keys", "operations", "bytes")}
+CASE_LIMIT_KEYS = frozenset({"max_keys", "max_bytes", "max_operations",
+                            "deadline_seconds", "shutdown_grace_seconds"})
+
+
+def apply_case_limits(limits, job):
+    """Apply a cell's stated engine limits after the shape validation."""
+    stated = job.get("case_limits")
+    if stated is None:
+        return limits
+    if (not isinstance(stated, dict) or not stated or set(stated) - CASE_LIMIT_KEYS
+            or any(type(value) is not int or value <= 0 for value in stated.values())):
+        raise ValueError("case_limits must state positive integer limits")
+    limits.update(stated)
+    return limits
 
 
 def make_run_config(job, case_root, options, source_revision, deadline_seconds=180):
@@ -3946,17 +3960,10 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         "limits": {"max_keys": max(job["keys"], 1000000), "max_bytes": 16 * 1024**3,
             "max_operations": maximum, "deadline_seconds": max(deadline_seconds, 600 if job["keys"] > 65536 else deadline_seconds),
             "shutdown_grace_seconds": 20}}
-    if "case_limits" in job:
-        # A cell may state the engine limits its own dataset needs: the
-        # larger-than-memory cells exceed the default 16 GiB byte bound, and a
-        # rehearsed failure cell shortens the deadline below the built value.
-        stated = job["case_limits"]
-        allowed_limits = {"max_keys", "max_bytes", "max_operations",
-                          "deadline_seconds", "shutdown_grace_seconds"}
-        if (not isinstance(stated, dict) or not stated or set(stated) - allowed_limits
-                or any(type(value) is not int or value <= 0 for value in stated.values())):
-            raise ValueError("case_limits must state positive integer limits")
-        config["limits"].update(stated)
+    # A cell may state the engine limits its own dataset needs: the
+    # larger-than-memory cells exceed the default 16 GiB byte bound, and a
+    # rehearsed failure cell shortens the deadline below the built value.
+    apply_case_limits(config["limits"], job)
     if job.get("client_shards"):
         config["execution"]["client_shards"] = job["client_shards"]
     if job.get("caller_dispatch"):
