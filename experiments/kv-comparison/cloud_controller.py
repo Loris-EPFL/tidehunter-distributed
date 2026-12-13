@@ -619,6 +619,60 @@ def run_readonly_fio(argv, device, inode, timeout):
                 process.wait(timeout=10)
 
 
+def admit_fio_point(argv, target, writable):
+    """Pin one fio point to the reviewed namespace and direction."""
+    if (not isinstance(argv, list) or not argv
+            or any(not isinstance(value, str) for value in argv)):
+        raise SafetyError("fio point argv is invalid")
+    names = [value for value in argv if value.startswith("--filename=")]
+    if names != ["--filename=" + target]:
+        raise SafetyError("fio point names a target other than the connected namespace")
+    if sum(value.startswith("--name=") for value in argv) != 1 or "--numjobs=1" not in argv:
+        raise SafetyError("fio point requires exactly one job")
+    if "--direct=1" not in argv:
+        raise SafetyError("fio point requires direct I/O")
+    direction = [value for value in argv if value.startswith("--rw=")]
+    allowed = ({"--rw=write", "--rw=randwrite"} if writable
+               else {"--rw=read", "--rw=randread"})
+    if len(direction) != 1 or direction[0] not in allowed:
+        raise SafetyError("fio point direction differs from the gate")
+    if writable != ("--readonly" not in argv):
+        raise SafetyError("fio point readonly flag differs from the gate")
+    return argv
+
+
+def writable_fio_flags(pid, device, inode, allowed_inodes, *, directory=None):
+    """Writable descriptors of fio, rejecting every destination but the target."""
+    directory = Path(directory) if directory is not None else Path("/proc") / str(pid) / "fd"
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return None
+    if len(entries) > 256:
+        raise SafetyError("too many fio descriptors")
+    flags = []
+    for entry in entries:
+        inspection = inspect_process_fd(directory, entry, strict=True)
+        if inspection is None:
+            continue
+        value, identity, target = inspection
+        if stat.S_ISREG(identity.st_mode) and (identity.st_dev, identity.st_ino) == (device, inode):
+            flags.append(value)
+            continue
+        if value & os.O_ACCMODE == os.O_RDONLY:
+            continue
+        if (stat.S_ISREG(identity.st_mode) and entry.name in ("1", "2")
+                and identity.st_ino in allowed_inodes):
+            continue
+        if stat.S_ISCHR(identity.st_mode) and identity.st_rdev == os.makedev(1, 3):
+            continue
+        raise SafetyError("fio writable fd " + entry.name + " has unsafe target " + target)
+    if not flags:
+        return None
+    return {"read_only": all(value & os.O_ACCMODE == os.O_RDONLY for value in flags),
+            "direct": any(value & os.O_DIRECT != 0 for value in flags)}
+
+
 def run_writable_fio(argv, device, inode, timeout):
     """Run bounded fio and require an observed writable direct target fd."""
     if type(timeout) not in (int, float) or not 0 < timeout <= 60:
@@ -626,12 +680,13 @@ def run_writable_fio(argv, device, inode, timeout):
     start = time.monotonic()
     observed = None
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        allowed = {os.fstat(stdout.fileno()).st_ino, os.fstat(stderr.fileno()).st_ino}
         process = subprocess.Popen(argv, stdout=stdout, stderr=stderr)
         try:
             while process.poll() is None:
                 if time.monotonic() - start >= timeout:
                     raise subprocess.TimeoutExpired(argv, timeout)
-                flags = fio_open_flags(process.pid, device, inode)
+                flags = writable_fio_flags(process.pid, device, inode, allowed)
                 if flags is not None:
                     if flags["read_only"]:
                         raise SafetyError("fio opened the writable target read-only")
@@ -6305,8 +6360,7 @@ class Controller:
             def run(role, argv, timeout):
                 if role != "coordinator":
                     raise SafetyError("path floor point is not on the coordinator")
-                if ("--readonly" in argv) == writable:
-                    raise SafetyError("path floor point direction differs from the gate")
+                admit_fio_point(argv, target, writable)
                 gate = run_writable_fio if writable else run_readonly_fio
                 raw, flags = gate(argv, identity.st_dev, identity.st_ino,
                                   min(60, max(1, int(timeout))))
@@ -6404,6 +6458,7 @@ class Controller:
                         argv.append("--hipri=1")
                     if not writable:
                         argv.append("--readonly")
+                    admit_fio_point(argv, target, writable)
                     gate = run_writable_fio if writable else run_readonly_fio
                     gate(argv, identity.st_dev, identity.st_ino,
                          min(60, max(1, int(self.remaining()))))

@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 import tarfile
@@ -473,7 +474,9 @@ class PathProbeRouteTests(unittest.TestCase):
                 "def run_floor_case(job, ctx):\n"
                 "    assert ctx.namespace_path(job['owner_index']) == '/dev/nvme9n1'\n"
                 "    assert ctx.fio_binary() == '/usr/bin/fio'\n"
-                "    ctx.run('coordinator', ['fio', '--readonly'], 10)\n"
+                "    ctx.run('coordinator', ['fio', '--name=x', '--numjobs=1',\n"
+                "                          '--filename=/dev/nvme9n1', '--direct=1',\n"
+                "                          '--rw=read', '--readonly'], 10)\n"
                 "    return {'points': [{'queue_depth': 1}]}\n")
             runtime.config["repository_root"] = str(root)
             (root / "case").mkdir()
@@ -554,7 +557,9 @@ class PathProbeRouteTests(unittest.TestCase):
             (probe_dir / "nvmeof_path_probe.py").write_text(
                 "def validate_floor_job(job):\n    return job\n"
                 "def run_floor_case(job, ctx):\n"
-                "    ctx.run('coordinator', ['fio'], 10)\n"
+                "    ctx.run('coordinator', ['fio', '--name=x', '--numjobs=1',\n"
+                "                          '--filename=/dev/nvme9n1', '--direct=1',\n"
+                "                          '--rw=randwrite'], 10)\n"
                 "    return {'points': [{'queue_depth': 1}]}\n")
             runtime.config["repository_root"] = str(root)
             (root / "case").mkdir()
@@ -615,6 +620,88 @@ class PathProbeRouteTests(unittest.TestCase):
                                               "arm 4096 nvme/nvme_setup_cmd"])
                 with self.assertRaises(controller.SafetyError):
                     controller.guest_operation(config, {**request, "kind": "other"}, {})
+
+
+class FioPointGateTests(unittest.TestCase):
+    def base(self, **changes):
+        argv = ["fio", "--name=x", "--numjobs=1", "--filename=/dev/nvme9n1",
+                "--direct=1", "--rw=randwrite"]
+        argv = [changes.get(value, value) for value in argv]
+        return argv
+
+    def test_admit_pins_one_target_job_and_direction(self):
+        valid = self.base()
+        self.assertIs(controller.admit_fio_point(valid, "/dev/nvme9n1", True), valid)
+        read = ["fio", "--name=x", "--numjobs=1", "--filename=/dev/nvme9n1",
+                "--direct=1", "--rw=read", "--readonly"]
+        controller.admit_fio_point(read, "/dev/nvme9n1", False)
+        for bad in (
+                ["fio", "--name=x", "--numjobs=1", "--filename=/dev/nvme0n1",
+                 "--direct=1", "--rw=randwrite"],
+                ["fio", "--name=x", "--numjobs=1", "--filename=/dev/nvme9n1",
+                 "--filename=/dev/nvme0n1", "--direct=1", "--rw=randwrite"],
+                ["fio", "--name=x", "--numjobs=2", "--filename=/dev/nvme9n1",
+                 "--direct=1", "--rw=randwrite"],
+                ["fio", "--name=x", "--numjobs=1", "--filename=/dev/nvme9n1",
+                 "--rw=randwrite"],
+                ["fio", "--name=x", "--numjobs=1", "--filename=/dev/nvme9n1",
+                 "--direct=1", "--rw=read"],
+                ["fio", "--name=x", "--numjobs=1", "--filename=/dev/nvme9n1",
+                 "--direct=1", "--rw=randwrite", "--readonly"]):
+            with self.subTest(argv=bad):
+                with self.assertRaises(controller.SafetyError):
+                    controller.admit_fio_point(bad, "/dev/nvme9n1", True)
+
+    def test_writable_descriptor_scan_rejects_another_destination(self):
+        regular = lambda ino, dev=99: types.SimpleNamespace(st_mode=stat.S_IFREG,
+                                                            st_dev=dev, st_ino=ino, st_rdev=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("0", "1", "2", "3"):
+                (root / name).touch()
+            observations = {
+                "0": (os.O_RDONLY, regular(1), "/dev/null"),
+                "1": (os.O_WRONLY, regular(101), "/tmp/a"),
+                "2": (os.O_WRONLY, regular(102), "/tmp/b"),
+                "3": (os.O_RDWR | os.O_DIRECT, regular(20, dev=10), "/dev/nvme9n1"),
+            }
+
+            def inspect(directory, entry, *, strict):
+                return observations[entry.name]
+
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect):
+                flags = controller.writable_fio_flags(1, 10, 20, {101, 102},
+                                                      directory=root)
+            self.assertEqual(flags, {"read_only": False, "direct": True})
+            observations["3"] = (os.O_RDONLY, regular(20, dev=10), "/dev/nvme9n1")
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect):
+                flags = controller.writable_fio_flags(1, 10, 20, {101, 102},
+                                                      directory=root)
+            self.assertTrue(flags["read_only"])
+            (root / "4").touch()
+            observations["4"] = (os.O_RDWR, regular(103), "/dev/nvme0n1")
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect):
+                with self.assertRaises(controller.SafetyError):
+                    controller.writable_fio_flags(1, 10, 20, {101, 102},
+                                                  directory=root)
+
+    def test_run_writable_fio_refuses_a_read_only_target(self):
+        class Process:
+            pid = 1
+            returncode = 0
+            _first = True
+
+            def poll(self):
+                if self._first:
+                    self._first = False
+                    return None
+                return 0
+
+        with patch.object(controller.subprocess, "Popen", return_value=Process()), \
+                patch.object(controller, "writable_fio_flags",
+                             return_value={"read_only": True, "direct": True}):
+            with self.assertRaises(controller.SafetyError):
+                controller.run_writable_fio(["fio"], 1, 2, 5)
 
 
 class PathProbeDispatchTests(unittest.TestCase):
