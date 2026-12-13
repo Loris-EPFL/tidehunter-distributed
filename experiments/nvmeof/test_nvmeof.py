@@ -426,6 +426,16 @@ class SafetyTests(unittest.TestCase):
         connect = next(c for c in commands if c[1] == 'connect')
         self.assertEqual((connect[connect.index('-i') + 1], connect[connect.index('-Q') + 1]), ('1', '32'))
 
+    def test_host_connect_poll_override_sends_minus_p_and_records_it(self):
+        error, state, commands, disconnect = self.host_connect_with(
+            6, 31, nr_io_queues=1, queue_size=32, nr_poll_queues=4)
+        self.assertIn('write protection', error)
+        connect = next(c for c in commands if c[1] == 'connect')
+        self.assertEqual(connect[connect.index('-P') + 1], '4')
+        self.assertEqual(state['queue_geometry']['requested'],
+                         {'nr_io_queues': 1, 'queue_size': 32, 'nr_poll_queues': 4})
+        disconnect.assert_called_once()
+
     def test_trace_recovery_refuses_replaced_instance(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); instances = root / 'instances'; instances.mkdir()

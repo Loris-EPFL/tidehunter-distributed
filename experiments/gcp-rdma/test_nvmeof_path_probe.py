@@ -76,6 +76,13 @@ class FloorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe.validate_floor_job(job)
 
+    def test_namespace_bytes_must_be_positive_integer(self):
+        for value in (0, -4096, "1g", 4095):
+            job = floor_job()
+            job["warm"]["namespace_bytes"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                probe.validate_floor_job(job)
+
     def test_fio_argv_carries_hipri_only_when_polled(self):
         job = floor_job()
         polled = probe.fio_argv("fio", "/dev/nvme0n1", job["workload"], 4096, 4, True)
@@ -87,6 +94,7 @@ class FloorTests(unittest.TestCase):
                                {**job["workload"], "rw": "write"}, 4096, 4, True)
         self.assertNotIn("--readonly", write)
         self.assertIn("--rw=randwrite", write)
+        self.assertIn("--ramp_time=2", write)
 
     def test_parse_fio_point_reads_every_percentile(self):
         point = probe.parse_fio_point(FIO_READ, "read", 4, 10)
@@ -175,10 +183,14 @@ class TraceTests(unittest.TestCase):
             4096, {"nvme/nvme_setup_cmd": "ctrl_id == 1"})
         self.assertIn('events/nvme/nvme_setup_cmd/filter', shell)
         self.assertIn("[ -f \"$root/events/nvme/nvme_setup_cmd/enable\" ]", shell)
+        self.assertIn("tidehunter-trace-prior", shell)
+        self.assertIn("tidehunter-trace-prior", probe.trace_collect_shell())
         with self.assertRaises(ValueError):
             probe.trace_arm_shell(4096, {"nvme/nvme_setup_cmd": "ctrl_id == 1; reboot"})
         with self.assertRaises(ValueError):
             probe.trace_arm_shell(4096, {"nvme/unknown": "ctrl_id == 1"})
+        empty = probe.trace_arm_shell(4096)
+        self.assertIn("then\n      :\n", empty)
 
 
 if __name__ == "__main__":

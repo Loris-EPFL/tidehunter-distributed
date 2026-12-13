@@ -19,8 +19,9 @@
 //! any order, and each caller reads its own result slot, so per-caller result
 //! order does not depend on completion order. The thread blocks on the channel
 //! only when nothing is queued and nothing is in flight. With requests in
-//! flight it sleeps in `LiveReadCache::wait` (CQ readiness or the waker), it
-//! does not spin.
+//! flight it waits in `LiveReadCache::wait`: an interrupt ring sleeps in
+//! `poll(2)` for CQ readiness or the waker; a polled ring reaps in a bounded
+//! IOPOLL spin because its CQEs post only inside an `io_uring_enter`.
 use super::*;
 use crate::distributed::tcp::live_read::{
     LiveReadDone, LiveReadRequest, LiveReadSubmitError, LiveReadToken, LiveReadWaker,

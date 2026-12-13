@@ -814,6 +814,8 @@ def main():
                            help='I/O queue count (default 4; set together with --queue-size); sysfs readback must match')
             c.add_argument('--queue-size', type=int, default=None,
                            help='I/O queue depth (default 128; set together with --nr-io-queues); sysfs readback must match')
+            c.add_argument('--nr-poll-queues', type=int, default=0,
+                           help='poll queue count (0..4; default 0; readback queue_count must include it)')
     for name in ('target-cleanup', 'host-disconnect'):
         c = commands.add_parser(name); c.add_argument('--state', required=True)
         if name == 'target-cleanup':

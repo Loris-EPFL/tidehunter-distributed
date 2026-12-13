@@ -16,9 +16,10 @@
 //! * [`LiveReadCache::poll`] harvests the CQEs of every request, verifies and
 //!   decodes their members, starts parked work and returns finished requests
 //!   in completion order. It never blocks on I/O.
-//! * [`LiveReadCache::wait`] blocks in `poll(2)` on the grant rings and the
-//!   lane's [`LiveReadWaker`] until a CQE, a wake or the timeout. It replaces
-//!   a `yield_now` spin.
+//! * [`LiveReadCache::wait`] sleeps in `poll(2)` on the grant rings and the
+//!   lane's [`LiveReadWaker`] until a CQE, a wake or the timeout for interrupt
+//!   rings. A polled grant ring has no poll wakeup, so it takes a bounded
+//!   IOPOLL reap spin instead. It replaces a `yield_now` spin.
 //! * [`LiveReadCache::shutdown`] cancels, drains and closes the lane.
 //!
 //! In-flight work is bounded by the lane request bound, and for each grant by
@@ -410,10 +411,10 @@ fn wait_polled_ring(
                 return Ok(LiveReadWait::Ready);
             }
         }
-        // A wake is rare; one zero-timeout poll every eight spins keeps the
-        // syscall cost off the IOPOLL reap loop and delays a close by at most
-        // a few microseconds.
-        if spins.is_multiple_of(8) && waker_ready(waker)? {
+        // A wake is rare; one zero-timeout poll every 64 spins (the same
+        // chunk shape as INBOX_SPIN_CHUNK) keeps the syscall cost off the
+        // IOPOLL reap loop and delays a close/wake by a few microseconds.
+        if spins.is_multiple_of(64) && waker_ready(waker)? {
             return Ok(LiveReadWait::Woken);
         }
         if Instant::now() >= until {

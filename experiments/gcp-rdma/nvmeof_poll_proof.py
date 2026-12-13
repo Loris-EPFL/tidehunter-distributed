@@ -12,7 +12,7 @@ Usage inside a privileged container as root:
 
     python3 -B nvmeof_poll_proof.py --binary /work/target/debug/kv-research \
         --root /var/lib/th-reh/ext4/kernel-path/run1 --poll-queues 1,2,4 \
-        --tiers native,sync --seconds 180
+        --tiers native,synchronous --seconds 180
 """
 
 import argparse
@@ -37,6 +37,7 @@ for path in (ROOT / "experiments", ROOT / "experiments/kv-comparison"):
 
 import cloud_campaign  # noqa: E402
 import local_dry_run_targets as targets  # noqa: E402
+import nvme_campaign_owner as owner  # noqa: E402
 import nvmeof_path_probe as probe  # noqa: E402
 
 NVMET = Path("/sys/kernel/config/nvmet")
@@ -93,7 +94,7 @@ def configfs_inventory():
     }
 
 
-def force_configfs_cleanup(port_id):
+def force_configfs_cleanup(port_id, before):
     """Remove only this run's target port and the subsystems it linked.
 
     Another owner process on the desktop can create objects after our
@@ -167,8 +168,9 @@ def prepare_tier(binary, args, tier, poll_queues, index):
     evidence = directory / "evidence"
     for path in (guest, evidence):
         path.mkdir(mode=0o700)
-    state = args.root / "port-state" / f"{tier}-poll{poll_queues}"
-    state.mkdir(mode=0o700, parents=True)
+    state = targets.KERNEL_PORT_STATE
+    state.mkdir(mode=0o700, exist_ok=True)
+    owner._trusted_dir(state)
     deadline = time.monotonic() + 120
     control_port, service, commissioning, claim = targets._kernel_live_ports(
         "127.0.0.1", commissioning_address="127.0.0.1", control_address="127.0.0.1",
@@ -222,7 +224,8 @@ def prepare_tier(binary, args, tier, poll_queues, index):
         "prepared": prepared, "evidence": evidence, "remote": remote,
         "launch": launch, "launch_path": launch_path, "control": control,
         "service": service, "commissioning": commissioning, "geometry": geometry,
-        "polled_writes": polled_writes,
+        "polled_writes": polled_writes, "claim": str(claim),
+        "configfs_before": configfs_inventory(),
     }
 
 
@@ -281,6 +284,56 @@ def run_tier(binary, args, prepared):
     services = (prepared["service"], prepared["commissioning"])
     record = {"tier": tier, "queue_geometry": prepared["geometry"],
               "polled_writes": prepared["polled_writes"], "checks": {}, "errors": []}
+    trace_collected = False
+    trace_parsed = None
+
+    def collect_trace():
+        nonlocal trace_collected, trace_parsed
+        if not args.trace or trace_collected:
+            return
+        trace_collected = True
+        try:
+            collected = subprocess.run(["sh", "-c", probe.trace_collect_shell()],
+                                       capture_output=True, text=True, timeout=60)
+        except BaseException as error:
+            record["errors"].append("trace collect: " + repr(error))
+            return
+        if collected.returncode != 0:
+            record["errors"].append("trace collect: " + collected.stderr[-1024:])
+            return
+        text = collected.stdout
+        (evidence / "trace.txt").write_text(text)
+        parsed = probe.parse_trace(text)
+        trace_parsed = parsed
+        dump(evidence / "stage-intervals.json", parsed)
+        poll_qids = set(range(2, 2 + prepared["geometry"]["poll_queues"]))
+        record["trace"] = {
+            "host_intervals": parsed["host"]["count"],
+            "target_intervals": parsed["target"]["count"],
+            "errors": len(parsed["errors"]),
+            "file": str(evidence / "trace.txt"),
+            "poll_qids": sorted(poll_qids),
+            "host_by_qid": parsed["host"]["by_qid"],
+            "task_context_completions": parsed["host"]["task_context"],
+            "polled_data_intervals": 0,
+        }
+
+    def scope_trace():
+        if trace_parsed is None:
+            return
+        allowed = {row["controller"] for row in record.get("controller_records", [])}
+        poll_qids = set(record["trace"]["poll_qids"])
+        data = [row for row in trace_parsed["host"]["intervals"]
+                if row["qid"] in poll_qids and row["opcode"] in ("read", "write")
+                and row["flags_complete"] == "....."
+                and row["controller"] in allowed
+                and row["comm_complete"] not in ("<idle>",)
+                and not row["comm_complete"].startswith("kworker")]
+        record["trace"]["controllers"] = sorted(allowed)
+        record["trace"]["polled_data_intervals"] = len(data)
+        if args.require_polled_data and not data:
+            record["errors"].append(
+                "no data read/write completed on a poll queue for this cell's controller")
     owner = None
     client = None
     supervisor = None
@@ -290,8 +343,9 @@ def run_tier(binary, args, prepared):
         receipt = cloud_campaign.read_owner_receipt(launch)
         record["durability_receipt"] = receipt
         if args.trace:
-            armed = subprocess.run(["sh", "-c", probe.trace_arm_shell(args.trace_buffer_kb)],
-                                   capture_output=True, text=True, timeout=30)
+            armed = subprocess.run(
+                ["sh", "-c", probe.trace_arm_shell(args.trace_buffer_kb)],
+                capture_output=True, text=True, timeout=30)
             if armed.returncode != 0:
                 record["errors"].append("trace arm: " + armed.stderr[-1024:])
         supervisor = ci.ControllerLossSupervisor(evidence, time.monotonic() + args.seconds)
@@ -316,40 +370,18 @@ def run_tier(binary, args, prepared):
         if code:
             raise RuntimeError(f"qualification client exited {code}")
         if args.trace:
-            collected = subprocess.run(["sh", "-c", probe.trace_collect_shell()],
-                                       capture_output=True, text=True, timeout=60)
-            if collected.returncode != 0:
-                record["errors"].append("trace collect: " + collected.stderr[-1024:])
-            else:
-                text = collected.stdout
-                (evidence / "trace.txt").write_text(text)
-                parsed = probe.parse_trace(text)
-                dump(evidence / "stage-intervals.json", parsed)
-                poll_qids = set(range(2, 2 + prepared["geometry"]["poll_queues"]))
-                data = [row for row in parsed["host"]["intervals"]
-                        if row["qid"] in poll_qids and row["opcode"] in ("read", "write")
-                        and row["flags_complete"] == "....."
-                        and row["comm_complete"] not in ("<idle>",)
-                        and not row["comm_complete"].startswith("kworker")]
-                record["trace"] = {
-                    "host_intervals": parsed["host"]["count"],
-                    "target_intervals": parsed["target"]["count"],
-                    "errors": len(parsed["errors"]),
-                    "file": str(evidence / "trace.txt"),
-                    "poll_qids": sorted(poll_qids),
-                    "host_by_qid": parsed["host"]["by_qid"],
-                    "task_context_completions": parsed["host"]["task_context"],
-                    "polled_data_intervals": len(data),
-                }
-                if args.require_polled_data and not data:
-                    record["errors"].append(
-                        "no data read/write completed on a poll queue in task context")
+            collect_trace()
         supervisor.stop()
         supervisor.join(timeout=20)
         if supervisor.error is not None:
             raise RuntimeError(f"controller-loss supervision failed: {supervisor.error!r}")
         proof = json.loads((evidence / "native/qualification.json").read_text())
         checks = proof.get("checks") or {}
+        if (proof.get("kind") != "live_nvmeof_qualification"
+                or proof.get("schema_version") != 2
+                or proof.get("expected_route") != "tcp"
+                or proof.get("durability_tier") != tier):
+            raise RuntimeError("qualification proof identity differs")
         required = ("scalar_write_delete", "mixed_batch", "ordered_batch_missing_exists",
                     "checkpoint_iteration", "cache_miss_hit", "flush_reopen",
                     "abrupt_tail_recovery", "fence_write_protect", "target_reuse",
@@ -370,6 +402,7 @@ def run_tier(binary, args, prepared):
                                        remote["live_nvme"]["io_timeout_ms"])
         record["target_reuse"] = {key: reuse[key] for key in ("dropped_database", "database")}
         record["controller_records"] = [row["controller"] for row in record["controller_records"]]
+        scope_trace()
     except BaseException as error:
         record["errors"].append(repr(error))
     finally:
@@ -383,6 +416,8 @@ def run_tier(binary, args, prepared):
         if supervisor is not None and supervisor.is_alive():
             supervisor.stop()
             supervisor.join(timeout=10)
+        if args.trace:
+            collect_trace()
         if owner is not None and owner.poll() is None:
             try:
                 record["owner_stop"] = stop_owner(owner, launch)
@@ -396,15 +431,20 @@ def run_tier(binary, args, prepared):
                 services, time.monotonic() + 30)
         except BaseException as error:
             record["errors"].append("controller cleanup: " + repr(error))
-        try:
-            force_configfs_cleanup(prepared["service"])
-        except BaseException as error:
-            record["errors"].append("configfs cleanup: " + repr(error))
-        record["configfs_restored"] = not (NVMET / "ports" / str(prepared["service"])).is_dir()
+        for port in (prepared["service"], prepared["commissioning"]):
+            try:
+                force_configfs_cleanup(port, prepared["configfs_before"])
+            except BaseException as error:
+                record["errors"].append("configfs cleanup: " + repr(error))
+        record["configfs_restored"] = not any(
+            (NVMET / "ports" / str(port)).is_dir()
+            for port in (prepared["service"], prepared["commissioning"]))
         record["controllers_remaining"] = [
             row["controller"] for row in owned_controllers(services)]
         if record["controllers_remaining"]:
             record["errors"].append("initiator controllers remain")
+        if record["configfs_restored"] and not record["controllers_remaining"]:
+            Path(prepared["claim"]).unlink(missing_ok=True)
         record["passed"] = not record["errors"]
     return record
 
@@ -414,7 +454,7 @@ def main(argv=None):
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--poll-queues", default="1,2,4")
-    parser.add_argument("--tiers", default="native,sync")
+    parser.add_argument("--tiers", default="native,synchronous")
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--owner-wal-bytes", type=int, default=8 * 1024 * 1024)
     parser.add_argument("--polled-writes", action="store_true")
@@ -422,6 +462,7 @@ def main(argv=None):
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--trace-buffer-kb", type=int, default=16384)
+
     parser.add_argument("--require-polled-data", action="store_true")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:

@@ -87,7 +87,8 @@ def validate_floor_job(job):
     warm = job.get("warm")
     if not isinstance(warm, dict) or set(warm) != {"namespace_bytes"}:
         raise ValueError("warm requires namespace_bytes")
-    _uint(warm["namespace_bytes"], minimum=FLOOR_BLOCK_BYTES)
+    if not _uint(warm["namespace_bytes"], minimum=FLOOR_BLOCK_BYTES):
+        raise ValueError("namespace_bytes must be a positive integer block multiple")
     if not _uint(job.get("timeout_s"), minimum=60, maximum=600):
         raise ValueError("timeout_s must be 60..600")
     return job
@@ -146,6 +147,8 @@ def fio_argv(binary, target, workload, region_bytes, qd, hipri, runtime_s=None):
             "--percentile_list=50:90:99:99.9"]
     if hipri:
         argv.append("--hipri=1")
+    if workload["ramp_s"]:
+        argv.append("--ramp_time=" + str(workload["ramp_s"]))
     if pattern == "read":
         argv.append("--readonly")
     return argv
@@ -214,7 +217,7 @@ def run_floor_case(job, ctx):
         hipri = job["io_mode"] == "polled"
         argv = fio_argv(binary, target, workload, job["warm"]["namespace_bytes"], qd, hipri)
         remaining = job["timeout_s"] - 15
-        if remaining < workload["runtime_s"] + 2:
+        if remaining < workload["runtime_s"] + workload["ramp_s"] + 2:
             raise ValueError("floor cell has no runtime left")
         completed = ctx.run("coordinator", argv, timeout=remaining)
         if completed.returncode != 0:
@@ -262,6 +265,7 @@ def trace_arm_shell(buffer_kb, filters=None):
             raise ValueError("unknown trace filter event")
         writes.append(f'[ -f "$root/events/{name}/enable" ] && echo \'{_check_filter(expression)}\' > "$root/events/{name}/filter"')
     set_filters = "\n    ".join(writes)
+    prior = "/run/tidehunter-trace-prior"
     return f"""
 mkdir -p /sys/kernel/tracing
 if [ ! -d /sys/kernel/tracing/events ]; then
@@ -269,12 +273,25 @@ if [ ! -d /sys/kernel/tracing/events ]; then
 fi
 for root in {' '.join(TRACE_ROOTS)}; do
   if [ -d "$root/events" ]; then
+    if [ ! -f "{prior}/root" ]; then
+      mkdir -p "{prior}"
+      echo "$root" > "{prior}/root"
+      cat "$root/tracing_on" > "{prior}/tracing_on" 2>/dev/null || true
+      cat "$root/trace_clock" > "{prior}/trace_clock" 2>/dev/null || true
+      cat "$root/buffer_size_kb" > "{prior}/buffer_size_kb" 2>/dev/null || true
+      for event in nvme/nvme_setup_cmd nvme/nvme_complete_rq \
+                   nvmet/nvmet_req_init nvmet/nvmet_req_complete; do
+        tag=$(printf %s "$event" | tr / _)
+        cat "$root/events/$event/enable" > "{prior}/$tag.enable" 2>/dev/null || true
+        cat "$root/events/$event/filter" > "{prior}/$tag.filter" 2>/dev/null || true
+      done
+    fi
     echo 0 > "$root/tracing_on"
     echo mono > "$root/trace_clock"
     echo {int(buffer_kb)} > "$root/buffer_size_kb"
     : > "$root/trace"
     if [ -d "$root/events/nvme" ]; then
-      {set_filters}
+      {set_filters or ":"}
     fi
     for event in nvme/nvme_setup_cmd nvme/nvme_complete_rq \
                  nvmet/nvmet_req_init nvmet/nvmet_req_complete; do
@@ -291,6 +308,7 @@ exit 1
 
 
 def trace_collect_shell():
+    prior = "/run/tidehunter-trace-prior"
     return f"""
 for root in {' '.join(TRACE_ROOTS)}; do
   if [ -d "$root/events" ]; then
@@ -301,6 +319,18 @@ for root in {' '.join(TRACE_ROOTS)}; do
       if [ -f "$root/events/$event/enable" ]; then echo 0 > "$root/events/$event/enable"; fi
       if [ -f "$root/events/$event/filter" ]; then echo 0 > "$root/events/$event/filter"; fi
     done
+    if [ -f "{prior}/root" ] && [ "$(cat "{prior}/root")" = "$root" ]; then
+      for event in nvme/nvme_setup_cmd nvme/nvme_complete_rq \
+                   nvmet/nvmet_req_init nvmet/nvmet_req_complete; do
+        tag=$(printf %s "$event" | tr / _)
+        if [ -f "{prior}/$tag.enable" ]; then cat "{prior}/$tag.enable" > "$root/events/$event/enable"; fi
+        if [ -f "{prior}/$tag.filter" ]; then cat "{prior}/$tag.filter" > "$root/events/$event/filter"; fi
+      done
+      cat "{prior}/tracing_on" > "$root/tracing_on" 2>/dev/null || true
+      cat "{prior}/trace_clock" > "$root/trace_clock" 2>/dev/null || true
+      cat "{prior}/buffer_size_kb" > "$root/buffer_size_kb" 2>/dev/null || true
+      rm -rf "{prior}"
+    fi
     exit 0
   fi
 done
@@ -347,6 +377,7 @@ def parse_trace(text):
         if event not in HOST_EVENTS + TARGET_EVENTS:
             continue
         body = match.group("body")
+        controller = re.match(r"\s*(nvme\d+|nvmet\d+):", body)
         row = {
             "comm": match.group("comm"),
             "pid": int(match.group("pid")),
@@ -358,6 +389,7 @@ def parse_trace(text):
             "cmdid": _field(body, "cmdid"),
             "nsid": _field(body, "nsid"),
             "opcode": _opcode(body),
+            "controller": controller.group(1) if controller else None,
             "status": re.search(r"status=(\S+)", body).group(1)
             if re.search(r"status=(\S+)", body) else None,
         }
@@ -383,6 +415,7 @@ def parse_trace(text):
                 "cmdid": key[1],
                 "nsid": start["nsid"],
                 "opcode": start["opcode"],
+                "controller": start["controller"],
                 "comm_submit": start["comm"],
                 "pid_submit": start["pid"],
                 "cpu_submit": start["cpu"],
