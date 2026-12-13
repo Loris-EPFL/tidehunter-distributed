@@ -3742,15 +3742,19 @@ def guest_operation(config, request, clients, *, local_mode=None):
         # cache. This route has no KV dataset.
         job = request.get("job")
         kind = job.get("case_kind") if isinstance(job, dict) else None
-        owner = job.get("owner_index", 0) if kind == "nvmeof_floor" else 0
+        owner = (job.get("owner_index", 0)
+                 if kind in ("nvmeof_floor", "nvmeof_stage_trace") else 0)
         if (local_mode is not None or index != owner
                 or config["spec"].get("mode") not in FLOOR_CAMPAIGN_MODES
-                or kind not in ("fio_floor", "nvmeof_floor")
+                or kind not in ("fio_floor", "nvmeof_floor", "nvmeof_stage_trace")
                 or (kind == "fio_floor" and job.get("fio", {}).get("location") != "nvmeof_namespace")
                 or "sealed_dataset" in job
                 or request.get("quiescent") is not True):
             raise SafetyError("fio floor export requires an owned quiescent owner")
-        cloud_campaign.validate_floor_job(job)
+        if kind == "nvmeof_stage_trace":
+            nvmeof_probe(config).validate_trace_job(job)
+        else:
+            cloud_campaign.validate_floor_job(job)
         if job["case_id"] != request.get("case_id"):
             raise SafetyError("fio floor export case identity differs")
         address = request.get("address")
@@ -3777,7 +3781,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 ident = list(uuid.uuid4().bytes)
                 nqn = ("nqn.2026-12.org.tidehunter:fio-floor-"
                        + hashlib.sha256((job["case_id"] + "-" + str(slot)).encode()).hexdigest()[:24])
-                scratch = ("floor-scratch.bin" if kind == "nvmeof_floor"
+                scratch = ("floor-scratch.bin"
+                           if kind in ("nvmeof_floor", "nvmeof_stage_trace")
                            and job.get("workload", {}).get("rw") == "write" else "image.wal")
                 manifest = {"version": 1, "nqn": nqn, "nsid": 1, "image_len": image_bytes,
                             "block_size": 4096, "export_uuid": ident,
