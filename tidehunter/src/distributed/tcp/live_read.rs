@@ -250,6 +250,10 @@ pub(crate) enum LiveReadWait {
 /// Retries of a syscall that returned EINTR before the caller sees it.
 const EINTR_RETRIES: usize = 64;
 
+/// Longest spin of a polled lane wait. The caller's next progress pass is the
+/// enter that posts the CQEs, so this bounds CPU use per wait.
+const LANE_POLL_SPIN: Duration = Duration::from_micros(50);
+
 /// Wakes one lane out of `wait` from another thread, for example after the
 /// sender queued a new request. Clones share one eventfd.
 #[derive(Clone)]
@@ -314,27 +318,37 @@ fn drain_eventfd(fd: RawFd) -> std::io::Result<()> {
 
 /// Blocks until a ring in `ios` has a CQE, the waker fires or `timeout` ends.
 /// At most `LIVE_READ_CACHE_CAPACITY` rings are watched.
+///
+/// An IOPOLL ring posts CQEs only inside an `io_uring_enter`, so `poll(2)` on
+/// its ring fd never wakes. A polled lane therefore takes the spin branch:
+/// inspect completions, poll only the lane waker, and return `TimedOut` after
+/// a bounded interval. The caller's next progress pass is the enter that
+/// posts the CQEs.
 fn wait_ready<'a>(
     ios: impl Iterator<Item = &'a mut LiveIo>,
     waker: Option<&LiveReadWaker>,
     timeout: Duration,
 ) -> Result<LiveReadWait, TcpError> {
+    let mut rings: SmallVec<[&'a mut LiveIo; LIVE_READ_CACHE_CAPACITY]> =
+        ios.take(LIVE_READ_CACHE_CAPACITY).collect();
+    if rings.iter().any(|io| io.polled()) {
+        return wait_polled_ring(&mut rings, waker, timeout);
+    }
     let mut fds = [libc::pollfd {
         fd: -1,
         events: 0,
         revents: 0,
     }; LIVE_READ_CACHE_CAPACITY + 1];
-    let mut rings = 0;
-    for io in ios.take(LIVE_READ_CACHE_CAPACITY) {
+    let ring_count = rings.len();
+    let mut count = ring_count;
+    for (index, io) in rings.iter_mut().enumerate() {
         // A CQE already queued would not wake a poll that starts after it.
         if io.completion_ready() {
             return Ok(LiveReadWait::Ready);
         }
-        fds[rings].fd = io.ring_fd();
-        fds[rings].events = libc::POLLIN;
-        rings += 1;
+        fds[index].fd = io.ring_fd();
+        fds[index].events = libc::POLLIN;
     }
-    let mut count = rings;
     if let Some(waker) = waker {
         fds[count].fd = waker.0.as_raw_fd();
         fds[count].events = libc::POLLIN;
@@ -370,17 +384,77 @@ fn wait_ready<'a>(
     if ready == 0 {
         return Ok(LiveReadWait::TimedOut);
     }
-    if fds[..rings].iter().any(|fd| fd.revents != 0) {
+    if fds[..ring_count].iter().any(|fd| fd.revents != 0) {
         return Ok(LiveReadWait::Ready);
     }
     // Only the waker is left, and poll reported it readable: drain exactly that
     // wake. A waker poll did not report keeps its count for the next wait.
     if let Some(waker) = waker
-        && fds[rings].revents != 0
+        && fds[ring_count].revents != 0
     {
         waker.drain().map_err(TcpError::component)?;
     }
     Ok(LiveReadWait::Woken)
+}
+
+fn wait_polled_ring(
+    rings: &mut [&mut LiveIo],
+    waker: Option<&LiveReadWaker>,
+    timeout: Duration,
+) -> Result<LiveReadWait, TcpError> {
+    let until = Instant::now() + timeout.min(LANE_POLL_SPIN);
+    let mut spins = 0u8;
+    loop {
+        for io in rings.iter_mut() {
+            if io.completion_ready() {
+                return Ok(LiveReadWait::Ready);
+            }
+        }
+        // A wake is rare; one zero-timeout poll every eight spins keeps the
+        // syscall cost off the IOPOLL reap loop and delays a close by at most
+        // a few microseconds.
+        if spins.is_multiple_of(8) && waker_ready(waker)? {
+            return Ok(LiveReadWait::Woken);
+        }
+        if Instant::now() >= until {
+            return Ok(LiveReadWait::TimedOut);
+        }
+        spins = spins.wrapping_add(1);
+        std::hint::spin_loop();
+    }
+}
+
+/// Zero-timeout check of the lane waker. The waker is drained only when
+/// `poll(2)` reports it readable; a failed drain stops the lane.
+fn waker_ready(waker: Option<&LiveReadWaker>) -> Result<bool, TcpError> {
+    let Some(waker) = waker else {
+        return Ok(false);
+    };
+    let mut fd = libc::pollfd {
+        fd: waker.0.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    for _ in 0..EINTR_RETRIES {
+        // SAFETY: `fd` is one initialized pollfd for a live eventfd owned by
+        // `waker`, and `poll(2)` does not retain the pointer.
+        let ready = unsafe { libc::poll(&raw mut fd, 1, 0) };
+        if ready >= 0 {
+            if ready == 0 {
+                return Ok(false);
+            }
+            if fd.revents != 0 {
+                waker.drain().map_err(TcpError::component)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(TcpError::component(error));
+        }
+    }
+    Ok(false)
 }
 
 /// Blocks until an inline flight's ring has a CQE, the lane waker fires or
@@ -1296,7 +1370,8 @@ impl LiveReadCache {
     }
 
     /// Blocks until a CQE is ready, a waker fires or `max` passes, whichever is
-    /// first. It never spins: with nothing in flight it sleeps in `poll(2)`.
+    /// first. An interrupt ring sleeps in `poll(2)`; a polled ring spins for a
+    /// bounded interval because its CQEs post only inside an `io_uring_enter`.
     /// The timeout also stops at the nearest retry time of a request that
     /// still has members to start. Pass a `max` of at most a second: `LiveIo`
     /// expires overdue operations from its progress calls.
@@ -2474,13 +2549,35 @@ impl LiveReadCache {
                 },
             });
         }
+        let lane_polled = config.queue_geometry.poll_queues > 0;
         let mut io = LiveIo::new(
             namespace.clone(),
             config.max_inflight_requests,
             config.max_inflight_bytes,
-            false,
+            lane_polled,
         )
-        .map_err(failed)?;
+        .map_err(|error| {
+            if lane_polled {
+                failed(format!(
+                    "polled lane ring refused for controller {} namespace {} \
+                     (nr_poll_queues={}): {error}",
+                    lease.binding().nqn,
+                    opened.namespace_path.display(),
+                    config.queue_geometry.poll_queues
+                ))
+            } else {
+                failed(error)
+            }
+        })?;
+        if lane_polled && !io.stats().ring_iopoll {
+            return Err(failed(format!(
+                "polled lane ring did not negotiate IOPOLL for controller {} namespace {} \
+                 (nr_poll_queues={})",
+                lease.binding().nqn,
+                opened.namespace_path.display(),
+                config.queue_geometry.poll_queues
+            )));
+        }
         let recorded = io.stats();
         let mut inline_io = if config.queue_geometry.poll_queues > 0 {
             // The inline ring is the polled one. A kernel or namespace that

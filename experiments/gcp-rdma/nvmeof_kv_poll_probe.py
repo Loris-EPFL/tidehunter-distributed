@@ -14,6 +14,7 @@ Pass --source-revision and --source-sha256 from the binary package's
 """
 
 import argparse
+from collections import Counter
 import json
 import os
 import subprocess
@@ -130,6 +131,12 @@ def host(args):
         "task_context": parsed["host"]["task_context"],
         "poll_qids": sorted(poll_qids),
         "polled_data_intervals": len(data),
+        "polled_by_comm": {
+            f"{opcode} {comm}": count
+            for (opcode, comm), count in sorted(
+                Counter((row["opcode"], row["comm_complete"]) for row in data).items()
+            )
+        },
         "sample": data[0] if data else None,
         "rehearse_exit": (directory / "rehearse.exit").read_text().strip()
         if (directory / "rehearse.exit").is_file() else None,
