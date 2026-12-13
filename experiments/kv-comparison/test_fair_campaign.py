@@ -786,7 +786,8 @@ class FairMatrix(unittest.TestCase):
             differing = {key for key in fair_campaign.PUBLICATION_ARM_OVERRIDES
                          if fair_campaign.PUBLICATION_ARM_OVERRIDES[key]
                          != fair_campaign.PUBLICATION_CONTROL_OVERRIDES[key]}
-            self.assertEqual(differing, {"parallel_publication"})
+            self.assertEqual(differing,
+                             {"parallel_publication", "publication_defer_finalize"})
         twin_sources = {job["fair_twin_source"] for job in jobs
                         if job.get("fair_role") == "native_twin"}
         self.assertFalse({arm["case_id"] for arm in arms} & twin_sources)
@@ -818,7 +819,7 @@ class FairMatrix(unittest.TestCase):
                 {"external_remote_config": dict(prepared)}, "revision")
             configs[job["case_id"]] = config["backend"]["options"]["external_remote_config"]
         self.assertIs(configs[arm["case_id"]]["parallel_publication"], True)
-        self.assertIs(configs[arm["case_id"]]["publication_defer_finalize"], False)
+        self.assertIs(configs[arm["case_id"]]["publication_defer_finalize"], True)
         self.assertIs(configs[arm["case_id"]]["leased_seal_mode"], "work_conserving")
         self.assertIs(configs[control["case_id"]]["parallel_publication"], False)
         self.assertIs(configs[control["case_id"]]["publication_defer_finalize"], False)
@@ -854,8 +855,13 @@ class FairMatrix(unittest.TestCase):
         self.assertEqual(batch["value_size"], 1024)
         self.assertEqual(batch["concurrency"], 16)
         self.assertEqual(batch["batch_size"], 32)
+        self.assertEqual(batch["fair_arm"], fair_campaign.PUBLICATION_ARM)
         self.assertEqual(batch["remote_config_overrides"],
-                         fair_campaign.PUBLICATION_ARM_OVERRIDES)
+                         fair_campaign.PUBLICATION_ONLY_OVERRIDES)
+        differing = {key for key in fair_campaign.PUBLICATION_ONLY_OVERRIDES
+                     if fair_campaign.PUBLICATION_ONLY_OVERRIDES[key]
+                     != fair_campaign.PUBLICATION_CONTROL_OVERRIDES[key]}
+        self.assertEqual(differing, {"parallel_publication"})
         self.assertFalse([job for job in jobs
                           if job.get("fair_role") == "spin_arm"])
         # The hand-off spin cells are prepared behind the profile flag.

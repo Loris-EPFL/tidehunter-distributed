@@ -491,14 +491,19 @@ PACK_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
 # construction. A control is a source cell with its native twin; an arm gets no
 # twin of its own, and its control's twin is the comparison.
 PUBLICATION_ARM = "parallel_publication"
-# The exact W1 control document and the P arm that flips only the publication
-# switch, so the seal mode and finalization cannot enter the comparison.
+# The full P arm the campaign measured (2.07x over D at c36): parallel
+# publication with a work-conserving seal and deferred finalize.
+PUBLICATION_ARM_OVERRIDES = dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
+# The exact W1 control document, and the P-only arm that flips only the
+# publication switch so seal mode and finalization cannot enter the
+# comparison (the Q5 batch cell of diag1).
 PUBLICATION_CONTROL_OVERRIDES = {"parallel_publication": False,
                                  "publication_defer_finalize": False,
                                  "leased_seal_mode": "work_conserving"}
-PUBLICATION_ARM_OVERRIDES = {"parallel_publication": True,
-                             "publication_defer_finalize": False,
-                             "leased_seal_mode": "work_conserving"}
+PUBLICATION_ONLY_ARM = "parallel_publication_only"
+PUBLICATION_ONLY_OVERRIDES = {"parallel_publication": True,
+                              "publication_defer_finalize": False,
+                              "leased_seal_mode": "work_conserving"}
 # The opt-in bounded spin on the two write hand-off waits (PR #318), 20 us,
 # against the poll-0 control.
 SPIN_ARM = "handoff_spin"
@@ -706,16 +711,18 @@ def _paired(jobs, sources, profile):
         _twin(jobs, source, profile)
 
 
-def _publication_arm(jobs, control, question):
-    """One P-publication cell that differs from its D control only in the arm."""
+def _publication_arm(jobs, control, question, *,
+                     arm_switch=PUBLICATION_ARM,
+                     overrides=PUBLICATION_ARM_OVERRIDES):
+    """One publication cell that differs from its D control only in the arm."""
     if control.get("fair_role") != "source" or control["backend"] == "native":
         raise ValueError("a publication arm needs a distributed source control")
     arm = {key: copy.deepcopy(value) for key, value in control.items()
            if key not in ARM_IDENTITY}
-    arm.update(fair_role="publication_arm", fair_arm=PUBLICATION_ARM,
+    arm.update(fair_role="publication_arm", fair_arm=arm_switch,
                fair_label=control["fair_label"] + "-par",
                fair_control_case=control["case_id"],
-               remote_config_overrides=copy.deepcopy(PUBLICATION_ARM_OVERRIDES))
+               remote_config_overrides=copy.deepcopy(overrides))
     return cloud_campaign._clone_job(
         jobs, control["selection"], arm, control["group"],
         case_label=f"{question}-{arm['fair_label']}",
@@ -1461,7 +1468,10 @@ def diag_publication_batch_jobs(profile):
                         owners=1, backend=distributed_backend(profile),
                         shape=shape, repeat=repeat)
         _paired(jobs, [control], profile)
-        _publication_arm(jobs, control, "q5")
+        # Same switch id and label as the sealed diag1 matrix; only the
+        # override values differ (P-only: the parallel switch alone).
+        _publication_arm(jobs, control, "q5",
+                         overrides=PUBLICATION_ONLY_OVERRIDES)
     return jobs
 
 
@@ -1568,7 +1578,10 @@ def _validate_cell(profile, job):
     if job.get("fair_role") in ("publication_arm", "poll_arm", "spin_arm"):
         arm = job.get("fair_arm")
         if arm == PUBLICATION_ARM:
-            if job.get("remote_config_overrides") != PUBLICATION_ARM_OVERRIDES:
+            if job.get("fair_question") == "q5":
+                if job.get("remote_config_overrides") != PUBLICATION_ONLY_OVERRIDES:
+                    raise ValueError("batch publication arm lacks the P-only overrides")
+            elif job.get("remote_config_overrides") != PUBLICATION_ARM_OVERRIDES:
                 raise ValueError("publication arm lacks the reviewed P overrides")
         elif arm == SPIN_ARM:
             if job.get("remote_config_overrides") != SPIN_ARM_OVERRIDES:
