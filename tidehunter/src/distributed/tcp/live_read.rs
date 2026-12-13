@@ -325,6 +325,17 @@ fn drain_eventfd(fd: RawFd) -> std::io::Result<()> {
 /// inspect completions, poll only the lane waker, and return `TimedOut` after
 /// a bounded interval. The caller's next progress pass is the enter that
 /// posts the CQEs.
+/// A polled lane ring is admitted only when the controller readback carries the
+/// configured poll queues; otherwise `io_uring` would submit HIPRI reads to a
+/// queue without poll support and return EOPNOTSUPP.
+pub(crate) fn polled_geometry_matches(
+    geometry: &crate::distributed::nvmeof::LiveQueueGeometry,
+    controller: &crate::distributed::nvmeof::live_metrics::LiveControllerEvidence,
+) -> bool {
+    controller.queue_count == geometry.io_queues + geometry.poll_queues + 1
+        && controller.sqsize == geometry.queue_size - 1
+}
+
 fn wait_ready<'a>(
     ios: impl Iterator<Item = &'a mut LiveIo>,
     waker: Option<&LiveReadWaker>,
