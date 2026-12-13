@@ -492,7 +492,9 @@ fn parallel_lone_write_advances_floor_without_waiter() {
     let core = Arc::clone(&db.core);
     core.write(fixture.operation(0, 1), vec![put(1, 1)], None)
         .expect("the lone write acknowledges");
-    let deadline = Instant::now() + Duration::from_millis(500);
+    // The floor advance is an observable event; a full 12-thread test binary
+    // can outlive a 500 ms latency bound, so only the liveness cap applies.
+    let deadline = Instant::now() + WAIT;
     while core.published_next() < 1 {
         assert!(
             Instant::now() < deadline,
@@ -504,8 +506,8 @@ fn parallel_lone_write_advances_floor_without_waiter() {
     db.shutdown().expect("the database shuts down");
 }
 
-/// M4: an idle database with a hole does no periodic wakes. A held predecessor
-/// keeps its batch Allocated (a hole the cursor cannot cross) while a batch
+/// M4: an idle database with a hole does no periodic wakes. A parked
+/// predecessor stays unresolved (a hole the cursor cannot cross) while a batch
 /// above it publishes, so the backlog stays nonzero. The linger park must still
 /// commit to an indefinite park once the backlog stops growing: comparing
 /// against the backlog the last pass ended with (not `> 0`) stops the
@@ -516,22 +518,26 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let fixture = Fixture::new_with_capacity(8).parallel();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    // Hold owner 0 so its batch stays Allocated: the hole.
-    let held_client = Arc::clone(&db.core.clients[0].client);
-    let held = held_client.lock();
+    // Park the first batch's owner worker at its publication hand-off, so
+    // sequence 0 stays unresolved: the hole. The handshake is the observable
+    // event; a parallel harvester publishes on its own thread, so holding the
+    // client mutex would not keep the batch from publishing.
+    let (entered, entering) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel(1);
+    core.test_hooks.lock().before_publish = Some((entered, resumed));
     let hole_core = Arc::clone(&core);
     let hole_op = fixture.operation(0, 1);
-    let hole = std::thread::spawn(move || {
-        let _ = hole_core.write(hole_op, vec![put(1, 1)], None);
-    });
-    // Wait for the hole to exist (the held batch is allocated, sequence 0).
-    let deadline = Instant::now() + WAIT;
-    while core.sequencer.resolution(0) != Some(Resolution::Allocated) {
-        assert!(Instant::now() < deadline, "the held batch never allocated");
-        thread::yield_now();
-    }
+    let hole = std::thread::spawn(move || hole_core.write(hole_op, vec![put(1, 1)], None));
+    entering
+        .recv_timeout(WAIT)
+        .expect("the held batch reached its publication hand-off");
+    assert_ne!(
+        core.sequencer.resolution(0),
+        Some(Resolution::Published),
+        "the parked batch still holds sequence 0 as the hole"
+    );
     // A batch above the hole publishes (owner 1 is free): acknowledged under
-    // native visibility, but the cursor cannot cross it past the Allocated hole.
+    // native visibility, but the cursor cannot cross it past the unresolved hole.
     core.write(fixture.operation(1, 2), vec![put(2, 2)], None)
         .expect("the write above the hole acknowledges");
     // Wait for the tracker to park indefinitely: the linger elapsed with the
@@ -559,8 +565,11 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
         "the idle database with a hole woke periodically"
     );
     // Release the hole and clean up.
-    drop(held);
-    let _ = hole.join();
+    let _ = resume.send(());
+    hole.join()
+        .expect("the hole caller panicked")
+        .expect("the hole write acknowledges");
+    core.wait_settled().expect("the database settles");
     db.shutdown().expect("the database shuts down");
 }
 

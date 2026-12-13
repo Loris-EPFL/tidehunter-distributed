@@ -1286,6 +1286,11 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     let fourth = db
         .write_batch(fixture.operation(0, 4), vec![put(3, 44)])
         .unwrap();
+    // The parked pass adopted at its top, before this frame existed: adopt it
+    // now so the persist below has this frame to cover and cannot be an empty
+    // no-op. Adoption never persists, so the armed failure still belongs to
+    // the pass on release.
+    log.self_adopt_live_extent().unwrap();
     // Armed only now: the syncer is parked before its persist, so the first
     // appended persist after this point is the one it runs on release.
     log.fail_next_appended_persist();

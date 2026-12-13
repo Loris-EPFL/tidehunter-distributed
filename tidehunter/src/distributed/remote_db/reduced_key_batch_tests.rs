@@ -490,7 +490,16 @@ fn a_corrupt_member_frame_fails_the_whole_reduced_batch() {
         );
     }
     if remote.ensure_healthy().is_ok() {
-        db.wait_for_background_threads_to_finish().unwrap();
+        // The damage is accepted at either layer. A background thread can
+        // observe the owner's refusal just after the health check, so the
+        // same fail-stop may surface from the join. Any other cleanup
+        // failure is still a test failure.
+        if let Err(error) = db.wait_for_background_threads_to_finish() {
+            assert!(
+                format!("{error:?}").contains("log control authority is poisoned"),
+                "cleanup failed for a reason other than the damaged log: {error:?}"
+            );
+        }
     }
 }
 
