@@ -921,7 +921,6 @@ impl PublisherHandle {
             .harvesters_in_flight
             .fetch_add(1, Ordering::Relaxed);
         let _in_flight = HarvestGuard(&self.shared.harvesters_in_flight);
-        let _timer = PublishOneTimer::new(self.shared.counters.as_deref());
         if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire) {
             return PublishOutcome::Discarded;
         }
@@ -1094,6 +1093,9 @@ impl PublisherHandle {
             }
             return Ok(false);
         }
+        // The sample covers a publication, not a pop: parked, deferred and
+        // claim-losing calls return above and never reach this timer.
+        let _timer = PublishOneTimer::new(self.shared.counters.as_deref());
         let durable = data
             .receipt
             .ok_or_else(|| LocalDbError::new("durable slot has no receipt"))?;
@@ -1215,6 +1217,7 @@ impl PublisherHandle {
                     .map(|()| version)
                     .map_err(|error| LocalDbError::unknown(version, error)),
             );
+            slot.mark_outcome_installed();
             debug_assert!(
                 data.outcome.as_ref().is_some_and(|outcome| outcome.is_ok()
                     || outcome
@@ -3085,7 +3088,8 @@ fn abort_allocation(
     if core.sequencer.resolution(sequence) != Some(Resolution::Allocated) {
         return Err(LocalDbError::new("abort has no allocated generation"));
     }
-    let mut data = core.sequencer.slot(sequence).data.lock();
+    let slot = core.sequencer.slot(sequence);
+    let mut data = slot.data.lock();
     if data.receipt.is_some() || data.publication.is_some() || data.outcome.is_some() {
         return Err(LocalDbError::new(
             "allocated abort already has write effects",
@@ -3094,6 +3098,7 @@ fn abort_allocation(
     core.sequencer
         .transition(sequence, Resolution::Allocated, Resolution::Aborted)?;
     data.outcome = Some(Err(LocalDbError::new(request.error.message())));
+    slot.mark_outcome_installed();
     debug_assert!(
         data.outcome.as_ref().is_some_and(|outcome| outcome
             .as_ref()
@@ -3145,6 +3150,7 @@ fn abort_allocation_parallel(
     core.sequencer
         .transition(sequence, Resolution::Allocated, Resolution::Aborted)?;
     data.outcome = Some(Err(LocalDbError::new(request.error.message())));
+    slot.mark_outcome_installed();
     debug_assert!(
         data.outcome.as_ref().is_some_and(|outcome| outcome
             .as_ref()
@@ -3432,6 +3438,7 @@ fn finalize_published(
                     .map(|()| version)
                     .map_err(|error| LocalDbError::unknown(version, error)),
             );
+            slot.mark_outcome_installed();
             debug_assert!(
                 data.outcome.as_ref().is_some_and(|outcome| outcome.is_ok()
                     || outcome

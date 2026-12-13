@@ -1101,7 +1101,9 @@ impl LiveNvmeCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One harvested frame's `publish_one` wall time.
+    /// One publication's `publish_one` wall time: the harvester's
+    /// `publish_sequence` call or the tracker pass publishing one sequence.
+    /// A frame may publish several sequences, so samples are per sequence.
     pub(crate) fn record_publish_one(&self, elapsed_ns: u64) {
         // Relaxed: evidence only.
         self.parallel_publish_one_ns

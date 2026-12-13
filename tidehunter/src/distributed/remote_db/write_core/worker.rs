@@ -791,6 +791,44 @@ impl ClientWorker {
                         && client.leased_flights_in_flight() == 0
                         && deferred.is_none()
                     {
+                        // Opt-in bounded inbox spin, before `park` stores the
+                        // parked flag: a producer that publishes READY inside
+                        // the window then finds no parked waiter and skips its
+                        // wake and unpark. The owner client is released first,
+                        // because the inline publication path takes that mutex
+                        // and a producer that publishes READY needs only the
+                        // queue. A control message arriving inside the window
+                        // waits at most the budget. Zero (the default) keeps
+                        // the original park order below, unchanged.
+                        if !policy.inbox_spin.is_zero() {
+                            let counters = client.live_counters().cloned();
+                            drop(client);
+                            if worker_queue.spin_ready(policy.inbox_spin) {
+                                if let Some(counters) = &counters {
+                                    counters.record_leased_inbox_spin_hit();
+                                }
+                                worker_queue.unpark();
+                                continue;
+                            }
+                            if let Some(counters) = &counters {
+                                counters.record_leased_inbox_spin_skip();
+                            }
+                            if !worker_queue.park() {
+                                continue;
+                            }
+                            if controls.len() == queue_capacity {
+                                receiver.park_full();
+                            } else {
+                                match receiver.recv() {
+                                    Ok(ordered)
+                                        if matches!(ordered.command, Command::QueueReady) => {}
+                                    Ok(ordered) => controls.push_back(ordered),
+                                    Err(_) => disconnected = true,
+                                }
+                            }
+                            worker_queue.unpark();
+                            continue;
+                        }
                         if !worker_queue.park() {
                             continue;
                         }
