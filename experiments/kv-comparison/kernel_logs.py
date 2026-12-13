@@ -117,10 +117,7 @@ def document(runner=None):
 
 
 def main():
-    document_value = document()
-    compact = {key: value for key, value in document_value.items() if key != "text"}
-    compact["text"] = document_value["text"]
-    sys.stdout.write(json.dumps(compact, sort_keys=True) + "\n")
+    sys.stdout.write(json.dumps(document(), sort_keys=True) + "\n")
     return 0
 
 

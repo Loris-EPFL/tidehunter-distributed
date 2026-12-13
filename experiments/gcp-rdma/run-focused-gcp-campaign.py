@@ -128,6 +128,10 @@ async def main():
                 except BaseException as cleanup_error:
                     record(logs / 'recovery-error.json', {'type': type(cleanup_error).__name__,
                         'message': str(cleanup_error), 'traceback': traceback.format_exc()})
+        if shutdown.signum is not None:
+            # A bare raise would re-raise the original CancelledError or group
+            # and the wrapper would exit 1 with a traceback.
+            raise manual_campaign.CampaignInterrupted(shutdown.signum) from None
         raise
     record(output / 'full-result.json', result)
     print(json.dumps({'complete': True, 'parent_run_id': result['parent_run_id'],

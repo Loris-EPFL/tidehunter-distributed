@@ -2088,9 +2088,13 @@ def live_data_address_field(config, *, transport, live=True):
 
 def nvmeof_probe(config):
     """Load the packaged path-probe module from the admitted source tree."""
-    root = str(Path(config["repository_root"]) / "experiments/gcp-rdma")
-    if root not in sys.path:
-        sys.path.insert(0, root)
+    root = (Path(config["repository_root"]) / "experiments/gcp-rdma").resolve()
+    loaded = sys.modules.get("nvmeof_path_probe")
+    if loaded is not None and Path(getattr(loaded, "__file__", "")).resolve().parent == root:
+        return loaded
+    sys.modules.pop("nvmeof_path_probe", None)
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
     import nvmeof_path_probe
     return nvmeof_path_probe
 
@@ -6331,6 +6335,16 @@ class Controller:
                 if (parsed.get("coordinator", {}).get("host", {}).get("count", 0) == 0
                         or parsed.get("owner", {}).get("target", {}).get("count", 0) == 0):
                     raise RuntimeError("trace captured no host or target intervals")
+                raw_files = {}
+                raw = result.pop("raw", {})
+                for role in ("coordinator", "owner"):
+                    text = raw.get(role, "")
+                    if not isinstance(text, str) or len(text.encode()) > 16 * 1024 * 1024:
+                        raise SafetyError("trace text differs from the bounded receipt")
+                    raw_path = directory / ("trace-" + role + ".txt")
+                    raw_path.write_text(text)
+                    raw_files[role] = {"path": raw_path.name, "sha256": digest(raw_path)}
+                result["raw_files"] = raw_files
                 path = directory / "trace_result.json"
                 dump(path, result)
                 receipt["trace_result"] = {"path": path.name, "sha256": digest(path)}
@@ -7579,15 +7593,15 @@ class Controller:
                         or not isinstance(value.get("counts"), dict)):
                     raise SafetyError("kernel log response is not a document")
                 text = value["text"]
-                (directory / ("host-%d.txt" % (index + 1))).write_text(text)
-                return {"host": index + 1, "collected": value.get("source") is not None,
+                (directory / ("host-%d.txt" % (index + 2))).write_text(text)
+                return {"host": index + 2, "collected": value.get("source") is not None,
                         "source": value.get("source"), "bytes": len(text.encode()),
                         "truncated": value.get("truncated") is True,
                         "counts": {name: int(value["counts"].get(name, 0))
                                    for name in kernel_logs.PATTERNS},
                         "errors": value.get("errors", [])}
             except BaseException as exc:
-                return {"host": index + 1, "collected": False,
+                return {"host": index + 2, "collected": False,
                         "error": type(exc).__name__ + ": " + str(exc)[:300]}
 
         with ThreadPoolExecutor(max_workers=6) as pool:
@@ -8073,7 +8087,8 @@ class Controller:
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
                         self.admit_case_summary(job, receipt)
-                        if case_failed or receipt.get("status") != "completed":
+                        if (platform_module(self.config)
+                                and (case_failed or receipt.get("status") != "completed")):
                             try:
                                 self.collect_kernel_logs("case-failure", case=job["case_id"])
                             except BaseException:
@@ -8126,10 +8141,13 @@ class Controller:
                     error = (error + "; " if error else "") + "perf tracer exit unconfirmed"
             # Every host is deleted by the launcher after this method returns,
             # so its current-boot kernel evidence is captured before teardown.
-            try:
-                self.collect_kernel_logs("final")
-            except BaseException as exc:
-                self.kernel_log_error = type(exc).__name__ + ": " + str(exc)[:300]
+            # Only the GCP controller issues guest requests; other platforms
+            # and the offline tests do not have this action.
+            if platform_module(self.config):
+                try:
+                    self.collect_kernel_logs("final")
+                except BaseException as exc:
+                    self.kernel_log_error = type(exc).__name__ + ": " + str(exc)[:300]
             for cleanup in (self.stop_tide, self.stop_backend):
                 try:
                     cleanup()

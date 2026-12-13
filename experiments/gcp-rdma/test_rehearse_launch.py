@@ -1636,6 +1636,9 @@ class SignalRehearsalTests(unittest.TestCase):
                         self.assertEqual(result['kernel_counts']['bad_page'], 1)
                         run = Path(result['work'])
                         self.assertTrue((run / 'out/kernel-logs/launcher-summary.json').is_file())
+                        for index in range(1, 7):
+                            self.assertTrue(
+                                (run / 'out/kernel-logs' / ('launcher-host-%d.json' % index)).is_file())
 
     def test_sigterm_takes_the_same_path(self):
         import rehearse_signals
@@ -1645,4 +1648,17 @@ class SignalRehearsalTests(unittest.TestCase):
             self.assertEqual(result['problems'], [])
             self.assertEqual(result['exit_code'], 143)
             self.assertTrue(result['cleanup_verified'])
+            self.assertIs(result['resources']['lease'], False)
+
+    def test_inherited_sigint_ignore_still_cleans_up(self):
+        import rehearse_signals
+        with tempfile.TemporaryDirectory() as tmp:
+            result = rehearse_signals.run_phase('during-case', signal.SIGINT,
+                                                work=Path(tmp), timeout=120,
+                                                ignore_sigint=True)
+            self.assertTrue(result['ignored_sigint'])
+            self.assertEqual(result['problems'], [])
+            self.assertEqual(result['exit_code'], 130)
+            self.assertTrue(result['cleanup_verified'])
+            self.assertEqual(result['resources']['instances'], [])
             self.assertIs(result['resources']['lease'], False)

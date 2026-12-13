@@ -359,13 +359,16 @@ def _wait_marker(work, phase, deadline, process):
     return False
 
 
-def run_phase(phase, source=signal.SIGINT, *, work=None, timeout=120):
+def run_phase(phase, source=signal.SIGINT, *, work=None, timeout=120, ignore_sigint=False):
     work = Path(work or tempfile.mkdtemp(prefix='rehearse-signals-'))
     run = work / ('run-%s-%d' % (phase, int(source)))
     run.mkdir(parents=True)
     command = [sys.executable, str(Path(__file__).resolve()), '--child',
                '--phase', phase, '--work', str(run)]
-    process = subprocess.Popen(command, cwd=str(SRC))
+    kwargs = {}
+    if ignore_sigint:
+        kwargs["preexec_fn"] = lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)
+    process = subprocess.Popen(command, cwd=str(SRC), **kwargs)
     try:
         if not _wait_marker(run, phase, time.monotonic() + timeout, process):
             raise RuntimeError('phase marker missing: ' + phase)
@@ -399,7 +402,8 @@ def run_phase(phase, source=signal.SIGINT, *, work=None, timeout=120):
                 problems.append('missing launcher kernel log %d' % index)
         if not (run / 'out/kernel-logs/launcher-summary.json').is_file():
             problems.append('missing launcher kernel summary')
-    result = {'phase': phase, 'signal': int(source), 'exit_code': code,
+    result = {'phase': phase, 'signal': int(source), 'ignored_sigint': ignore_sigint,
+              'exit_code': code,
               'cleanup_verified': state.get('cleanup_verified'),
               'cleanup_errors': state.get('cleanup_errors'),
               'resources': resources, 'kernel_counts': kernel.get('counts'),
@@ -414,6 +418,9 @@ def main(argv=None):
     parser.add_argument('--phase', choices=PHASES, default=None)
     parser.add_argument('--signal', choices=('SIGINT', 'SIGTERM'), default='SIGINT')
     parser.add_argument('--child', action='store_true')
+    parser.add_argument('--ignore-sigint', action='store_true',
+                        help='start the child with SIGINT ignored, as an asynchronous '
+                             'shell start does')
     args = parser.parse_args(argv)
     if args.child:
         if args.phase is None:
@@ -421,8 +428,13 @@ def main(argv=None):
         return child(args)
     phases = [args.phase] if args.phase else list(PHASES)
     work = args.work or Path(tempfile.mkdtemp(prefix='rehearse-signals-'))
-    results = [run_phase(phase, getattr(signal, args.signal), work=work) for phase in phases]
+    results = [run_phase(phase, getattr(signal, args.signal), work=work,
+                         ignore_sigint=args.ignore_sigint) for phase in phases]
     if not args.phase and args.signal == 'SIGINT':
+        # The original incident started under an asynchronous shell, where
+        # SIGINT is inherited as SIG_IGN.
+        results.append(run_phase('during-case', signal.SIGINT, work=work,
+                                 ignore_sigint=True))
         # One extra SIGTERM point proves both signals share the same path.
         results.append(run_phase('before-fleet', signal.SIGTERM, work=work))
     print(json.dumps(results, indent=2, sort_keys=True))
