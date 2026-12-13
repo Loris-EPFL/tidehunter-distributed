@@ -470,6 +470,76 @@ impl Drop for ColdWaiterGuard<'_> {
     }
 }
 
+/// Parks `sequence` on its first unresolved predecessor and returns `true`;
+/// `false` means every predecessor already resolved.
+///
+/// The claim cannot precede this gate. `Durable -> Inserting` means "this
+/// publisher owns the generation's progress", and the tracker's cursor skips
+/// `Inserting` until `Published`; a generation that claimed and then waited for
+/// a predecessor would park a slot the prefix can no longer cross. The gate
+/// must also take lower-numbered slot guards and release them before the claim
+/// takes this generation's guard, which is what keeps slot guards ascending.
+/// The gate runs before the claim. Every re-check under the predecessor's guard
+/// must use the generation-aware [`Sequencer::resolved`], not
+/// [`Sequencer::resolution`]: a slot whose generation was recycled returns
+/// `None` from `resolution` even though the sequence itself resolved before the
+/// recycle. The fast check above the guard already uses `resolved`, so the two
+/// must agree; a generation-blind re-check would park this dependent on the new
+/// generation that now owns the recycled slot, record an edge no predecessor
+/// resolution consumes, and push the dependent on an unrelated generation.
+///
+/// A pop publishes nothing when the durable generation is still parked on
+/// another predecessor: an earlier same-key predecessor has just resolved, the
+/// generation is pushed again, and the gate parks it on the next unresolved
+/// one. A batch carries at most `max_operations` members, so one generation can
+/// be popped once per member before it publishes. The publication count itself
+/// stays bounded by the admitted window; this bound covers the edges those
+/// publications walk.
+fn publication_pop_bound(core: &WriteCore) -> usize {
+    let members = usize::try_from(core.config.storage.batch_limits.max_operations)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    core.sequencer.capacity().saturating_mul(members)
+}
+
+fn park_on_predecessor(
+    counters: Option<&LiveNvmeCounters>,
+    core: &WriteCore,
+    sequence: u64,
+) -> Result<bool, LocalDbError> {
+    let predecessors: SmallVec<[u64; 8]> = core
+        .sequencer
+        .slot(sequence)
+        .data
+        .lock()
+        .predecessors
+        .iter()
+        .copied()
+        .collect();
+    for predecessor in predecessors {
+        loop {
+            if core.sequencer.resolved(predecessor) {
+                break;
+            }
+            let mut pred_data = core.sequencer.slot(predecessor).data.lock();
+            // Generation aware: a recycled slot proves the sequence resolved
+            // even though `resolution` cannot name a state for it.
+            if core.sequencer.resolved(predecessor) {
+                drop(pred_data);
+                continue;
+            }
+            pred_data.dependents.push(sequence);
+            // Mailbox depth evidence (design §5.10): the per-slot dependent
+            // list this registration grew. Gauge peak.
+            if let Some(counters) = counters {
+                counters.record_dependent_mailbox(pred_data.dependents.len() as u64);
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl PublisherShared {
     pub(in crate::distributed::remote_db) fn queue_depth(&self) -> usize {
         self.queue_depth.load(Ordering::Relaxed)
@@ -971,7 +1041,7 @@ impl PublisherHandle {
         work: &mut SmallVec<[u64; 16]>,
         charges: &mut [(usize, usize)],
         at_barrier: bool,
-    ) -> Result<(), LocalDbError> {
+    ) -> Result<bool, LocalDbError> {
         // (1) `DropCells` barrier, read as `publish_pass` reads it: a
         // sequence above a fresh range is deferred to the tracker, which
         // releases it when the prefix crosses the range and re-runs the
@@ -983,20 +1053,20 @@ impl PublisherHandle {
         if let Some(range) = self.shared.range.sequence() {
             if sequence > range {
                 match self.shared.range.defer(sequence) {
-                    Deferred::Accepted => return Ok(()),
+                    Deferred::Accepted => return Ok(false),
                     Deferred::NoBarrier => {}
                     Deferred::Overflow => return Err(overflow_error()),
                 }
             } else if sequence == range && !at_barrier {
                 self.wake();
-                return Ok(());
+                return Ok(false);
             }
         }
         // (2) Dependency gate: same-key order. A sequence publishes only after
         // every predecessor resolves; otherwise it registers on the first
         // unresolved predecessor and stops.
         if self.gate_dependencies(core, sequence)? {
-            return Ok(());
+            return Ok(false);
         }
         let slot = core.sequencer.slot(sequence);
         let mut data = slot.data.lock();
@@ -1012,7 +1082,7 @@ impl PublisherHandle {
             if let Some(counters) = &self.shared.counters {
                 counters.record_claim_contention();
             }
-            return Ok(());
+            return Ok(false);
         }
         let durable = data
             .receipt
@@ -1175,7 +1245,7 @@ impl PublisherHandle {
         core.write_timeline
             .batch_event(version, WriteTimelineStage::CallerReplyQueued, None, None);
         work.extend(dependents);
-        Ok(())
+        Ok(true)
     }
 
     /// The dependency gate: `true` when `sequence` registered itself as a
@@ -1187,39 +1257,7 @@ impl PublisherHandle {
     /// stack so the gate takes predecessor guards without nesting them inside
     /// this sequence's own slot guard.
     fn gate_dependencies(&self, core: &WriteCore, sequence: u64) -> Result<bool, LocalDbError> {
-        let predecessors: SmallVec<[u64; 8]> = core
-            .sequencer
-            .slot(sequence)
-            .data
-            .lock()
-            .predecessors
-            .iter()
-            .copied()
-            .collect();
-        for predecessor in predecessors {
-            loop {
-                if core.sequencer.resolved(predecessor) {
-                    break;
-                }
-                let mut pred_data = core.sequencer.slot(predecessor).data.lock();
-                let resolved_now = matches!(
-                    core.sequencer.resolution(predecessor),
-                    Some(Resolution::Published) | Some(Resolution::Aborted)
-                );
-                if resolved_now {
-                    drop(pred_data);
-                    continue;
-                }
-                pred_data.dependents.push(sequence);
-                // Mailbox depth evidence (design §5.10): the per-slot
-                // dependent list this registration grew. Gauge peak.
-                if let Some(counters) = &self.shared.counters {
-                    counters.record_dependent_mailbox(pred_data.dependents.len() as u64);
-                }
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        park_on_predecessor(self.shared.counters.as_deref(), core, sequence)
     }
 
     /// Drains the dependent worklist, bounded by the sequencer capacity: each
@@ -1235,16 +1273,40 @@ impl PublisherHandle {
         work: &mut SmallVec<[u64; 16]>,
         charges: &mut [(usize, usize)],
     ) -> Result<(), LocalDbError> {
-        let mut processed = 0usize;
+        let bound = publication_pop_bound(core);
+        let mut pops = 0usize;
+        let mut published = 0usize;
+        let mut since_publish = 0usize;
+        let mut stalled_high = 0usize;
         while let Some(sequence) = work.pop() {
-            if processed >= core.sequencer.capacity() {
-                return Err(LocalDbError::new(
-                    "publication dependency work exceeded the admitted window",
-                ));
+            // A pop publishes nothing when the durable generation is still
+            // parked on another predecessor: each time an earlier same-key
+            // predecessor resolves, the generation is pushed again and the gate
+            // parks it on the next unresolved one. One generation can be popped
+            // at most once per member key before it publishes, so a stall that
+            // never publishes is bounded by the dependency edges in the window.
+            // A pass over a stream of admitted generations may publish without
+            // limit, which is why the guard counts pops since the last
+            // publication, not pops in total.
+            if since_publish >= bound {
+                return Err(LocalDbError::new(format!(
+                    "publication dependency work exceeded the admitted window: \
+                     pops={pops} published={published} since_publish={since_publish} \
+                     bound={bound} capacity={}",
+                    core.sequencer.capacity()
+                )));
             }
-            processed += 1;
-            self.publish_sequence(core, sequence, work, charges, false)?;
+            pops += 1;
+            if self.publish_sequence(core, sequence, work, charges, false)? {
+                published += 1;
+                since_publish = 0;
+            } else {
+                since_publish += 1;
+                stalled_high = stalled_high.max(since_publish);
+            }
         }
+        #[cfg(test)]
+        core.note_publication_pops(pops, published, stalled_high);
         Ok(())
     }
     /// Moves the recovered state into a dedicated thread. Runs once, before
@@ -2664,10 +2726,24 @@ fn publish_pass(
     // [reuse_next, next), whose length is at most the ring capacity. The bound
     // therefore covers all work; leftover work or a non-increasing pop is an
     // invariant violation and fail-stops.
+    let pop_bound = publication_pop_bound(core);
     for _pass in 0..3 {
         let mut previous = None;
-        for _ in 0..core.sequencer.capacity() {
+        let mut pops = 0usize;
+        let mut published_count = 0usize;
+        let mut since_publish = 0usize;
+        let mut stalled_high = 0usize;
+        loop {
             let Some(sequence) = work.pop() else { break };
+            if since_publish >= pop_bound {
+                return Err(LocalDbError::new(format!(
+                    "publication dependency work exceeded the admitted window: \
+                     pops={pops} published={published_count} since_publish={since_publish} \
+                     bound={pop_bound} capacity={}",
+                    core.sequencer.capacity()
+                )));
+            }
+            pops += 1;
             if previous.is_some_and(|previous| sequence <= previous) {
                 return Err(LocalDbError::new(
                     "publication work did not increase in sequence order",
@@ -2675,6 +2751,8 @@ fn publish_pass(
             }
             previous = Some(sequence);
             if core.sequencer.resolved(sequence) {
+                since_publish += 1;
+                stalled_high = stalled_high.max(since_publish);
                 continue;
             }
             if core.sequencer.resolution(sequence) != Some(Resolution::Durable) {
@@ -2685,12 +2763,18 @@ fn publish_pass(
             match shared.range.sequence() {
                 // Durable, unpublished: requeued when the range resolves.
                 Some(range) if sequence > range => match shared.range.defer(sequence) {
-                    Deferred::Accepted => continue,
+                    Deferred::Accepted => {
+                        since_publish += 1;
+                        stalled_high = stalled_high.max(since_publish);
+                        continue;
+                    }
                     Deferred::NoBarrier => {}
                     Deferred::Overflow => return Err(overflow_error()),
                 },
                 // Rearmed below once the lower prefix is contiguous.
                 Some(range) if sequence == range && state.published_next != sequence => {
+                    since_publish += 1;
+                    stalled_high = stalled_high.max(since_publish);
                     continue;
                 }
                 _ => {}
@@ -2708,6 +2792,8 @@ fn publish_pass(
                     .entry(predecessor)
                     .or_default()
                     .push(sequence);
+                since_publish += 1;
+                stalled_high = stalled_high.max(since_publish);
                 continue;
             }
             let durable = data
@@ -2780,6 +2866,8 @@ fn publish_pass(
                     encoded_len: batch.encoded().len(),
                 },
             );
+            published_count += 1;
+            since_publish = 0;
             published.push(Published {
                 sequence,
                 batch,
@@ -2799,10 +2887,15 @@ fn publish_pass(
                 }
             }
         }
+        #[cfg(test)]
+        core.note_publication_pops(pops, published_count, stalled_high);
         if !work.is_empty() {
-            return Err(LocalDbError::new(
-                "publication dependency work exceeded the admitted window",
-            ));
+            return Err(LocalDbError::new(format!(
+                "publication dependency work exceeded the admitted window: \
+                 pass work left={} pops={pops} bound={pop_bound} capacity={}",
+                work.0.len(),
+                core.sequencer.capacity()
+            )));
         }
         advance_prefix(core, state)?;
         match shared.range.sequence() {

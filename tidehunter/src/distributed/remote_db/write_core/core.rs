@@ -300,6 +300,10 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// the cold-consumer wakes still fire — this proves slot reuse never
     /// deadlocks on a sleeping tracker.
     pub suppress_backlog_wakes: bool,
+    /// Highest `(pops, published, stalled pops)` one publication pass reached. The work bound
+    /// is expressed in dependency edges, so a test asserts pops stay inside it.
+    #[cfg(test)]
+    pub publication_pops: (usize, usize, usize),
     /// One-shot: the next caller's resolution deadline is already expired, so a
     /// held resolution times that caller out on an observed event instead of
     /// after a real delay.
@@ -1111,6 +1115,28 @@ impl WriteCore {
     /// publication parks dependents on their predecessor's slot, so the
     /// parked check reads those lists instead (each predecessor guard is a
     /// leaf lock, taken one at a time).
+    /// Highest pop and publication counts one publication pass reached, so a
+    /// test can check the dependency-edge bound instead of inferring it.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn note_publication_pops(
+        &self,
+        pops: usize,
+        published: usize,
+        stalled: usize,
+    ) {
+        let mut hooks = self.test_hooks.lock();
+        hooks.publication_pops.0 = hooks.publication_pops.0.max(pops);
+        hooks.publication_pops.1 = hooks.publication_pops.1.max(published);
+        hooks.publication_pops.2 = hooks.publication_pops.2.max(stalled);
+    }
+
+    /// Recorded pop and publication high-water marks (see
+    /// [`Self::note_publication_pops`]).
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn publication_pops(&self) -> (usize, usize) {
+        self.test_hooks.lock().publication_pops
+    }
+
     pub(in crate::distributed::remote_db) fn publication_settled(&self, sequence: u64) -> bool {
         if self.sequencer.resolved(sequence) {
             return true;

@@ -44,11 +44,14 @@ pub(super) struct SlotData {
     pub(super) id: BatchId,
     pub(super) digest: Option<PayloadDigest>,
     pub(super) predecessors: Vec<u64>,
-    /// Parallel publication only: sequences that registered themselves as
-    /// dependents of this generation (same-key order). This generation's
-    /// publisher takes the list under this slot's guard when it resolves, so
-    /// each dependent is woken exactly once. Empty in default mode, which
-    /// tracks dependents in the publication state under the publication lock.
+    /// Parallel publication only: sequences that parked on this generation
+    /// (same-key order). One edge per dependent, even though both the owner
+    /// thread and the tracker may reach the gate for it before the claim
+    /// arbitrates: the gate checks membership under this slot's guard. This
+    /// generation's publisher takes the list under the same guard when it
+    /// resolves, so each dependent is woken exactly once. Empty in default
+    /// mode, which tracks dependents in the publication state under the
+    /// publication lock.
     pub(super) dependents: Vec<u64>,
     /// Parallel publication only: the extent this generation recorded at its
     /// insert, written by the harvester under the slot guard before its
