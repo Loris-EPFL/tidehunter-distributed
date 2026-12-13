@@ -6,8 +6,8 @@ repetition per cell, the same host type, acknowledgement contract and
 per-cgroup memory cap on both arms. It covers the method and the option-D cut,
 campaign B as the unrestricted case, the fair results for Q1, Q2, Q5, Q6,
 packing, owner scaling and memory, the measured gap decomposition, what frame
-packing changes, the engine and harness defects fixed, and the ranked closable
-items.
+packing changes, the engine and harness defects fixed, the ranked closable items, and
+the open defects with the planned next window.
 
 The brief supersedes the 10 November 2026 brief for the distributed-against-native
 decision. That directory now carries `SUPERSEDED.md`; its run-7, run-8, run-9 and

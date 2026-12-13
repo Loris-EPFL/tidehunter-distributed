@@ -28,27 +28,34 @@ by `cq_samples`. `API mean` is `api_time_sum_ns / success_calls`. `wall` is
 ## 0. Conclusions
 
 1. Reads. At c1 the distributed read is 31.4 us (5 owners) against a 1.7 us
-   native memcpy: 18x in service and 3.6x in rate. The measured NVMe-oF completion
-   is 26.6 us, which is 85% of the call and 3.6x the 7.3 us verbs RDMA RTT. The
-   engine adds only 4.8 us. So the read gap is mostly the kernel NVMe-oF target path,
-   and it is closable to about 4.3x (the irreducible one-RTT floor), not to parity.
+   native memcpy: 18x in service and 3.3-5.9x in rate. The measured NVMe-oF
+   completion is 26.6 us (85% of the call). Of that, 7.3 us is the measured RDMA read
+   RTT (class (a) floor) and about 19 us is in the kernel target or initiator path
+   [INFERENCE: no counter separates the two]. The engine adds 4.8 us (class (b)). So
+   the read gap is mostly a path cost between the verbs RTT and the completion; the
+   userspace-RDMA experiment tests how much of the 19 us is removable; run8 already
+   measured an older userspace owner RPC at 37.5 us (1 KiB, c1, memory) against 42.1 us
+   for the kernel buffered path, so the removable part is smaller than 19 us. Initiator
+   polling (`poll_queues` above 0) is the cheaper test: 5.2-5.8 us on a 4 KiB verbs read
+   and 11.0 us on a send round trip (run8).
 2. Puts. At c1 the distributed put is 44-48 us against 3.9-5.0 us: 11x in service
-   and 3.3-4.4x in rate. The write completion is 25.1-28.1 us (57%) and the
-   coordinator plus owner CPU is 35.1 plus 14.6 us/op. So 57% is the fabric floor
-   and 43% is engine. It is closable to about 3x (one send-ack round trip), not to
-   parity.
+   and 3.3-4.4x in rate. The write completion is 25.1-28.1 us (57% of the call):
+   submit-to-CQE of a 4 KiB write plus the page-cache ack, not a pure network RTT. Of
+   that, about 5.5-11 us is the measured send RTT (class (a)) and the rest is in the
+   target and initiator path [INFERENCE]. The coordinator plus owner CPU is 35.1 plus
+   14.6 us/op (class (b)). So the put gap is about half path, about half engine.
 3. Concurrency is the difference between this campaign and campaign B. Campaign D ran
    Q1 at one caller and 4 GiB in memory; campaign B ran 8-36 callers and 150 GB, and
    measured the cells where distributed was equal or better: 64 KiB puts (2x), theta 2
    reads (0.94x, coordinator cache), the reverse iterator (1.8x), 1 to 5 owners at
-   c16 (2.2x reads, 1.8x puts) and 4 NVMe-oF queues for get_many (1.9x). None of
-   those regimes is in option D.
+   c16 (2.2x reads, 1.8x puts, a closed loop with 8 or more client shards) and 4
+   NVMe-oF queues for get_many (1.9x). None of those regimes is in option D.
 4. Owner scaling helps only a call with internal parallelism. Scalar reads and puts and
    Q2 and Q6 are flat from 1 to 5 owners. `get_many` gains 2.13x.
 5. Harness artifacts are large: the Q1 c1 1-owner read point is a 16 GiB cgroup cap
-   hit (1.6x at that point, not an engine result), the Q2 100k rung is
-   generator-bound on both sides, and Q6 runs one operation in flight so its 5x gap is
-   mostly the serial get stream, not the engine.
+   hit (1.6x at that point, not an engine result), the Q2 100k rung rejects on both
+   sides with one client shard (class (c)+(b), undetermined), and Q6 runs one operation
+   in flight so its 5x gap is mostly the serial get stream, not the engine.
 6. Not measured: Q1 c8, Q3, Q4, Q5 at 2 and 5 owners, the Q2 put ladder at 2 and 5
    owners, and cold-cache distributed reads. So the option D evidence does not establish
    the distributed capacity.
@@ -72,9 +79,46 @@ by `cq_samples`. `API mean` is `api_time_sum_ns / success_calls`. `wall` is
 | Native put service, 64 B-1 KiB c1 | 3.87-4.95 us mean, 3.4-4.0 us p50 | same |
 
 Reading: the current distributed data path costs 3.4 to 3.8 times the verbs RDMA read
-RTT per 4 KiB block. The gap is in the kernel NVMe-oF target path, not in the raw
-fabric. The raw fabric floor for one remote read is 7.3 us, and for one remote
-write-and-ack about 5.5 to 11 us.
+RTT per 4 KiB block. The extra time is in the kernel target or initiator path
+[INFERENCE: no counter separates them]. The raw fabric floor for one remote read is
+7.3 us, and for one remote write-and-ack about 5.5 to 11 us.
+
+### 1.1 Prior evidence: polled verbs and a userspace owner RPC
+
+Source: `scratch/W4/e2a-measurement/docs/research/supervisor-brief-2026-11-10/`
+(`run8-net_floor.csv`, `run8-ops_summary.csv`, `rwc10/data/ab_warm.csv`). Different
+engine and a different placement, so these are not option D rows.
+
+| Item | Measured | Note |
+|---|---|---|
+| ib_read_lat 4 KiB, polled | p50 8.12 / 8.12 / 8.29 us | 3 repetitions |
+| ib_read_lat 4 KiB, event-driven | p50 13.47 / 13.93 / 14.06 us | polled saves 5.2-5.8 us |
+| ib_send_lat 4 KiB, polled | round trip 12.62 / 12.66 / 12.68 us | 3 repetitions |
+| ib_send_lat 4 KiB, event-driven | round trip 23.66 / 23.72 / 24.16 us | polled saves 11.0 us |
+| ib_write_lat 4 KiB, polled | round trip 11.08 / 11.12 us | 2 repetitions |
+| 1 KiB c1 memory read, owner verbs RPC | p50 37.53 us, mean 38.14 | run8, older engine |
+| 1 KiB c1 memory read, hybrid kernel buffered NVMe-oF | p50 42.09 us, mean 42.61 | same run |
+| 1 KiB c1 memory read, owner TCP | p50 46.47 us, mean 46.75 | same run |
+| 1 KiB c1 cold (SSD) read, all paths | p50 108.89-122.55 us | verbs, kernel DIRECT, TCP, SPDK |
+| 1 KiB c1 memory read, verbs adaptive | p50 27.56 us | run10, 1 reader, 1 lane |
+| 1 KiB c1 memory read, verbs busy-poll | p50 21.96 us (1.11 client + 3.0 owner cores) | run10 |
+| 1 KiB c1 memory read, TCP trusted adaptive / busy | p50 33.16 / 33.58 us | run10 |
+
+Reading:
+1. Polled completions save 5.2-5.8 us on a 4 KiB verbs read and 11.0 us on a
+   send round trip. The campaign ran `poll_queues=0`, so its 25-28 us completion does
+   not include initiator polling [fact: `queue_geometry.poll_queues` is unset, and
+   `live_connect.rs:120-121` adds `nr_poll_queues` only when it is above 0].
+2. A two-sided userspace owner RPC (run8, 1 KiB, c1, memory) measured 37.5 us, only
+   12% below the kernel buffered NVMe-oF 42.1 us and 20% below TCP 46.5 us. It did not
+   reach the 7.3-8.1 us verbs floor. With busy-poll (run10) the same shape reached
+   21.9 us against 33.2-33.6 us TCP. So the userspace RPC gain is about 1.1-1.5x, not
+   2.4x.
+3. The cold SSD read is 109-123 us on every path, so the fabric choice does not matter
+   when the owner SSD is the limit.
+4. A kernel TCP round trip on the same fabric measured 19.0 us busy-poll and 25.5-27.2 us
+   spin (run8 `tcp_rtt`). The kernel NVMe-oF completion (25-28 us) is at that level, so
+   the cost is the kernel-mediated path, not NVMe-oF specifically [INFERENCE].
 
 ## 2. Q1 service cost at c1
 
@@ -103,7 +147,10 @@ Notes:
 2. The engine residual is small: 4.0-4.8 us, about 15% of the call. The coordinator
    CPU (14.6-14.8 us/op, of which the caller thread is about 12 us) overlaps the cq
    wait because the completion is polled [INFERENCE: the same thread polls; the thread
-   CPU is 23% of one core at c1].
+   CPU is 23% of one core at c1]. The cq is not a pure network RTT: it is the
+   submit-to-completion of one 4 KiB read through the kernel target. The measured RDMA
+   read RTT is 7.3 us, so about 19 us of the cq is target or initiator path
+   [INFERENCE: no counter separates them].
 3. The native call is 7.4 us of client cost around a 1.7 us memcpy. So the c1 *rate*
    ratio (3.3-5.9x) is much smaller than the *service* ratio (18.1x at 5 owners,
    29.4x at 1 owner). The service ratio is the engine fact.
@@ -140,7 +187,7 @@ writer and the page cache [INFERENCE]. Service ratio 11.6-14.5x.
 
 ### 2.4 get_many-32
 
-| Cell | API mean per call | p50 | owner reads per call | owner requests per call | cq per read | inflight calls | coordinator CPU per call |
+| Cell | API mean per call | p50 | owner reads per call | owner requests per call | cq per read | reads in flight (calls, native) | coordinator CPU per call |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | dist 64 B, 1 owner | 344.0 | 348.4 | 32.0 | 1.0 | 114.18 | 19.05 | 212.4 |
 | dist 64 B, 2 owners | 202.1 | 202.1 | 16.0 | 2.0 | 58.28 | 10.12 | 233.0 |
@@ -152,7 +199,11 @@ Mechanism: each call issues one read request per owner. Each request carries
 only block ranges that touch (`live_io.rs:972-1006`), and the harness draws uniform
 and zipf99 keys, so the 32 positions do not touch and give 32 separate reads at 1
 owner. The owner records 999,985 reads for 1,000,000 keys at 1 owner, so the per-key
-read count is 1.0 and the per-key traffic is 4 KiB against 64 B of value.
+read count is 1.0 and the per-key traffic is 4 KiB against 64 B of value. The
+request count is the lane RPC count: `read_rpc_count` 31,250 at 1 owner and 156,133
+at 5 owners, so one RPC per owner per call. In the *scalar* read cells the same
+counter is the fallback-grant path only (6,080 of 1,000,000 reads; `live_inline` is
+993,920), so do not use it as a per-read RTT histogram there.
 
 The call cost is the maximum over the owner requests plus decode. At 1 owner it is
 one request of 32 reads; at 5 owners it is five requests of 6.4 reads. That is why
@@ -178,18 +229,21 @@ Facts:
    16 cores) and the cq wait is 27.7-28.1 us, unchanged from c1. So the ladder's top
    rung does not establish an engine ceiling; it establishes that the engine carried
    96k/s.
-3. The 3.4-3.9% rejects on the distributed side and 0% on native come from the
-   generator, not from the engine: the same 8 callers and the same offered rate give
-   0 rejects on native with 0.27 in flight. The distributed generator's dispatch gap
-   (1.35 ms) is above native's (1.21 ms) because the service time is longer. So the
-   rejections are a harness artifact of the closed-loop-ish generator at a 37.9 us
-   service time [INFERENCE: the generator bound flag, the dispatch gap and the 0.27
-   in-flight native row].
-4. Distributed read capacity above 50k is not measured. Campaign B measured 311,502
-   reads/s at c16 with 5 owners and p50 47 us. So the option D ladder stopped below
+3. The 3.4-3.9% rejects on the distributed side and 0% on native are not a pure
+   generator artifact. The same generator (one client shard, 8 callers,
+   `generator_bound=true`, dispatch gap 1.21-1.37 ms) gives 0 rejects on native at
+   0.27 in flight and 3.4-3.9% rejects on distributed at 3.6 in flight. The distributed
+   realized rate is 96.0-96.6k/s at 1 and 5 owners, so the limit is the single client
+   shard at a 37.9 us service time, not the owner count. The native put ladder also
+   rejects 316,238 of 6,000,000 at 100k with a 4 us service time. So the top rung is a
+   combination of one client shard and a slow per-call service time: class (c)+(b),
+   undetermined. It does not establish the engine capacity.
+4. Distributed read capacity above the generator limit is not measured. Campaign B
+   measured 311,502 reads/s at c16 with 5 owners and p50 47 us (uncapped run, the
+   coordinator read cache on, a different regime). So the option D ladder stopped below
    the engine capacity.
 
-### 3.1 Put ladder and the 8-caller ceiling
+### 3.1 Put ladder and the client shard
 
 | Offered/s | Native ok/s | Native rejects | Native API p99 | W1 ok/s | W1 rejects | W1 API p99 | native/W1 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -198,19 +252,16 @@ Facts:
 | 100,000 | 94,715.0 | 316,238 | 11.1 | 84,346.2 | 939,056 | 172.3 | 1.12x |
 
 Facts:
-1. At 100k offered the distributed put realizes 84,346/s (89% of native 94,715/s),
-   but the two sides are not equally loaded. The distributed put costs 44 us, so 8
-   callers cap it at 8 / 44 us = 182k/s and it runs at 3.7 in flight (46% of its
-   ceiling). The native put costs 4 us and runs at 0.4 in flight, so its 8-caller
-   ceiling is about 2M/s and the 100k rung does not approach it.
-2. So the 1.12x at the top rung is the ladder's offered-rate cap, not parity. The
-   service ratio is 11x (44 against 4 us), and the ceiling ratio at 8 callers is about
-   11x. Campaign B measured native 443,333 puts/s at c8 for 64 B (W4-K), which is the
-   native ceiling order.
-3. Q2's read cells show the same shape: distributed 96,053-97,089/s at 3.6 in flight
-   of an 8-caller ceiling of 211k/s; native 99,997/s at 0.27 in flight of about
-   2M/s, and campaign B measured 610,134 reads/s at c8. So the ladder's 1.04x is a
-   generator cap, not an engine result.
+1. At 100k offered the distributed put realizes 84,346/s (89% of native 94,715/s)
+   with 3.7 calls in flight and 939,056 rejects (15.6%). Native realizes 94,715/s with
+   0.4 in flight and 316,238 rejects (5.3%). Both sides reject at 100k, so the rung does
+   not separate the engines; the single client shard and the dispatch gap limit both.
+2. The engine ceiling is not measured on either side. Campaign B measured native
+   443,333 puts/s and 610,134 reads/s at c8 with 8 or more client shards in a closed
+   loop (W4-K, uncapped). That is a different regime and not an option D row.
+3. The confirming experiment is a 1-owner, 60 s cell at 100k offered with
+   `client_shards` 4-8. It shows whether more client shards raise the realized rate on
+   either side.
 
 ## 4. Q5 put_batch shape
 
@@ -235,23 +286,33 @@ Facts:
    1,431 us, so 16 / 1,431 us = 11.2k batches/s. The 1,431 us contains a 555 us
    frame write, a 139 us queue wait, a 44.5 us submit, and the wait for 5.2 batches
    to fill a frame.
-2. The frame write is 694 us for 173 KiB (250 MB/s). The frame holds 166 keys, so 43
-   blocks of 4 KiB. The batch-256 c16 frame is 710 us for 1.23 MB, so the frame write
-   cost is about 0.6-0.7 ms per frame, nearly independent of the frame size
-   [INFERENCE: 173 KiB at 694 us and 1.23 MB at 710 us]. The batch-32 c1 frame is
-   36.9 KB for 52 us. So the fixed part of the frame write is the target round trip,
-   not the payload.
+2. The frame write cost is not one fixed round trip. Batch 32 c1 writes a 36.9 KB
+   frame in 52 us (9 blocks of 4 KiB, 5.8 us per block). Batch 32 c16 writes a
+   173 KiB frame in 555 us of completion plus 139 us of queue (43 blocks, 12.9 us per
+   block). Batch 256 c16 writes a 1.23 MB frame in 687 us of completion (300 blocks,
+   2.3 us per block). So the per-block cost is 5.8, 12.9 and 2.3 us: the c16 batch-32
+   frame is the worst case and the b256 frame is the best. The jump is not the
+   `leased_flush_min_frame_bytes` threshold: that threshold only sets
+   `LiveWriteSync::Data` at the synchronous tier (`tcp/live_client.rs:3030-3055`), the
+   campaign tier is native, so `sync` is `None` and `leased_flush_ns` is never recorded
+   (0 in every cell). The cause of the 52 to 555 us jump is open [INFERENCE: the owner
+   target's block write path, not separated by any counter].
 3. The batch path is already packed: the c16 frame is 1.027x the payload (leased bytes
    1.0846 GB for 1.056 GB of payload), and c1 is 1.09x. The 4 KiB block per value
    applies only to the single-value frame of Q1 (4,096 B per 64 B-1 KiB value) and to
    the preload layout. `frame_packing=pack` therefore cannot cut the batch-32 or
    batch-256 frame write [fact: `PACK.md` section 3.2, no pack read cell; the seven
-   pack cells are puts at c1].
+   pack cells are puts at c1]. The pack switch may still change the *preload* layout;
+   no cell shows that.
+   Coverage: `thread-cpu.json` for this cell holds 6 one-second samples (5.06 s), against
+   a 2.867 s measurement. The counters use two units: 6,266 frame writes and 31,250
+   batches (5.2 batches per frame), both over the measurement.
 4. The frame pipeline is not the bound: `leased_write_window` is `None`, so the bound
    is `max_inflight_requests` 32, and the measured occupancy is 1.5. The callers are
    blocked on their ACKs, so they cannot produce the next frame while a frame is in
    flight.
-5. The campaign ran `parallel_publication=false` in every cell (the D arm). Campaign B
+5. The campaign ran `parallel_publication=false` and `publication_defer_finalize=false`
+   in every cell, with `leased_seal_mode=work_conserving`. Campaign B
    measured P against D at c36: 202,708 puts/s against 97,932 (2.07x). At c16 the
    publisher thread is not saturated, so the D arm costs little at c16 [INFERENCE:
    `pending-promoti` is 4-10% of one core at c1/c16].
@@ -325,7 +386,7 @@ Regime table:
 | Dataset | 8 GiB to 150 GB per size | 4 GiB payload (16 GiB 4 KiB-padded lease) |
 | Data against one host RAM | 150 GB against 117 GiB (paper replica); 8 GiB in W4-K | 4 GiB against 119 GiB: all in page cache |
 | Callers | 8, 12, 16, 36 | 1 (Q1), 8 (Q2), 1-16 (Q5) |
-| Publication arm | P (parallel publication) | D (serial publication, `parallel_publication=false`) |
+| Publication arm | P (parallel publication, defer finalize) | serial publication (`parallel_publication=false`, `publication_defer_finalize=false`), work-conserving seal |
 | Read source | owner SSD plus page cache | owner page cache only at 2-5 owners (device reads 0.000) |
 | Coordinator read cache | 1 GiB | 0 B |
 | Clients | closed loop | closed loop for Q1/Q5, open loop for Q2 |
@@ -349,13 +410,13 @@ Reading:
 
 | # | Gap | Class | Measured basis |
 |---|---|---|---|
-| R1 | Scalar read 30-31 us against native 1.7-2.2 us (18x service, 3.3-5.9x rate at c1) | (a) 85% fabric/target floor; (b) 15% engine | cq 25.3-26.6 us; engine 4.8 us; verbs RTT 7.3 us |
+| R1 | Scalar read 30-31 us against native 1.7-2.2 us (18x service, 3.3-5.9x rate at c1) | (a) 7.3 us verbs RTT; about 19 us unattributed path [INFERENCE]; (b) 4.8 us engine | cq 25.3-26.6 us; engine 4.8 us; verbs RTT 7.3 us |
 | R2 | 4 KiB block per value (4 KiB for 64 B-1 KiB, 12 KiB for 8 KiB) | (b) layout | `completed_read_bytes/ops`; `LIVE_BLOCK_SIZE=4096` |
-| P1 | Scalar put 44-48 us against native 3.9-5.0 us (11x service, 3.3-4.4x rate) | (a) 57% fabric/target floor; (b) 43% coordinator and owner CPU | cq 25.1-28.1 us; coordinator 35.1-36.5; owner 14.6 (1 owner) or 3.5 each (5 owners) |
-| P2 | Write frame 694 us for 173 KiB at c16, 710 us for 1.23 MB at batch 256 | (b) target round trip per frame; not padding | `leased_write_ns`; `frames`; 1.027x payload at c16 |
+| P1 | Scalar put 44-48 us against native 3.9-5.0 us (11x service, 3.3-4.4x rate) | (a) 5.5-11 us send RTT; rest of the 25 us completion unattributed [INFERENCE]; (b) 35.1-36.5 us coordinator plus 14.6 or 3.5 us owner CPU | cq 25.1-28.1 us (submit-to-CQE plus page-cache ack); coordinator 35.1-36.5; owner 14.6 (1 owner) or 3.5 each (5 owners) |
+| P2 | Frame write 52 us at 36.9 KB c1, 694 us at 173 KiB c16, 687 us at 1.23 MB c16 | (b)-candidate; per-block cost 5.8, 12.9, 2.3 us; not the flush threshold | `leased_write_ns`; `cq_ns`; `leased_flush_ns=0` |
 | P3 | Write rate saturates at 10.9k batches/s at c16 | (b) latency-bound at 16 callers; (b) D arm | 1,431 us per batch; 1.5 frames in flight of 32 |
 | G1 | get_many 344 us at 1 owner against native 54.6 us | (b) 32 owner reads per call, one 4 KiB block each | 32.0 reads/call; 114.18 us per read; `plan_reads` merges only touching ranges (`live_io.rs:972-1006`) |
-| Q2a | 100k rung rejects 3.4-3.9% on distributed, 0% native | (c) generator artifact | `generator_bound=true`; 1.22-1.37 ms dispatch gap; 0.27 native in flight |
+| Q2a | 100k rung rejects 3.4-3.9% on distributed and 5.3% on native | (c)+(b), undetermined: one client shard at a 37.9 us (distributed) or 4 us (native) service time | `generator_bound=true`; 1.22-1.37 ms dispatch gap; 3.6 and 0.4 in flight |
 | Q6a | Q6 4.0-5.1x, get 34.8 against 2.0 us | (b) serial get price; (c) harness serial dispatch | 0.985 in flight; 2,076,672 gets |
 | O1 | 1-owner read p99 113.7 us and rate 18.5k/s | (c) 16 GiB cgroup cap with 4 KiB padding | lease exactly 16.00 GiB; 0.024-0.292 device reads |
 | N1 | Native 8 KiB put peak 15.26 GiB of a 16 GiB cap | (c) memory budget | native peak 15.25-15.26 GiB |
@@ -363,17 +424,23 @@ Reading:
 
 ## 9. Ranked closable items
 
-Ranked by expected gain against confirmation cost. "Desktop" means no GCP spend.
+Ordered by confirmation cost first (desktop before GCP), with expected gain as the
+tiebreak. "Desktop" means no GCP spend. The old get_many `read_lanes` 8 idea is
+closed: campaign B measured 7,651 calls/s with `read_lanes` 8 against 7,928 base and
+p50 1,026 against 980 us, so it gives no gain (`scratch/CampaignB/w4-k-cells.md`).
+`io_queues` 4 gave 1.9x there, and the campaign already runs `io_queues` 4.
 
-| Rank | Item | Class | Expected gain | Evidence | Confirmation |
+| Order | Item | Class | Expected gain | Evidence | Confirmation |
 |---|---|---|---|---|---|
-| 1 | Userspace RDMA data path in place of the kernel NVMe-oF target | (a) floor | read 18.1x to 4.3x; put 11.3x to about 3x; Q6 get 2.2x; Q5 c16 frame write about 1.5-2x | cq 25.3-28.1 us per 4 KiB read against the 7.3 us verbs RTT; write cq 25.1-28.1 us; Q6 get cq 25.91 us | one GCP host pair, 4 KiB userspace RDMA read of a remote page against the target path, about USD 1 |
-| 2 | Concurrent get dispatch in the Q6 harness | (c) harness | 2.8x on Q6 | 0.985 operations in flight at every depth; 77.2 s of 73.8 s is the serial get stream | desktop replay with 8 client shards, then one GCP Q6 cell (about USD 3) |
-| 3 | Parallel publication (P arm) and more callers for writes | (b) engine config | 2.07x at c36 (campaign B); small at c16 | `parallel_publication=false` in every cell; campaign B P 202,708 against D 97,932 puts/s at c36 | desktop profile-put c36 with P and D; campaign B already measured P |
-| 4 | Pack the single-value frame and the preload layout | (b) layout, (c) cap | 1-owner read point 18.5k to about 30k/s and p99 113.7 to about 38 us (1.6x at that point); no read gain; no batch-write gain | lease 17.0 GiB to 1.0 GiB at 64 B; SSD writes 65.46x to 3.89x; c1 API p99 +4.6 to +14.6 us (`PACK.md`) | desktop profile-put c1 with pack on (free); one GCP 1-owner read cell with pack (2 hosts) |
-| 5 | Split the get_many wave over the owner's idle lanes | (b) engine | unknown at 5 owners; a gain at 1-2 owners | 5 owner requests per call at 5 owners, each 6.4 reads; 152.6 us call, 39.3 us per read | desktop get_many-32 cell at 1 owner with `read_lanes` 8 (free) |
-| 6 | Measure read capacity at c16 and c36 instead of the ladder | (c) harness | none; it measures the existing 311k/s at c16 | Q2 ladder `generator_bound=true`; campaign B 311,502 reads/s at c16 | desktop read cell at c32 or c36 with 5 owners (free) |
-| 7 | Native 8 KiB put memory budget | (c) harness | removes a cap-induced tail at the tightest native cell | native peak 15.25-15.26 GiB of a 16 GiB cap | desktop native 8 KiB put with a 24 GiB cap (free) |
+| 1 | Concurrent get dispatch in the Q6 harness | (c) harness | 2.8x on Q6 | 0.985 operations in flight at every depth; the serial get stream is 72.3 s of 73.8 s | desktop replay with 8 client shards, then one GCP Q6 cell (about USD 3) |
+| 2 | Parallel publication (P arm) and more callers for writes | (b) engine config | 2.07x at c36 (campaign B); small at c16 | `parallel_publication=false` in every cell; campaign B P 202,708 against D 97,932 puts/s at c36 | desktop profile-put c36 with P and D; campaign B already measured P |
+| 3 | Measure read and put capacity at c16/c36 with more client shards | (c) harness | none; it measures the engine ceiling, which is unmeasured today | Q2 ladder rejects on both sides with one client shard; campaign B 311,502 reads/s and 443,333 puts/s at c8 in a closed loop | desktop c16/c36 cell with 4-8 client shards; one GCP 100k rung cell with `client_shards` 4-8 (about USD 3) |
+| 4 | Pack the single-value frame and the preload layout | (b) layout, (c) cap | 1-owner read point 18.5k to about 30k/s and p99 113.7 to about 38 us (1.6x at that point) [INFERENCE]; no read gain for random keys; no batch-write gain | lease 17.0 GiB to 1.0 GiB at 64 B; SSD writes 65.46x to 3.89x; c1 API p99 +4.6 to +14.6 us (`PACK.md`) | desktop Q1 put and read at 1 owner with pack; check that pack changes the preload layout |
+| 5 | Frame-write size sweep at c16 | (b)-candidate | explains 52 to 694 us; up to 1.5-2x if the c16 frame path is the cause | 5.8, 12.9 and 2.3 us per 4 KiB block at 36.9 KB, 173 KiB and 1.23 MB; `leased_flush_ns=0` and `sync=None` at the native tier | desktop profile-put with 37 KB, 173 KiB and 1.23 MB frames at c16 (free) |
+| 6 | Native 8 KiB put memory budget | (c) harness | removes a cap-induced tail at the tightest native cell | native peak 15.25-15.26 GiB of a 16 GiB cap | desktop native 8 KiB put with a 24 GiB cap (free) |
+| 7 | Initiator polled completions (`poll_queues` above 0) | (b) engine config | about 5 us off the read cq and 5-11 us off the write cq, 1.1-1.3x [INFERENCE: the campaign cq includes the target, so only the initiator half moves] | campaign ran `poll_queues=0`; `live_connect.rs:120-121` adds `nr_poll_queues`, and `live_io.rs:147,151` records `IORING_SETUP_IOPOLL`. Run8 4 KiB polled 8.12-8.29 against 13.47-14.06 event; send round trip 12.6 against 23.7; run10 1 KiB c1 busy-poll 21.96 against 27.56 adaptive | one GCP Q1 read and put cell with `poll_queues` 4 and the IOPOLL ring (about USD 2) |
+| 8 | Target completion context and workqueue hops | (b) engine or kernel | unknown until `KERNEL-PATH.md` lands | the target writes into the page cache with `buffered_io=1` (`live_target.rs:863`) and one completion context per queue | `scratch/W4/fair-cloud/KERNEL-PATH.md` pending; then one GCP cell with the target change (about USD 3) |
+| 9 | Two-sided userspace owner RPC that reads the owner page cache | (b) engine, design | about 1.1-1.5x at 1 KiB in memory, not 2.4x; cold SSD gains nothing | run8 1 KiB c1 memory: owner verbs RPC 37.53 us against kernel buffered 42.09 and TCP 46.47; run10 busy-poll 21.96 against TCP 33.16-33.58; cold 108.89-122.55 us on every path | one GCP host pair, a two-sided RPC read of the owner page cache at 1 KiB and 4 KiB (about USD 1) |
 
 The read block size is not closable: the namespace block is 4 KiB
 (`LIVE_BLOCK_SIZE=4096`, `tidehunter/src/distributed/group.rs:33`), `plan_reads`
@@ -382,57 +449,82 @@ and a scalar read is one block under either layout (`PACK.md` section 3.2). A 51
 namespace export would lower the read unit (`local://ParLeased.md` section 14.1); it is
 untested.
 
-Rank 1 (detail). A userspace RDMA data path in place of the kernel NVMe-oF target.
-- Evidence: cq 25.3-28.1 us per 4 KiB read against the 7.3 us verbs RTT; the write cq
-  is 25.1-28.1 us; Q6 get cq 25.91 us.
-- Expected: read API 31.4 to about 13 us (2.4x), write API 44 to about 26 us (1.7x),
-  Q6 get 34.8 to about 16 us (2.2x) [INFERENCE: one RDMA read RTT plus the engine's
-  4-6 us; no target copy].
-- Confirmation: one GCP host pair with a 4 KiB userspace RDMA read of a remote page,
-  compared with the same read through the target (about USD 1). The verbs floor is
-  already measured (perftest receipts).
-
-Rank 2 (detail). Concurrent get dispatch in the Q6 harness.
+Order 1 (detail). Concurrent get dispatch in the Q6 harness.
 - Evidence: 0.985 operations in flight at every depth; the get price is 34.8 us against
-  the native 2.0; the total is 77.2 s of 73.8 s measured. With 8 concurrent gets the
-  engine's measured 8-caller read rate (96k/s at 28 us) gives 2.08M / 96k = 21.7 s
-  plus 4.95 s commits = 26.6 s, against 73.8 s.
+  the native 2.0 us p50; the total is 77.2 s of 73.8 s measured. With 8 concurrent
+  gets the engine's measured 8-caller read rate (96k/s at 28 us) gives
+  2.08M / 96k = 21.7 s plus 4.95 s of commits = 26.6 s, against 73.8 s.
 - Expected: 2.8x on Q6 [INFERENCE: the engine serves 8 concurrent gets at its c1
   price; the cq is unchanged].
-- Confirmation: one Q6 replay cell with 8 concurrent gets and depth 1 (1 host pair plus
-  owners; the same cell shape, about USD 3). Cheapest: a desktop replay with 8 client
-  shards (no GCP).
+- Confirmation: a desktop replay with 8 client shards, then one GCP Q6 cell.
 
-Rank 3 (detail). Parallel publication (P arm) and caller scaling.
-- Evidence: `parallel_publication=false` in every campaign cell; campaign B P against D
-  at c36 gave 202,708 against 97,932 puts/s (2.07x), p99 470 against 1,236 us.
+Order 2 (detail). Parallel publication and caller scaling.
+- Evidence: `parallel_publication=false` and `publication_defer_finalize=false` in
+  every cell; campaign B P against D at c36 gave 202,708 against 97,932 puts/s (2.07x),
+  p99 470 against 1,236 us.
 - Expected: no gain at c1 (publication is 0.4 us of 42.6); a gain at c36 where the
   publication interval is 31.4 us of 155.8. At c16 the publisher thread is 4-10% of one
   core, so the expected gain is small [INFERENCE].
-- Confirmation: a desktop profile-put c36 cell with P and with D on the same binary
-  (no GCP). The campaign already ran D on GCP; the desktop ran P.
+- Confirmation: a desktop profile-put c36 cell with P and with D on the same binary.
 
-Rank 6. Raise the caller count instead of the ladder (harness measurement).
-- Evidence: the Q1 c1 rate is client-bound (native client 7.4 us per call; distributed
-  2.9 us); the Q2 ladder is generator-bound at 100k; campaign B at c16 gave 311k
-  reads/s. So the read capacity is not measured by option D.
-- Expected: no engine change; it measures the existing capacity (311k reads/s at c16,
-  5 owners).
-- Confirmation: one kv-research read cell at c16 and one at c36 with 5 owners
-  (campaign B shape), about USD 3 per arm.
+Order 3 (detail). Capacity at c16/c36.
+- Evidence: the Q2 ladders reject on both sides with one client shard; campaign B
+  measured 311,502 reads/s and 443,333 puts/s at c8 with 8 or more client shards in a
+  closed loop. The option D engine ceiling is unmeasured.
+- Expected: no engine change. The gain is a measured ceiling, not a faster engine.
+- Confirmation: a desktop c16/c36 cell with 4-8 client shards; one GCP 100k rung cell
+  with `client_shards` 4-8.
 
-Rank 5 (detail). Split the get_many wave over the owner's idle lanes.
-- Evidence: 5 owner requests per call at 5 owners, each 6.4 reads; the call is 152.6 us
-  and the per-read cq 39.3 us.
-- Expected: small at 5 owners [INFERENCE: the call already fans out over 5 owners]; a
-  gain at 1-2 owners where one request carries 32 or 16 reads.
-- Confirmation: a get_many-32 cell at 1 owner with `read_lanes` 8 (2 hosts).
+Order 4 (detail). Pack the single-value frame and the preload layout.
+- Evidence: at c1 pack cuts the lease 64.00x to 3.75x payload at 64 B and 4.00x to
+  1.172x at 1 KiB; SSD writes 65.46x to 3.89x and 4.09x to 1.21x; the 1-owner
+  dataset falls from 17.0 GiB to 1.0 GiB (`PACK.md`, `pack/pack-pairs.csv`). No pack
+  read cell exists.
+- Expected: the 1-owner read point returns to the 2-5 owner value (rate 18.5k to about
+  30k, p99 113.7 to about 38 us) [INFERENCE: the cap hit is the cause and pack removes
+  it]. Scalar reads gain nothing for random keys; batch frames are already 1.027x payload,
+  so pack cannot cut the batch write.
+- Confirmation: a desktop Q1 put and read at 1 owner with pack, and a check that pack
+  changes the preload layout.
 
-Rank 7 (detail). Native 8 KiB put memory budget.
-- Evidence: native peak 15.25-15.26 GiB of a 16 GiB cap, 0.74 GiB headroom.
-- Expected: a larger native cgroup or a smaller 8 KiB cell prevents a cap-induced
-  slowdown at the tightest native cell [INFERENCE: 0.74 GiB headroom].
-- Confirmation: one native 8 KiB put cell with a 24 GiB cap.
+Order 5 (detail). Frame-write size sweep at c16.
+- Evidence: 36.9 KB at c1 takes 52 us (5.8 us per 4 KiB block); 173 KiB at c16 takes
+  555 us of completion plus 139 us of queue (12.9 us per block); 1.23 MB at c16 takes
+  687 us (2.3 us per block). The `leased_flush_min_frame_bytes` threshold is not the
+  cause: at the native tier `sync` is `None`, so no flush is submitted and
+  `leased_flush_ns` is 0.
+- Expected: unknown; the per-block cost is not monotonic, so the c16 173 KiB point is
+  the worst and may be a queue or target effect [INFERENCE].
+- Confirmation: a desktop profile-put with 37 KB, 173 KiB and 1.23 MB frames at c16.
+
+Order 7 (detail). Initiator polled completions.
+- Evidence: the config has no `poll_queues` (0), so the kernel connects with
+  `nr_poll_queues=0` (`live_connect.rs:120-121`); the queue ring can use
+  `IORING_SETUP_IOPOLL` (`live_io.rs:147,151`). Run8 measured a 4 KiB verbs read at
+  8.12-8.29 us polled against 13.47-14.06 event-driven, a send round trip at 12.6
+  against 23.7, and run10 a 1 KiB c1 memory read at 21.96 busy-poll against 27.56
+  adaptive and 33.16-33.58 TCP.
+- Expected: about 5 us off the campaign read cq (31.4 to about 26) and 5-11 us off the
+  put cq (44 to 34-39), 1.1-1.3x [INFERENCE: only the initiator half of the 25 us
+  cq moves].
+- Confirmation: one GCP Q1 read and put cell with `poll_queues` 4 and the IOPOLL ring.
+
+Order 8 (detail). Target completion context and workqueue hops.
+- Evidence: the target writes and reads the owner page cache with `buffered_io=1`
+  (`live_target.rs:863`); the campaign cq is 25-28 us against the 7.3 us verbs RTT, and
+  no counter splits the target from the initiator. `KERNEL-PATH.md` is not present yet.
+- Expected: unknown until that report lands.
+- Confirmation: the report, then one GCP cell with the target change.
+
+Order 9 (detail). Two-sided userspace owner RPC.
+- Evidence: run8 1 KiB c1 memory reads: owner verbs RPC 37.53 us, hybrid kernel
+  buffered NVMe-oF 42.09 us, owner TCP 46.47 us; run10 busy-poll 21.96 us against
+  TCP 33.16-33.58; cold (SSD) 108.89-122.55 us on every path. The older userspace
+  RPC did not reach the 7.3-8.1 us verbs floor.
+- Expected: about 1.1-1.5x at 1 KiB in memory, not 2.4x; no gain when the owner SSD
+  is the limit.
+- Confirmation: one GCP host pair, a two-sided RPC read of the owner page cache at
+  1 KiB and 4 KiB.
 
 ## 10. Not measured in option D
 
@@ -458,9 +550,10 @@ Rank 7 (detail). Native 8 KiB put memory budget.
    namespace bytes; at 64 B c1 it is 67.5x payload against a 3.89x SSD delta. The
    report's device bytes are the block-device delta and are correct; the counter name
    is not (PackAnalyst).
-3. The Q2 ladder's top rung is generator-bound on both sides. The distributed 3.4-3.9%
-   rejects and the reported "[50k, 100k)" capacity are generator artifacts, not engine
-   capacity.
+3. The Q2 ladder's top rung rejects on both sides (distributed 3.4-3.9%, native
+   5.3% on the put ladder). The reported "[50k, 100k)" distributed capacity and
+   "[10k, 50k)" at 5 owners are one client shard artifacts, not engine capacity.
+   The engine ceiling is unmeasured.
 4. The Q1 c1 1-owner read point is a 16 GiB cgroup cap artifact. It must not be
    compared with the 2 and 5 owner points or with native.
 5. The Q6 native and distributed rows are `exploratory` on both sides; the native gate
@@ -471,13 +564,37 @@ Rank 7 (detail). Native 8 KiB put memory budget.
 
 | Step | Where | Cost | Confirms |
 |---|---|---|---|
-| Desktop replay with 8 client shards | desktop | 0 | Rank 2 Q6 gain |
-| Desktop profile-put c16 and c36 with P and D | desktop | 0 | Rank 3 write gain |
-| Desktop profile-put c1 with pack on and off | desktop | 0 | Rank 4 pack effect and cost |
-| Desktop get_many-32 at 1 owner with `read_lanes` 8 | desktop | 0 | Rank 5 wave split |
-| Desktop read cell at c32 or c36 with 5 owners | desktop | 0 | Rank 6 capacity |
-| Desktop native 8 KiB put with a 24 GiB cap | desktop | 0 | Rank 7 native tail |
-| GCP one 4 KiB userspace RDMA read against the target | 2 hosts | about USD 1 | Rank 1 read floor |
-| GCP one Q6 replay with 8 concurrent gets | 6 hosts | about USD 3 | Rank 2 Q6 gain |
-| GCP one 1-owner read cell with pack | 2 hosts | about USD 2 | Rank 4 cap artifact |
-| GCP one Q5 batch 32 c16 cell with P | 6 hosts | about USD 3 | Rank 3 c16 write gain |
+| Desktop replay with 8 client shards | desktop | 0 | Order 1 Q6 gain |
+| Desktop profile-put c36 with P and D | desktop | 0 | Order 2 write gain |
+| Desktop c16/c36 cell with 4-8 client shards | desktop | 0 | Order 3 capacity |
+| Desktop Q1 put and read at 1 owner with pack | desktop | 0 | Order 4 cap artifact |
+| Desktop profile-put with 37 KB, 173 KiB and 1.23 MB frames at c16 | desktop | 0 | Order 5 frame-write cost |
+| Desktop native 8 KiB put with a 24 GiB cap | desktop | 0 | Order 6 native tail |
+| GCP one Q1 read and put cell with `poll_queues` 4 and the IOPOLL ring | 2 hosts | about USD 2 | Order 7 polling gain |
+| KERNEL-PATH.md, then one GCP cell with the target change | desktop plus 6 hosts | 0 plus about USD 3 | Order 8 target path |
+| GCP one 100k rung cell with `client_shards` 4-8 | 1 host plus owners | about USD 3 | Order 3 capacity |
+| GCP one Q6 cell with 8 concurrent gets | 6 hosts | about USD 3 | Order 1 Q6 gain |
+| GCP one two-sided userspace owner RPC at 1 KiB and 4 KiB | 2 hosts | about USD 1 | Order 9 userspace RPC |
+
+## 13. Not done, with reasons
+
+| Item | Reason |
+|---|---|
+| No GCP cell, desktop cell or benchmark was run | the assignment is analysis; GCP creation is forbidden, and desktop benchmarks need the parent's approval |
+| Q1 c8, Q3, Q4 | dropped by the option D budget decision; the c8 service point and the scale-out and equal-resource questions have no row |
+| Q5 at 2 and 5 owners, Q2 put ladder at 2 and 5 owners | not in the option D matrix; W1 only |
+| Distributed cache-off rows, native pack arm | not in the option D matrix |
+| Q6 with concurrent gets | every Q6 cell runs one operation in flight |
+| Cold-cache distributed reads | every read cell is page-cache hot at 2-5 owners (device reads 0.000) |
+| `read_lanes` A/B | answered by campaign B: 8 lanes gave 7,651 against 7,928 calls/s and p50 1,026 against 980 us, so no gain; `io_queues` was already 4 in this campaign |
+| c16 thread-CPU sample count | 6 one-second samples (5.06 s) against a 2.867 s measurement; the c1 read cell has 56-57 samples and the Q2 100k cell 67-68 |
+| Per-thread percentages | each value is the sum over the same-named threads, averaged over the samples; it is not a single thread |
+| Q5 counter denominators | 6,266 frame writes and 31,250 batches (5.2 batches per frame), each divided by its own sample count |
+| NVMe-oF floor | no fio NVMe-oF floor was run (E2a not in option D); the perftest receipts are 1024 B, depth 1, 1 QP, not a 4 KiB or multi-QP floor |
+| Owner-request histogram | it is the fallback-grant path only (6,080 of 1,000,000 reads at 1 owner), not a per-read RTT distribution |
+| Q6 classification | every Q6 row is `exploratory`; there is no reviewed replay peak |
+| The 19 us path share | no counter separates the kernel target from the initiator; the split is [INFERENCE] |
+| The 52 to 694 us frame-write jump | the flush threshold was checked and is not the cause; the cause is open |
+| A two-sided userspace owner RPC | measured in run8 on an older engine (37.5 us at 1 KiB c1 memory against 42.1 kernel buffered); it did not reach the 7.3-8.1 us verbs floor, so the option D userspace-RDMA item is untested on this engine |
+| Target completion context and workqueue hops | `KERNEL-PATH.md` is not present yet; its conclusions are not in this report |
+| `poll_queues` above 0 | not measured in option D; the campaign ran `poll_queues=0` |

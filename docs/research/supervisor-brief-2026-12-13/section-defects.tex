@@ -1,0 +1,40 @@
+\section{Open defects and the next window}\label{sec:defects}
+The fair campaign answered its questions, but six defects or limitations remain.
+None invalidates a reported row; each limits what the next window can claim.
+
+\begin{enumerate}[itemsep=2pt]
+\item \textbf{Counters.} The exporter divides \texttt{leased\_seal\_members} by
+\texttt{leased\_seal\_samples}, and the pack cells record the sample count twice
+per frame. That corrupts \texttt{frame\_members\_mean} and the ``values per
+frame'' column for every pack cell (\path{evidence/PACK.md} \S3.1, \S5). This
+brief does not use that column. The fix is one sample per frame, plus the
+per-owner-request completion histogram that the campaign still lacks.
+\item \textbf{Launcher SIGINT.} In window 3 the launcher died at 15:37 UTC; the
+guest controller ran cells 27--28 and exported at 15:53 UTC, and the recovery
+unit collected the terminal export. No cell was lost, but the launcher has no
+graceful SIGINT path that hands the window to the guest controller
+(\path{evidence/CAMPAIGN-LOG.md}, window-3 section).
+\item \textbf{GCP kernel-log collection.} The per-cell
+\texttt{dmesg\_error\_lines} counter stayed at 1 from host-0 start to end and did
+not grow, but the campaign did not collect full kernel logs per host. A device
+or nvmet fault that does not change that counter would be invisible.
+\item \textbf{Q2 client shards.} Every open-loop cell runs one client shard
+(\texttt{client\_shards=1}). At 100{,}000 offered/s both arms reject, so the
+ladder measures a client limit, not an engine ceiling. The engine ceiling is
+unmeasured; Section~\ref{sec:next} item 3 is the confirming experiment.
+\item \textbf{Equal caps.} Per cgroup the 16~GiB cap is equal, but native has one
+cgroup and distributed has a coordinator plus one cgroup per owner. The next
+window should use one 24~GiB total value-cache budget per arm: 24~GiB for native,
+and 24~GiB split across the coordinator and owners.
+\item \textbf{Repetitions.} The campaign has one repetition per distributed cell
+and three native repetitions for Q1 and the 10~k Q2 point. No run-to-run
+interval exists for distributed. The next window should run three repetitions
+per cell.
+\end{enumerate}
+
+\textbf{Next window.} It is planned and awaits approval. Its scope is the six
+items above plus the two cheap engine measurements: the Q6 replay with a
+concurrent get dispatcher and the P arm against D at 36 callers. No fleet is
+launched and no cell is booked. Until that approval, the 19-page PDF is the
+final deliverable and every number in it remains a one-repetition, one-shard,
+16~GiB-per-cgroup measurement.
