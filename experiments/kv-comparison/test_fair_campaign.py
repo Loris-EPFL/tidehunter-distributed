@@ -925,43 +925,135 @@ class FairMatrix(unittest.TestCase):
                          fair_campaign.cloud_spec(
                              "fair_diag1_mem_1")["matrix_sha256"])
 
-    def test_the_concurrent_get_replay_declares_the_fifteen_second_gate(self):
+    def test_the_concurrent_get_replay_declares_its_measured_gate(self):
         for profile in ("diag1", "next"):
+            document = fair_campaign.PROFILES[profile]
+            native_gate = document.get("replay_native_seconds",
+                                       fair_campaign.NATIVE_REPLAY_MINIMUM_SECONDS)
+            distributed_gate = document.get(
+                "replay_distributed_seconds",
+                fair_campaign.DISTRIBUTED_REPLAY_MINIMUM_SECONDS)
             jobs = fair_campaign.matrix(profile)
             replay = [job for job in jobs
                       if job.get("case_kind") == "mainnet_replay"]
             self.assertTrue(replay)
             sources = {job["case_id"]: job for job in replay}
             for job in replay:
-                self.assertEqual(job["repetitions"], 4096)
+                self.assertEqual(job["repetitions"],
+                                 document["replay_repetitions"])
                 if job["backend"] == "native":
-                    self.assertEqual(job["minimum_measurement_seconds"], 5)
+                    self.assertEqual(job["minimum_measurement_seconds"],
+                                     native_gate)
                     source = sources[job["fair_twin_source"]]
-                    self.assertEqual(source["minimum_measurement_seconds"], 15)
+                    self.assertEqual(source["minimum_measurement_seconds"],
+                                     distributed_gate)
                     row = cloud_campaign.replay_gate_columns(job)
-                    self.assertIn("native=5", row["replay_gate_deviation"])
-                    self.assertIn("distributed=15", row["replay_gate_deviation"])
+                    self.assertIn(f"native={native_gate}",
+                                  row["replay_gate_deviation"])
+                    self.assertIn(f"distributed={distributed_gate}",
+                                  row["replay_gate_deviation"])
                 else:
-                    self.assertEqual(job["minimum_measurement_seconds"], 15)
-                    self.assertIn("repetitions=4096",
-                                  job["replay_gate_deviation"])
+                    self.assertEqual(job["minimum_measurement_seconds"],
+                                     distributed_gate)
+                    self.assertIn(
+                        f"repetitions={document['replay_repetitions']}",
+                        job["replay_gate_deviation"])
                     row = cloud_campaign.replay_gate_columns(job)
-                    self.assertEqual(row["replay_minimum_seconds"], 15)
-                    self.assertIn("15", row["replay_gate_deviation"])
+                    self.assertEqual(row["replay_minimum_seconds"],
+                                     distributed_gate)
+        # The raised count halves both gates against the measured duration of
+        # the eight-caller depth-4 shape: 14.531 s distributed at 4,096
+        # repetitions is 21.8 s at 6,144, and the native depth-1 case measured
+        # 11.259 s, so 2 s stays below half of the fastest observed shape.
+        self.assertEqual(fair_campaign.CONCURRENT_REPLAY_REPETITIONS,
+                         3 * fair_campaign.REPLAY_REPETITIONS // 2)
+        self.assertEqual(fair_campaign.CONCURRENT_REPLAY_DISTRIBUTED_SECONDS, 10)
+        self.assertEqual(fair_campaign.CONCURRENT_REPLAY_NATIVE_SECONDS, 2)
+        self.assertLessEqual(fair_campaign.CONCURRENT_REPLAY_DISTRIBUTED_SECONDS,
+                             21.8 / 2)
+        self.assertLessEqual(fair_campaign.CONCURRENT_REPLAY_NATIVE_SECONDS,
+                             (11.259 / 2) / 1.5)
+
+    def test_the_raised_replay_count_admits_against_both_builders(self):
+        """The planned count fits the engine limits the fleet actually ships."""
+        manifest = json.loads(fair_campaign.replay_fixture().read_text())
+        # The replay admits one key per preload row and batch member, and one
+        # operation per store read, batch member and preload row, per repetition.
+        keys = len(manifest["preload"]) + manifest["put_members"]
+        operations = manifest["store_reads"] + keys
+        case = Path("/tmp/replay-admission")
+        jobs = [job for job in fair_campaign.matrix("next-reduced")
+                if job.get("case_kind") == "mainnet_replay"]
+        self.assertTrue(jobs)
+        for job in jobs:
+            configs = [cloud_campaign.make_run_config(job, case, {}, "revision")]
+            if job["backend"] == "native":
+                configs.append(fair_campaign.replay_run_config(job, case))
+            for config in configs:
+                repetitions = config["workload"]["repetitions"]
+                limits = config["limits"]
+                self.assertLessEqual(keys * repetitions, limits["max_keys"],
+                                     job["case_id"])
+                self.assertLessEqual(operations * repetitions,
+                                     limits["max_operations"], job["case_id"])
 
     def test_the_reduced_next_window_prices_to_the_approved_set(self):
         document = fair_campaign.plan("next-reduced", spent_cents=16297)
         self.assertEqual(document["cells"], 108)
         self.assertEqual(len(document["windows"]), 4)
         self.assertTrue(document["budget"]["fits"])
-        self.assertEqual(round(document["estimated_usd"], 2), 117.61)
-        self.assertEqual(round(document["total_ceiling_usd"], 2), 145.03)
+        self.assertEqual(round(document["estimated_usd"], 2), 101.53)
+        self.assertEqual(round(document["total_ceiling_usd"], 2), 128.92)
         counts = [window["case_count"] for window in document["windows"]]
-        self.assertEqual(counts, [18, 36, 12, 42])
+        self.assertEqual(counts, [18, 6, 12, 42])
         kernel = document["windows"][2]
         self.assertEqual(kernel["fleet"], "fair_nextreduced_kernel")
         self.assertEqual(kernel["skip_case_ids"], [])
         self.assertEqual(kernel["spec"]["job_count"], 12)
+
+    def test_the_reduced_window_remainder_runs_the_stopped_tail(self):
+        """Both depth-4 arms repeat at the raised count; the other 30 cells skip."""
+        document = fair_campaign.plan("next-reduced", spent_cents=16297)
+        remainders = [window for window in document["windows"]
+                      if window.get("reviewed_remainder")]
+        self.assertEqual(len(remainders), 1)
+        window = remainders[0]
+        self.assertTrue(window["launchable"])
+        self.assertEqual(window["fleet"], "fair_nextreduced_mem_1")
+        self.assertEqual(window["hosts"], 2)
+        self.assertEqual(window["case_count"], 6)
+        self.assertEqual(len(window["skip_case_ids"]), 30)
+        self.assertFalse(set(window["cases"]) & set(window["skip_case_ids"]))
+        jobs = {job["case_id"]: job for job in
+                fair_campaign.matrix("next-reduced")}
+        # Depth 4 compares its serial arm with the eight-caller arm under
+        # identical conditions, so both arms carry the raised count and gate
+        # instead of pairing 4,096 repetitions against 6,144.
+        self.assertEqual({jobs[case_id]["fair_label"] for case_id in window["cases"]},
+                         {"replay-k4-c1-o1", "replay-k4-c8-o1"})
+        for case_id in window["cases"]:
+            job = jobs[case_id]
+            self.assertEqual(job["fair_role"], "source")
+            self.assertEqual(job["backend"], "tidehunter_nvme_rdma")
+            self.assertEqual(job["repetitions"],
+                             fair_campaign.CONCURRENT_REPLAY_REPETITIONS)
+            self.assertEqual(job["minimum_measurement_seconds"],
+                             fair_campaign.CONCURRENT_REPLAY_DISTRIBUTED_SECONDS)
+            self.assertLessEqual(fair_campaign.cell_seconds(job), 600)
+        for label in ("replay-k4-c1-o1", "replay-k4-c8-o1"):
+            self.assertEqual({jobs[case_id]["repeat"]
+                              for case_id in window["cases"]
+                              if jobs[case_id]["fair_label"] == label},
+                             {0, 1, 2}, label)
+        self.assertEqual(window["modeled_cells_seconds"],
+                         sum(fair_campaign.cell_slot_seconds(jobs[case_id])
+                             for case_id in window["cases"]))
+        # The window books the spend it starts from plus every window before it.
+        index = document["windows"].index(window)
+        floor = (round(document["budget"]["spent_before_usd"] * 100)
+                 + sum(row["budget"]["estimated_cents"]
+                       for row in document["windows"][:index]))
+        self.assertEqual(window["budget"]["spent_cents"], floor)
 
     def test_the_reduced_window_keeps_the_fix_groups(self):
         labels = {job.get("fair_label") for job in fair_campaign.matrix("next-reduced")}
