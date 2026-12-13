@@ -470,24 +470,9 @@ impl Drop for ColdWaiterGuard<'_> {
     }
 }
 
-/// Parks `sequence` on its first unresolved predecessor and returns `true`;
-/// `false` means every predecessor already resolved.
-///
-/// The claim cannot precede this gate. `Durable -> Inserting` means "this
-/// publisher owns the generation's progress", and the tracker's cursor skips
-/// `Inserting` until `Published`; a generation that claimed and then waited for
-/// a predecessor would park a slot the prefix can no longer cross. The gate
-/// must also take lower-numbered slot guards and release them before the claim
-/// takes this generation's guard, which is what keeps slot guards ascending.
-/// The gate runs before the claim. Every re-check under the predecessor's guard
-/// must use the generation-aware [`Sequencer::resolved`], not
-/// [`Sequencer::resolution`]: a slot whose generation was recycled returns
-/// `None` from `resolution` even though the sequence itself resolved before the
-/// recycle. The fast check above the guard already uses `resolved`, so the two
-/// must agree; a generation-blind re-check would park this dependent on the new
-/// generation that now owns the recycled slot, record an edge no predecessor
-/// resolution consumes, and push the dependent on an unrelated generation.
-///
+/// Most non-publishing pops allowed between two publications: a re-park walks
+/// one dependency edge, and every generation in the window is re-parked at most
+/// once before another generation publishes.
 fn publication_stall_bound(core: &WriteCore) -> usize {
     // One non-publishing pop walks one dependency edge of one generation. A
     // generation records at most one edge per predecessor representation
@@ -497,6 +482,28 @@ fn publication_stall_bound(core: &WriteCore) -> usize {
     core.sequencer.capacity().saturating_add(1)
 }
 
+/// Parks `sequence` on its first unresolved predecessor and returns `true`;
+/// `false` means every predecessor already resolved.
+///
+/// The claim cannot precede this gate. `Durable -> Inserting` means "this
+/// publisher owns the generation's progress", and the tracker's cursor skips
+/// `Inserting` until `Published`; a generation that claimed and then waited for
+/// a predecessor would park a slot the prefix can no longer cross. The gate
+/// must also take lower-numbered slot guards and release them before the claim
+/// takes this generation's guard, which is what keeps slot guards ascending.
+///
+/// Every re-check under the predecessor's guard must use the generation-aware
+/// [`Sequencer::resolved`], not [`Sequencer::resolution`]: a slot whose
+/// generation was recycled returns `None` from `resolution` even though the
+/// sequence itself resolved before the recycle. The fast check above the guard
+/// already uses `resolved`, so the two must agree; a generation-blind re-check
+/// would park this dependent on the new generation that now owns the recycled
+/// slot, record an edge no predecessor resolution consumes, and push the
+/// dependent on an unrelated generation.
+///
+/// One edge per predecessor per generation: the tracker and the owning worker
+/// both run this gate before the claim arbitrates, so the second attempt must
+/// not append a second edge.
 fn park_on_predecessor(
     counters: Option<&LiveNvmeCounters>,
     core: &WriteCore,
@@ -2838,6 +2845,10 @@ fn publish_pass(
             if core.test_hooks.lock().fail_publication == Some(sequence) {
                 return Err(LocalDbError::new("injected publication callback failure"));
             }
+            // The tracker pass publishes receipts the inline path did not
+            // take, so it samples the publish time of those frames too: the
+            // gauge must count every publication, not only harvester ones.
+            let _timer = PublishOneTimer::new(shared.counters.as_deref());
             routing
                 .publish(&batch, durable, &core.table)
                 .map_err(LocalDbError::component)?;
