@@ -2935,3 +2935,20 @@ fn bench_wait_spin_hit_rate() {
         );
     }
 }
+
+#[test]
+fn block_io_poll_capability_is_read_per_grant() {
+    let dir = tempdir::TempDir::new("block-io-poll").unwrap();
+    let ns = dir.path().join("nvme9n1");
+    std::fs::create_dir_all(ns.join("queue")).unwrap();
+    std::fs::write(ns.join("queue/io_poll"), "0\n").unwrap();
+    assert_eq!(
+        super::block_io_poll_at(dir.path(), &ns),
+        Some(false),
+        "a device with io_poll=0 must not get an IOPOLL ring"
+    );
+    std::fs::write(ns.join("queue/io_poll"), "1\n").unwrap();
+    assert_eq!(super::block_io_poll_at(dir.path(), &ns), Some(true));
+    std::fs::remove_file(ns.join("queue/io_poll")).unwrap();
+    assert_eq!(super::block_io_poll_at(dir.path(), &ns), None);
+}
