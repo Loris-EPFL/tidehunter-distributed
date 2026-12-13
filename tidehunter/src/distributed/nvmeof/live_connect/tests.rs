@@ -847,9 +847,10 @@ fn the_unlocked_probe_sees_a_disk_held_by_another_description() {
 /// Fake sysfs and /dev for controller `nvme9`: a plain disk `nvme9n1`, a
 /// subsystem head `nvme9n2` linking to it, a hidden path disk, a disk of
 /// `nvme8`, a native multipath head `nvme9n5` whose path is on `nvme9`, a
-/// multipath head `nvme9n6` whose path is on `nvme8`, a node `nvme9n3` now
-/// naming another device, and a visible disk `nvme9n4` whose device entry
-/// vanished. Returns `(block, dev, ctrl)`.
+/// multipath head `nvme9n6` whose path is on `nvme8`, a two-path head
+/// `nvme9n7`, a head `nvme9n8` whose multipath directory is still empty, a
+/// node `nvme9n3` now naming another device, and a visible disk `nvme9n4`
+/// whose device entry vanished. Returns `(block, dev, ctrl)`.
 fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let (block, dev) = (root.join("block"), root.join("dev"));
     for dir in [
@@ -859,6 +860,7 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         "subsys2",
         "subsys3",
         "subsys4",
+        "subsys5",
         "block",
         "dev",
     ] {
@@ -866,6 +868,13 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     }
     let ctrl = std::fs::canonicalize(root.join("ctrl/nvme9")).unwrap();
     std::os::unix::fs::symlink(&ctrl, root.join("subsys/nvme9")).unwrap();
+    // The kernel links every controller of a subsystem into the subsystem
+    // directory (core.c: sysfs_create_link(&subsys->dev.kobj, ...) for each
+    // registered controller), so the link proves membership of the head's
+    // subsystem, not a path of the head.
+    for subsystem in ["subsys2", "subsys4", "subsys5"] {
+        std::os::unix::fs::symlink(&ctrl, root.join(subsystem).join("nvme9")).unwrap();
+    }
     for (name, parent, hidden, number, node) in [
         ("nvme9n1", "ctrl/nvme9", "0", "0:0", true),
         ("nvme9n2", "subsys", "0", "0:0", true),
@@ -876,6 +885,7 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         ("nvme9n5", "subsys2", "0", "0:0", true),
         ("nvme9n6", "subsys3", "0", "0:0", true),
         ("nvme9n7", "subsys4", "0", "0:0", true),
+        ("nvme9n8", "subsys5", "0", "0:0", true),
     ] {
         let disk = block.join(name);
         std::fs::create_dir(&disk).unwrap();
@@ -884,6 +894,7 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         // Regular files stand in for nodes: their device number is 0:0.
         std::fs::write(disk.join("dev"), number).unwrap();
         std::fs::write(disk.join("inflight"), "       0        0\n").unwrap();
+        std::fs::write(disk.join("partscan"), "1\n").unwrap();
         if node {
             File::create(dev.join(name)).unwrap();
         }
@@ -894,6 +905,9 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         ("nvme9n5", &["nvme9c9n1"][..]),
         ("nvme9n6", &["nvme8n1"][..]),
         ("nvme9n7", &["nvme9c9n1", "nvme8n1"][..]),
+        // The kernel adds a head before it links its paths, so this head has
+        // a multipath directory that is still empty.
+        ("nvme9n8", &[] as &[&str]),
     ] {
         let paths = block.join(head).join("multipath");
         std::fs::create_dir(&paths).unwrap();
@@ -911,24 +925,34 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
 fn reconcile_teardown_locks_every_visible_disk_without_resolve_history() {
     let temp = tempdir::TempDir::new("teardown-disks").unwrap();
     let (block, dev, ctrl) = fake_controller_disks(temp.path());
-    let mut names: Vec<String> = owned_visible_disks(&block, &ctrl, "nvme9")
-        .unwrap()
-        .into_iter()
-        .map(|disk| disk.name)
-        .collect();
+    let disks = owned_visible_disks(&block, &ctrl, "nvme9").unwrap();
+    let mut names: Vec<String> = disks.iter().map(|disk| disk.name.clone()).collect();
     names.sort();
     assert_eq!(
         names,
         [
-            "nvme9n1", "nvme9n2", "nvme9n3", "nvme9n4", "nvme9n5", "nvme9n7"
+            "nvme9n1", "nvme9n2", "nvme9n3", "nvme9n4", "nvme9n5", "nvme9n7", "nvme9n8"
         ]
     );
+    // A head names the subsystem, and that subsystem links this controller.
+    // Only the head's multipath directory decides whether this controller
+    // holds its only path: nvme9n5 is pathless, nvme9n7 keeps nvme8's path.
+    // nvme9n2 has no multipath directory, so a pre-6.15 kernel exposes no
+    // path information and the drain stays conservative.
+    let disk = |name: &str| disks.iter().find(|disk| disk.name == name).unwrap();
+    assert!(!disk("nvme9n1").head && disk("nvme9n1").pathless);
+    assert!(disk("nvme9n2").head && disk("nvme9n2").pathless);
+    assert!(disk("nvme9n5").head && disk("nvme9n5").pathless);
+    assert!(disk("nvme9n7").head && !disk("nvme9n7").pathless);
+    // An empty multipath directory is a head whose path links have not
+    // appeared yet: still pathless, never skipped.
+    assert!(disk("nvme9n8").head && disk("nvme9n8").pathless);
     // A head that keeps another path requeues its I/O, so its busy counter
     // must not hold the teardown.
     std::fs::write(block.join("nvme9n7/inflight"), "       1        0\n").unwrap();
     let deadline = Instant::now() + PROGRESS_CAP;
     let locks = lock_controller_disks(&block, &dev, &ctrl, "nvme9", deadline).unwrap();
-    assert_eq!(locks.len(), 4);
+    assert_eq!(locks.len(), 5);
     // udevd's close-after-write reread takes LOCK_EX|LOCK_NB and its
     // workers LOCK_SH|LOCK_NB: both must skip the controller's disks.
     assert!(would_block(&File::open(dev.join("nvme9n1")).unwrap()));
@@ -940,6 +964,10 @@ fn reconcile_teardown_locks_every_visible_disk_without_resolve_history() {
     assert!(
         would_block(&File::open(dev.join("nvme9n7")).unwrap()),
         "a head with another path must still be locked"
+    );
+    assert!(
+        would_block(&File::open(dev.join("nvme9n8")).unwrap()),
+        "a head with an empty path directory must still be locked"
     );
     assert!(
         unlocked(&dev.join("nvme9n6")),
@@ -1039,8 +1067,64 @@ fn teardown_awaits_a_device_node_that_is_not_openable_yet() {
     File::create(dev.join("nvme9n1")).unwrap();
     let locks =
         lock_controller_disks(&block, &dev, &ctrl, "nvme9", Instant::now() + PROGRESS_CAP).unwrap();
-    assert_eq!(locks.len(), 4);
+    assert_eq!(locks.len(), 5);
     assert!(would_block(&File::open(dev.join("nvme9n1")).unwrap()));
+}
+
+#[test]
+fn an_empty_multipath_head_is_locked_through_the_partscan_gate() {
+    let temp = tempdir::TempDir::new("teardown-empty-head").unwrap();
+    let (block, dev, ctrl) = fake_controller_disks(temp.path());
+    // nvme9n8 is a head whose subsystem links this controller but whose
+    // multipath directory has no path yet. An invalid partscan value proves
+    // the teardown reads the gate for this head instead of skipping it.
+    std::fs::write(block.join("nvme9n8/partscan"), "2\n").unwrap();
+    let error = lock_controller_disks(&block, &dev, &ctrl, "nvme9", Instant::now() + PROGRESS_CAP)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    // With the kernel state readable the head is locked and drained like any
+    // other pathless disk.
+    std::fs::write(block.join("nvme9n8/partscan"), "1\n").unwrap();
+    let locks =
+        lock_controller_disks(&block, &dev, &ctrl, "nvme9", Instant::now() + PROGRESS_CAP).unwrap();
+    assert_eq!(locks.len(), 5);
+    assert!(would_block(&File::open(dev.join("nvme9n8")).unwrap()));
+}
+
+#[test]
+fn partscan_wait_is_bounded_and_stops_when_the_scan_work_enters() {
+    let temp = tempdir::TempDir::new("partscan-wait").unwrap();
+    let disk = temp.path().join("nvme9n1");
+    std::fs::create_dir(&disk).unwrap();
+    // A kernel without the attribute, and a removed disk, are not teardown
+    // errors.
+    wait_for_partscan(&disk, Instant::now() + PROGRESS_CAP).unwrap();
+    std::fs::write(disk.join("partscan"), "1\n").unwrap();
+    wait_for_partscan(&disk, Instant::now() + PROGRESS_CAP).unwrap();
+    // The scan work has not entered. The wait stops at the cap, so an
+    // expired deadline returns instead of failing the teardown.
+    std::fs::write(disk.join("partscan"), "0\n").unwrap();
+    wait_for_partscan(&disk, Instant::now() - Duration::from_millis(1)).unwrap();
+    // A worker that enters while the wait polls releases it. The wait polls
+    // `partscan`, so the writer must swap a complete file in: a truncating
+    // write leaves an empty value that the wait would reject as invalid.
+    let path = disk.join("partscan");
+    let replacement = disk.join("partscan.next");
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&replacement, "1\n").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+    });
+    wait_for_partscan(&disk, Instant::now() + PROGRESS_CAP).unwrap();
+    writer.join().unwrap();
+    // Anything but 0 and 1 is not a kernel state.
+    std::fs::write(disk.join("partscan"), "2\n").unwrap();
+    assert_eq!(
+        wait_for_partscan(&disk, Instant::now() + PROGRESS_CAP)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
 }
 
 #[test]
@@ -1079,6 +1163,7 @@ fn inflight_zero_is_idle_and_invalid_counters_are_refused() {
 /// A loopback nvmet export with one 128 MiB file namespace, owned by this
 /// test. Global configfs and port 1001 are unique to one root test at a time;
 /// the test refuses a host that already exports anything.
+#[cfg(target_os = "linux")]
 struct LoopbackTarget {
     configfs: PathBuf,
     subsystem: String,
@@ -1087,6 +1172,7 @@ struct LoopbackTarget {
     registry: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl LoopbackTarget {
     fn create() -> Self {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -1190,18 +1276,81 @@ impl LoopbackTarget {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for LoopbackTarget {
     fn drop(&mut self) {
         self.teardown();
     }
 }
 
+/// Text of the kernel ring buffer, oldest message first.
+#[cfg(target_os = "linux")]
+fn kernel_log() -> io::Result<String> {
+    // SYSLOG_ACTION_SIZE_BUFFER and SYSLOG_ACTION_READ_ALL from
+    // include/uapi/linux/syslog.h; libc does not export the action names.
+    const SIZE_BUFFER: libc::c_int = 10;
+    const READ_ALL: libc::c_int = 3;
+    // SAFETY: SIZE_BUFFER reads no memory and accepts a null buffer.
+    let size = unsafe { libc::klogctl(SIZE_BUFFER, std::ptr::null_mut(), 0) };
+    if size < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The buffer holds the whole ring, so READ_ALL can return every message
+    // the ring kept; a message written after SIZE_BUFFER is truncated only
+    // when the ring wrapped in between, which `rfind` below detects.
+    let mut buffer = vec![0_u8; size as usize];
+    // SAFETY: the pointer and length describe the live allocation above.
+    let read = unsafe {
+        libc::klogctl(
+            READ_ALL,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as libc::c_int,
+        )
+    };
+    if read < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buffer.truncate(read as usize);
+    Ok(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+/// Writes one line to the kernel log, so the proof can ignore earlier lines.
+#[cfg(target_os = "linux")]
+fn write_kernel_log(line: &str) -> io::Result<()> {
+    let mut message = String::with_capacity(line.len() + 1);
+    message.push_str(line);
+    message.push('\n');
+    OpenOptions::new()
+        .write(true)
+        .open("/dev/kmsg")?
+        .write_all(message.as_bytes())
+}
+
+/// Fails unless the kernel log after `marker` has no failed namespace I/O.
+/// A marker that the ring dropped makes the proof unavailable, not passed.
+#[cfg(target_os = "linux")]
+fn assert_no_failed_namespace_io(marker: &str) {
+    let log = kernel_log().expect("read the kernel log");
+    let Some(start) = log.rfind(marker) else {
+        panic!("the kernel ring dropped the proof marker; the run cannot be checked");
+    };
+    let failed: Vec<&str> = log[start..]
+        .lines()
+        .filter(|line| line.contains("no available path") || line.contains("Buffer I/O error"))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "failed namespace I/O during the proof run: {failed:?}"
+    );
+}
+
 /// Root-only proof of the fleet failure: connect the commissioning controller,
 /// write-protect through its admin queue, and remove it in one cycle, 200
-/// times. The kernel log around the run must show no `no available path` or
-/// `Buffer I/O error` line. Run with
+/// times. The kernel log after the start marker must show no
+/// `no available path` or `Buffer I/O error` line. Run with
 /// `cargo test ... real_commissioning -- --ignored --test-threads=1`.
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "root only: creates the nvmet loopback export on 127.0.0.1:4421"]
 fn real_commissioning_disconnect_repeats_without_failed_block_io() {
     let target = LoopbackTarget::create();
@@ -1219,6 +1368,8 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
         geometry: LiveQueueGeometry::default(),
     };
     let host_id = [0x22; 16];
+    let marker = format!("commission-race-proof-start {}", std::process::id());
+    write_kernel_log(&marker).expect("write the kernel log marker");
     for iteration in 0..200 {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut controller = registry
@@ -1231,9 +1382,10 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
             .settle_namespace(deadline)
             .unwrap_or_else(|error| panic!("iteration {iteration} settle: {error}"));
         if iteration == 0 {
-            // The teardown must find the disk the kernel scanned. With
-            // multipath that is the visible head, whose `device` link names
-            // the subsystem rather than the controller.
+            // The teardown must drain the visible multipath head, whose
+            // `device` link names the subsystem rather than the controller.
+            // This export has one path, so removing the controller leaves the
+            // head pathless and its deferred scan must run before the delete.
             let mut seen = false;
             for entry in std::fs::read_dir("/sys/class/nvme").unwrap() {
                 let path = entry.unwrap().path();
@@ -1245,12 +1397,15 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
                 let ctrl = std::fs::canonicalize(&path).unwrap();
                 let disks =
                     owned_visible_disks(Path::new("/sys/class/block"), &ctrl, name).unwrap();
-                assert!(!disks.is_empty(), "teardown found no disk for {name}");
-                assert!(
-                    disks.iter().any(|disk| !disk.name.contains('c')),
-                    "multipath head missing from {:?}",
-                    disks.iter().map(|disk| &disk.name).collect::<Vec<_>>()
-                );
+                if !disks.iter().any(|disk| disk.head && disk.pathless) {
+                    panic!(
+                        "teardown must exercise a pathless multipath head for {name}, saw {:?}",
+                        disks
+                            .iter()
+                            .map(|disk| (&disk.name, disk.head, disk.pathless))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 seen = true;
             }
             assert!(seen, "connected controller not found in sysfs");
@@ -1259,6 +1414,7 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
             .disconnect(deadline)
             .unwrap_or_else(|error| panic!("iteration {iteration} disconnect: {error}"));
     }
+    assert_no_failed_namespace_io(&marker);
 }
 
 #[test]
