@@ -234,6 +234,13 @@ class ReportParseTest(unittest.TestCase):
         text = "RECOVERY: total_ms=1800\n[1000] BENCHMARK_START\n"
         self.assertEqual(paper_campaign._RECOVERY_MS.search(text).group(1), "1800")
 
+    def test_cpu_utilisation_is_cores_over_vcpus(self):
+        self.assertAlmostEqual(
+            paper_campaign._cpu_utilisation(240.0, 16, 60.0), 0.25)
+        self.assertEqual(paper_campaign._cpu_utilisation(960.0, 16, 60.0), 1.0)
+        for value in ((None, 16, 60.0), (10.0, 0, 60.0), (10.0, 16, 0.0)):
+            self.assertIsNone(paper_campaign._cpu_utilisation(*value))
+
     def test_diskstats_delta_and_hit_ratio(self):
         before = {"diskstats_nvme": ["259 0 nvme0n1 1 0 10 0 0 0 0 0 0 0 0 0 0 0 0"]}
         after = {"diskstats_nvme": ["259 0 nvme0n1 1 0 30 0 0 0 0 0 0 0 0 0 0 0 0"]}
@@ -471,8 +478,55 @@ class HarnessCaseTest(unittest.TestCase):
         self.assertEqual(result["reopen_seconds"], 1.0)
         phase = result["phases"][0]
         self.assertEqual(phase["callers"], 4)
-        self.assertAlmostEqual(phase["derived_inflight"], 100.0 * 50.0 / 1e6)
+        self.assertAlmostEqual(phase["engine_share"], 100.0 * 50.0 / 1e6 / 4)
         self.assertTrue(result["reopen_within_bound"])
+
+
+class ReopenStopTest(unittest.TestCase):
+    """A reopen above 200 s stops the remaining write cells of the group."""
+
+    def test_write_cells_are_skipped_and_reads_are_kept(self):
+        paper = {"client_backend": "thdb", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 1024, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000,
+                 "workloads": [
+                     {"name": "read-c1", "read_mode": "get", "read_percentage": 100,
+                      "zipf": 0.0, "kind": "read", "callers": 1},
+                     {"name": "mix50-c1", "read_mode": "get", "read_percentage": 50,
+                      "zipf": 0.0, "kind": "mix50", "callers": 1},
+                     {"name": "write-c1", "read_mode": "get", "read_percentage": 0,
+                      "zipf": 0.0, "kind": "write", "callers": 1}]}
+        job = {"case_id": "PARN-case-r0-stop", "selection": "fair_parallel_native",
+               "backend": "native", "value_size": 1024}
+        controller = mock.MagicMock()
+        api = mock.MagicMock()
+        api.digest.return_value = "sha"
+        calls = []
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text("")
+            calls.append(argv)
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 300.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual(len(calls), 2)  # fill + read; both write cells skipped
+        skipped = result["skipped_workloads"]
+        self.assertEqual([item["name"] for item in skipped],
+                         ["mix50-c1", "write-c1"])
+        self.assertIn("exceeds", skipped[0]["reason"])
+        spec = {"owner_hosts": 0, "machine_type": "z4m-highmem-16"}
+        rows = paper_campaign._paper_phase_rows(result, spec, job)
+        self.assertEqual([row["status"] for row in rows],
+                         ["completed", "skipped", "skipped"])
 
 
 class PaperReportTest(unittest.TestCase):
@@ -482,8 +536,8 @@ class PaperReportTest(unittest.TestCase):
     def _phase(name, rate=500.0):
         return {"ops_per_second": rate, "mean_latency_micros": 100.0,
                 "latency_micros": {"p50": 90.0, "p99": 120.0, "p99.9": 130.0},
-                "derived_inflight": rate * 100.0 / 1e6, "reopen_seconds": 12.5,
-                "owner_hit_ratio": 0.5,
+                "engine_share": 0.0125, "client_cpu_utilisation": 0.5,
+                "reopen_seconds": 12.5, "owner_hit_ratio": 0.5, "callers": 4,
                 "workload": {"name": name, "kind": "read"}}
 
     def test_report_states_the_plan_columns(self):
@@ -510,7 +564,8 @@ class PaperReportTest(unittest.TestCase):
             self.assertEqual(row["workload"], "read-c16")
             self.assertEqual(row["hosts"], 6)
             self.assertAlmostEqual(row["per_host_ops_per_second"], 500.0 / 6)
-            self.assertAlmostEqual(row["derived_inflight"], 0.05)
+            self.assertAlmostEqual(row["engine_share"], 0.0125)
+            self.assertEqual(row["verdict"], "client_overhead_dominates")
             self.assertEqual(row["fill_ops_per_second"], 118855.0)
             self.assertEqual(row["owner_hit_ratio"], 0.5)
             self.assertEqual(row["p999_micros"], 130.0)
@@ -543,7 +598,7 @@ class PaperReportTest(unittest.TestCase):
             self.assertEqual(row["source"], "replay")
             self.assertAlmostEqual(row["ops_per_second"], 255.0)
             self.assertAlmostEqual(row["mean_latency_micros"], 2.0)
-            self.assertAlmostEqual(row["derived_inflight"], 255.0 * 2.0 / 1e6)
+            self.assertAlmostEqual(row["engine_share"], 255.0 * 2.0 / 1e6 / 8)
 
 
 class FabricsReleaseTest(unittest.TestCase):

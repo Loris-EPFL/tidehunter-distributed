@@ -1055,6 +1055,9 @@ def reservation_seconds(spec):
     if (type(hours) is float and hours == TWO_TIER_WINDOW_HOURS
             and spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']):
         return int(hours * 3600)
+    if type(hours) is int and reviewed_hours == 1 and hours == 1:
+        # One explicitly reviewed one-hour window: the parallel rehearsal.
+        return 3600
     if type(hours) is not int or not 2 <= hours <= 6:
         raise ValueError('reservation_hours must be an integer from 2 to 6')
     return hours * 3600

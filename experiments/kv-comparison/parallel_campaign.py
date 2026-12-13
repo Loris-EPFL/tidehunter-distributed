@@ -27,9 +27,15 @@ import paper_campaign
 DIST = "fair_parallel_dist"
 NATIVE = "fair_parallel_native"
 NATIVE48 = "fair_parallel_native48"
-SELECTIONS = (DIST, NATIVE, NATIVE48)
+REHEARSAL = "fair_parallel_rehearsal"
+SELECTIONS = (DIST, NATIVE, NATIVE48, REHEARSAL)
 
 RESERVATION_HOURS = 4
+# The cheap distributed rehearsal before window 1: two hosts, one hour.
+REHEARSAL_HOURS = 1
+REHEARSAL_HOSTS = 2
+# Modeled cases (open/fill/reuse x3 + digest pair) plus a 15 min setup.
+PLAN_REHEARSAL_SECONDS = 1500
 PLAN_CELL_OVERHEAD_SECONDS = 20      # slot gate per workload
 PLAN_GROUP_OVERHEAD_SECONDS = 190    # reopen plus process start per (backend, size)
 PLAN_REPLAY_SECONDS = 200            # native replay cell
@@ -69,6 +75,14 @@ FLEETS = (
      "host_setup": {"owner_page_cache_bytes": None,
                     "coordinator_page_cache_bytes": None,
                     "twin_page_cache_bytes": paper_campaign.PARALLEL_NATIVE_CACHE_BYTES}},
+    {"key": "rehearsal", "selection": REHEARSAL, "hosts": 2, "owners": 1,
+     "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+     "backend": "tidehunter_nvme_rdma", "client_backend": "dist",
+     "mode": "standard-with-live-nvmeof", "group": "PARREH",
+     "value_sizes": (), "replays": (), "window": 0,
+     "host_setup": {"owner_page_cache_bytes": None,
+                    "coordinator_page_cache_bytes": None,
+                    "twin_page_cache_bytes": None}},
     {"key": "native48", "selection": NATIVE48, "hosts": 1, "owners": 0,
      "machine": "z4m-highmem-48", "local_ssds": 3, "native": True,
      "backend": "native", "client_backend": "thdb",
@@ -158,9 +172,12 @@ def fleet_cells(selection):
     if fleet is None:
         raise ValueError("not a parallel selection: " + str(selection))
     if selection not in _CACHE:
-        jobs = _paper_jobs(fleet)
-        jobs.extend(_replay_job(fleet, depth, callers)
-                    for depth, callers in fleet["replays"])
+        if fleet["key"] == "rehearsal":
+            jobs = paper_campaign.parallel_rehearsal_jobs(selection)
+        else:
+            jobs = _paper_jobs(fleet)
+            jobs.extend(_replay_job(fleet, depth, callers)
+                        for depth, callers in fleet["replays"])
         ids = [job["case_id"] for job in jobs]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate parallel case ID")
@@ -186,6 +203,7 @@ def cloud_spec(selection):
     if fleet is None:
         raise ValueError("not a parallel selection: " + str(selection))
     cells = fleet_cells(selection)
+    hours = REHEARSAL_HOURS if fleet["key"] == "rehearsal" else RESERVATION_HOURS
     spec = {
         "schema_version": 1, "suite": "kv",
         "mode": fleet["mode"],
@@ -196,10 +214,10 @@ def cloud_spec(selection):
         "backends": [fleet["backend"]],
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
-        "case_deadline_seconds": 7200,
-        "hard_deadline_seconds": RESERVATION_HOURS * 3600,
+        "case_deadline_seconds": 1200 if fleet["key"] == "rehearsal" else 7200,
+        "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
-        "reservation_hours": RESERVATION_HOURS,
+        "reservation_hours": hours,
         "owner_hosts": fleet["owners"],
         "continue_on_case_failure": True, "max_failed_cases": 0,
         "case_telemetry": True,
@@ -221,7 +239,7 @@ def admit_spec(spec):
         raise ValueError("parallel window specification required")
     selection = spec["selection"]
     base = cloud_spec(selection)
-    expected = {**base, "hard_deadline_seconds": RESERVATION_HOURS * 3600}
+    expected = {**base, "hard_deadline_seconds": base["reservation_hours"] * 3600}
     if json.dumps(spec, sort_keys=True, separators=(",", ":")) != json.dumps(
             expected, sort_keys=True, separators=(",", ":")):
         raise ValueError("an exact reviewed parallel fleet specification is required")
@@ -276,8 +294,10 @@ def quote(window):
 
 def estimated_cents(window, campaign):
     """The modeled spend of one window at its machine's reviewed price."""
-    return _price_cents(window["modeled_seconds"] + PLAN_FLEET_OVERHEAD_SECONDS,
-                        window["hosts"], window["machine"], campaign)
+    seconds = window["modeled_seconds"]
+    if not window.get("rehearsal"):
+        seconds += PLAN_FLEET_OVERHEAD_SECONDS
+    return _price_cents(seconds, window["hosts"], window["machine"], campaign)
 
 
 def _modeled_total(window):
@@ -286,32 +306,37 @@ def _modeled_total(window):
 
 def _window(fleet):
     cells = fleet_cells(fleet["selection"])
-    modeled = _model(fleet)
+    rehearsal = fleet["key"] == "rehearsal"
+    modeled = PLAN_REHEARSAL_SECONDS if rehearsal else _model(fleet)
+    hours = REHEARSAL_HOURS if rehearsal else RESERVATION_HOURS
     spec = {**cloud_spec(fleet["selection"]),
-            "reservation_hours": RESERVATION_HOURS,
-            "hard_deadline_seconds": RESERVATION_HOURS * 3600}
+            "reservation_hours": hours,
+            "hard_deadline_seconds": hours * 3600}
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
         "machine": fleet["machine"], "hosts": fleet["hosts"],
         "owners": fleet["owners"], "native": fleet["native"],
         "local_ssds": fleet["local_ssds"],
         "local_ssd_gib": fleet["hosts"] * fleet["local_ssds"] * 14_000,
-        "reservation_hours": RESERVATION_HOURS,
+        "reservation_hours": hours,
         "cases": [cell["case_id"] for cell in cells],
         "case_count": len(cells),
-        "workloads": _workload_count(fleet),
+        "workloads": 0 if rehearsal else _workload_count(fleet),
         "host_setup": spec["host_setup"],
         "modeled_seconds": modeled,
         "modeled_hours": modeled / 3600,
         "modeled_hours_with_overhead":
-            (modeled + PLAN_FLEET_OVERHEAD_SECONDS) / 3600,
-        "host_hours": fleet["hosts"] * RESERVATION_HOURS,
+            (modeled if rehearsal else modeled + PLAN_FLEET_OVERHEAD_SECONDS) / 3600,
+        "host_hours": fleet["hosts"] * hours,
         "spec": spec,
     }
-    if _workload_count(fleet) != PLAN_WORKLOADS[fleet["key"]]:
-        raise ValueError("a parallel window differs from its reviewed workload count")
-    if modeled + PLAN_FLEET_OVERHEAD_SECONDS > RESERVATION_HOURS * 3600:
-        raise ValueError("a parallel window does not fit its reservation")
+    if rehearsal:
+        window["rehearsal"] = True
+    else:
+        if _workload_count(fleet) != PLAN_WORKLOADS[fleet["key"]]:
+            raise ValueError("a parallel window differs from its reviewed workload count")
+        if modeled + PLAN_FLEET_OVERHEAD_SECONDS > hours * 3600:
+            raise ValueError("a parallel window does not fit its reservation")
     return window
 
 
@@ -356,8 +381,8 @@ def dry_run(spec):
         "spec_sha256": hashlib.sha256(
             json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         "matrix_sha256": fair_campaign._canonical(cells),
-        "reservation_hours": RESERVATION_HOURS,
-        "reservation_seconds": RESERVATION_HOURS * 3600,
+        "reservation_hours": window["reservation_hours"],
+        "reservation_seconds": window["reservation_hours"] * 3600,
         "compute_cents": quote_row["compute_cents"],
         "ceiling_cents": quote_row["ceiling_cents"],
         "modeled_minutes": round(minutes, 1),
@@ -371,6 +396,13 @@ def plan(*, value=None, spent_cents=0):
     """The three parallel windows, priced and admitted in launch order."""
     campaign = fair_campaign.fair_budget_document(value)["campaign"]
     planned, spent = [], spent_cents
+    rehearsal = _window(FLEET_BY_KEY["rehearsal"])
+    rehearsal["launch_rank"] = 0
+    rehearsal_decision = admit_window(rehearsal, spent_cents=spent, value=value)
+    rehearsal["launchable"] = "error" not in rehearsal_decision
+    rehearsal["budget"] = rehearsal_decision
+    spent += rehearsal_decision["estimated_cents"]
+    planned.append(rehearsal)
     for rank, key in enumerate(LAUNCH_ORDER, start=1):
         window = _window(FLEET_BY_KEY[key])
         try:
@@ -392,6 +424,8 @@ def plan(*, value=None, spent_cents=0):
         "windows": planned,
         "cells": sum(row["workloads"] for row in planned),
         "harness_cases": sum(row["case_count"] for row in planned),
+        "rehearsal_cases": sum(row["case_count"] for row in planned
+                               if row.get("rehearsal")),
         "launchable_windows": len(launchable),
         "launchable_cells": sum(row["workloads"] for row in launchable),
         "total_host_hours": sum(row["host_hours"] for row in launchable),
@@ -410,7 +444,8 @@ def plan(*, value=None, spent_cents=0):
                                 campaign["watch_stop_usd"] * 100)))},
         "launch_order": [row["fleet"] for row in planned],
         "image_receipt": {"minted_by": next(
-            (row["fleet"] for row in launchable if not row["native"]), None),
+            (row["fleet"] for row in launchable if row["rehearsal"]),
+            next((row["fleet"] for row in launchable if not row["native"]), None)),
             "pinned_by": [row["fleet"] for row in launchable if row["native"]]},
         "first_refused_window": next(
             ({"window": row["window"], "fleet": row["fleet"],

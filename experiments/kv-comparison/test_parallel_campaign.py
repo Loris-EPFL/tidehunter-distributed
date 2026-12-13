@@ -26,31 +26,37 @@ class PlanTest(unittest.TestCase):
     def test_plan_matches_the_reviewed_windows(self):
         document = fair_campaign.plan("parallel")
         self.assertEqual(document["cells"], 77)
-        self.assertEqual(document["harness_cases"], 14)
-        self.assertEqual(document["launchable_windows"], 3)
+        self.assertEqual(document["harness_cases"], 16)
+        self.assertEqual(document["rehearsal_cases"], 2)
+        self.assertEqual(document["launchable_windows"], 4)
         by_window = {row["window"]: row for row in document["windows"]}
-        # window, workloads, harness cases, ceiling cents at 4 h
-        expected = {1: (23, 2, 9668), 2: (31, 10, 1612), 3: (23, 2, 4834)}
-        for number, (workloads, cases, ceiling) in expected.items():
+        # window, workloads, harness cases, ceiling cents, reservation hours
+        expected = {0: (0, 2, 807, 1), 1: (23, 2, 9668, 4),
+                    2: (31, 10, 1612, 4), 3: (23, 2, 4834, 4)}
+        for number, (workloads, cases, ceiling, hours) in expected.items():
             row = by_window[number]
             self.assertEqual(row["workloads"], workloads)
             self.assertEqual(row["case_count"], cases)
             self.assertEqual(row["budget"]["ceiling_cents"], ceiling)
-            self.assertEqual(row["reservation_hours"], 4)
-        self.assertEqual(document["total_ceiling_cents"], 9668 + 1612 + 4834)
+            self.assertEqual(row["reservation_hours"], hours)
+        self.assertEqual(document["total_ceiling_cents"],
+                         807 + 9668 + 1612 + 4834)
         self.assertTrue(document["budget"]["fits"])
 
     def test_launch_order_is_the_distributed_then_the_48_window(self):
         document = fair_campaign.plan("parallel")
         self.assertEqual(document["launch_order"],
-                         [parallel_campaign.DIST, parallel_campaign.NATIVE48,
+                         [parallel_campaign.REHEARSAL,
+                          parallel_campaign.DIST, parallel_campaign.NATIVE48,
                           parallel_campaign.NATIVE])
         self.assertEqual(document["image_receipt"]["minted_by"],
-                         parallel_campaign.DIST)
+                         parallel_campaign.REHEARSAL)
 
     def test_gate_uses_the_measured_spend(self):
-        # 158.65 is budget.json's spent_usd; 265-270 is PARALLEL-PLAN section 9.
-        for spent in (0, 15865, 26500, 27000):
+        # 158.65 is budget.json's spent_usd; 265 is the low end of the plan's
+        # section 9 range. 270 with the rehearsal window crosses the stop by
+        # 1.26 USD on window 3's gate, which needs one drop.
+        for spent in (0, 15865, 26500):
             document = fair_campaign.plan("parallel", spent_cents=spent)
             self.assertTrue(document["budget"]["fits"], spent)
             self.assertIsNone(document["first_refused_window"], spent)
@@ -58,6 +64,9 @@ class PlanTest(unittest.TestCase):
                 self.assertLessEqual(
                     row["budget"]["spent_cents"] + row["budget"]["ceiling_cents"],
                     39000, (spent, row["window"]))
+        refused = fair_campaign.plan("parallel", spent_cents=27000)
+        self.assertFalse(refused["budget"]["fits"])
+        self.assertEqual(refused["first_refused_window"]["window"], 3)
 
     def test_report_rates_match_the_route_tables(self):
         campaign = fair_campaign.fair_budget_document()["campaign"]
@@ -198,6 +207,16 @@ class RouteTest(unittest.TestCase):
 
 
 class DryRunTest(unittest.TestCase):
+    def test_rehearsal_dry_run_is_one_hour(self):
+        import parallel_campaign
+        document = manual_campaign.dry_run(
+            parallel_campaign.cloud_spec(parallel_campaign.REHEARSAL))
+        self.assertEqual(document["reservation_hours"], 1)
+        self.assertEqual(document["ceiling_cents"], 807)
+        self.assertEqual(document["cells"], 0)
+        self.assertEqual(document["harness_cases"], 2)
+        self.assertTrue(document["fits_window"])
+
     def test_route_dry_run_states_the_window(self):
         document = manual_campaign.dry_run(
             parallel_campaign.cloud_spec(parallel_campaign.DIST))
