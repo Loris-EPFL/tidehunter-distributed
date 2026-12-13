@@ -14,7 +14,7 @@ FIO_READ = json.dumps({
             "total_ios": 30000,
             "clat_ns": {
                 "min": 100, "max": 9000, "mean": 1234.5,
-                "percentiles": {
+                "percentile": {
                     "50.000000": 1000, "90.000000": 2000,
                     "99.000000": 5000, "99.900000": 8000,
                 },
@@ -71,6 +71,14 @@ def trace_job():
 
 
 class FloorTests(unittest.TestCase):
+    def test_both_reviewed_transports_are_admitted(self):
+        for transport in ("rdma", "tcp"):
+            with self.subTest(transport=transport):
+                self.assertEqual(probe.validate_floor_job(
+                    dict(floor_job(), transport=transport))["transport"], transport)
+        with self.assertRaises(ValueError):
+            probe.validate_floor_job(dict(floor_job(), transport="tcp-fabric"))
+
     def test_rejects_interrupt_with_a_poll_queue(self):
         job = floor_job(poll_queues=4, io_mode="interrupt")
         with self.assertRaises(ValueError):
@@ -127,7 +135,7 @@ class FloorTests(unittest.TestCase):
         raw = json.dumps({"jobs": [{"write": {
             "iops": 10.0, "total_ios": 100,
             "clat_ns": {"min": 1, "max": 2, "mean": 1.5,
-                        "percentiles": {"50.000000": 1, "90.000000": 2,
+                        "percentile": {"50.000000": 1, "90.000000": 2,
                                         "99.000000": 2, "99.900000": 2}}}}]})
         point = probe.parse_fio_point(raw, "write", 1, 10)
         self.assertEqual(point["p50_ns"], 1.0)
@@ -135,6 +143,14 @@ class FloorTests(unittest.TestCase):
 
 
 class TraceTests(unittest.TestCase):
+    def test_both_reviewed_transports_are_admitted(self):
+        for transport in ("rdma", "tcp"):
+            with self.subTest(transport=transport):
+                self.assertEqual(probe.validate_trace_job(
+                    dict(trace_job(), transport=transport))["transport"], transport)
+        with self.assertRaises(ValueError):
+            probe.validate_trace_job(dict(trace_job(), transport="tcp-fabric"))
+
     def test_parser_gives_per_host_intervals(self):
         parsed = probe.parse_trace(TRACE)
         self.assertEqual(parsed["host"]["count"], 2)

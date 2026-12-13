@@ -65,6 +65,35 @@ class CampaignTargetsTests(unittest.TestCase):
 
     @unittest.skipUnless(os.geteuid() == 0 and Path('/run').is_dir(),
                          'requires root and a trusted /run directory')
+    def test_written_manifest_shape_round_trips_and_an_omitted_name_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix='nvmeof-shape-', dir='/run') as root:
+            root = Path(root)
+            exports = root / 'exports'
+            path = exports / 'export-0' / 'manifest.json'
+            path.parent.mkdir(parents=True)
+            manifest = {'version': 1, 'nqn': 'nqn.2026-10.org.tidehunter:shape',
+                        'nsid': 1, 'image_len': 4096, 'block_size': 4096,
+                        'export_uuid': list(range(16)), 'file': 'image.wal'}
+            path.write_text(json.dumps(manifest, sort_keys=True) + '\n')
+            entry = {'manifest_path': str(path), 'export_uuid': manifest['export_uuid'],
+                     'nqn': manifest['nqn'], 'nsid': 1, 'image_len': 4096,
+                     'block_size': 4096}
+            ready = root / 'ready.json'
+            ready.write_text(json.dumps({'exports': [entry]}))
+            results = campaign.load_exports(str(ready), str(exports), str(exports))
+            self.assertEqual(results[0]['nqn'], manifest['nqn'])
+            # The guest writer always names the image, so the raw file and the
+            # normalized dict are the same shape and compare equal.
+            normalized = campaign.manage.manifest(path)
+            self.assertEqual({key: value for key, value in normalized.items()
+                              if key != 'uuid_string'}, manifest)
+            del manifest['file']
+            path.write_text(json.dumps(manifest, sort_keys=True) + '\n')
+            with self.assertRaisesRegex(ValueError, 'manifest changed during validation'):
+                campaign.load_exports(str(ready), str(exports), str(exports))
+
+    @unittest.skipUnless(os.geteuid() == 0 and Path('/run').is_dir(),
+                         'requires root and a trusted /run directory')
     def test_large_catalog_uses_raw_hash_not_receipt_content(self):
         with tempfile.TemporaryDirectory(prefix='nvmeof-large-state-', dir='/run') as root:
             root = Path(root)
