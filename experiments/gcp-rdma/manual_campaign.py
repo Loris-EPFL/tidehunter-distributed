@@ -1542,16 +1542,24 @@ def main(argv=None):
                         help='plan one campaign-B window instead of the five-owner matrix')
     parser.add_argument('--fair', action='store_true',
                         help='plan every fair-benchmark fleet, window and cell')
-    parser.add_argument('--fair-profile', choices=('cloud', 'cloud-fit'), default='cloud',
+    parser.add_argument('--fair-profile', choices=('cloud', 'cloud-fit', 'parallel'),
+                        default='cloud',
                         help='fair plan to price (the approved matrix or its stated cut)')
+    parser.add_argument('--fair-spent-usd', type=float, default=None,
+                        help='measured spend before the first planned fair window, in USD')
     args = parser.parse_args(argv)
     if not args.dry_run:
         parser.error('the manual campaign only offers an offline --dry-run plan here')
     if args.fair:
         if args.perf or args.native_twin or args.campaign_b:
             parser.error('choose --fair alone')
+        spent = args.fair_spent_usd
+        if spent is not None and (spent != spent or spent < 0):
+            parser.error('--fair-spent-usd must be a nonnegative USD amount')
         import fair_campaign
-        document = fair_campaign.plan(args.fair_profile)
+        document = fair_campaign.plan(
+            args.fair_profile,
+            spent_cents=0 if spent is None else int(round(spent * 100)))
         print(fair_campaign.format_plan(document))
         print(json.dumps(document, indent=2, sort_keys=True))
         return 0

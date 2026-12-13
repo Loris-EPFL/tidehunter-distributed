@@ -105,7 +105,9 @@ PARALLEL_GAP_SECONDS = 30
 # Caller points of one window (PARALLEL-PLAN section 4.1). The c16/c64 pair
 # brackets the campaign-B knee; c256 is the point most likely to be
 # client-bound on 16 vCPU, and the derived in-flight check names it.
-PARALLEL_READ_CALLERS = {1024: (1, 4, 16, 64, 256), 65536: (1, 16, 64, 256)}
+# Rank 1 of the plan's drop list is applied: the 64 KiB read curve stops at
+# c64 (the c256 cell is dropped in all three windows to fit the 390 stop).
+PARALLEL_READ_CALLERS = {1024: (1, 4, 16, 64, 256), 65536: (1, 16, 64)}
 PARALLEL_MIX_CALLERS = {1024: (1, 16, 64), 65536: (1, 16)}
 PARALLEL_PUT_CALLERS = {1024: (1, 16, 64), 65536: (1, 64)}
 PARALLEL_REPEAT_CALLERS = {1024: (16, 64)}

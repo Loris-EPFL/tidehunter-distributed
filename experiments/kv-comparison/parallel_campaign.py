@@ -45,7 +45,7 @@ PLAN_FLEET_OVERHEAD_SECONDS = 45 * 60
 # never enter a measured row.
 # Reviewed workload counts of the plan table (section 4.1): 23 cells per paper
 # window and 31 with the eight native replay cells.
-PLAN_WORKLOADS = {"dist": 23, "native": 31, "native48": 23}
+PLAN_WORKLOADS = {"dist": 22, "native": 30, "native48": 22}
 PLAN_WORKLOAD_SECONDS = {
     ("dist", "read"): 246, ("dist", "mix50"): 306, ("dist", "write"): 306,
     ("native", "read"): 279, ("native", "mix50"): 339, ("native", "write"): 339,
@@ -469,7 +469,8 @@ def format_plan(document):
             f"{row['hosts']} x {row['machine']} "
             f"({row['owners']} owners, {row['local_ssds']} SSD/host), "
             f"reserve {row['reservation_hours']} h, modeled "
-            f"{row['modeled_hours_with_overhead']:.2f} h (with fleet overhead), "
+            f"{row['modeled_hours_with_overhead']:.2f} h"
+            f"{'' if row.get('rehearsal') else ' (with fleet overhead)'}, "
             f"estimate ${estimate:.2f}, "
             f"ceiling ${usd:.2f}, {row['workloads']} cells in "
             f"{row['case_count']} cases")

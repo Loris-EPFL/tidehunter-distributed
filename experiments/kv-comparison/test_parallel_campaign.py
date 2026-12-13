@@ -25,14 +25,14 @@ GIB = 1024**3
 class PlanTest(unittest.TestCase):
     def test_plan_matches_the_reviewed_windows(self):
         document = fair_campaign.plan("parallel")
-        self.assertEqual(document["cells"], 77)
+        self.assertEqual(document["cells"], 74)
         self.assertEqual(document["harness_cases"], 16)
         self.assertEqual(document["rehearsal_cases"], 2)
         self.assertEqual(document["launchable_windows"], 4)
         by_window = {row["window"]: row for row in document["windows"]}
         # window, workloads, harness cases, ceiling cents, reservation hours
-        expected = {0: (0, 2, 807, 1), 1: (23, 2, 9668, 4),
-                    2: (31, 10, 1612, 4), 3: (23, 2, 4834, 4)}
+        expected = {0: (0, 2, 807, 1), 1: (22, 2, 9668, 4),
+                    2: (30, 10, 1612, 4), 3: (22, 2, 4834, 4)}
         for number, (workloads, cases, ceiling, hours) in expected.items():
             row = by_window[number]
             self.assertEqual(row["workloads"], workloads)
@@ -53,10 +53,9 @@ class PlanTest(unittest.TestCase):
                          parallel_campaign.REHEARSAL)
 
     def test_gate_uses_the_measured_spend(self):
-        # 158.65 is budget.json's spent_usd; 265 is the low end of the plan's
-        # section 9 range. 270 with the rehearsal window crosses the stop by
-        # 1.26 USD on window 3's gate, which needs one drop.
-        for spent in (0, 15865, 26500):
+        # Rank 1 (64 KiB c256) is dropped, so 270 fits with window 3's gate at
+        # 389.81. Above 270.20 the same gate crosses; at 272 it is 391.81.
+        for spent in (0, 15865, 26500, 27000):
             document = fair_campaign.plan("parallel", spent_cents=spent)
             self.assertTrue(document["budget"]["fits"], spent)
             self.assertIsNone(document["first_refused_window"], spent)
@@ -64,7 +63,7 @@ class PlanTest(unittest.TestCase):
                 self.assertLessEqual(
                     row["budget"]["spent_cents"] + row["budget"]["ceiling_cents"],
                     39000, (spent, row["window"]))
-        refused = fair_campaign.plan("parallel", spent_cents=27000)
+        refused = fair_campaign.plan("parallel", spent_cents=27200)
         self.assertFalse(refused["budget"]["fits"])
         self.assertEqual(refused["first_refused_window"]["window"], 3)
         self.assertEqual(refused["first_refused_window"]["fleet"],
@@ -91,7 +90,7 @@ class PlanTest(unittest.TestCase):
         text = fair_campaign.format_plan(fair_campaign.plan("parallel"))
         self.assertIn("fair_parallel_dist", text)
         self.assertIn("z4m-highmem-48", text)
-        self.assertIn("77 cells", text)
+        self.assertIn("74 cells", text)
 
 
 class SpecTest(unittest.TestCase):
@@ -222,7 +221,7 @@ class DryRunTest(unittest.TestCase):
     def test_route_dry_run_states_the_window(self):
         document = manual_campaign.dry_run(
             parallel_campaign.cloud_spec(parallel_campaign.DIST))
-        self.assertEqual(document["cells"], 23)
+        self.assertEqual(document["cells"], 22)
         self.assertEqual(document["harness_cases"], 2)
         self.assertEqual(document["ceiling_cents"], 9668)
         self.assertEqual(document["reservation_hours"], 4)

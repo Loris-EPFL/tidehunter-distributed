@@ -3903,7 +3903,7 @@ class ParallelWindowQuoteTest(unittest.TestCase):
         document = manual.dry_run(spec)
         self.assertEqual(document['reservation_hours'], 4)
         self.assertEqual(document['ceiling_cents'], 4834)
-        self.assertEqual(document['cells'], 23)
+        self.assertEqual(document['cells'], 22)
         self.assertTrue(document['fits_window'])
 
     def test_only_the_reviewed_one_hour_window_is_admitted(self):
