@@ -3360,8 +3360,13 @@ fn finalize_slot(core: &WriteCore, sequence: u64) -> usize {
     let mut keys = std::mem::take(&mut data.keys);
     drop(data);
     core.dependencies.remove(&keys, sequence);
-    keys.clear();
-    slot.data.lock().keys = keys;
+    // Only a spilled key table is worth returning for reuse. A scalar write's
+    // keys are inline, so the second slot acquisition would buy nothing: skip
+    // it and let the next generation rebuild inline.
+    if keys.spilled() {
+        keys.clear();
+        slot.data.lock().keys = keys;
+    }
     // FINALIZED follows outcome, notification and dependency cleanup. The caller
     // may already have released, but cannot reuse this generation.
     core.sequencer.complete_resolve(sequence)

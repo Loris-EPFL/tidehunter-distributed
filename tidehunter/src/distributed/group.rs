@@ -16,11 +16,12 @@
 //! https://github.com/tikv/raft-engine/blob/master/src/write_barrier.rs
 
 use super::codec::{BatchLimits, CodecError, CompleteBatch};
+use super::types::{BatchId, BatchVersion};
 use crate::crc::{CrcFrame, IntoBytesFixed};
 use crate::key_shape::KeyShape;
 use bytes::{BufMut, BytesMut};
 use minibytes::Bytes;
-use std::collections::BTreeSet;
+use smallvec::SmallVec;
 use std::fmt;
 
 pub(crate) mod packed;
@@ -85,14 +86,15 @@ impl LiveFrame {
         limits.validate()?;
         batch_limits.validate()?;
         check_count(batches.len(), limits)?;
-        if CompleteGroup::encoded_len_for_batches(&batches)? > limits.max_encoded_bytes {
+        let encoded_len = CompleteGroup::encoded_len_for_batches(&batches)?;
+        if encoded_len > limits.max_encoded_bytes {
             return Err(GroupError::TooLarge);
         }
         for batch in &batches {
             batch.validate_for(shape, batch_limits)?;
         }
         check_members(&batches)?;
-        let len = Self::frame_len_for_batches(&batches)?;
+        let len = live_frame_len(encoded_len)?;
         Ok(Self {
             batches,
             len,
@@ -111,14 +113,15 @@ impl LiveFrame {
         limits.validate()?;
         batch_limits.validate()?;
         check_count(batches.len(), limits)?;
-        if CompleteGroup::encoded_len_for_batches(&batches)? > limits.max_encoded_bytes {
+        let encoded_len = CompleteGroup::encoded_len_for_batches(&batches)?;
+        if encoded_len > limits.max_encoded_bytes {
             return Err(GroupError::TooLarge);
         }
         for batch in &batches {
             batch.validate_for(shape, batch_limits)?;
         }
         check_members(&batches)?;
-        let len = Self::exact_frame_len_for_batches(&batches)?;
+        let len = exact_frame_len(encoded_len)?;
         Ok(Self {
             batches,
             len,
@@ -131,26 +134,15 @@ impl LiveFrame {
     pub(crate) fn exact_frame_len_for_batches(
         batches: &[CompleteBatch],
     ) -> Result<usize, GroupError> {
-        let len = CompleteGroup::encoded_len_for_batches(batches)?
-            .checked_add(FRAME_HEADER_LEN)
-            .ok_or(GroupError::TooLarge)?;
-        if len >= NATIVE_FRAME_MAX_EXCLUSIVE {
-            return Err(GroupError::TooLarge);
-        }
-        Ok(len)
+        exact_frame_len(CompleteGroup::encoded_len_for_batches(batches)?)
     }
 
     /// Exact physical length, including the outer header and v3 zero tail.
+    /// The live writer derives the length from the payload size it computed
+    /// while building the frame, so only tests call this form now.
+    #[cfg(test)]
     pub(crate) fn frame_len_for_batches(batches: &[CompleteBatch]) -> Result<usize, GroupError> {
-        let len = CompleteGroup::encoded_len_for_batches(batches)?
-            .checked_add(FRAME_HEADER_LEN)
-            .and_then(|n| n.checked_add(LIVE_BLOCK_SIZE - 1))
-            .map(|n| n & !(LIVE_BLOCK_SIZE - 1))
-            .ok_or(GroupError::TooLarge)?;
-        if len >= NATIVE_FRAME_MAX_EXCLUSIVE {
-            return Err(GroupError::TooLarge);
-        }
-        Ok(len)
+        live_frame_len(CompleteGroup::encoded_len_for_batches(batches)?)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -572,22 +564,57 @@ fn check_members(batches: &[CompleteBatch]) -> Result<(), GroupError> {
         return Ok(());
     }
     let first = &batches[0]; // caller has already checked a nonzero bounded count
-    let mut identities = BTreeSet::new();
-    let mut versions = BTreeSet::new();
+    // A sealed frame is built on the ordering thread for every put, so this
+    // check must not allocate for the usual one- to eight-member frame. The
+    // sort keeps the bounded-group bound (max_batches is a caller-supplied
+    // limit) without the two tree allocations a BTreeSet pair paid per frame.
+    // Both duplicate classes reject the group; a group that carries both
+    // reports the identity class.
+    let mut identities: SmallVec<[BatchId; 8]> = SmallVec::new();
+    let mut versions: SmallVec<[BatchVersion; 8]> = SmallVec::new();
     for batch in batches {
         if batch.id().database != first.id().database
             || batch.version().epoch != first.version().epoch
         {
             return Err(GroupError::MixedAuthority);
         }
-        if !identities.insert(batch.id()) {
-            return Err(GroupError::DuplicateIdentity);
-        }
-        if !versions.insert(batch.version()) {
-            return Err(GroupError::DuplicateVersion);
-        }
+        identities.push(batch.id());
+        versions.push(batch.version());
+    }
+    identities.sort_unstable();
+    if identities.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(GroupError::DuplicateIdentity);
+    }
+    versions.sort_unstable();
+    if versions.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(GroupError::DuplicateVersion);
     }
     Ok(())
+}
+
+/// Physical length of a block-rounded live frame whose group payload,
+/// excluding the outer CRC header, is `encoded_len`.
+fn live_frame_len(encoded_len: usize) -> Result<usize, GroupError> {
+    let len = encoded_len
+        .checked_add(FRAME_HEADER_LEN)
+        .and_then(|n| n.checked_add(LIVE_BLOCK_SIZE - 1))
+        .map(|n| n & !(LIVE_BLOCK_SIZE - 1))
+        .ok_or(GroupError::TooLarge)?;
+    if len >= NATIVE_FRAME_MAX_EXCLUSIVE {
+        return Err(GroupError::TooLarge);
+    }
+    Ok(len)
+}
+
+/// Physical length of an exact (packed) live frame for `encoded_len`.
+fn exact_frame_len(encoded_len: usize) -> Result<usize, GroupError> {
+    let len = encoded_len
+        .checked_add(FRAME_HEADER_LEN)
+        .ok_or(GroupError::TooLarge)?;
+    if len >= NATIVE_FRAME_MAX_EXCLUSIVE {
+        return Err(GroupError::TooLarge);
+    }
+    Ok(len)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

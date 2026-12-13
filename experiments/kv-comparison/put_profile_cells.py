@@ -43,8 +43,8 @@ def _shape(size, concurrency, seconds):
             "warmup_operations": WARMUP, "offered_ops_per_second": None,
             "measurement_seconds": seconds,
             "measurement_operations": measurement_operations(seconds),
-            "coordinator_cache_bytes": 0, "drop_os_caches": False,
-            "cohort": "primary_rf1"}
+            "coordinator_cache_bytes": 0, "value_cache_size": 0,
+            "drop_os_caches": False, "cohort": "primary_rf1"}
 
 
 def distributed(seconds):

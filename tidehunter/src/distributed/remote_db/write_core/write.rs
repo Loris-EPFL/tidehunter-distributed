@@ -44,7 +44,8 @@ struct Planned<'a> {
     routing: Option<UnboundNativePublicationRouting<'a>>,
     owner: usize,
     bytes: usize,
-    keys: Vec<Dependency>,
+    /// Inline for the scalar write: one key, no heap allocation on admission.
+    keys: SmallVec<[Dependency; 2]>,
     /// A receipt already in the retry window: the window answers with the
     /// original version and no owner byte is appended.
     retry: Option<RecentReceipt>,
@@ -827,7 +828,7 @@ impl WriteCore {
                                     &mut data.predecessors,
                                     |prior| self.sequencer.resolved(prior),
                                 );
-                                data.keys.append(&mut plan.keys);
+                                data.keys.extend(plan.keys.drain(..));
                                 in_flight.insert(
                                     plan.operation,
                                     InFlightEntry {
