@@ -178,6 +178,12 @@ TWIN_OPTIONAL = frozenset({"native_wal_geometry", "native_wal_sampling"})
 # the fastest pipeline. This is the one documented twin deviation: the
 # repetitions, trace, depth and every workload field stay identical.
 NATIVE_REPLAY_MINIMUM_SECONDS = 5
+# Concurrent-get replay cells finish the 4,096 checkpoints well inside the
+# campaign's 60 s window (36.5 s measured on q6-replay-k1-c8-o1). The gate
+# must stay at most half the measured duration, so the distributed replay
+# declares 15 s; the native twin keeps its 5 s gate and comparison.csv states
+# the pair. Repetitions are unchanged on both sides.
+DISTRIBUTED_REPLAY_MINIMUM_SECONDS = 15
 TWIN_GATE_ONLY = frozenset({"minimum_measurement_seconds",
                             "replay_source_minimum_seconds"})
 # Identity and matrix markers are expected to differ between a cell and its twin.
@@ -1347,7 +1353,17 @@ def next_q6_jobs(profile):
                 job["measurement_seconds"] = 0
                 job["warmup_seconds"] = 0
                 job["repetitions"] = profile["replay_repetitions"]
-                job["minimum_measurement_seconds"] = profile["replay_seconds"]
+                if is_desktop(profile):
+                    job["minimum_measurement_seconds"] = profile["replay_seconds"]
+                else:
+                    job["minimum_measurement_seconds"] = (
+                        DISTRIBUTED_REPLAY_MINIMUM_SECONDS)
+                    job["replay_gate_deviation"] = (
+                        "declared:minimum_measurement_seconds="
+                        f"{DISTRIBUTED_REPLAY_MINIMUM_SECONDS} (gate at most "
+                        "half the measured 36.5 s of q6-replay-k1-c8-o1); "
+                        f"repetitions={profile['replay_repetitions']} unchanged; "
+                        f"native twin stays {NATIVE_REPLAY_MINIMUM_SECONDS} s")
                 job["fair_replay_cell_seconds"] = profile["replay_cell_seconds"]
                 job["replay_node_db_id"] = 0
                 job["measurement_sizing"] = {"case_deadline_seconds": 600}
@@ -2319,13 +2335,6 @@ REMAINDER_WINDOWS = {
 # The exact native replay labels the reviewed remainder still needs. The first
 # remainder window was stopped by the native duration gate; this list is
 # trimmed to the cells its split did not complete before package14 is built.
-# The kernel cells (KernelPath's floor and stage-trace) need the kernel path
-# fixed and rehearsed on the desktop; the reviewed diag1 remainder runs the 19
-# mem cells and keeps those six in its skip set. The spec and the package stay
-# the same, so no reseal is needed.
-REMAINDER_EXCLUDE_KINDS = {
-    "fair_diag1_mem_1": ("nvmeof_floor", "nvmeof_stage_trace"),
-}
 REMAINDER_LABELS = {
     "fair_cloudfit_mem_native": (
         "replay-k1-o1", "replay-k1-o2", "replay-k1-o5",
@@ -2377,16 +2386,10 @@ def _window(fleet, cells, cells_seconds, *, remainder=False):
 def _remainder_cells(fleet):
     """Cells of a reviewed remainder window, or None for a fleet without one."""
     selectors = REMAINDER_WINDOWS.get(fleet["selection"])
-    excluded = REMAINDER_EXCLUDE_KINDS.get(fleet["selection"])
-    if selectors is None and excluded is None:
+    if selectors is None:
         return None
-    cells = fleet["cells"]
-    if selectors is not None:
-        cells = [cell for cell in cells
-                 if all(cell.get(name) == value for name, value in selectors)]
-    if excluded is not None:
-        cells = [cell for cell in cells
-                 if cell.get("case_kind") not in excluded]
+    cells = [cell for cell in fleet["cells"]
+             if all(cell.get(name) == value for name, value in selectors)]
     labels = REMAINDER_LABELS.get(fleet["selection"])
     if labels is not None:
         cells = [cell for cell in cells if cell.get("fair_label") in labels]
