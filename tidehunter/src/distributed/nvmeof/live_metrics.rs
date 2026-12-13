@@ -188,6 +188,11 @@ counter_fields!(
     /// Poll slices one parked acknowledgement wait spent, one syscall each. A
     /// wait call is hard-capped at 20 slices (`LEASED_WAIT_POLLS`).
     leased_worker_wait_polls,
+    /// Worker inbox spins that observed a READY owner-queue entry before
+    /// parking, and spins whose budget expired with nothing ready. Both stay
+    /// zero unless the inbox spin budget opts in.
+    leased_inbox_spin_hits,
+    leased_inbox_spin_skips,
     leased_flushes,
     /// Flush submission to local CQE harvest; includes worker wake delay.
     leased_flush_ns,
@@ -428,6 +433,11 @@ counter_fields!(
     /// Floor waits that parked on a shard instead of finding the watermark
     /// already covering them.
     floor_wait_parks,
+    /// Caller ack spins that observed the slot outcome installed before
+    /// parking, and spins whose budget expired so the caller parked. Both stay
+    /// zero unless the ack spin budget opts in.
+    leased_ack_spin_hits,
+    leased_ack_spin_skips,
     /// Member values (mutations) carried by one sealed leased frame (sum and
     /// sealed-frame count; the ratio is values per frame, the packing evidence)
     /// and the widest frame of a producer.
@@ -791,6 +801,20 @@ impl LiveNvmeCounters {
         self.leased_worker_spin_skips
             .fetch_add(1, Ordering::Relaxed);
     }
+    /// The worker inbox spin found a READY owner-queue entry: it drained
+    /// without parking. The opt-in inbox spin path lands with the cell that
+    /// uses it; the exported counter stays zero otherwise.
+    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
+    pub(crate) fn record_leased_inbox_spin_hit(&self) {
+        // Relaxed: independent wait evidence, not inbox-state publication.
+        self.leased_inbox_spin_hits.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The worker inbox spin budget expired with nothing ready: it parked.
+    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
+    pub(crate) fn record_leased_inbox_spin_skip(&self) {
+        // Relaxed: independent wait evidence, not inbox-state publication.
+        self.leased_inbox_spin_skips.fetch_add(1, Ordering::Relaxed);
+    }
     /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
     pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
         // Relaxed: independent wait evidence, not queue-state publication.
@@ -1104,6 +1128,20 @@ impl LiveNvmeCounters {
         self.floor_wait_ns.fetch_add(waited_ns, Ordering::Relaxed);
         self.floor_wait_samples.fetch_add(1, Ordering::Relaxed);
         self.floor_wait_parks.fetch_add(parked, Ordering::Relaxed);
+    }
+    /// The caller ack spin found the slot outcome installed: no park. The
+    /// opt-in ack spin path lands with the cell that uses it; the exported
+    /// counter stays zero otherwise.
+    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
+    pub(crate) fn record_leased_ack_spin_hit(&self) {
+        // Relaxed: independent wait evidence, not slot-state publication.
+        self.leased_ack_spin_hits.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The caller ack spin budget expired: it parked on the slot.
+    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
+    pub(crate) fn record_leased_ack_spin_skip(&self) {
+        // Relaxed: independent wait evidence, not slot-state publication.
+        self.leased_ack_spin_skips.fetch_add(1, Ordering::Relaxed);
     }
 
     /// One control message the actor took during its pre-park spin.

@@ -1166,6 +1166,10 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     // and a wait whose spin the expected-completion gate turned off.
     "leased_worker_spin_hits",
     "leased_worker_spin_skips",
+    "leased_inbox_spin_hits",
+    "leased_inbox_spin_skips",
+    "leased_ack_spin_hits",
+    "leased_ack_spin_skips",
     "read_controller_resumes",
     "read_eio_retries",
     "read_eio_exhausted",

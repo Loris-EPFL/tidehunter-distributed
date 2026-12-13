@@ -87,6 +87,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Acknowledgement waits whose pre-park spin the expected-completion gate turned off",
         ),
         (
+            "leased_inbox_spin_hits_total",
+            c.leased_inbox_spin_hits,
+            false,
+            "Worker inbox spins that found a READY owner-queue entry and did not park",
+        ),
+        (
+            "leased_inbox_spin_skips_total",
+            c.leased_inbox_spin_skips,
+            false,
+            "Worker inbox spins whose budget expired with nothing ready, so the worker parked",
+        ),
+        (
             "leased_worker_wait_timeouts_total",
             c.leased_worker_wait_timeouts,
             false,
@@ -433,6 +445,18 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.floor_wait_parks,
             false,
             "Floor waits that parked on a shard instead of finding the watermark covering them",
+        ),
+        (
+            "leased_ack_spin_hits_total",
+            c.leased_ack_spin_hits,
+            false,
+            "Caller ack spins that found the slot outcome installed and did not park",
+        ),
+        (
+            "leased_ack_spin_skips_total",
+            c.leased_ack_spin_skips,
+            false,
+            "Caller ack spins whose budget expired, so the caller parked on the slot",
         ),
         (
             "leased_seal_members_total",
