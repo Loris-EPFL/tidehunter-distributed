@@ -325,7 +325,7 @@ class SafetyTests(unittest.TestCase):
                 return manage.verify_queue_geometry(ctrl, (4, 128))
             # queue_count includes the admin queue; sqsize is zero-based.
             self.assertEqual(readback('5\n', '127\n'), {
-                'requested': {'nr_io_queues': 4, 'queue_size': 128},
+                'requested': {'nr_io_queues': 4, 'nr_poll_queues': 0, 'queue_size': 128},
                 'observed': {'queue_count': 5, 'sqsize': 127}})
             for count, size in (('4\n', '127\n'), ('6\n', '127\n'), ('5\n', '128\n'), ('5\n', '31\n'),
                                 ('2\n', '31\n'), ('5\n', '-1\n'), ('five\n', '127\n'), ('5\n', '\n'),
@@ -336,6 +336,26 @@ class SafetyTests(unittest.TestCase):
             (ctrl / 'sqsize').unlink()
             with self.assertRaises(FileNotFoundError):
                 manage.verify_queue_geometry(ctrl, (4, 128))
+
+    def test_poll_queues_request_is_bounded(self):
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace()), 0)
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace(nr_poll_queues=None)), 0)
+        self.assertEqual(manage.poll_queues_request(SimpleNamespace(nr_poll_queues=4)), 4)
+        for bad in (5, -1, True, '4'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                manage.poll_queues_request(SimpleNamespace(nr_poll_queues=bad))
+
+    def test_requested_geometry_includes_poll_queues_in_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = Path(tmp)
+            (ctrl / 'queue_count').write_text('6\n')
+            (ctrl / 'sqsize').write_text('31\n')
+            self.assertEqual(manage.verify_queue_geometry(ctrl, (1, 32), 4), {
+                'requested': {'nr_io_queues': 1, 'nr_poll_queues': 4, 'queue_size': 32},
+                'observed': {'queue_count': 6, 'sqsize': 31}})
+            (ctrl / 'queue_count').write_text('5\n')
+            with self.assertRaises(ValueError):
+                manage.verify_queue_geometry(ctrl, (1, 32), 4)
 
     def test_queue_geometry_request_defaults_to_4x128_and_overrides_are_paired_and_bounded(self):
         self.assertEqual(manage.queue_geometry_request(SimpleNamespace()), (4, 128))
@@ -397,7 +417,7 @@ class SafetyTests(unittest.TestCase):
         # Admission passed geometry and reached write protection (the stub fails there).
         self.assertIn('write protection', error)
         self.assertEqual(state['queue_geometry'], {
-            'requested': {'nr_io_queues': 4, 'queue_size': 128},
+            'requested': {'nr_io_queues': 4, 'nr_poll_queues': 0, 'queue_size': 128},
             'observed': {'queue_count': 5, 'sqsize': 127}})
 
     def test_host_connect_override_requests_and_verifies_that_geometry(self):

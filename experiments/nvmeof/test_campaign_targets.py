@@ -138,14 +138,14 @@ class CampaignTargetsTests(unittest.TestCase):
         return result, connect
 
     def test_connect_defaults_to_4x128_and_rejects_mismatched_receipt(self):
-        want = {'nr_io_queues': 4, 'queue_size': 128}
+        want = {'nr_io_queues': 4, 'nr_poll_queues': 0, 'queue_size': 128}
         good = {'requested': want, 'observed': {'queue_count': 5, 'sqsize': 127}}
         result, connect = self.connect_with({}, good)
         self.assertEqual(result['phase'], 'connected')
         self.assertEqual(result['queue_geometry_requested'], want)
         self.assertEqual(result['exports'][0]['host_receipt']['queue_geometry'], good)
         request = connect.call_args.args[0]
-        self.assertEqual((request.nr_io_queues, request.queue_size), (4, 128))
+        self.assertEqual((request.nr_io_queues, request.queue_size, request.nr_poll_queues), (4, 128, 0))
         for observed in ({'queue_count': 2, 'sqsize': 31}, {'queue_count': 5, 'sqsize': 31},
                          {'queue_count': 17, 'sqsize': 127}):
             result, _ = self.connect_with({}, {'requested': want, 'observed': observed})
@@ -153,11 +153,23 @@ class CampaignTargetsTests(unittest.TestCase):
         result, _ = self.connect_with({}, {'requested': None, 'observed': good['observed']})
         self.assertRegex(str(result), 'queue geometry')
 
+    def test_connect_requests_poll_queues_and_verifies_them(self):
+        want = {'nr_io_queues': 1, 'nr_poll_queues': 4, 'queue_size': 32}
+        result, connect = self.connect_with(
+            {'nr_io_queues': 1, 'queue_size': 32, 'nr_poll_queues': 4},
+            {'requested': want, 'observed': {'queue_count': 6, 'sqsize': 31}})
+        self.assertEqual(result['queue_geometry_requested'], want)
+        self.assertEqual(connect.call_args.args[0].nr_poll_queues, 4)
+        result, _ = self.connect_with(
+            {'nr_io_queues': 1, 'queue_size': 32, 'nr_poll_queues': 4},
+            {'requested': want, 'observed': {'queue_count': 5, 'sqsize': 31}})
+        self.assertRegex(str(result), 'queue geometry')
+
     def test_connect_override_is_paired_and_verified(self):
-        want = {'nr_io_queues': 1, 'queue_size': 32}
+        want = {'nr_io_queues': 1, 'nr_poll_queues': 0, 'queue_size': 32}
         result, connect = self.connect_with(want, {'requested': want, 'observed': {'queue_count': 2, 'sqsize': 31}})
         self.assertEqual(result['queue_geometry_requested'], want)
-        self.assertEqual((connect.call_args.args[0].nr_io_queues, connect.call_args.args[0].queue_size), (1, 32))
+        self.assertEqual((connect.call_args.args[0].nr_io_queues, connect.call_args.args[0].queue_size, connect.call_args.args[0].nr_poll_queues), (1, 32, 0))
         # A half-specified override fails before any controller connects.
         result, connect = self.connect_with({'nr_io_queues': 4}, {})
         self.assertIsInstance(result, ValueError)

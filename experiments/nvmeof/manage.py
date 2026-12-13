@@ -64,6 +64,16 @@ def queue_geometry_request(args):
         fail('queue_size out of range or not paired with nr_io_queues')
     return queues, size
 
+
+def poll_queues_request(args):
+    """Return the number of poll queues to request; default 0."""
+    poll = getattr(args, 'nr_poll_queues', 0)
+    if poll is None:
+        poll = 0
+    if type(poll) is not int or not 0 <= poll <= 4:
+        fail('nr_poll_queues must be 0..4')
+    return poll
+
 def sysfs_unsigned(path):
     text = path.read_text().strip()
     if not text.isascii() or not text.isdigit():
@@ -71,16 +81,18 @@ def sysfs_unsigned(path):
     return int(text)
 
 
-def verify_queue_geometry(ctrl, requested):
+def verify_queue_geometry(ctrl, requested, poll_queues=0):
     """Read the kernel's effective geometry back; refuse any mismatch or
     unreadable attribute."""
     observed = {'queue_count': sysfs_unsigned(ctrl / 'queue_count'),
                 'sqsize': sysfs_unsigned(ctrl / 'sqsize')}
     queues, size = requested
-    if observed['queue_count'] != queues + 1 or observed['sqsize'] != size - 1:
-        fail('unexpected controller queue geometry: queue_count=%d, sqsize=%d (requested nr_io_queues=%d, queue_size=%d)'
-             % (observed['queue_count'], observed['sqsize'], queues, size))
-    return {'requested': {'nr_io_queues': queues, 'queue_size': size}, 'observed': observed}
+    if observed['queue_count'] != queues + poll_queues + 1 or observed['sqsize'] != size - 1:
+        fail('unexpected controller queue geometry: queue_count=%d, sqsize=%d (requested nr_io_queues=%d, '
+             'nr_poll_queues=%d, queue_size=%d)'
+             % (observed['queue_count'], observed['sqsize'], queues, poll_queues, size))
+    return {'requested': {'nr_io_queues': queues, 'nr_poll_queues': poll_queues,
+                          'queue_size': size}, 'observed': observed}
 
 
 def export_target(value):
@@ -669,6 +681,7 @@ def ensure_host_readonly(device):
 def host_connect(args):
     target = export_target(getattr(args, 'export_target', 'kernel'))
     requested = queue_geometry_request(args)
+    poll_queues = poll_queues_request(args)
     readiness_evidence = preflight(args.transport, False)
     m = manifest(Path(args.manifest))
     hostnqn = nqn(args.hostnqn)
@@ -690,12 +703,13 @@ def host_connect(args):
          'nqn': m['nqn'], 'uuid': m['uuid_string'], 'nsid': m['nsid'], 'hostnqn': hostnqn, 'hostid': hostid,
          'address': addr, 'service': args.service, 'transport': args.transport,
          'created_at_unix_ns': time.time_ns(), 'initiator_cache': 'O_DIRECT required by reader',
-         'target': target, 'queue_geometry': {'requested': {'nr_io_queues': requested[0], 'queue_size': requested[1]}}}
+         'target': target, 'queue_geometry': {'requested': {'nr_io_queues': requested[0],
+             'nr_poll_queues': poll_queues, 'queue_size': requested[1]}}}
     s['preflight'] = readiness_evidence
     directory = new_state(args.state, s)
     try:
         run(['nvme', 'connect', *common, '-n', m['nqn'], '-l', '0',
-             '-i', str(requested[0]), '-Q', str(requested[1])])
+             '-i', str(requested[0]), '-Q', str(requested[1]), '-P', str(poll_queues)])
         deadline = time.monotonic() + 20
         while True:
             remaining = deadline - time.monotonic()
@@ -719,7 +733,7 @@ def host_connect(args):
         s['rdma_cm_path'] = 'connected' if args.transport == 'rdma' else 'not_applicable'
         # The kernel may clamp or ignore queue options; the geometry must read
         # back exactly, else the controller is not admitted.
-        s['queue_geometry'] = verify_queue_geometry(ctrl, requested)
+        s['queue_geometry'] = verify_queue_geometry(ctrl, requested, poll_queues)
         save(directory, s)
         devctrl = DEV / s['controller']
         if target in ('kernel', 'kernel_direct'):
