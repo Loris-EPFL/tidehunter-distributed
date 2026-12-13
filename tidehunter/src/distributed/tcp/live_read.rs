@@ -325,6 +325,15 @@ fn drain_eventfd(fd: RawFd) -> std::io::Result<()> {
 /// inspect completions, poll only the lane waker, and return `TimedOut` after
 /// a bounded interval. The caller's next progress pass is the enter that
 /// posts the CQEs.
+/// `queue/io_poll` of an opened block device, or `None` when the attribute is
+/// absent (a kernel without poll support, or a test fixture). The caller must
+/// never assume IOPOLL support from the controller geometry alone.
+pub(crate) fn block_io_poll_at(block_root: &std::path::Path, namespace: &std::path::Path) -> Option<bool> {
+    let name = namespace.file_name()?.to_str()?;
+    let value = std::fs::read_to_string(block_root.join(name).join("queue/io_poll")).ok()?;
+    Some(value.trim() == "1")
+}
+
 /// A polled lane ring is admitted only when the controller readback carries the
 /// configured poll queues; otherwise `io_uring` would submit HIPRI reads to a
 /// queue without poll support and return EOPNOTSUPP.
@@ -2561,7 +2570,21 @@ impl LiveReadCache {
                 },
             });
         }
-        let lane_polled = config.queue_geometry.poll_queues > 0;
+        let poll_requested = config.queue_geometry.poll_queues > 0;
+        let device_poll = block_io_poll_at(std::path::Path::new("/sys/block"), &opened.namespace_path);
+        let lane_polled = poll_requested && device_poll.unwrap_or(true);
+        if poll_requested && device_poll == Some(false) {
+            if let Some(counters) = &client.live_counters {
+                counters.record_lane_poll_unsupported_grant();
+            }
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                eprintln!(
+                    "live read lane: block device {} has queue/io_poll=0; this grant uses the interrupt ring",
+                    opened.namespace_path.display()
+                );
+            });
+        }
         if lane_polled {
             let Some(controller) = lease.evidence() else {
                 return Err(failed(format!(
@@ -2613,7 +2636,7 @@ impl LiveReadCache {
             )));
         }
         let recorded = io.stats();
-        let mut inline_io = if config.queue_geometry.poll_queues > 0 {
+        let mut inline_io = if lane_polled {
             // The inline ring is the polled one. A kernel or namespace that
             // refuses polled I/O fails here: name the controller and the
             // option, and never fall back to the interrupt ring.
@@ -2623,7 +2646,7 @@ impl LiveReadCache {
                     namespace.clone(),
                     config.max_inflight_requests,
                     config.max_inflight_bytes,
-                    true,
+                    lane_polled,
                 )
                 .map_err(|error| {
                     failed(format!(

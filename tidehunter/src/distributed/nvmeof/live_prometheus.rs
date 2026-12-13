@@ -901,6 +901,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Cached file grants retired to make room",
         ),
         (
+            "lane_poll_unsupported_grants_total",
+            c.lane_poll_unsupported_grants,
+            false,
+            "Lane grants whose block device has queue/io_poll=0 and used the interrupt ring",
+        ),
+        (
             "copy_bytes_avoided_total",
             c.copy_bytes_avoided,
             false,
