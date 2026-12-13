@@ -971,10 +971,15 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     measured_elapsed = None
     if raw is not None and raw.get("elapsed_ns"):
         measured_elapsed = raw["elapsed_ns"] / 1e9
+    # One consistent window: the CPU delta runs from marker detection to the
+    # final sample at exit, so it is divided by that same wall time. Dividing
+    # by the RAW elapsed would drop the up-to-5 s sampler lag and read low.
+    client_cpu_window = (time.monotonic() - mixed_started_wall
+                         if mixed_started_wall is not None else None)
     client_cpu_utilisation = None
-    if cpu_at_measure is not None and measured_elapsed:
+    if cpu_at_measure is not None and client_cpu_window:
         client_cpu_utilisation = _cpu_utilisation(cpu_at_measure, client_vcpus,
-                                                  measured_elapsed)
+                                                  client_cpu_window)
     elif cpu_seconds is not None:
         lifetime = time.monotonic() - started
         if lifetime > 0:
@@ -1013,6 +1018,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "client_cpu_seconds": cpu_at_measure,
               "client_vcpus": client_vcpus,
               "client_cpu_utilisation": client_cpu_utilisation,
+              "client_cpu_window_seconds": client_cpu_window,
               "cpu_utilisation_basis": cpu_basis,
               "rate_series_path": "phase-rate.jsonl",
               "owner_anon_samples": anon_samples,
@@ -1180,16 +1186,19 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             probe["workload"] = {"name": "reopen", "kind": "reopen", "callers": 0}
             result["reopen"] = probe
             result["reopen_seconds"] = probe.get("reopen_seconds")
+        is_parallel = paper.get("parallel") is True
         reopen_stop = None
-        if (result.get("reopen_seconds") is not None
+        if (is_parallel and result.get("reopen_seconds") is not None
                 and result["reopen_seconds"] > PARALLEL_REOPEN_BOUND_SECONDS):
             reopen_stop = (f"{result['reopen_seconds']:.1f} s fill-tail reopen "
                            f"exceeds {PARALLEL_REOPEN_BOUND_SECONDS} s; write "
                            "cells of this group skipped")
         for workload in paper["workloads"]:
-            if reopen_stop is not None and workload["kind"] != "read":
+            if (is_parallel and reopen_stop is not None
+                    and workload.get("kind") != "read"):
                 # The 200 s bound stops the remaining write cells of this
-                # (backend, size) group only; reads already ran first.
+                # (backend, size) group only; reads already ran first. A W4-P
+                # case (no parallel flag, no kind) keeps its old behaviour.
                 result.setdefault("skipped_workloads", []).append(
                     {**workload, "reason": reopen_stop})
                 continue
@@ -1210,7 +1219,8 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             _measurement_columns(phase, workload, paper)
             phase["workload"] = workload
             result["phases"].append(phase)
-            if (reopen_stop is None and phase.get("reopen_seconds") is not None
+            if (is_parallel and reopen_stop is None
+                    and phase.get("reopen_seconds") is not None
                     and phase["reopen_seconds"] > PARALLEL_REOPEN_BOUND_SECONDS):
                 reopen_stop = (f"{phase['reopen_seconds']:.1f} s reopen exceeds "
                                f"{PARALLEL_REOPEN_BOUND_SECONDS} s; remaining "

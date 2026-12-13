@@ -3906,6 +3906,14 @@ class ParallelWindowQuoteTest(unittest.TestCase):
         self.assertEqual(document['cells'], 23)
         self.assertTrue(document['fits_window'])
 
+    def test_only_the_reviewed_one_hour_window_is_admitted(self):
+        import parallel_campaign
+        self.assertEqual(manual.reservation_seconds(
+            parallel_campaign.cloud_spec(parallel_campaign.REHEARSAL)), 3600)
+        with self.assertRaisesRegex(ValueError, '2 to 6'):
+            manual.reservation_seconds({'selection': 'campaign_b_w1',
+                                        'reservation_hours': 1})
+
     def test_a_config_machine_differing_from_the_spec_is_refused(self):
         import parallel_campaign
         spec = parallel_campaign.cloud_spec(parallel_campaign.NATIVE48)

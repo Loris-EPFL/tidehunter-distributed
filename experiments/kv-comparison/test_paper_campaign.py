@@ -234,6 +234,15 @@ class ReportParseTest(unittest.TestCase):
         text = "RECOVERY: total_ms=1800\n[1000] BENCHMARK_START\n"
         self.assertEqual(paper_campaign._RECOVERY_MS.search(text).group(1), "1800")
 
+    def test_verdict_outcomes(self):
+        verdict = paper_campaign._verdict
+        self.assertEqual(verdict(0.9, 0.96), "client_bound")
+        self.assertEqual(verdict(0.9, 0.95), "client_bound")
+        self.assertEqual(verdict(0.2, 0.5), "client_overhead_dominates")
+        self.assertEqual(verdict(0.2, None), "client_overhead_dominates")
+        self.assertEqual(verdict(0.6, 0.5), "engine_share_ok")
+        self.assertEqual(verdict(None, None), "engine_share_ok")
+
     def test_cpu_utilisation_is_cores_over_vcpus(self):
         self.assertAlmostEqual(
             paper_campaign._cpu_utilisation(240.0, 16, 60.0), 0.25)
@@ -490,7 +499,7 @@ class ReopenStopTest(unittest.TestCase):
                  "writes_per_thread": 10, "value_size": 1024, "key_len": 32,
                  "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
                  "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
-                 "fill_rate": 100000,
+                 "fill_rate": 100000, "parallel": True,
                  "workloads": [
                      {"name": "read-c1", "read_mode": "get", "read_percentage": 100,
                       "zipf": 0.0, "kind": "read", "callers": 1},
@@ -527,6 +536,43 @@ class ReopenStopTest(unittest.TestCase):
         rows = paper_campaign._paper_phase_rows(result, spec, job)
         self.assertEqual([row["status"] for row in rows],
                          ["completed", "skipped", "skipped"])
+
+    def test_a_w4p_case_keeps_running_after_a_long_reopen(self):
+        paper = {"client_backend": "thdb", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 1024, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000,
+                 "workloads": [
+                     {"name": "read-get-t0", "read_mode": "get",
+                      "read_percentage": 100, "zipf": 0.0},
+                     {"name": "mix50-get-t0", "read_mode": "get",
+                      "read_percentage": 50, "zipf": 0.0},
+                     {"name": "write", "read_mode": "get",
+                      "read_percentage": 0, "zipf": 0.0}]}
+        job = {"case_id": "CBPN-case-r0-w4p", "selection": "campaign_b_w4_paper_native",
+               "backend": "native", "value_size": 1024}
+        controller = mock.MagicMock()
+        api = mock.MagicMock()
+        api.digest.return_value = "sha"
+        calls = []
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text("")
+            calls.append(argv)
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 500.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual(len(calls), 4)
+        self.assertNotIn("skipped_workloads", result)
+        self.assertNotIn("reopen_stop", result)
 
 
 class PaperReportTest(unittest.TestCase):

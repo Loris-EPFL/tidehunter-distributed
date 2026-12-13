@@ -67,6 +67,8 @@ class PlanTest(unittest.TestCase):
         refused = fair_campaign.plan("parallel", spent_cents=27000)
         self.assertFalse(refused["budget"]["fits"])
         self.assertEqual(refused["first_refused_window"]["window"], 3)
+        self.assertEqual(refused["first_refused_window"]["fleet"],
+                         parallel_campaign.NATIVE48)
 
     def test_report_rates_match_the_route_tables(self):
         campaign = fair_campaign.fair_budget_document()["campaign"]
