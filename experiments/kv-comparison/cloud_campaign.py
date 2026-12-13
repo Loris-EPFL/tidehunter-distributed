@@ -4147,7 +4147,8 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
                     or a < 0 or b < a or b >= 2**64 - 1 or value != b - a):
                 reasons.append(f"invalid live NVMe counter {name}")
     if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS):
-        names = ("leased_frames", "leased_skip_markers", "fua_writes")
+        names = ("leased_frames", "leased_skip_markers", "fua_writes",
+                 "lane_poll_unsupported_grants")
         if (executed_sync == "group_flush"
                 and job.get("durability_tier") == "synchronous"
                 and any(job["mix"].get(name, 0) for name in ("put", "put_batch"))):

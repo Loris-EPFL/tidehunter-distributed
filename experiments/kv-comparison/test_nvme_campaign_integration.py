@@ -21,7 +21,8 @@ class CampaignModeTests(unittest.TestCase):
         names = (*cloud_campaign.LIVE_NVME_COUNTERS,
                  'leased_frames', 'leased_skip_markers', 'fua_writes', 'grant_misses',
                  'controller_connect_ns', 'controller_connect_samples', 'leased_flushes',
-                 'leased_flush_covered_frames', 'read_lane_pin_failures')
+                 'leased_flush_covered_frames', 'read_lane_pin_failures',
+                 'lane_poll_unsupported_grants')
         start = dict.fromkeys(names, 7)
         counters = dict.fromkeys(names, 0)
         counters.update(values)
@@ -640,7 +641,8 @@ class CacheDeclaredReadAdmissionTest(unittest.TestCase):
         names = (*cloud_campaign.LIVE_NVME_COUNTERS,
                  'leased_frames', 'leased_skip_markers', 'fua_writes', 'grant_misses',
                  'controller_connect_ns', 'controller_connect_samples', 'leased_flushes',
-                 'leased_flush_covered_frames', 'read_lane_pin_failures')
+                 'leased_flush_covered_frames', 'read_lane_pin_failures',
+                 'lane_poll_unsupported_grants')
         start = dict.fromkeys(names, 7)
         counters = dict.fromkeys(names, 0)
         counters.update(values)

@@ -77,7 +77,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "leased_flush_bytes",
     "leased_page_bytes", "leased_pages", "leased_packed_overlapped_writes",
     "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures",
+    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     # Read-path io_uring enter calls (submit, wait or a polled reap); the
     # monotonic syscall count that shows the merged inline submit+wait.
     "read_enters",
@@ -1104,7 +1104,7 @@ LIVE_NVME_WRITE_COUNTERS = {
     "leased_flush_bytes",
     "leased_page_bytes", "leased_pages",
     "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures",
+    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",
     *LIVE_NVME_WRITE_SHARED_CLOCKS, *LIVE_NVME_WRITE_SHARED_SAMPLES,
