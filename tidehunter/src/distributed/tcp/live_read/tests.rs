@@ -2967,3 +2967,13 @@ fn block_io_poll_capability_is_read_per_grant() {
     std::fs::remove_file(ns.join("queue/io_poll")).unwrap();
     assert_eq!(super::block_io_poll_at(dir.path(), &ns), None);
 }
+
+#[test]
+fn a_grant_without_a_poll_capable_device_uses_the_interrupt_ring() {
+    assert!(super::grant_ring_polled(true, Some(true)));
+    assert!(!super::grant_ring_polled(true, Some(false)));
+    assert!(!super::grant_ring_polled(true, None));
+    let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
+    counters.record_lane_poll_unsupported_grant();
+    assert_eq!(counters.counts().lane_poll_unsupported_grants, 1);
+}

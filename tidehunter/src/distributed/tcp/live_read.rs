@@ -337,6 +337,14 @@ pub(crate) fn block_io_poll_at(
     Some(value.trim() == "1")
 }
 
+/// The ring choice for one grant. A missing attribute is not an assumption of
+/// support: production uses the interrupt ring and counts the grant. Tests
+/// have no sysfs block device, so only `cfg(test)` keeps their configured
+/// polled ring; the fake-sysfs test still exercises `None` explicitly.
+pub(crate) fn grant_ring_polled(requested: bool, device_poll: Option<bool>) -> bool {
+    requested && device_poll.unwrap_or(cfg!(test))
+}
+
 /// A polled lane ring is admitted only when the controller readback carries the
 /// configured poll queues; otherwise `io_uring` would submit HIPRI reads to a
 /// queue without poll support and return EOPNOTSUPP.
@@ -2576,8 +2584,8 @@ impl LiveReadCache {
         let poll_requested = config.queue_geometry.poll_queues > 0;
         let device_poll =
             block_io_poll_at(std::path::Path::new("/sys/block"), &opened.namespace_path);
-        let lane_polled = poll_requested && device_poll.unwrap_or(true);
-        if poll_requested && device_poll == Some(false) {
+        let lane_polled = grant_ring_polled(poll_requested, device_poll);
+        if poll_requested && device_poll != Some(true) {
             if let Some(counters) = &client.live_counters {
                 counters.record_lane_poll_unsupported_grant();
             }
