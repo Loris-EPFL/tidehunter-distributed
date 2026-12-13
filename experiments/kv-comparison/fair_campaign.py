@@ -278,6 +278,9 @@ PROFILES = {
         "scaling_mixes": ("read-uniform", "put-new"),
         "poll_mixes": ("read-uniform",),
         "get_many_poll": True,
+        # SPIN-AB.md: the inbox-only spin at put-new c16 against its poll-0
+        # control; the arm is part of the reviewed next-window matrix.
+        "spin_ab": True,
         # batch 32 at c1 is the 37 KiB frame and at c16 the 173 KiB frame;
         # batch 256 at c16 is the 1.23 MB frame of the measured worst case.
         "q5_cells": ((32, 1), (32, 16), (256, 16)),

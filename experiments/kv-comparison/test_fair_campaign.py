@@ -959,16 +959,8 @@ class FairMatrix(unittest.TestCase):
                             or not row["launchable"]
                             for row in document["windows"]))
 
-    def test_the_inbox_spin_arm_is_opt_in_and_inbox_only(self):
-        self.assertFalse(any(job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM
-                             for job in fair_campaign.matrix("next")))
-        profile = dict(fair_campaign.PROFILES["next"])
-        profile["spin_ab"] = True
-        fair_campaign.PROFILES["tmp-spin"] = profile
-        try:
-            jobs = fair_campaign.matrix("tmp-spin")
-        finally:
-            del fair_campaign.PROFILES["tmp-spin"]
+    def test_the_next_profile_runs_the_inbox_spin_arm(self):
+        jobs = fair_campaign.matrix("next")
         arms = [job for job in jobs
                 if job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM]
         self.assertEqual(len(arms), 3)
@@ -979,6 +971,15 @@ class FairMatrix(unittest.TestCase):
                              {"inbox_spin_us": 20, "ack_spin_us": 0})
             self.assertIn(arm["fair_control_case"], controls)
             self.assertIn(arm.get("live_poll_queues"), (None, 0))
+        profile = dict(fair_campaign.PROFILES["next"])
+        profile["spin_ab"] = False
+        fair_campaign.PROFILES["tmp-no-spin"] = profile
+        try:
+            plain = fair_campaign.matrix("tmp-no-spin")
+        finally:
+            del fair_campaign.PROFILES["tmp-no-spin"]
+        self.assertFalse(any(job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM
+                             for job in plain))
 
     def test_poll_qualification_reads_the_lane_grant_counter(self):
         self.assertEqual(cloud_campaign.poll_unsupported_grants(
