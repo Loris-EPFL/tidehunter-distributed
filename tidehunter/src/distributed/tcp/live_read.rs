@@ -317,14 +317,6 @@ fn drain_eventfd(fd: RawFd) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Interrupted.into())
 }
 
-/// Blocks until a ring in `ios` has a CQE, the waker fires or `timeout` ends.
-/// At most `LIVE_READ_CACHE_CAPACITY` rings are watched.
-///
-/// An IOPOLL ring posts CQEs only inside an `io_uring_enter`, so `poll(2)` on
-/// its ring fd never wakes. A polled lane therefore takes the spin branch:
-/// inspect completions, poll only the lane waker, and return `TimedOut` after
-/// a bounded interval. The caller's next progress pass is the enter that
-/// posts the CQEs.
 /// `queue/io_poll` of an opened block device, or `None` when the attribute is
 /// absent (a kernel without poll support, or a test fixture). The caller must
 /// never assume IOPOLL support from the controller geometry alone.
@@ -356,6 +348,14 @@ pub(crate) fn polled_geometry_matches(
         && controller.sqsize == geometry.queue_size - 1
 }
 
+/// Blocks until a ring in `ios` has a CQE, the waker fires or `timeout` ends.
+/// At most `LIVE_READ_CACHE_CAPACITY` rings are watched.
+///
+/// An IOPOLL ring posts CQEs only inside an `io_uring_enter`, so `poll(2)` on
+/// its ring fd never wakes. A polled lane therefore takes the spin branch:
+/// inspect completions, poll only the lane waker, and return `TimedOut` after
+/// a bounded interval. The caller's next progress pass is the enter that
+/// posts the CQEs.
 fn wait_ready<'a>(
     ios: impl Iterator<Item = &'a mut LiveIo>,
     waker: Option<&LiveReadWaker>,
@@ -2582,33 +2582,17 @@ impl LiveReadCache {
             });
         }
         let poll_requested = config.queue_geometry.poll_queues > 0;
-        let device_poll =
-            block_io_poll_at(std::path::Path::new("/sys/block"), &opened.namespace_path);
+        let device_poll = if poll_requested {
+            block_io_poll_at(std::path::Path::new("/sys/block"), &opened.namespace_path)
+        } else {
+            None
+        };
         let lane_polled = grant_ring_polled(poll_requested, device_poll);
-        if poll_requested && device_poll != Some(true) {
-            if let Some(counters) = &client.live_counters {
-                counters.record_lane_poll_unsupported_grant();
-            }
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                eprintln!(
-                    "live read lane: block device {} has queue/io_poll=0; this grant uses the interrupt ring",
-                    opened.namespace_path.display()
-                );
-            });
-        }
-        if lane_polled {
-            let Some(controller) = lease.evidence() else {
-                return Err(failed(format!(
-                    "polled lane ring requires controller geometry for controller {} namespace {}                      (nr_poll_queues={})",
-                    lease.binding().nqn,
-                    opened.namespace_path.display(),
-                    config.queue_geometry.poll_queues
-                )));
-            };
+        let poll_unsupported = poll_requested && device_poll != Some(true);
+        if lane_polled && let Some(controller) = lease.evidence() {
             if !polled_geometry_matches(&config.queue_geometry, &controller) {
                 return Err(failed(format!(
-                    "polled lane ring refused for controller {} namespace {}: controller has                      queue_count={} sqsize={}, expected {} and {} (nr_poll_queues={})",
+                    "polled lane ring refused for controller {} namespace {}: controller has queue_count={} sqsize={}, expected {} and {} (nr_poll_queues={})",
                     lease.binding().nqn,
                     opened.namespace_path.display(),
                     controller.queue_count,
@@ -2628,8 +2612,7 @@ impl LiveReadCache {
         .map_err(|error| {
             if lane_polled {
                 failed(format!(
-                    "polled lane ring refused for controller {} namespace {} \
-                     (nr_poll_queues={}): {error}",
+                    "polled lane ring refused for controller {} namespace {} (nr_poll_queues={}): {error}",
                     lease.binding().nqn,
                     opened.namespace_path.display(),
                     config.queue_geometry.poll_queues
@@ -2638,10 +2621,21 @@ impl LiveReadCache {
                 failed(error)
             }
         })?;
+        if poll_unsupported {
+            if let Some(counters) = &client.live_counters {
+                counters.record_lane_poll_unsupported_grant();
+            }
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                eprintln!(
+                    "live read lane: block device {} has queue/io_poll!=1; this grant uses the interrupt ring",
+                    opened.namespace_path.display()
+                );
+            });
+        }
         if lane_polled && !io.stats().ring_iopoll {
             return Err(failed(format!(
-                "polled lane ring did not negotiate IOPOLL for controller {} namespace {} \
-                 (nr_poll_queues={})",
+                "polled lane ring did not negotiate IOPOLL for controller {} namespace {} (nr_poll_queues={})",
                 lease.binding().nqn,
                 opened.namespace_path.display(),
                 config.queue_geometry.poll_queues

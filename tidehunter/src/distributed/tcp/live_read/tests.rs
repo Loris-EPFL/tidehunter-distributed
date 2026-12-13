@@ -2973,6 +2973,7 @@ fn a_grant_without_a_poll_capable_device_uses_the_interrupt_ring() {
     assert!(super::grant_ring_polled(true, Some(true)));
     assert!(!super::grant_ring_polled(true, Some(false)));
     assert!(!super::grant_ring_polled(true, None));
+    assert!(!super::grant_ring_polled(false, None));
     let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
     counters.record_lane_poll_unsupported_grant();
     assert_eq!(counters.counts().lane_poll_unsupported_grants, 1);

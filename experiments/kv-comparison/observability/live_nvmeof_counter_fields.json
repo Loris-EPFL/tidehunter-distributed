@@ -231,6 +231,7 @@
         "read_io_ns",
         "read_io_samples",
         "read_lane_pin_failures",
+        "lane_poll_unsupported_grants",
         "recovery_read_bytes",
         "recovery_read_ops",
         "resume_attempts",
