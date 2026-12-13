@@ -108,6 +108,10 @@ def load_exports(ready, export_root, source_root=None):
         path = root / source_path.relative_to(source)
         manifest_data, digest = trusted_json(str(path), with_hash=True)
         m = manage.manifest(path)
+        # The writer names the image; a manifest from an older producer may
+        # omit the name, which manage.manifest reads as image.wal. Compare on
+        # that same shape, so only a real difference counts as a change.
+        manifest_data.setdefault('file', 'image.wal')
         validated = dict(m)
         validated.pop('uuid_string')
         if validated != manifest_data:

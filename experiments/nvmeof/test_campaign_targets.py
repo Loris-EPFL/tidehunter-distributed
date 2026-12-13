@@ -65,7 +65,7 @@ class CampaignTargetsTests(unittest.TestCase):
 
     @unittest.skipUnless(os.geteuid() == 0 and Path('/run').is_dir(),
                          'requires root and a trusted /run directory')
-    def test_written_manifest_shape_round_trips_and_an_omitted_name_is_refused(self):
+    def test_written_manifest_shape_round_trips_and_an_omitted_name_defaults(self):
         with tempfile.TemporaryDirectory(prefix='nvmeof-shape-', dir='/run') as root:
             root = Path(root)
             exports = root / 'exports'
@@ -89,8 +89,16 @@ class CampaignTargetsTests(unittest.TestCase):
                               if key != 'uuid_string'}, manifest)
             del manifest['file']
             path.write_text(json.dumps(manifest, sort_keys=True) + '\n')
-            with self.assertRaisesRegex(ValueError, 'manifest changed during validation'):
-                campaign.load_exports(str(ready), str(exports), str(exports))
+            # A producer that omits the name is read as image.wal, the same
+            # default manage.manifest applies.
+            older = campaign.load_exports(str(ready), str(exports), str(exports))
+            self.assertEqual(older[0]['nqn'], manifest['nqn'])
+            # Any other difference is still a change during validation.
+            changed = {**manifest, 'file': 'image.wal', 'image_len': 8192,
+                       'uuid_string': str(uuid.uuid4())}
+            with patch.object(campaign.manage, 'manifest', return_value=changed):
+                with self.assertRaisesRegex(ValueError, 'manifest changed during validation'):
+                    campaign.load_exports(str(ready), str(exports), str(exports))
 
     @unittest.skipUnless(os.geteuid() == 0 and Path('/run').is_dir(),
                          'requires root and a trusted /run directory')
