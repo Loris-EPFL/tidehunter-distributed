@@ -37,7 +37,6 @@ for path in (ROOT / "experiments", ROOT / "experiments/kv-comparison"):
 
 import cloud_campaign  # noqa: E402
 import local_dry_run_targets as targets  # noqa: E402
-import nvme_campaign_owner as owner  # noqa: E402
 import nvmeof_path_probe as probe  # noqa: E402
 
 NVMET = Path("/sys/kernel/config/nvmet")
@@ -186,6 +185,7 @@ def prepare_tier(binary, args, tier, poll_queues, index):
         path.mkdir(mode=0o700)
     state = targets.KERNEL_PORT_STATE
     state.mkdir(mode=0o700, exist_ok=True)
+    import nvme_campaign_owner as owner
     owner._trusted_dir(state)
     deadline = time.monotonic() + 120
     control_port, service, commissioning, claim = targets._kernel_live_ports(
