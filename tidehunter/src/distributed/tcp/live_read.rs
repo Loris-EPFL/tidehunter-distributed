@@ -330,9 +330,9 @@ pub(crate) fn block_io_poll_at(
 }
 
 /// The ring choice for one grant. A missing attribute is not an assumption of
-/// support: production uses the interrupt ring and counts the grant. Tests
-/// have no sysfs block device, so only `cfg(test)` keeps their configured
-/// polled ring; the fake-sysfs test still exercises `None` explicitly.
+/// support: production uses the interrupt ring and counts the grant. The
+/// caller gives `cfg(test)` fixtures without a sysfs device their configured
+/// ring; the fake-sysfs test still exercises `None` explicitly.
 pub(crate) fn grant_ring_polled(requested: bool, device_poll: Option<bool>) -> bool {
     requested && device_poll.unwrap_or(cfg!(test))
 }
@@ -2587,21 +2587,27 @@ impl LiveReadCache {
         } else {
             None
         };
-        let lane_polled = grant_ring_polled(poll_requested, device_poll);
-        let poll_unsupported = poll_requested && device_poll != Some(true);
-        if lane_polled && let Some(controller) = lease.evidence() {
-            if !polled_geometry_matches(&config.queue_geometry, &controller) {
-                return Err(failed(format!(
-                    "polled lane ring refused for controller {} namespace {}: controller has queue_count={} sqsize={}, expected {} and {} (nr_poll_queues={})",
-                    lease.binding().nqn,
-                    opened.namespace_path.display(),
-                    controller.queue_count,
-                    controller.sqsize,
-                    config.queue_geometry.io_queues + config.queue_geometry.poll_queues + 1,
-                    config.queue_geometry.queue_size - 1,
-                    config.queue_geometry.poll_queues
-                )));
-            }
+        let fixture_missing = cfg!(test) && device_poll.is_none();
+        let lane_polled = if fixture_missing {
+            poll_requested
+        } else {
+            grant_ring_polled(poll_requested, device_poll)
+        };
+        let poll_unsupported = poll_requested && device_poll != Some(true) && !fixture_missing;
+        if lane_polled
+            && let Some(controller) = lease.evidence()
+            && !polled_geometry_matches(&config.queue_geometry, &controller)
+        {
+            return Err(failed(format!(
+                "polled lane ring refused for controller {} namespace {}: controller has queue_count={} sqsize={}, expected {} and {} (nr_poll_queues={})",
+                lease.binding().nqn,
+                opened.namespace_path.display(),
+                controller.queue_count,
+                controller.sqsize,
+                config.queue_geometry.io_queues + config.queue_geometry.poll_queues + 1,
+                config.queue_geometry.queue_size - 1,
+                config.queue_geometry.poll_queues
+            )));
         }
         let mut io = LiveIo::new(
             namespace.clone(),
