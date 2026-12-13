@@ -2315,7 +2315,10 @@ class KernelProbeReportTests(unittest.TestCase):
         directory = root / "cases" / job["case_id"]
         directory.mkdir(parents=True)
         phase = directory / "phase_timing.json"
-        phase.write_text(json.dumps({"schema_version": 1, "case_id": job["case_id"], "spans": []}))
+        # The controller times the floor target prewrite as its own phase span.
+        spans = ([{"operation": "prewrite", "host_index": 0, "monotonic_start_ns": 1, "monotonic_end_ns": 2,
+                   "status": "completed"}] if job["case_kind"] == "nvmeof_floor" else [])
+        phase.write_text(json.dumps({"schema_version": 1, "case_id": job["case_id"], "spans": spans}))
         receipt = {"job": job, "status": "completed", "raw_artifacts_validated": False,
                    "artifacts_sha256": {}, "measurement_evidence": {}, "counter_evidence": {},
                    "phase_timing": {"path": phase.name,
