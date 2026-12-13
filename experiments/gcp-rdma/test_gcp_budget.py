@@ -220,6 +220,17 @@ class WeeklySettlement(unittest.TestCase):
         self.assertIsNone(gcp_budget.recorded_spend_cents(store, run))
         self.assertEqual(gcp_budget.effective_cents(store, run, self._row()), 1000)
 
+    def test_a_lifecycle_state_without_a_matching_run_id_has_no_children(self):
+        store = Store()
+        run = 'bench-' + 'c' * 16
+        store.put('runs/' + run + '/lifecycle/state.json', json.dumps(
+            {'instances': []}).encode())
+        self.assertIsNone(gcp_budget.recorded_spend_cents(store, run))
+        self.assertEqual(gcp_budget.effective_cents(store, run, self._row()), 1000)
+        store.put('runs/' + run + '/lifecycle/state.json', json.dumps(
+            {'run_id': 'bench-' + 'd' * 16, 'instances': []}).encode())
+        self.assertIsNone(gcp_budget.recorded_spend_cents(store, run))
+
     def test_only_the_current_week_is_computed(self):
         store = TrackingStore()
         older, current = 'bench-' + '7' * 16, 'bench-' + '8' * 16

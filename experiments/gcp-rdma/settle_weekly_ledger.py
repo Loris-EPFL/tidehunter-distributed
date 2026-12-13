@@ -101,6 +101,21 @@ def _remember(index, key, entry, rank):
         index[key] = entry
 
 
+def select_runs(ledger, week=None, runs=()):
+    """Narrow the ledger to one ISO week and/or named runs."""
+    selected = ledger['runs']
+    if week is not None:
+        selected = {run_id: row for run_id, row in selected.items()
+                    if row['week'] == week}
+    if runs:
+        missing = set(runs) - set(selected)
+        if missing:
+            raise ValueError('selected runs are not in the ledger or week: '
+                             + ', '.join(sorted(missing)))
+        selected = {run_id: selected[run_id] for run_id in runs}
+    return {'version': 1, 'runs': selected}
+
+
 def index_evidence(paths, *, max_files=MAX_FILES, max_bytes=MAX_BYTES):
     """Index parent states, fleet states and instance control entries."""
     parents, fleets, control = {}, {}, {}
@@ -306,6 +321,9 @@ def main(argv=None):
                         help='write immutable spend receipts for verified runs')
     parser.add_argument('--json', action='store_true', help='one JSON row per line')
     parser.add_argument('--report', type=Path, help='write all rows as one JSON array')
+    parser.add_argument('--week', help='settle rows of this ISO week only')
+    parser.add_argument('--run', action='append', default=[],
+                        help='settle this run id only; repeatable')
     args = parser.parse_args(argv)
 
     store = None
@@ -324,6 +342,10 @@ def main(argv=None):
     else:
         parser.error('one of --ledger and --from-store is required')
 
+    try:
+        ledger = select_runs(ledger, args.week, args.run)
+    except ValueError as exc:
+        parser.error(str(exc))
     parents, fleets, control = index_evidence(args.evidence)
     rows = settle(ledger, parents, fleets, control, store=store, write=args.write)
     for row in rows:
