@@ -38,6 +38,12 @@ mod tls_material;
 /// admit that host instead.
 pub(super) const LIVE_HOST_NQN: &str = "nqn.2026-01.test:pipeline";
 
+/// Coordinator and owner deadline of the fixtures. `PROGRESS_CAP` is the
+/// shared test bound for a single cluster; a suite that opens many clusters at
+/// once on one host can starve a handshake past it, so the fixture overrides
+/// the bound it controls. Production values are untouched.
+const FIXTURE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Default live client of the fixture: the leased route at the fixture tier,
 /// with caller-inline reads on as in production. A test that needs reads
 /// only through the lane worker sets `inline_reads = false` with a reason.
@@ -89,7 +95,8 @@ pub(super) fn coordinator_config(
         },
         endpoints: Vec::new(),
         tls,
-        timeout: PROGRESS_CAP,
+        // The progress-lane connect uses `config.timeout`; see `FIXTURE_DEADLINE`.
+        timeout: FIXTURE_DEADLINE,
         admission_timeout: None,
         max_admitted_batches: max_batches,
         max_pending_batches: 64,
@@ -180,7 +187,8 @@ pub(super) fn trusted_owner_host_config(root: PathBuf) -> OwnerHostConfig {
 
 pub(super) fn owner_limits() -> TcpLimits {
     TcpLimits {
-        io_timeout: PROGRESS_CAP,
+        // The owner side of the same fixture budget; see `FIXTURE_DEADLINE`.
+        io_timeout: FIXTURE_DEADLINE,
         ..TcpLimits::default()
     }
 }
