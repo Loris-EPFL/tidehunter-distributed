@@ -454,6 +454,73 @@ class PathProbeGuestTests(unittest.TestCase):
             self.assertEqual(manifest["file"], "floor-scratch.bin")
             self.assertEqual(result["targets"], {"phase": "published"})
 
+    def test_diag1_kernel_cells_pass_the_real_guest_export_guard(self):
+        path = HERE.parent / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
+        jobs = json.loads(path.read_text())["jobs"]
+        self.assertEqual(len(jobs), 6)
+        self.assertEqual({job["case_kind"] for job in jobs},
+                         {"nvmeof_floor", "nvmeof_stage_trace"})
+        for job in jobs:
+            with self.subTest(case=job["case_id"]):
+                config = config_fixture()
+                config["spec"]["mode"] = "focused"
+                config["repository_root"] = str(HERE.parents[1])
+                request = {"index": job["owner_index"],
+                           "action": "nvmeof_floor_export",
+                           "case_id": job["case_id"], "job": job,
+                           "quiescent": True, "timeout": 60,
+                           "address": "10.0.0.2"}
+                created = []
+                with tempfile.TemporaryDirectory() as tmp:
+                    config["fleet"]["data_root"] = tmp
+                    with patch.object(controller, "verify_local_identity",
+                                      return_value={"instanceId": "i-1"}), \
+                            patch.object(controller, "guarded",
+                                         side_effect=lambda path, root, **kw: Path(path)), \
+                            patch.object(controller, "write_floor_image",
+                                         side_effect=lambda path, size: created.append(
+                                             (Path(path), size))), \
+                            patch.object(controller, "command",
+                                         return_value=json.dumps({"phase": "published"})):
+                        result = controller.guest_operation(config, request, {})
+                    export = Path(tmp) / "floors" / job["case_id"] / "export-0"
+                    manifest = json.loads((export / "manifest.json").read_text())
+                self.assertEqual(result["targets"], {"phase": "published"})
+                self.assertEqual(result["exports"][0]["image_len"], result["image_bytes"])
+                self.assertGreaterEqual(result["image_bytes"],
+                                        controller.FLOOR_IMAGE_MIN_BYTES)
+                self.assertEqual(manifest["image_len"], result["image_bytes"])
+                self.assertEqual(len(created), 1)
+                if (job["case_kind"] == "nvmeof_floor"
+                        and job["workload"]["rw"] == "write"):
+                    self.assertEqual(manifest["file"], "floor-scratch.bin")
+                    self.assertEqual(created[0][0].name, "floor-scratch.bin")
+                else:
+                    self.assertNotIn("file", manifest)
+                    self.assertEqual(created[0][0].name, "image.wal")
+
+    def test_trace_export_keeps_the_owner_and_quiescence_guard(self):
+        path = HERE.parent / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
+        job = next(item for item in json.loads(path.read_text())["jobs"]
+                   if item["case_kind"] == "nvmeof_stage_trace")
+        config = config_fixture()
+        config["spec"]["mode"] = "focused"
+        config["repository_root"] = str(HERE.parents[1])
+        base = {"index": job["owner_index"], "action": "nvmeof_floor_export",
+                "case_id": job["case_id"], "job": job, "quiescent": True,
+                "timeout": 60, "address": "10.0.0.2"}
+        with tempfile.TemporaryDirectory() as tmp:
+            config["fleet"]["data_root"] = tmp
+            with patch.object(controller, "verify_local_identity",
+                              return_value={"instanceId": "i-1"}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, root, **kw: Path(path)):
+                for change in ({"quiescent": False},
+                               {"index": job["owner_index"] + 1}):
+                    with self.assertRaisesRegex(controller.SafetyError,
+                                                "owned quiescent owner"):
+                        controller.guest_operation(config, {**base, **change}, {})
+
 
 class PathProbeRouteTests(unittest.TestCase):
     def test_read_floor_route_exports_and_cleans_on_the_owner(self):
