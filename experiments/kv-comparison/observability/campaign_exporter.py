@@ -70,6 +70,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "extent_preleases", "extent_switch_waits", "leased_eventfd_unavailable",
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
     "leased_worker_spin_hits", "leased_worker_spin_skips",
+    # Opt-in hand-off spins: worker inbox and caller ack, hit and skip.
+    "leased_inbox_spin_hits", "leased_inbox_spin_skips",
+    "leased_ack_spin_hits", "leased_ack_spin_skips",
     "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
     "leased_flush_bytes",
     "leased_page_bytes", "leased_pages", "leased_packed_overlapped_writes",

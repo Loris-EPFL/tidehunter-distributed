@@ -242,3 +242,68 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         3.0
     );
 }
+
+/// The opt-in hand-off spins export both outcomes: every row exists at zero
+/// before a cell opts in, and each accessor moves only its own row.
+#[test]
+fn handoff_spin_rows_export_hit_and_skip() {
+    let metrics = LiveNvmeMetrics::new();
+    let producer = metrics.register().unwrap();
+    let registry = prometheus::Registry::new();
+    register(&registry, metrics.clone()).unwrap();
+    let names = [
+        "leased_inbox_spin_hits_total",
+        "leased_inbox_spin_skips_total",
+        "leased_ack_spin_hits_total",
+        "leased_ack_spin_skips_total",
+    ];
+    {
+        let families = registry.gather();
+        let counter = |name: &str| {
+            let full = format!("tidehunter_nvmeof_live_{name}");
+            families
+                .iter()
+                .find(|family| family.name() == full)
+                .unwrap_or_else(|| panic!("{name} is exported"))
+                .metric[0]
+                .counter
+                .as_ref()
+                .unwrap()
+                .value()
+        };
+        for name in names {
+            assert_eq!(counter(name), 0.0, "{name} exists at zero without opt-in");
+        }
+    }
+    producer.record_leased_inbox_spin_hit();
+    producer.record_leased_inbox_spin_hit();
+    producer.record_leased_inbox_spin_skip();
+    producer.record_leased_ack_spin_hit();
+    producer.record_leased_ack_spin_skip();
+    producer.record_leased_ack_spin_skip();
+    let families = registry.gather();
+    let counter = |name: &str| {
+        let full = format!("tidehunter_nvmeof_live_{name}");
+        families
+            .iter()
+            .find(|family| family.name() == full)
+            .unwrap_or_else(|| panic!("{name} is exported"))
+            .metric[0]
+            .counter
+            .as_ref()
+            .unwrap()
+            .value()
+    };
+    for (name, expected) in [
+        (names[0], 2.0),
+        (names[1], 1.0),
+        (names[2], 1.0),
+        (names[3], 2.0),
+    ] {
+        assert_eq!(
+            counter(name),
+            expected,
+            "{name} counts its own outcome only"
+        );
+    }
+}
