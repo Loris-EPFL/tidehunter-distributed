@@ -212,8 +212,9 @@ class FairMatrix(unittest.TestCase):
     def test_a_plan_window_crossing_the_stop_is_refused(self):
         window = fair_campaign.fleet_plan(
             fair_campaign.ordered_fleets("cloud-fit")[0])[0]
+        stop = fair_campaign.fair_budget_document()["campaign"]["watch_stop_usd"]
         with self.assertRaisesRegex(ValueError, "stop"):
-            fair_campaign.admit_window(window, spent_cents=290 * 100 - 1)
+            fair_campaign.admit_window(window, spent_cents=int(stop * 100) - 1)
 
     def test_fair_budget_admission_is_mandatory_and_exact(self):
         window = fair_campaign.fleet_plan(
@@ -221,34 +222,36 @@ class FairMatrix(unittest.TestCase):
         spec = window["spec"]
         skips = window["skip_case_ids"]
         fair = fair_campaign.fair_budget_document()
+        stop = fair["campaign"]["watch_stop_usd"]
         with self.assertRaisesRegex(ValueError, "own budget"):
-            fair_campaign.admit_window_budget(spec, skips, None, 290.0)
+            fair_campaign.admit_window_budget(spec, skips, None, stop)
         with self.assertRaisesRegex(ValueError, "watch stop"):
-            fair_campaign.admit_window_budget(spec, skips, fair, 495.0)
-        admitted = fair_campaign.admit_window_budget(spec, skips, fair, 290.0)
-        self.assertEqual(admitted["watch_stop_usd"], 290.0)
+            fair_campaign.admit_window_budget(spec, skips, fair, stop + 205.0)
+        admitted = fair_campaign.admit_window_budget(spec, skips, fair, stop)
+        self.assertEqual(admitted["watch_stop_usd"], stop)
         second = fair_campaign.plan("cloud-fit")["windows"][1]
         low = {"campaign": {**fair["campaign"], "spent_usd": 0.0}}
         if second["budget"]["spent_cents"] > 0:
             with self.assertRaisesRegex(ValueError, "below the plan"):
                 fair_campaign.admit_window_budget(
-                    second["spec"], second["skip_case_ids"], low, 290.0)
+                    second["spec"], second["skip_case_ids"], low, stop)
         tampered = json.loads(json.dumps(spec))
         tampered["seed"] = 1776
         with self.assertRaisesRegex(ValueError, "reviewed plan"):
-            fair_campaign.admit_window_budget(tampered, skips, fair, 290.0)
+            fair_campaign.admit_window_budget(tampered, skips, fair, stop)
 
     def test_fair_budget_forgery_is_refused(self):
         window = fair_campaign.fleet_plan(
             fair_campaign.ordered_fleets("cloud-fit")[0])[0]
         spec, skips = window["spec"], window["skip_case_ids"]
         fair = fair_campaign.fair_budget_document()
+        stop = fair["campaign"]["watch_stop_usd"]
         for key, value in (("cap_usd", 99999.0),
                            ("nanodollars_per_host_hour", 1),
                            ("ceiling_numer", 1)):
             forged = {"campaign": {**fair["campaign"], key: value}}
             with self.assertRaisesRegex(ValueError, "reviewed budget"):
-                fair_campaign.admit_window_budget(spec, skips, forged, 290.0)
+                fair_campaign.admit_window_budget(spec, skips, forged, stop)
 
     def test_a_fair_window_spec_is_pinned(self):
         window = fair_campaign.fleet_plan(
@@ -910,6 +913,27 @@ class FairMatrix(unittest.TestCase):
             else:
                 self.assertEqual(job["workload"]["iodepth"], 1)
                 self.assertEqual(set(job["roles"]), {"coordinator", "owner"})
+
+    def test_the_inbox_spin_arm_is_opt_in_and_inbox_only(self):
+        self.assertFalse(any(job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM
+                             for job in fair_campaign.matrix("next")))
+        profile = dict(fair_campaign.PROFILES["next"])
+        profile["spin_ab"] = True
+        fair_campaign.PROFILES["tmp-spin"] = profile
+        try:
+            jobs = fair_campaign.matrix("tmp-spin")
+        finally:
+            del fair_campaign.PROFILES["tmp-spin"]
+        arms = [job for job in jobs
+                if job.get("fair_arm") == fair_campaign.INBOX_SPIN_ARM]
+        self.assertEqual(len(arms), 3)
+        controls = {job["case_id"] for job in jobs
+                    if job.get("fair_role") == "source"}
+        for arm in arms:
+            self.assertEqual(arm["remote_config_overrides"],
+                             {"inbox_spin_us": 20, "ack_spin_us": 0})
+            self.assertIn(arm["fair_control_case"], controls)
+            self.assertIn(arm.get("live_poll_queues"), (None, 0))
 
     def test_poll_qualification_reads_the_lane_grant_counter(self):
         self.assertEqual(cloud_campaign.poll_unsupported_grants(
