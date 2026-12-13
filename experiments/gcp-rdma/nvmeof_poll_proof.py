@@ -93,6 +93,26 @@ def configfs_inventory():
     }
 
 
+def controller_inventory():
+    """Geometry and identity of every host NVMe controller, for failure evidence."""
+    rows = []
+    for controller in sorted(SYSFS_NVME.glob("nvme*")):
+        def read(name):
+            try:
+                return (controller / name).read_text().strip()
+            except OSError:
+                return None
+        rows.append({
+            "controller": controller.name,
+            "transport": read("transport"),
+            "address": read("address"),
+            "subsysnqn": read("subsysnqn"),
+            "queue_count": read("queue_count"),
+            "sqsize": read("sqsize"),
+        })
+    return rows
+
+
 def force_configfs_cleanup(port_id, before, database_ids=()):
     """Remove only this run's target port and the subsystems it created.
 
@@ -358,6 +378,7 @@ def run_tier(binary, args, prepared):
         owner = start_owner(binary, prepared["launch_path"], directory / "owner.log")
         wait_ready(owner, launch, 60)
         receipt = cloud_campaign.read_owner_receipt(launch)
+        record["controllers_before_client"] = controller_inventory()
         record["durability_receipt"] = receipt
         if args.trace:
             armed = subprocess.run(
@@ -466,6 +487,7 @@ def run_tier(binary, args, prepared):
             record["errors"].append("initiator controllers remain")
         if record["configfs_restored"] and not record["controllers_remaining"]:
             Path(prepared["claim"]).unlink(missing_ok=True)
+        record["controllers_after_client"] = controller_inventory()
         record["passed"] = not record["errors"]
     return record
 
