@@ -103,7 +103,7 @@ class CampaignTargetsTests(unittest.TestCase):
             path = manifest_dir / 'manifest.json'
             manifest = {'version': 1, 'nqn': 'nqn.2026-10.org.tidehunter:test',
                         'nsid': 1, 'image_len': 4096, 'block_size': 4096,
-                        'export_uuid': list(range(16)),
+                        'export_uuid': list(range(16)), 'file': 'image.wal',
                         'catalog': [{'record': 'x' * 520}] * 65536}
             with path.open('w') as stream:
                 json.dump(manifest, stream, separators=(',', ':'))
