@@ -614,10 +614,6 @@ impl ClientWorker {
                                         );
                                         if let Some(counters) = client.live_counters() {
                                             counters.record_submit_ready_left(left, frame_full);
-                                            counters.record_leased_frame_shape(
-                                                members.len() as u64,
-                                                client.leased_flights_in_flight() as u64,
-                                            );
                                         }
                                         // One sampled request per frame, as one owner
                                         // append request was before R3.
@@ -844,10 +840,6 @@ impl ClientWorker {
                                 );
                                 if let Some(counters) = client.live_counters() {
                                     counters.record_deferred_submit();
-                                    counters.record_leased_frame_shape(
-                                        members.len() as u64,
-                                        client.leased_flights_in_flight() as u64,
-                                    );
                                 }
                                 if profile_enabled {
                                     profile_requests += 1;

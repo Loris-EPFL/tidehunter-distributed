@@ -1214,9 +1214,10 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_flush_samples",
     "leased_flush_covered_frames",
     "leased_flush_bytes",
-    // Packed layout: device bytes of whole-page writes and the page count they
-    // took (write amplification, distinct from `leased_bytes`' released file
-    // bytes). Both are monotonic `fetch_add` counters.
+    // Packed layout: bytes submitted in whole-page writes to the owner
+    // namespace and the page count they took (write amplification, distinct
+    // from `leased_bytes`' released file bytes). Neither is the owner
+    // block-device delta. Both are monotonic `fetch_add` counters.
     "leased_page_bytes",
     "leased_pages",
     "leased_packed_overlapped_writes",

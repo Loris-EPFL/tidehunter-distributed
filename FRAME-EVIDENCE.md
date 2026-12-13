@@ -48,8 +48,9 @@ Recorded once per released leased frame, all `Relaxed` evidence counters:
   3585-4095 bytes of the last block. Packed frames keep no such fill.
 
 `leased_bytes` stays the file bytes of released frames (block-rounded in the
-block layout, exact in the packed layout); `leased_page_bytes` stays the device
-bytes of packed page writes.
+block layout, exact in the packed layout); `leased_page_bytes` stays the bytes
+submitted in packed page writes to the owner namespace, not the block-device
+delta.
 
 ## Block layout
 
@@ -109,7 +110,7 @@ one per frame.
 The exact-length frame removes the 4 KiB per-frame file padding (file bytes
 equal encoded bytes), but each 240-byte frame is followed by a whole-page write
 in this closed loop: one page write per frame, `page_bytes/payload = 45.0`, and
-94.4% of the device bytes are page padding (`(page_bytes - encoded)/page_bytes`).
+94.4% of the submitted page bytes are padding (`(page_bytes - encoded)/page_bytes`).
 Packing reduces the file padding that the block layout shows (94.14% to 0) but
 not the device amplification on this route.
 

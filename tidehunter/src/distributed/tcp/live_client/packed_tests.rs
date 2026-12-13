@@ -402,8 +402,8 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
 #[test]
 fn a_fully_written_mid_page_frontier_is_not_flushable() {
     // With nothing appended above the frontier the page prefix is already on
-    // disk. A flush there would only add device bytes and hold a page write in
-    // flight, so the switch could never observe a settled page.
+    // disk. A flush there would only add submitted page bytes and hold a page
+    // write in flight, so the switch could never observe a settled page.
     let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
     let mut scripted = ScriptedPages::new(fixture);
     let mut sequence = 1;
@@ -456,11 +456,11 @@ fn target_inflight_one_reproduces_the_serial_page_sequence() {
     assert!(scripted.pages.can_flush(2), "the default admits a second");
 }
 
-/// File and device write amplification are read from the production counters,
-/// not computed from a model: `leased_bytes` is exact file bytes of released
-/// frames and `leased_page_bytes` is what the namespace received.
+/// File and submitted write amplification are read from the production
+/// counters, not computed from a model: `leased_bytes` is exact file bytes of
+/// released frames and `leased_page_bytes` is what the namespace received.
 #[test]
-fn pack_mode_measures_file_and_device_write_amplification() {
+fn pack_mode_measures_file_and_submitted_write_amplification() {
     let fixture = Fixture::native_geometry();
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
@@ -518,23 +518,23 @@ fn pack_mode_measures_file_and_device_write_amplification() {
     }
     let after = client.live_counters().expect("live counters").counts();
     let file = after.leased_bytes - before.leased_bytes;
-    let device = after.leased_page_bytes - before.leased_page_bytes;
+    let submitted = after.leased_page_bytes - before.leased_page_bytes;
     assert_eq!(
         file, expected_file,
         "leased_bytes is the exact packed file bytes"
     );
     assert!(
-        device.is_multiple_of(4096),
-        "packed page writes are whole blocks: {device}"
+        submitted.is_multiple_of(4096),
+        "packed page writes are whole blocks: {submitted}"
     );
     let padded = expected_file.div_ceil(4096) * 4096;
     assert!(
-        device >= padded,
-        "every file page reached the device: device={device} padded={padded}"
+        submitted >= padded,
+        "every file page was submitted: submitted={submitted} padded={padded}"
     );
     assert!(
-        device <= padded + values.len() as u64 * 4096,
-        "one flush may rewrite its page at most once: device={device} padded={padded}"
+        submitted <= padded + values.len() as u64 * 4096,
+        "one flush may rewrite its page at most once: submitted={submitted} padded={padded}"
     );
     assert!(
         file < values.len() as u64 * 4096,
@@ -545,6 +545,147 @@ fn pack_mode_measures_file_and_device_write_amplification() {
         file_wa < 1.2,
         "packed file WA over 64 B..8 KiB is {file_wa:.3}, expected below 1.2"
     );
+}
+
+/// One seal-shape sample per sealed frame in both layouts, with the member
+/// sum equal to the values the frames carry. The frames carry fewer batches
+/// than values, so a batch count cannot pass as the member count. A second
+/// sample per packed frame would double `leased_seal_samples` and halve the
+/// reported values per frame.
+#[test]
+fn seal_shape_samples_each_frame_once_in_both_layouts() {
+    use crate::distributed::nvmeof::live_metrics::{FRAME_MEMBER_BUCKETS, LiveNvmeCounters};
+    for packing in [FramePacking::Off, FramePacking::Pack] {
+        let fixture = Fixture::native_geometry();
+        let shape =
+            crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+        let mut client = fixture.writer();
+        client.set_frame_packing(packing);
+        let timeline = WriteTimeline::default();
+        let before = client.live_counters().expect("live counters").counts();
+        let mut expected_members = 0u64;
+        let mut expected_batches = 0u64;
+        let mut expected_buckets = [0u64; FRAME_MEMBER_BUCKETS];
+        let mut sequence = 0u64;
+        // (values, batches) per frame: 1/1, 2/2, 3/1 and 4/2. A duplicated
+        // sample fails the sample count; a batch count recorded as the member
+        // sum fails the sum and the mean.
+        for (members, batch_count) in [(1u64, 1usize), (2, 2), (3, 1), (4, 2)] {
+            let mut batches = Vec::with_capacity(batch_count);
+            let mut remaining = members;
+            for index in 0..batch_count {
+                sequence += 1;
+                let take = remaining.div_ceil((batch_count - index) as u64);
+                remaining -= take;
+                batches.push(batch_with_values(
+                    &fixture,
+                    &shape,
+                    &fixture.config.partition,
+                    sequence,
+                    take,
+                ));
+            }
+            expected_members += members;
+            expected_batches += u64::try_from(batch_count).expect("batch count fits");
+            expected_buckets[LiveNvmeCounters::frame_member_bucket(members)] += 1;
+            match client
+                .submit_leased_group(1, batches, &timeline, 2, true, false)
+                .expect("sealed frame")
+            {
+                LeasedSubmit::Submitted(_) => {}
+                LeasedSubmit::Deferred(_) => {
+                    panic!("{packing:?}: a {members}-value frame deferred with four free slots")
+                }
+            }
+            let mut released = Vec::new();
+            client
+                .drain_leased_flights(&mut released, Some(&timeline))
+                .expect("frame completes");
+            assert_eq!(
+                released.len(),
+                1,
+                "{packing:?}: one frame releases per seal, got {}",
+                released.len()
+            );
+        }
+        assert_ne!(
+            expected_batches, expected_members,
+            "the frames must carry fewer batches than values"
+        );
+        let after = client.live_counters().expect("live counters").counts();
+        let samples = after.leased_seal_samples - before.leased_seal_samples;
+        let members = after.leased_seal_members - before.leased_seal_members;
+        assert_eq!(
+            samples, 4,
+            "{packing:?}: one seal sample per frame, got {samples}"
+        );
+        assert_eq!(
+            members, expected_members,
+            "{packing:?}: the member sum is the values sealed, got {members}"
+        );
+        let values_per_frame = members as f64 / samples as f64;
+        let expected_per_frame = expected_members as f64 / 4.0;
+        assert!(
+            (values_per_frame - expected_per_frame).abs() < f64::EPSILON,
+            "{packing:?}: members per sample is {values_per_frame}, expected {expected_per_frame}"
+        );
+        for (bucket, expected) in expected_buckets.iter().enumerate() {
+            let recorded = after.leased_frame_member_buckets[bucket]
+                - before.leased_frame_member_buckets[bucket];
+            assert_eq!(
+                recorded, *expected,
+                "{packing:?}: member histogram bucket {bucket} disagrees"
+            );
+        }
+        assert_eq!(
+            after.leased_frame_batches - before.leased_frame_batches,
+            expected_batches,
+            "{packing:?}: the batch histogram counts every sealed batch"
+        );
+    }
+}
+
+/// One fixture batch rebuilt with `members` distinct-key puts, so one batch and
+/// one frame value are different units.
+fn batch_with_values(
+    fixture: &Fixture,
+    shape: &crate::key_shape::KeyShape,
+    config: &crate::distributed::storage::PartitionConfig,
+    sequence: u64,
+    members: u64,
+) -> CompleteBatch {
+    let base = fixture.batch(sequence);
+    let (keyspace, key) = base
+        .mutations()
+        .iter()
+        .find_map(|mutation| match mutation {
+            Mutation::Put { keyspace, key, .. } => Some((*keyspace, key.clone())),
+            _ => None,
+        })
+        .expect("the fixture batch carries a put");
+    let mutations = (0..members)
+        .map(|index| {
+            // The fixture shape fixes the key length, so replace the last byte
+            // instead of appending: key0, key1, ... are distinct fixed-length
+            // keys in one batch.
+            let mut member_key = key.to_vec();
+            let last = member_key.last_mut().expect("the fixture key is nonempty");
+            *last = b'0' + u8::try_from(index).expect("member index fits a byte");
+            Mutation::Put {
+                keyspace,
+                key: member_key.into(),
+                value: vec![7u8; 32].into(),
+            }
+        })
+        .collect();
+    CompleteBatch::new(
+        shape,
+        base.id(),
+        base.version(),
+        mutations,
+        config.batch_limits,
+    )
+    .expect("multi-member batch")
 }
 
 fn submit_packed(

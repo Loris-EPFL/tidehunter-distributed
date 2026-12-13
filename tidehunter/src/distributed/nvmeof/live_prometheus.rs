@@ -162,7 +162,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "leased_page_bytes_total",
             c.leased_page_bytes,
             false,
-            "Device bytes written by packed page writes (write amplification numerator)",
+            "Bytes submitted in packed page writes to the owner namespace (write amplification numerator)",
         ),
         (
             "leased_pages_total",
@@ -438,19 +438,19 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "leased_seal_members_total",
             c.leased_seal_members,
             false,
-            "Complete batches carried by submitted leased frames",
+            "Member values carried by sealed leased frames",
         ),
         (
             "leased_seal_samples_total",
             c.leased_seal_samples,
             false,
-            "Submitted leased frames whose member count was recorded",
+            "Sealed leased frames whose member count was recorded",
         ),
         (
             "leased_seal_members_max",
             c.max_leased_seal_members,
             true,
-            "Widest submitted leased frame by member count",
+            "Widest sealed leased frame by member count",
         ),
         (
             "leased_slots_in_flight_total",

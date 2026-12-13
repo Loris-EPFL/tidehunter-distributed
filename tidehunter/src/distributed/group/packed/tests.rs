@@ -383,8 +383,8 @@ fn flush_len_is_whole_pages_from_the_first_to_the_last_page() {
 #[test]
 fn packed_write_amplification_at_64_bytes_to_8_kib() {
     // File bytes are the exact frame lengths: packing removes the block
-    // padding. Device bytes are whole pages; the bound below charges one extra
-    // page for the final partial flush, which is the worst case of the
+    // padding. Submitted bytes are whole pages; the bound below charges one
+    // extra page for the final partial flush, which is the worst case of the
     // page-granular write policy.
     for value in [64usize, 256, 1024, 8 * 1024] {
         let (batch_limits, group_limits) = limits();
@@ -403,9 +403,9 @@ fn packed_write_amplification_at_64_bytes_to_8_kib() {
         let puts = frames.len() as u64;
         let value_bytes = puts * value as u64;
         let file_wa = file_bytes as f64 / value_bytes as f64;
-        let device_bytes = page_ceil(file_bytes) + PACKED_PAGE_BYTES;
-        let device_wa = device_bytes as f64 / value_bytes as f64;
-        let (file_limit, device_limit) = match value {
+        let submitted_bytes = page_ceil(file_bytes) + PACKED_PAGE_BYTES;
+        let submitted_wa = submitted_bytes as f64 / value_bytes as f64;
+        let (file_limit, submitted_limit) = match value {
             64 => (3.9, 20.0),
             256 => (1.75, 5.0),
             1024 => (1.2, 1.5),
@@ -416,8 +416,8 @@ fn packed_write_amplification_at_64_bytes_to_8_kib() {
             "value={value}: packed file WA {file_wa:.3} exceeds {file_limit}"
         );
         assert!(
-            device_wa <= device_limit,
-            "value={value}: packed device WA {device_wa:.3} exceeds {device_limit}"
+            submitted_wa <= submitted_limit,
+            "value={value}: packed submitted WA {submitted_wa:.3} exceeds {submitted_limit}"
         );
         // Below one page the block layout charges one 4 KiB frame per value;
         // packing must beat it. At 8 KiB the frame already spans pages, so the

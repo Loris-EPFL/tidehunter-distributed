@@ -209,8 +209,9 @@ counter_fields!(
     /// leased frames. Framing overhead is `leased_frame_encoded_bytes` minus
     /// this, and total amplification is `leased_bytes` over this.
     leased_payload_bytes,
-    /// Device bytes of packed page writes: the write amplification numerator,
-    /// distinct from `leased_bytes` (exact file bytes of released frames).
+    /// Bytes submitted in packed page writes to the owner namespace: the write
+    /// amplification numerator, distinct from `leased_bytes` (exact file bytes
+    /// of released frames). This is not the owner block-device delta.
     leased_page_bytes,
     /// Whole-page writes issued by packed mode. One flush may cover several
     /// frames, so this is not the frame count.
@@ -427,9 +428,9 @@ counter_fields!(
     /// Floor waits that parked on a shard instead of finding the watermark
     /// already covering them.
     floor_wait_parks,
-    /// Complete batches carried by one submitted leased frame (sum and sample
-    /// count; the ratio is batches per frame, the packing evidence) and the
-    /// widest frame of a producer.
+    /// Member values (mutations) carried by one sealed leased frame (sum and
+    /// sealed-frame count; the ratio is values per frame, the packing evidence)
+    /// and the widest frame of a producer.
     leased_seal_members,
     leased_seal_samples,
     max_leased_seal_members,
@@ -815,8 +816,8 @@ impl LiveNvmeCounters {
         // Relaxed: diagnostic evidence, not lane-state publication.
         self.read_lane_pin_failures.fetch_add(1, Ordering::Relaxed);
     }
-    /// One packed page write: `bytes` is what the device receives, which is a
-    /// whole number of exported blocks.
+    /// One packed page write: `bytes` is the range submitted to the owner
+    /// namespace, a whole number of exported blocks. It is not a device delta.
     pub fn record_leased_page(&self, bytes: u64) {
         // Relaxed: amplification evidence, not a stream ordering barrier.
         self.leased_pages.fetch_add(1, Ordering::Relaxed);
@@ -1188,10 +1189,12 @@ impl LiveNvmeCounters {
         self.publication_combine_gives_up.load(Ordering::Relaxed)
     }
 
-    /// One submitted leased frame: its member count (the packing evidence) and
-    /// the flights in flight after the submission (the window occupancy `p`).
+    /// One sealed leased frame: its member count (the mutation values it
+    /// carries, the packing evidence) and the flights in flight after the
+    /// submission (the window occupancy `p`). Exactly one call per sealed frame:
+    /// `leased_seal_samples` counts frames, not submissions.
     pub(crate) fn record_leased_frame_shape(&self, members: u64, flights: u64) {
-        // Relaxed: worker-local evidence, no payload ordering.
+        // Relaxed: independent evidence counters, no payload ordering.
         self.leased_seal_members
             .fetch_add(members, Ordering::Relaxed);
         self.leased_seal_samples.fetch_add(1, Ordering::Relaxed);
