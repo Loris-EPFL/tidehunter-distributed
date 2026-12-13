@@ -392,7 +392,14 @@ def reserve(store, run_id, cents, weekly_limit_cents, now=None):
         try:
             store.put(KEY, json.dumps(ledger, sort_keys=True).encode(), content_type='application/json', if_generation_match=generation)
             immutable_receipt(store, run_id, entry)
-            return report(ledger, date, week_key, store)
+            # The new row is committed. Build the response from the cached
+            # current-week amounts and the new quote, so a post-commit read
+            # failure cannot report the successful reservation as failed.
+            final = {rid: row['estimated_cents'] for rid, row in runs.items()}
+            final.update({rid: value for rid, value in amounts.items()
+                          if rid in final})
+            final[run_id] = cents
+            return _report(ledger, date, week_key, final)
         except ApiError as exc:
             if exc.status != 412:
                 raise

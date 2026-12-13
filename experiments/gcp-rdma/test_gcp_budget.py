@@ -58,6 +58,33 @@ class TrackingStore(Store):
         return super().list(prefix)
 
 
+class FailAfterLedgerPut(Store):
+    def __init__(self):
+        super().__init__()
+        self.fail_reads = False
+
+    def put(self, key, data, *, if_generation_match=None, **kwargs):
+        result = super().put(key, data, if_generation_match=if_generation_match, **kwargs)
+        if key == gcp_budget.KEY:
+            self.fail_reads = True
+        return result
+
+    def head(self, key):
+        if self.fail_reads:
+            raise gcp_api.ApiError(500, 'post-commit read failure')
+        return super().head(key)
+
+    def get(self, key, *, generation=None):
+        if self.fail_reads:
+            raise gcp_api.ApiError(500, 'post-commit read failure')
+        return super().get(key, generation=generation)
+
+    def list(self, prefix):
+        if self.fail_reads:
+            raise gcp_api.ApiError(500, 'post-commit read failure')
+        return super().list(prefix)
+
+
 class CampaignCap(unittest.TestCase):
     def test_the_reviewed_cap_and_spent_total_are_in_the_document(self):
         campaign = gcp_budget.load()['campaign']
@@ -201,6 +228,14 @@ class WeeklySettlement(unittest.TestCase):
         amounts = gcp_budget.week_amounts(store, runs, '2026-W50')
         self.assertEqual(amounts, {current: 1000})
         self.assertFalse(any(older in key for key in store.reads))
+
+    def test_a_post_commit_read_failure_keeps_the_reservation(self):
+        store = FailAfterLedgerPut()
+        now = dt.datetime(2026, 12, 11, 12, tzinfo=dt.timezone.utc)
+        report = gcp_budget.reserve(store, 'bench-' + 'a' * 16, 1455, 319300, now=now)
+        self.assertEqual(report['weekly'], 1455)
+        self.assertIn('bench-' + 'a' * 16, json.loads(
+            store.objects[gcp_budget.KEY][1])['runs'])
 
     def test_a_repeated_lifetime_receipt_is_identical(self):
         store = Store()
