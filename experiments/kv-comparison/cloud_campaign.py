@@ -5219,7 +5219,9 @@ def summarize_case(directory, *, local_mode=False):
         focused = analyze.admit_focused_artifacts(
             directory, job, receipt, completed=receipt.get("status") == "completed")
         value["focused_evidence"] = focused
-    standalone = job.get("case_kind") in ("fio_floor", "block_trace", "net_floor", "ssd_floor", "ssd_write_floor", "nvmeof_write_ceiling", "admission_options")
+    standalone = job.get("case_kind") in ("fio_floor", "block_trace", "net_floor", "ssd_floor", "ssd_write_floor",
+                                          "nvmeof_floor", "nvmeof_stage_trace",
+                                          "nvmeof_write_ceiling", "admission_options")
     owner_layout = job["backend"] in TRANSPORTS and "owner_count" in job
     owner_bindings = receipt.get("owner_durability_receipts")
     if (owner_layout and not standalone and receipt.get("status") == "completed"

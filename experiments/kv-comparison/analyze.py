@@ -849,7 +849,11 @@ def admit_focused_artifacts(directory, job, receipt, *, completed):
         required.add(_FOCUSED_ARTIFACTS[kind])
     if kind == "live_read" and isinstance(job.get("media"), dict):
         required.add("media_evidence")
-    if job.get("device_counters"):
+    # The fabric probes run no KV client and capture no device counters, so a
+    # fair probe cell that states the fleet-wide device_counters flag has no
+    # such artifact to admit; its evidence is the probe result.
+    standalone_probe = kind in ("nvmeof_floor", "nvmeof_stage_trace")
+    if job.get("device_counters") and not standalone_probe:
         required.add("device_counters")
     if kind == "write_wait_diagnostic" and job.get("write_wait_diagnostics", {}).get("enabled") is False and receipt.get("write_wait_metrics") is not None:
         raise ValueError("disabled write wait diagnostics cannot export counters")
