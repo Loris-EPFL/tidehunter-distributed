@@ -140,6 +140,13 @@ def manifest(path):
     return data
 
 
+def admit_writable_manifest(data, writable):
+    """A writable connect is bound to the reviewed scratch export only."""
+    if writable and data.get('file', 'image.wal') != 'floor-scratch.bin':
+        fail('writable connect requires the reviewed scratch export')
+    return data
+
+
 def image_for(path, data):
     image = path.parent / data.get('file', 'image.wal')
     st = image.lstat()
@@ -702,7 +709,8 @@ def host_connect(args):
     poll_queues = poll_queues_request(args)
     writable = bool(getattr(args, 'writable', False))
     readiness_evidence = preflight(args.transport, False)
-    m = manifest(Path(args.manifest))
+    m = admit_writable_manifest(manifest(Path(args.manifest)),
+                                bool(getattr(args, 'writable', False)))
     hostnqn = nqn(args.hostnqn)
     addr = str(ipaddress.ip_address(args.address))
     if not 1 <= args.service <= 65535:

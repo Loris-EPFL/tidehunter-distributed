@@ -799,6 +799,15 @@ class WritableArmTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     manage.manifest(path)
 
+    def test_writable_connect_requires_the_scratch_export(self):
+        manage.admit_writable_manifest({"file": "floor-scratch.bin"}, True)
+        manage.admit_writable_manifest({"file": "image.wal"}, False)
+        manage.admit_writable_manifest({}, False)
+        for value in ({}, {"file": "image.wal"}, {"file": "other.bin"}):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    manage.admit_writable_manifest(value, True)
+
     def test_host_guard_switches_between_read_only_and_writable(self):
         state = {"read_only": 1}
 
