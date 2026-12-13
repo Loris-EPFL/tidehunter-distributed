@@ -142,7 +142,10 @@ def _child_runs(store, run_id):
         raise
     entry = json.loads(store.get(key, generation=str(meta['generation'])))
     if entry.get('run_id') != run_id:
-        raise ValueError('lifecycle state does not match the ledger run')
+        # Some runs (for example the base-image build) store a state without a
+        # matching run id. Treat it as no children, never as a ledger failure:
+        # the run then keeps its full reservation.
+        return ()
     children = entry.get('children')
     if not isinstance(children, dict):
         # A flat child state has no children; it is not a parent mapping.

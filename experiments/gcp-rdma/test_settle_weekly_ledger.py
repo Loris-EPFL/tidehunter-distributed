@@ -239,6 +239,21 @@ class LedgerShapeTests(unittest.TestCase):
         self.assertEqual(stored, exported)
         self.assertEqual(stored['runs']['bench-' + '1' * 16]['week'], '2026-W50')
 
+    def test_week_and_run_selection(self):
+        document = settle_weekly_ledger.normalize_ledger({'entries': [
+            {'run_id': 'bench-' + '1' * 16, 'date': '2026-12-04',
+             'ceiling_cents': 100},
+            {'run_id': 'bench-' + '2' * 16, 'date': '2026-12-11',
+             'ceiling_cents': 200}]})
+        week = settle_weekly_ledger.select_runs(document, '2026-W50')
+        self.assertEqual(set(week['runs']), {'bench-' + '2' * 16})
+        one = settle_weekly_ledger.select_runs(
+            document, '2026-W50', ['bench-' + '2' * 16])
+        self.assertEqual(set(one['runs']), {'bench-' + '2' * 16})
+        with self.assertRaisesRegex(ValueError, 'not in the ledger'):
+            settle_weekly_ledger.select_runs(
+                document, '2026-W50', ['bench-' + '1' * 16])
+
     def test_a_duplicate_exported_run_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'duplicate'):
             settle_weekly_ledger.normalize_ledger({'entries': [
