@@ -2430,9 +2430,18 @@ fn polled_lane_geometry_requires_the_configured_poll_queues() {
         sysfs_device: 1,
         sysfs_inode: 1,
     };
-    assert!(super::polled_geometry_matches(&geometry, &controller(6, 31)));
-    assert!(!super::polled_geometry_matches(&geometry, &controller(2, 31)));
-    assert!(!super::polled_geometry_matches(&geometry, &controller(6, 127)));
+    assert!(super::polled_geometry_matches(
+        &geometry,
+        &controller(6, 31)
+    ));
+    assert!(!super::polled_geometry_matches(
+        &geometry,
+        &controller(2, 31)
+    ));
+    assert!(!super::polled_geometry_matches(
+        &geometry,
+        &controller(6, 127)
+    ));
 }
 
 /// A polled lane ring has no POLLIN wakeup: the spin branch must return on a
@@ -2462,7 +2471,11 @@ fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
         Duration::from_millis(100),
     )
     .expect("the idle polled wait returns without an error");
-    assert_eq!(waited, LiveReadWait::TimedOut, "an idle polled ring times out");
+    assert_eq!(
+        waited,
+        LiveReadWait::TimedOut,
+        "an idle polled ring times out"
+    );
     assert!(
         started.elapsed() < Duration::from_millis(50),
         "the polled spin is capped well below the caller timeout: {:?}",
@@ -2579,7 +2592,9 @@ fn polled_lane_ring(lane: &mut Lane, file: usize) -> Option<()> {
         if Instant::now() >= deadline {
             panic!("polled lane probe did not complete");
         }
-        let _ = io.wait(Duration::from_millis(1)).expect("the probe wait runs");
+        let _ = io
+            .wait(Duration::from_millis(1))
+            .expect("the probe wait runs");
     }
     assert_eq!(io.outstanding(), 0, "the probe ring is clean");
     lane.cache.grants[file].io = io;

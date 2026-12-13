@@ -328,7 +328,10 @@ fn drain_eventfd(fd: RawFd) -> std::io::Result<()> {
 /// `queue/io_poll` of an opened block device, or `None` when the attribute is
 /// absent (a kernel without poll support, or a test fixture). The caller must
 /// never assume IOPOLL support from the controller geometry alone.
-pub(crate) fn block_io_poll_at(block_root: &std::path::Path, namespace: &std::path::Path) -> Option<bool> {
+pub(crate) fn block_io_poll_at(
+    block_root: &std::path::Path,
+    namespace: &std::path::Path,
+) -> Option<bool> {
     let name = namespace.file_name()?.to_str()?;
     let value = std::fs::read_to_string(block_root.join(name).join("queue/io_poll")).ok()?;
     Some(value.trim() == "1")
@@ -2571,7 +2574,8 @@ impl LiveReadCache {
             });
         }
         let poll_requested = config.queue_geometry.poll_queues > 0;
-        let device_poll = block_io_poll_at(std::path::Path::new("/sys/block"), &opened.namespace_path);
+        let device_poll =
+            block_io_poll_at(std::path::Path::new("/sys/block"), &opened.namespace_path);
         let lane_polled = poll_requested && device_poll.unwrap_or(true);
         if poll_requested && device_poll == Some(false) {
             if let Some(counters) = &client.live_counters {
