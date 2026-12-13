@@ -2697,8 +2697,9 @@ def plan(profile_name="cloud", *, value=None, include_pack=True,
         "estimated_usd": estimated / 100,
         "budget": {"cap_usd": budget["campaign"]["cap_usd"],
                    "stop_usd": budget["campaign"]["watch_stop_usd"],
+                   "spent_before_usd": spent_cents / 100,
                    "fits": (admitted_cents == total_cents
-                            and estimated <= int(round(
+                            and spent_cents + estimated <= int(round(
                                 budget["campaign"]["watch_stop_usd"] * 100)))},
         "relocation": RELOCATION,
         # The one-host native windows pin the focused image receipt that the
