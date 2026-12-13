@@ -48,6 +48,25 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(document["image_receipt"]["minted_by"],
                          parallel_campaign.DIST)
 
+    def test_gate_uses_the_measured_spend(self):
+        # 158.65 is budget.json's spent_usd; 265-270 is PARALLEL-PLAN section 9.
+        for spent in (0, 15865, 26500, 27000):
+            document = fair_campaign.plan("parallel", spent_cents=spent)
+            self.assertTrue(document["budget"]["fits"], spent)
+            self.assertIsNone(document["first_refused_window"], spent)
+            for row in document["windows"]:
+                self.assertLessEqual(
+                    row["budget"]["spent_cents"] + row["budget"]["ceiling_cents"],
+                    39000, (spent, row["window"]))
+
+    def test_report_rates_match_the_route_tables(self):
+        campaign = fair_campaign.fair_budget_document()["campaign"]
+        for machine in ("z4m-highmem-16", "z4m-highmem-48"):
+            self.assertEqual(paper_campaign.PARALLEL_MACHINE_RATES[machine],
+                             manual_campaign.MACHINE_RATE_NANODOLLARS[machine])
+            self.assertEqual(paper_campaign.PARALLEL_MACHINE_RATES[machine],
+                             parallel_campaign._rate(campaign, machine))
+
     def test_48_window_prices_at_the_three_x_rate(self):
         document = fair_campaign.plan("parallel")
         row = next(item for item in document["windows"]

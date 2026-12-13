@@ -34,9 +34,9 @@ import gcp_budget
 import gcp_lease
 import gcp_manual_preflight
 import mailbox_exec
-from gcp_campaign import (BOOT_DISK_GIB, GUEST_SERVICE_ACCOUNT, campaign_mark,
-                          campaign_identity, has_delete_expiry, instance_body,
-                          owned_disk, owned_instance, parse_time, save)
+from gcp_campaign import (BOOT_DISK_GIB, GUEST_SERVICE_ACCOUNT, MACHINE_RATES,
+                          campaign_mark, campaign_identity, has_delete_expiry,
+                          instance_body, owned_disk, owned_instance, parse_time, save)
 
 ZONE = 'us-central1-a'
 REGION = 'us-central1'
@@ -550,7 +550,8 @@ class Compute:
         self.config, self.state, self.state_path, self.execute = config, state, state_path, execute
         self._cleanup_until = None
         if (config.get('project_id') != PROJECT or config.get('service_account') != GUEST_SERVICE_ACCOUNT
-                or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'} or type(config.get('max_distance')) is not int or config.get('max_distance') not in (1, 2, 3)):
+                or config.get('machine_type', 'z4m-highmem-16') not in MACHINE_RATES
+                or type(config.get('max_distance')) is not int or config.get('max_distance') not in (1, 2, 3)):
             raise ValueError('unreviewed Compute configuration')
         if not re.fullmatch(r'bench-[0-9a-f]{16}', state.get('run_id', '')):
             raise ValueError('invalid run identity')
@@ -1383,7 +1384,8 @@ async def create(config, args):
             window, state['host_count'], store=store,
             run_id=state['run_id'], stage=args.stage)
         gcp_budget.reserve_window(store, state['run_id'], args.stage,
-                                  window, state['host_count'])
+                                  window, state['host_count'],
+                                  machine=config['machine_type'])
     gate = startup_script(config, state)
     policy = policy_body(state, config['max_distance'])
     if not state.get('policy'):

@@ -91,6 +91,15 @@ class ScalePointTest(unittest.TestCase):
 
 
 class WorkloadTest(unittest.TestCase):
+    def test_parallel_workload_names_are_unique_and_name_their_callers(self):
+        for size, count in ((1024, 15), (65536, 8)):
+            workloads = paper_campaign.parallel_workloads(size)
+            self.assertEqual(len(workloads), count)
+            names = [workload["name"] for workload in workloads]
+            self.assertEqual(len(names), len(set(names)))
+            for workload in workloads:
+                self.assertIn(f'-c{workload["callers"]}', workload["name"])
+
     def test_thirteen_workloads_in_order(self):
         workloads = paper_campaign.paper_workloads()
         self.assertEqual(len(workloads), 13)
@@ -472,7 +481,7 @@ class PaperReportTest(unittest.TestCase):
     @staticmethod
     def _phase(name, rate=500.0):
         return {"ops_per_second": rate, "mean_latency_micros": 100.0,
-                "latency_micros": {"p50": 90.0, "p99": 120.0, "p999": 130.0},
+                "latency_micros": {"p50": 90.0, "p99": 120.0, "p99.9": 130.0},
                 "derived_inflight": rate * 100.0 / 1e6, "reopen_seconds": 12.5,
                 "owner_hit_ratio": 0.5,
                 "workload": {"name": name, "kind": "read"}}
@@ -504,6 +513,7 @@ class PaperReportTest(unittest.TestCase):
             self.assertAlmostEqual(row["derived_inflight"], 0.05)
             self.assertEqual(row["fill_ops_per_second"], 118855.0)
             self.assertEqual(row["owner_hit_ratio"], 0.5)
+            self.assertEqual(row["p999_micros"], 130.0)
             (case / "receipt.json").write_text(
                 json.dumps({"status": "failed", "error": "x"}))
             self.assertIs(cloud_campaign.report(root)["complete"], False)

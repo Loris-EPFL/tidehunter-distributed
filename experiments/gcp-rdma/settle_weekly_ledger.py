@@ -276,6 +276,7 @@ def settle(ledger, parents, fleets, control, *, store=None, write=False):
             rows.append({'run_id': run_id, 'status': 'skipped',
                          'reason': 'fleet teardown is not verified deleted'})
             continue
+        machine = gcp_budget.lifetime_machine(instances)
         lifetimes = gcp_budget.verified_lifetimes(instances)
         if lifetimes is None:
             lifetimes = _control_lifetime(instances, control)
@@ -287,7 +288,7 @@ def settle(ledger, parents, fleets, control, *, store=None, write=False):
             evidence.extend(files)
         else:
             hosts, host_seconds = lifetimes
-        cents = gcp_budget.lifetime_cents(host_seconds)
+        cents = gcp_budget.lifetime_cents(host_seconds, machine)
         outcome = {'run_id': run_id, 'status': 'settled',
                    'evidence': sorted(set(evidence)),
                    'hosts': hosts, 'host_seconds': host_seconds,

@@ -3894,5 +3894,23 @@ class GracefulStopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(child['kernel_logs'], summary)
 
 
+class ParallelWindowQuoteTest(unittest.TestCase):
+    """The parallel windows are quoted from their own machine documents."""
+
+    def test_48_window_dry_run_quotes_4834_cents(self):
+        import parallel_campaign
+        spec = parallel_campaign.cloud_spec(parallel_campaign.NATIVE48)
+        document = manual.dry_run(spec)
+        self.assertEqual(document['reservation_hours'], 4)
+        self.assertEqual(document['ceiling_cents'], 4834)
+        self.assertEqual(document['cells'], 23)
+        self.assertTrue(document['fits_window'])
+
+    def test_a_config_machine_differing_from_the_spec_is_refused(self):
+        import parallel_campaign
+        spec = parallel_campaign.cloud_spec(parallel_campaign.NATIVE48)
+        with self.assertRaisesRegex(ValueError, 'machine type differs'):
+            manual._check_config({**CONFIG, 'machine_type': 'z4m-highmem-16'}, spec, 0)
+
 if __name__ == '__main__':
     unittest.main()

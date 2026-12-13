@@ -397,7 +397,7 @@ def instance_body(config, c, state, i, startup, disk_token, *, extra_labels=None
     if config.get('service_account') != GUEST_SERVICE_ACCOUNT:
         raise ValueError('config service_account must be ' + GUEST_SERVICE_ACCOUNT)
     if (not re.fullmatch(r'bench-[0-9a-f]{16}', state['run_id'])
-            or i not in range(fleet_hosts(config))):
+            or i not in range(state.get('host_count') or fleet_hosts(config))):
         raise ValueError('invalid fleet instance identity')
     zone, run_id, source, deadline = c['zone'], state['run_id'], state['source_sha256'], state['deadline']
     name = f'{run_id}-{i}'

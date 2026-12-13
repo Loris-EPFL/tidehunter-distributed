@@ -714,7 +714,11 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
 
 
 def _nvme_sectors_read(snapshot):
-    """Sectors read by every NVMe device in one `case_telemetry` snapshot."""
+    """Sectors read by the data NVMe devices in one `case_telemetry` snapshot.
+
+    The guest returns whole non-boot device rows only (`nvme_data_counters`),
+    so partitions and the boot disk are already excluded.
+    """
     total = 0
     for line in (snapshot or {}).get("diskstats_nvme", ()):
         fields = line.split()
@@ -1389,7 +1393,7 @@ def _paper_phase_rows(result, spec, job):
             "ops_per_second": rate,
             "mean_latency_micros": phase.get("mean_latency_micros"),
             "p50_micros": latency.get("p50"), "p99_micros": latency.get("p99"),
-            "p999_micros": latency.get("p999"),
+            "p999_micros": latency.get("p99.9"),
             "derived_inflight": phase.get("derived_inflight"),
             "reopen_seconds": phase.get("reopen_seconds"),
             "fill_ops_per_second": fill.get("ops_per_second"),

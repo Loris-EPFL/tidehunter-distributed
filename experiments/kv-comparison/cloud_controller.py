@@ -967,6 +967,39 @@ def fio_multi_result(job, points, directory):
     return evidence
 
 
+# Whole NVMe namespace devices only. Partition rows (`nvme0n1p1`) match the
+# same " nvme" text and would count one device twice.
+_NVME_WHOLE_DEVICE = re.compile(r"nvme\d+n\d+$")
+
+
+def boot_device_identity(path="/"):
+    """(major, minor) of the device backing `path`, or None when unresolved."""
+    try:
+        import cold_device_trace
+        major, minor = cold_device_trace.resolve_device(path)["device"].split(":")
+        return int(major), int(minor)
+    except (ImportError, OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def nvme_data_counters(diskstats, boot_device=None):
+    """Whole NVMe device rows that are not the boot disk.
+
+    The z4m fleets attach the boot disk and the Local SSDs as NVMe devices, so
+    summing every NVMe row counts the boot disk as owner cache misses. The
+    Local SSD holds the run data root; every other whole device is data.
+    """
+    rows = []
+    for line in diskstats.splitlines():
+        fields = line.split()
+        if len(fields) < 10 or not _NVME_WHOLE_DEVICE.match(fields[2]):
+            continue
+        if boot_device is not None and (int(fields[0]), int(fields[1])) == boot_device:
+            continue
+        rows.append(line)
+    return rows
+
+
 def media_device_snapshot(root, owner_index, diskstats):
     """Identify the physical device backing the owned data directory."""
     import cold_device_trace
@@ -4273,8 +4306,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
         except Exception:
             dmesg_text = ""
         return {"case_id": case_id, "phase": phase, "utc": utc().isoformat(),
-                "diskstats_nvme": [line for line in Path("/proc/diskstats").read_text().splitlines()
-                                   if " nvme" in line],
+                "diskstats_nvme": nvme_data_counters(
+                    Path("/proc/diskstats").read_text(), boot_device_identity()),
                 "pressure": {name: Path("/proc/pressure/" + name).read_text()
                              for name in ("cpu", "io") if Path("/proc/pressure/" + name).is_file()},
                 "meminfo": meminfo_values,

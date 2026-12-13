@@ -309,5 +309,28 @@ class WeeklySettlement(unittest.TestCase):
         self.assertEqual(report['weekly'], 317845 - freed + 2000)
 
 
+class MachineRateTest(unittest.TestCase):
+    """A -48 window is reserved and spent at its own rate, not the -16 rate."""
+
+    def test_48_window_reserves_and_spends_at_three_x(self):
+        store = Store()
+        run_id = 'bench-' + 'a' * 16
+        now = dt.datetime(2026, 12, 14, 10, 0, tzinfo=dt.timezone.utc)
+        reserved = gcp_budget.reserve_window(store, run_id, 's48', 4, 1,
+                                             machine='z4m-highmem-48', now=now)
+        self.assertEqual(reserved['ceiling_cents'], 4834)
+        self.assertEqual(reserved['machine'], 'z4m-highmem-48')
+        spend = gcp_budget.record_spend(store, run_id, 's48',
+                                        now=now + dt.timedelta(hours=1))
+        sixteen = gcp_budget.lifetime_cents(3600)
+        forty_eight = gcp_budget.lifetime_cents(3600, 'z4m-highmem-48')
+        self.assertEqual(forty_eight, 3 * sixteen)
+        self.assertEqual(spend['estimated_cents'], forty_eight)
+        self.assertEqual(spend['machine'], 'z4m-highmem-48')
+
+    def test_an_unpriced_machine_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'no rate for machine'):
+            gcp_budget.fleet_ceiling_cents(4, 1, machine='n1-standard-1')
+
 if __name__ == '__main__':
     unittest.main()

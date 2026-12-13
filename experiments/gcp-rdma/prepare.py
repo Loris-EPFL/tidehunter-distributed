@@ -157,6 +157,20 @@ def container_build(engine, output, image_name, timeout, deadline, with_valkey, 
 
 
 
+def wants_paper_client(spec, paper_client=None):
+    """Whether this build stages the paper stress client.
+
+    An explicit driver decision wins (a seal can serve several windows); else
+    every paper window, campaign-B or parallel-regime, states it.
+    """
+    if paper_client is not None:
+        if type(paper_client) is not bool:
+            raise ValueError('paper_client must be a boolean')
+        return paper_client
+    import cloud_campaign
+    return cloud_campaign.requires_paper_client(spec.get('selection'))
+
+
 def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, build_container=None,
             manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None):
     engine = Path(engine).resolve(strict=True)
@@ -179,12 +193,10 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     admission_options = spec.get('selection') == 'nvmeof_f9_tools'
     if admission_options and not build_container:
         raise ValueError('F9 admission-options requires --build-container for guest-compatible glibc')
-    import cloud_campaign
     # A seal builds one package for several windows from a non-paper build
     # spec, so its driver states the paper client explicitly. The parallel fair
     # windows run the same client and need the same staged binary.
-    if paper_client is None:
-        paper_client = cloud_campaign.requires_paper_client(spec.get('selection'))
+    paper_client = wants_paper_client(spec, paper_client)
     build_args = {}
     if admission_options:
         build_args['admission_options'] = True

@@ -460,6 +460,9 @@ pub fn main() {
             }
         }
         report!(report, "BENCHMARK_END");
+        // Release the database handle (lock and mmaps) before the clean step
+        // deletes its files; a closed distributed handle drops harmlessly.
+        drop(storage);
         if let Some(p) = clean_path {
             report!(report, "CLEAN: removing {p}");
             if let Err(e) = fs::remove_dir_all(&p) {
@@ -981,12 +984,15 @@ impl Stress {
         // microsecond sum at the record site; the log-linear histogram buckets
         // cannot reproduce it. It is reported on its own line so the
         // percentile consumers keep their format.
-        let micros_sum: u64 = latency_sums
+        let nanos_sum: u64 = latency_sums
             .iter()
             .map(|slot| slot.load(Ordering::Relaxed))
             .sum();
+        // The sum is in nanoseconds: a cached 1 KiB read is a few microseconds,
+        // so truncating to whole microseconds would bias the mean the derived
+        // in-flight gate reads.
         let mean_micros = if total_ops > 0 {
-            micros_sum as f64 / total_ops as f64
+            nanos_sum as f64 / total_ops as f64 / 1000.0
         } else {
             0.0
         };
@@ -1097,8 +1103,8 @@ struct StressThread {
     latency: Arc<AtomicHistogram>,
     latency_errors: Arc<AtomicUsize>,
     /// One slot per measured thread holds that thread's exact latency sum in
-    /// microseconds. A thread writes its slot once at exit, so the hot loop
-    /// pays one register add and no shared atomic.
+    /// nanoseconds. A thread writes its slot once at exit, so the hot loop pays
+    /// one register add and no shared atomic.
     latency_sums: Arc<Vec<AtomicU64>>,
     benchmark_metrics: Arc<BenchmarkMetrics>,
     operations_counter: Arc<AtomicUsize>,
@@ -1136,9 +1142,10 @@ impl StressThread {
             let (key, value) = self.key_value(pos);
             let timer = Instant::now();
             self.db.insert(key.into(), value.into());
+            let elapsed = timer.elapsed();
+            let latency_ns = elapsed.as_nanos() as u64;
             // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)
-            let latency = timer
-                .elapsed()
+            let latency = elapsed
                 .as_micros()
                 .min((1u128 << LATENCY_HISTOGRAM_MAX_VALUE_POWER) - 1);
             self.benchmark_metrics
@@ -1148,7 +1155,7 @@ impl StressThread {
             if self.latency.increment(latency as u64).is_err() {
                 self.latency_errors.fetch_add(1, Ordering::Relaxed);
             }
-            latency_sum += latency as u64;
+            latency_sum += latency_ns;
             self.operations_counter.fetch_add(1, Ordering::Relaxed);
             self.app_bytes_written
                 .fetch_add(bytes_per_op, Ordering::Relaxed);
@@ -1253,9 +1260,10 @@ impl StressThread {
                         // see comment above for get mode.
                     }
                 }
+                let elapsed = timer.elapsed();
+                let latency_ns = elapsed.as_nanos() as u64;
                 // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)
-                let latency = timer
-                    .elapsed()
+                let latency = elapsed
                     .as_micros()
                     .min((1u128 << LATENCY_HISTOGRAM_MAX_VALUE_POWER) - 1);
                 self.benchmark_metrics
@@ -1265,7 +1273,7 @@ impl StressThread {
                 if self.latency.increment(latency as u64).is_err() {
                     self.latency_errors.fetch_add(1, Ordering::Relaxed);
                 }
-                latency_sum += latency as u64;
+                latency_sum += latency_ns;
             } else {
                 // Pick one of: delete an existing key, overwrite an existing key, or
                 // insert a fresh key. The two ratios share a single random draw so
@@ -1301,9 +1309,10 @@ impl StressThread {
                     (&self.benchmark_metrics.bench_writes, timer, bytes_this_op)
                 };
 
+                let elapsed = timer.elapsed();
+                let latency_ns = elapsed.as_nanos() as u64;
                 // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)
-                let latency = timer
-                    .elapsed()
+                let latency = elapsed
                     .as_micros()
                     .min((1u128 << LATENCY_HISTOGRAM_MAX_VALUE_POWER) - 1);
                 histogram
@@ -1312,7 +1321,7 @@ impl StressThread {
                 if self.latency.increment(latency as u64).is_err() {
                     self.latency_errors.fetch_add(1, Ordering::Relaxed);
                 }
-                latency_sum += latency as u64;
+                latency_sum += latency_ns;
                 self.app_bytes_written
                     .fetch_add(bytes_this_op, Ordering::Relaxed);
             }

@@ -183,5 +183,19 @@ class TransferAdmissionTest(unittest.TestCase):
 
 
 
+class PaperClientDecisionTest(unittest.TestCase):
+    """A parallel window builds and stages the paper client."""
+
+    def test_parallel_and_paper_windows_require_the_client(self):
+        self.assertTrue(prepare.wants_paper_client({'selection': 'fair_parallel_dist'}))
+        self.assertTrue(prepare.wants_paper_client(
+            {'selection': 'campaign_b_w4_paper_dist'}))
+        self.assertFalse(prepare.wants_paper_client({'selection': 'campaign_b_w1'}))
+        self.assertTrue(prepare.wants_paper_client({'selection': 'campaign_b_w1'}, True))
+        self.assertFalse(prepare.wants_paper_client(
+            {'selection': 'fair_parallel_dist'}, False))
+        with self.assertRaises(ValueError):
+            prepare.wants_paper_client({'selection': 'fair_parallel_dist'}, 'yes')
+
 if __name__ == '__main__':
     unittest.main()

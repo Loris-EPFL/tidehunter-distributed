@@ -44,7 +44,21 @@ def _cents(usd):
     return int(round(float(usd) * 100))
 
 
-def fleet_ceiling_cents(hours, hosts, value=None):
+def host_rate(campaign, machine=None):
+    """Reviewed nanodollars per host-hour of one machine type.
+
+    A missing machine falls back to the reviewed base rate; a machine the
+    budget does not price is a refusal, never an under-priced reservation.
+    """
+    if machine is None:
+        return campaign['nanodollars_per_host_hour']
+    rates = campaign.get('machine_nanodollars_per_host_hour') or {}
+    if not isinstance(machine, str) or machine not in rates:
+        raise ValueError('budget.json carries no rate for machine ' + str(machine))
+    return rates[machine]
+
+
+def fleet_ceiling_cents(hours, hosts, value=None, *, machine=None):
     """The reviewed ceiling of one fleet window, rounded up to whole cents.
 
     Same price and same 14500/11834 compute-to-ceiling ratio as the campaign
@@ -55,7 +69,7 @@ def fleet_ceiling_cents(hours, hosts, value=None):
     if type(hosts) is not int or hosts <= 0:
         raise ValueError('fleet host count must be a positive integer')
     campaign = _campaign(value if value is not None else load())
-    numerator = (campaign['nanodollars_per_host_hour'] * hosts * hours
+    numerator = (host_rate(campaign, machine) * hosts * hours
                  * campaign['ceiling_numer'] * 100)
     denominator = campaign['ceiling_denom'] * 10 ** 9
     return -(-numerator // denominator)
@@ -84,7 +98,7 @@ def receipt_key(root, run_id, stage):
     return f'{root}{run_id}/{stage}.json'
 
 
-def reserve_window(store, run_id, stage, hours, hosts, *, now=None):
+def reserve_window(store, run_id, stage, hours, hosts, *, machine=None, now=None):
     """Record one fleet window's conservative ceiling under its run and stage.
 
     The run id is derived from the campaign, so the three stage fleets share it;
@@ -104,9 +118,9 @@ def reserve_window(store, run_id, stage, hours, hosts, *, now=None):
             raise
     else:
         raise ValueError('this run and stage already spent its window')
-    cents = fleet_ceiling_cents(hours, hosts)
+    cents = fleet_ceiling_cents(hours, hosts, machine=machine)
     entry = {'schema_version': 1, 'kind': 'fleet-window', 'run_id': run_id,
-             'stage': stage, 'hours': hours, 'hosts': hosts,
+             'stage': stage, 'hours': hours, 'hosts': hosts, 'machine': machine,
              'ceiling_cents': cents, 'reserved_utc': _utc(now)}
     return _immutable(store, receipt_key(RESERVATION_ROOT, run_id, stage), entry)
 
@@ -285,12 +299,13 @@ def record_spend(store, run_id, stage, *, now=None):
     moment = now or dt.datetime.now(dt.timezone.utc)
     seconds = max(0, int((moment - reserved).total_seconds()))
     campaign = _campaign(load())
-    numerator = (campaign['nanodollars_per_host_hour'] * entry['hosts'] * seconds
+    numerator = (host_rate(campaign, entry.get('machine')) * entry['hosts'] * seconds
                  * campaign['ceiling_numer'] * 100)
     denominator = campaign['ceiling_denom'] * 10 ** 9 * 3600
     cents = -(-numerator // denominator)
     spend = {'schema_version': 1, 'kind': 'fleet-spend', 'run_id': run_id,
-             'stage': stage, 'seconds': seconds, 'estimated_cents': cents,
+             'stage': stage, 'machine': entry.get('machine'), 'seconds': seconds,
+             'estimated_cents': cents,
              'ceiling_cents': entry['ceiling_cents'], 'recorded_utc': _utc(moment)}
     return _immutable(store, receipt_key(SPEND_ROOT, run_id, stage), spend)
 
@@ -308,15 +323,22 @@ def immutable_receipt(store, run_id, entry):
             raise ValueError('immutable budget receipt conflicts') from exc
 
 
-def lifetime_cents(host_seconds):
+def lifetime_cents(host_seconds, machine=None):
     """The measured host-lifetime estimate of one window, in cents."""
     if type(host_seconds) is not int or host_seconds < 0:
         raise ValueError('host lifetime must be a nonnegative integer second count')
     campaign = _campaign(load())
-    numerator = (campaign['nanodollars_per_host_hour'] * host_seconds
+    numerator = (host_rate(campaign, machine) * host_seconds
                  * campaign['ceiling_numer'] * 100)
     denominator = campaign['ceiling_denom'] * 10 ** 9 * 3600
     return -(-numerator // denominator)
+
+
+def lifetime_machine(instances):
+    """The single machine type of one fleet's verified records, or None."""
+    machines = {record.get('machine_type') for record in instances
+                if isinstance(record, dict)}
+    return machines.pop() if len(machines) == 1 else None
 
 
 def verified_lifetimes(instances):
@@ -342,7 +364,7 @@ def verified_lifetimes(instances):
 
 
 def record_lifetime_spend(store, run_id, stage, host_seconds, hosts,
-                          ceiling_cents, *, now=None):
+                          ceiling_cents, *, machine=None, now=None):
     """Write the measured host lifetimes as one immutable spend receipt.
 
     ``host_seconds`` is the sum of every verified instance's create-to-delete
@@ -364,7 +386,8 @@ def record_lifetime_spend(store, run_id, stage, host_seconds, hosts,
         raise ValueError('a spend receipt needs a positive reservation ceiling')
     spend = {'schema_version': 1, 'kind': 'fleet-spend', 'run_id': run_id,
              'stage': stage, 'hosts': hosts, 'host_seconds': host_seconds,
-             'estimated_cents': lifetime_cents(host_seconds),
+             'machine': machine,
+             'estimated_cents': lifetime_cents(host_seconds, machine),
              'ceiling_cents': ceiling_cents}
     if now is not None:
         spend['recorded_utc'] = _utc(now)
