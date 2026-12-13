@@ -908,7 +908,8 @@ class NvmeActionAdmissionTests(unittest.TestCase):
         config = config_fixture()
         runtime = controller.Controller(config, clients_fixture(config))
         job = next(row for row in controller.cloud_campaign.make_matrix(config["spec"]) if row["backend"] == "native")
-        job = {**job, "backend": "tidehunter_nvme_tcp", "nvmeof_route": "live"}
+        job = {**job, "backend": "tidehunter_nvme_tcp", "nvmeof_route": "live",
+               "durability_tier": "native"}
         runtime.guard = Mock()
         runtime.select_monitoring = Mock()
         runtime.finish_monitoring = Mock()
@@ -923,7 +924,8 @@ class NvmeActionAdmissionTests(unittest.TestCase):
         config = config_fixture()
         runtime = controller.Controller(config, clients_fixture(config))
         job = next(row for row in controller.cloud_campaign.make_matrix(config["spec"]) if row["backend"] == "native")
-        job = {**job, "backend": "tidehunter_nvme_tcp", "nvmeof_route": "live"}
+        job = {**job, "backend": "tidehunter_nvme_tcp", "nvmeof_route": "live",
+               "durability_tier": "native"}
         runtime.config["platform"] = {"name": "gcp", "runtime": {}}
         runtime.guard = Mock()
         runtime.select_monitoring = Mock()
@@ -1827,7 +1829,8 @@ class CommandSafetyTests(unittest.TestCase):
             controller.InfrastructureError("client quiescence unconfirmed; shared owner data retained"))
             if runtime.tide_cleanup_forbidden else None)
         job = next(row for row in controller.cloud_campaign.make_matrix(config["spec"]) if row["backend"] == "native")
-        job = {**job, "backend": "tidehunter_nvme_rdma", "nvmeof_route": "live"}
+        job = {**job, "backend": "tidehunter_nvme_rdma", "nvmeof_route": "live",
+               "durability_tier": "native"}
         if cold:
             job["cohort"] = "cold_os_cache"
         elif observe:
