@@ -435,7 +435,8 @@ def _validate_focused_artifact(name, data, job, receipt):
             raise ValueError("invalid phase spans")
         for span in data["spans"]:
             _focused_object(span, "operation host_index monotonic_start_ns monotonic_end_ns status")
-            if span["operation"] not in ("dataset_preload", "export_copy", "target_setup", "backend_deploy", "target_teardown", "standalone_case"):
+            if span["operation"] not in ("dataset_preload", "export_copy", "prewrite", "target_setup", "backend_deploy",
+                                         "target_teardown", "standalone_case"):
                 raise ValueError("invalid phase operation")
             _focused_uint(span["host_index"])
             _focused_uint(span["monotonic_start_ns"])

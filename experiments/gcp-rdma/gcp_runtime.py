@@ -1153,7 +1153,10 @@ def execute_campaign(runtime_config, *, api=None):
     config = _controller_config(runtime)
     clients = make_clients(config, guest=True, api=api)
     report = cloud_controller.Controller(config, clients).run()
-    results['kv'] = {key: report[key] for key in ('complete', 'planned_cases', 'completed_cases')}
+    # A failed report export carries only complete=False and its causal error.
+    results['kv'] = {key: report.get(key) for key in ('complete', 'planned_cases', 'completed_cases')}
+    if 'report_error' in report:
+        results['kv']['report_error'] = report['report_error']
     results['kv']['failed_cases'] = report.get('failed_cases') or []
     results['kv']['skipped_case_ids'] = report.get('skipped_case_ids') or []
     if runtime['spec'].get('valkey_reproduction_profiles'):
