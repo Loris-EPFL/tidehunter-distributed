@@ -648,6 +648,12 @@ def admit_fio_point(argv, target, writable):
     return argv
 
 
+# fio's io_uring engine holds these anonymous inodes; none can name a durable
+# destination. An anonymous inode of any other name stays refused.
+EPHEMERAL_ANON_INODES = frozenset({"anon_inode:[timerfd]", "anon_inode:[io_uring]",
+                                   "anon_inode:[eventfd]"})
+
+
 def writable_fio_flags(pid, device, inode, allowed_inodes, *, directory=None):
     """Writable descriptors of fio, rejecting every destination but the target."""
     directory = Path(directory) if directory is not None else Path("/proc") / str(pid) / "fd"
@@ -669,13 +675,11 @@ def writable_fio_flags(pid, device, inode, allowed_inodes, *, directory=None):
             continue
         if value & os.O_ACCMODE == os.O_RDONLY:
             continue
-        if target.startswith("anon_inode:"):
-            # fio's io_uring engine holds a timerfd and its ring fd. An
-            # anonymous inode cannot name a durable destination.
+        if target in EPHEMERAL_ANON_INODES:
             continue
-        if stat.S_ISFIFO(identity.st_mode) or stat.S_ISSOCK(identity.st_mode):
-            # fio's io_uring engine keeps a private pipe pair. A pipe or socket
-            # holds no durable bytes and cannot name another file.
+        if stat.S_ISFIFO(identity.st_mode):
+            # fio's io_uring engine keeps a private pipe pair. A pipe holds no
+            # durable bytes and cannot name another file.
             continue
         if (stat.S_ISREG(identity.st_mode) and entry.name in ("1", "2")
                 and identity.st_ino in allowed_inodes):
@@ -747,11 +751,9 @@ def write_fio_flags(pid, device, inode, case_root):
         flags, identity, target = inspection
         if flags & os.O_ACCMODE == os.O_RDONLY:
             continue
-        if target.startswith("anon_inode:"):
-            # fio's io_uring engine holds a timerfd and its ring fd. An
-            # anonymous inode cannot name a durable destination.
+        if target in EPHEMERAL_ANON_INODES:
             continue
-        if stat.S_ISFIFO(identity.st_mode) or stat.S_ISSOCK(identity.st_mode):
+        if stat.S_ISFIFO(identity.st_mode):
             # fio's io_uring engine keeps a private pipe pair; stdout and stderr
             # are pipes too. Neither holds durable bytes.
             continue

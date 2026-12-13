@@ -22,6 +22,8 @@ from unittest.mock import MagicMock, Mock, patch
 import cloud_controller as controller
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "nvmeof"))
+import manage as nvme_manage  # noqa: E402
 
 
 def config_fixture():
@@ -485,6 +487,8 @@ class PathProbeGuestTests(unittest.TestCase):
                         result = controller.guest_operation(config, request, {})
                     export = Path(tmp) / "floors" / job["case_id"] / "export-0"
                     manifest = json.loads((export / "manifest.json").read_text())
+                    # This is the exact comparison load_exports makes.
+                    normalized = nvme_manage.manifest(export / "manifest.json")
                 self.assertEqual(result["targets"], {"phase": "published"})
                 self.assertEqual(result["exports"][0]["image_len"], result["image_bytes"])
                 self.assertGreaterEqual(result["image_bytes"],
@@ -499,6 +503,8 @@ class PathProbeGuestTests(unittest.TestCase):
                 # would read as a manifest changed during validation.
                 self.assertEqual(manifest["file"], expected_file)
                 self.assertEqual(created[0][0].name, expected_file)
+                self.assertEqual({key: value for key, value in normalized.items()
+                                  if key != "uuid_string"}, manifest)
 
     def test_trace_export_keeps_the_owner_and_quiescence_guard(self):
         path = HERE.parent / "gcp-rdma" / "fixtures" / "diag1-kernel-cells.json"
@@ -939,6 +945,13 @@ class FioPointGateTests(unittest.TestCase):
             with patch.object(controller, "inspect_process_fd", side_effect=inspect):
                 flags = controller.writable_fio_flags(1, 10, 20, set(),
                                                       directory=root)
+            # A writable socket can reach another process; it stays refused.
+            (root / "7").touch()
+            observations["7"] = (os.O_RDWR, types.SimpleNamespace(
+                st_mode=stat.S_IFSOCK, st_dev=0, st_ino=60, st_rdev=0), "socket:[9]")
+            with patch.object(controller, "inspect_process_fd", side_effect=inspect):
+                with self.assertRaises(controller.SafetyError):
+                    controller.writable_fio_flags(1, 10, 20, set(), directory=root)
         self.assertEqual(flags, {"read_only": False, "direct": True})
 
     def test_run_writable_fio_refuses_a_read_only_target(self):
