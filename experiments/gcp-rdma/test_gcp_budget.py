@@ -1,10 +1,12 @@
 """The campaign cap the create path enforces and the manifest publishes."""
+import datetime as dt
 import json
 from pathlib import Path
 import unittest
 
 import gcp_api
 import gcp_budget
+import settle_weekly_ledger
 
 
 class Store:
@@ -36,6 +38,51 @@ class Store:
         return iter([{'name': key, 'generation': generation}
                      for key, (generation, _data) in sorted(self.objects.items())
                      if key.startswith(prefix)])
+
+
+class TrackingStore(Store):
+    def __init__(self):
+        super().__init__()
+        self.reads = []
+
+    def head(self, key):
+        self.reads.append(key)
+        return super().head(key)
+
+    def get(self, key, *, generation=None):
+        self.reads.append(key)
+        return super().get(key, generation=generation)
+
+    def list(self, prefix):
+        self.reads.append(prefix)
+        return super().list(prefix)
+
+
+class FailAfterLedgerPut(Store):
+    def __init__(self):
+        super().__init__()
+        self.fail_reads = False
+
+    def put(self, key, data, *, if_generation_match=None, **kwargs):
+        result = super().put(key, data, if_generation_match=if_generation_match, **kwargs)
+        if key == gcp_budget.KEY:
+            self.fail_reads = True
+        return result
+
+    def head(self, key):
+        if self.fail_reads:
+            raise gcp_api.ApiError(500, 'post-commit read failure')
+        return super().head(key)
+
+    def get(self, key, *, generation=None):
+        if self.fail_reads:
+            raise gcp_api.ApiError(500, 'post-commit read failure')
+        return super().get(key, generation=generation)
+
+    def list(self, prefix):
+        if self.fail_reads:
+            raise gcp_api.ApiError(500, 'post-commit read failure')
+        return super().list(prefix)
 
 
 class CampaignCap(unittest.TestCase):
@@ -140,6 +187,115 @@ class CampaignCap(unittest.TestCase):
         del value['campaign']['cap_usd']
         with self.assertRaisesRegex(ValueError, 'lacks cap_usd'):
             gcp_budget.admit_campaign(5, 3, value)
+
+
+class WeeklySettlement(unittest.TestCase):
+    def _row(self, date='2026-12-11', cents=1000):
+        return {'date': date, 'week': '2026-W50', 'month': date[:7],
+                'estimated_cents': cents}
+
+    def test_a_settled_run_frees_weekly_headroom(self):
+        store = Store()
+        first, second = 'bench-' + 'a' * 16, 'bench-' + 'b' * 16
+        ledger = {'version': 1, 'runs': {first: self._row(), second: self._row()}}
+        store.put(gcp_budget.KEY, json.dumps(ledger).encode())
+        now = dt.datetime(2026, 12, 11, 12, tzinfo=dt.timezone.utc)
+        new = 'bench-' + 'c' * 16
+        with self.assertRaisesRegex(ValueError, 'weekly budget exceeded'):
+            gcp_budget.reserve(store, new, 500, 2000, now=now)
+        # A measured lifetime replaces the ceiling up to the reservation.
+        spend = gcp_budget.record_lifetime_spend(store, first, 'fleet', 60, 1, 1000)
+        self.assertEqual(spend['estimated_cents'], 7)
+        report = gcp_budget.reserve(store, new, 500, 2000, now=now)
+        self.assertEqual(report['weekly'], 1000 + 7 + 500)
+
+    def test_verified_lifetimes_refuses_an_empty_fleet(self):
+        self.assertIsNone(gcp_budget.verified_lifetimes([]))
+
+    def test_a_flat_lifecycle_state_is_not_a_parent(self):
+        store = Store()
+        run = 'bench-' + '6' * 16
+        store.put('runs/' + run + '/lifecycle/state.json', json.dumps(
+            {'run_id': run, 'instances': []}).encode())
+        self.assertIsNone(gcp_budget.recorded_spend_cents(store, run))
+        self.assertEqual(gcp_budget.effective_cents(store, run, self._row()), 1000)
+
+    def test_only_the_current_week_is_computed(self):
+        store = TrackingStore()
+        older, current = 'bench-' + '7' * 16, 'bench-' + '8' * 16
+        runs = {older: {**self._row(date='2026-12-04'), 'week': '2026-W49'},
+                current: self._row(date='2026-12-11')}
+        amounts = gcp_budget.week_amounts(store, runs, '2026-W50')
+        self.assertEqual(amounts, {current: 1000})
+        self.assertFalse(any(older in key for key in store.reads))
+
+    def test_a_post_commit_read_failure_keeps_the_reservation(self):
+        store = FailAfterLedgerPut()
+        now = dt.datetime(2026, 12, 11, 12, tzinfo=dt.timezone.utc)
+        report = gcp_budget.reserve(store, 'bench-' + 'a' * 16, 1455, 319300, now=now)
+        self.assertEqual(report['weekly'], 1455)
+        self.assertIn('bench-' + 'a' * 16, json.loads(
+            store.objects[gcp_budget.KEY][1])['runs'])
+
+    def test_a_repeated_lifetime_receipt_is_identical(self):
+        store = Store()
+        run = 'bench-' + 'a' * 16
+        first = gcp_budget.record_lifetime_spend(store, run, 'fleet', 60, 1, 1000)
+        second = gcp_budget.record_lifetime_spend(store, run, 'fleet', 60, 1, 1000)
+        self.assertEqual(first, second)
+
+    def test_an_unsettled_run_keeps_its_reservation(self):
+        store = Store()
+        first = 'bench-' + 'a' * 16
+        ledger = {'version': 1, 'runs': {first: self._row()}}
+        store.put(gcp_budget.KEY, json.dumps(ledger).encode())
+        with self.assertRaisesRegex(ValueError, 'weekly budget exceeded'):
+            gcp_budget.reserve(store, 'bench-' + 'b' * 16, 1, 1000,
+                               now=dt.datetime(2026, 12, 11, 12, tzinfo=dt.timezone.utc))
+
+    def test_a_spend_above_the_reservation_counts_the_reservation(self):
+        store = Store()
+        run = 'bench-' + 'a' * 16
+        spend = gcp_budget.record_lifetime_spend(store, run, 'fleet', 100000, 1, 1000)
+        self.assertGreater(spend['estimated_cents'], 1000)
+        self.assertEqual(gcp_budget.effective_cents(store, run, self._row()),
+                         1000)
+        store.put(gcp_budget.KEY, json.dumps(
+            {'version': 1, 'runs': {run: self._row()}}).encode())
+        report = gcp_budget.reserve(store, 'bench-' + 'b' * 16, 500, 2000,
+                                    now=dt.datetime(2026, 12, 11, 12,
+                                                    tzinfo=dt.timezone.utc))
+        self.assertEqual(report['weekly'], 1000 + 500)
+
+    def test_campaign_stage_spend_maps_through_the_parent_state(self):
+        store = Store()
+        parent, child = 'bench-' + 'd' * 16, 'bench-' + 'e' * 16
+        store.put('runs/' + parent + '/lifecycle/state.json', json.dumps({
+            'run_id': parent, 'children': {'fleet': {'run_id': child}}}).encode())
+        gcp_budget.record_lifetime_spend(store, child, 'stage1', 60, 1, 1000)
+        self.assertEqual(gcp_budget.effective_cents(store, parent, self._row()), 7)
+
+    def test_the_real_w50_ledger_frees_headroom_after_settlement(self):
+        document = json.loads(
+            (Path(__file__).with_name('fixtures') / 'ledger-w50.json').read_text())
+        ledger = settle_weekly_ledger.normalize_ledger(document)
+        self.assertEqual(sum(row['estimated_cents'] for row in ledger['runs'].values()),
+                         317845)
+        store = Store()
+        store.put(gcp_budget.KEY, json.dumps(ledger).encode())
+        now = dt.datetime(2026, 12, 11, 12, tzinfo=dt.timezone.utc)
+        with self.assertRaisesRegex(ValueError, 'weekly budget exceeded'):
+            gcp_budget.reserve(store, 'bench-' + 'f' * 16, 2000, 319300, now=now)
+        settled = [row for row in ledger['runs'].values()
+                   if row['date'] in ('2026-12-11', '2026-12-12')]
+        self.assertEqual(sum(row['estimated_cents'] for row in settled), 63253)
+        for run_id, row in ledger['runs'].items():
+            if row['date'] in ('2026-12-11', '2026-12-12'):
+                gcp_budget.record_lifetime_spend(
+                    store, run_id, 'fleet', 60, 1, row['estimated_cents'])
+        freed = 63253 - 7 * len(settled)
+        report = gcp_budget.reserve(store, 'bench-' + 'f' * 16, 2000, 319300, now=now)
+        self.assertEqual(report['weekly'], 317845 - freed + 2000)
 
 
 if __name__ == '__main__':

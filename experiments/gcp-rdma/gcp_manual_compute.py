@@ -1089,6 +1089,9 @@ class Compute:
         try:
             vm = await self._ready_vm(rec)
             rec['id'] = _id(vm['id'])
+            creation = vm.get('creationTimestamp')
+            if isinstance(creation, str) and creation:
+                rec['created_utc'] = creation
             rec['uncertain'] = False
             self._save()
             fleet = self._fleet(vm, rec)
@@ -1131,9 +1134,15 @@ class Compute:
             raise ComputeError('refusing conflicting instance name')
         if rec.get('operation_name') and not rec.get('operation_done'):
             await self._operation_done(rec)
+        issued = not rec.get('delete_requested')
         exists = await self._exists('instance', rec['name'])
         if exists:
             vm = await self._describe('instance', rec['name'])
+            if not rec.get('created_utc'):
+                creation = vm.get('creationTimestamp')
+                if isinstance(creation, str) and creation:
+                    rec['created_utc'] = creation
+                    self._save()
             if not rec.get('id'):
                 if not rec.get('uncertain') or not self._vm_owned(vm, rec, require_id=False):
                     raise ComputeError('unidentified instance')
@@ -1150,6 +1159,13 @@ class Compute:
                 self._save_delete_intent(rec, 'delete_requested')
                 await self._delete('instance', rec['name'])
             rec['deleted'] = True
+            if issued and not rec.get('deleted_utc'):
+                # Only this call's verified delete bounds the lifetime; a
+                # retry that finds the instance already absent keeps the
+                # first timestamp or leaves it unknown.
+                rec['deleted_utc'] = (dt.datetime.now(dt.timezone.utc)
+                                      .replace(microsecond=0)
+                                      .isoformat().replace('+00:00', 'Z'))
             self._save()
         elif rec.get('uncertain'):
             raise ComputeError('ambiguous instance create unresolved despite absent list')

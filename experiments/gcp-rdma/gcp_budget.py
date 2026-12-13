@@ -131,6 +131,70 @@ def committed_cents(store):
         value for key, value in spent.items() if key not in reserved)
 
 
+def _child_runs(store, run_id):
+    """The child run ids recorded in one parent's lifecycle state."""
+    key = 'runs/' + run_id + '/lifecycle/state.json'
+    try:
+        meta = store.head(key)
+    except ApiError as exc:
+        if exc.status == 404:
+            return ()
+        raise
+    entry = json.loads(store.get(key, generation=str(meta['generation'])))
+    if entry.get('run_id') != run_id:
+        raise ValueError('lifecycle state does not match the ledger run')
+    children = entry.get('children')
+    if not isinstance(children, dict):
+        # A flat child state has no children; it is not a parent mapping.
+        return ()
+    return tuple(child['run_id'] for child in children.values()
+                 if isinstance(child, dict) and isinstance(child.get('run_id'), str))
+
+
+def recorded_spend_cents(store, run_id):
+    """The recorded spend of one ledger run, or None when it has no receipt.
+
+    The fair runner and the settlement write under the ledger run id. Campaign-B
+    stages wrote under their fleet child run ids, so a run with no direct
+    receipt is mapped through its lifecycle children. A direct receipt wins;
+    the two shapes never describe the same window.
+    """
+    direct = _receipts(store, SPEND_ROOT + run_id + '/', 'estimated_cents')
+    if direct:
+        return sum(direct.values())
+    total = 0
+    found = False
+    for child in _child_runs(store, run_id):
+        value = _receipts(store, SPEND_ROOT + child + '/', 'estimated_cents')
+        if value:
+            found = True
+            total += sum(value.values())
+    return total if found else None
+
+
+def effective_cents(store, run_id, row):
+    """A settled run counts its recorded spend, never above its reservation."""
+    ceiling = row.get('estimated_cents')
+    if type(ceiling) is not int or ceiling < 0:
+        raise ValueError('ledger row ' + run_id + ' has no nonnegative estimate')
+    spend = recorded_spend_cents(store, run_id) if store is not None else None
+    return ceiling if spend is None else min(ceiling, spend)
+
+
+def _amounts(store, runs):
+    return {run_id: effective_cents(store, run_id, row)
+            for run_id, row in runs.items()}
+
+
+def week_amounts(store, runs, week, cache=None):
+    """Effective amounts for one week only; other weeks keep their reservations."""
+    amounts = cache if cache is not None else {}
+    for run_id, row in runs.items():
+        if row['week'] == week and run_id not in amounts:
+            amounts[run_id] = effective_cents(store, run_id, row)
+    return amounts
+
+
 def reservation_cents(store, run_id, stage):
     key = receipt_key(RESERVATION_ROOT, run_id, stage)
     try:
@@ -233,6 +297,69 @@ def immutable_receipt(store, run_id, entry):
             raise ValueError('immutable budget receipt conflicts') from exc
 
 
+def lifetime_cents(host_seconds):
+    """The measured host-lifetime estimate of one window, in cents."""
+    if type(host_seconds) is not int or host_seconds < 0:
+        raise ValueError('host lifetime must be a nonnegative integer second count')
+    campaign = _campaign(load())
+    numerator = (campaign['nanodollars_per_host_hour'] * host_seconds
+                 * campaign['ceiling_numer'] * 100)
+    denominator = campaign['ceiling_denom'] * 10 ** 9 * 3600
+    return -(-numerator // denominator)
+
+
+def verified_lifetimes(instances):
+    """(hosts, host_seconds) from verified create/delete records, or None."""
+    if not isinstance(instances, list) or not instances:
+        return None
+    total = 0.0
+    for rec in instances:
+        if not isinstance(rec, dict) or rec.get('deleted') is not True:
+            return None
+        created, deleted = rec.get('created_utc'), rec.get('deleted_utc')
+        if not isinstance(created, str) or not isinstance(deleted, str):
+            return None
+        try:
+            start = dt.datetime.fromisoformat(created.replace('Z', '+00:00'))
+            end = dt.datetime.fromisoformat(deleted.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+        if start.tzinfo is None or end.tzinfo is None or end < start:
+            return None
+        total += (end - start).total_seconds()
+    return len(instances), int(round(total))
+
+
+def record_lifetime_spend(store, run_id, stage, host_seconds, hosts,
+                          ceiling_cents, *, now=None):
+    """Write the measured host lifetimes as one immutable spend receipt.
+
+    ``host_seconds`` is the sum of every verified instance's create-to-delete
+    lifetime. The receipt records the measured estimate; the weekly ledger
+    counts it only up to the run's reservation, so an overrun cannot free
+    headroom. A retry with the same evidence reuses the identical receipt.
+    """
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError('a spend receipt needs a run id')
+    if (not isinstance(stage, str) or not stage
+            or any(character not in 'abcdefghijklmnopqrstuvwxyz0123456789-'
+                   for character in stage)):
+        raise ValueError('a spend receipt needs a lowercase stage name')
+    if type(host_seconds) is not int or host_seconds < 0:
+        raise ValueError('host lifetime must be a nonnegative integer second count')
+    if type(hosts) is not int or hosts < 0:
+        raise ValueError('host count must be a nonnegative integer')
+    if type(ceiling_cents) is not int or ceiling_cents <= 0:
+        raise ValueError('a spend receipt needs a positive reservation ceiling')
+    spend = {'schema_version': 1, 'kind': 'fleet-spend', 'run_id': run_id,
+             'stage': stage, 'hosts': hosts, 'host_seconds': host_seconds,
+             'estimated_cents': lifetime_cents(host_seconds),
+             'ceiling_cents': ceiling_cents}
+    if now is not None:
+        spend['recorded_utc'] = _utc(now)
+    return _immutable(store, receipt_key(SPEND_ROOT, run_id, stage), spend)
+
+
 def reserve(store, run_id, cents, weekly_limit_cents, now=None):
     if not isinstance(cents, int) or cents <= 0 or not isinstance(weekly_limit_cents, int) or weekly_limit_cents <= 0:
         raise ValueError('positive integer quote and weekly budget (cents) required')
@@ -241,6 +368,7 @@ def reserve(store, run_id, cents, weekly_limit_cents, now=None):
     week = now.date().isocalendar()
     week_key = f'{week.year}-W{week.week:02d}'
     entry = {'date': date, 'week': week_key, 'month': date[:7], 'estimated_cents': cents}
+    week_cache = {}
     for _ in range(30):
         try:
             meta = store.head(KEY)
@@ -251,30 +379,43 @@ def reserve(store, run_id, cents, weekly_limit_cents, now=None):
                 raise
             ledger, generation = {'version': 1, 'runs': {}}, 0
         runs = ledger['runs']
+        amounts = week_amounts(store, runs, week_key, week_cache)
         if run_id in runs:
             if runs[run_id]['estimated_cents'] != cents:
                 raise ValueError('run already reserved with different estimate')
             immutable_receipt(store, run_id, runs[run_id])
-            return report(ledger, date, week_key)
-        total = sum(row['estimated_cents'] for row in runs.values() if row['week'] == week_key)
+            return report(ledger, date, week_key, store)
+        total = sum(amounts[key] for key, row in runs.items() if row['week'] == week_key)
         if total + cents > weekly_limit_cents:
             raise ValueError('weekly budget exceeded by conservative reservation')
         runs[run_id] = entry
         try:
             store.put(KEY, json.dumps(ledger, sort_keys=True).encode(), content_type='application/json', if_generation_match=generation)
             immutable_receipt(store, run_id, entry)
-            return report(ledger, date, week_key)
+            # The new row is committed. Build the response from the cached
+            # current-week amounts and the new quote, so a post-commit read
+            # failure cannot report the successful reservation as failed.
+            final = {rid: row['estimated_cents'] for rid, row in runs.items()}
+            final.update({rid: value for rid, value in amounts.items()
+                          if rid in final})
+            final[run_id] = cents
+            return _report(ledger, date, week_key, final)
         except ApiError as exc:
             if exc.status != 412:
                 raise
     raise RuntimeError('budget CAS contention exceeded retry bound')
 
 
-def report(ledger, date, week):
-    rows = list(ledger['runs'].values())
-    total = lambda pred: sum(x['estimated_cents'] for x in rows if pred(x))
+def _report(ledger, date, week, amounts):
+    rows = [(run_id, row) for run_id, row in ledger['runs'].items()]
+    total = lambda pred: sum(amounts[run_id] for run_id, row in rows if pred(row))
     return {'currency': 'USD', 'unit': 'cents', 'kind': 'conservative estimates, not invoices',
             'daily': total(lambda x: x['date'] == date),
             'weekly': total(lambda x: x['week'] == week),
             'monthly': total(lambda x: x['month'] == date[:7]),
             'lifetime': total(lambda x: True)}
+
+
+def report(ledger, date, week, store=None):
+    """The conservative totals; a settled run counts its recorded spend."""
+    return _report(ledger, date, week, _amounts(store, ledger['runs']))
