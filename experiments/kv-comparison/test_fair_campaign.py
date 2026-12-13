@@ -13,6 +13,18 @@ import cloud_campaign
 import fair_campaign
 
 
+def admission_stub(directory, status=0, capture=None):
+    """Stand-in for the packaged kv-research configuration admission."""
+    path = Path(directory) / "kv-research"
+    script = "#!/bin/sh\n"
+    if capture is not None:
+        script += f'cp "$2" "{capture}/"$(basename "$(dirname "$2")").json\n'
+    script += f"exit {status}\n"
+    path.write_text(script)
+    path.chmod(0o755)
+    return path
+
+
 class FairMatrix(unittest.TestCase):
     def test_native_twins_match_every_matched_field(self):
         for profile in ("desktop", "cloud"):
@@ -104,7 +116,9 @@ class FairMatrix(unittest.TestCase):
                                        "network_profile": "n"}]},
         }
         with tempfile.TemporaryDirectory() as tmp:
-            paths = fair_campaign.emit_launch(Path(tmp) / "launch", "cloud-fit", template)
+            paths = fair_campaign.emit_launch(
+                Path(tmp) / "launch", "cloud-fit", template,
+                admission_binary=admission_stub(tmp))
             self.assertEqual(len(paths), len([
                 row for row in fair_campaign.plan("cloud-fit")["windows"]
                 if row.get("launchable")]))
@@ -499,8 +513,9 @@ class FairMatrix(unittest.TestCase):
                     "qualified_package": {"sha256": "b" * 64},
                     "source_tree_sha256": "c" * 64, "output_root": "/out"}
         with tempfile.TemporaryDirectory() as directory:
-            paths = fair_campaign.emit_launch(Path(directory) / "launch", "cloud-fit",
-                                              template, spent_cents=1000)
+            paths = fair_campaign.emit_launch(
+                Path(directory) / "launch", "cloud-fit", template, spent_cents=1000,
+                admission_binary=admission_stub(directory))
             self.assertTrue(paths)
             go = json.loads(Path(paths[0]).read_text())
             self.assertEqual(go["execution_status"], "DRAFT")
@@ -622,6 +637,55 @@ class FairMatrix(unittest.TestCase):
             {key: value for key, value in window["spec"].items() if key != "suite"})
         self.assertEqual(len(jobs), window["spec"]["job_count"])
 
+    def test_a_replay_cell_is_admitted_before_its_window_is_written(self):
+        """A window whose limits cannot cover a cell must never be emitted."""
+        template = {"repo": "/repo", "config": {"machine_type": "z4m-highmem-16"},
+                    "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
+                    "base_image": "projects/x/global/images/y", "base_image_id": "1",
+                    "rdma_device": "irdma0",
+                    "qualified_package": {"sha256": "b" * 64},
+                    "source_tree_sha256": "c" * 64, "output_root": "/out"}
+        with tempfile.TemporaryDirectory() as directory:
+            launch = Path(directory) / "launch"
+            rejecting = admission_stub(directory, status=1)
+            with self.assertRaisesRegex(ValueError, "fails configuration admission"):
+                fair_campaign.emit_launch(launch, "cloud-fit", template,
+                                          admission_binary=rejecting)
+            self.assertFalse(launch.exists())
+            # The sealed root layout resolves the binary without an argument.
+            sealed = Path(directory) / "sealed"
+            packaged = sealed / "package/runtime/bin/kv-research"
+            packaged.parent.mkdir(parents=True)
+            packaged.write_text("#!/bin/sh\nexit 0\n")
+            packaged.chmod(0o755)
+            fair_campaign.emit_launch(Path(directory) / "admitted", "cloud-fit",
+                                      template | {"package_dir": str(sealed)})
+            self.assertTrue(list((Path(directory) / "admitted").glob("*-go.json")))
+
+    def test_configuration_admission_runs_once_per_replay_cell(self):
+        """Every replay cell of a profile reaches the packaged admission."""
+        with tempfile.TemporaryDirectory() as directory:
+            captures = Path(directory) / "captured"
+            captures.mkdir()
+            stub = admission_stub(directory, capture=captures)
+            admitted = fair_campaign.admit_replay_cells(
+                ["diag1", "next-reduced"], stub, workdir=directory)
+            configs = {path.name: json.loads(path.read_text())
+                       for path in captures.glob("*.json")}
+        cells = [job for profile in ("diag1", "next-reduced")
+                 for job in fair_campaign.matrix(profile)
+                 if job.get("case_kind") == "mainnet_replay"]
+        self.assertEqual(sorted(admitted["replay_cells"]),
+                         sorted(job["case_id"] for job in cells))
+        self.assertEqual(len(configs), len({job["case_id"] for job in cells}))
+        repeated = {job["case_id"]: job for job in cells
+                    if job["repetitions"] == fair_campaign.CONCURRENT_REPLAY_REPETITIONS}
+        self.assertTrue(repeated)
+        for name, config in configs.items():
+            if name in repeated:
+                self.assertEqual(config["workload"]["node_databases"], [0])
+                self.assertGreater(config["limits"]["max_operations"], 8_000_000)
+
     def test_emit_launch_native_config_pins_the_image_and_full_profile(self):
         window = next(row for row in fair_campaign.plan("cloud-fit")["windows"]
                       if row["native"])
@@ -631,7 +695,9 @@ class FairMatrix(unittest.TestCase):
                     "rdma_device": "irdma0", "qualified_package": {"sha256": "b" * 64},
                     "source_tree_sha256": "c" * 64, "output_root": "/out"}
         with tempfile.TemporaryDirectory() as directory:
-            paths = fair_campaign.emit_launch(Path(directory) / "launch", "cloud-fit", template)
+            paths = fair_campaign.emit_launch(
+                Path(directory) / "launch", "cloud-fit", template,
+                admission_binary=admission_stub(directory))
             native = next(path for path in paths
                           if "native" in Path(path).name)
             go = json.loads(Path(native).read_text())
@@ -975,37 +1041,55 @@ class FairMatrix(unittest.TestCase):
                              (11.259 / 2) / 1.5)
 
     def test_the_raised_replay_count_admits_against_both_builders(self):
-        """The planned count fits the engine limits the fleet actually ships."""
-        manifest = json.loads(fair_campaign.replay_fixture().read_text())
-        # The replay admits one key per preload row and batch member, and one
-        # operation per store read, batch member and preload row, per repetition.
-        keys = len(manifest["preload"]) + manifest["put_members"]
-        operations = manifest["store_reads"] + keys
+        """The planned count fits the engine limits the fleet actually ships.
+
+        The per-repetition cost is the packaged trace's own, verified against
+        the packaged binary: 9,443,328 operations admit and 9,443,327 fail, and
+        the same at the key and byte boundaries. The fixed 8,000,000 operation
+        ceiling both builders used to ship is below the count, so a builder
+        that reverts to it fails here.
+        """
+        fixture = fair_campaign.replay_fixture()
+        cost = cloud_campaign.replay_trace_cost(str(fixture), (0,))
+        self.assertEqual(cost, {"keys": 1_030, "operations": 1_537,
+                                "bytes": 730_412})
+        self.assertEqual(cloud_campaign.replay_trace_cost(str(fixture), (0, 1, 2)),
+                         {"keys": 1_083, "operations": 1_590, "bytes": 876_225})
         case = Path("/tmp/replay-admission")
-        jobs = [job for job in fair_campaign.matrix("next-reduced")
-                if job.get("case_kind") == "mainnet_replay"]
-        self.assertTrue(jobs)
-        for job in jobs:
-            configs = [cloud_campaign.make_run_config(job, case, {}, "revision")]
-            if job["backend"] == "native":
-                configs.append(fair_campaign.replay_run_config(job, case))
-            for config in configs:
-                repetitions = config["workload"]["repetitions"]
-                limits = config["limits"]
-                self.assertLessEqual(keys * repetitions, limits["max_keys"],
-                                     job["case_id"])
-                self.assertLessEqual(operations * repetitions,
-                                     limits["max_operations"], job["case_id"])
+        raised = []
+        for profile in ("diag1", "next", "next-reduced"):
+            jobs = [job for job in fair_campaign.matrix(profile)
+                    if job.get("case_kind") == "mainnet_replay"]
+            self.assertTrue(jobs, profile)
+            for job in jobs:
+                configs = [cloud_campaign.make_run_config(job, case, {}, "revision")]
+                if job["backend"] == "native":
+                    configs.append(fair_campaign.replay_run_config(job, case))
+                for config in configs:
+                    repetitions = config["workload"]["repetitions"]
+                    limits = config["limits"]
+                    self.assertEqual(config["workload"]["node_databases"], [0])
+                    for name in ("keys", "operations", "bytes"):
+                        self.assertLessEqual(cost[name] * repetitions,
+                                             limits["max_" + name], job["case_id"])
+                    if repetitions == fair_campaign.CONCURRENT_REPLAY_REPETITIONS:
+                        raised.append(limits["max_operations"])
+        self.assertTrue(raised)
+        self.assertLess(8_000_000, cost["operations"] * 6_144)
+        for operations in raised:
+            self.assertGreater(operations, 8_000_000)
 
     def test_the_reduced_next_window_prices_to_the_approved_set(self):
         document = fair_campaign.plan("next-reduced", spent_cents=16297)
         self.assertEqual(document["cells"], 108)
         self.assertEqual(len(document["windows"]), 4)
         self.assertTrue(document["budget"]["fits"])
-        self.assertEqual(round(document["estimated_usd"], 2), 101.53)
-        self.assertEqual(round(document["total_ceiling_usd"], 2), 128.92)
+        # The native window is a replay remainder too, so it carries the same
+        # six cells instead of the whole 42-cell fleet.
+        self.assertEqual(round(document["estimated_usd"], 2), 92.95)
+        self.assertEqual(round(document["total_ceiling_usd"], 2), 120.87)
         counts = [window["case_count"] for window in document["windows"]]
-        self.assertEqual(counts, [18, 6, 12, 42])
+        self.assertEqual(counts, [18, 6, 12, 6])
         kernel = document["windows"][2]
         self.assertEqual(kernel["fleet"], "fair_nextreduced_kernel")
         self.assertEqual(kernel["skip_case_ids"], [])
@@ -1016,7 +1100,8 @@ class FairMatrix(unittest.TestCase):
         document = fair_campaign.plan("next-reduced", spent_cents=16297)
         remainders = [window for window in document["windows"]
                       if window.get("reviewed_remainder")]
-        self.assertEqual(len(remainders), 1)
+        self.assertEqual([row["fleet"] for row in remainders],
+                         ["fair_nextreduced_mem_1", "fair_nextreduced_mem_native"])
         window = remainders[0]
         self.assertTrue(window["launchable"])
         self.assertEqual(window["fleet"], "fair_nextreduced_mem_1")
@@ -1054,6 +1139,23 @@ class FairMatrix(unittest.TestCase):
                  + sum(row["budget"]["estimated_cents"]
                        for row in document["windows"][:index]))
         self.assertEqual(window["budget"]["spent_cents"], floor)
+        # The native remainder replays the same six cells on one host.
+        native = remainders[1]
+        self.assertTrue(native["native"])
+        self.assertEqual(native["hosts"], 1)
+        self.assertEqual({jobs[case_id]["fair_label"] for case_id in native["cases"]},
+                         {"replay-k4-c1-o1", "replay-k4-c8-o1"})
+        self.assertEqual(len(native["skip_case_ids"]), 36)
+        self.assertFalse(set(native["cases"]) & set(native["skip_case_ids"]))
+        for case_id in native["cases"]:
+            self.assertEqual(jobs[case_id]["backend"], "native")
+            self.assertEqual(jobs[case_id]["repetitions"],
+                             fair_campaign.CONCURRENT_REPLAY_REPETITIONS)
+            self.assertEqual(jobs[case_id]["minimum_measurement_seconds"],
+                             fair_campaign.CONCURRENT_REPLAY_NATIVE_SECONDS)
+        self.assertEqual(native["modeled_cells_seconds"],
+                         sum(fair_campaign.cell_slot_seconds(jobs[case_id])
+                             for case_id in native["cases"]))
 
     def test_the_reduced_window_keeps_the_fix_groups(self):
         labels = {job.get("fair_label") for job in fair_campaign.matrix("next-reduced")}

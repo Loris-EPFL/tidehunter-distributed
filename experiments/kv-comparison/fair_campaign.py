@@ -21,8 +21,11 @@ import functools
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
 import cloud_campaign
 
@@ -189,10 +192,12 @@ DISTRIBUTED_REPLAY_MINIMUM_SECONDS = 15
 # (q6-replay-k4-c8-o1-r0, window 2 of the reduced campaign: 143,755 calls/s,
 # measurement_elapsed_seconds), below its own 15 s gate and far from half of it.
 # Same work on both backends, so the count moves on both: 6,144 is 1.5x of
-# 4,096 and stays inside the reviewed engine limits. The packaged trace costs
-# 710 keys and 1,217 operations per repetition, so 6,144 admits 4,362,240 keys
-# and 7,478,848 operations against the 8,000,000 ceilings both builders ship;
-# 6,573 is the highest admitted count, and 6,144 keeps 6.5% headroom. The gates
+# 4,096. With node database 0 selected the packaged trace costs 1,030 keys,
+# 1,537 operations and 730,412 bytes per repetition, so 6,144 needs 6,328,320
+# keys, 9,443,328 operations and 4,487,651,328 bytes. Both builders size the
+# three limits per cell from that cost (`cloud_campaign.replay_limits`); the
+# fixed 8,000,000 operation ceiling they used to ship was 1.18x below the
+# count and failed the first depth-4 cell of the remainder window. The gates
 # then sit at half the duration at most: 21.8 s predicted distributed against a
 # 10 s gate, and 6.7 s to 16.9 s predicted native against a 2 s gate (the
 # native depth-1 case measured 11.259 s at 4,096). The count is equal on both
@@ -2049,6 +2054,18 @@ def replay_run_config(job, case_root, source_revision=None):
     if job["backend"] != "native":
         raise ValueError("a distributed replay is prepared by the campaign controller")
     case_root = Path(case_root)
+    return replay_cell_config(job, case_root, backend_options(job, case_root),
+                              source_revision)
+
+
+def replay_cell_config(job, case_root, options, source_revision=None):
+    """ReplayConfig of one cell over the native adapter options.
+
+    The limits cover the trace cost of the cell's repetitions and do not
+    depend on the backend options, so one builder states them for the native
+    twin and for the configuration admission of either backend.
+    """
+    case_root = Path(case_root)
     fixture = replay_fixture()
     config = {
         "schema_version": 1,
@@ -2066,17 +2083,71 @@ def replay_run_config(job, case_root, source_revision=None):
                       "queue_capacity": 128,
                       "request_timeout_ms": 10_000,
                       "offered_ops_per_second": None},
-        "limits": {"max_keys": 8_000_000,
-                   "max_bytes": 16 * GIB,
-                   "max_operations": 8_000_000,
-                   "deadline_seconds": max(600, 300),
+        "limits": {**cloud_campaign.replay_limits(job["repetitions"], fixture),
+                   "deadline_seconds": 600,
                    "shutdown_grace_seconds": 20},
     }
-    config["backend"] = {"kind": "native",
-                         "options": backend_options(job, case_root)}
+    config["backend"] = {"kind": "native", "options": options}
     if source_revision is not None:
         config["source_revision"] = source_revision
     return config
+
+
+def packaged_admission_binary(package_dir):
+    """The kv-research of a sealed package root or of a bare package tree."""
+    for candidate in (Path(package_dir) / "package/runtime/bin/kv-research",
+                      Path(package_dir) / "runtime/bin/kv-research"):
+        if candidate.is_file():
+            return candidate
+    raise ValueError(
+        "configuration admission needs the packaged kv-research under "
+        + str(package_dir))
+
+
+def admit_replay_cells(profile_names, binary, workdir=None):
+    """Admit every replay cell of the profiles with the packaged binary.
+
+    `kv-research --config FILE --validate-config` is the configuration-only
+    admission of the engine (`ReplayConfig::admit_configuration`): it loads the
+    trace and rejects a cell whose repetitions exceed its limits, without a
+    host or a backend. The three replay limits and the node-database selection
+    do not depend on the backend options the fleet prepares, so one
+    native-option config per cell carries the exact workload and limits; a
+    ceiling below the cell's cost fails here, not in its window.
+    """
+    binary = Path(binary)
+    if not binary.is_file():
+        raise ValueError("configuration admission needs the packaged kv-research: "
+                         + str(binary))
+    environment = dict(os.environ)
+    libraries = binary.parent.parent / "lib"
+    if libraries.is_dir():
+        existing = environment.get("LD_LIBRARY_PATH")
+        environment["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [str(libraries), existing] if existing else [str(libraries)])
+    admitted = []
+    with tempfile.TemporaryDirectory(dir=workdir) as root:
+        for profile_name in profile_names:
+            for job in matrix(profile_name):
+                if job.get("case_kind") != "mainnet_replay":
+                    continue
+                case_root = Path(root) / profile_name / job["case_id"]
+                case_root.mkdir(parents=True)
+                native = dict(job, backend="native")
+                config = replay_cell_config(
+                    native, case_root, backend_options(native, case_root),
+                    source_revision="configuration-admission")
+                path = case_root / "config.json"
+                path.write_text(json.dumps(config, sort_keys=True) + "\n")
+                result = subprocess.run(
+                    [str(binary), "--config", str(path), "--validate-config"],
+                    capture_output=True, text=True, timeout=600, env=environment)
+                if result.returncode:
+                    raise ValueError(
+                        f"replay cell {job['case_id']} fails configuration admission: "
+                        + (result.stderr.strip() or result.stdout.strip()))
+                admitted.append(job["case_id"])
+    return {"profiles": list(profile_names), "replay_cells": admitted}
 
 
 def emit_desktop_configs(directory):
@@ -2442,6 +2513,13 @@ REMAINDER_WINDOWS = {
     # pairing 4,096 repetitions against 6,144; the other 30 cells are skipped.
     "fair_nextreduced_mem_1": (("fair_question", "q6"),
                                ("case_kind", "mainnet_replay")),
+    # The native window runs the six native twins of those two arms. Its other
+    # 36 cells share the window with replay documents that cannot be admitted
+    # at the raised count, and a rebuilt package changes the source tree
+    # digest, so the remainder states its own reviewed skip set for the same
+    # reason as the distributed one.
+    "fair_nextreduced_mem_native": (("fair_question", "q6"),
+                                    ("case_kind", "mainnet_replay")),
 }
 # The exact native replay labels the reviewed remainder still needs. The first
 # remainder window was stopped by the native duration gate; this list is
@@ -2454,6 +2532,7 @@ REMAINDER_LABELS = {
         "replay-k8-o1", "replay-k8-o2", "replay-k8-o5",
     ),
     "fair_nextreduced_mem_1": ("replay-k4-c1-o1", "replay-k4-c8-o1"),
+    "fair_nextreduced_mem_native": ("replay-k4-c1-o1", "replay-k4-c8-o1"),
 }
 
 
@@ -2917,22 +2996,31 @@ def format_plan(document):
     return "\n".join(lines)
 
 
-def emit_launch(directory, profile_name, template, *, spent_cents=0):
+def emit_launch(directory, profile_name, template, *, spent_cents=0,
+                admission_binary=None):
     """Write one GO document and its window spec and budget per launch window.
 
     `template` is the sealed-launch identity the build step produces: repo,
     config, package_dir, revision, wheels, base_image, base_image_id,
     rdma_device, qualified_package, source_tree_sha256, output_root. The GO
     stays in DRAFT: only the owner changes it to AUTHORIZED.
+
+    Every replay cell of the profile is admitted with the packaged binary
+    before a file is written: a window whose limits cannot cover its own
+    repetitions must not be emitted.
     """
     directory = Path(directory).resolve()
-    directory.mkdir(parents=True, exist_ok=False)
     required = ("repo", "config", "package_dir", "revision", "wheels",
                 "base_image", "base_image_id", "rdma_device",
                 "qualified_package", "source_tree_sha256", "output_root")
     missing = [key for key in required if key not in template]
     if missing:
         raise ValueError("launch template lacks: " + ", ".join(missing))
+    if any(job.get("case_kind") == "mainnet_replay" for job in matrix(profile_name)):
+        admit_replay_cells([profile_name],
+                           admission_binary if admission_binary is not None
+                           else packaged_admission_binary(template["package_dir"]))
+    directory.mkdir(parents=True, exist_ok=False)
     document = plan(profile_name)
     (directory / "plan.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     go_paths = []
@@ -3072,14 +3160,23 @@ def main(argv=None):
                         help="print the cloud fleet plan instead of the matrix summary")
     parser.add_argument("--emit-launch", type=Path, metavar="FRESH_DIR",
                         help="write one DRAFT GO, spec and budget per launch window")
+    parser.add_argument("--admission-binary", type=Path, metavar="KV_RESEARCH",
+                        help="packaged kv-research for the emit-launch replay admission")
+    parser.add_argument("--admit-replay-cells", type=Path, metavar="KV_RESEARCH",
+                        help="admit every replay cell of every profile, configuration only")
     parser.add_argument("--launch-template", type=Path,
                         help="sealed-launch identity JSON for --emit-launch")
     args = parser.parse_args(argv)
+    if args.admit_replay_cells is not None:
+        print(json.dumps(admit_replay_cells(sorted(PROFILES),
+                                            args.admit_replay_cells), sort_keys=True))
+        return 0
     if args.emit_launch is not None:
         if args.profile == "desktop" or args.launch_template is None:
             parser.error("--emit-launch needs a cloud profile and --launch-template")
         template = json.loads(args.launch_template.read_text())
-        paths = emit_launch(args.emit_launch, args.profile, template)
+        paths = emit_launch(args.emit_launch, args.profile, template,
+                            admission_binary=args.admission_binary)
         print(json.dumps({"go": paths}, sort_keys=True))
         return 0
     if args.plan:

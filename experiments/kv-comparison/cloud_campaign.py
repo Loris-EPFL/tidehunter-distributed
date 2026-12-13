@@ -13,6 +13,7 @@ from pathlib import Path
 import random
 import statistics
 import re
+import struct
 import uuid
 import sys
 
@@ -3662,6 +3663,81 @@ def requested_read_profile_limit(job):
     return value
 
 
+REPLAY_FIXTURE = "sui-mainnet/fixture/manifest.json"
+# A replay cell admits the trace cost of its own repetitions plus a tenth. The
+# fixture is pinned by digest and the repetitions are fixed, so the cost is
+# exact: a ceiling below it is a defect, and every replay cell is checked
+# against the packaged binary's configuration admission before it is emitted.
+REPLAY_LIMIT_TENTHS = 11
+
+
+def replay_trace_rows(path, preload):
+    """Record kind, table and key/value lengths of one replay trace file.
+
+    Mirrors `mainnet_trace::decode`: a 64-byte header, then length-prefixed
+    records whose kind sits at offset 4 and whose row body starts at offset 8.
+    """
+    raw = Path(path).read_bytes()
+    if raw[:8] != (b"THMNPRE1" if preload else b"THMNTRC1"):
+        raise ValueError("replay trace has the wrong record magic")
+    rows = []
+    offset = 64
+    while offset < len(raw):
+        length = struct.unpack_from("<I", raw, offset)[0]
+        if length < 8 or offset + length > len(raw):
+            raise ValueError("replay trace has an invalid record length")
+        end = offset + length
+        kind = raw[offset + 4]
+        body = raw[offset + 8:end]
+        if kind in (3, 4):
+            read = kind == 4
+            start = 16 if read else 12
+            table = struct.unpack_from("<H", body, 4 if read else 0)[0]
+            key_bytes = struct.unpack_from("<I", body, 8 if read else 4)[0]
+            value_bytes = struct.unpack_from("<I", body, 12 if read else 8)[0]
+            if start + key_bytes + value_bytes != len(body):
+                raise ValueError("replay trace row length mismatch")
+            # A read of the overlay has a producer inside the window, so
+            # `validate` does not count it as an operation.
+            rows.append((kind, table, key_bytes, value_bytes,
+                         1 if read and body[6] == 1 else 0))
+        elif kind not in (1, 2, 5):
+            raise ValueError("replay trace has an unknown record kind")
+        offset = end
+    return rows
+
+
+@functools.lru_cache(maxsize=None)
+def replay_trace_cost(fixture, selected=(0,)):
+    """Keys, operations and bytes of one repetition of a replay trace.
+
+    `ReplayConfig::validate` (benchmarks/kv-research/src/mainnet_replay.rs)
+    counts one key per preload row and batch member, one operation per store
+    read on top of those keys, and the key plus value bytes of every preload
+    row and batch member, all after the node-database selection.
+    """
+    fixture = Path(fixture)
+    manifest = json.loads(fixture.read_text())
+    tables = {table["id"]: table["db_id"] for table in manifest["tables"]}
+    chosen = frozenset(table for table, db in tables.items() if db in selected)
+    preload = [row for row in replay_trace_rows(fixture.parent / "preload.bin", True)
+               if row[0] == 3 and row[1] in chosen]
+    trace = [row for row in replay_trace_rows(fixture.parent / "trace.bin", False)
+             if row[1] in chosen]
+    puts = [row for row in trace if row[0] == 3]
+    store_reads = sum(1 for row in trace if row[0] == 4 and row[4] == 0)
+    keys = len(preload) + len(puts)
+    return {"keys": keys, "operations": store_reads + keys,
+            "bytes": sum(row[2] + row[3] for row in preload + puts)}
+
+
+def replay_limits(repetitions, fixture, selected=(0,)):
+    """Limits that cover one replay cell's repetitions with a tenth of headroom."""
+    cost = replay_trace_cost(str(fixture), tuple(selected))
+    return {f"max_{name}": (cost[name] * repetitions * REPLAY_LIMIT_TENTHS + 9) // 10
+            for name in ("keys", "operations", "bytes")}
+
+
 def make_run_config(job, case_root, options, source_revision, deadline_seconds=180):
     active_owner_count(job)
     if "case_kind" in job:
@@ -3670,7 +3746,7 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
     if not case_root.is_absolute():
         raise ValueError("absolute case root required")
     if job.get("case_kind") == "mainnet_replay":
-        fixture = Path(__file__).resolve().parents[1] / "sui-mainnet/fixture/manifest.json"
+        fixture = Path(__file__).resolve().parents[1] / REPLAY_FIXTURE
         # The population and the minimum window are the cell's, so a profile
         # can state them (the fair profile does). A cell that states neither
         # keeps the reviewed campaign-B values.
@@ -3730,8 +3806,8 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
                                  "release_file": str(case_root / "measurement.release"), "timeout_seconds": 240},
             "measurement_completion_gate": {"ready_file": str(case_root / "measurement.complete"),
                                             "release_file": str(case_root / "measurement.observed"), "timeout_seconds": 240},
-            "limits": {"max_keys": 8_000_000, "max_bytes": 16 * 1024**3,
-                       "max_operations": 8_000_000, "deadline_seconds": max(600, deadline_seconds),
+            "limits": {**replay_limits(repetitions, fixture),
+                       "deadline_seconds": max(600, deadline_seconds),
                        "shutdown_grace_seconds": 20},
         }
     if job.get("measurement_seconds") is not None and (
