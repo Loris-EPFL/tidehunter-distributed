@@ -201,6 +201,9 @@ counter_fields!(
     /// Leased frame bytes made durable by submitted namespace flushes.
     leased_flush_bytes,
     read_lane_pin_failures,
+    /// Lane grants whose opened block device has queue/io_poll=0, so the grant
+    /// used an interrupt ring instead of IOPOLL. Expected 0 on a GCP owner.
+    lane_poll_unsupported_grants,
     /// Reads that survived a verified controller loss: the lane requeued the
     /// members, evicted the dead lease and re-issued the same bytes on a new
     /// controller (completion requeue, reconnect after a lost namespace open,
@@ -839,6 +842,11 @@ impl LiveNvmeCounters {
     pub(crate) fn record_read_lane_pin_failure(&self) {
         // Relaxed: diagnostic evidence, not lane-state publication.
         self.read_lane_pin_failures.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn record_lane_poll_unsupported_grant(&self) {
+        // Relaxed: capability evidence from one opened block device.
+        self.lane_poll_unsupported_grants
+            .fetch_add(1, Ordering::Relaxed);
     }
     /// One packed page write: `bytes` is the range submitted to the owner
     /// namespace, a whole number of exported blocks. It is not a device delta.

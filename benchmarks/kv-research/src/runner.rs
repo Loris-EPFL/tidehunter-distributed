@@ -1230,6 +1230,7 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_copy_lane_jobs",
     "leased_copy_inline",
     "read_lane_pin_failures",
+    "lane_poll_unsupported_grants",
     "leased_bytes",
     "leased_frame_encoded_bytes",
     "leased_payload_bytes",
