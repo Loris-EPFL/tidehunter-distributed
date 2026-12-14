@@ -438,6 +438,7 @@ def plan(*, value=None, spent_cents=0):
     estimated = sum(row["budget"]["estimated_cents"] for row in planned)
     return {
         "profile": "parallel",
+        "dropped_ranks": list(paper_campaign.PARALLEL_DROPPED_RANKS),
         "windows": planned,
         "cells": sum(row["workloads"] for row in planned),
         "harness_cases": sum(row["case_count"] for row in planned),

@@ -3205,7 +3205,20 @@ def main(argv=None):
                         help="sealed-launch identity JSON for --emit-launch")
     parser.add_argument("--spent-usd", type=float, metavar="USD",
                         help="measured spend before this profile, for the emitted budgets")
+    parser.add_argument("--parallel-dropped-ranks", metavar="1,2,3",
+                        help="drop ranks of the parallel seal (default 1)")
     args = parser.parse_args(argv)
+    if args.parallel_dropped_ranks is not None:
+        import paper_campaign
+        try:
+            ranks = tuple(sorted({int(item) for item in
+                                  args.parallel_dropped_ranks.split(",")
+                                  if item.strip()}))
+        except ValueError:
+            parser.error("--parallel-dropped-ranks takes comma-separated integers")
+        if not ranks or any(rank not in (1, 2, 3) for rank in ranks):
+            parser.error("--parallel-dropped-ranks takes ranks 1, 2 or 3")
+        paper_campaign.PARALLEL_DROPPED_RANKS = ranks
     if args.admit_replay_cells is not None:
         print(json.dumps(admit_replay_cells(sorted(PROFILES),
                                             args.admit_replay_cells), sort_keys=True))
