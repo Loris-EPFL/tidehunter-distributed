@@ -3069,6 +3069,10 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         budget_path.write_text(json.dumps({"campaign": budget}, indent=2, sort_keys=True) + "\n")
         costs = quote(window)
         config = copy.deepcopy(template["config"])
+        # A window may use a different machine from the template (the parallel
+        # native-48 window); the route refuses a config whose machine differs
+        # from the spec's machine.
+        config["machine_type"] = window.get("machine", config.get("machine_type"))
         # Compact placement is the reviewed default; an operator may raise it to
         # 2, then 3, only after GCP refuses capacity at create time.
         config["max_distance"] = 1

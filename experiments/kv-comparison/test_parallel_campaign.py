@@ -117,6 +117,10 @@ class PlanTest(unittest.TestCase):
                     admission_binary="/bin/true")
             admitted.assert_called_once_with(["parallel"], "/bin/true")
             self.assertEqual(len(paths), 4)
+            for path in paths:
+                go = json.loads(Path(path).read_text())
+                self.assertEqual(go["arguments"]["config"]["machine_type"],
+                                 go["arguments"]["spec"]["machine_type"])
 
     def test_drop_switch_moves_the_counts_and_cap(self):
         saved = paper_campaign.PARALLEL_DROPPED_RANKS
