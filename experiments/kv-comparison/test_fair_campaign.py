@@ -13,6 +13,26 @@ import cloud_campaign
 import fair_campaign
 
 
+def _package_fixture(directory):
+    """A sealed package tree that carries the full-profile runtime files."""
+    import gcp_qualify_bootstrap
+    root = Path(directory) / "package-fixture"
+    package = root / "package"
+    package.mkdir(parents=True)
+    files = ["build.json", "runtime/bin/kv-research",
+             *gcp_qualify_bootstrap.FULL_PROFILE_RUNTIME_FILES]
+    for name in files:
+        path = package / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n" if name.endswith("kv-research") else "{}\n")
+        if name.endswith("kv-research"):
+            path.chmod(0o755)
+    (package / "manifest.json").write_text(
+        json.dumps({"files": {name: {"sha256": "0" * 64} for name in files}}))
+    (root / "package-receipt.json").write_text("{}\n")
+    return str(root)
+
+
 def admission_stub(directory, status=0, capture=None):
     """Stand-in for the packaged kv-research configuration admission."""
     path = Path(directory) / "kv-research"
@@ -116,6 +136,7 @@ class FairMatrix(unittest.TestCase):
                                        "network_profile": "n"}]},
         }
         with tempfile.TemporaryDirectory() as tmp:
+            template["package_dir"] = _package_fixture(tmp)
             paths = fair_campaign.emit_launch(
                 Path(tmp) / "launch", "cloud-fit", template,
                 admission_binary=admission_stub(tmp))
@@ -513,6 +534,7 @@ class FairMatrix(unittest.TestCase):
                     "qualified_package": {"sha256": "b" * 64},
                     "source_tree_sha256": "c" * 64, "output_root": "/out"}
         with tempfile.TemporaryDirectory() as directory:
+            template["package_dir"] = _package_fixture(directory)
             paths = fair_campaign.emit_launch(
                 Path(directory) / "launch", "cloud-fit", template, spent_cents=1000,
                 admission_binary=admission_stub(directory))
@@ -647,19 +669,16 @@ class FairMatrix(unittest.TestCase):
                     "source_tree_sha256": "c" * 64, "output_root": "/out"}
         with tempfile.TemporaryDirectory() as directory:
             launch = Path(directory) / "launch"
+            sealed = _package_fixture(directory)
+            template["package_dir"] = sealed
             rejecting = admission_stub(directory, status=1)
             with self.assertRaisesRegex(ValueError, "fails configuration admission"):
                 fair_campaign.emit_launch(launch, "cloud-fit", template,
                                           admission_binary=rejecting)
             self.assertFalse(launch.exists())
             # The sealed root layout resolves the binary without an argument.
-            sealed = Path(directory) / "sealed"
-            packaged = sealed / "package/runtime/bin/kv-research"
-            packaged.parent.mkdir(parents=True)
-            packaged.write_text("#!/bin/sh\nexit 0\n")
-            packaged.chmod(0o755)
             fair_campaign.emit_launch(Path(directory) / "admitted", "cloud-fit",
-                                      template | {"package_dir": str(sealed)})
+                                      template)
             self.assertTrue(list((Path(directory) / "admitted").glob("*-go.json")))
 
     def test_configuration_admission_runs_once_per_replay_cell(self):
@@ -695,6 +714,7 @@ class FairMatrix(unittest.TestCase):
                     "rdma_device": "irdma0", "qualified_package": {"sha256": "b" * 64},
                     "source_tree_sha256": "c" * 64, "output_root": "/out"}
         with tempfile.TemporaryDirectory() as directory:
+            template["package_dir"] = _package_fixture(directory)
             paths = fair_campaign.emit_launch(
                 Path(directory) / "launch", "cloud-fit", template,
                 admission_binary=admission_stub(directory))

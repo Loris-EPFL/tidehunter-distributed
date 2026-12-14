@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -3049,12 +3050,21 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
     missing = [key for key in required if key not in template]
     if missing:
         raise ValueError("launch template lacks: " + ", ".join(missing))
+    # The guest boots the full qualification profile, so a package without the
+    # Valkey trio is refused here, before any GO is written.
+    import gcp_qualify_bootstrap
+    package_root = Path(template["package_dir"])
+    manifest = json.loads((package_root / "package" / "manifest.json").read_text())
+    absent = gcp_qualify_bootstrap.missing_full_profile_files(manifest)
+    if absent:
+        raise ValueError("standard package lacks full-profile runtime files: "
+                         + ", ".join(absent))
     if any(job.get("case_kind") == "mainnet_replay" for job in matrix(profile_name)):
         admit_replay_cells([profile_name],
                            admission_binary if admission_binary is not None
                            else packaged_admission_binary(template["package_dir"]))
     directory.mkdir(parents=True, exist_ok=False)
-    document = plan(profile_name)
+    document = plan(profile_name, spent_cents=spent_cents)
     (directory / "plan.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     go_paths = []
     for index, window in enumerate(document["windows"], start=1):
@@ -3067,6 +3077,25 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         budget = {**budget, "spent_usd": spent_cents / 100}
         budget_path = directory / (stem + "-budget.json")
         budget_path.write_text(json.dumps({"campaign": budget}, indent=2, sort_keys=True) + "\n")
+        # The GO's package_dir is this window's root. It holds the one sealed
+        # package tree and its receipt by symlink (2.9 GiB four times would
+        # exceed the launch host) and the window's own spec.json.
+        # The admission refuses symlinks, so the package tree and its receipt
+        # are hard-linked; copying 2.9 GiB four times would exceed the launch
+        # host's free space.
+        root = directory / "package-roots" / stem
+        root.mkdir(parents=True, exist_ok=True)
+        package = root / "package"
+        if package.exists():
+            shutil.rmtree(package)
+        shutil.copytree(Path(template["package_dir"]) / "package", package,
+                        copy_function=os.link)
+        receipt = root / "package-receipt.json"
+        if receipt.exists():
+            receipt.unlink()
+        os.link(Path(template["package_dir"]) / "package-receipt.json", receipt)
+        (root / "spec.json").write_text(
+            json.dumps(window["spec"], indent=2, sort_keys=True) + "\n")
         costs = quote(window)
         config = copy.deepcopy(template["config"])
         # A window may use a different machine from the template (the parallel

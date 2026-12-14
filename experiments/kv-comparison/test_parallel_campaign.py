@@ -23,6 +23,25 @@ import gcp_runtime
 GIB = 1024**3
 
 
+def _package_fixture(directory, *, full=True):
+    """A minimal sealed package tree for the emission tests."""
+    import gcp_qualify_bootstrap
+    root = Path(directory) / "package-fixture"
+    package = root / "package"
+    package.mkdir(parents=True)
+    files = ["build.json"]
+    if full:
+        files += list(gcp_qualify_bootstrap.FULL_PROFILE_RUNTIME_FILES)
+    for name in files:
+        path = package / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n")
+    (package / "manifest.json").write_text(
+        json.dumps({"files": {name: {"sha256": "0" * 64} for name in files}}))
+    (root / "package-receipt.json").write_text("{}\n")
+    return str(root)
+
+
 class PlanTest(unittest.TestCase):
     def test_plan_matches_the_reviewed_windows(self):
         document = fair_campaign.plan("parallel")
@@ -102,6 +121,49 @@ class PlanTest(unittest.TestCase):
                 cloud_campaign.apply_case_limits(
                     {}, {"case_limits": {"max_operations": 0}})
 
+    def test_emit_refuses_a_package_without_the_full_profile(self):
+        template = {"repo": "/repo", "config": {"machine_type": "z4m-highmem-16"},
+                    "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
+                    "base_image": "projects/x/global/images/y", "base_image_id": "1",
+                    "rdma_device": "irdma0",
+                    "qualified_package": {"sha256": "b" * 64},
+                    "source_tree_sha256": "c" * 64, "output_root": "/out"}
+        with tempfile.TemporaryDirectory() as directory:
+            template["package_dir"] = _package_fixture(directory, full=False)
+            with self.assertRaisesRegex(ValueError, "full-profile"):
+                fair_campaign.emit_launch(
+                    Path(directory) / "launch", "parallel", template,
+                    admission_binary="/bin/true")
+            self.assertFalse((Path(directory) / "launch").exists())
+
+    def test_emit_plan_uses_the_measured_spend(self):
+        template = {"repo": "/repo", "config": {"machine_type": "z4m-highmem-16"},
+                    "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
+                    "base_image": "projects/x/global/images/y", "base_image_id": "1",
+                    "rdma_device": "irdma0",
+                    "qualified_package": {"sha256": "b" * 64},
+                    "source_tree_sha256": "c" * 64, "output_root": "/out"}
+        with tempfile.TemporaryDirectory() as directory:
+            template["package_dir"] = _package_fixture(directory)
+            with mock.patch.object(fair_campaign, "admit_replay_cells",
+                                   return_value=[]):
+                paths = fair_campaign.emit_launch(
+                    Path(directory) / "launch", "parallel", template,
+                    spent_cents=27400, admission_binary="/bin/true")
+            document = json.loads(
+                (Path(directory) / "launch" / "plan.json").read_text())
+            self.assertEqual(document["budget"]["spent_before_usd"], 274.0)
+            self.assertFalse(document["budget"]["fits"])
+            self.assertEqual(document["first_refused_window"]["fleet"],
+                             parallel_campaign.NATIVE48)
+            # Window 3 is refused at 274; the rehearsal, window 1 and the
+            # cheaper native window remain launchable.
+            self.assertEqual(len(paths), 3)
+            self.assertFalse(any("native48" in path for path in paths))
+            budget = json.loads(
+                Path(json.loads(Path(paths[0]).read_text())["budget_document"]).read_text())
+            self.assertEqual(budget["campaign"]["spent_usd"], 274.0)
+
     def test_cli_sets_the_sealed_drop_ranks(self):
         import contextlib
         import io
@@ -134,6 +196,7 @@ class PlanTest(unittest.TestCase):
                     "qualified_package": {"sha256": "b" * 64},
                     "source_tree_sha256": "c" * 64, "output_root": "/out"}
         with tempfile.TemporaryDirectory() as directory:
+            template["package_dir"] = _package_fixture(directory)
             with mock.patch.object(fair_campaign, "admit_replay_cells",
                                    return_value=[]) as admitted:
                 paths = fair_campaign.emit_launch(
@@ -145,6 +208,15 @@ class PlanTest(unittest.TestCase):
                 go = json.loads(Path(path).read_text())
                 self.assertEqual(go["arguments"]["config"]["machine_type"],
                                  go["arguments"]["spec"]["machine_type"])
+                root = Path(go["arguments"]["package_dir"])
+                self.assertTrue(root.is_dir())
+                self.assertFalse((root / "package").is_symlink())
+                self.assertTrue((root / "package" / "build.json").is_file())
+                self.assertGreaterEqual(
+                    (root / "package" / "build.json").stat().st_nlink, 2)
+                self.assertFalse((root / "package-receipt.json").is_symlink())
+                self.assertEqual(json.loads((root / "spec.json").read_text()),
+                                 go["arguments"]["spec"])
             first = json.loads(Path(paths[0]).read_text())
             budget = json.loads(Path(first["budget_document"]).read_text())
             self.assertEqual(budget["campaign"]["spent_usd"], 272.0)
