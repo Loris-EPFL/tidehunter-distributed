@@ -338,6 +338,16 @@ class MachineRateTest(unittest.TestCase):
             [{'launch_spec': {'machine_type': 'z4m-highmem-48'}},
              {'launch_spec': {'machine_type': 'z4m-highmem-16'}}]))
 
+    def test_lifetime_machine_reads_the_create_body(self):
+        records = [{'create_body': {
+            'machineType': 'zones/us-central1-a/machineTypes/z4m-highmem-48'}},
+            {'create_body': {
+                'machineType': 'zones/us-central1-b/machineTypes/z4m-highmem-48'}}]
+        self.assertEqual(gcp_budget.lifetime_machine(records), 'z4m-highmem-48')
+        mixed = records + [{'create_body': {
+            'machineType': 'zones/us-central1-a/machineTypes/z4m-highmem-16'}}]
+        self.assertIsNone(gcp_budget.lifetime_machine(mixed))
+
     def test_lifetime_spend_records_the_machine_rate(self):
         store = Store()
         run = 'bench-' + 'b' * 16
