@@ -230,9 +230,9 @@ def parallel_pack_workloads():
     then mix50 at c16. Puts overwrite existing keys (overwrite_ratio 1.0), so
     the dataset never grows past the scale point.
     """
-    return [_parallel_workload("read", 1), _parallel_workload("read", 16),
-            _parallel_workload("read", 64), _parallel_workload("write", 64),
-            _parallel_workload("mix50", 16)]
+    return [_parallel_workload("read", 16), _parallel_workload("read", 64),
+            _parallel_workload("write", 64), _parallel_workload("mix50", 16),
+            _parallel_workload("read", 1)]
 
 
 def parallel_pack_cache_off_workloads():
@@ -261,7 +261,8 @@ def _resolve_fill_rate(kind, value_size, fill_rate=None):
 def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
                  label, workloads=None, cache_off_workloads=(),
                  frame_packing="off", fill_rate=None, data_bytes=None,
-                 coordinator_cache_bytes=None, fair_question="parallel"):
+                 coordinator_cache_bytes=None, fair_question="parallel",
+                 cache_off_after=None):
     """One paper harness case of a parallel window: fill, reopen, workloads.
 
     `kind` is the fleet label (`dist`, `native`, `native48`); the backend is the
@@ -287,6 +288,8 @@ def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
     }
     if cache_off_workloads:
         paper["cache_off_workloads"] = list(cache_off_workloads)
+    if cache_off_after is not None:
+        paper["cache_off_after_workloads"] = cache_off_after
     job = _paper_job(selection, group, label, backend=backend,
                      value_size=value_size, mode="case", entries=entries,
                      writes_per_thread=entries // PARALLEL_FILL_THREADS, **paper)
@@ -1350,7 +1353,38 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             reopen_stop = (f"{result['reopen_seconds']:.1f} s fill-tail reopen "
                            f"exceeds {PARALLEL_REOPEN_BOUND_SECONDS} s; write "
                            "cells of this group skipped")
-        for workload in paper["workloads"]:
+        cache_off_workloads = tuple(paper.get("cache_off_workloads", ()))
+        cache_off_after = paper.get("cache_off_after_workloads")
+        cache_off_done = {"value": False}
+
+        def run_cache_off():
+            """The cache-off rows, at their priority position when one is set."""
+            if cache_off_done["value"] or not cache_off_workloads:
+                return
+            for workload in cache_off_workloads:
+                # The same prepared fleet and dataset with the coordinator read
+                # cache off. A second prepare_tide would relaunch the owners.
+                off_document = directory / "paper-config-cacheoff.json"
+                api.dump(off_document, dict(options, coordinator_read_cache_bytes=0))
+                phase = run_phase(
+                    controller, job, paper,
+                    _client_argv(binary, paper, workload, db_path=coordinator,
+                                 config_document=off_document,
+                                 mixed=_mixed_arguments(paper, workload)),
+                    directory / "workloads" / workload["name"] / "client.log", api,
+                    deadline=_phase_deadline(controller,
+                                             paper["measurement_seconds"]
+                                             + PAPER_OPEN_ALLOWANCE_SECONDS),
+                    db_label=db_label, owner_count=job.get("owner_count", 0),
+                    diskstats_hosts=diskstats_hosts,
+                    read_fraction=workload["read_percentage"] / 100.0,
+                    cache_off=True)
+                _measurement_columns(phase, workload, paper)
+                phase["workload"] = workload
+                result["phases"].append(phase)
+            cache_off_done["value"] = True
+
+        for index, workload in enumerate(paper["workloads"]):
             if (is_parallel and reopen_stop is not None
                     and workload.get("kind") != "read"):
                 # The 200 s bound stops the remaining write cells of this
@@ -1382,28 +1416,11 @@ def run_harness_case(controller, job, paper, binary, directory, api):
                 reopen_stop = (f"{phase['reopen_seconds']:.1f} s reopen exceeds "
                                f"{PARALLEL_REOPEN_BOUND_SECONDS} s; remaining "
                                "write cells of this group skipped")
+            if cache_off_after is not None and index + 1 == cache_off_after:
+                run_cache_off()
         if reopen_stop is not None:
             result["reopen_stop"] = reopen_stop
-        for workload in paper.get("cache_off_workloads", ()):
-            # The same prepared fleet and dataset with the coordinator read
-            # cache off. A second prepare_tide would relaunch the owners.
-            off_document = directory / "paper-config-cacheoff.json"
-            api.dump(off_document, dict(options, coordinator_read_cache_bytes=0))
-            phase = run_phase(controller, job, paper,
-                              _client_argv(binary, paper, workload, db_path=coordinator,
-                                           config_document=off_document,
-                                           mixed=_mixed_arguments(paper, workload)),
-                              directory / "workloads" / workload["name"] / "client.log", api,
-                              deadline=_phase_deadline(controller,
-                                                      paper["measurement_seconds"]
-                                                      + PAPER_OPEN_ALLOWANCE_SECONDS),
-                              db_label=db_label, owner_count=job.get("owner_count", 0),
-                              diskstats_hosts=diskstats_hosts,
-                              read_fraction=workload["read_percentage"] / 100.0,
-                              cache_off=True)
-            _measurement_columns(phase, workload, paper)
-            phase["workload"] = workload
-            result["phases"].append(phase)
+        run_cache_off()
     finally:
         if is_dist:
             controller.stop_tide()
@@ -1441,6 +1458,9 @@ def run_lifecycle(controller, job, paper, binary, directory, api):
     finally:
         controller.stop_tide()
         controller.shared_tide = None
+    rates = [cycle["ops_per_second"] for cycle in result["cycles"]
+             if cycle.get("ops_per_second") is not None]
+    result["fill_ops_per_second"] = rates[0] if rates else None
     return result
 
 

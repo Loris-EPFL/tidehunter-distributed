@@ -60,6 +60,10 @@ DROPS = (
     ("dist-4k-off", "drop the 4 KiB pack-OFF distributed fill"),
     ("c1", "drop every c1 read row"),
 )
+# An operational drop outside the fit order: when the rehearsal measures a
+# pack fill rate that projects the distributed window above its reservation,
+# the 16 KiB distributed fill is dropped before launch.
+EXTRA_DROPS = {"dist-16k": "drop the 16 KiB pack-ON distributed fill"}
 
 FLEETS = (
     {"key": "dist", "selection": DIST, "hosts": 6, "owners": 5,
@@ -112,6 +116,8 @@ def _fills(fleet, drops):
         fills = [fill for fill in fills if fill[1] != 16384]
     if "dist-4k-off" in drops and fleet["key"] == "dist":
         fills = [fill for fill in fills if not (fill[0] == OFF and fill[1] == 4096)]
+    if "dist-16k" in drops and fleet["key"] == "dist":
+        fills = [fill for fill in fills if not (fill[0] == PACK and fill[1] == 16384)]
     return fills
 
 
@@ -138,6 +144,7 @@ def _case_jobs(fleet, drops):
             workloads=_workloads(drops),
             cache_off_workloads=(paper_campaign.parallel_pack_cache_off_workloads()
                                  if cache_off else ()),
+            cache_off_after=2 if cache_off else None,
             frame_packing=packing,
             fill_rate=PACK_FILL_RATES[(fleet["key"], value_size)],
             fair_question="parallel-pack"))
@@ -373,7 +380,8 @@ def _build(drops, *, value, spent_cents):
             [kind, value] for (kind, value) in PACK_FILL_RATES
             if (kind, value) != ("dist", 1024)],
         "applied_drops": list(_drop_names(drops)),
-        "drop_notes": {name: note for name, note in DROPS if name in _drop_names(drops)},
+        "drop_notes": {name: note for name, note in drops
+                       if name in _drop_names(drops)},
         "windows": planned,
         "cells": sum(row["workloads"] for row in planned),
         "harness_cases": sum(row["case_count"] for row in planned),
@@ -407,7 +415,7 @@ def _build(drops, *, value, spent_cents):
     }
 
 
-def plan(*, value=None, spent_cents=0):
+def plan(*, value=None, spent_cents=0, forced_drops=()):
     """The parallel-pack windows, priced and admitted in launch order.
 
     The full set is priced first. When it does not fit the remaining budget or
@@ -415,9 +423,10 @@ def plan(*, value=None, spent_cents=0):
     one rank at a time and the first fitting set is returned. Every drop lands
     in `applied_drops`, so a plan can never hide one.
     """
+    forced = tuple((name, EXTRA_DROPS.get(name, "")) for name in forced_drops)
     errors = []
     for count in range(len(DROPS) + 1):
-        drops = DROPS[:count]
+        drops = forced + DROPS[:count]
         try:
             document = _build(drops, value=value, spent_cents=spent_cents)
         except ValueError as exc:

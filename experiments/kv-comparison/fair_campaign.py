@@ -2871,7 +2871,7 @@ def admit_window(window, *, spent_cents=0, value=None):
 
 
 def plan(profile_name="cloud", *, value=None, include_pack=True,
-         spent_cents=0):
+         spent_cents=0, forced_drops=()):
     """The full multi-fleet campaign plan, priced and admitted window by window.
 
     `spent_cents` is the measured spend already committed before the first
@@ -2883,7 +2883,9 @@ def plan(profile_name="cloud", *, value=None, include_pack=True,
         return parallel_campaign.plan(value=value, spent_cents=spent_cents)
     if profile_name == "parallel-pack":
         import parallel_pack_campaign
-        return parallel_pack_campaign.plan(value=value, spent_cents=spent_cents)
+        return parallel_pack_campaign.plan(
+            value=value, spent_cents=spent_cents,
+            forced_drops=forced_drops)
     profile = profile_for(profile_name)
     jobs = matrix(profile_name, include_pack=include_pack)
     validate_matrix(profile_name, jobs)
@@ -3097,7 +3099,8 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
                            admission_binary if admission_binary is not None
                            else packaged_admission_binary(template["package_dir"]))
     directory.mkdir(parents=True, exist_ok=False)
-    document = plan(profile_name, spent_cents=spent_cents)
+    document = plan(profile_name, spent_cents=spent_cents,
+                    forced_drops=tuple(template.get("forced_drops", ())))
     (directory / "plan.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     go_paths = []
     prepared = []
