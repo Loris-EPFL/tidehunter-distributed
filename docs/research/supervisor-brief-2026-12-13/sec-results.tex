@@ -309,6 +309,14 @@ fits and \N{par.cap_miss} of uniform reads miss. Values: \src{data/par-load-1k.c
 \label{fig:parallel}
 \end{figure}
 
+\subsection{Value layout, residency, and frame packing at 1 KiB and 4 KiB}\label{sec:packrun}
+This measurement set isolates the layout mechanism of Section~\ref{sec:packing}: distributed one
+coordinator and five owners at 1~KiB and 4~KiB values with frame packing off and on, coordinator cache
+off and on, against native 4~KiB. It reports per-owner footprint, cache residency and the effect of frame
+packing on read and write performance relative to native. Section~\ref{sec:parallel} establishes the
+1~KiB block-layout baseline; this subsection extends it to 4~KiB, to frame packing on and off, and to the
+two coordinator cache states.
+
 \subsection{Sui mainnet replay}\label{sec:q6}
 \textbf{The replay is get-bound, so the serial get dispatcher sets the total ratio; concurrent get
 dispatch reduces the gap at the cost of a longer get tail, and depth 4 versus 16 matters only at c64.}
