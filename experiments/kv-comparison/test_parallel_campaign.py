@@ -114,9 +114,16 @@ class PlanTest(unittest.TestCase):
                                    return_value=[]) as admitted:
                 paths = fair_campaign.emit_launch(
                     Path(directory) / "launch", "parallel", template,
-                    admission_binary="/bin/true")
+                    spent_cents=27200, admission_binary="/bin/true")
             admitted.assert_called_once_with(["parallel"], "/bin/true")
             self.assertEqual(len(paths), 4)
+            for path in paths:
+                go = json.loads(Path(path).read_text())
+                self.assertEqual(go["arguments"]["config"]["machine_type"],
+                                 go["arguments"]["spec"]["machine_type"])
+            first = json.loads(Path(paths[0]).read_text())
+            budget = json.loads(Path(first["budget_document"]).read_text())
+            self.assertEqual(budget["campaign"]["spent_usd"], 272.0)
 
     def test_drop_switch_moves_the_counts_and_cap(self):
         saved = paper_campaign.PARALLEL_DROPPED_RANKS
