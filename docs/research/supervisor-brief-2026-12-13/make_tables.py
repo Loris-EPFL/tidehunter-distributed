@@ -1192,31 +1192,61 @@ table('tab-mech-b.tex',
        r'Ops/s', r'API p99', r'Rejected'], pack_rows,
       'lrrrrrrr')
 
-# Table 3: replay.
+# Table 3: replay, computed from the extracted CSVs.
+q6_rows = TABLES['q6.csv']
+q6r = {r['cell']: r for r in TABLES['gcp-q6-3r.csv']}
+par_r = TABLES['par-replay.csv']
+
+
+def rng(rows, col, digits=1, group=True):
+    vals = [float(r[col]) for r in rows]
+    return num(min(vals), digits, group) + '--' + num(max(vals), digits, group)
+
+
+def mech_row(label, callers, dist_cell, nat_cell):
+    d, n = q6r[dist_cell], q6r[nat_cell]
+    calls = lambda r: (num(r['calls_mean'], 1, True) + ' [' +
+                       num(r['calls_min'], 1, True) + '--' +
+                       num(r['calls_max'], 1, True) + ']')
+    ratio = '%.2f' % (float(n['calls_mean']) / float(d['calls_mean']))
+    return (label, '--', str(callers), calls(d), calls(n), ratio,
+            num(d['get_p50'], 1, True) + ' / ' + num(n['get_p50'], 1, True),
+            num(d['get_p99'], 1, True) + ' / ' + num(n['get_p99'], 1, True),
+            num(d['commit_p50'], 1, True) + ' / ' + num(n['commit_p50'], 1, True))
+
+
+def par_row(depth, callers):
+    d = find_par('dist 1+5', depth, callers)
+    n = find_par('native -16', depth, callers)
+    ratio = '%.2f' % (float(n['calls_s']) / float(d['calls_s']))
+    return (f'Parallel, depth {depth}', str(depth), str(callers),
+            num(d['calls_s'], 0, True), num(n['calls_s'], 0, True), ratio,
+            num(d['get_p50'], 1, True) + ' / ' + num(n['get_p50'], 1, True),
+            num(d['get_p99'], 1, True) + ' / ' + num(n['get_p99'], 1, True),
+            num(d['commit_p50'], 1, True) + ' / ' + num(n['commit_p50'], 1, True))
+
+
+def find_par(backend, depth, callers):
+    chosen = [r for r in par_r if r['backend'] == backend and
+              str(r['depth']) == str(depth) and str(r['callers']) == str(callers)]
+    assert len(chosen) == 1, (backend, depth, callers, len(chosen))
+    return chosen[0]
+
+
 rep_rows = [
-    ('Fair matrix, serial', r'1--8', '1', '26,249.7--29,025.0', '107,490.1--145,002.8',
-     '4.04--5.07', '27.6--28.4 / 1.9--2.0', '35.0--40.9 / 4.7--6.2',
-     '372.2--469.6 / 251.0--311.1'),
-    ('Mechanism, serial', '--', '1', '28,530.6 [28,320.1--28,679.2]',
-     '137,537.2 [135,476.0--139,161.7]', '4.82', '28.0 / 2.3', '36.1 / 5.8',
-     '416.0 / 273.0'),
-    ('Mechanism, concurrent', '--', '8', '139,731.8 [139,452.8--140,049.7]',
-     '271,219.6 [270,146.8--271,881.6]', '1.94', '34.0 / 2.8', '867.2 / 6.7',
-     '493.4 / 299.6'),
-    ('Parallel, depth 4', '4', '8', '139,764', '268,789', '1.92',
-     '34.1 / 3.0', '869.5 / 6.9', '475.7 / 307.0'),
-    ('Parallel, depth 4', '4', '64', '100,811', '240,942', '2.39',
-     '50.0 / 2.9', '1,118.9 / 7.1', '484.2 / 300.6'),
-    ('Parallel, depth 16', '16', '8', '138,194', '314,769', '2.28',
-     '34.4 / 3.0', '876.0 / 7.2', '474.7 / 260.9'),
-    ('Parallel, depth 16', '16', '64', '111,863', '250,494', '2.24',
-     '66.2 / 3.0', '2,151.8 / 7.3', '636.5 / 230.8'),
+    ('Fair matrix, serial', r'1--8', '1', rng(q6_rows, 'dist_ops'),
+     rng(q6_rows, 'nat_ops'), rng(q6_rows, 'ratio', 2),
+     rng(q6_rows, 'dist_get_p50') + ' / ' + rng(q6_rows, 'nat_get_p50'),
+     rng(q6_rows, 'dist_get_p99') + ' / ' + rng(q6_rows, 'nat_get_p99'),
+     rng(q6_rows, 'dist_commit_p50') + ' / ' + rng(q6_rows, 'nat_commit_p50')),
+    mech_row('Mechanism, serial', 1, 'c1 distributed', 'c1 native'),
+    mech_row('Mechanism, concurrent', 8, 'c8 distributed', 'c8 native'),
+    par_row(4, 8), par_row(4, 64), par_row(16, 8), par_row(16, 64),
 ]
 table('tab-replay.tex',
       [r'Study', r'Depth', r'Callers', r'Dist.\ calls/s', r'Native calls/s',
        r'Native/Dist.', r'get p50 D/N', r'get p99 D/N', r'commit p50 D/N'],
-      [[a, b, c, d, e, f, g, h, i] for a, b, c, d, e, f, g, h, i in rep_rows],
-      r'lrrrrrrrr')
+      rep_rows, r'lrrrrrrrr')
 
 # Table 4: cross-store.
 X_NAMES = {'valkey_rdma': 'Valkey RDMA', 'valkey_tcp': 'Valkey TCP',
