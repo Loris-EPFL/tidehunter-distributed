@@ -19,6 +19,9 @@ def _package_fixture(directory):
     root = Path(directory) / "package-fixture"
     package = root / "package"
     package.mkdir(parents=True)
+    qualification = root / "qualification"
+    qualification.mkdir(parents=True)
+    (qualification / "qualified.json").write_text("{}\n")
     files = ["build.json", "runtime/bin/kv-research",
              *gcp_qualify_bootstrap.FULL_PROFILE_RUNTIME_FILES]
     for name in files:

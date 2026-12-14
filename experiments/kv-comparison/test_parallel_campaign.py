@@ -29,6 +29,9 @@ def _package_fixture(directory, *, full=True):
     root = Path(directory) / "package-fixture"
     package = root / "package"
     package.mkdir(parents=True)
+    qualification = root / "qualification"
+    qualification.mkdir(parents=True)
+    (qualification / "qualified.json").write_text("{}\n")
     files = ["build.json"]
     if full:
         files += list(gcp_qualify_bootstrap.FULL_PROFILE_RUNTIME_FILES)
@@ -215,6 +218,7 @@ class PlanTest(unittest.TestCase):
                 self.assertGreaterEqual(
                     (root / "package" / "build.json").stat().st_nlink, 2)
                 self.assertFalse((root / "package-receipt.json").is_symlink())
+                self.assertTrue((root / "qualification" / "qualified.json").is_file())
                 self.assertEqual(json.loads((root / "spec.json").read_text()),
                                  go["arguments"]["spec"])
             first = json.loads(Path(paths[0]).read_text())

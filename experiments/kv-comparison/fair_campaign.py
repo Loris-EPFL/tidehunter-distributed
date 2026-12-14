@@ -3085,11 +3085,12 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         # host's free space.
         root = directory / "package-roots" / stem
         root.mkdir(parents=True, exist_ok=True)
-        package = root / "package"
-        if package.exists():
-            shutil.rmtree(package)
-        shutil.copytree(Path(template["package_dir"]) / "package", package,
-                        copy_function=os.link)
+        for name in ("package", "qualification"):
+            target_dir = Path(template["package_dir"]) / name
+            destination = root / name
+            if destination.exists():
+                shutil.rmtree(destination)
+            shutil.copytree(target_dir, destination, copy_function=os.link)
         receipt = root / "package-receipt.json"
         if receipt.exists():
             receipt.unlink()
