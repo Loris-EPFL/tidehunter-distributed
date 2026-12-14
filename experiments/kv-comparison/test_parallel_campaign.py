@@ -102,6 +102,30 @@ class PlanTest(unittest.TestCase):
                 cloud_campaign.apply_case_limits(
                     {}, {"case_limits": {"max_operations": 0}})
 
+    def test_cli_sets_the_sealed_drop_ranks(self):
+        import contextlib
+        import io
+        saved = paper_campaign.PARALLEL_DROPPED_RANKS
+        try:
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                fair_campaign.main(["--profile", "parallel", "--plan",
+                                    "--parallel-dropped-ranks", "1,2,3"])
+            document = json.loads(
+                [line for line in buffer.getvalue().splitlines()
+                 if line.startswith("{")][-1])["plan"]
+            self.assertEqual(document["dropped_ranks"], [1, 2, 3])
+            self.assertEqual(document["cells"], 59)
+            self.assertEqual(paper_campaign.PARALLEL_DROPPED_RANKS, (1, 2, 3))
+            with contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                fair_campaign.main(["--profile", "parallel", "--plan",
+                                    "--parallel-dropped-ranks", "1,4"])
+        finally:
+            paper_campaign.PARALLEL_DROPPED_RANKS = saved
+            parallel_campaign._CACHE.clear()
+            fair_campaign._reviewed_index.cache_clear()
+
     def test_emit_admits_the_parallel_replay_cells(self):
         template = {"repo": "/repo", "config": {"machine_type": "z4m-highmem-16"},
                     "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
@@ -133,6 +157,7 @@ class PlanTest(unittest.TestCase):
             fair_campaign._reviewed_index.cache_clear()
             document = fair_campaign.plan("parallel", spent_cents=27100)
             self.assertEqual(document["cells"], 71)
+            self.assertEqual(document["dropped_ranks"], [1, 2])
             self.assertTrue(document["budget"]["fits"])
             refused = fair_campaign.plan("parallel", spent_cents=27200)
             self.assertFalse(refused["budget"]["fits"])
