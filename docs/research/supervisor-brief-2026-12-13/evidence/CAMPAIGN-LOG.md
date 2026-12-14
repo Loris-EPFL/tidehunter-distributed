@@ -2044,3 +2044,104 @@ Campaign cumulative 320.946 + 6.010 = **USD 326.96** of the 400 cap.
 W2 GO DRAFT. With this window the parallel campaign's W1, W3 and W2 are all
 complete; no campaign GCP resource remains (only the pre-existing
 `skiplist-experiments`, TERMINATED, untouched).
+
+### Parallel-pack set: rehearsal fails at reopen (packed WAL replay boundary)
+
+Rehearsal `01-fair_parallelpack_rehearsal` (unit `fair-reh-pack`, launched
+13:45:34Z, GO spent 326.96, ceiling 807 cents, fleet
+`bench-7715a97a6e344e78`, parent run `bench-225c95302f404c22`, two
+`z4m-highmem-16`; receipt `8f159405…`, binary `3179b12c…`, revision
+`9cf195bd`) ENDED failed at 13:58:39Z. 1 of 2 cases ran: case 1
+`PARREH-lifecycle-r0-3f87776ed23c3d7de22c` failed at cycle 1 of 3; case 2
+`PARREH-digest-r0` never ran. `complete: false`, receipt
+`SafetyError: failed cases exceed max_failed_cases`,
+`remaining_work_seconds` 1497.7.
+
+Cycle 0 (distributed open, fill, close) completed:
+- Fill 5,040,000 entries × 64 B in 49.696 s = **101,418 writes/s**
+  (client print 101.00K writes/s), p50 114 µs, p99 177 µs, p99.9 206 µs;
+  `DISTRIBUTED_CLOSE_OK`.
+- owner device (`bench-…-1` nvme0n1) sectors written 10,821,160 →
+  13,007,704 = 2,186,544 sectors = 1,119,510,528 B =
+  **3.47 owner-SSD bytes per value byte** (value bytes 322,560,000).
+- coordinator device (`bench-…-0` nvme0n1) 4,612,280 → 6,738,640 =
+  2,126,360 sectors = 1,088,696,320 B = 3.38 bytes per value byte.
+- Owner page-cache residency `Cached` 903,412 → 904,460 kB (no reads in the
+  case); coordinator `Cached` 1,512,532 → 4,666,700 kB.
+
+Cycle 1 (reopen) failed immediately, before any write:
+`distributed open: Tidehunter error: Io(Custom { kind: Other, error:
+"replay source failed: owner replay page: Invalid(\"replay position is not a
+frame boundary\")" })`, client status 1, no OOM, no leaked controllers.
+The owner's replay page was rejected with `FRAME_BOUNDARY` from the WAL
+replay scan (`replay_start_at_or_below` `wal_replay.rs:878`,
+`replay_groups` `:951`; the owner logs no offset). Mechanism, hypothesis for
+the pack owner to confirm: the stream front lies past the first fragment
+(field bytes 1.21 GB > `fragment_bytes` 1,073,737,728), so the walk starts
+at the fragment floor; under pack that floor can fall inside a 240 B frame,
+`frame_missing_or_invalid` classifies the undecodable floor as absent, the
+helper returns the floor, and the live-stream scan (`tolerate_from` None)
+refuses it with `FRAME_BOUNDARY`. An alternative site is a mid-stream cursor
+that is not a frame start. Confirmed facts only: pack is new on the
+distributed reopen path (the fair-campaign pack pairs opened once), cycle 0
+fill and close passed, and the reopen failed before any write. No code was
+patched.
+
+Kernel: launcher and case-failure labels, both hosts, all seven patterns 0
+(`bad_page` 0, `bug` 0, `general_protection` 0, `internal_error` 0,
+`io_error` 0, `nvme_reset_or_timeout` 0, `oops` 0); the one
+`dmesg_error_lines` per host is the boot "Calibrating delay loop … preset
+value" false match. `lane-poll-check.py`: both cases paper_case, `grants`
+None, vacuous.
+
+Teardown: `cleanup_verified: true`, `cleanup_errors: []`, instances deleted
+13:57:13Z/13:57:19Z, placement policy deleted, no bench instance/disk/policy,
+lease registry `{"runs":{},"version":2}`.
+
+Spend: 1,153.773 host-s at 3.287109973 USD/h = **USD 1.053**. Cumulative
+326.96 + 1.053 = **USD 328.01** of the 400 cap. All three pack GOs DRAFT; the
+distributed and native windows were not launched. An `image-receipt.json`
+was minted from the qualification evidence, but no `full-result.json` exists,
+so nothing is pinnable from this rehearsal.
+
+### Parallel-pack set (2): rehearsal 2/2 with the packed-replay fix
+
+Set `/home/hybr1d/th/fc/launch-pack-final`, checkout
+`/home/hybr1d/th/laptop/parallel-pack-final` detached at `3415ba0e`,
+package `package-pack-final` (receipt `9b35a9a7…`, binary `f9bb3967…`),
+tree `fd77c184…` (squash merge `b7876e4d` has the identical tree; no
+reseal). Rehearsal `01-fair_parallelpack_rehearsal`, unit
+`fair-reh-pack-final`, launched 22:17Z, fleet `bench-38a1108050064b9a`
+(2× z4m-highmem-16, host 0 coordinator + client, host 1 owner), ENDED
+complete true 22:36:03Z: 2/2 cells, `failed_cases: []`, receipt
+`status completed`, `monitoring_complete` true, analysis_classifications
+empty.
+
+Cells:
+- `PARREH-lifecycle-r0`: three cycles of open, fill 5,040,000 × 64 B,
+  close; elapsed 60.0 / 130.1 / 195.1 s, all `clean_exit`. The reopen now
+  replays the packed stream (about 20 s per reopen); the `9cf195bd`
+  `FRAME_BOUNDARY` failure is gone. Case `fill_ops_per_second`
+  **95,556.6**.
+- `PARREH-digest-r0`: `digest_compare: true`, native and distributed
+  answers equal.
+
+Headline: owner device +3.3506 GB for 967.68 MB of values over the three
+fills = **3.46 owner-SSD bytes per value byte** (240 B packed frame at
+64 B); coordinator device +2.1723 GB = 2.25 B/B; owner device reads 0.
+Owner `Cached` 903,588 → 905,296 kB (0.86 GiB, flat, write-only case);
+coordinator `Cached` 1,503,584 → 4,664,112 kB during the fills and 14.1 GB
+peak in the digest case. Kernel launcher and both case labels, both hosts,
+all seven patterns 0; lane poll vacuous (paper_case, grants None).
+Teardown clean, no bench resource, lease `{"runs":{}}`.
+
+Spend 1,781.797 host-s = **USD 1.627**; cumulative **USD 329.64**.
+
+**Fill-rate rule: dist-16k dropped.** Modeled dist window 6,035.9 s +
+2,700 s overhead = 2.4266 h (264 s room). The measured 95,556.6/s in place
+of the 1 KiB plan rate 118,855/s gives 6,735.2 s = 2.6209 h; all three
+fills at the measured rate gives 2.5944 h; break-even 1 KiB rate 108,833/s.
+Main approved the drop; ParallelHarness re-emits with
+`forced_drops ["dist-16k"]` (projects 2.1612 h, 2 cases, 12 workloads).
+The 16 KiB distributed fill is therefore absent from the distributed
+window by the fill-rate rule, not by a failure.

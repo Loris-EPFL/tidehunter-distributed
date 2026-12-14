@@ -11358,6 +11358,223 @@
       ],
       "agg": "max",
       "fmt": "{:.1f}"
+    },
+    {
+      "key": "packrun.cycles",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "cycles"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "packrun.fill_first",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "fill_first"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "packrun.fill_last",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "fill_last"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "packrun.elapsed_first",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "elapsed_first"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packrun.elapsed_last",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "elapsed_last"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packrun.reopen_first",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "reopen_first"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packrun.reopen_last",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "reopen_last"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packrun.owner_device_gb",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_device_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packrun.values_mb",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "values_mb"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packrun.owner_bpb",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_bpb"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packrun.coord_device_gb",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "coord_device_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packrun.coord_bpb",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "coord_bpb"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packrun.owner_reads",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_reads"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "packrun.cached_start_kb",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_cached_start_kb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packrun.cached_end_kb",
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_cached_end_kb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packrun.dist_writes",
+      "file": "pack-dist-fill.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "writes"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packrun.dist_writes_m",
+      "file": "pack-dist-fill.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "writes"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "scale": 1e-06
+    },
+    {
+      "key": "packrun.dist_elapsed_s",
+      "file": "pack-dist-fill.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "elapsed_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "group": true
+    },
+    {
+      "key": "packrun.dist_fill_rate",
+      "file": "pack-dist-fill.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "writes_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
     }
   ]
 }

@@ -309,13 +309,54 @@ fits and \N{par.cap_miss} of uniform reads miss. Values: \src{data/par-load-1k.c
 \label{fig:parallel}
 \end{figure}
 
-\subsection{Value layout, residency, and frame packing at 1 KiB and 4 KiB}\label{sec:packrun}
-This measurement set isolates the layout mechanism of Section~\ref{sec:packing}: distributed one
-coordinator and five owners at 1~KiB and 4~KiB values with frame packing off and on, coordinator cache
-off and on, against native 4~KiB. It reports per-owner footprint, cache residency and the effect of frame
-packing on read and write performance relative to native. Section~\ref{sec:parallel} establishes the
-1~KiB block-layout baseline; this subsection extends it to 4~KiB, to frame packing on and off, and to the
-two coordinator cache states.
+\subsection{Value layout, residency, and frame packing}\label{sec:packrun}
+\textbf{On the distributed page-cache path, frame packing removes the 4~KiB block padding at the owner
+device: the 64~B rehearsal wrote \N{packrun.owner_bpb} owner-SSD bytes per value byte against the
+\N{pack.lease_off_64} leased bytes per payload byte of the unpacked block layout, and the 1~KiB
+five-owner packed fill ran at \N{packrun.dist_fill_rate} writes/s.} Table~\ref{tab:packrun} lists the
+measured rows. In the two-host GCP rehearsal (one coordinator/client host and one owner host,
+\texttt{z4m-highmem-16}, page-cache tier, 64~B values), three cycles of 5{,}040{,}000 values each
+performed a fill, close and reopen. The owner device received \N{packrun.owner_device_gb}~GB for
+\N{packrun.values_mb}~MB of values, \N{packrun.owner_bpb} owner-SSD bytes per value byte, against the
+\N{pack.lease_off_64} bytes per payload byte that the unpacked block layout leases at 64~B
+(Section~\ref{sec:mech}); the coordinator device received \N{packrun.coord_device_gb}~GB
+(\N{packrun.coord_bpb} bytes per value byte). The owner device served \N{packrun.owner_reads} reads,
+owner \texttt{Cached} stayed at \N{packrun.cached_start_kb}--\N{packrun.cached_end_kb}~kB across the
+write-only cycles, and native and distributed digests were equal. Fill rate rose from
+\N{packrun.fill_first} to \N{packrun.fill_last} values/s across cycles, and reopen took
+\N{packrun.reopen_first}~s in the first cycle and \N{packrun.reopen_last}~s by the third.
+
+The five-owner 1~KiB packed fill reached \N{packrun.dist_writes} writes in \N{packrun.dist_elapsed_s}~s
+at \N{packrun.dist_fill_rate} writes/s with one coordinator and five owners on the page-cache tier. It
+completed the fill phase only: no read, overwrite or 4~KiB distributed workload rows and no completed
+owner-footprint or residency row exist for that cell. The 1~KiB block-layout baseline remains the
+349--360~GB regime of Section~\ref{sec:parallel}; these pack rows add the direct device-byte effect and
+the fill-rate observation, and do not replace that service-cost comparison.
+
+\begin{table}[H]\centering\footnotesize
+\begin{tabular}{L{.20\linewidth}L{.45\linewidth}L{.27\linewidth}}
+\toprule
+Measurement & Setting & Result \\\midrule
+Rehearsal footprint & 2 hosts, 64~B, pack, 3 cycles $\times$ 5{,}040{,}000 values &
+Owner SSD \N{packrun.owner_device_gb}~GB / \N{packrun.values_mb}~MB = \N{packrun.owner_bpb}~B/B
+(vs \N{pack.lease_off_64} unpacked lease); coordinator \N{packrun.coord_device_gb}~GB =
+\N{packrun.coord_bpb}~B/B; owner reads \N{packrun.owner_reads}. \\
+Rehearsal residency and correctness & Owner page cache; native vs distributed digest &
+Owner \texttt{Cached} \N{packrun.cached_start_kb}$\rightarrow$\N{packrun.cached_end_kb}~kB;
+digests equal; fill \N{packrun.fill_first}$\rightarrow$\N{packrun.fill_last} values/s;
+reopen \N{packrun.reopen_first}$\rightarrow$\N{packrun.reopen_last}~s. \\
+Five-owner 1~KiB fill & 1 coordinator + 5 owners, 1~KiB, pack, page-cache tier &
+\N{packrun.dist_writes_m}M writes (\N{packrun.dist_writes}) in \N{packrun.dist_elapsed_s}~s;
+\N{packrun.dist_fill_rate} writes/s; fill phase only. \\
+\bottomrule
+\end{tabular}
+\caption{Measured packing rows. The rehearsal footprint is against the unpacked block layout of
+Section~\ref{sec:mech}; owner and device bytes are from the cited campaign log and rehearsal result,
+and the fill row is a fill-phase observation without workload rows. Values:
+\src{evidence/CAMPAIGN-LOG.md}, \src{evidence/pack-rehearsal-lifecycle.json},
+\src{evidence/pack-rehearsal-digest.json}, \src{evidence/pack-dist-1k-fill-phase-rate.jsonl}.}
+\label{tab:packrun}
+\end{table}
 
 \subsection{Sui mainnet replay}\label{sec:q6}
 \textbf{The replay is get-bound, so the serial get dispatcher sets the total ratio; concurrent get

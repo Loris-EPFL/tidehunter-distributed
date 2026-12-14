@@ -8,7 +8,7 @@
   },
   "inputs": {
     "evidence/CAMPAIGN-LOG.md": {
-      "sha256": "153dd7729ca3aeacb021fd0033ae7d9b1df507e2fa4e49d70275d6cd45847a09"
+      "sha256": "3f5d7ae3e421e051fb23f3dc22a519ac7be1cc1d5f101aeca5e2617bc3c7b715"
     },
     "evidence/GAPS.md": {
       "sha256": "c34f72e74b6a7ccbbf30305abcd2c5cdaa8def535f1e47f15589e9075cbf31d1"
@@ -56,8 +56,17 @@
     "evidence/gcp-kv-comparison-2026-11-03-setup.json": {
       "sha256": "b9647dd7ccfc4e02a062e8cf011b693c39a43d4f442b553faa427bae50c07720"
     },
+    "evidence/pack-dist-1k-fill-phase-rate.jsonl": {
+      "sha256": "545d7e9b7e36194983f2c7906d457f136f507233a203962747291c1590775e36"
+    },
     "evidence/pack-pairs.csv": {
       "sha256": "695b36ebd9e353def9dc41d21c1a6ff68afca7b8eca776bdc8f559c1b8de4958"
+    },
+    "evidence/pack-rehearsal-digest.json": {
+      "sha256": "513de31f31b9ea174089d4fb6544fd13be62801b3dd3e55174fd8aa43a24dfe4"
+    },
+    "evidence/pack-rehearsal-lifecycle.json": {
+      "sha256": "cba4b9d84b2ace9f01684d4cbc555c23763563bf82934c7dad6ee0ba5d06cfe6"
     },
     "evidence/perftest-1024.txt": {
       "sha256": "b723b58aaedb17988abf357328a11ff7bc74137d208045bee3b264347c499e79"
@@ -145,8 +154,14 @@
     "owner-q6.csv": {
       "sha256": "2a3603c2508233f2ae150ddf266a74495344996a8f85b81d9297c0d4dc863547"
     },
+    "pack-dist-fill.csv": {
+      "sha256": "3cffc9ecfbede6d482ecf3ffc36937639ac529d565e6085059222a62e95edbbd"
+    },
     "pack-pairs.csv": {
       "sha256": "695b36ebd9e353def9dc41d21c1a6ff68afca7b8eca776bdc8f559c1b8de4958"
+    },
+    "pack-rehearsal.csv": {
+      "sha256": "0d0f5fb5eed73da5e85ea60a830573f48db11e32b030a39c0fbf9658c17312f8"
     },
     "pack.csv": {
       "sha256": "06c45c0640819326e8f1524614a53316dc45b9c97d1b772c37d33d25d4472169"

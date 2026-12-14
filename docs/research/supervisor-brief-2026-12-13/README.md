@@ -60,6 +60,8 @@ and forbidden wording.
 | `evidence/gcp-kv-comparison-2026-11-03-*` | Matched 1 KiB c16 external-store run. |
 | `evidence/brief-2026-11-10-*.csv` | 1 KiB c1 and 64 KiB c16 external-store medians. |
 | `evidence/survey-2026-11-07-historical.json` | All-store historical curves used in Figure 10 (page-cache contract only). |
+| `evidence/pack-rehearsal-lifecycle.json`, `evidence/pack-rehearsal-digest.json` | Packed 64 B rehearsal results: cycles, fill rates, digest comparison. |
+| `evidence/pack-dist-1k-fill-phase-rate.jsonl` | Fill-rate trace of the 1 KiB five-owner packed fill. |
 | `data/*.csv` | Extracted tables with `source_line`; source of every numeric macro and figure point. |
 | `numbers.tex`, `numbers-spec.json` | Numeric macros and their exact selectors. |
 | `tab-*.tex` | Generated tables. |

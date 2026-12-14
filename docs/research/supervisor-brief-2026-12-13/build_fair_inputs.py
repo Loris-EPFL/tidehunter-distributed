@@ -706,6 +706,47 @@ for index, line in enumerate(perf, 1):
     floors.append([index, name, float(v[4]), float(v[7]), float(v[8])])
 write('floors.csv', ['metric', 'typical_us', 'p99_us', 'p999_us'], floors)
 
+# Pack rehearsal (64 B, three fill/close/reopen cycles) and the 1 KiB five-owner fill.
+life = json.loads((EVIDENCE / 'pack-rehearsal-lifecycle.json').read_text())
+dig = json.loads((EVIDENCE / 'pack-rehearsal-digest.json').read_text())
+log_lines = (EVIDENCE / 'CAMPAIGN-LOG.md').read_text().splitlines()
+head_line, m = None, None
+for idx, line in enumerate(log_lines, 1):
+    m = re.search(r'owner device \+([\d.]+) GB for ([\d.]+) MB of values over the three', line)
+    if m:
+        head_line = idx
+        break
+if head_line is None:
+    raise SystemExit('pack rehearsal headline not found in CAMPAIGN-LOG.md')
+joined = '\n'.join(log_lines[head_line - 1:head_line + 3])
+m_ratio = re.search(r'=[ ]*\*\*([\d.]+) owner-SSD bytes per value byte\*\*', joined)
+m_coord = re.search(r'coordinator device \+([\d.]+) GB = ([\d.]+) B/B', joined)
+m_reads = re.search(r'owner device reads (\d+)', joined)
+m_cache = re.search(r'Cached` ([\d,]+) [^ ]+ ([\d,]+) kB', joined)
+if not all((m_ratio, m_coord, m_reads, m_cache)):
+    raise SystemExit('pack rehearsal headline fields incomplete')
+cycles = life['cycles']
+write('pack-rehearsal.csv', [
+    'cycles', 'fill_first', 'fill_last', 'elapsed_first',
+    'elapsed_last', 'reopen_first', 'reopen_last', 'digest_equal',
+    'owner_device_gb', 'values_mb', 'owner_bpb', 'coord_device_gb',
+    'coord_bpb', 'owner_reads', 'owner_cached_start_kb',
+    'owner_cached_end_kb'], [[
+        head_line, len(cycles), cycles[0]['ops_per_second'],
+        cycles[-1]['ops_per_second'], cycles[0]['elapsed_seconds'],
+        cycles[-1]['elapsed_seconds'], cycles[0]['reopen_seconds'],
+        cycles[-1]['reopen_seconds'],
+        int(dig['dist_sha256'] == dig['native_sha256']),
+        float(m.group(1)), float(m.group(2)), float(m_ratio.group(1)),
+        float(m_coord.group(1)), float(m_coord.group(2)),
+        int(m_reads.group(1)), int(m_cache.group(1).replace(',', '')),
+        int(m_cache.group(2).replace(',', ''))]])
+fill_lines = (EVIDENCE / 'pack-dist-1k-fill-phase-rate.jsonl').read_text().splitlines()
+last_fill = json.loads(fill_lines[-1])
+write('pack-dist-fill.csv', ['writes', 'elapsed_s', 'writes_per_s'], [[
+    len(fill_lines), last_fill['writes'], last_fill['elapsed_seconds'],
+    last_fill['writes'] / last_fill['elapsed_seconds']]])
+
 manifest = {
     'inputs': {
         'evidence/RESULTS.md': {'sha256': digest(FAIR), 'lines': len(fair)},
@@ -728,6 +769,9 @@ manifest = {
          'evidence/campaign-b-report.md': {'sha256': digest(EVIDENCE / 'campaign-b-report.md')},
          'evidence/PARALLEL-PLAN.md': {'sha256': digest(EVIDENCE / 'PARALLEL-PLAN.md')},
          'evidence/CAMPAIGN-LOG.md': {'sha256': digest(EVIDENCE / 'CAMPAIGN-LOG.md')},
+         'evidence/pack-rehearsal-lifecycle.json': {'sha256': digest(EVIDENCE / 'pack-rehearsal-lifecycle.json')},
+         'evidence/pack-rehearsal-digest.json': {'sha256': digest(EVIDENCE / 'pack-rehearsal-digest.json')},
+         'evidence/pack-dist-1k-fill-phase-rate.jsonl': {'sha256': digest(EVIDENCE / 'pack-dist-1k-fill-phase-rate.jsonl')},
     },
     'outputs': {p.name: {'sha256': digest(p)} for p in sorted(DATA.glob('*.csv'))},
     'totals': totals,
