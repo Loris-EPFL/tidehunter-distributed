@@ -2792,7 +2792,10 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
                  "note": campaign.get("note", reviewed.get("note"))}
     profile = selection_profile(spec["selection"])
     skips = set(skip_case_ids or ())
-    windows = [window for window in plan(profile)["windows"]
+    # A forced-drop emission plans with the drops its spec records; plan()
+    # refuses a drop name it does not review, so this cannot widen admission.
+    forced = tuple(spec.get("drops") or ())
+    windows = [window for window in plan(profile, forced_drops=forced)["windows"]
                if window.get("launchable") and window["spec"] == spec]
     # A profile can split one matrix into windows that share a spec but not a
     # skip set; the exact plan skip set identifies the intended window.

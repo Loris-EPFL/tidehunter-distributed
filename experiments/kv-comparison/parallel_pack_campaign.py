@@ -423,10 +423,17 @@ def plan(*, value=None, spent_cents=0, forced_drops=()):
     one rank at a time and the first fitting set is returned. Every drop lands
     in `applied_drops`, so a plan can never hide one.
     """
-    forced = tuple((name, EXTRA_DROPS.get(name, "")) for name in forced_drops)
+    # A forced name is an operational drop or a drop of the fit order (an
+    # emitted spec records both); any other name is refused.
+    reasons = {**dict(DROPS), **EXTRA_DROPS}
+    unknown = [name for name in forced_drops if name not in reasons]
+    if unknown:
+        raise ValueError("unreviewed parallel-pack drop: " + ", ".join(unknown))
+    forced = tuple((name, reasons[name]) for name in dict.fromkeys(forced_drops))
     errors = []
     for count in range(len(DROPS) + 1):
-        drops = forced + DROPS[:count]
+        drops = forced + tuple(drop for drop in DROPS[:count]
+                               if drop[0] not in forced_drops)
         try:
             document = _build(drops, value=value, spent_cents=spent_cents)
         except ValueError as exc:
