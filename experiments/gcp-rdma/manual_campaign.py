@@ -135,7 +135,11 @@ CEILING_CENTS = 14500
 # Iowa on-demand: https://cloud.google.com/products/compute/pricing/storage-optimized
 Z4M_HIGHMEM_16_USD_PER_HOUR = 3.287109973
 Z4M_HIGHMEM_32_USD_PER_HOUR = 6.574219945
-MACHINE_RATE_NANODOLLARS = {'z4m-highmem-16': 3287109973, 'z4m-highmem-32': 6574219945}
+# The -48 rate is linear in vCPU, the same rule that prices -32 at exactly
+# 2 x -16 (PARALLEL-PLAN section 7); the on-demand table has no -48 row.
+Z4M_HIGHMEM_48_USD_PER_HOUR = 9.861329919
+MACHINE_RATE_NANODOLLARS = {'z4m-highmem-16': 3287109973, 'z4m-highmem-32': 6574219945,
+                            'z4m-highmem-48': 9861329919}
 COMPUTE_CENTS = (3287109973 * 6 * FLEET_SECONDS * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
 COMPACT_COMPUTE_CENTS = (3287109973 * 2 * FLEET_SECONDS * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
 COMPACT_CEILING_CENTS = (COMPACT_COMPUTE_CENTS * CEILING_CENTS + COMPUTE_CENTS - 1) // COMPUTE_CENTS
@@ -842,6 +846,17 @@ REVIEWED_SPECS["campaign_b_w4_paper_rehearsal"] = {
                    'twin_page_cache_bytes': None},
 }
 
+# Parallel-regime windows (PARALLEL-PLAN section 1): three fleets over one
+# 360 GB dataset, each with a 4 h reservation. The window documents (matrix,
+# machine type, host caps, cell list) are owned by parallel_campaign, so this
+# route and the plan cannot describe different fleets.
+def _reviewed_parallel_specs():
+    import parallel_campaign
+    return {selection: parallel_campaign.cloud_spec(selection)
+            for selection in parallel_campaign.SELECTIONS}
+
+
+REVIEWED_SPECS.update(_reviewed_parallel_specs())
 # W4-K: the kv-research decomposition and A/B on the leased six-host fleet.
 # Every cell runs the P-default binary except the explicit D-arm overrides;
 # the window dataset is 64 GiB at 1 KiB and the owners are capped so their
@@ -1040,6 +1055,9 @@ def reservation_seconds(spec):
     if (type(hours) is float and hours == TWO_TIER_WINDOW_HOURS
             and spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']):
         return int(hours * 3600)
+    if type(hours) is int and reviewed_hours == 1 and hours == 1:
+        # One explicitly reviewed one-hour window: the parallel rehearsal.
+        return 3600
     if type(hours) is not int or not 2 <= hours <= 6:
         raise ValueError('reservation_hours must be an integer from 2 to 6')
     return hours * 3600
@@ -1399,6 +1417,11 @@ def _window_quote(jobs, duration, cell_minutes, fleet_minutes):
 def dry_run(spec=None, *, machine='z4m-highmem-16'):
     """Plan a reviewed matrix without any cloud client, allocation or write."""
     submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
+    if (isinstance(submitted, dict)
+            and workflow_input.cloud_campaign.is_parallel_selection(
+                submitted.get('selection'))):
+        import parallel_campaign
+        return parallel_campaign.dry_run(submitted)
     if isinstance(submitted, dict) and submitted.get('selection') in (
             *workflow_input.cloud_campaign.CAMPAIGN_B_SELECTIONS,
             workflow_input.cloud_campaign.CAMPAIGN_B_REHEARSAL_SELECTION,
@@ -1519,16 +1542,24 @@ def main(argv=None):
                         help='plan one campaign-B window instead of the five-owner matrix')
     parser.add_argument('--fair', action='store_true',
                         help='plan every fair-benchmark fleet, window and cell')
-    parser.add_argument('--fair-profile', choices=('cloud', 'cloud-fit'), default='cloud',
+    parser.add_argument('--fair-profile', choices=('cloud', 'cloud-fit', 'parallel'),
+                        default='cloud',
                         help='fair plan to price (the approved matrix or its stated cut)')
+    parser.add_argument('--fair-spent-usd', type=float, default=None,
+                        help='measured spend before the first planned fair window, in USD')
     args = parser.parse_args(argv)
     if not args.dry_run:
         parser.error('the manual campaign only offers an offline --dry-run plan here')
     if args.fair:
         if args.perf or args.native_twin or args.campaign_b:
             parser.error('choose --fair alone')
+        spent = args.fair_spent_usd
+        if spent is not None and (spent != spent or spent < 0):
+            parser.error('--fair-spent-usd must be a nonnegative USD amount')
         import fair_campaign
-        document = fair_campaign.plan(args.fair_profile)
+        document = fair_campaign.plan(
+            args.fair_profile,
+            spent_cents=0 if spent is None else int(round(spent * 100)))
         print(fair_campaign.format_plan(document))
         print(json.dumps(document, indent=2, sort_keys=True))
         return 0
@@ -1616,7 +1647,7 @@ def _admit_package(package_dir, revision, spec):
     if (spec.get('selection') == 'nvmeof_f9_tools'
             and 'runtime/bin/admission-options' not in manifest.get('files', {})):
         raise ValueError('F9 tools require sealed runtime/bin/admission-options')
-    if (spec.get('selection') in workflow_input.cloud_campaign.PAPER_SELECTIONS
+    if (workflow_input.cloud_campaign.requires_paper_client(spec.get('selection'))
             and 'runtime/bin/paper-benchmark' not in manifest.get('files', {})):
         raise ValueError('paper windows require sealed runtime/bin/paper-benchmark')
     if focused and expected_profile != 'focused_valkey' and (
@@ -2202,7 +2233,8 @@ def _record_verified_spend(store, parent, child):
     if type(ceiling) is not int or ceiling <= 0:
         raise ValueError('parent budget has no reviewed ceiling')
     return gcp_budget.record_lifetime_spend(
-        store, parent['run_id'], 'fleet', host_seconds, hosts, ceiling)
+        store, parent['run_id'], 'fleet', host_seconds, hosts, ceiling,
+        machine=gcp_budget.lifetime_machine(instances))
 
 
 async def _cleanup(config, parent, path, store, execute):

@@ -8,6 +8,19 @@ from unittest.mock import MagicMock, patch
 import cloud_controller as controller
 
 
+class NvmeDataCountersTest(unittest.TestCase):
+    def test_partitions_and_the_boot_device_are_excluded(self):
+        diskstats = "\n".join([
+            "259 0 nvme0n1 10 0 20 0 30 0 40 0",
+            "259 1 nvme0n1p1 1 0 2 0 3 0 4 0",
+            "259 2 nvme1n1 5 0 6 0 7 0 8 0",
+            "259 3 nvme1n1p1 1 0 1 0 1 0 1 0",
+            "259 4 nvme2n1 9 0 10 0 11 0 12 0",
+        ])
+        rows = controller.nvme_data_counters(diskstats, (259, 0))
+        self.assertEqual([row.split()[2] for row in rows], ["nvme1n1", "nvme2n1"])
+        self.assertEqual(len(controller.nvme_data_counters(diskstats)), 3)
+
 class MediaEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.row = {"owner_index": 0, "major": 259, "minor": 1, "read_ops": 100,

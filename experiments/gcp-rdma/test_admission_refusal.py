@@ -36,6 +36,13 @@ class AdmissionRefusalTests(unittest.IsolatedAsyncioTestCase):
         budget.start()
         self.addCleanup(budget.stop)
 
+    def test_48_machine_passes_the_infrastructure_admission(self):
+        gcp_manual_preflight._admit_infrastructure_config(
+            dict(CONFIG, machine_type='z4m-highmem-48'))
+        with self.assertRaisesRegex(ValueError, 'unreviewed infrastructure'):
+            gcp_manual_preflight._admit_infrastructure_config(
+                dict(CONFIG, machine_type='n1-standard-1'))
+
     async def test_manual_admission_failures_are_terminal_and_recover_without_compute(self):
         image = 'projects/mysten-research/global/images/base-image'
         spec = dict(manual_campaign.REVIEWED_SPECS['nvmeof_f7_highmem32'], reservation_hours=3)

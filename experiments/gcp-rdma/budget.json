@@ -10,6 +10,11 @@
     "watch_stop_usd": 390.0,
     "hosts": 6,
     "nanodollars_per_host_hour": 3287109973,
+    "machine_nanodollars_per_host_hour": {
+      "z4m-highmem-16": 3287109973,
+      "z4m-highmem-32": 6574219945,
+      "z4m-highmem-48": 9861329919
+    },
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
     "note": "Fair benchmark campaign: cap raised to USD 400 and stop to USD 390, raised 2026-12-13 by the user for the next window (measured spend USD 158.65 at the raise; diag1's distributed half is still owed). Tear down with the window deadline. Same price and the same 14500/11834 compute-to-ceiling ratio as campaign B, so a plan row and the admission cannot describe different money."
@@ -21,6 +26,11 @@
     "nanodollars_per_host_hour": 3287109973,
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
-    "note": "Owner raised the campaign cap to USD 1130 on 2026-12-10 for the uncapped 150 GB W4 paper windows, then to USD 1200 the same day to rerun the distributed paper sizes with uncapped owners. Spend USD 860.00 is an upper estimate: USD 637.00 recorded before 2026-12-10, plus W4 rehearsals, the W4-K windows, both native twins and the stopped paper-native window on 2026-12-10 (host-hours from launcher control logs at USD 3.287109973 per host-hour, plus disk and storage allowance). Host-hour estimates from the pricing page; the billing console is authoritative."
+    "note": "Owner raised the campaign cap to USD 1130 on 2026-12-10 for the uncapped 150 GB W4 paper windows, then to USD 1200 the same day to rerun the distributed paper sizes with uncapped owners. Spend USD 860.00 is an upper estimate: USD 637.00 recorded before 2026-12-10, plus W4 rehearsals, the W4-K windows, both native twins and the stopped paper-native window on 2026-12-10 (host-hours from launcher control logs at USD 3.287109973 per host-hour, plus disk and storage allowance). Host-hour estimates from the pricing page; the billing console is authoritative.",
+    "machine_nanodollars_per_host_hour": {
+      "z4m-highmem-16": 3287109973,
+      "z4m-highmem-32": 6574219945,
+      "z4m-highmem-48": 9861329919
+    }
   }
 }

@@ -24,6 +24,19 @@ from gcp_runtime import GUEST_PYTHON, LOCAL_SSD_COUNTS, live_mode
 BOOT_DISK_GIB = 80
 GUEST_SERVICE_ACCOUNT = 'bench-guest@mysten-research.iam.gserviceaccount.com'
 MAX_DURATION_SECONDS = 4 * 60 * 60
+# Admitted on-demand host rates in nanodollars per host-hour. The -48 row is
+# linear in vCPU, the same rule that prices -32 at exactly 2 x -16.
+MACHINE_RATES = {'z4m-highmem-16': 3287109973, 'z4m-highmem-32': 6574219945,
+                 'z4m-highmem-48': 9861329919}
+MAX_FLEET_HOSTS = 6
+
+
+def fleet_hosts(config):
+    """The host count of one fleet: the config's own count, six by default."""
+    hosts = config.get('hosts', MAX_FLEET_HOSTS)
+    if type(hosts) is not int or not 1 <= hosts <= MAX_FLEET_HOSTS:
+        raise ValueError('campaign fleet hosts must be 1 to %d' % MAX_FLEET_HOSTS)
+    return hosts
 
 
 def json_bytes(value):
@@ -76,7 +89,7 @@ def validate(config, budget, run_id, source, deadline):
             raise ValueError('config missing ' + key)
     if config['service_account'] != GUEST_SERVICE_ACCOUNT:
         raise ValueError('config service_account must be ' + GUEST_SERVICE_ACCOUNT)
-    if config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'}:
+    if config.get('machine_type', 'z4m-highmem-16') not in MACHINE_RATES:
         raise ValueError('protected campaign requires a reviewed Z4M machine type')
     if type(config.get('max_distance')) is not int or config['max_distance'] not in (1, 2, 3):
         raise ValueError('max_distance must be 1, 2 or 3')
@@ -104,12 +117,13 @@ def validate(config, budget, run_id, source, deadline):
     if budget['max_duration_seconds'] > MAX_DURATION_SECONDS:
         raise ValueError('quoted maximum duration exceeds 4-hour safety limit')
     # Iowa on-demand: https://cloud.google.com/products/compute/pricing/storage-optimized
-    rate = {'z4m-highmem-16': 3287109973, 'z4m-highmem-32': 6574219945}[config.get('machine_type', 'z4m-highmem-16')]
-    numerator = 6 * budget['max_duration_seconds'] * rate * 100
+    hosts = fleet_hosts(config)
+    rate = MACHINE_RATES[config.get('machine_type', 'z4m-highmem-16')]
+    numerator = hosts * budget['max_duration_seconds'] * rate * 100
     denominator = 3600 * 1000000000
     base_cents = (numerator + denominator - 1) // denominator
     if budget['run_upper_bound_cents'] < base_cents:
-        raise ValueError(f'run quote below six-host compute base: {base_cents} cents')
+        raise ValueError(f'run quote below fleet compute base: {base_cents} cents')
     if (parse_time(deadline) - dt.datetime.now(dt.timezone.utc)).total_seconds() > budget['max_duration_seconds']:
         raise ValueError('deadline exceeds quoted maximum duration')
     if not budget.get('quote_description'):
@@ -382,7 +396,8 @@ def instance_body(config, c, state, i, startup, disk_token, *, extra_labels=None
         raise ValueError('machine type must have an admitted local SSD layout')
     if config.get('service_account') != GUEST_SERVICE_ACCOUNT:
         raise ValueError('config service_account must be ' + GUEST_SERVICE_ACCOUNT)
-    if not re.fullmatch(r'bench-[0-9a-f]{16}', state['run_id']) or i not in range(6):
+    if (not re.fullmatch(r'bench-[0-9a-f]{16}', state['run_id'])
+            or i not in range(state.get('host_count') or fleet_hosts(config))):
         raise ValueError('invalid fleet instance identity')
     zone, run_id, source, deadline = c['zone'], state['run_id'], state['source_sha256'], state['deadline']
     name = f'{run_id}-{i}'
@@ -491,7 +506,8 @@ def cleanup_disk(api, state, record, state_path):
 def cleanup(api, state, state_path):
     errors = []
     for record in reversed(state.get('instances', [])):
-        if (record.get('name') not in {state['run_id'] + '-' + str(i) for i in range(6)}
+        if (record.get('name') not in {state['run_id'] + '-' + str(i)
+                                        for i in range(state.get('hosts', MAX_FLEET_HOSTS))}
                 or not re.fullmatch(r'us-central1-[a-z]', record.get('zone', ''))):
             errors.append('invalid instance record identity')
             continue
@@ -585,6 +601,8 @@ def launch(api, config, budget, state, state_path, receipt, spec, output):
     if (live_mode(spec)
             and set(spec.get('backends', ())) & {'tidehunter_nvme_tcp', 'tidehunter_nvme_rdma'}):
         raise ValueError('direct launcher has no two-host live qualification; physical route/counter evidence must be established before fleet allocation')
+    if fleet_hosts(config) != spec.get('owner_hosts', 5) + 1:
+        raise ValueError('fleet host count differs from the spec owner count')
     from gcp_bootstrap import startup_script
     from gcp_runtime import build_runtime_config, RemoteMailbox
     store = api.objects(config['bucket'])
@@ -616,7 +634,7 @@ def launch(api, config, budget, state, state_path, receipt, spec, output):
             actual = api.request('GET', f'beta/regions/{region}/resourcePolicies/{policy_name}')
             if str(actual.get('id')) != policy['id'] or actual.get('description') != policy['description'] or actual.get('groupPlacementPolicy', {}).get('maxDistance') != config['max_distance']:
                 raise RuntimeError('placement identity or maxDistance verification failed')
-            for i in range(6):
+            for i in range(fleet_hosts(config)):
                 if parse_time(state['deadline']) <= dt.datetime.now(dt.timezone.utc):
                     raise RuntimeError('campaign deadline reached before instance creation')
                 name = f'{state["run_id"]}-{i}'
@@ -645,7 +663,7 @@ def launch(api, config, budget, state, state_path, receipt, spec, output):
             if not is_capacity:
                 raise
             fleet = []
-    if len(fleet) != 6:
+    if len(fleet) != fleet_hosts(config):
         raise RuntimeError('no candidate had sufficient capacity')
     campaign_deadline = (parse_time(state['deadline']) - dt.timedelta(seconds=120)).isoformat()
     runtime = build_runtime_config(config, fleet, receipt, spec, state['deadline'], run_id=state['run_id'], campaign_deadline_utc=campaign_deadline)
@@ -835,7 +853,7 @@ def main(argv=None):
     validate_spec(spec)
     if receipt.get('source_sha256') != args.source_sha:
         raise ValueError('source identity differs from package receipt')
-    plan = {'project_id': config['project_id'], 'run_id': args.run_id, 'source_sha256': args.source_sha, 'deadline': args.deadline, 'hosts': 6, 'machine_type': config['machine_type'], 'candidates': config['candidates'], 'upper_bound_cents': budget['run_upper_bound_cents'], 'estimate_note': budget['quote_description']}
+    plan = {'project_id': config['project_id'], 'run_id': args.run_id, 'source_sha256': args.source_sha, 'deadline': args.deadline, 'hosts': fleet_hosts(config), 'machine_type': config['machine_type'], 'candidates': config['candidates'], 'upper_bound_cents': budget['run_upper_bound_cents'], 'estimate_note': budget['quote_description']}
     Path(output, 'plan.json').write_bytes(json_bytes(plan))
     if args.command == 'plan':
         return
@@ -855,11 +873,12 @@ def main(argv=None):
         raise ValueError('refusing to overwrite existing run state')
     state_path = StateFile(args.state, api.objects(config['bucket']), args.run_id)
     cpus = int(config['machine_type'].rsplit('-', 1)[-1])
-    state = {'version': 1, 'project_id': config['project_id'], 'run_id': args.run_id, 'source_sha256': args.source_sha, 'deadline': args.deadline, 'instances': [], 'cleanup_verified': False,
+    hosts = fleet_hosts(config)
+    state = {'version': 1, 'project_id': config['project_id'], 'run_id': args.run_id, 'source_sha256': args.source_sha, 'deadline': args.deadline, 'instances': [], 'cleanup_verified': False, 'hosts': hosts,
              'reservation': {'cents': budget['run_upper_bound_cents'], 'region': 'us-central1',
-                             'instances': 6, 'vcpus': cpus * 6,
-                             'local_ssds': LOCAL_SSD_COUNTS[config['machine_type']] * 6,
-                             'local_ssd_gib': LOCAL_SSD_COUNTS[config['machine_type']] * 6 * 14000}}
+                             'instances': hosts, 'vcpus': cpus * hosts,
+                             'local_ssds': LOCAL_SSD_COUNTS[config['machine_type']] * hosts,
+                             'local_ssd_gib': LOCAL_SSD_COUNTS[config['machine_type']] * hosts * 14000}}
     save(state_path, state)
     try:
         region = api.request('GET', 'regions/us-central1')

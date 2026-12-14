@@ -16,11 +16,13 @@ Labelled deviation from the paper client's defaults, equal on both backends:
 each --reuse workload phase carries a 900 s open allowance
 (PAPER_OPEN_ALLOWANCE_SECONDS) so a slow reopen is measured, not killed.
 """
+import csv
 import hashlib
 import json
 import os
 import re
 import signal
+import statistics
 import subprocess
 import time
 import urllib.request
@@ -91,6 +93,59 @@ PAPER_OPEN_ALLOWANCE_SECONDS = 900
 # device budget holds 4 x as many controllers.
 PAPER_LIVE_QUEUE_SIZE = 32
 
+# Parallel-regime campaign (PARALLEL-PLAN sections 1-5): three windows over the
+# same 360 GB dataset. Native -16 holds the dataset above its 112 GiB page
+# cache; the -48 host holds it whole. The two native labels are separate rows
+# and are never mixed.
+PARALLEL_DATA_BYTES = 360_000_000_000
+PARALLEL_VALUE_SIZES = (1024, 65536)
+PARALLEL_FILL_THREADS = 12
+PARALLEL_MEASUREMENT_SECONDS = 60
+PARALLEL_GAP_SECONDS = 30
+# Caller points of one window (PARALLEL-PLAN section 4.1). The c16/c64 pair
+# brackets the campaign-B knee; c256 is the point most likely to be
+# client-bound on 16 vCPU, and the derived in-flight check names it.
+# The plan's drop ranks in one switch. Rank 1 drops the 64 KiB read c256 cell,
+# rank 2 the 64 KiB mix50 c1 cell, rank 3 the 1 KiB read repetitions 2-3.
+PARALLEL_DROPPED_RANKS = (1,)
+
+
+def _parallel_caller_sets(dropped):
+    """Caller tuples after the given drop ranks (the reviewed matrix builder)."""
+    dropped = set(dropped)
+    return (
+        {1024: (1, 4, 16, 64, 256),
+         65536: (1, 16, 64) + (() if 1 in dropped else (256,))},
+        {1024: (1, 16, 64),
+         65536: ((16,) if 2 in dropped else (1, 16))},
+        {1024: (1, 16, 64), 65536: (1, 64)},
+        (1,) if 3 in dropped else (1, 2, 3),
+    )
+
+
+PARALLEL_REPEAT_CALLERS = {1024: (16, 64)}
+# The reopen bound that selects the 4 h or 4.5 h window 1 reservation.
+PARALLEL_REOPEN_BOUND_SECONDS = 200
+# Snapshot cadence: the client default 128 GiB, the W4-P proven value. A 1 GiB
+# cadence on a 360 GB fill means about 360 snapshots of a 14.4 GB index, and the
+# W4-P evidence is a 1.7 h insert stall at 1 GiB against no stall at 128 GiB.
+# No forced snapshot at fill or cell end: neither the native engine nor the
+# coordinator exposes a one-shot snapshot trigger to the client, so the WAL tail
+# is measured per cell instead (H3 reopen_seconds, go/no-go 200 s).
+PARALLEL_SNAPSHOT_WRITTEN_BYTES = 128 * 1024**3
+# Per-host page-cache caps of the plan section 2.
+PARALLEL_NATIVE_CACHE_BYTES = 112 * 1024**3
+PARALLEL_COORDINATOR_CACHE_BYTES = 112 * 1024**3
+PARALLEL_OWNER_CACHE_BYTES = 80 * 1024**3
+PARALLEL_NATIVE48_CACHE_BYTES = 350 * 1024**3
+# Measured fill rates (puts/s) of PARALLEL-PLAN section 5. Planning only; the
+# fill-rate trace of a rehearsal replaces them per dataset.
+PARALLEL_FILL_RATES = {
+    ("dist", 1024): 118_855, ("dist", 65536): 38_143,
+    ("native", 1024): 739_922, ("native", 65536): 19_135,
+    ("native48", 1024): 739_922, ("native48", 65536): 19_135,
+}
+
 # Dry-run planning rates. The fill dominates a paper case. The distributed rate
 # lies between the W4-K 64 B put rates at 8 callers (131k/s) and 36 callers
 # (203k/s); the fill deadline is twice the planned time. The native rate is the
@@ -122,6 +177,78 @@ def paper_entries(value_size):
     """The dataset entries at one value size: data / (key + value)."""
     return PAPER_DATA_BYTES // (PAPER_KEY_BYTES + value_size)
 
+
+def parallel_entries(value_size):
+    """The parallel dataset entries at one value size (360 GB of keys+values)."""
+    return PARALLEL_DATA_BYTES // (PAPER_KEY_BYTES + value_size)
+
+
+def _parallel_workload(kind, callers, repeat=1):
+    """One measured workload of a parallel window, with its caller count."""
+    workload = _workload(
+        f"{kind}-c{callers}" + (f"-r{repeat}" if repeat != 1 else ""), "get",
+        {"read": 100, "mix50": 50, "write": 0}[kind], 0.0)
+    workload["kind"] = kind
+    workload["callers"] = callers
+    if kind != "read":
+        # Puts overwrite existing keys: a put-new arm would grow the dataset
+        # past the scale point (PARALLEL-PLAN section 4).
+        workload["overwrite_ratio"] = 1.0
+    return workload
+
+
+def parallel_workloads(value_size):
+    """The measured workloads of one (backend, value size) parallel case.
+
+    Order: read curves with the three repetition cells adjacent, then mixes,
+    then puts (PARALLEL-PLAN section 4). Repetitions 2 and 3 at the two
+    pre-declared crossover shapes are adjacent processes over the same --reuse
+    path, so their spread is reopen plus engine noise, never a refill.
+    """
+    workloads = []
+    read_callers, mix_callers, put_callers, repeat_indices = _parallel_caller_sets(
+        PARALLEL_DROPPED_RANKS)
+    repeat_callers = PARALLEL_REPEAT_CALLERS.get(value_size, ())
+    for callers in read_callers[value_size]:
+        # The pre-declared crossover repetitions exist only at 1 KiB (the Sui
+        # size); 64 KiB runs every read point once (PARALLEL-PLAN section 8).
+        repeats = (repeat_indices if callers in repeat_callers else (1,))
+        for repeat in repeats:
+            workloads.append(_parallel_workload("read", callers, repeat))
+    workloads.extend(_parallel_workload("mix50", callers)
+                     for callers in mix_callers[value_size])
+    workloads.extend(_parallel_workload("write", callers)
+                     for callers in put_callers[value_size])
+    return workloads
+
+
+def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
+                 label):
+    """One paper harness case of a parallel window: fill, reopen, workloads.
+
+    `kind` is the fleet label (`dist`, `native`, `native48`); the backend is the
+    fleet's controller backend, while the client backend names the paper
+    client's engine side.
+    """
+    entries = parallel_entries(value_size)
+    paper = {
+        "client_backend": client_backend,
+        "cooldown_seconds": 0,
+        "measurement_seconds": PARALLEL_MEASUREMENT_SECONDS,
+        "gap_seconds": PARALLEL_GAP_SECONDS,
+        "workloads": parallel_workloads(value_size),
+        "write_threads": PARALLEL_FILL_THREADS,
+        "fill_rate": PARALLEL_FILL_RATES[(kind, value_size)],
+        "snapshot_written_bytes": PARALLEL_SNAPSHOT_WRITTEN_BYTES,
+        "measure_open": True,
+        "parallel": True,
+    }
+    job = _paper_job(selection, group, label, backend=backend,
+                     value_size=value_size, mode="case", entries=entries,
+                     writes_per_thread=entries // PARALLEL_FILL_THREADS, **paper)
+    job.update(fair_question="parallel", fair_label=label,
+               fair_role="source", fair_family=kind)
+    return job
 
 def _workload(name, read_mode, read_percentage, zipf):
     return {"name": name, "read_mode": read_mode,
@@ -188,7 +315,7 @@ def _case_id(group, label, repeat, job):
 
 
 def _paper_job(selection, group, label, *, backend, value_size, mode,
-               entries, writes_per_thread, repeat=0, **paper):
+               entries, writes_per_thread, repeat=0, owner_count=5, **paper):
     """One paper job. `backend` is the fleet backend that admits the case; the
     paper client backend lives in `paper["client_backend"]`."""
     job = {
@@ -208,7 +335,7 @@ def _paper_job(selection, group, label, *, backend, value_size, mode,
                   **paper},
     }
     if backend == "tidehunter_nvme_rdma":
-        job.update(owner_count=5,
+        job.update(owner_count=owner_count,
                    coordinator_cache_bytes=PAPER_COORDINATOR_CACHE_BYTES,
                    nvmeof_route="live", durability_tier="native",
                    owner_wal_geometry="paper", history_persistence="wal_replay",
@@ -247,6 +374,37 @@ def make_jobs(selection):
     ids = [job["case_id"] for job in jobs]
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate paper case ID")
+    return jobs
+
+
+def parallel_rehearsal_jobs(selection, *, owner_count=1, group="PARREH"):
+    """The cheap distributed rehearsal: open/fill/reuse x3 plus the digest pair.
+
+    Two hosts (coordinator plus one owner) prove the distributed paper path
+    before window 1: three open/fill/close cycles, then the E7 digest of the
+    native and distributed legs over one tiny dataset.
+    """
+    entries = PAPER_LIFECYCLE_FILL_SECONDS * PAPER_CONSERVATIVE_FILL_RATE
+    jobs = [
+        _paper_job(selection, group, "lifecycle",
+                   backend="tidehunter_nvme_rdma", value_size=64,
+                   mode="lifecycle", entries=entries,
+                   writes_per_thread=entries // PAPER_THREADS, cycles=3,
+                   client_backend="dist", measurement_seconds=0,
+                   cooldown_seconds=0, gap_seconds=0,
+                   owner_count=owner_count, fill_rate=PAPER_CONSERVATIVE_FILL_RATE),
+    ]
+    tiny = PAPER_THREADS * 1_000
+    jobs.append(_paper_job(
+        selection, group, "digest", backend="tidehunter_nvme_rdma",
+        value_size=64, mode="digest", entries=tiny,
+        writes_per_thread=tiny // PAPER_THREADS, client_backend="dist",
+        measurement_seconds=0, cooldown_seconds=0, gap_seconds=0,
+        owner_count=owner_count, digest_compare=True,
+        fill_rate=PAPER_CONSERVATIVE_FILL_RATE))
+    for job in jobs:
+        job.update(fair_question="parallel", fair_role="source",
+                   fair_family="rehearsal")
     return jobs
 
 
@@ -364,6 +522,14 @@ _REPORT_LATENCY = re.compile(
         for name in ("p50", "p90", "p99", r"p99\.9", r"p99\.99", r"p99\.999")))
 _LATENCY_NAMES = ("p50", "p90", "p99", "p99.9", "p99.99", "p99.999")
 _RAW_LINE = re.compile(r"RAW phase=(\w+) ops=(\d+) elapsed_ns=(\d+)")
+# The exact mean latency of the measured phase (the client's own microsecond
+# sum over operations); the histogram percentiles alone cannot derive it.
+_MEAN_LATENCY = re.compile(r"Mean latency\(mcs\): ([0-9.]+)")
+# `--measure-open` reports the total open time in milliseconds.
+_RECOVERY_MS = re.compile(r"RECOVERY: total_ms=(\d+)")
+# The fill-rate series is flushed to disk at this cadence, so a killed window
+# keeps every completed minute of its fill trace (H4).
+RATE_CHECKPOINT_SECONDS = 60
 
 
 def paper_binary(controller, api):
@@ -468,6 +634,13 @@ def _meminfo_kib(names, path="/proc/meminfo"):
     return values
 
 
+def _cpu_utilisation(cpu_seconds, vcpus, seconds):
+    """Client CPU busy fraction: cores busy / vCPU, clamped to [0, 1]."""
+    if cpu_seconds is None or not vcpus or not seconds or seconds <= 0:
+        return None
+    return min(1.0, max(0.0, cpu_seconds / seconds / vcpus))
+
+
 def _process_cpu(pid):
     """(utime, stime) in clock ticks from /proc/<pid>/stat, or None."""
     try:
@@ -513,6 +686,9 @@ def _parse_report(text):
                   for i, name in enumerate(_LATENCY_NAMES)}
         result["latency_micros"] = {name: hi for name, (_, hi) in bounds.items()}
         result["latency_micros_bucket"] = {name: [lo, hi] for name, (lo, hi) in bounds.items()}
+    mean = _MEAN_LATENCY.search(text)
+    if mean:
+        result["mean_latency_micros"] = float(mean.group(1))
     return result
 
 
@@ -533,16 +709,17 @@ def _parse_raw(text):
             "ops_per_second": rate}
 
 
-_REOPEN_LINE = re.compile(r"^\[(\d+)\] (BENCHMARK_START|Distributed effective configuration)")
+_REOPEN_LINE = re.compile(r"^\[(\d+)\] (BENCHMARK_START|Distributed effective configuration|Native effective configuration)")
 
 
 def _reopen_seconds(output):
     """Seconds from client start to the post-open config line, or None.
 
-    The distributed client stamps every line and prints `Distributed effective
-    configuration` only after `DistributedTidehunter::open` returns, so the gap
-    between the two stamped lines is the reopen time (snapshot load plus WAL
-    tail replay). None if either line is missing.
+    Both clients stamp every line and print the effective-configuration line
+    only after the backend opens (native: `Native effective configuration`,
+    distributed: `Distributed effective configuration`), so the gap to
+    `BENCHMARK_START` is the reopen time (snapshot load plus WAL tail replay).
+    None if either line is missing.
     """
     stamps = {}
     for line in output.splitlines():
@@ -550,23 +727,25 @@ def _reopen_seconds(output):
         if match is None:
             continue
         stamps.setdefault(match.group(2), int(match.group(1)))
-    if len(stamps) < 2:
+    opened = stamps.get("Distributed effective configuration",
+                        stamps.get("Native effective configuration"))
+    if opened is None:
         return None
-    return (stamps["Distributed effective configuration"]
-            - stamps["BENCHMARK_START"]) / 1000.0
+    return (opened - stamps["BENCHMARK_START"]) / 1000.0
 
 
 def _client_argv(binary, paper, phase, *, db_path, config_document=None,
-                 digest_dir=None, mixed=None):
+                 digest_dir=None, mixed=None, measure_open=False):
     """One paper client invocation. `phase` is 'fill' or a workload dict."""
     argv = [str(binary), "--backend", paper["client_backend"],
-            "--write-threads", str(paper["threads"]),
+            "--write-threads", str(paper.get("write_threads", paper["threads"])),
             "--writes", str(paper["writes_per_thread"]),
             "--write-size", str(paper["value_size"]),
             "--key-len", str(paper["key_len"]),
             "--max-maps", str(paper["max_maps"]),
             "--max-dirty-keys", str(PAPER_MAX_DIRTY_KEYS),
-            "--snapshot-written-bytes", str(PAPER_SNAPSHOT_WRITTEN_BYTES),
+            "--snapshot-written-bytes", str(paper.get(
+                "snapshot_written_bytes", PAPER_SNAPSHOT_WRITTEN_BYTES)),
             "--pause-between-phases-secs", "0"]
     if config_document is not None:
         argv += ["--distributed-config", str(config_document)]
@@ -574,18 +753,72 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
         argv += ["--db-path", str(db_path), "--mixed-duration-secs", "0"]
     else:
         argv += ["--reuse", str(db_path),
-                 "--mixed-threads", str(paper["threads"]),
+                 "--mixed-threads", str(mixed.get("callers", paper["threads"])),
                  "--mixed-duration-secs", str(mixed["duration"]),
                  "--read-mode", mixed["read_mode"],
                  "--read-percentage", str(mixed["read_percentage"]),
                  "--zipf-exponent", repr(mixed["zipf"])]
+        if mixed.get("overwrite_ratio") is not None:
+            argv += ["--overwrite-ratio", repr(mixed["overwrite_ratio"])]
+    if measure_open:
+        # H3: open-only evidence at the case's dataset. The client exits after
+        # reporting the open, so the following workloads keep their --reuse.
+        argv += ["--measure-open", "true", "--first-read-samples", "0"]
     if digest_dir is not None:
         argv += ["--digest-dir", str(digest_dir)]
     return argv
 
 
+def _nvme_sectors_read(snapshot):
+    """Sectors read by the data NVMe devices in one `case_telemetry` snapshot.
+
+    The guest returns whole non-boot device rows only (`nvme_data_counters`),
+    so partitions and the boot disk are already excluded.
+    """
+    total = 0
+    for line in (snapshot or {}).get("diskstats_nvme", ()):
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        try:
+            total += int(fields[5])
+        except (IndexError, ValueError):
+            continue
+    return total
+
+
+def _host_read_bytes(controller, job, indices):
+    """Bytes read by the named fleet hosts so far, from the guest telemetry RPC.
+
+    Index -1 is the controller host (the native engine on a one-host window);
+    0..n-1 are the owners of a distributed window. A host that cannot answer is
+    recorded as None and never fails the phase.
+    """
+    values = {}
+    for index in indices:
+        try:
+            snapshot = controller.request(
+                index, {"action": "case_telemetry", "case_id": job["case_id"],
+                        "phase": "start"},
+                case=job["case_id"], timeout=20)
+            values[index] = _nvme_sectors_read(snapshot) * 512
+        except Exception:
+            values[index] = None
+    return values
+
+
+def _read_delta(before, after):
+    """Per-host read-byte deltas; None where either sample is missing."""
+    if before is None or after is None:
+        return None
+    return {str(index): (None if before.get(index) is None or after.get(index) is None
+                         else max(0, after[index] - before[index]))
+            for index in before}
+
+
 def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
-              db_label=None, owner_anon_samples=0, owner_count=0):
+              db_label=None, owner_anon_samples=0, owner_count=0,
+              diskstats_hosts=None, read_fraction=None):
     """Run one client invocation to a confirmed clean exit; collect evidence.
 
     The client's stdout goes to `log_path` (never a pipe that can block it).
@@ -608,7 +841,11 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     clock = os.sysconf("SC_CLK_TCK") or 100
     started = time.monotonic()
     timed_out = False
-    with open(log_path, "wb") as log:
+    reads_before = (_host_read_bytes(controller, job, diskstats_hosts)
+                    if diskstats_hosts else None)
+    rate_path = directory / "phase-rate.jsonl"
+    with open(rate_path, "w") as rate_log, open(log_path, "wb") as log:
+        last_flush = time.monotonic()
         # The client runs in its own transient scope, outside the guest worker
         # service. A kernel OOM kill of the client in the worker's cgroup made
         # systemd stop and restart the whole worker (OOMPolicy=stop,
@@ -624,6 +861,10 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                                 env=api.environment(controller.config))
         cpu_start = _process_cpu(proc.pid)
         cpu_last = cpu_start
+        # CPU at the measured phase start: the client prints the marker after
+        # its open, so the delta covers the measurement only (client-bound).
+        cpu_at_mixed = None
+        mixed_started_wall = None
         series, thread_cpu, anon_samples = [], None, []
         peak_rss_anon_kib = 0
         next_anon = started + SAMPLE_INTERVAL_SECONDS
@@ -637,12 +878,27 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     if is_dist:
                         point["fabrics_controllers"] = len(_fabrics_controllers())
                     series.append(point)
+                    # Checkpoint the fill-rate trace as it forms: a window that
+                    # dies keeps every completed minute (H4).
+                    rate_log.write(json.dumps(point) + "\n")
+                    if time.monotonic() - last_flush >= RATE_CHECKPOINT_SECONDS:
+                        rate_log.flush()
+                        os.fsync(rate_log.fileno())
+                        last_flush = time.monotonic()
                 snapshot = _thread_cpu(proc.pid)
                 if snapshot is not None:
                     thread_cpu = snapshot
                 cpu_now = _process_cpu(proc.pid)
                 if cpu_now is not None:
                     cpu_last = cpu_now
+                    if cpu_at_mixed is None:
+                        try:
+                            text = Path(log_path).read_text(errors="ignore")
+                        except OSError:
+                            text = ""
+                        if "Starting mixed read/write test" in text:
+                            cpu_at_mixed = cpu_now
+                            mixed_started_wall = time.monotonic()
                 peak_rss_anon_kib = max(peak_rss_anon_kib,
                                         _meminfo_kib(("RssAnon",), f"/proc/{proc.pid}/status")
                                         .get("RssAnon", 0))
@@ -663,6 +919,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     timed_out = True
                     break
         finally:
+            final_cpu = _process_cpu(proc.pid)
+            if final_cpu is not None:
+                cpu_last = final_cpu
             if proc.poll() is None:
                 # A spent deadline stops the client: kill its process group so
                 # no child survives. The phase is not clean and fails below.
@@ -671,6 +930,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                 except (ProcessLookupError, PermissionError):
                     pass
             status = proc.wait(timeout=30)
+        rate_log.flush()
+        os.fsync(rate_log.fileno())
     if cpu_last is None:
         cpu_last = cpu_start
     output = Path(log_path).read_text(errors="ignore")
@@ -718,6 +979,52 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                                "elapsed_ns": raw["elapsed_ns"]}
         if raw["ops_per_second"] is not None:
             parsed["ops_per_second"] = raw["ops_per_second"]
+    # Client-host CPU utilisation of the measured phase, cores busy / vCPU.
+    # The client host is the coordinator; os.cpu_count() is its vCPU count.
+    client_vcpus = os.cpu_count() or 1
+    cpu_at_measure = None
+    if cpu_at_mixed is not None and cpu_last is not None:
+        cpu_at_measure = max(0.0, (sum(cpu_last) - sum(cpu_at_mixed)) / clock)
+    cpu_basis = "measured_mix" if cpu_at_measure is not None else "process_average"
+    measured_elapsed = None
+    if raw is not None and raw.get("elapsed_ns"):
+        measured_elapsed = raw["elapsed_ns"] / 1e9
+    # One consistent window: the CPU delta runs from marker detection to the
+    # final sample at exit, so it is divided by that same wall time. Dividing
+    # by the RAW elapsed would drop the up-to-5 s sampler lag and read low.
+    client_cpu_window = (time.monotonic() - mixed_started_wall
+                         if mixed_started_wall is not None else None)
+    client_cpu_utilisation = None
+    if cpu_at_measure is not None and client_cpu_window:
+        client_cpu_utilisation = _cpu_utilisation(cpu_at_measure, client_vcpus,
+                                                  client_cpu_window)
+    elif cpu_seconds is not None:
+        lifetime = time.monotonic() - started
+        if lifetime > 0:
+            client_cpu_utilisation = _cpu_utilisation(
+                cpu_seconds, client_vcpus, lifetime)
+    # H3: the reopen span of every --reuse invocation. The distributed client
+    # stamps both lines, so the gap is the snapshot load plus WAL tail replay;
+    # --measure-open adds the native total.
+    parsed["reopen_seconds"] = _reopen_seconds(output)
+    recovery = _RECOVERY_MS.search(output)
+    if recovery:
+        parsed["reopen_seconds"] = int(recovery.group(1)) / 1000.0
+    # H8: owner page-cache evidence. Expected value bytes are the reads the
+    # caller asked the owners for; the SSD bytes are the misses.
+    disk_read_bytes = _read_delta(reads_before, _host_read_bytes(
+        controller, job, diskstats_hosts) if diskstats_hosts else None)
+    expected = None
+    if (read_fraction is not None and raw is not None
+            and raw.get("ops") and paper.get("value_size")):
+        expected = raw["ops"] * read_fraction * paper["value_size"]
+    owner_bytes = (sum(value for value in disk_read_bytes.values() if value is not None)
+                   if disk_read_bytes else None)
+    if disk_read_bytes is not None and None in disk_read_bytes.values():
+        owner_bytes = None
+    hit_ratio = None
+    if expected and owner_bytes is not None:
+        hit_ratio = max(0.0, min(1.0, 1.0 - owner_bytes / expected))
     kernel_oom = []
     if status != 0:
         dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10).stdout
@@ -726,6 +1033,11 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     result = {"argv": argv, "exit_status": status, "clean_exit": clean,
               "elapsed_seconds": time.monotonic() - started,
               "cpu_seconds": cpu_seconds, "thread_cpu": thread_cpu,
+              "client_cpu_seconds": cpu_at_measure,
+              "client_vcpus": client_vcpus,
+              "client_cpu_utilisation": client_cpu_utilisation,
+              "client_cpu_window_seconds": client_cpu_window,
+              "cpu_utilisation_basis": cpu_basis,
               "rate_series_path": "phase-rate.jsonl",
               "owner_anon_samples": anon_samples,
               "memory_before_kib": memory_before,
@@ -733,9 +1045,11 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "kernel_oom": kernel_oom,
               "fabrics_release_seconds": fabrics_release_seconds,
               "fabrics_leaked": fabrics_leaked,
+              "disk_read_bytes": disk_read_bytes,
+              "owner_read_bytes": owner_bytes,
+              "value_bytes_expected": expected,
+              "owner_hit_ratio": hit_ratio,
               **parsed}
-    (directory / "phase-rate.jsonl").write_text(
-        "".join(json.dumps(point) + "\n" for point in series))
     if not clean:
         # A client that failed is a measurement failure of this case; the
         # window continues once cleanup is confirmed. The first failure line
@@ -806,11 +1120,37 @@ def _fill_estimate(paper):
     """The fill deadline budget: the fill at half its planning rate.
 
     A paper phase that reaches its deadline is fatal, and neither fill rate was
-    measured at 150 GB, so a slower fill than planned is measured, not killed.
+    measured at the parallel scale, so a slower fill than planned is measured,
+    not killed. A parallel job states the measured rate of its own dataset.
     """
-    rate = (DRY_RUN_NATIVE_FILL_RATE if paper["client_backend"] == "thdb"
-            else DRY_RUN_DIST_FILL_RATE)
+    rate = paper.get("fill_rate") or (
+        DRY_RUN_NATIVE_FILL_RATE if paper["client_backend"] == "thdb"
+        else DRY_RUN_DIST_FILL_RATE)
     return 2 * paper["entries"] / rate
+
+
+def _mixed_arguments(paper, workload):
+    """The client's mixed-phase arguments of one workload."""
+    return {"duration": paper["measurement_seconds"],
+            "read_mode": workload["read_mode"],
+            "read_percentage": workload["read_percentage"],
+            "zipf": workload["zipf"],
+            "callers": workload.get("callers", paper["threads"]),
+            "overwrite_ratio": workload.get("overwrite_ratio")}
+
+
+def _measurement_columns(phase, workload, paper):
+    """Engine share and the caller/fraction labels of one phase."""
+    rate = phase.get("ops_per_second")
+    mean_micros = phase.get("mean_latency_micros")
+    callers = workload.get("callers", paper["threads"])
+    # Engine share: the part of one caller's closed loop that the engine spent.
+    phase["engine_share"] = (rate * mean_micros / 1e6 / callers
+                             if rate is not None and mean_micros is not None
+                             and callers else None)
+    phase["callers"] = callers
+    phase["read_fraction"] = workload["read_percentage"] / 100.0
+    return phase
 
 
 def run_harness_case(controller, job, paper, binary, directory, api):
@@ -842,24 +1182,69 @@ def run_harness_case(controller, job, paper, binary, directory, api):
         if paper["cooldown_seconds"]:
             time.sleep(min(paper["cooldown_seconds"],
                            max(0, safe_remaining(controller, 60))))
+        # The owners hold the values; the native host is the controller itself.
+        # Owner statistics come from the guest telemetry RPC (H8).
+        diskstats_hosts = (list(range(job["owner_count"]))
+                           if job.get("owner_count") else [-1])
+        if paper.get("measure_open"):
+            # H3: measure the reopen of the filled dataset before the first
+            # workload, so a slow open is evidence, not an unknown cost.
+            probe = run_phase(controller, job, paper,
+                              _client_argv(binary, paper, "reopen",
+                                           db_path=coordinator,
+                                           config_document=config_document,
+                                           mixed={"duration": 0, "read_mode": "get",
+                                                  "read_percentage": 100, "zipf": 0.0},
+                                           measure_open=True),
+                              directory / "reopen" / "client.log", api,
+                              deadline=_phase_deadline(
+                                  controller, 60 + PAPER_OPEN_ALLOWANCE_SECONDS),
+                              db_label=db_label,
+                              owner_count=job.get("owner_count", 0))
+            probe["workload"] = {"name": "reopen", "kind": "reopen", "callers": 0}
+            result["reopen"] = probe
+            result["reopen_seconds"] = probe.get("reopen_seconds")
+        is_parallel = paper.get("parallel") is True
+        reopen_stop = None
+        if (is_parallel and result.get("reopen_seconds") is not None
+                and result["reopen_seconds"] > PARALLEL_REOPEN_BOUND_SECONDS):
+            reopen_stop = (f"{result['reopen_seconds']:.1f} s fill-tail reopen "
+                           f"exceeds {PARALLEL_REOPEN_BOUND_SECONDS} s; write "
+                           "cells of this group skipped")
         for workload in paper["workloads"]:
+            if (is_parallel and reopen_stop is not None
+                    and workload.get("kind") != "read"):
+                # The 200 s bound stops the remaining write cells of this
+                # (backend, size) group only; reads already ran first. A W4-P
+                # case (no parallel flag, no kind) keeps its old behaviour.
+                result.setdefault("skipped_workloads", []).append(
+                    {**workload, "reason": reopen_stop})
+                continue
             if paper["gap_seconds"]:
                 time.sleep(min(paper["gap_seconds"],
                                max(0, safe_remaining(controller, 60))))
             phase = run_phase(controller, job, paper,
                               _client_argv(binary, paper, workload, db_path=coordinator,
                                            config_document=config_document,
-                                           mixed={"duration": paper["measurement_seconds"],
-                                                  "read_mode": workload["read_mode"],
-                                                  "read_percentage": workload["read_percentage"],
-                                                  "zipf": workload["zipf"]}),
+                                           mixed=_mixed_arguments(paper, workload)),
                               directory / "workloads" / workload["name"] / "client.log", api,
                               deadline=_phase_deadline(controller,
                                                       paper["measurement_seconds"]
                                                       + PAPER_OPEN_ALLOWANCE_SECONDS),
-                              db_label=db_label, owner_count=job.get("owner_count", 0))
+                              db_label=db_label, owner_count=job.get("owner_count", 0),
+                              diskstats_hosts=diskstats_hosts,
+                              read_fraction=workload["read_percentage"] / 100.0)
+            _measurement_columns(phase, workload, paper)
             phase["workload"] = workload
             result["phases"].append(phase)
+            if (is_parallel and reopen_stop is None
+                    and phase.get("reopen_seconds") is not None
+                    and phase["reopen_seconds"] > PARALLEL_REOPEN_BOUND_SECONDS):
+                reopen_stop = (f"{phase['reopen_seconds']:.1f} s reopen exceeds "
+                               f"{PARALLEL_REOPEN_BOUND_SECONDS} s; remaining "
+                               "write cells of this group skipped")
+        if reopen_stop is not None:
+            result["reopen_stop"] = reopen_stop
         for workload in paper.get("cache_off_workloads", ()):
             # The same prepared fleet and dataset with the coordinator read
             # cache off. A second prepare_tide would relaunch the owners.
@@ -868,21 +1253,31 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             phase = run_phase(controller, job, paper,
                               _client_argv(binary, paper, workload, db_path=coordinator,
                                            config_document=off_document,
-                                           mixed={"duration": paper["measurement_seconds"],
-                                                  "read_mode": workload["read_mode"],
-                                                  "read_percentage": workload["read_percentage"],
-                                                  "zipf": workload["zipf"]}),
+                                           mixed=_mixed_arguments(paper, workload)),
                               directory / "workloads" / workload["name"] / "client.log", api,
                               deadline=_phase_deadline(controller,
                                                       paper["measurement_seconds"]
                                                       + PAPER_OPEN_ALLOWANCE_SECONDS),
-                              db_label=db_label, owner_count=job.get("owner_count", 0))
+                              db_label=db_label, owner_count=job.get("owner_count", 0),
+                              diskstats_hosts=diskstats_hosts,
+                              read_fraction=workload["read_percentage"] / 100.0)
+            _measurement_columns(phase, workload, paper)
             phase["workload"] = workload
             result["phases"].append(phase)
     finally:
         if is_dist:
             controller.stop_tide()
             controller.shared_tide = None
+    reopens = [phase["reopen_seconds"] for phase in result["phases"]
+               if phase.get("reopen_seconds") is not None]
+    if result.get("reopen") and result["reopen"].get("reopen_seconds") is not None:
+        reopens.append(result["reopen"]["reopen_seconds"])
+    result["reopen_seconds_max"] = max(reopens) if reopens else None
+    # The go/no-go of PARALLEL-PLAN section 11: a reopen above the bound makes
+    # window 1 reserve 4.5 h; it never fails the case.
+    result["reopen_within_bound"] = (
+        None if result["reopen_seconds_max"] is None
+        else result["reopen_seconds_max"] <= PARALLEL_REOPEN_BOUND_SECONDS)
     return result
 
 
@@ -1078,6 +1473,200 @@ def run_paper_case(controller, job, api):
     if mode == "digest":
         return run_digest_case(controller, job, paper, binary, directory, api)
     raise api.SafetyError("unknown paper mode: " + str(mode))
+
+
+# Planning price of one host-hour per machine type, in nanodollars. The -48 rate
+# is linear in vCPU (3 x -16), the same rule that prices -32 at exactly 2 x.
+PARALLEL_MACHINE_RATES = {"z4m-highmem-16": 3287109973,
+                          "z4m-highmem-48": 9861329919}
+PARALLEL_REPORT_COLUMNS = (
+    "source", "backend", "value_size", "workload", "callers", "ops_per_second",
+    "mean_latency_micros", "engine_share", "client_cpu_utilisation", "verdict",
+    "p50_micros", "p99_micros", "p999_micros",
+    "reopen_seconds", "fill_ops_per_second", "hosts",
+    "per_host_ops_per_second", "ops_per_usd", "owner_hit_ratio")
+
+
+def _verdict(engine_share, utilisation):
+    """The row verdict of the parallel plan.
+
+    A row is client_bound only when the client host was >= 95% busy. An
+    engine_share below 0.5 means the client's own overhead (key/value
+    derivation, asserts) dominates its loop; the same client runs on both
+    backends, so the row is kept and labelled, never dropped.
+    """
+    if utilisation is not None and utilisation >= 0.95:
+        return "client_bound"
+    if engine_share is not None and engine_share < 0.5:
+        return "client_overhead_dominates"
+    return "engine_share_ok"
+
+
+def _machine_rate(spec):
+    machine = spec.get("machine_type", "z4m-highmem-16")
+    return machine, PARALLEL_MACHINE_RATES.get(machine)
+
+
+def _row_rate_columns(rate, hosts, host_rate):
+    """Per-host and per-USD throughput of one row."""
+    per_host = rate / hosts if rate is not None and hosts else None
+    per_usd = (rate * 3600 / (hosts * host_rate / 1e9)
+               if rate is not None and host_rate and hosts else None)
+    return per_host, per_usd
+
+
+def _paper_phase_rows(result, spec, job):
+    """One report row per measured workload of a paper case."""
+    _, host_rate = _machine_rate(spec)
+    hosts = int(spec.get("owner_hosts", 0)) + 1
+    fill = result.get("fill") or {}
+    rows = []
+    for phase in result.get("phases", ()):
+        workload = phase.get("workload") or {}
+        if workload.get("kind") == "reopen":
+            continue
+        rate = phase.get("ops_per_second")
+        per_host, per_usd = _row_rate_columns(rate, hosts, host_rate)
+        latency = phase.get("latency_micros") or {}
+        rows.append({
+            "case_id": job["case_id"], "source": "paper",
+            "backend": job["backend"], "value_size": job.get("value_size"),
+            "workload": workload.get("name"), "callers": phase.get("callers"),
+            "ops_per_second": rate,
+            "mean_latency_micros": phase.get("mean_latency_micros"),
+            "p50_micros": latency.get("p50"), "p99_micros": latency.get("p99"),
+            "p999_micros": latency.get("p99.9"),
+            "engine_share": phase.get("engine_share"),
+            "client_cpu_utilisation": phase.get("client_cpu_utilisation"),
+            "verdict": _verdict(phase.get("engine_share"),
+                                phase.get("client_cpu_utilisation")),
+            "reopen_seconds": phase.get("reopen_seconds"),
+            "fill_ops_per_second": fill.get("ops_per_second"),
+            "hosts": hosts, "per_host_ops_per_second": per_host,
+            "ops_per_usd": per_usd,
+            "owner_hit_ratio": phase.get("owner_hit_ratio"),
+            "status": "completed",
+        })
+    for workload in result.get("skipped_workloads", ()):
+        # The 200 s reopen stop of this (backend, size) group skipped the
+        # remaining write cells; the row records the stop, never a value.
+        rows.append({
+            "case_id": job["case_id"], "source": "paper",
+            "backend": job["backend"], "value_size": job.get("value_size"),
+            "workload": workload.get("name"), "callers": workload.get("callers"),
+            "status": "skipped", "reason": workload.get("reason"),
+            "fill_ops_per_second": fill.get("ops_per_second"),
+            "hosts": hosts,
+        })
+    return rows
+
+
+def _replay_row(directory, job, spec):
+    """One report row of a replay cell: rate and mean latency from its samples."""
+    _, host_rate = _machine_rate(spec)
+    hosts = int(spec.get("owner_hosts", 0)) + 1
+    summary_path = directory / "result" / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    profile = (summary.get("phase_counts") or {}).get("profile") or {}
+    elapsed = profile.get("measurement_elapsed_seconds")
+    counts = (summary.get("phase_counts") or {}).get("counts") or {}
+    calls = (counts.get("store_gets", 0) + counts.get("write_calls", 0)
+             if counts else None)
+    rate = (calls / elapsed if calls and elapsed else None)
+    mean_micros = None
+    samples_path = directory / "result" / "samples.csv"
+    if samples_path.is_file():
+        with samples_path.open(newline="") as stream:
+            values = [int(row["api_ns"]) / 1000.0 for row in csv.DictReader(stream)
+                      if row.get("api_ns")]
+        if values:
+            mean_micros = statistics.mean(values)
+    per_host, per_usd = _row_rate_columns(rate, hosts, host_rate)
+    return {
+        "case_id": job["case_id"], "source": "replay",
+        "backend": job["backend"], "value_size": None,
+        "workload": f"replay-k{job.get('checkpoint_pipeline_depth', 1)}",
+        "callers": job.get("concurrency"),
+        "ops_per_second": rate, "mean_latency_micros": mean_micros,
+        "p50_micros": None, "p99_micros": None, "p999_micros": None,
+        "engine_share": (rate * mean_micros / 1e6 / job["concurrency"]
+                         if rate is not None and mean_micros is not None
+                         and job.get("concurrency") else None),
+        "client_cpu_utilisation": None,
+        "verdict": _verdict(
+            (rate * mean_micros / 1e6 / job["concurrency"]
+             if rate is not None and mean_micros is not None
+             and job.get("concurrency") else None), None),
+        "reopen_seconds": None, "fill_ops_per_second": None,
+        "hosts": hosts, "per_host_ops_per_second": per_host,
+        "ops_per_usd": per_usd, "owner_hit_ratio": None,
+        "status": "completed",
+    }
+
+
+def report(root):
+    """The parallel window report: the plan's H8 columns, one row per workload.
+
+    Paper rows read each case's `paper_result.json`; replay rows read the
+    replay summary and its raw samples. A failed case contributes a row with
+    its status, never a measured value.
+    """
+    root = Path(root)
+    matrix = json.loads((root / "matrix.json").read_text())
+    spec = matrix.get("spec") or {}
+    jobs = matrix.get("jobs") or []
+    rows, failures = [], []
+    for job in jobs:
+        directory = root / "cases" / job["case_id"]
+        try:
+            receipt = json.loads((directory / "receipt.json").read_text())
+        except (OSError, ValueError):
+            failures.append({"case_id": job["case_id"], "error": "receipt unreadable"})
+            continue
+        if receipt.get("status") != "completed":
+            failures.append({"case_id": job["case_id"], "error": receipt.get("error")})
+            continue
+        try:
+            if job.get("case_kind") == "paper_case":
+                result = json.loads((directory / "paper_result.json").read_text())
+                rows.extend(_paper_phase_rows(result, spec, job))
+            elif job.get("case_kind") == "mainnet_replay":
+                rows.append(_replay_row(directory, job, spec))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            failures.append({"case_id": job["case_id"],
+                             "error": type(exc).__name__ + ": " + str(exc)[:256]})
+    return {"schema_version": 1, "complete": not failures,
+            "planned_cases": len(jobs), "completed_cases": len(jobs) - len(failures),
+            "columns": list(PARALLEL_REPORT_COLUMNS), "rows": rows,
+            "failures": failures,
+            "interpretation": [
+                "Throughput and percentiles come from the paper client's own report; "
+                "engine_share is ops/s x mean DB-call latency / callers.",
+                "reopen_seconds is the client's stamped open span (or --measure-open total).",
+                "owner_hit_ratio is 1 - owner SSD read bytes / requested value bytes.",
+                "fill_ops_per_second is the fill phase's exact RAW rate."]}
+
+
+def format_report(document):
+    """Text table of the H8 columns."""
+    lines = ["| " + " | ".join(PARALLEL_REPORT_COLUMNS) + " |",
+             "|" + "---|" * len(PARALLEL_REPORT_COLUMNS)]
+    for row in document["rows"]:
+        cells = []
+        for column in PARALLEL_REPORT_COLUMNS:
+            value = row.get(column)
+            if isinstance(value, float):
+                cells.append(f"{value:.2f}")
+            elif value is None:
+                cells.append("")
+            else:
+                cells.append(str(value))
+        lines.append("| " + " | ".join(cells) + " |")
+    if document["failures"]:
+        lines.append("")
+        lines.extend(f"FAILED {item['case_id']}: {item['error']}"
+                     for item in document["failures"])
+    return "\n".join(lines)
 
 
 def run_case(controller, job, api):

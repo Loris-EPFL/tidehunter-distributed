@@ -91,6 +91,15 @@ class ScalePointTest(unittest.TestCase):
 
 
 class WorkloadTest(unittest.TestCase):
+    def test_parallel_workload_names_are_unique_and_name_their_callers(self):
+        for size, count in ((1024, 15), (65536, 7)):
+            workloads = paper_campaign.parallel_workloads(size)
+            self.assertEqual(len(workloads), count)
+            names = [workload["name"] for workload in workloads]
+            self.assertEqual(len(names), len(set(names)))
+            for workload in workloads:
+                self.assertIn(f'-c{workload["callers"]}', workload["name"])
+
     def test_thirteen_workloads_in_order(self):
         workloads = paper_campaign.paper_workloads()
         self.assertEqual(len(workloads), 13)
@@ -130,6 +139,33 @@ class WorkloadTest(unittest.TestCase):
 
 
 class ClientArgvTest(unittest.TestCase):
+    def test_parallel_workload_argv_states_callers_and_overwrite(self):
+        job = paper_campaign.parallel_job(
+            "fair_parallel_dist", "dist", backend="tidehunter_nvme_rdma",
+            value_size=1024, client_backend="dist", group="PARD",
+            label="paper-dist-1024")
+        paper = job["paper"]
+        self.assertEqual(paper["write_threads"], 12)
+        self.assertEqual(paper["snapshot_written_bytes"], 128 * 1024**3)
+        self.assertTrue(paper["measure_open"])
+        workload = next(item for item in paper["workloads"]
+                        if item["name"] == "mix50-c16")
+        argv = paper_campaign._client_argv(
+            "/bin/paper-benchmark", paper, workload, db_path="/d",
+            config_document="/d/paper-config.json",
+            mixed=paper_campaign._mixed_arguments(paper, workload))
+        text = " ".join(argv)
+        self.assertIn("--write-threads 12", text)
+        self.assertIn("--mixed-threads 16", text)
+        self.assertIn("--overwrite-ratio 1.0", text)
+        self.assertIn("--snapshot-written-bytes 137438953472", text)
+        self.assertIn("--reuse /d", text)
+        reopen = paper_campaign._client_argv(
+            "/bin/paper-benchmark", paper, "reopen", db_path="/d",
+            mixed={"duration": 0, "read_mode": "get", "read_percentage": 100,
+                   "zipf": 0.0}, measure_open=True)
+        self.assertIn("--measure-open true", " ".join(reopen))
+        self.assertIn("--mixed-duration-secs 0", " ".join(reopen))
     PAPER = {"client_backend": "dist", "threads": 36, "writes_per_thread": 10,
              "value_size": 64, "key_len": 32, "max_maps": 12}
 
@@ -187,6 +223,40 @@ class ClientArgvTest(unittest.TestCase):
 
 
 class ReportParseTest(unittest.TestCase):
+    def test_mean_latency_line(self):
+        parsed = paper_campaign._parse_report(
+            "Mean latency(mcs): 123.456\nLatency(mcs): p50: 100..=110, p90: 120..=130, "
+            "p99: 140..=150, p99.9: 160..=170, p99.99: 180..=190, p99.999: 200..=210\n")
+        self.assertAlmostEqual(parsed["mean_latency_micros"], 123.456)
+        self.assertEqual(parsed["latency_micros"]["p99"], 150.0)
+
+    def test_measure_open_recovery_seconds(self):
+        text = "RECOVERY: total_ms=1800\n[1000] BENCHMARK_START\n"
+        self.assertEqual(paper_campaign._RECOVERY_MS.search(text).group(1), "1800")
+
+    def test_verdict_outcomes(self):
+        verdict = paper_campaign._verdict
+        self.assertEqual(verdict(0.9, 0.96), "client_bound")
+        self.assertEqual(verdict(0.9, 0.95), "client_bound")
+        self.assertEqual(verdict(0.2, 0.5), "client_overhead_dominates")
+        self.assertEqual(verdict(0.2, None), "client_overhead_dominates")
+        self.assertEqual(verdict(0.6, 0.5), "engine_share_ok")
+        self.assertEqual(verdict(None, None), "engine_share_ok")
+
+    def test_cpu_utilisation_is_cores_over_vcpus(self):
+        self.assertAlmostEqual(
+            paper_campaign._cpu_utilisation(240.0, 16, 60.0), 0.25)
+        self.assertEqual(paper_campaign._cpu_utilisation(960.0, 16, 60.0), 1.0)
+        for value in ((None, 16, 60.0), (10.0, 0, 60.0), (10.0, 16, 0.0)):
+            self.assertIsNone(paper_campaign._cpu_utilisation(*value))
+
+    def test_diskstats_delta_and_hit_ratio(self):
+        before = {"diskstats_nvme": ["259 0 nvme0n1 1 0 10 0 0 0 0 0 0 0 0 0 0 0 0"]}
+        after = {"diskstats_nvme": ["259 0 nvme0n1 1 0 30 0 0 0 0 0 0 0 0 0 0 0 0"]}
+        self.assertEqual((paper_campaign._nvme_sectors_read(after)
+                          - paper_campaign._nvme_sectors_read(before)) * 512, 20 * 512)
+        self.assertEqual(paper_campaign._read_delta({0: 100, 1: None}, {0: 300, 1: 500}),
+                         {"0": 200, "1": None})
     def test_parse_throughput_and_latency(self):
         # A measured-workload invocation reports the mixed phase and its latency.
         text = ("[124] Mixed test done in 180s: 50.5K ops/s, 1.0Mb/sec\n"
@@ -367,26 +437,225 @@ class DryRunModelTest(unittest.TestCase):
         self.assertEqual(sizes, [64, 1024])
 
 
-class PaperReportTest(unittest.TestCase):
-    """The final report of a paper window reads receipts, not kv-research samples."""
+class ReopenStampTest(unittest.TestCase):
+    def test_native_workload_reopen_uses_the_native_stamp(self):
+        output = ("[1000] BENCHMARK_START\n"
+                  "[6500] Native effective configuration: single-host\n")
+        self.assertEqual(paper_campaign._reopen_seconds(output), 5.5)
+        output = ("[2000] BENCHMARK_START\n"
+                  "[9500] Distributed effective configuration: x\n")
+        self.assertEqual(paper_campaign._reopen_seconds(output), 7.5)
+        self.assertIsNone(paper_campaign._reopen_seconds("[1000] BENCHMARK_START\n"))
 
-    def test_report_lists_paper_case_receipts(self):
-        jobs = paper_campaign.make_jobs(paper_campaign.REHEARSAL)[:2]
+
+class HarnessCaseTest(unittest.TestCase):
+    """One parallel case: fill, reopen probe, then the caller-shaped workloads."""
+
+    def test_probe_and_workloads_are_wired(self):
+        paper = {"client_backend": "dist", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 1024, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": True,
+                 "fill_rate": 100000,
+                 "workloads": [{"name": "read-c4", "read_mode": "get",
+                                "read_percentage": 100, "zipf": 0.0,
+                                "kind": "read", "callers": 4}]}
+        job = {"case_id": "PARD-case-r0-test", "selection": "fair_parallel_dist",
+               "backend": "tidehunter_nvme_rdma", "owner_count": 5,
+               "value_size": 1024}
+        controller = mock.MagicMock()
+        controller.prepare_tide.side_effect = lambda jb, directory: {
+            "external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
+            "path": str(Path(directory) / "database")}
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        api.dump.side_effect = lambda path, value: Path(path).write_text(
+            json.dumps(value, default=str))
+        calls = []
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text('{"writes": 1}\n')
+            calls.append({"argv": argv, "kwargs": kwargs})
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 1.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("--db-path", calls[0]["argv"])
+        self.assertIn("--write-threads 12", " ".join(calls[0]["argv"]))
+        self.assertIn("--measure-open true", " ".join(calls[1]["argv"]))
+        self.assertIn("--mixed-threads 4", " ".join(calls[2]["argv"]))
+        self.assertEqual(calls[2]["kwargs"]["diskstats_hosts"], [0, 1, 2, 3, 4])
+        self.assertAlmostEqual(calls[2]["kwargs"]["read_fraction"], 1.0)
+        self.assertEqual(result["reopen_seconds"], 1.0)
+        phase = result["phases"][0]
+        self.assertEqual(phase["callers"], 4)
+        self.assertAlmostEqual(phase["engine_share"], 100.0 * 50.0 / 1e6 / 4)
+        self.assertTrue(result["reopen_within_bound"])
+
+
+class ReopenStopTest(unittest.TestCase):
+    """A reopen above 200 s stops the remaining write cells of the group."""
+
+    def test_write_cells_are_skipped_and_reads_are_kept(self):
+        paper = {"client_backend": "thdb", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 1024, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000, "parallel": True,
+                 "workloads": [
+                     {"name": "read-c1", "read_mode": "get", "read_percentage": 100,
+                      "zipf": 0.0, "kind": "read", "callers": 1},
+                     {"name": "mix50-c1", "read_mode": "get", "read_percentage": 50,
+                      "zipf": 0.0, "kind": "mix50", "callers": 1},
+                     {"name": "write-c1", "read_mode": "get", "read_percentage": 0,
+                      "zipf": 0.0, "kind": "write", "callers": 1}]}
+        job = {"case_id": "PARN-case-r0-stop", "selection": "fair_parallel_native",
+               "backend": "native", "value_size": 1024}
+        controller = mock.MagicMock()
+        api = mock.MagicMock()
+        api.digest.return_value = "sha"
+        calls = []
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text("")
+            calls.append(argv)
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 300.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual(len(calls), 2)  # fill + read; both write cells skipped
+        skipped = result["skipped_workloads"]
+        self.assertEqual([item["name"] for item in skipped],
+                         ["mix50-c1", "write-c1"])
+        self.assertIn("exceeds", skipped[0]["reason"])
+        spec = {"owner_hosts": 0, "machine_type": "z4m-highmem-16"}
+        rows = paper_campaign._paper_phase_rows(result, spec, job)
+        self.assertEqual([row["status"] for row in rows],
+                         ["completed", "skipped", "skipped"])
+
+    def test_a_w4p_case_keeps_running_after_a_long_reopen(self):
+        paper = {"client_backend": "thdb", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 1024, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000,
+                 "workloads": [
+                     {"name": "read-get-t0", "read_mode": "get",
+                      "read_percentage": 100, "zipf": 0.0},
+                     {"name": "mix50-get-t0", "read_mode": "get",
+                      "read_percentage": 50, "zipf": 0.0},
+                     {"name": "write", "read_mode": "get",
+                      "read_percentage": 0, "zipf": 0.0}]}
+        job = {"case_id": "CBPN-case-r0-w4p", "selection": "campaign_b_w4_paper_native",
+               "backend": "native", "value_size": 1024}
+        controller = mock.MagicMock()
+        api = mock.MagicMock()
+        api.digest.return_value = "sha"
+        calls = []
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text("")
+            calls.append(argv)
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 500.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual(len(calls), 4)
+        self.assertNotIn("skipped_workloads", result)
+        self.assertNotIn("reopen_stop", result)
+
+
+class PaperReportTest(unittest.TestCase):
+    """The final report of a paper window reads paper_result.json, not kv samples."""
+
+    @staticmethod
+    def _phase(name, rate=500.0):
+        return {"ops_per_second": rate, "mean_latency_micros": 100.0,
+                "latency_micros": {"p50": 90.0, "p99": 120.0, "p99.9": 130.0},
+                "engine_share": 0.0125, "client_cpu_utilisation": 0.5,
+                "reopen_seconds": 12.5, "owner_hit_ratio": 0.5, "callers": 4,
+                "workload": {"name": name, "kind": "read"}}
+
+    def test_report_states_the_plan_columns(self):
+        jobs = paper_campaign.make_jobs(paper_campaign.DIST)[:1]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "matrix.json").write_text(json.dumps(
                 {"schema_version": 1, "jobs": jobs,
-                 "spec": {"selection": paper_campaign.REHEARSAL}}))
-            for job in jobs:
-                case = root / "cases" / job["case_id"]
-                case.mkdir(parents=True)
-                (case / "receipt.json").write_text(json.dumps({"status": "completed"}))
+                 "spec": {"selection": paper_campaign.DIST,
+                          "owner_hosts": 5,
+                          "machine_type": "z4m-highmem-16"}}))
+            case = root / "cases" / jobs[0]["case_id"]
+            case.mkdir(parents=True)
+            (case / "receipt.json").write_text(json.dumps({"status": "completed"}))
+            (case / "paper_result.json").write_text(json.dumps({
+                "fill": {"ops_per_second": 118855.0},
+                "phases": [self._phase("read-c16")]}))
             report = cloud_campaign.report(root)
             self.assertEqual((report["complete"], report["planned_cases"],
-                              report["completed_cases"]), (True, 2, 2))
-            (root / "cases" / jobs[1]["case_id"] / "receipt.json").write_text(
+                              report["completed_cases"]), (True, 1, 1))
+            self.assertEqual(list(report["columns"]),
+                             list(paper_campaign.PARALLEL_REPORT_COLUMNS))
+            row = report["rows"][0]
+            self.assertEqual(row["workload"], "read-c16")
+            self.assertEqual(row["hosts"], 6)
+            self.assertAlmostEqual(row["per_host_ops_per_second"], 500.0 / 6)
+            self.assertAlmostEqual(row["engine_share"], 0.0125)
+            self.assertEqual(row["verdict"], "client_overhead_dominates")
+            self.assertEqual(row["fill_ops_per_second"], 118855.0)
+            self.assertEqual(row["owner_hit_ratio"], 0.5)
+            self.assertEqual(row["p999_micros"], 130.0)
+            (case / "receipt.json").write_text(
                 json.dumps({"status": "failed", "error": "x"}))
             self.assertIs(cloud_campaign.report(root)["complete"], False)
+
+    def test_replay_rows_use_the_samples_mean(self):
+        jobs = paper_campaign.make_jobs(paper_campaign.REHEARSAL)[:1]
+        jobs[0] = {**jobs[0], "case_kind": "mainnet_replay",
+                   "checkpoint_pipeline_depth": 4, "concurrency": 8}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "matrix.json").write_text(json.dumps(
+                {"schema_version": 1, "jobs": jobs,
+                 "spec": {"selection": "fair_parallel_native", "owner_hosts": 0,
+                          "machine_type": "z4m-highmem-16"}}))
+            case = root / "cases" / jobs[0]["case_id"]
+            result = case / "result"
+            result.mkdir(parents=True)
+            (case / "receipt.json").write_text(json.dumps({"status": "completed"}))
+            (result / "summary.json").write_text(json.dumps({
+                "status": "completed",
+                "phase_counts": {"profile": {"measurement_elapsed_seconds": 2.0},
+                                 "counts": {"store_gets": 507, "write_calls": 3}}}))
+            (result / "samples.csv").write_text(
+                "operation,outcome,api_ns\nget,success,1000\ncommit,success,3000\n")
+            report = paper_campaign.report(root)
+            row = report["rows"][0]
+            self.assertEqual(row["source"], "replay")
+            self.assertAlmostEqual(row["ops_per_second"], 255.0)
+            self.assertAlmostEqual(row["mean_latency_micros"], 2.0)
+            self.assertAlmostEqual(row["engine_share"], 255.0 * 2.0 / 1e6 / 8)
 
 
 class FabricsReleaseTest(unittest.TestCase):

@@ -77,6 +77,21 @@ CAMPAIGN_B_ARM_D_OVERRIDES = {"parallel_publication": False, "leased_seal_mode":
 CAMPAIGN_B_REHEARSAL_SELECTION = "campaign_b_twin_rehearsal"
 PAPER_SELECTIONS = ("campaign_b_w4_paper_native", "campaign_b_w4_paper_dist",
                     "campaign_b_w4_paper_rehearsal")
+
+
+def is_parallel_selection(selection):
+    """True for one of the three parallel-regime fair windows."""
+    if not (isinstance(selection, str) and selection.startswith("fair_parallel_")):
+        return False
+    import parallel_campaign
+    return selection in parallel_campaign.SELECTIONS
+
+
+def requires_paper_client(selection):
+    """True when a window runs the paper stress client and needs its binary."""
+    return selection in PAPER_SELECTIONS or is_parallel_selection(selection)
+
+
 CAMPAIGN_B_REHEARSAL_KEYS = 81_920
 # Engine limits of the 320 GiB larger-than-memory dataset: a 352 GiB byte
 # bound, 6 million keys and a one-hour case deadline.
@@ -3736,6 +3751,20 @@ def replay_limits(repetitions, fixture, selected=(0,)):
     cost = replay_trace_cost(str(fixture), tuple(selected))
     return {f"max_{name}": (cost[name] * repetitions * REPLAY_LIMIT_TENTHS + 9) // 10
             for name in ("keys", "operations", "bytes")}
+CASE_LIMIT_KEYS = frozenset({"max_keys", "max_bytes", "max_operations",
+                            "deadline_seconds", "shutdown_grace_seconds"})
+
+
+def apply_case_limits(limits, job):
+    """Apply a cell's stated engine limits after the shape validation."""
+    stated = job.get("case_limits")
+    if stated is None:
+        return limits
+    if (not isinstance(stated, dict) or not stated or set(stated) - CASE_LIMIT_KEYS
+            or any(type(value) is not int or value <= 0 for value in stated.values())):
+        raise ValueError("case_limits must state positive integer limits")
+    limits.update(stated)
+    return limits
 
 
 def make_run_config(job, case_root, options, source_revision, deadline_seconds=180):
@@ -3931,17 +3960,10 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         "limits": {"max_keys": max(job["keys"], 1000000), "max_bytes": 16 * 1024**3,
             "max_operations": maximum, "deadline_seconds": max(deadline_seconds, 600 if job["keys"] > 65536 else deadline_seconds),
             "shutdown_grace_seconds": 20}}
-    if "case_limits" in job:
-        # A cell may state the engine limits its own dataset needs: the
-        # larger-than-memory cells exceed the default 16 GiB byte bound, and a
-        # rehearsed failure cell shortens the deadline below the built value.
-        stated = job["case_limits"]
-        allowed_limits = {"max_keys", "max_bytes", "max_operations",
-                          "deadline_seconds", "shutdown_grace_seconds"}
-        if (not isinstance(stated, dict) or not stated or set(stated) - allowed_limits
-                or any(type(value) is not int or value <= 0 for value in stated.values())):
-            raise ValueError("case_limits must state positive integer limits")
-        config["limits"].update(stated)
+    # A cell may state the engine limits its own dataset needs: the
+    # larger-than-memory cells exceed the default 16 GiB byte bound, and a
+    # rehearsed failure cell shortens the deadline below the built value.
+    apply_case_limits(config["limits"], job)
     if job.get("client_shards"):
         config["execution"]["client_shards"] = job["client_shards"]
     if job.get("caller_dispatch"):
@@ -6349,15 +6371,13 @@ def report(root):
     root = Path(root)
     planned = json.loads((root / "matrix.json").read_text())
     q0_spec = planned.get("spec", {})
-    if q0_spec.get("selection") in PAPER_SELECTIONS:
+    if requires_paper_client(q0_spec.get("selection")):
         # A paper case holds the paper client's phases (paper_result.json),
-        # not kv-research samples; summarize_case cannot read it. Its report
-        # is the case receipts.
-        receipts = aborted_report(root)
-        complete = receipts["completed_cases"] == receipts["planned_cases"]
-        return {**receipts, "complete": complete, "aborted": False,
-                "interpretation": ["Each paper case records its phases in paper_result.json; "
-                                   "this report lists the case receipts."]}
+        # not kv-research samples; summarize_case cannot read it. The paper
+        # report states throughput, per-host and per-USD rates, the derived
+        # in-flight, reopen spans, fill rate and the owner hit ratio.
+        import paper_campaign
+        return paper_campaign.report(root)
     q0_seals = None
     if q0_spec.get("selection") == Q0_SELECTION:
         q0_seals = q0_spec["case_binaries"]

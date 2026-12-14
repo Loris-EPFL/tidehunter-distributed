@@ -21,10 +21,12 @@ GUEST_PATH = '/opt/tidehunter-python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbi
 
 # Google automatically attaches these NVMe Local SSDs for the machine type.
 # https://docs.cloud.google.com/compute/docs/disks/local-ssd#performance
-LOCAL_SSD_COUNTS = {'z4m-highmem-16': 1, 'z4m-highmem-32': 2, 'h4d-highmem-192-lssd': 10}
+LOCAL_SSD_COUNTS = {'z4m-highmem-16': 1, 'z4m-highmem-32': 2,
+                    'z4m-highmem-48': 3, 'h4d-highmem-192-lssd': 10}
 # Conservative MiB floors from the published VM RAM, keyed by the admitted SKU.
 MACHINE_RAM_MIB = {'z4m-highmem-16': 122_000_000_000 // 2**20,
                    'z4m-highmem-32': 244_000_000_000 // 2**20,
+                   'z4m-highmem-48': 366_000_000_000 // 2**20,
                    'h4d-highmem-192-lssd': 1523712}
 REPLAY_HOST_RESERVE_MIB = 8 * 1024  # Kernel, services, and host page cache.
 REPLAY_OBSERVED_PEAK_MIB = 16 * 1024  # P13 peaked at its cap; the uncapped peak is unknown.
