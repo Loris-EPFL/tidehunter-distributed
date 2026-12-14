@@ -92,7 +92,7 @@ class ScalePointTest(unittest.TestCase):
 
 class WorkloadTest(unittest.TestCase):
     def test_parallel_workload_names_are_unique_and_name_their_callers(self):
-        for size, count in ((1024, 15), (65536, 7)):
+        for size, count in ((1024, 15), (65536, 8)):
             workloads = paper_campaign.parallel_workloads(size)
             self.assertEqual(len(workloads), count)
             names = [workload["name"] for workload in workloads]

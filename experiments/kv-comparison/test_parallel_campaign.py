@@ -26,14 +26,14 @@ GIB = 1024**3
 class PlanTest(unittest.TestCase):
     def test_plan_matches_the_reviewed_windows(self):
         document = fair_campaign.plan("parallel")
-        self.assertEqual(document["cells"], 74)
-        self.assertEqual(document["harness_cases"], 16)
+        self.assertEqual(document["cells"], 81)
+        self.assertEqual(document["harness_cases"], 20)
         self.assertEqual(document["rehearsal_cases"], 2)
         self.assertEqual(document["launchable_windows"], 4)
         by_window = {row["window"]: row for row in document["windows"]}
         # window, workloads, harness cases, ceiling cents, reservation hours
-        expected = {0: (0, 2, 807, 1), 1: (22, 2, 9668, 4),
-                    2: (30, 10, 1612, 4), 3: (22, 2, 4834, 4)}
+        expected = {0: (0, 2, 807, 1), 1: (27, 6, 9668, 4),
+                    2: (31, 10, 1612, 4), 3: (23, 2, 4834, 4)}
         for number, (workloads, cases, ceiling, hours) in expected.items():
             row = by_window[number]
             self.assertEqual(row["workloads"], workloads)
@@ -54,17 +54,17 @@ class PlanTest(unittest.TestCase):
                          parallel_campaign.REHEARSAL)
 
     def test_gate_uses_the_measured_spend(self):
-        # Rank 1 (64 KiB c256) is dropped, so 270 fits with window 3's gate at
-        # 389.81. Above 270.20 the same gate crosses; at 272 it is 391.81.
-        for spent in (0, 15865, 26500, 27000):
+        # All ranks and the distributed replay arm fit up to USD 273.91 at the
+        # raised USD 400 stop; at 274 window 3's gate crosses 400.
+        for spent in (0, 15865, 26500, 27300):
             document = fair_campaign.plan("parallel", spent_cents=spent)
             self.assertTrue(document["budget"]["fits"], spent)
             self.assertIsNone(document["first_refused_window"], spent)
             for row in document["windows"]:
                 self.assertLessEqual(
                     row["budget"]["spent_cents"] + row["budget"]["ceiling_cents"],
-                    39000, (spent, row["window"]))
-        refused = fair_campaign.plan("parallel", spent_cents=27200)
+                    40000, (spent, row["window"]))
+        refused = fair_campaign.plan("parallel", spent_cents=27400)
         self.assertFalse(refused["budget"]["fits"])
         self.assertEqual(refused["first_refused_window"]["window"], 3)
         self.assertEqual(refused["first_refused_window"]["fleet"],
@@ -81,7 +81,7 @@ class PlanTest(unittest.TestCase):
     def test_replay_cells_admit_the_packaged_trace(self):
         replay = [job for job in parallel_campaign.matrix()
                   if job.get("case_kind") == "mainnet_replay"]
-        self.assertEqual(len(replay), 8)
+        self.assertEqual(len(replay), 12)
         fixture = Path(fair_campaign.__file__).resolve().parents[1] / cloud_campaign.REPLAY_FIXTURE
         repetitions = fair_campaign.CONCURRENT_REPLAY_REPETITIONS
         exact = {key: value * repetitions
@@ -115,7 +115,7 @@ class PlanTest(unittest.TestCase):
                 [line for line in buffer.getvalue().splitlines()
                  if line.startswith("{")][-1])["plan"]
             self.assertEqual(document["dropped_ranks"], [1, 2, 3])
-            self.assertEqual(document["cells"], 59)
+            self.assertEqual(document["cells"], 63)
             self.assertEqual(paper_campaign.PARALLEL_DROPPED_RANKS, (1, 2, 3))
             with contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):
@@ -155,17 +155,17 @@ class PlanTest(unittest.TestCase):
             paper_campaign.PARALLEL_DROPPED_RANKS = (1, 2)
             parallel_campaign._CACHE.clear()
             fair_campaign._reviewed_index.cache_clear()
-            document = fair_campaign.plan("parallel", spent_cents=27100)
-            self.assertEqual(document["cells"], 71)
+            document = fair_campaign.plan("parallel", spent_cents=27700)
+            self.assertEqual(document["cells"], 75)
             self.assertEqual(document["dropped_ranks"], [1, 2])
             self.assertTrue(document["budget"]["fits"])
-            refused = fair_campaign.plan("parallel", spent_cents=27200)
+            refused = fair_campaign.plan("parallel", spent_cents=27800)
             self.assertFalse(refused["budget"]["fits"])
             paper_campaign.PARALLEL_DROPPED_RANKS = (1, 2, 3)
             parallel_campaign._CACHE.clear()
             fair_campaign._reviewed_index.cache_clear()
-            document = fair_campaign.plan("parallel", spent_cents=27500)
-            self.assertEqual(document["cells"], 59)
+            document = fair_campaign.plan("parallel", spent_cents=28200)
+            self.assertEqual(document["cells"], 63)
             self.assertTrue(document["budget"]["fits"])
         finally:
             paper_campaign.PARALLEL_DROPPED_RANKS = saved
@@ -199,7 +199,7 @@ class PlanTest(unittest.TestCase):
         text = fair_campaign.format_plan(fair_campaign.plan("parallel"))
         self.assertIn("fair_parallel_dist", text)
         self.assertIn("z4m-highmem-48", text)
-        self.assertIn("74 cells", text)
+        self.assertIn("81 cells", text)
 
 
 class SpecTest(unittest.TestCase):
@@ -265,7 +265,7 @@ class SpecTest(unittest.TestCase):
 
 class CaseListTest(unittest.TestCase):
     def test_one_paper_case_per_value_size(self):
-        for selection, cases in ((parallel_campaign.DIST, 2),
+        for selection, cases in ((parallel_campaign.DIST, 6),
                                  (parallel_campaign.NATIVE48, 2),
                                  (parallel_campaign.NATIVE, 10)):
             jobs = parallel_campaign.fleet_cells(selection)
@@ -330,8 +330,8 @@ class DryRunTest(unittest.TestCase):
     def test_route_dry_run_states_the_window(self):
         document = manual_campaign.dry_run(
             parallel_campaign.cloud_spec(parallel_campaign.DIST))
-        self.assertEqual(document["cells"], 22)
-        self.assertEqual(document["harness_cases"], 2)
+        self.assertEqual(document["cells"], 27)
+        self.assertEqual(document["harness_cases"], 6)
         self.assertEqual(document["ceiling_cents"], 9668)
         self.assertEqual(document["reservation_hours"], 4)
         self.assertTrue(document["fits_window"])

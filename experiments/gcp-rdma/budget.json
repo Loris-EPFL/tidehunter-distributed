@@ -7,7 +7,7 @@
   "fair": {
     "cap_usd": 400.0,
     "spent_usd": 158.65,
-    "watch_stop_usd": 390.0,
+    "watch_stop_usd": 400.0,
     "hosts": 6,
     "nanodollars_per_host_hour": 3287109973,
     "machine_nanodollars_per_host_hour": {
