@@ -472,5 +472,16 @@ for bad in (r'\bUSD\b', r'\bspend\w*\b', r'\bbudget\w*\b', r'\bhost-hours?\b',
     if re.search(bad, compact, re.I):
         fail('forbidden term present: ' + bad)
 
+bib_keys = set(re.findall(r'@\w+\{([^,]+),', (HERE / 'references.bib').read_text()))
+cite_keys = set()
+for path in [HERE / 'main.tex'] + sorted(HERE.glob('sec-*.tex')) + sorted(HERE.glob('app-*.tex')):
+    for group in re.findall(r'\\cite\{([^}]+)\}', path.read_text()):
+        cite_keys.update(k.strip() for k in group.split(',') if k.strip())
+if cite_keys - bib_keys:
+    fail('cited keys missing from references.bib: ' + ', '.join(sorted(cite_keys - bib_keys)))
+if bib_keys - cite_keys:
+    fail('references.bib entries never cited: ' + ', '.join(sorted(bib_keys - cite_keys)))
+checks += len(bib_keys)
+
 print('OK: %d value checks, %d pages, %d figures' %
       (checks, pages, len(evidence['figures'])))

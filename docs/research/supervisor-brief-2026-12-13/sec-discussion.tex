@@ -69,15 +69,16 @@ appears only at the 1~KiB cell that the current engine measured, because no curr
 
 \begin{figure}[tbp]\centering
 \includegraphics[width=\linewidth]{figures/cross-store.pdf}
-\caption{All-store comparison across value sizes, page-cache acknowledgement only. Competitor
-curves (Kvrocks, Valkey RDMA/TCP, Garnet, Cassandra, TiKV and FoundationDB) are unchanged from the
-7 November 2026 survey
-(16 callers, five storage hosts, one run per cell, short runs). Current-engine
+\caption{All-store comparison across value sizes. Competitor curves (Kvrocks, Valkey RDMA/TCP,
+Garnet, Cassandra, TiKV and FoundationDB) are unchanged from the 7 November 2026 survey (16 callers,
+five storage hosts, one run per cell, short runs) and keep the contracts recorded for that survey;
+they are not all under Tidehunter's page-cache contract, so Table~\ref{tab:stores} is the
+contract-labelled comparison and this figure shows scale across value sizes only. Current-engine
 Tidehunter appears only at 1~KiB c16 because that is the only value size with a matching current
-cell; native and distributed points use the same page-cache contract. The rate axis is per storage
-machine; rate and API p50 ($\mu$s) use logarithmic scales, and the value-size axis is logarithmic. Values:
-\src{evidence/survey-2026-11-07-historical.json}, \src{data/cross-native.csv},
-\src{data/cross-diag1.csv}.}
+cell; native and distributed Tidehunter points use the same page-cache contract. The rate axis is per
+storage machine; rate and API p50 ($\mu$s) use logarithmic scales, and the value-size axis is
+logarithmic. Values: \src{evidence/survey-2026-11-07-historical.json},
+\src{data/cross-native.csv}, \src{data/cross-diag1.csv}.}
 \label{fig:cross-store}
 \end{figure}
 

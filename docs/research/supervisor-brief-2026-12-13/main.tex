@@ -27,7 +27,7 @@
 \newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
 \newcommand{\inference}{\textbf{[INFERENCE]}}
 \newcommand{\N}[1]{\ifcsname n@\detokenize{#1}\endcsname\csname n@\detokenize{#1}\endcsname\else\errmessage{Missing number #1}\fi}
-\newcommand{\src}[1]{\path{#1}}
+\DeclareRobustCommand{\src}[1]{\path{#1}}
 \newsavebox{\tablebox}
 \newcommand{\fitinput}[1]{\sbox{\tablebox}{\input{#1}}\ifdim\wd\tablebox>\linewidth\resizebox{\linewidth}{!}{\usebox{\tablebox}}\else\usebox{\tablebox}\fi}
 \newcommand{\inlinefig}[4]{%

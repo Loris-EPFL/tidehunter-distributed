@@ -33,8 +33,10 @@ Historical survey curves (Figure~\ref{fig:cross-store}) & 7 November 2026 survey
 \subsection{Evidence files and hashes}
 \path{inputs.json} stores the SHA-256 of every source and output file; \path{evidence.json}
 stores the plotted series, their source files and hashes, the minimum font size and figure width.
-Every extracted table keeps the one-based line of its source row in a \texttt{source\_line} column;
-no measured value is typed by hand. Table~\ref{tab:hashes} lists the evidence files.
+Every extracted numeric table keeps the one-based line of its source row in a \texttt{source\_line}
+column; no measured value in those tables is typed by hand. Tables~\ref{tab:revisions}--\ref{tab:correctness}
+copy their checks, revisions and findings from the cited evidence files; Table~\ref{tab:hashes} lists
+the evidence files.
 
 \begin{table}[tbp]\centering\footnotesize\fitinput{tab-hashes.tex}
 \caption{SHA-256 hashes of the evidence files. Values: \src{inputs.json}.}

@@ -85,10 +85,12 @@ clock drift. Together with the fences, the lease guarantees a single writer per 
 Figure~\ref{fig:arch} shows this topology and the current parallel write engine. Callers order and encode
 their writes concurrently and place them into per-owner queues, where one sender per owner packs ready
 writes into a single network transfer. The owner replies from its page cache once the appended frontier
-covers the batch. Writes use leased extents and whole frames over kernel NVMe-oF/RDMA; frame packing is
-available in the current engine (Section~\ref{sec:packing}) and parallel publication installs completed
-batches concurrently (Section~\ref{sec:writepath}). Sections~\ref{sec:index} to~\ref{sec:relocation}
-describe the coordinator index, write and read paths, recovery and background reclamation.
+covers the batch. Writes use leased extents and whole frames over kernel NVMe-oF/RDMA. Frame packing is
+opt-in (the block-rounded layout is the default; Section~\ref{sec:packing}); parallel publication is
+enabled by default and installs completed batches concurrently (Section~\ref{sec:writepath}), while the
+fair campaign cells disable it and Section~\ref{sec:mech} compares both arms. Sections~\ref{sec:index}
+to~\ref{sec:relocation} describe the coordinator index, write and read paths, recovery and background
+reclamation.
 
 \inlinefig{architecture}{.84}{System architecture of Distributed Tidehunter with the parallel write
 engine. Callers order and encode batches into per-owner queues; the coordinator holds the index and
@@ -166,9 +168,10 @@ through seven stages (Figure~\ref{fig:wpath}):
   where $o(b)$ is the batch's owner. The appended frontier advances once the bytes are in the owner's
   page cache; no \texttt{fsync} is part of the reply path.
 \item \textbf{Publishing.} The coordinator installs the new entries into the large table. In parallel
-  publication mode, per-owner harvesting publishes completed frames concurrently: a bounded
-  compare-and-set claim moves each sequence from durable to inserting, and the inserting-to-published
-  transition follows the sharded row insert. Same-key order is maintained by the dependency gate, and
+  publication mode (enabled by default in the current engine; the fair cells run it off), per-owner
+  harvesting publishes completed frames concurrently: a bounded compare-and-set claim moves each
+  appended sequence to inserting, and the inserting-to-published transition follows the sharded row
+  insert. Same-key order is maintained by the dependency gate, and
   each sequence publishes exactly once. The contiguous published prefix still advances and serves
   snapshots, checkpoints, the durable cut and recovery; the default visibility contract returns once the
   batch's own index insert and outcome are installed, and the global-prefix wait is an opt-in
@@ -274,6 +277,12 @@ The coordinator therefore persists a durable cut and checks whether each owner r
 recovery keeps the longest run of versions that is certainly complete and discards everything after it.
 The recovered state is always a prefix of the order callers observed, exactly as with one local WAL.
 
+A packed extent has a tail rule shared by file seal and WAL replay. The extent ends at an exact frame
+boundary; zeros pad the remainder of its last 4~KiB page, and an eight-byte all-ones skip marker sits at
+the next page boundary when it lies inside the extent. File seal and replay cross this padding only when
+the marker or the fragment end proves it is tail padding; zeros anywhere else are treated as a hole left
+by an unlanded page rewrite, not as padding, so a scan never accepts unacknowledged frames.
+
 \inlinefig{recovery}{1.0}{Owner and coordinator recovery. Each owner validates its local WAL frames and
 discards any incomplete tail. The coordinator then loads its last atomic control-region snapshot and
 replays the verified owner WAL suffixes in global version order from the exclusive cut.}{fig:recov}
@@ -349,8 +358,8 @@ overhead:
   a page can hold several frames and is rewritten as frames append.
 \end{itemize}
 
-A packed extent preserves a partial tail page, and the owner seals and replays a packed extent tail
-across a rollover (the packed-tail replay rule). Reads are unaffected: the read unit remains one 4~KiB
-block, and a scalar read can even grow its fetched bytes by 4.6\% at 64~B and 28\% at 1~KiB when the
-record crosses a page boundary. The measured layout, write-byte, peak-memory and throughput effects of
-packing are reported in Section~\ref{sec:mech}.
+A packed extent preserves a partial tail page; Section~\ref{sec:recovery} states the seal and replay rule
+for that tail. Reads are unaffected: the read unit remains one 4~KiB block, and a scalar read can even
+grow its fetched bytes by 4.6\% at 64~B and 28\% at 1~KiB when the record crosses a page boundary. The
+measured layout, write-byte, peak-memory and throughput effects of packing are reported in
+Section~\ref{sec:mech}.

@@ -1268,37 +1268,6 @@ table('tab-stores.tex',
        r'\shortstack{64\,KiB c16\\put p50}'],
       body, r'lL{1.25in}rrrrrr')
 
-# Table 5: future work.
-future = [
-    [r'1', r'Pack the 1\,KiB parallel layout',
-     r'Remove the 4\,KiB-padded owner footprint; raise residency from 36\% toward the full owner cache; bound is 2.8$\times$ the 1\,KiB c64 rate.',
-     r'237.7\,GB footprint for 76.4\,GB values (3.1\,KiB/value); miss 0.64 (device 0.63); packing lease 4.00$\rightarrow$1.17 and owner peak 16.00$\rightarrow$6.28\,GiB at 1\,KiB.'],
-    [r'2', r'Polled completions for scalar reads',
-     r'5--6\,$\mu$s off the read completion; 1.1--1.3$\times$ scalar read rate; no gain for \texttt{get\_many}.',
-     r'p50 29.4$\rightarrow$22.6\,$\mu$s over 3 reps; +25.9\% c1 rate; floor 21.1$\rightarrow$15.9--16.1\,$\mu$s; get\_many -4.6\% c1 and -12.3\% c16.'],
-    [r'3', r'Two-sided userspace owner RPC over the page cache',
-     r'Shortens the remaining initiator/fabric path; expected 1.1--1.5$\times$ at 1\,KiB in memory; no cold-SSD gain.',
-     r'Older-engine context: 27.5--27.6\,$\mu$s adaptive and 21.8--22.0\,$\mu$s busy against the current 26.6\,$\mu$s completion wait; target stage is 1.1\,$\mu$s.'],
-    [r'4', r'Concurrent get dispatch for Sui replay',
-     r'Raises replay throughput 4.90$\times$ from c1 to c8; reduces the total gap from 4.82$\times$ to 1.94$\times$; raises get p99.',
-     r'28,531 vs 137,537 calls/s at c1; 139,732 vs 271,220 at c8; get p99 36.1$\rightarrow$867.2\,$\mu$s.'],
-    [r'5', r'Parallel publication at high caller counts',
-     r'1.16--1.59$\times$ at c16--c36; lowers p99.',
-     r'+59.0\% at c36, p99 983.3$\rightarrow$476.0\,$\mu$s; +15.6\% at c16; still 2.41$\times$ below native at c36.'],
-    [r'6', r'Split the \texttt{get\_many} owner wave',
-     r'Reduce per-call engine work toward the completion floor; 1.5--2$\times$ at c1/c16.',
-     r'Engine residual 229.8\,$\mu$s at 1 owner vs 114.2\,$\mu$s completion; 113.4 vs 39.3\,$\mu$s at 5 owners; 1.96--2.13$\times$ rate from 1 to 5 owners.'],
-    [r'7', r'Measure capacity above 16 calls in flight',
-     r'Establishes the engine ceiling; no direct gain.',
-     r'All distributed Q2 arms at 15.20--15.76 of 16 in flight; 1\,KiB read 248,545$\rightarrow$233,248/s when offered doubles; one-shard fair ladder rejects on both arms.'],
-    [r'8', r'Batch frame write path',
-     r'Up to 1.5--2$\times$ on the batch path if the frame write is limiting.',
-     r'Batch 32 c16 11,042 vs 31,067 native (2.81$\times$); frame write 52\,$\mu$s for 36.9\,KB at c1 to 694\,$\mu$s for 173\,KiB at c16.'],
-]
-table('tab-future.tex',
-      [r'\#', r'Item', r'Expected effect', r'Evidence'], future,
-      r'lL{.24\linewidth}L{.28\linewidth}L{.36\linewidth}')
-
 # Table 6: correctness findings.
 corr = [
     [r'Short buffered write returns NVMe Internal/DNR mapped to EIO.',
