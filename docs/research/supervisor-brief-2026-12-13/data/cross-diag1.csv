@@ -1,0 +1,11 @@
+source_line,cell,mode,operation,value_bytes,concurrency,keys,p50_us,p99_us,calls_per_second,ack_contract,durability_tier
+10,read_c1,interrupt,read,1024,1,4194304,29.191,34.635,30742.68353971372,synced,native
+11,read_c1,polled,read,1024,1,4194304,23.12,29.475,37667.72390764195,synced,native
+12,put_c1,interrupt,put,1024,1,4194304,42.463,52.321,20966.49593450544,synced,native
+13,put_c1,polled,put,1024,1,4194304,38.192,49.232,22964.567605915487,synced,native
+23,read_c16,interrupt,read,1024,16,4194304,52.914,106.032,260025.34004144277,synced,native
+24,read_c16,polled,read,1024,16,4194304,47.465,148.722,273170.76272885536,synced,native
+25,put_c16,interrupt,put,1024,16,4194304,151.041,308.337,97453.65327662665,synced,native
+26,put_c16,polled,put,1024,16,4194304,143.175,342.114,102872.20915643437,synced,native
+27,get_many_c16,interrupt,get_many,1024,16,4194304,924.555,1943.343,16081.34834196397,synced,native
+28,get_many_c16,polled,get_many,1024,16,4194304,1004.801,2706.404,14106.372157515227,synced,native

@@ -1,5 +1,5 @@
-source_line,window,unit,fleet,hosts,cells,spend_usd
-2023,R rehearsal,fair-par-rehearsal,bench-4d5fd89e0860495a,2,2,1.561
-2024,1 distributed 1+5,fair-par-w1,bench-362d805279bf4f1e,6,6,48.48
-2025,3 native -48,fair-par-w3,bench-fb83ae7c09864c4d,1,2,13.566
-2026,2 native -16,fair-par-w2,bench-8c06f4eee8294781,1,10,6.01
+source_line,window,unit,fleet,hosts,cells
+2023,R rehearsal,fair-par-rehearsal,bench-4d5fd89e0860495a,2,2
+2024,1 distributed 1+5,fair-par-w1,bench-362d805279bf4f1e,6,6
+2025,3 native -48,fair-par-w3,bench-fb83ae7c09864c4d,1,2
+2026,2 native -16,fair-par-w2,bench-8c06f4eee8294781,1,10

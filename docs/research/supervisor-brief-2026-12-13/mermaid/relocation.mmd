@@ -1,0 +1,14 @@
+flowchart LR
+  A["Scan Index &amp; Filter<br/>Copy live values to<br/>current generation"] --> B["Wait for Owner<br/>Durability at Pass Cut"]
+  B -->|"Durable"| C["CAS Re-point Index<br/>&amp; Persist Control Region"]
+  B -.->|"Timed out"| DEF["Defer Pass<br/>(reclaim copies later)"]
+  C --> D["Compute Safe Watermark<br/>W = min(GC, witness)"]
+  D -->|"Below watermark"| E["Owner Deletes Sealed<br/>File &amp; Syncs Directory"]
+  D -.->|"Pinned by reader<br/>or pending write"| CAP["Hold File Until<br/>Next Pass"]
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef warn fill:#f9f1e7,stroke:#a37648,color:#3d2914
+  class A,B,C,D co
+  class E own
+  class DEF,CAP warn

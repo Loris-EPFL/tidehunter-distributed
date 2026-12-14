@@ -16,9 +16,6 @@
     "evidence/KERNEL-PATH.md": {
       "sha256": "e542b6d025b852d1899fa51ab00b852949a1a08cd905aee90b5691713af0078e"
     },
-    "evidence/LAUNCH-PLAN.md": {
-      "sha256": "e8d1b1db0b984f2176ea2b2ba022de82ae248cef0b2c1782633c87a7d6d7a6de"
-    },
     "evidence/PACK.md": {
       "sha256": "15685ed750c18908a33dac21802ebb0973c502d703f198b4a9bf0db6f5242c05"
     },
@@ -35,12 +32,29 @@
     "evidence/ab_warm.csv": {
       "sha256": "325744457ce0f21c4e67f47a835979378bcb91eab1c4d6ba7037d6b0f50a06d2"
     },
+    "evidence/brief-2026-11-10-per-node-64k.csv": {
+      "sha256": "5145e831c8df20cfec3ed7decdc7c8aeaafad8cee471e64e066649d802c22c5d"
+    },
+    "evidence/brief-2026-11-10-populations.csv": {
+      "sha256": "843b934587f81113af71b187bba218a7b3bd2211bd67c4f82481a087d04e3f6c"
+    },
     "evidence/campaign-b-report.md": {
-      "lines": 139,
       "sha256": "60c4bc95177c5637f604ddb549332f359a150daba4418b4e4544ed8407647dc2"
+    },
+    "evidence/diag1-r1-comparison.csv": {
+      "sha256": "8d6b8a413dcceeadbf516864865bdd8ef6b4755b56246d9ead1b2fe21476d5ee"
     },
     "evidence/gap-decomposition.csv": {
       "sha256": "b80a1033db67ebd9658a6a7f506f715a2f4f5363565cf66cf0570045dfc9037c"
+    },
+    "evidence/gcp-kv-comparison-2026-11-03-matched-1kib-summary.json": {
+      "sha256": "669270862834ace562e97e29ed192501e163c7354261bc6305106a75437a0499"
+    },
+    "evidence/gcp-kv-comparison-2026-11-03-report.md": {
+      "sha256": "58852094282f5faef200cb82966d8539b4965384dc8d1d82fe80d7e17b95cd46"
+    },
+    "evidence/gcp-kv-comparison-2026-11-03-setup.json": {
+      "sha256": "b9647dd7ccfc4e02a062e8cf011b693c39a43d4f442b553faa427bae50c07720"
     },
     "evidence/pack-pairs.csv": {
       "sha256": "695b36ebd9e353def9dc41d21c1a6ff68afca7b8eca776bdc8f559c1b8de4958"
@@ -50,17 +64,26 @@
     },
     "evidence/run8-net_floor.csv": {
       "sha256": "41dfef9568a9b7a42c04088289f54b9c4eb2aa183b650a4dbaa2eadaee04a255"
+    },
+    "evidence/survey-2026-11-07-historical.json": {
+      "sha256": "256371e007197fbd96245c18c7d49d5590bfad98cbff482e601c6cd4ccf1c5df"
     }
   },
   "outputs": {
-    "campaignb-kv.csv": {
-      "sha256": "65db89d45e149404dacca70108d0845430cab0e96e7480df3582e97ecb4d4dbf"
+    "cross-1kib.csv": {
+      "sha256": "b6f84eb5f363f96aaecf9e193cd3937059fd8001c9a2925126ab172fde6c6be9"
     },
-    "campaignb-memory.csv": {
-      "sha256": "c3abf84593786e09e86381f58cb9c7c435416a22f8f18e70fcbba91cac58b441"
+    "cross-64k.csv": {
+      "sha256": "ce235267b801ab507416655c9e92a4c2944c25963a8cac7f96b7279fad2d436f"
     },
-    "campaignb-results.csv": {
-      "sha256": "b857d6d6cddaedec9fbb320023cc37c53ebb9d88161e0d29276a331f845526fb"
+    "cross-c1.csv": {
+      "sha256": "1663975f0d0391bcbe238f80648d10c76f8093109f334fc56cdd347262521d84"
+    },
+    "cross-diag1.csv": {
+      "sha256": "3444a48115d4f2e4db8d24462feac7be7e5222d0d1ac21dc6f437ef357b91f98"
+    },
+    "cross-native.csv": {
+      "sha256": "77adaf912daf441092e598a54dd146dcbd47e7741d828e9d990e6a17dfa88f8b"
     },
     "floors.csv": {
       "sha256": "132e6c5a8c6b828c00c91fe689e1c247e8d05f1f08e268e3be066f032b5b4a5a"
@@ -129,7 +152,7 @@
       "sha256": "06c45c0640819326e8f1524614a53316dc45b9c97d1b772c37d33d25d4472169"
     },
     "par-cross.csv": {
-      "sha256": "96806fb995a857a5e57988ac386ed9cb40070ad9b6bd9bf0599531c57bc51834"
+      "sha256": "74494148910113cba50412be203236761675ad7b6f7b07dcd0ba94accafb2c97"
     },
     "par-fill.csv": {
       "sha256": "aede8f2a1a743e6b8573c3414cc1ac4ce4434ef517034e7f2bdfbb05d90acf7c"
@@ -150,10 +173,10 @@
       "sha256": "fd12e87766bc46060ee73476611631ef28f5091915bc0a85d01d534433bc2a39"
     },
     "par-load-1k.csv": {
-      "sha256": "2b9420fa367c5632e50e7f9c06fe4ec854189932b5cafce351df6612ceca5a4d"
+      "sha256": "aa6293c9c7db9dfac55704a99be0ebfb8afedad6042040657d8fa35360297a96"
     },
     "par-load-64k.csv": {
-      "sha256": "1652486075e8ef3d15d086bca6fa30cddbe99a767071cc627280ce0fcee358d8"
+      "sha256": "47c2374d261542ce116d57d36c81b0f113adb83d74f7c8400c1ebc4beecf33a9"
     },
     "par-reopen.csv": {
       "sha256": "d43a061ef710d0d90b61502633abcb0051aedf0ce1ffaaf1087b034a2a39a509"
@@ -165,10 +188,10 @@
       "sha256": "3019f465fa71c247d839023b2e6e2d1c23387161661254971a1125d7baca0273"
     },
     "par-summary.csv": {
-      "sha256": "871efaa1b5e45d60c19dd112f1c4b89ed909b7756c3285567bb2bb68972531bb"
+      "sha256": "27c9da57c6115e9b213f60a7e772946e169cd7248d273db9d31e63c501092a76"
     },
     "par-windows.csv": {
-      "sha256": "34c57712079d0a1671af27a1c0fa0a169099e9d92c77abf6eca7c6d3fadb0f86"
+      "sha256": "712f374c241f7b832a0b5a659165e8983f2d1d66f9ef913c51007e57b6830e5c"
     },
     "preload.csv": {
       "sha256": "5211c4b398223a978a573e3e0cacd15f528688a065b68f95ccb7ff502606630e"
@@ -192,12 +215,10 @@
       "sha256": "ac9479eddfb7e16339b8e769f9ca4ecfec495c0c2eccfcd30150c11a9b7a9f0d"
     },
     "windows.csv": {
-      "sha256": "51923c2654dbf8d1fe37998e7a633719cff833a82a701323bbde26e3ca74d153"
+      "sha256": "b7cf0e25c07dba2958cdd76e75cbfbf847beccb9e53378abe41c3c9f1f431339"
     }
   },
   "totals": {
-    "campaign_cap_usd": 400.0,
-    "campaign_spend_usd": 326.96,
     "cells_total": 191,
     "distributed_cells": 99,
     "native_cells": 92,
@@ -205,9 +226,7 @@
     "par_cases_status": 20,
     "par_paper_rows": 69,
     "par_replay_cells": 12,
-    "par_spend_usd": 69.617,
     "results_lines": 2503,
-    "results_sha256": "7832550bda9ad8a514880c58612f7faa7c6fb8d831ae56e238c852cb58ca57f6",
-    "spend_usd": 154.06
+    "results_sha256": "7832550bda9ad8a514880c58612f7faa7c6fb8d831ae56e238c852cb58ca57f6"
   }
 }

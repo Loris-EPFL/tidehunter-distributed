@@ -201,6 +201,97 @@ for key, val in foot.items():
         fail('footprint value %s = %s not in evidence' % (key, val))
     checks += 1
 
+# Cross-store comparison sources.
+matched = json.loads((EVIDENCE /
+                      'gcp-kv-comparison-2026-11-03-matched-1kib-summary.json').read_text())
+setup = json.loads((EVIDENCE / 'gcp-kv-comparison-2026-11-03-setup.json').read_text())
+report_text = (EVIDENCE / 'gcp-kv-comparison-2026-11-03-report.md').read_text()
+for needle in ('one coordinator and five storage hosts', 'z4m-highmem-16',
+               'us-central1-a', 'concurrency 16'):
+    if needle not in report_text:
+        fail('3 November report misses: ' + needle)
+    checks += 1
+profile_map = {'read': 'read-concurrent', 'put': 'write-concurrent',
+               'get_many': 'read-many32'}
+matched_rows = {(r['backend'], r['profile']): r for r in matched}
+x1 = read_csv('cross-1kib.csv')
+if len(x1) != 21:
+    fail('cross-1kib.csv has %d rows' % len(x1))
+for row in x1:
+    src = matched_rows[(row['store'], profile_map[row['profile']])]
+    for cell, field in (('p50_us', 'p50_us'), ('p99_us', 'p99_us'),
+                        ('calls_per_second', 'calls_per_second')):
+        if abs(float(row[cell]) - src[field]) > 1e-6:
+            fail('cross-1kib %s %s does not match matched summary' % (row['store'], cell))
+    checks += 1
+if len(setup['jobs']) != 28:
+    fail('setup file has %d jobs' % len(setup['jobs']))
+for job in setup['jobs']:
+    if (job['keys'], job['concurrency'], job['value_size']) != (4096, 16, 1024):
+        fail('setup job shape changed: %s' % job)
+    checks += 1
+
+pop = read_rows(EVIDENCE / 'brief-2026-11-10-populations.csv')
+c1_src = {}
+k64_src = {}
+for row in pop:
+    store = row['label']
+    if (row['cohort'] == 'primary_rf1' and row['outcome'] == 'success'
+            and row['value_bytes'] == '1024' and row['concurrency'] == '1'
+            and row['profile'] == 'point-mixed'
+            and row['operation'] in ('read', 'put')):
+        c1_src[(store, row['operation'])] = row
+    if (row['cohort'] == 'primary_rf1' and row['outcome'] == 'success'
+            and row['value_bytes'] == '65536' and row['concurrency'] == '16'
+            and row['profile'] == 'write-concurrent' and row['operation'] == 'put'):
+        k64_src[store] = row
+for row in read_csv('cross-c1.csv'):
+    src = c1_src[(row['store'], row['operation'])]
+    for cell, field in (('p50_us', 'api_p50_us'), ('p99_us', 'api_p99_us')):
+        if abs(float(row[cell]) - float(src[field])) > 1e-6:
+            fail('cross-c1 %s %s does not match populations.csv' % (row['store'], cell))
+    if row['runs'] != src['median_runs']:
+        fail('cross-c1 runs mismatch: %s' % row['store'])
+    checks += 1
+for row in read_csv('cross-64k.csv'):
+    src = k64_src[row['store']]
+    if abs(float(row['p50_us']) - float(src['api_p50_us'])) > 1e-6:
+        fail('cross-64k %s does not match populations.csv' % row['store'])
+    checks += 1
+
+diag_src = read_rows(EVIDENCE / 'diag1-r1-comparison.csv')
+for row in read_csv('cross-diag1.csv'):
+    op = 'get_many' if row['cell'] == 'get_many_c16' else row['operation']
+    conc = row['concurrency']
+    matches = [r for r in diag_src
+               if r['status'] == 'completed' and r['outcome'] == 'success'
+               and r['cohort'] == 'q1' and r['value_bytes'] == '1024'
+               and r['operation'] == op and r['concurrency'] == conc
+               and r['keys'] == '4194304'
+               and ('poll4' in r['case_id']) == (row['mode'] == 'polled')
+               and '-q1-diag-poll-' in r['case_id']]
+    if len(matches) != 1:
+        fail('diag1 source row count for %s/%s: %d' % (row['cell'], row['mode'], len(matches)))
+    src = matches[0]
+    for cell, field in (('p50_us', 'api_p50_us'), ('p99_us', 'api_p99_us'),
+                        ('calls_per_second', 'case_success_calls_per_second')):
+        if abs(float(row[cell]) - float(src[field])) > 1e-6:
+            fail('cross-diag1 %s %s mismatch' % (row['cell'], cell))
+    checks += 1
+
+header, rows = source_table(
+    ['| Cell | Dist. calls/s | Native calls/s | Native/dist |'])
+native_src = {c[0]: c for _, c in rows}
+for row in read_csv('cross-native.csv'):
+    label = {'read_c1': 'read 1 KiB c1', 'put_c1': 'put 1 KiB c1',
+             'read_c16': 'read 1 KiB c16', 'put_c16': 'put 1 KiB c16',
+             'get_many_c16': 'get_many-32 c16'}[row['cell']]
+    src = native_src[label]
+    for cell, index in (('native_p50', 5), ('native_p99', 7)):
+        if abs(float(row[cell]) - fnum(src[index])) > 1e-6:
+            fail('cross-native %s %s mismatch' % (row['cell'], cell))
+    checks += 1
+
 # Recompute every number macro from its recorded spec.
 specs = json.loads((HERE / 'numbers-spec.json').read_text())['specs']
 macros = {}
@@ -225,27 +316,61 @@ def select(rows, spec):
     return chosen
 
 
+def raw_selector(file, sel):
+    file = sel.get('file', file)
+    chosen = select(read_csv(file), sel)
+    cells = [float(row[col]) for row in chosen for col in sel['cols']]
+    agg = sel.get('agg', 'first')
+    if agg == 'first':
+        return cells[0]
+    if agg == 'min':
+        return min(cells)
+    if agg == 'max':
+        return max(cells)
+    if agg == 'sum':
+        return sum(cells)
+    if agg == 'mean':
+        return sum(cells) / len(cells)
+    fail('unknown aggregation: ' + agg)
+
+
 def raw_value(spec):
     rows = read_csv(spec['file'])
     chosen = select(rows, spec)
     if spec.get('raw'):
         return chosen[0][spec['cols'][0]]
-    cells = [float(row[col]) for row in chosen for col in spec['cols']]
+    if 'num' in spec:
+        cells = [float(row[spec['num']]) / float(row[spec['den']]) for row in chosen]
+    else:
+        cells = [float(row[col]) for row in chosen for col in spec['cols']]
     agg = spec.get('agg', 'first')
-    return {'first': cells[0], 'min': min(cells), 'max': max(cells),
-            'sum': sum(cells)}[agg]
+    if agg == 'first':
+        return cells[0]
+    if agg == 'min':
+        return min(cells)
+    if agg == 'max':
+        return max(cells)
+    if agg == 'sum':
+        return sum(cells)
+    if agg == 'mean':
+        return sum(cells) / len(cells)
+    fail('unknown aggregation: ' + agg)
 
 
 def render(spec):
-    if 'ratio' in spec:
-        num, den = spec['ratio']
-        return raw_value(num) / raw_value(den)
-    if 'delta' in spec:
-        num, den = spec['delta']
-        return raw_value(num) / raw_value(den) - 1
+    file = spec['file']
+    if 'pct' in spec:
+        c = raw_selector(file, spec['pct']['control'])
+        a = raw_selector(file, spec['pct']['arm'])
+        return (a / c - 1) * 100
+    if 'ratio_of' in spec:
+        n = raw_selector(file, spec['ratio_of']['num'])
+        d = raw_selector(file, spec['ratio_of']['den'])
+        return n / d
     if 'diff' in spec:
-        pos, neg = spec['diff']
-        return raw_value(pos) - raw_value(neg)
+        p = raw_selector(file, spec['diff']['pos'])
+        n = raw_selector(file, spec['diff']['neg'])
+        return p - n
     return raw_value(spec)
 
 
@@ -275,13 +400,6 @@ expected = {
     'w.cells': '{}'.format(totals['cells_total']),
     'w.dist_cells': '{}'.format(totals['distributed_cells']),
     'w.nat_cells': '{}'.format(totals['native_cells']),
-    'w.spend': '{:.2f}'.format(totals['spend_usd']),
-    'par.cases': '{}'.format(totals['par_cases']),
-    'par.paper_rows': '{}'.format(totals['par_paper_rows']),
-    'par.replay_cells': '{}'.format(totals['par_replay_cells']),
-    'par.spend': '{:.2f}'.format(totals['par_spend_usd']),
-    'par.campaign_spend': '{:.2f}'.format(totals['campaign_spend_usd']),
-    'par.campaign_cap': '{:.0f}'.format(totals['campaign_cap_usd']),
 }
 for key, want in expected.items():
     if macros.get(key) != want:
@@ -324,7 +442,7 @@ if 'Missing number' in plain or '??' in plain:
     fail('PDF has an unresolved macro or reference')
 
 used = set()
-for path in [HERE / 'main.tex'] + sorted(HERE.glob('section-*.tex')):
+for path in [HERE / 'main.tex'] + sorted(HERE.glob('sec-*.tex')) + sorted(HERE.glob('app-*.tex')):
     used.update(re.findall(r'\\N\{([^}]+)\}', path.read_text()))
 for key in sorted(used):
     if key not in macros:
@@ -335,13 +453,24 @@ for key in sorted(used):
     checks += 1
 
 # A few structural facts that must be present.
-for needle in ('Fair benchmark method', 'Campaign B: the unrestricted case',
-               'Where the gap comes from', 'Closable items and next work',
-               'Fixes measured on GCP', 'The parallel regime',
-               'Conclusions and next steps', 'Provenance and limits',
-               '191 cells', 'USD 154.06'):
+for needle in ('Abstract', 'Introduction', 'Background and distributed architecture',
+               'Related work', 'Methodology', 'Results', 'Discussion', 'Limitations',
+               'Future work', 'Provenance and correctness findings', '191 cells'):
     if needle not in compact:
         fail('PDF misses: ' + needle)
+flat = ' '.join(plain.split())
+for needle in ('kernel NVMe-oF over RDMA', 'leased writes',
+               'page-cache acknowledgement', '1 owner',
+               '4.19 M keys in page cache', 'one repetition',
+               'revision 99345407', 'Valkey RDMA', 'FoundationDB',
+               'were not measured for the current engine'):
+    if needle not in flat:
+        fail('cross-store label misses: ' + needle)
+for bad in (r'\bUSD\b', r'\bspend\w*\b', r'\bbudget\w*\b', r'\bhost-hours?\b',
+            r'\bper-dollar\b', r'\bSynchronous\b', r'\bdisk ack\b',
+            r'\blaunch\w*\b', r'\bteardown\b', r'\boperator\b'):
+    if re.search(bad, compact, re.I):
+        fail('forbidden term present: ' + bad)
 
 print('OK: %d value checks, %d pages, %d figures' %
       (checks, pages, len(evidence['figures'])))

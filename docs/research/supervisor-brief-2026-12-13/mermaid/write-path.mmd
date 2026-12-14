@@ -1,0 +1,16 @@
+flowchart LR
+  A["Caller<br/>Put or atomic batch"] --> B["Coordinator: Order &amp; Lease<br/>Assign version, lease WAL<br/>extent, encode frame + CRC"]
+  B -->|"leased NVMe-oF write<br/>(lease + fence gen)"| C["Storage Owner<br/>Kernel NVMe-oF target<br/>append to Value WAL"]
+  C --> D["Page-cache tier<br/>Ack from owner page cache"]
+  D -.-> BG["Background<br/>Flush &amp; seal WAL"]
+  D -->|"Appended frontier"| F["Coordinator: Publish (parallel)<br/>Install in index &amp; return<br/>(read-your-own-writes)"]
+  F -.->|"Published prefix"| G["Snapshots, checkpoints<br/>durable cut, recovery"]
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef bg fill:#faf7f2,stroke:#a6957c,stroke-dasharray:4 3,color:#4a4031
+  classDef ok fill:#eaf4ee,stroke:#4f7d60,color:#183322
+  class A,B co
+  class C,D own
+  class BG,G bg
+  class F ok

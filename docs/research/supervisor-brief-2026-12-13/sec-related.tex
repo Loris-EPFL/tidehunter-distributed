@@ -1,0 +1,42 @@
+\section{Related work}\label{sec:related}
+\textbf{Log-structured and key-separated stores.} LSM-trees \cite{rocksdb} remain the default
+architecture for write-intensive persistent key-value storage. RocksDB \cite{rocksdb} and its
+optimizations trade sequential flushes for background compaction, and compaction rewrites values
+repeatedly. WiscKey \cite{wisckey} separates keys from values by placing values in an append-only
+value log while retaining an LSM-tree for keys; BlobDB \cite{blobdb} brings that design into RocksDB,
+and SplinterDB \cite{splinterdb} redesigns the index for NVMe bandwidth. These systems reduce value
+rewrites but retain a key tree whose compaction and multi-level lookup still operate. Tidehunter
+\cite{tidehunter} instead treats the WAL as the permanent value store and keeps small, lazily flushed
+index tables; the distributed design studied here preserves that split while moving value WALs to
+owner hosts.
+
+\textbf{RDMA and remote storage.} HERD \cite{herd} showed that one-round-trip RDMA messaging can beat
+one-sided reads for small key-value operations, and that the CPU and network path, not raw RDMA
+bandwidth, determines latency. CetoFS \cite{cetofs} and TeRM \cite{term} examine host--server
+collaboration for remote NVMe and RDMA-attached memory plus SSD; both motivate treating kernel
+NVMe-oF/RDMA block completion as the distributed path's floor rather than as a single wire number.
+Our measurements follow that lesson: the completion wait is decomposed with a fio floor and an ftrace
+stage split instead of being attributed to the fabric alone.
+
+\textbf{Disaggregated key-value stores.} Fusee \cite{fusee} separates a key-value store into compute,
+metadata and memory tiers and shows that metadata management and round trips dominate small
+operations. Distributed Tidehunter shares the separation of index ownership (coordinator) from value
+storage (owners), but keeps values in owner-local NVMe WALs rather than in a disaggregated memory
+pool. CORFU \cite{corfu} organizes flash devices as a shared log with client leases and fencing; the
+coordinator lease and single-writer fencing in Section~\ref{sec:overview} follow the same
+lease-based ownership idea. Unlike a shared log, each batch in Distributed Tidehunter is placed on a
+single owner and has no cross-owner replication (RF1).
+
+\textbf{Production stores in the comparison.} The cross-store comparison uses seven widely deployed
+systems: Valkey \cite{valkey} over RDMA and TCP, Garnet \cite{garnet}, Kvrocks \cite{kvrocks},
+Cassandra \cite{cassandra}, TiKV \cite{tikv}, and FoundationDB \cite{foundationdb}. Their
+acknowledgement contracts differ (log flush policies, commit waits, quorum and transaction commits),
+so Section~\ref{sec:stores} reports each contract beside its latency and does not treat the columns
+as a durability-equivalent ranking.
+
+\textbf{Positioning.} Prior evaluations of value-separated stores concentrate on single-node
+throughput and compaction avoidance \cite{tidehunter,wisckey,blobdb}. Studies of remote and
+disaggregated storage establish the cost of a remote memory or block access \cite{herd,fusee,cetofs}.
+This report connects them: it measures an implemented coordinator/owner design under equal per-role
+memory, identical page-cache acknowledgement and identical workloads, and attributes the remaining
+gap to the remote block path, layout footprint and per-key fan-out.

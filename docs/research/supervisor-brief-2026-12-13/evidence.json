@@ -1,71 +1,46 @@
 {
   "figures": {
-    "q1-ratio.pdf": {
-      "min_font_pt": 8.0,
-      "width_in": 5.995,
-      "plotted": {
-        "data/q1-rate.csv": "9f9630297ebcbc58ac25c3e330461fd0dce5e7221c957d763038f58fcfdedf99"
-      },
-      "sha256": "317f723a1cae52a13c3fd0b2080ab0d45ceb756f46b09706659d719d632f8859"
-    },
-    "q1-latency.pdf": {
-      "min_font_pt": 8.0,
-      "width_in": 6.244,
-      "plotted": {
-        "data/q1-latency.csv": "beca577046f4c0357d72093d98f8cc454f6b360a11a6e5dde7fecb605c2d07da"
-      },
-      "sha256": "04346606d5cccf7738ca8d3a06153392f33f35424341616f8eeaa12509ec2cf3"
-    },
-    "q2-ladder.pdf": {
-      "min_font_pt": 8.0,
-      "width_in": 6.275,
-      "plotted": {
-        "data/q2-read.csv": "bfcaf23bd51367a73a54ad804ee01814ac6f43c2bc45f877c552f7472a021320"
-      },
-      "sha256": "0fea923b72df83ec54e00fecc2272ab759e33e7183fb353cade1fc11a2da8b67"
-    },
-    "q6-replay.pdf": {
-      "min_font_pt": 8.0,
-      "width_in": 6.275,
-      "plotted": {
-        "data/q6.csv": "ac9479eddfb7e16339b8e769f9ca4ecfec495c0c2eccfcd30150c11a9b7a9f0d"
-      },
-      "sha256": "a602ea096f0082399ba33b7dfe8acc4c1362346785079d316fbf43a41ee159fd"
-    },
-    "pack.pdf": {
+    "service.pdf": {
       "min_font_pt": 7.0,
-      "width_in": 6.221,
+      "width_in": 7.053,
       "plotted": {
-        "data/pack-pairs.csv": "695b36ebd9e353def9dc41d21c1a6ff68afca7b8eca776bdc8f559c1b8de4958"
-      },
-      "sha256": "e08ee41bc43adf1b11145a1750bb69be6d5e1d02ac79e22e12c87e084478ea2c"
-    },
-    "gap.pdf": {
-      "min_font_pt": 7.5,
-      "width_in": 6.195,
-      "plotted": {
+        "data/q1-latency.csv": "beca577046f4c0357d72093d98f8cc454f6b360a11a6e5dde7fecb605c2d07da",
         "data/gap-decomposition.csv": "13fde66f28e52091cb0472af0f61840b413d0bc95584bdd8b89eaa5422b84da8",
-        "data/floors.csv": "132e6c5a8c6b828c00c91fe689e1c247e8d05f1f08e268e3be066f032b5b4a5a"
+        "data/gcp-floors.csv": "8c26d2191d35ab0c481e49727085dcc4dcf43811f992c0f4bd6a52c54f255a69",
+        "data/gcp-trace.csv": "19ec8e6bf8de74e8e62cc22d8e3282fc5dc5c54d297fdf3eb828a9a965e0eeee"
       },
-      "sha256": "19d81f50a6173b486044557f66135b0fb5c349f1c26a4d709112e00d4327539b"
+      "sha256": "a5c55e355df2c4bc8747d9ba3c67233c6fc2010691682c9aee0bdce6d5efd629"
     },
-    "owners.pdf": {
-      "min_font_pt": 8.0,
-      "width_in": 5.995,
+    "concurrency.pdf": {
+      "min_font_pt": 7.0,
+      "width_in": 7.07,
       "plotted": {
-        "data/owner-q1.csv": "a2536f2121fb4b6763031e9ad8359cce0e651a94421b4753dfc198449b422799",
-        "data/owner-memory.csv": "008997dba9b52807ccfdad43edd94b37e090b3c41dcbd73fb71accae2a36cd3f"
+        "data/gcp-q2-3r.csv": "35afcabe4cfbfdd46904bed21a99d4863a6654d9b1f51514ac9ad4ef206974ab",
+        "data/q2-read.csv": "bfcaf23bd51367a73a54ad804ee01814ac6f43c2bc45f877c552f7472a021320",
+        "data/q5.csv": "2d0f683fdfe56db86ffafcf1f006088db43babca72488729875bafa503080319",
+        "data/owner-q1.csv": "a2536f2121fb4b6763031e9ad8359cce0e651a94421b4753dfc198449b422799"
       },
-      "sha256": "ce15349126f31b0294d88b60b4cd9316488ea64e0816170f29ab0ec0915d5db2"
+      "sha256": "60404bb3fbad9fb08677e124cc8e0a31cd15a43631dd58b46c9134e80c067521"
     },
     "parallel.pdf": {
-      "min_font_pt": 8.0,
-      "width_in": 6.21,
+      "min_font_pt": 7.0,
+      "width_in": 7.046,
       "plotted": {
-        "data/par-load-1k.csv": "2b9420fa367c5632e50e7f9c06fe4ec854189932b5cafce351df6612ceca5a4d",
-        "data/par-load-64k.csv": "1652486075e8ef3d15d086bca6fa30cddbe99a767071cc627280ce0fcee358d8"
+        "data/par-load-1k.csv": "aa6293c9c7db9dfac55704a99be0ebfb8afedad6042040657d8fa35360297a96",
+        "data/par-load-64k.csv": "47c2374d261542ce116d57d36c81b0f113adb83d74f7c8400c1ebc4beecf33a9",
+        "data/par-footprint.csv": "28c217ddcbc06bb85dc6e4f5205b44ad01af88ed2a5e497fd365f9573df58486"
       },
-      "sha256": "ff3506da0db2095290f6aa8e1f462376d4ed99816cfbe28d9778391b81b7b4b2"
+      "sha256": "c1b2ccbee05ee5e097200d665f7488cae4dec25e1d9c0266152eeb32c17cc82f"
+    },
+    "cross-store.pdf": {
+      "min_font_pt": 7.0,
+      "width_in": 7.07,
+      "plotted": {
+        "evidence/survey-2026-11-07-historical.json": "256371e007197fbd96245c18c7d49d5590bfad98cbff482e601c6cd4ccf1c5df",
+        "data/cross-diag1.csv": "3444a48115d4f2e4db8d24462feac7be7e5222d0d1ac21dc6f437ef357b91f98",
+        "data/cross-native.csv": "77adaf912daf441092e598a54dd146dcbd47e7741d828e9d990e6a17dfa88f8b"
+      },
+      "sha256": "daf1554ae62b9a11173247cb06259ece80e8a4c22e74a3d4626f39cc7b3a5838"
     }
   }
 }

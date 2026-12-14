@@ -90,12 +90,11 @@ for ln, c in rows:
             'cells_total': integer(c[1].split('/')[0]),
             'native_cells': integer(re.search(r'(\d+) native', c[3]).group(1)),
             'distributed_cells': integer(re.search(r'(\d+) distributed', c[3]).group(1)),
-            'spend_usd': number(re.findall(r'USD ([\d.]+)', c[5])[-1]),
         }
         continue
     assert c[0].isdigit(), c
-    win.append([ln, integer(c[0]), c[1], integer(c[2]), c[3], number(c[4]), c[5]])
-write('windows.csv', ['window', 'arm', 'owners', 'cells', 'spend_usd', 'status'], win)
+    win.append([ln, integer(c[0]), c[1], integer(c[2]), c[3]])
+write('windows.csv', ['window', 'arm', 'owners', 'cells'], win)
 text = '\n'.join(fair)
 totals['results_sha256'] = digest(FAIR)
 totals['results_lines'] = len(fair)
@@ -388,16 +387,11 @@ parwin = []
 parwin_totals = {}
 for ln, c in rows:
     if c[0] == 'total':
-        parwin_totals = {
-            'par_cases': integer(c[4]),
-            'par_spend_usd': number(c[5]),
-            'campaign_spend_usd': number(re.findall(r'USD ([\d.]+)', c[6])[0]),
-            'campaign_cap_usd': number(re.findall(r'of the (\d+) cap', c[6])[0]),
-        }
+        parwin_totals = {'par_cases': integer(c[4])}
         continue
     parwin.append([ln, c[0], c[1].replace('`', ''), c[2].replace('`', ''),
-                   integer(c[3]), integer(c[4]), number(c[5])])
-write('par-windows.csv', ['window', 'unit', 'fleet', 'hosts', 'cells', 'spend_usd'], parwin)
+                   integer(c[3]), integer(c[4])])
+write('par-windows.csv', ['window', 'unit', 'fleet', 'hosts', 'cells'], parwin)
 status = [x for x in fair if 'four windows measured, 20 cases, 69 paper rows' in x]
 match = re.search(r'(\d+) cases, (\d+) paper rows and (\d+) replay', status[0])
 parwin_totals.update(par_cases_status=integer(match.group(1)),
@@ -408,9 +402,11 @@ totals.update(parwin_totals)
 line, header, rows = find_table(fair, ['| Point | dist 1+5 ops/s | native -16 ops/s | native -48 ops/s |'])
 parsum = []
 for ln, c in rows:
-    parsum.append([ln, c[0]] + [number(x) for x in c[1:]])
+    # Columns: point, dist, nat16, nat48, dist/-16, dist/$, dist/-48, dist/$.
+    parsum.append([ln, c[0], number(c[1]), number(c[2]), number(c[3]),
+                   number(c[4]), number(c[6])])
 write('par-summary.csv', ['point', 'dist', 'nat16', 'nat48', 'dist_16',
-                          'dist_usdh_16', 'dist_48', 'dist_usdh_48'], parsum)
+                          'dist_48'], parsum)
 
 line, header, rows = find_table(fair, ['| Backend | Size | Entries (fill-rate) |'])
 parfill = []
@@ -436,17 +432,21 @@ write('par-reopen.csv', ['backend', 'size', 'read_low', 'read_high',
 line, header, rows = find_table(fair, ['| workload | c | dist ops/s | dist per host | dist per USD-h |'])
 parload = []
 for ln, c in rows:
-    parload.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:]])
-write('par-load-1k.csv', ['workload', 'c', 'dist', 'dist_host', 'dist_usdh',
-                          'nat16', 'nat16_usdh', 'nat48', 'nat48_usdh'], parload)
+    # Columns: workload, c, dist, dist_host, dist_usdh, nat16, nat16_usdh,
+    # nat48, nat48_usdh. Keep the four rate columns.
+    vals = [number(x) for x in c[2:]]
+    parload.append([ln, c[0], integer(c[1]), vals[0], vals[1], vals[3], vals[5]])
+write('par-load-1k.csv', ['workload', 'c', 'dist', 'dist_host', 'nat16',
+                          'nat48'], parload)
 
 line, header, rows = find_table(fair, ['| workload | c | dist ops/s | dist per host | dist per USD-h |'],
                                 start=line + 1)
 parload = []
 for ln, c in rows:
-    parload.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:]])
-write('par-load-64k.csv', ['workload', 'c', 'dist', 'dist_host', 'dist_usdh',
-                           'nat16', 'nat16_usdh', 'nat48', 'nat48_usdh'], parload)
+    vals = [number(x) for x in c[2:]]
+    parload.append([ln, c[0], integer(c[1]), vals[0], vals[1], vals[3], vals[5]])
+write('par-load-64k.csv', ['workload', 'c', 'dist', 'dist_host', 'nat16',
+                           'nat48'], parload)
 
 line, header, rows = find_table(fair, ['| workload | c | dist p50 | p99 | p999 |'])
 parlat = []
@@ -469,9 +469,9 @@ write('par-lat-64k.csv', ['workload', 'c', 'dist_p50', 'dist_p99', 'dist_p999',
 line, header, rows = find_table(fair, ['| workload | c | dist ops/s | -16 ops/s | -48 ops/s |'])
 parcross = []
 for ln, c in rows:
-    parcross.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:]])
+    parcross.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:-1]])
 write('par-cross.csv', ['workload', 'c', 'dist', 'nat16', 'nat48', 'dist_16',
-                        'dist_48', 'dist_host_16', 'dist_usdh_48'], parcross)
+                        'dist_48', 'dist_host_16'], parcross)
 
 line, header, rows = find_table(fair, ['| Case | read c1 | read c16 | read c64 |'])
 parhit, pardev = [], []
@@ -542,34 +542,143 @@ for ln, c in rows:
     parspread.append([ln, c[0], c[1], number(c[3]), number(c[4])])
 write('par-spread.csv', ['backend', 'point', 'mean', 'spread_pct'], parspread)
 
-# --------------------------------------------------------------- campaign B
-cb = lines_of(CB)
-line, header, rows = find_table(cb, ['| Workload | Native 64 B | Native 128 B | Native 1 KiB |'])
-cbr = []
-for ln, c in rows:
-    cbr.append([ln, c[0]] + [number(x) for x in c[1:]])
-write('campaignb-results.csv', ['workload', 'native64', 'native128', 'native1k',
-                                'dist1k', 'ratio'], cbr)
+# ------------------------------------- cross-store comparison and diag1 cells
+STORE_CONTRACTS = {
+    'valkey_tcp': ('TCP, AOF always', ['appendonly=yes', 'appendfsync=always']),
+    'valkey_rdma': ('RDMA, AOF always', ['appendonly=yes', 'appendfsync=always']),
+    'garnet': ('AOF commit wait', ['AOF commit', 'aof-commit-wait=yes']),
+    'kvrocks': ('RocksDB WAL sync', ['RocksDB WAL', 'write_options.sync=yes']),
+    'cassandra': ('CQL Quorum, fsync unverified', ['Quorum', 'commitlog fsync policy']),
+    'tikv': ('RawKV, fsync unverified', ['RawKV', 'not independently verified']),
+    'foundationdb': ('Txn commit, fsync unverified', ['FDB', 'physical device fsync po']),
+}
 
-line, header, rows = find_table(cb, ['| Cell | Native ops/s (p50', 'Native ÷ distributed |'])
-cbk = []
-for ln, c in rows:
-    cbk.append([ln, c[0], number(c[1]), number(c[2]), number(c[3])])
-write('campaignb-kv.csv', ['cell', 'native_rate', 'dist_rate', 'ratio'], cbk)
 
-# Same-memory table is the second table with the same header.
-line, header, rows = find_table(cb, ['| Cell | Native ops/s (p50', 'Native ÷ distributed |'],
-                                start=line + 1)
-cbm = []
+def csv_rows_with_lines(path):
+    with path.open(newline='') as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            yield reader.line_num, row
+
+
+matched = json.loads((EVIDENCE /
+                      'gcp-kv-comparison-2026-11-03-matched-1kib-summary.json').read_text())
+profiles = {'read-concurrent': 'read', 'write-concurrent': 'put',
+            'read-many32': 'get_many'}
+x1k = []
+for index, row in enumerate(matched, 1):
+    store = row['backend']
+    if store not in STORE_CONTRACTS:
+        continue
+    profile = profiles.get(row['profile'])
+    if profile is None:
+        continue
+    x1k.append([index, store, profile, row['p50_us'], row['p99_us'],
+                row['calls_per_second'], STORE_CONTRACTS[store][0]])
+assert len(x1k) == 7 * 3, len(x1k)
+write('cross-1kib.csv', ['store', 'profile', 'p50_us', 'p99_us',
+                         'calls_per_second', 'contract'], x1k)
+
+pop = list(csv_rows_with_lines(EVIDENCE / 'brief-2026-11-10-populations.csv'))
+xc1 = []
+pop64 = {}
+for ln, row in pop:
+    store = row['label']
+    if store not in STORE_CONTRACTS:
+        continue
+    ack = row['acknowledgement']
+    contract, tokens = STORE_CONTRACTS[store]
+    if ack:
+        for token in tokens:
+            if token.lower() not in ack.lower():
+                raise SystemExit('%s acknowledgement lacks %r: %s' % (store, token, ack))
+    if (row['cohort'] == 'primary_rf1' and row['outcome'] == 'success'
+            and row['value_bytes'] == '1024' and row['concurrency'] == '1'
+            and row['profile'] == 'point-mixed'
+            and row['operation'] in ('read', 'put')):
+        assert ack, (store, row['case_id'])
+        xc1.append([ln, store, row['operation'], row['api_p50_us'],
+                    row['api_p99_us'], row['median_runs'], contract, ack])
+    if (row['cohort'] == 'primary_rf1' and row['outcome'] == 'success'
+            and row['value_bytes'] == '65536' and row['concurrency'] == '16'
+            and row['profile'] == 'write-concurrent' and row['operation'] == 'put'):
+        pop64[store] = (row['api_p50_us'], row['median_runs'])
+assert len(xc1) == 7 * 2, len(xc1)
+assert len(pop64) == 7, len(pop64)
+write('cross-c1.csv', ['store', 'operation', 'p50_us', 'p99_us',
+                       'runs', 'contract', 'acknowledgement'], xc1)
+
+x64 = []
+for ln, row in csv_rows_with_lines(EVIDENCE / 'brief-2026-11-10-per-node-64k.csv'):
+    store = row['label']
+    if store not in STORE_CONTRACTS:
+        continue
+    p50, runs = pop64[store]
+    if abs(float(row['p50_us']) - float(p50)) > 1e-6:
+        raise SystemExit('64 KiB p50 mismatch for %s' % store)
+    x64.append([ln, store, row['p50_us'], row['mean_us'], row['c1_mixed_p50_us'],
+                runs, STORE_CONTRACTS[store][0]])
+assert len(x64) == 7, len(x64)
+write('cross-64k.csv', ['store', 'p50_us', 'mean_us',
+                        'c1_mixed_p50_us', 'runs', 'contract'], x64)
+
+xdiag = []
+for ln, row in csv_rows_with_lines(EVIDENCE / 'diag1-r1-comparison.csv'):
+    if row.get('status') != 'completed' or row.get('outcome') != 'success':
+        continue
+    if row.get('cohort') != 'q1' or row.get('value_bytes') != '1024':
+        continue
+    case = row['case_id']
+    if '-q1-diag-poll-' not in case:
+        continue
+    op = row['operation']
+    conc = row['concurrency']
+    if op == 'get_many' and conc == '16':
+        cell = 'get_many_c16'
+    elif op in ('read', 'put') and conc in ('1', '16'):
+        cell = op + '_c' + conc
+    else:
+        continue
+    mode = 'polled' if 'poll4' in case else 'interrupt'
+    assert row['keys'] == '4194304', row['keys']
+    xdiag.append([ln, cell, mode, op, row['value_bytes'], conc, row['keys'],
+                  row['api_p50_us'], row['api_p99_us'],
+                  row['case_success_calls_per_second'], row['ack_contract'],
+                  row['durability_tier']])
+assert len(xdiag) == 10, len(xdiag)
+write('cross-diag1.csv', ['cell', 'mode', 'operation',
+                          'value_bytes', 'concurrency', 'keys', 'p50_us', 'p99_us',
+                          'calls_per_second', 'ack_contract', 'durability_tier'],
+      xdiag)
+
+line, header, rows = find_table(
+    fair, ['| Cell | Dist. calls/s | Native calls/s | Native/dist |'])
+native_cells = {'read 1 KiB c1': 'read_c1', 'put 1 KiB c1': 'put_c1',
+                'read 1 KiB c16': 'read_c16', 'put 1 KiB c16': 'put_c16',
+                'get_many-32 c16': 'get_many_c16'}
+xnative = []
 for ln, c in rows:
-    cbm.append([ln, c[0], number(c[1]), number(c[2]), number(c[3])])
-write('campaignb-memory.csv', ['cell', 'native_rate', 'dist_rate', 'ratio'], cbm)
+    if c[0] not in native_cells:
+        continue
+    xnative.append([ln, native_cells[c[0]], number(c[1]), number(c[2]),
+                    number(c[3]), number(c[4]), number(c[5]), number(c[6]),
+                    number(c[7])])
+assert len(xnative) == 5, len(xnative)
+for row in xnative:
+    match = [r for r in xdiag if r[1] == row[1] and r[2] == 'interrupt']
+    assert len(match) == 1, (row[1], len(match))
+    if abs(float(match[0][7]) - row[5]) > 1e-6 or abs(float(match[0][8]) - row[7]) > 1e-6:
+        raise SystemExit('diag1 interrupt cell mismatch: %s' % row[1])
+write('cross-native.csv', ['cell', 'dist_calls_s', 'native_calls_s',
+                           'ratio', 'dist_p50', 'native_p50', 'dist_p99',
+                           'native_p99'], xnative)
+
+# Campaign B is not used in this report.
 
 # Deliverables of the pack and gap analyses, copied for traceability.
 for name, source in (
         ('evidence/PACK.md', EVIDENCE / 'PACK.md'),
-        ('evidence/pack-pairs.csv', EVIDENCE / 'pack-pairs.csv'),
-        ('evidence/LAUNCH-PLAN.md', EVIDENCE / 'LAUNCH-PLAN.md')):
+        ('evidence/pack-pairs.csv', EVIDENCE / 'pack-pairs.csv')):
     assert source.exists(), source
 shutil.copy2(EVIDENCE / 'pack-pairs.csv', DATA / 'pack-pairs.csv')
 
@@ -600,19 +709,25 @@ write('floors.csv', ['metric', 'typical_us', 'p99_us', 'p999_us'], floors)
 manifest = {
     'inputs': {
         'evidence/RESULTS.md': {'sha256': digest(FAIR), 'lines': len(fair)},
-        'evidence/campaign-b-report.md': {'sha256': digest(CB), 'lines': len(cb)},
         'evidence/PACK.md': {'sha256': digest(EVIDENCE / 'PACK.md')},
         'evidence/pack-pairs.csv': {'sha256': digest(EVIDENCE / 'pack-pairs.csv')},
-        'evidence/LAUNCH-PLAN.md': {'sha256': digest(EVIDENCE / 'LAUNCH-PLAN.md')},
         'evidence/gap-decomposition.csv': {'sha256': digest(EVIDENCE / 'gap-decomposition.csv')},
         'evidence/perftest-1024.txt': {'sha256': digest(EVIDENCE / 'perftest-1024.txt')},
         'evidence/GAPS.md': {'sha256': digest(EVIDENCE / 'GAPS.md')},
         'evidence/KERNEL-PATH.md': {'sha256': digest(EVIDENCE / 'KERNEL-PATH.md')},
         'evidence/SPIN-AB.md': {'sha256': digest(EVIDENCE / 'SPIN-AB.md')},
-        'evidence/PARALLEL-PLAN.md': {'sha256': digest(EVIDENCE / 'PARALLEL-PLAN.md')},
-        'evidence/CAMPAIGN-LOG.md': {'sha256': digest(EVIDENCE / 'CAMPAIGN-LOG.md')},
         'evidence/run8-net_floor.csv': {'sha256': digest(EVIDENCE / 'run8-net_floor.csv')},
         'evidence/ab_warm.csv': {'sha256': digest(EVIDENCE / 'ab_warm.csv')},
+        'evidence/gcp-kv-comparison-2026-11-03-report.md': {'sha256': digest(EVIDENCE / 'gcp-kv-comparison-2026-11-03-report.md')},
+        'evidence/gcp-kv-comparison-2026-11-03-matched-1kib-summary.json': {'sha256': digest(EVIDENCE / 'gcp-kv-comparison-2026-11-03-matched-1kib-summary.json')},
+        'evidence/gcp-kv-comparison-2026-11-03-setup.json': {'sha256': digest(EVIDENCE / 'gcp-kv-comparison-2026-11-03-setup.json')},
+        'evidence/diag1-r1-comparison.csv': {'sha256': digest(EVIDENCE / 'diag1-r1-comparison.csv')},
+         'evidence/brief-2026-11-10-populations.csv': {'sha256': digest(EVIDENCE / 'brief-2026-11-10-populations.csv')},
+         'evidence/brief-2026-11-10-per-node-64k.csv': {'sha256': digest(EVIDENCE / 'brief-2026-11-10-per-node-64k.csv')},
+         'evidence/survey-2026-11-07-historical.json': {'sha256': digest(EVIDENCE / 'survey-2026-11-07-historical.json')},
+         'evidence/campaign-b-report.md': {'sha256': digest(EVIDENCE / 'campaign-b-report.md')},
+         'evidence/PARALLEL-PLAN.md': {'sha256': digest(EVIDENCE / 'PARALLEL-PLAN.md')},
+         'evidence/CAMPAIGN-LOG.md': {'sha256': digest(EVIDENCE / 'CAMPAIGN-LOG.md')},
     },
     'outputs': {p.name: {'sha256': digest(p)} for p in sorted(DATA.glob('*.csv'))},
     'totals': totals,

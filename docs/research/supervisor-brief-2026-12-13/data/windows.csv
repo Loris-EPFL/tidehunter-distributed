@@ -1,6 +1,6 @@
-source_line,window,arm,owners,cells,spend_usd,status
-79,1,"distributed, `bench-d33339c4b2fb4c3b`",1,43/43,32.26,"complete; export failed after the last cell, results salvaged (43/43 receipts)"
-80,2,"distributed, `bench-7e2c18d4f5e04fd6`",2,27/27,28.33,complete 09:33-12:18 UTC; normal controller export
-81,3,"distributed, `bench-8244fe8b0f894b33`",5,29/29,69.79,complete 12:34-15:50 UTC; guest export + recovery unit
-82,4,"native, `bench-2b6310b483884dd5`",0,64/64,9.05,complete 16:09-18:54 UTC; 28 planned cells skipped to window 5
-83,5,"native, `bench-daa8a57224474a03` + `bench-8cff79ab1ebe47c6`",0,28/28,9.1,"16 Q2/Q5 cells in out12/05, 12 Q6 cells in the out15 remainder window; out14 k1-o1 supporting only"
+source_line,window,arm,owners,cells
+79,1,"distributed, `bench-d33339c4b2fb4c3b`",1,43/43
+80,2,"distributed, `bench-7e2c18d4f5e04fd6`",2,27/27
+81,3,"distributed, `bench-8244fe8b0f894b33`",5,29/29
+82,4,"native, `bench-2b6310b483884dd5`",0,64/64
+83,5,"native, `bench-daa8a57224474a03` + `bench-8cff79ab1ebe47c6`",0,28/28

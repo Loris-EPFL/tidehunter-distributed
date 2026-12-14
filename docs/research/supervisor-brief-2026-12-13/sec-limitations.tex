@@ -1,0 +1,64 @@
+\section{Limitations}\label{sec:limits}
+\textbf{Platform and scale.} Every measurement uses \texttt{z4m-highmem-16} or \texttt{-48} hosts in
+one GCP zone, local NVMe SSDs, RDMA and Linux kernel
+\texttt{5.14.0-687.49.1+2.1.el9\_8\_ciq.x86\_64}. Absolute rates and kernel floors are specific to this
+stack; a different kernel, NIC, SSD, CPU or cloud network changes the floors and the engine share. The
+fair matrix uses a 4{,}194{,}304-key memory-scaled replica under a 16.00~GiB per-role cgroup cap,
+not the paper's 1~TB on 256~GB host. The caps are equal per role, but aggregate memory is 32, 48 or
+96~GiB distributed against 16~GiB native; the comparison therefore asks whether distribution preserves
+single-node performance at equal per-role memory, not whether it matches an unlimited host. The
+parallel regime uses 349--360~GB, 112~GiB coordinator and \texttt{-16} caps, 80~GiB per owner and a
+350~GiB \texttt{-48} cap; it is not the paper's 1~TB, 10-minute, 48-thread setup, and its 60~s rows and
+16/48~vCPU client change absolute throughput. The \texttt{-48} read curve at c64/c256 is
+client-limited, so its rates are lower bounds.
+
+\textbf{Repetitions and statistics.} The fair matrix has one repetition per distributed cell; native
+Q1 has three repetitions paired with the distributed cells. The mechanism study has three
+repetitions per cell except the 16-caller polling and c16 publication pairs, which are one
+repetition; its kernel floors use r1/r2, with r0 from another package revision. The parallel regime
+has one repetition per point except the 1~KiB read c16/c64 cells, which have three; its 64~KiB
+c1/c16 read ratios are provisional. Quantiles are exact nearest-rank order statistics from each
+case's samples, not pooled across repetitions, and no confidence intervals are reported. Spreads are
+reported as minimum--maximum and relative spread where three repetitions exist; a single-repetition
+difference below about 7\% against a \texttt{-16} host is not resolvable. Absence of an error bar is
+not evidence of reproducibility.
+
+\textbf{Acknowledgement contract.} Tidehunter is measured only in the page-cache acknowledgement tier
+(RF1, no replication, no \texttt{fsync} on the reply path, background sync of completed WAL segments).
+The report makes no durability guarantee for acknowledged writes across power loss, no failover
+measurement and no NAND-service measurement. External stores in the comparison have different
+contracts as listed in Table~\ref{tab:stores}; the table is a contract-labelled comparison, not a
+durability-equivalent ranking. The native twins use the same page-cache tier. Packing is valid only in
+this tier.
+
+\textbf{Sui replay.} The fair-matrix Q6 rows cover depth 1--8 with 12{,}288 commits and 2{,}076{,}672
+gets per cell and are classified \texttt{exploratory}: the replay memory admission has no
+reviewed peak and the native gate is 5~s against 60~s distributed. Throughput and service latency are
+comparable; elapsed time is not used. The 6{,}144-repetition mechanism and parallel replay rows were
+requalified \texttt{completed}/\texttt{qualified} offline (10~s distributed and 2~s native gates,
+measured 11.55--109.83~s). All Q6 fixtures are hash-pinned mainnet captures replayed with a fixed
+operation count, not live mainnet traffic. The serial get dispatcher is a property of the harness,
+not the engine; concurrent dispatch changes the result as Section~\ref{sec:q6} shows.
+
+\textbf{Packing and counters.} Packing above one caller is measured only in open loop; packing at
+8~KiB with cold caches and 16 callers is unmeasured. The p999 column rests on about 1{,}000 samples
+and changes sign between arms, so it is not used. The exported \texttt{frame\_members\_mean} and
+derived values-per-frame column are corrupted by double sampling per packed frame; this report does
+not use them. Lease, namespace, SSD, peak and overlap counters are unaffected. The 1~KiB distributed
+miss of 0.63 rests on one 4~KiB read per miss inferred from the block layout; the cell has no
+per-miss read counter. A per-owner-request completion histogram is absent, so p99 attribution of the
+write path is limited to aggregate counters.
+
+\textbf{External stores.} The seven external stores come from different dates, fleets and topologies.
+The 1~KiB c16 cells are from a 3 November 2026 same-fleet run with five storage hosts and 4{,}096
+keys; the 1~KiB c1 and 64~KiB cells are medians over 2--6 runs from the 10 November 2026 brief; the
+c1 cells mix point operations. Their values are unchanged from those reports and should be read with
+the contract column and footnotes. The current engine has no matching 512~B, 4~KiB or 64~KiB rate
+cells, so the regenerated cross-store figure plots Tidehunter only at 1~KiB.
+
+\textbf{Topology of the distributed row.} Scalar-read p50 is flat over 1/2/5 owners
+(\N{own.p50_w1}/\N{own.p50_w2}/\N{own.p50_w3}~\us), which is why the cross-store row uses one owner.
+Rate and p99 are not flat: two owners raise the one-caller read rate
+\N{own.read_w2_min}--\N{own.read_w2_max} times and lower p99 from \N{q1.dist_read_p99_max} to
+\N{q1.dist_read_p99_2o_min}--\N{q1.dist_read_p99_2o_max}~\us\ by relieving the cap. A multi-owner
+row would change the rate and tail columns, not the median.

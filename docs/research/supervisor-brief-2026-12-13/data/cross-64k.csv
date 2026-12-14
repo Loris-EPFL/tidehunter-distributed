@@ -1,0 +1,8 @@
+source_line,store,p50_us,mean_us,c1_mixed_p50_us,runs,contract
+2,cassandra,1094.2075,1198.6769949951172,810.0205000000001,4,"CQL Quorum, fsync unverified"
+3,foundationdb,2141.7965,2162.603583740234,900.698,2,"Txn commit, fsync unverified"
+4,valkey_rdma,418.704,454.41407666015624,250.72,5,"RDMA, AOF always"
+5,kvrocks,650.2049999999999,942.9046733398437,320.6225,2,RocksDB WAL sync
+6,valkey_tcp,454.8185,503.38091357421877,265.353,6,"TCP, AOF always"
+10,garnet,269.756,1417.8491068115236,169.82150000000001,4,AOF commit wait
+13,tikv,582.9995,693.0564741210937,396.05600000000004,4,"RawKV, fsync unverified"
