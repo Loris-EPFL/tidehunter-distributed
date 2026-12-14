@@ -4,6 +4,8 @@ use bincode::Options;
 
 mod recovered_suffix;
 use recovered_suffix::SuffixRewrite;
+#[cfg(test)]
+pub(crate) use recovered_suffix::hook;
 
 /// Recovery scans read beyond the durable frontier, where a frame can be absent or
 /// torn. Only these outcomes mean "no valid frame here": a missing file, a short
@@ -42,6 +44,10 @@ pub(crate) enum RecoveryRead {
     ProbeBody,
     /// Main replay scan: a frame header read.
     ScanHeader,
+    /// Packed tail padding: the zero bytes from the header to the page boundary.
+    PackedPadding,
+    /// Skip marker zero-suffix chunk read.
+    SkipSuffix,
 }
 
 #[cfg(test)]
@@ -108,6 +114,13 @@ pub(super) struct ReplayStart {
     /// An ordinary stream keeps its marker at the exact append end, where a
     /// zero header is a lost marker and never page padding.
     pub(super) live: bool,
+}
+
+/// A packed extent tail crossing: the position after the whole tail, and the
+/// skip marker offset when the tail has a marker.
+pub(super) struct PackedTailCrossing {
+    pub(super) end: u64,
+    pub(super) marker: Option<u64>,
 }
 
 /// The durable live frontier of this stream, validated the one way recovery
@@ -1046,7 +1059,7 @@ impl PartitionLog {
                     frame_bound,
                 )?
             {
-                cursor = crossed;
+                cursor = crossed.end;
                 continue;
             }
             if header == [0xff; 8] {
@@ -1120,8 +1133,9 @@ impl PartitionLog {
     /// inside the skip suffix is corruption, never a silent truncation, and no
     /// frame above a hole is returned.
     ///
-    /// Returns the position after the whole tail, or `None` when the header is
-    /// not packed tail padding.
+    /// Returns the tail crossing, or `None` when the header is not packed tail
+    /// padding. A marker crossing names the marker offset so the recovery scan
+    /// can rewrite the validated marker and suffix above the persisted root.
     pub(super) fn packed_tail_crossing(
         &self,
         file: &File,
@@ -1129,7 +1143,7 @@ impl PartitionLog {
         header: &[u8],
         fragment_end: u64,
         bound: u64,
-    ) -> Result<Option<u64>, StorageError> {
+    ) -> Result<Option<PackedTailCrossing>, StorageError> {
         let Some(next) = crate::distributed::group::packed::packed_tail_skip(cursor, header) else {
             return Ok(None);
         };
@@ -1138,30 +1152,61 @@ impl PartitionLog {
         if len == 0 || len as usize > padding.len() {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
-        file.read_exact_at(
-            &mut padding[..len as usize],
-            cursor % self.config().wal_file_bytes,
-        )
-        .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+        let padding_read = read_result(
+            RecoveryRead::PackedPadding,
+            cursor,
+            file.read_exact_at(
+                &mut padding[..len as usize],
+                cursor % self.config().wal_file_bytes,
+            )
+            .map_err(StorageError::Io),
+        );
+        match padding_read {
+            Ok(()) => {}
+            Err(error) if frame_missing_or_invalid(&error) => {
+                return Err(StorageError::Invalid(FRAME_BOUNDARY));
+            }
+            Err(error) => return Err(error),
+        }
         if padding[..len as usize].iter().any(|byte| *byte != 0) {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
         if next > fragment_end || next > bound {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
+        let mut marker_offset = None;
         if next < fragment_end {
             if fragment_end > bound {
                 return Err(StorageError::Invalid(FRAME_BOUNDARY));
             }
-            let marker = self
-                .frame_header(file, next)
-                .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+            let marker_result = read_result(
+                RecoveryRead::ScanHeader,
+                next,
+                self.frame_header(file, next),
+            );
+            let marker = match marker_result {
+                Ok(marker) => marker,
+                Err(error) if frame_missing_or_invalid(&error) => {
+                    return Err(StorageError::Invalid(FRAME_BOUNDARY));
+                }
+                Err(error) => return Err(error),
+            };
             if marker != [0xff; 8] {
                 return Err(StorageError::Invalid(FRAME_BOUNDARY));
             }
-            self.validate_skip_suffix(file, next, fragment_end)?;
+            match self.validate_skip_suffix(file, next, fragment_end) {
+                Ok(()) => {}
+                Err(error) if frame_missing_or_invalid(&error) => {
+                    return Err(StorageError::Invalid(FRAME_BOUNDARY));
+                }
+                Err(error) => return Err(error),
+            }
+            marker_offset = Some(next);
         }
-        Ok(Some(fragment_end))
+        Ok(Some(PackedTailCrossing {
+            end: fragment_end,
+            marker: marker_offset,
+        }))
     }
 
     pub(super) fn validate_skip_suffix(
@@ -1174,7 +1219,12 @@ impl PartitionLog {
         let mut buffer = [0; 65536];
         while cursor < end {
             let count = (end - cursor).min(buffer.len() as u64) as usize;
-            file.read_exact_at(&mut buffer[..count], cursor % self.config().wal_file_bytes)?;
+            read_result(
+                RecoveryRead::SkipSuffix,
+                cursor,
+                file.read_exact_at(&mut buffer[..count], cursor % self.config().wal_file_bytes)
+                    .map_err(StorageError::Io),
+            )?;
             if buffer[..count].iter().any(|byte| *byte != 0) {
                 return Err(StorageError::Invalid(FRAME_BOUNDARY));
             }
@@ -1430,19 +1480,11 @@ impl PartitionLog {
                 },
                 Err(_) => None,
             };
-            // Live packed extent tail: zeros pad the last page; the marker is
-            // at the next page boundary (design §15.4). Only a live extent has
-            // that page-rounded marker placement: an ordinary stream (live or
-            // not) stops a fragment at the exact append end, so a zero header
-            // there is a lost skip marker and the fragment gap rule below must
-            // advance to `fragment_end`, never to a page boundary past it.
-            // Block-layout live frames end page-aligned and never take this
-            // branch.
             // Live packed extent tail: zeros pad the last page and the tail
             // marker or the fragment end proves the padding (design §15.4).
             // `packed_tail_crossing` refuses a torn page, an unproven tail and
-            // any crossing above the scanned window, so a scan never resumes in
-            // a successor extent above a hole the coordinator never released.
+            // any crossing above the durable frontier, so a scan never resumes
+            // in a successor extent above a hole the coordinator never released.
             // An ordinary stream (live or not) stops a fragment at the exact
             // append end, where a zero header is a lost skip marker and the
             // fragment gap rule below must advance to `fragment_end`; a
@@ -1453,20 +1495,23 @@ impl PartitionLog {
                 && let Ok(current) = current_file.as_ref()
                 && crate::distributed::group::packed::packed_tail_skip(cursor, header).is_some()
             {
-                match log.packed_tail_crossing(
-                    current,
-                    cursor,
-                    header,
-                    fragment_end,
-                    scan_end.max(strict_end),
-                ) {
+                match log.packed_tail_crossing(current, cursor, header, fragment_end, strict_end) {
                     Ok(Some(crossed)) => {
-                        cursor = crossed;
+                        // The crossing bound `strict_end` can include a live frontier
+                        // above the persisted root; the durability guard rewrites
+                        // every marker above the persisted root position.
+                        if let Some(marker) = crossed.marker
+                            && marker >= root.synced_end
+                            && let Some(rewrite) = rewrite.as_mut()
+                        {
+                            log.rewrite_skip_marker(rewrite, marker, fragment_end)?;
+                        }
+                        cursor = crossed.end;
                         continue;
                     }
                     Ok(None) => {}
-                    Err(error) if cursor < strict_end => {
-                        return Err(required_frame_error(error, true));
+                    Err(error) if cursor < strict_end || !frame_missing_or_invalid(&error) => {
+                        return Err(required_frame_error(error, cursor < strict_end));
                     }
                     Err(_) => {
                         gap = true;

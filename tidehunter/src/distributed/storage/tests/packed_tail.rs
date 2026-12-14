@@ -5,7 +5,10 @@
 
 use super::*;
 use crate::distributed::group::LiveFrame;
-use crate::distributed::storage::wal_replay::{ReplayPage, ReplayStart, StartProof};
+use crate::distributed::storage::wal_replay::hook::{Event, Hook};
+use crate::distributed::storage::wal_replay::{
+    ReplayPage, ReplayStart, StartProof, hook, inject_read_fault,
+};
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -767,6 +770,215 @@ fn a_cut_inside_a_frame_crossing_a_page_is_refused() {
     assert!(
         matches!(page, Err(StorageError::Invalid(BOUNDARY))),
         "a cut inside a crossing frame is not a page boundary: {page:?}"
+    );
+}
+
+/// A packed fragment-end crossing is refused when the durable frontier has not
+/// reached the successor extent, even when valid successor frames landed.
+#[test]
+fn a_recovery_fragment_end_crossing_below_the_durable_frontier_is_refused() {
+    let temp = tempdir::TempDir::new("packed-frontier-refusal").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let (first_extent_end, first_end) = write_full_packed_extent(&log, &config);
+    let (_, second_end) = write_packed_extent(&log, &config, &[1000, 1001]);
+    assert_eq!(
+        crate::distributed::group::packed::page_ceil(first_end),
+        first_extent_end,
+        "premise: the first extent ends in its full last page"
+    );
+    assert!(
+        second_end > first_extent_end,
+        "premise: successor frames landed above the fragment end"
+    );
+    // No persist: root synced_end and the live frontier are both below the
+    // fragment end. The landed successor frames are not acknowledged.
+    drop(log);
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        first_end,
+        "recovery refuses the unproven fragment-end crossing"
+    );
+    assert!(
+        recovered.recovery_found_hole(),
+        "the landed successor frame is a hole above the recovered prefix"
+    );
+    assert!(
+        recovered.lookup(id_for(&config, 1000)).unwrap().is_none(),
+        "an unacknowledged successor frame is not published"
+    );
+}
+
+/// A packed tail marker accepted above the persisted root is rewritten with its
+/// zero suffix by the restart durability guard.
+#[test]
+fn a_packed_marker_above_the_root_is_rewritten_by_suffix_rewrite() {
+    let temp = tempdir::TempDir::new("packed-marker-rewrite").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let (_, first_end) = write_packed_extent(&log, &config, &[0, 1]);
+    let (_, second_end) = write_packed_extent(&log, &config, &[2, 3]);
+    let marker = crate::distributed::group::packed::page_ceil(first_end);
+    let fragment_end = (first_end / config.fragment_bytes + 1) * config.fragment_bytes;
+    assert!(
+        marker < fragment_end,
+        "premise: the first extent has a skip marker inside its fragment"
+    );
+    // A live barrier syncs the files and advances LIVE_FRONTIER above the
+    // fragment end; the persisted WAL root stays below the first marker.
+    log.persist_appended().unwrap();
+    drop(log);
+    hook::install(Hook::default());
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    let events = hook::take().unwrap().events;
+    assert_eq!(
+        recovered.appended_frontier(),
+        second_end,
+        "recovery crosses the marker and keeps the successor frames"
+    );
+    let mut expected = vec![0u8; (fragment_end - marker) as usize];
+    expected[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
+    let rewritten = events
+        .iter()
+        .find(|event| matches!(event, Event::Write { offset, .. } if *offset == marker));
+    let Some(Event::Write { bytes, .. }) = rewritten else {
+        panic!("the packed tail marker above the persisted root was not rewritten: {events:?}");
+    };
+    assert_eq!(
+        bytes, &expected,
+        "the rewrite holds the skip marker and the zero suffix through the fragment end"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Sync { .. })),
+        "the rewritten file is synced before recovery certifies it"
+    );
+}
+
+/// An I/O error on packed padding, the marker, or the skip suffix fails
+/// recovery instead of reading the tail as a hole.
+#[test]
+fn packed_tail_io_error_fails_recovery() {
+    use crate::distributed::storage::wal_replay::RecoveryRead;
+
+    for read in [
+        RecoveryRead::PackedPadding,
+        RecoveryRead::ScanHeader,
+        RecoveryRead::SkipSuffix,
+    ] {
+        let temp = tempdir::TempDir::new("packed-recovery-eio").unwrap();
+        let config = packed_extent_config();
+        let path = temp.path().join("stream");
+        let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+        let (_, first_end) = write_packed_extent(&log, &config, &[0, 1]);
+        let (_, second_end) = write_packed_extent(&log, &config, &[2, 3]);
+        let marker = crate::distributed::group::packed::page_ceil(first_end);
+        log.persist_appended().unwrap();
+        drop(log);
+        let offset = match read {
+            RecoveryRead::PackedPadding => first_end,
+            RecoveryRead::ScanHeader => marker,
+            RecoveryRead::SkipSuffix => marker + 8,
+            _ => unreachable!("only the packed tail reads are tested"),
+        };
+        inject_read_fault(read, offset);
+        let error = PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(()))
+            .err()
+            .unwrap_or_else(|| panic!("{read:?}: recovery accepted an I/O error"));
+        assert!(
+            matches!(&error, StorageError::Io(io) if io.raw_os_error() == Some(libc::EIO)),
+            "{read:?}: {error}"
+        );
+        let recovered =
+            PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+        assert_eq!(recovered.appended_frontier(), second_end, "{read:?}");
+        assert_eq!(recovered.receipt_count(), 4, "{read:?}");
+    }
+}
+
+/// An I/O error in the packed tail seal scan is "not sealed", never a poisoned
+/// stream, and a later kick seals the file.
+#[test]
+fn packed_tail_io_error_leaves_the_seal_not_sealed() {
+    use crate::distributed::storage::wal_replay::RecoveryRead;
+
+    for read in [
+        RecoveryRead::PackedPadding,
+        RecoveryRead::ScanHeader,
+        RecoveryRead::SkipSuffix,
+    ] {
+        let temp = tempdir::TempDir::new("packed-seal-eio").unwrap();
+        let config = packed_extent_config();
+        let path = temp.path().join("stream");
+        let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+        let (_, first_end) = write_packed_extent(&log, &config, &[0, 1]);
+        let _ = write_packed_extent(&log, &config, &[2, 3]);
+        let marker = crate::distributed::group::packed::page_ceil(first_end);
+        log.persist_wal_through(log.appended_frontier()).unwrap();
+        let offset = match read {
+            RecoveryRead::PackedPadding => first_end,
+            RecoveryRead::ScanHeader => marker,
+            RecoveryRead::SkipSuffix => marker + 8,
+            _ => unreachable!("only the packed tail reads are tested"),
+        };
+        inject_read_fault(read, offset);
+        let error = log
+            .seal_ready_files()
+            .expect_err("the seal scan must fail with EIO");
+        assert!(
+            matches!(&error, StorageError::Io(io) if io.raw_os_error() == Some(libc::EIO)),
+            "{read:?}: {error}"
+        );
+        assert!(
+            log.state.lock().poison.is_none(),
+            "{read:?}: an I/O error in the seal scan must not poison the stream"
+        );
+        assert!(
+            log.file_retirement_state().0.is_empty(),
+            "{read:?}: the failed seal installs nothing"
+        );
+        assert!(
+            log.seal_ready_files().unwrap() >= 1,
+            "{read:?}: the retried seal succeeds"
+        );
+    }
+}
+
+/// Recovery of an ordinary stream refuses a zero header below its durable
+/// frontier: the packed tail rule never applies to an ordinary stream.
+#[test]
+fn recover_sealed_refuses_a_zero_header_on_an_ordinary_stream() {
+    let temp = tempdir::TempDir::new("ordinary-zero-refusal").unwrap();
+    let config = config(vec![3], 3);
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
+    let receipt = log
+        .append_complete_batch(authority(&config), &batch(&config, 0))
+        .unwrap();
+    let through = log.state.lock().writer.as_ref().unwrap().position();
+    log.persist_wal_through(through).unwrap();
+    drop(log);
+    let frame_start =
+        receipt.address().offset - (8 + crate::distributed::group::GROUP_HEADER_LEN) as u64;
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path.join(format!("wal_{:016x}", frame_start / config.wal_file_bytes)))
+        .unwrap();
+    file.write_all_at(&[0; 8], frame_start % config.wal_file_bytes)
+        .unwrap();
+    file.sync_all().unwrap();
+    let error = match PartitionLog::recover_sealed(&path, &config, metrics()) {
+        Ok(_) => panic!("a zero header below the durable frontier must fail recovery"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, StorageError::Invalid(_)),
+        "ordinary stream zero header: {error}"
     );
 }
 
