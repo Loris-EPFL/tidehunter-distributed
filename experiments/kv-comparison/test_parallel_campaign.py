@@ -139,6 +139,24 @@ class PlanTest(unittest.TestCase):
                     admission_binary="/bin/true")
             self.assertFalse((Path(directory) / "launch").exists())
 
+    def test_emit_refuses_a_package_without_qualification(self):
+        template = {"repo": "/repo", "config": {"machine_type": "z4m-highmem-16"},
+                    "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
+                    "base_image": "projects/x/global/images/y", "base_image_id": "1",
+                    "rdma_device": "irdma0",
+                    "qualified_package": {"sha256": "b" * 64},
+                    "source_tree_sha256": "c" * 64, "output_root": "/out"}
+        with tempfile.TemporaryDirectory() as directory:
+            template["package_dir"] = _package_fixture(directory)
+            qualification = Path(template["package_dir"]) / "qualification"
+            (qualification / "qualified.json").unlink()
+            qualification.rmdir()
+            with self.assertRaisesRegex(ValueError, "lacks: qualification"):
+                fair_campaign.emit_launch(
+                    Path(directory) / "launch", "parallel", template,
+                    admission_binary="/bin/true")
+            self.assertFalse((Path(directory) / "launch").exists())
+
     def test_emit_plan_uses_the_measured_spend(self):
         template = {"repo": "/repo", "config": {"machine_type": "z4m-highmem-16"},
                     "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
@@ -149,7 +167,8 @@ class PlanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             template["package_dir"] = _package_fixture(directory)
             with mock.patch.object(fair_campaign, "admit_replay_cells",
-                                   return_value=[]):
+                                   return_value=[]),                     mock.patch.object(manual_campaign, "_admit_package",
+                                      return_value=None):
                 paths = fair_campaign.emit_launch(
                     Path(directory) / "launch", "parallel", template,
                     spent_cents=27400, admission_binary="/bin/true")
@@ -201,7 +220,8 @@ class PlanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             template["package_dir"] = _package_fixture(directory)
             with mock.patch.object(fair_campaign, "admit_replay_cells",
-                                   return_value=[]) as admitted:
+                                   return_value=[]) as admitted,                     mock.patch.object(manual_campaign, "_admit_package",
+                                      return_value=None):
                 paths = fair_campaign.emit_launch(
                     Path(directory) / "launch", "parallel", template,
                     spent_cents=27200, admission_binary="/bin/true")

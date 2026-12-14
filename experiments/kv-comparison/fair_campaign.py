@@ -3054,6 +3054,9 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
     # Valkey trio is refused here, before any GO is written.
     import gcp_qualify_bootstrap
     package_root = Path(template["package_dir"])
+    for name in ("package", "package-receipt.json", "qualification"):
+        if not (package_root / name).exists():
+            raise ValueError("standard package lacks: " + name)
     manifest = json.loads((package_root / "package" / "manifest.json").read_text())
     absent = gcp_qualify_bootstrap.missing_full_profile_files(manifest)
     if absent:
@@ -3067,6 +3070,7 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
     document = plan(profile_name, spent_cents=spent_cents)
     (directory / "plan.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     go_paths = []
+    prepared = []
     for index, window in enumerate(document["windows"], start=1):
         if not window["launchable"]:
             continue
@@ -3077,12 +3081,9 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         budget = {**budget, "spent_usd": spent_cents / 100}
         budget_path = directory / (stem + "-budget.json")
         budget_path.write_text(json.dumps({"campaign": budget}, indent=2, sort_keys=True) + "\n")
-        # The GO's package_dir is this window's root. It holds the one sealed
-        # package tree and its receipt by symlink (2.9 GiB four times would
-        # exceed the launch host) and the window's own spec.json.
-        # The admission refuses symlinks, so the package tree and its receipt
-        # are hard-linked; copying 2.9 GiB four times would exceed the launch
-        # host's free space.
+        # The GO's package_dir is this window's root. The package, its receipt
+        # and the qualification evidence are hard-linked (the admission refuses
+        # symlinks and hashes the tree); the window's spec.json is real.
         root = directory / "package-roots" / stem
         root.mkdir(parents=True, exist_ok=True)
         for name in ("package", "qualification"):
@@ -3097,7 +3098,14 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         os.link(Path(template["package_dir"]) / "package-receipt.json", receipt)
         (root / "spec.json").write_text(
             json.dumps(window["spec"], indent=2, sort_keys=True) + "\n")
+        # The launcher's own admission: the emitter and the operator run the
+        # same check on the exact root, before any GO exists.
+        import manual_campaign
+        manual_campaign._admit_package(root, template["revision"], window["spec"])
         costs = quote(window)
+        prepared.append((stem, window, budget, budget_path, costs))
+        spent_cents += window["budget"]["estimated_cents"]
+    for stem, window, budget, budget_path, costs in prepared:
         config = copy.deepcopy(template["config"])
         # A window may use a different machine from the template (the parallel
         # native-48 window); the route refuses a config whose machine differs
@@ -3139,7 +3147,6 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         go_path = directory / (stem + "-go.json")
         go_path.write_text(json.dumps(go, indent=2, sort_keys=True) + "\n")
         go_paths.append(str(go_path))
-        spent_cents += window["budget"]["estimated_cents"]
     (directory / "launch-order.json").write_text(json.dumps(
         {"profile": profile_name, "go": go_paths}, indent=2, sort_keys=True) + "\n")
     return go_paths

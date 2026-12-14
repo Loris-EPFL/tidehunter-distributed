@@ -11,6 +11,7 @@ from unittest import mock
 
 import cloud_campaign
 import fair_campaign
+import manual_campaign
 
 
 def _package_fixture(directory):
@@ -140,9 +141,11 @@ class FairMatrix(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             template["package_dir"] = _package_fixture(tmp)
-            paths = fair_campaign.emit_launch(
-                Path(tmp) / "launch", "cloud-fit", template,
-                admission_binary=admission_stub(tmp))
+            with mock.patch.object(manual_campaign, "_admit_package",
+                                   return_value=None):
+                paths = fair_campaign.emit_launch(
+                    Path(tmp) / "launch", "cloud-fit", template,
+                    admission_binary=admission_stub(tmp))
             self.assertEqual(len(paths), len([
                 row for row in fair_campaign.plan("cloud-fit")["windows"]
                 if row.get("launchable")]))
@@ -538,9 +541,11 @@ class FairMatrix(unittest.TestCase):
                     "source_tree_sha256": "c" * 64, "output_root": "/out"}
         with tempfile.TemporaryDirectory() as directory:
             template["package_dir"] = _package_fixture(directory)
-            paths = fair_campaign.emit_launch(
-                Path(directory) / "launch", "cloud-fit", template, spent_cents=1000,
-                admission_binary=admission_stub(directory))
+            with mock.patch.object(manual_campaign, "_admit_package",
+                                   return_value=None):
+                paths = fair_campaign.emit_launch(
+                    Path(directory) / "launch", "cloud-fit", template, spent_cents=1000,
+                    admission_binary=admission_stub(directory))
             self.assertTrue(paths)
             go = json.loads(Path(paths[0]).read_text())
             self.assertEqual(go["execution_status"], "DRAFT")
@@ -675,13 +680,17 @@ class FairMatrix(unittest.TestCase):
             sealed = _package_fixture(directory)
             template["package_dir"] = sealed
             rejecting = admission_stub(directory, status=1)
-            with self.assertRaisesRegex(ValueError, "fails configuration admission"):
+            with mock.patch.object(manual_campaign, "_admit_package",
+                                   return_value=None), \
+                    self.assertRaisesRegex(ValueError, "fails configuration admission"):
                 fair_campaign.emit_launch(launch, "cloud-fit", template,
                                           admission_binary=rejecting)
             self.assertFalse(launch.exists())
             # The sealed root layout resolves the binary without an argument.
-            fair_campaign.emit_launch(Path(directory) / "admitted", "cloud-fit",
-                                      template)
+            with mock.patch.object(manual_campaign, "_admit_package",
+                                   return_value=None):
+                fair_campaign.emit_launch(Path(directory) / "admitted", "cloud-fit",
+                                          template)
             self.assertTrue(list((Path(directory) / "admitted").glob("*-go.json")))
 
     def test_configuration_admission_runs_once_per_replay_cell(self):
@@ -718,9 +727,11 @@ class FairMatrix(unittest.TestCase):
                     "source_tree_sha256": "c" * 64, "output_root": "/out"}
         with tempfile.TemporaryDirectory() as directory:
             template["package_dir"] = _package_fixture(directory)
-            paths = fair_campaign.emit_launch(
-                Path(directory) / "launch", "cloud-fit", template,
-                admission_binary=admission_stub(directory))
+            with mock.patch.object(manual_campaign, "_admit_package",
+                                   return_value=None):
+                paths = fair_campaign.emit_launch(
+                    Path(directory) / "launch", "cloud-fit", template,
+                    admission_binary=admission_stub(directory))
             native = next(path for path in paths
                           if "native" in Path(path).name)
             go = json.loads(Path(native).read_text())
