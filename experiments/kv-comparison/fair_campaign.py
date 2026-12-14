@@ -3203,6 +3203,8 @@ def main(argv=None):
                         help="admit every replay cell of every profile, configuration only")
     parser.add_argument("--launch-template", type=Path,
                         help="sealed-launch identity JSON for --emit-launch")
+    parser.add_argument("--spent-usd", type=float, metavar="USD",
+                        help="measured spend before this profile, for the emitted budgets")
     args = parser.parse_args(argv)
     if args.admit_replay_cells is not None:
         print(json.dumps(admit_replay_cells(sorted(PROFILES),
@@ -3212,7 +3214,12 @@ def main(argv=None):
         if args.profile == "desktop" or args.launch_template is None:
             parser.error("--emit-launch needs a cloud profile and --launch-template")
         template = json.loads(args.launch_template.read_text())
+        spent_cents = (0 if args.spent_usd is None
+                       else int(round(args.spent_usd * 100)))
+        if spent_cents < 0:
+            parser.error("--spent-usd must be nonnegative")
         paths = emit_launch(args.emit_launch, args.profile, template,
+                            spent_cents=spent_cents,
                             admission_binary=args.admission_binary)
         print(json.dumps({"go": paths}, sort_keys=True))
         return 0
