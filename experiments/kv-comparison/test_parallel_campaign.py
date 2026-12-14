@@ -82,21 +82,41 @@ class PlanTest(unittest.TestCase):
         replay = [job for job in parallel_campaign.matrix()
                   if job.get("case_kind") == "mainnet_replay"]
         self.assertEqual(len(replay), 8)
-        exact = {"max_keys": 6_328_320, "max_operations": 9_443_328,
-                 "max_bytes": 4_487_651_328}
+        fixture = Path(fair_campaign.__file__).resolve().parents[1] / cloud_campaign.REPLAY_FIXTURE
+        repetitions = fair_campaign.CONCURRENT_REPLAY_REPETITIONS
+        exact = {key: value * repetitions
+                 for key, value in cloud_campaign.replay_trace_cost(fixture).items()}
+        self.assertEqual(exact, {"keys": 6_328_320, "operations": 9_443_328,
+                                 "bytes": 4_487_651_328})
         with tempfile.TemporaryDirectory() as directory:
             for job in replay:
-                for key, value in exact.items():
-                    self.assertGreaterEqual(job["case_limits"][key] * 10,
-                                            value * 11)
+                limits = cloud_campaign.replay_limits(job["repetitions"], fixture)
                 config = cloud_campaign.make_run_config(
                     job, Path(directory), {}, "a" * 40)
                 for key, value in exact.items():
-                    self.assertGreaterEqual(config["limits"][key], value)
-                    self.assertEqual(config["limits"][key], job["case_limits"][key])
+                    name = "max_" + key
+                    self.assertGreaterEqual(limits[name] * 10, value * 11)
+                    self.assertGreaterEqual(config["limits"][name], value)
+                    self.assertEqual(config["limits"][name], limits[name])
             with self.assertRaisesRegex(ValueError, "positive integer"):
                 cloud_campaign.apply_case_limits(
                     {}, {"case_limits": {"max_operations": 0}})
+
+    def test_emit_admits_the_parallel_replay_cells(self):
+        template = {"repo": "/repo", "config": {"machine_type": "z4m-highmem-16"},
+                    "package_dir": "/pkg", "revision": "a" * 40, "wheels": [],
+                    "base_image": "projects/x/global/images/y", "base_image_id": "1",
+                    "rdma_device": "irdma0",
+                    "qualified_package": {"sha256": "b" * 64},
+                    "source_tree_sha256": "c" * 64, "output_root": "/out"}
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(fair_campaign, "admit_replay_cells",
+                                   return_value=[]) as admitted:
+                paths = fair_campaign.emit_launch(
+                    Path(directory) / "launch", "parallel", template,
+                    admission_binary="/bin/true")
+            admitted.assert_called_once_with(["parallel"], "/bin/true")
+            self.assertEqual(len(paths), 4)
 
     def test_drop_switch_moves_the_counts_and_cap(self):
         saved = paper_campaign.PARALLEL_DROPPED_RANKS

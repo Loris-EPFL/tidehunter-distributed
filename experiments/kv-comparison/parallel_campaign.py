@@ -108,22 +108,6 @@ FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 LAUNCH_ORDER = ("dist", "native48", "native")
 
 
-# Packaged trace cost of one repetition on node database 0: 1,030 keys,
-# 1,537 operations and 730,412 bytes, measured against the packaged binary.
-# ReplayLimits' replay_limits() replaces this at seal; the 11/10 margin matches
-# its rule.
-PARALLEL_REPLAY_COST = {"keys": 1_030, "operations": 1_537, "bytes": 730_412}
-PARALLEL_REPLAY_LIMIT_TENTHS = 11
-
-
-def _replay_case_limits(repetitions):
-    """Engine limits that admit the packaged trace at the cell's repetitions."""
-    cost = {key: -(-value * repetitions * PARALLEL_REPLAY_LIMIT_TENTHS // 10)
-            for key, value in PARALLEL_REPLAY_COST.items()}
-    return {"max_keys": cost["keys"], "max_operations": cost["operations"],
-            "max_bytes": cost["bytes"]}
-
-
 def _replay_job(fleet, depth, callers):
     """One native Sui replay cell: 6,144 repetitions, gate 2 s (H5)."""
     job = {
@@ -165,8 +149,6 @@ def _replay_job(fleet, depth, callers):
         "fair_role": "source",
         "fair_family": fleet["key"],
         "fair_replay_cell_seconds": PLAN_REPLAY_SECONDS,
-        "case_limits": _replay_case_limits(
-            fair_campaign.CONCURRENT_REPLAY_REPETITIONS),
     }
     return cloud_campaign._clone_job(
         [], fleet["selection"], job, "PARRS",
@@ -352,6 +334,8 @@ def _window(fleet):
         "local_ssd_gib": fleet["hosts"] * fleet["local_ssds"] * 14_000,
         "reservation_hours": hours,
         "cases": [cell["case_id"] for cell in cells],
+        # A parallel window runs every reviewed case; nothing is skipped.
+        "skip_case_ids": [],
         "case_count": len(cells),
         "workloads": 0 if rehearsal else _workload_count(fleet),
         "host_setup": spec["host_setup"],
