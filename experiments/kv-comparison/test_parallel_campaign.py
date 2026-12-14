@@ -19,6 +19,8 @@ import manual_campaign
 import parallel_campaign
 import paper_campaign
 import gcp_runtime
+import replay_memory
+import replay_review
 
 GIB = 1024**3
 
@@ -328,6 +330,21 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(window["local_ssds"], 3)
         self.assertEqual(window["local_ssd_gib"], 42_000)
 
+    def test_replay_windows_carry_the_reviewed_memory_policy(self):
+        source = Path(replay_review.__file__).resolve().parents[2]
+        for selection in parallel_campaign.SELECTIONS:
+            spec = parallel_campaign.cloud_spec(selection)
+            cells = parallel_campaign.fleet_cells(selection)
+            replay = [job for job in cells if job.get("case_kind") == "mainnet_replay"]
+            policy = spec.get("replay_memory", {}).get("workloads", {})
+            if not replay:
+                self.assertFalse(policy)
+                continue
+            digests = {replay_memory.memory_workload_sha256(
+                job, replay_review.fixture_sha256(source)) for job in replay}
+            self.assertEqual(set(policy), digests)
+            replay_memory.admit(policy, cells, source, 32 * GIB)
+
     def test_admit_spec_accepts_the_reviewed_document(self):
         for selection in parallel_campaign.SELECTIONS:
             spec = parallel_campaign.cloud_spec(selection)
@@ -345,6 +362,11 @@ class SpecTest(unittest.TestCase):
         changed["reservation_hours"] = 5
         changed["hard_deadline_seconds"] = 5 * 3600
         with self.assertRaises(ValueError):
+            parallel_campaign.admit_spec(changed)
+        changed = json.loads(json.dumps(spec))
+        shape = next(iter(changed["replay_memory"]["workloads"]))
+        changed["replay_memory"]["workloads"][shape]["qualified_peak_bytes"] += 1
+        with self.assertRaisesRegex(ValueError, "exact reviewed"):
             parallel_campaign.admit_spec(changed)
 
     def test_reviewed_specs_use_the_window_documents(self):
