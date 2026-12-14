@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::distributed::group::LiveFrame;
+use crate::distributed::storage::wal_replay::{ReplayPage, ReplayStart, StartProof};
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -28,25 +29,51 @@ fn packed_extent_config() -> PartitionConfig {
     // partially filled page and the marker still lies inside the extent.
     config.fragment_bytes = 16 * 1024;
     config.wal_file_bytes = 32 * 1024;
+    // One batch holds a single 1 KiB value; the group keeps its 8 KiB cap.
+    config.batch_limits.max_encoded_bytes = 4096;
+    config.group_limits.max_encoded_bytes = 8192;
     config
 }
 
-/// Write `sequences` as exact packed frames into one leased extent, pad the
-/// page with zeros, place the skip marker at the next page boundary and close
-/// the extent at the exact frame end. Returns the written end.
-fn write_packed_extent(
-    log: &PartitionLog,
+/// The malformed-free batches `sequences` name: the default put-and-delete
+/// member, or one single-put member with `value_len` value bytes.
+fn frames_of(
     config: &PartitionConfig,
     sequences: &[u64],
-) -> (u64, u64) {
-    let extent = log.lease_live_extent(authority(config)).unwrap().0;
-    let bytes = extent.segment.bytes;
+    value_len: Option<usize>,
+) -> Vec<CompleteBatch> {
+    sequences
+        .iter()
+        .map(|sequence| match value_len {
+            Some(value_len) => CompleteBatch::new(
+                &shape(),
+                id_for(config, *sequence),
+                BatchVersion {
+                    epoch: config.inventory.epoch,
+                    sequence: *sequence,
+                },
+                vec![Mutation::Put {
+                    keyspace: KeySpace(0),
+                    key: b"key1"[..].into(),
+                    value: vec![*sequence as u8; value_len].into(),
+                }],
+                config.batch_limits,
+            )
+            .unwrap(),
+            None => batch(config, *sequence),
+        })
+        .collect()
+}
+
+/// Encode `batches` as exact packed frames into one 4 KiB page and return the
+/// page with its fill point. The test frames must fit the page.
+fn packed_page(config: &PartitionConfig, batches: &[CompleteBatch]) -> (Vec<u8>, usize) {
     let mut page = vec![0u8; 4096];
     let mut fill = 0usize;
-    for sequence in sequences {
+    for batch in batches {
         let frame = LiveFrame::new_exact(
             &shape(),
-            vec![batch(config, *sequence)],
+            vec![batch.clone()],
             config.batch_limits,
             config.group_limits,
         )
@@ -55,17 +82,49 @@ fn write_packed_extent(
         frame.encode_into_at(&mut page, fill).unwrap();
         fill += frame.len();
     }
-    write_at(&extent.segment.path, extent.start % bytes, &page);
-    let end = extent.start + fill as u64;
+    (page, fill)
+}
+
+/// Place the extent tail marker at the page boundary above `end`, when the
+/// extent still has room for it (a full last page leaves none).
+fn write_tail_marker(path: &Path, segment_bytes: u64, end: u64, extent_end: u64) {
     let marker = crate::distributed::group::packed::page_ceil(end);
-    if marker < extent.end {
+    if marker < extent_end {
         let mut skip = [0u8; 4096];
         skip[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
-        write_at(&extent.segment.path, marker % bytes, &skip);
+        write_at(path, marker % segment_bytes, &skip);
     }
+}
+
+/// Write `batches` as exact packed frames into one leased extent, pad the page
+/// with zeros, place the skip marker at the next page boundary and close the
+/// extent at the exact frame end. Returns the extent end and the frame end.
+fn write_packed_extent_of(
+    log: &PartitionLog,
+    config: &PartitionConfig,
+    batches: &[CompleteBatch],
+) -> (u64, u64) {
+    let extent = log.lease_live_extent(authority(config)).unwrap().0;
+    let (page, fill) = packed_page(config, batches);
+    write_at(
+        &extent.segment.path,
+        extent.start % extent.segment.bytes,
+        &page,
+    );
+    let end = extent.start + fill as u64;
+    write_tail_marker(&extent.segment.path, extent.segment.bytes, end, extent.end);
     log.adopt_live_extent(authority(config), extent.token, end, true)
         .unwrap();
     (extent.end, end)
+}
+
+/// [`write_packed_extent_of`] over the default put-and-delete member.
+fn write_packed_extent(
+    log: &PartitionLog,
+    config: &PartitionConfig,
+    sequences: &[u64],
+) -> (u64, u64) {
+    write_packed_extent_of(log, config, &frames_of(config, sequences, None))
 }
 
 #[test]
@@ -107,20 +166,7 @@ fn write_packed_page(
     offset: u64,
     sequences: &[u64],
 ) -> usize {
-    let mut page = vec![0u8; 4096];
-    let mut fill = 0usize;
-    for sequence in sequences {
-        let frame = LiveFrame::new_exact(
-            &shape(),
-            vec![batch(config, *sequence)],
-            config.batch_limits,
-            config.group_limits,
-        )
-        .unwrap();
-        assert!(fill + frame.len() <= page.len(), "test frames fit one page");
-        frame.encode_into_at(&mut page, fill).unwrap();
-        fill += frame.len();
-    }
+    let (page, fill) = packed_page(config, &frames_of(config, sequences, None));
     write_at(path, offset % segment_bytes, &page);
     fill
 }
@@ -243,5 +289,521 @@ fn packed_extent_with_a_full_last_page_replays_into_its_successor() {
     assert!(
         !recovered.recovery_found_hole(),
         "a full last page is tail padding, not a hole"
+    );
+}
+
+/// A replay page that starts below a packed extent's rollover crosses the
+/// extent's zero tail exactly as the open scan does (design §15.4).
+///
+/// A packed extent's last frame ends inside a page, so its unused tail is zero
+/// padding up to the marker page at the next page boundary, never the block
+/// layout's page-aligned frame table. The open scan (`recover_wal_replay`) and
+/// the file seal cross that padding; the replay page scan must cross it too, or
+/// a reopen whose stored front lies below the rollover refuses the page with
+/// `replay position is not a frame boundary` (the rehearsal's cycle-1 open).
+#[test]
+fn a_replay_page_crosses_a_packed_extent_tail_into_the_successor() {
+    let config = packed_extent_config();
+    // A 64 B value packs many frames into one page; a 1 KiB value packs a
+    // few. Both tails sit inside a page, and the rollover is the same.
+    for (value_len, first_sequences, second_sequences) in [
+        (
+            None,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            vec![12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+        ),
+        (Some(1024), vec![0, 1, 2], vec![3, 4, 5]),
+    ] {
+        let temp = tempdir::TempDir::new("packed-replay-tail").unwrap();
+        let path = temp.path().join("stream");
+        let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+        let first = frames_of(&config, &first_sequences, value_len);
+        let second = frames_of(&config, &second_sequences, value_len);
+        let (first_extent_end, first_end) = write_packed_extent_of(&log, &config, &first);
+        let (second_extent_end, second_end) = write_packed_extent_of(&log, &config, &second);
+        assert!(
+            first_end < first_extent_end,
+            "premise: the packed extent ends after its last frame"
+        );
+        assert!(
+            second_extent_end > first_extent_end,
+            "premise: the successor extent lies above the rollover"
+        );
+        log.persist_wal_through(log.appended_frontier()).unwrap();
+        log.seal_ready_files().unwrap();
+        drop(log);
+
+        let recovered = recover(&path, &config);
+        assert_eq!(
+            recovered.appended_frontier(),
+            second_end,
+            "premise: the open scan crossed the tail and kept both extents"
+        );
+        let mut both = first.clone();
+        both.extend(second.iter().cloned());
+        // A stored stream front is a member offset or a batch end: `first_end`
+        // is the end of the extent's last frame, and `first_extent_end - 8`
+        // floors to the fragment floor below the rollover.
+        for (from, expected) in [
+            (0, both.clone()),
+            (first_end, second.clone()),
+            (first_extent_end - 8, second.clone()),
+        ] {
+            let page = recovered
+                .replay_page_from_front(from, 256, usize::MAX, 0, None)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "a replay page from {from} crosses the packed tail \
+                         {first_end}..{first_extent_end} at value_len {value_len:?}: {error:?}"
+                    )
+                });
+            let ids: Vec<_> = page
+                .groups
+                .into_iter()
+                .flat_map(|group| group.receipts)
+                .map(|receipt| receipt.id())
+                .collect();
+            let expected: Vec<_> = expected.iter().map(CompleteBatch::id).collect();
+            assert_eq!(
+                ids, expected,
+                "replay from {from} keeps exactly the frames at or above the front, \
+                 value_len {value_len:?}"
+            );
+        }
+        let strict = recovered
+            .replay_page(0, 256, usize::MAX, 0)
+            .expect("the strict reader crosses the same packed tail");
+        assert_eq!(
+            strict.groups.len(),
+            first.len() + second.len(),
+            "the strict reader returns every frame of both extents"
+        );
+    }
+}
+
+/// The packed tail rule never accepts zero padding a marker does not prove.
+///
+/// A page rewrite that never landed leaves zeros between the written prefix and
+/// a later landed page. Those frames were never released, so the scan must stop
+/// with the corruption error instead of reading the later page: the rule is the
+/// marker at the next page boundary, not "zero means padding".
+#[test]
+fn a_replay_page_refuses_unmarked_zero_padding() {
+    let temp = tempdir::TempDir::new("packed-replay-hole").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let first_fill = write_packed_page(
+        &extent.segment.path,
+        extent.segment.bytes,
+        &config,
+        extent.start,
+        &[0, 1],
+    );
+    // Page 1 is never written and holds no marker; page 2's frames landed.
+    let later_fill = write_packed_page(
+        &extent.segment.path,
+        extent.segment.bytes,
+        &config,
+        extent.start + 2 * 4096,
+        &[2, 3],
+    );
+    assert!(first_fill < 4096 && later_fill < 4096);
+    let forged_end = extent.start + 2 * 4096 + later_fill as u64;
+    // The forged scan end is above the hole the page rewrite left: without the
+    // marker rule the scan would read the later page as the next frame.
+    let page = log.replay_groups(
+        ReplayStart {
+            at: 0,
+            end: forged_end,
+            proof: StartProof::Walk,
+            live: true,
+        },
+        forged_end,
+        None,
+        None,
+        256,
+        usize::MAX,
+    );
+    assert!(
+        matches!(
+            page,
+            Err(StorageError::Invalid(
+                "replay position is not a frame boundary"
+            ))
+        ),
+        "unmarked zero padding is a hole, never a packed tail: {page:?}"
+    );
+}
+
+/// A crash cut at the packed page rewrite replays exactly the acknowledged
+/// frames, in WAL order, and never a frame above them.
+///
+/// Two page writes overlap (design §17.2), so a crash can leave page 1 landed
+/// while the rewrite that would fill the rest of page 0 was still in flight.
+/// The frames of page 1 were then never released: replay must return the
+/// acknowledged prefix in operation order (the later value of a key is applied
+/// after the earlier one, so no older value resurrects) and stop below the
+/// unmarked padding.
+#[test]
+fn a_crash_cut_at_the_packed_page_rewrite_replays_only_the_acknowledged_frames() {
+    let temp = tempdir::TempDir::new("packed-crash-cut").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let bytes = extent.segment.bytes;
+    let acknowledged = frames_of(&config, &[0, 1], Some(1024));
+    let later = frames_of(&config, &[2, 3], Some(1024));
+    let (page, fill) = packed_page(&config, &acknowledged);
+    let (later_page, later_fill) = packed_page(&config, &later);
+    assert!(fill < 4096 && later_fill < 4096);
+    write_at(&extent.segment.path, extent.start % bytes, &page);
+    write_at(
+        &extent.segment.path,
+        (extent.start + 4096) % bytes,
+        &later_page,
+    );
+    let cut = extent.start + fill as u64;
+    log.adopt_live_extent(authority(&config), extent.token, cut, false)
+        .unwrap();
+    drop(log);
+
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        cut,
+        "the recovered end is the acknowledged prefix, not the landed page above it"
+    );
+    let page = recovered
+        .replay_page_from_front(0, 256, usize::MAX, 0, None)
+        .unwrap();
+    let sequences: Vec<u64> = page
+        .groups
+        .iter()
+        .map(|group| group.group.batches()[0].version().sequence)
+        .collect();
+    assert_eq!(
+        sequences,
+        vec![0, 1],
+        "replay returns the acknowledged frames in WAL order and no landed frame above the cut"
+    );
+    assert_eq!(page.next, None, "no page follows the acknowledged prefix");
+}
+
+/// The tail crossing never passes the committed witness: a frame above the cut
+/// stays out of the page even when the scan must cross a rolled-over extent.
+#[test]
+fn a_packed_tail_crossing_stops_at_the_committed_witness() {
+    let temp = tempdir::TempDir::new("packed-replay-witness").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let first = frames_of(&config, &[0, 1], None);
+    let second = frames_of(&config, &[2, 3], None);
+    let (first_extent_end, first_end) = write_packed_extent_of(&log, &config, &first);
+    let (_, second_end) = write_packed_extent_of(&log, &config, &second);
+    log.persist_wal_through(log.appended_frontier()).unwrap();
+    log.seal_ready_files().unwrap();
+    drop(log);
+
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        second_end,
+        "premise: both extents recovered"
+    );
+    // The witness is the end of the successor extent's first frame: the scan
+    // must cross the tail, return that frame, and stop before the next one.
+    let witness =
+        first_extent_end + LiveFrame::exact_frame_len_for_batches(&second[..1]).unwrap() as u64;
+    assert!(
+        witness > first_extent_end && witness < second_end,
+        "premise: the witness cuts inside the successor extent"
+    );
+    let page = recovered
+        .replay_page_from_front(0, 256, usize::MAX, 0, Some(witness))
+        .unwrap_or_else(|error| {
+            panic!(
+                "a replay page bounded at the witness {witness} crosses the packed \
+                 tail {first_end}..{first_extent_end}: {error:?}"
+            )
+        });
+    let ids: Vec<_> = page
+        .groups
+        .into_iter()
+        .flat_map(|group| group.receipts)
+        .map(|receipt| receipt.id())
+        .collect();
+    let expected: Vec<_> = first
+        .iter()
+        .chain(second[..1].iter())
+        .map(CompleteBatch::id)
+        .collect();
+    assert_eq!(
+        ids, expected,
+        "the witness cuts inside the successor extent and nothing above it is returned"
+    );
+    assert_eq!(page.next, None, "the witness ends the page");
+}
+
+/// Encode `batches` as exact packed frames contiguously; the run may span pages.
+fn packed_run(config: &PartitionConfig, batches: &[CompleteBatch]) -> Vec<u8> {
+    let mut run = Vec::new();
+    for batch in batches {
+        let frame = LiveFrame::new_exact(
+            &shape(),
+            vec![batch.clone()],
+            config.batch_limits,
+            config.group_limits,
+        )
+        .unwrap();
+        let at = run.len();
+        run.resize(at + frame.len(), 0);
+        frame.encode_into_at(&mut run, at).unwrap();
+    }
+    run
+}
+
+const BOUNDARY: &str = "replay position is not a frame boundary";
+
+/// Scan one prepared live log through the replay page path with a forged end.
+fn replay_scan(
+    log: &PartitionLog,
+    start: ReplayStart,
+    bound: u64,
+) -> Result<ReplayPage, StorageError> {
+    log.replay_groups(start, bound, None, None, 256, usize::MAX)
+}
+
+/// A torn final page of a packed extent is a hole, never tail padding.
+#[test]
+fn a_torn_final_page_tail_is_refused() {
+    let temp = tempdir::TempDir::new("packed-torn-final-page").unwrap();
+    let config = packed_extent_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let bytes = extent.segment.bytes;
+    let last_page = extent.end - 4096;
+    let frames = frames_of(&config, &[0, 1], None);
+    let (page, fill) = packed_page(&config, &frames);
+    write_at(&extent.segment.path, last_page % bytes, &page);
+    let tail = last_page + fill as u64;
+    // The last page write tore: the zero header at `tail` is followed by a
+    // nonzero block of the same page.
+    write_at(&extent.segment.path, (tail + 512) % bytes, &[0x5a; 512]);
+    assert_eq!(
+        crate::distributed::group::packed::page_ceil(tail),
+        extent.end,
+        "premise: the zero header sits in the fragment's final page"
+    );
+    let page = replay_scan(
+        &log,
+        ReplayStart {
+            at: last_page,
+            end: extent.end,
+            proof: StartProof::Resolved,
+            live: true,
+        },
+        extent.end,
+    );
+    assert!(
+        matches!(page, Err(StorageError::Invalid(BOUNDARY))),
+        "a torn final page crosses no tail: {page:?}"
+    );
+}
+
+/// The padding before the marker page must be zeros: a 512 B torn rewrite is
+/// refused even when the marker itself is present.
+#[test]
+fn a_torn_page_before_the_marker_is_refused() {
+    let temp = tempdir::TempDir::new("packed-torn-padding").unwrap();
+    let config = packed_extent_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let bytes = extent.segment.bytes;
+    let frames = frames_of(&config, &[0], None);
+    let (page, fill) = packed_page(&config, &frames);
+    write_at(&extent.segment.path, extent.start % bytes, &page);
+    let tail = extent.start + fill as u64;
+    let marker = crate::distributed::group::packed::page_ceil(tail);
+    let mut marker_page = [0u8; 4096];
+    marker_page[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
+    write_at(&extent.segment.path, marker % bytes, &marker_page);
+    // A later block of the first page write persisted.
+    write_at(&extent.segment.path, (tail + 512) % bytes, &[0x5a; 512]);
+    let page = replay_scan(
+        &log,
+        ReplayStart {
+            at: extent.start,
+            end: marker,
+            proof: StartProof::Resolved,
+            live: true,
+        },
+        marker,
+    );
+    assert!(
+        matches!(page, Err(StorageError::Invalid(BOUNDARY))),
+        "nonzero padding before the marker is a hole: {page:?}"
+    );
+}
+
+/// A forged `FF*8` page boundary is not a marker when the suffix is nonzero.
+#[test]
+fn a_marker_forgery_is_refused() {
+    let temp = tempdir::TempDir::new("packed-marker-forgery").unwrap();
+    let config = packed_extent_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let bytes = extent.segment.bytes;
+    let frames = frames_of(&config, &[0], None);
+    let (page, fill) = packed_page(&config, &frames);
+    write_at(&extent.segment.path, extent.start % bytes, &page);
+    let tail = extent.start + fill as u64;
+    let boundary = crate::distributed::group::packed::page_ceil(tail);
+    // `FF*8` at the page boundary, but payload bytes follow it.
+    let mut forgery = vec![0xffu8; 8];
+    forgery.extend_from_slice(&[0x33; 64]);
+    write_at(&extent.segment.path, boundary % bytes, &forgery);
+    let page = replay_scan(
+        &log,
+        ReplayStart {
+            at: extent.start,
+            end: extent.end,
+            proof: StartProof::Resolved,
+            live: true,
+        },
+        extent.end,
+    );
+    assert!(
+        matches!(page, Err(StorageError::Invalid(BOUNDARY))),
+        "a forged marker does not prove a skip suffix: {page:?}"
+    );
+}
+
+/// A witness inside packed padding, or inside the skip suffix, is corruption.
+#[test]
+fn a_witness_inside_a_packed_tail_is_refused() {
+    let temp = tempdir::TempDir::new("packed-witness-in-tail").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let (_, first_end) = write_packed_extent(&log, &config, &[0, 1]);
+    let (_, second_end) = write_packed_extent(&log, &config, &[2, 3]);
+    log.persist_wal_through(log.appended_frontier()).unwrap();
+    log.seal_ready_files().unwrap();
+    drop(log);
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        second_end,
+        "premise: both extents recovered"
+    );
+    let marker = crate::distributed::group::packed::page_ceil(first_end);
+    for (witness, label) in [
+        (first_end + 8, "inside the page padding"),
+        (marker + 8, "inside the skip suffix"),
+    ] {
+        assert!(
+            matches!(
+                recovered.replay_page_from_front(0, 256, usize::MAX, 0, Some(witness)),
+                Err(StorageError::Invalid(BOUNDARY))
+            ),
+            "a witness {label} at {witness} is corruption, not a truncation"
+        );
+    }
+}
+
+/// A crash cut inside a frame that crosses a page boundary is refused.
+#[test]
+fn a_cut_inside_a_frame_crossing_a_page_is_refused() {
+    let temp = tempdir::TempDir::new("packed-crossing-frame").unwrap();
+    let config = packed_extent_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let bytes = extent.segment.bytes;
+    let frames = frames_of(&config, &[0, 1], None);
+    let frame_len = LiveFrame::exact_frame_len_for_batches(&frames[..1]).unwrap() as u64;
+    // The first frame starts eight bytes below the page boundary.
+    let start = extent.start + 4096 - 8;
+    let run = packed_run(&config, &frames);
+    write_at(&extent.segment.path, start % bytes, &run);
+    assert!(start.is_multiple_of(8) && start + frame_len > extent.start + 4096);
+    let page = replay_scan(
+        &log,
+        ReplayStart {
+            at: start,
+            end: extent.start + 4096,
+            proof: StartProof::Resolved,
+            live: true,
+        },
+        extent.start + 4096,
+    );
+    assert!(
+        matches!(page, Err(StorageError::Invalid(BOUNDARY))),
+        "a cut inside a crossing frame is not a page boundary: {page:?}"
+    );
+}
+
+/// The packed tail rule is for live streams only: on an ordinary stream the
+/// same zero header stays a lost skip marker.
+#[test]
+fn a_non_live_stream_does_not_cross_packed_padding() {
+    let temp = tempdir::TempDir::new("packed-non-live").unwrap();
+    let config = packed_extent_config();
+    let log = PartitionLog::create_live(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let bytes = extent.segment.bytes;
+    let frames = frames_of(&config, &[0], None);
+    let (page, fill) = packed_page(&config, &frames);
+    write_at(&extent.segment.path, extent.start % bytes, &page);
+    let marker = crate::distributed::group::packed::page_ceil(extent.start + fill as u64);
+    let mut marker_page = [0u8; 4096];
+    marker_page[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
+    write_at(&extent.segment.path, marker % bytes, &marker_page);
+    let page = replay_scan(
+        &log,
+        ReplayStart {
+            at: extent.start,
+            end: marker,
+            proof: StartProof::Resolved,
+            live: false,
+        },
+        marker,
+    );
+    assert!(
+        matches!(page, Err(StorageError::Invalid(BOUNDARY))),
+        "a non-live stream treats packed padding as a hole: {page:?}"
     );
 }
