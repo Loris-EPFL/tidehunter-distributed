@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -3049,14 +3050,27 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
     missing = [key for key in required if key not in template]
     if missing:
         raise ValueError("launch template lacks: " + ", ".join(missing))
+    # The guest boots the full qualification profile, so a package without the
+    # Valkey trio is refused here, before any GO is written.
+    import gcp_qualify_bootstrap
+    package_root = Path(template["package_dir"])
+    for name in ("package", "package-receipt.json", "qualification"):
+        if not (package_root / name).exists():
+            raise ValueError("standard package lacks: " + name)
+    manifest = json.loads((package_root / "package" / "manifest.json").read_text())
+    absent = gcp_qualify_bootstrap.missing_full_profile_files(manifest)
+    if absent:
+        raise ValueError("standard package lacks full-profile runtime files: "
+                         + ", ".join(absent))
     if any(job.get("case_kind") == "mainnet_replay" for job in matrix(profile_name)):
         admit_replay_cells([profile_name],
                            admission_binary if admission_binary is not None
                            else packaged_admission_binary(template["package_dir"]))
     directory.mkdir(parents=True, exist_ok=False)
-    document = plan(profile_name)
+    document = plan(profile_name, spent_cents=spent_cents)
     (directory / "plan.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     go_paths = []
+    prepared = []
     for index, window in enumerate(document["windows"], start=1):
         if not window["launchable"]:
             continue
@@ -3067,7 +3081,31 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         budget = {**budget, "spent_usd": spent_cents / 100}
         budget_path = directory / (stem + "-budget.json")
         budget_path.write_text(json.dumps({"campaign": budget}, indent=2, sort_keys=True) + "\n")
+        # The GO's package_dir is this window's root. The package, its receipt
+        # and the qualification evidence are hard-linked (the admission refuses
+        # symlinks and hashes the tree); the window's spec.json is real.
+        root = directory / "package-roots" / stem
+        root.mkdir(parents=True, exist_ok=True)
+        for name in ("package", "qualification"):
+            target_dir = Path(template["package_dir"]) / name
+            destination = root / name
+            if destination.exists():
+                shutil.rmtree(destination)
+            shutil.copytree(target_dir, destination, copy_function=os.link)
+        receipt = root / "package-receipt.json"
+        if receipt.exists():
+            receipt.unlink()
+        os.link(Path(template["package_dir"]) / "package-receipt.json", receipt)
+        (root / "spec.json").write_text(
+            json.dumps(window["spec"], indent=2, sort_keys=True) + "\n")
+        # The launcher's own admission: the emitter and the operator run the
+        # same check on the exact root, before any GO exists.
+        import manual_campaign
+        manual_campaign._admit_package(root, template["revision"], window["spec"])
         costs = quote(window)
+        prepared.append((stem, window, budget, budget_path, costs))
+        spent_cents += window["budget"]["estimated_cents"]
+    for stem, window, budget, budget_path, costs in prepared:
         config = copy.deepcopy(template["config"])
         # A window may use a different machine from the template (the parallel
         # native-48 window); the route refuses a config whose machine differs
@@ -3109,7 +3147,6 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         go_path = directory / (stem + "-go.json")
         go_path.write_text(json.dumps(go, indent=2, sort_keys=True) + "\n")
         go_paths.append(str(go_path))
-        spent_cents += window["budget"]["estimated_cents"]
     (directory / "launch-order.json").write_text(json.dumps(
         {"profile": profile_name, "go": go_paths}, indent=2, sort_keys=True) + "\n")
     return go_paths
