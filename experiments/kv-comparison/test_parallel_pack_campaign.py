@@ -135,6 +135,28 @@ class ParallelPackProfileTest(unittest.TestCase):
         self.assertEqual(dist["workloads"], 12)
         self.assertTrue(document["budget"]["fits"])
 
+    def test_a_forced_drop_emission_admits_its_own_windows(self):
+        document = fair_campaign.plan(
+            "parallel-pack", spent_cents=32964, forced_drops=("dist-16k",))
+        fair = fair_campaign.fair_budget_document()
+        stop = fair["campaign"]["watch_stop_usd"]
+        for window in document["windows"]:
+            budget = {"campaign": {**fair["campaign"],
+                                   "spent_usd": window["budget"]["spent_cents"] / 100}}
+            admitted = fair_campaign.admit_window_budget(
+                window["spec"], window["skip_case_ids"], budget, stop)
+            self.assertEqual(admitted["spent_usd"], budget["campaign"]["spent_usd"])
+        # Planning again from the recorded drop names gives the same specs.
+        again = fair_campaign.plan(
+            "parallel-pack", spent_cents=32964,
+            forced_drops=tuple(document["windows"][1]["spec"]["drops"]))
+        self.assertEqual([w["spec"] for w in again["windows"]],
+                         [w["spec"] for w in document["windows"]])
+
+    def test_an_unreviewed_forced_drop_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "unreviewed parallel-pack drop"):
+            fair_campaign.plan("parallel-pack", forced_drops=("dist-1k",))
+
     def test_cache_off_rows_run_after_the_two_priority_reads(self):
         import json
         import tempfile
