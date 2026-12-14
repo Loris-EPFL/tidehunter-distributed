@@ -178,9 +178,10 @@ def paper_entries(value_size):
     return PAPER_DATA_BYTES // (PAPER_KEY_BYTES + value_size)
 
 
-def parallel_entries(value_size):
+def parallel_entries(value_size, data_bytes=None):
     """The parallel dataset entries at one value size (360 GB of keys+values)."""
-    return PARALLEL_DATA_BYTES // (PAPER_KEY_BYTES + value_size)
+    return (PARALLEL_DATA_BYTES if data_bytes is None else data_bytes) // (
+        PAPER_KEY_BYTES + value_size)
 
 
 def _parallel_workload(kind, callers, repeat=1):
@@ -222,31 +223,77 @@ def parallel_workloads(value_size):
     return workloads
 
 
+def parallel_pack_workloads():
+    """The five measured shapes of one parallel-pack fill.
+
+    Order follows the plan: read c1/c16/c64, then the overwrite put at c64,
+    then mix50 at c16. Puts overwrite existing keys (overwrite_ratio 1.0), so
+    the dataset never grows past the scale point.
+    """
+    return [_parallel_workload("read", 1), _parallel_workload("read", 16),
+            _parallel_workload("read", 64), _parallel_workload("write", 64),
+            _parallel_workload("mix50", 16)]
+
+
+def parallel_pack_cache_off_workloads():
+    """The 1 KiB coordinator-cache-off rows: read c16 and c64.
+
+    The names carry `-cacheoff`: the runner writes every phase log under the
+    workload name, and the report rows must be distinguishable from the
+    cache-on rows without reading the document.
+    """
+    workloads = [_parallel_workload("read", 16), _parallel_workload("read", 64)]
+    for workload in workloads:
+        workload["name"] += "-cacheoff"
+    return workloads
+
+
+def _resolve_fill_rate(kind, value_size, fill_rate=None):
+    """The planning fill rate of one (fleet, size), never a silent default."""
+    resolved = (fill_rate if fill_rate is not None
+                else PARALLEL_FILL_RATES.get((kind, value_size)))
+    if resolved is None:
+        raise ValueError(
+            f"a fill rate is required for {kind} at {value_size} bytes")
+    return resolved
+
+
 def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
-                 label):
+                 label, workloads=None, cache_off_workloads=(),
+                 frame_packing="off", fill_rate=None, data_bytes=None,
+                 coordinator_cache_bytes=None, fair_question="parallel"):
     """One paper harness case of a parallel window: fill, reopen, workloads.
 
     `kind` is the fleet label (`dist`, `native`, `native48`); the backend is the
     fleet's controller backend, while the client backend names the paper
-    client's engine side.
+    client's engine side. `frame_packing` is a job-level arm: the prepared
+    distributed document carries it, and the engine accepts `pack` only with
+    the native durability tier (remote_db.rs). `cache_off_workloads` runs after
+    the cache-on workloads against a second document with the coordinator
+    read cache at zero.
     """
-    entries = parallel_entries(value_size)
+    entries = parallel_entries(value_size, data_bytes)
     paper = {
         "client_backend": client_backend,
         "cooldown_seconds": 0,
         "measurement_seconds": PARALLEL_MEASUREMENT_SECONDS,
         "gap_seconds": PARALLEL_GAP_SECONDS,
-        "workloads": parallel_workloads(value_size),
+        "workloads": workloads or parallel_workloads(value_size),
         "write_threads": PARALLEL_FILL_THREADS,
-        "fill_rate": PARALLEL_FILL_RATES[(kind, value_size)],
+        "fill_rate": _resolve_fill_rate(kind, value_size, fill_rate),
         "snapshot_written_bytes": PARALLEL_SNAPSHOT_WRITTEN_BYTES,
         "measure_open": True,
         "parallel": True,
     }
+    if cache_off_workloads:
+        paper["cache_off_workloads"] = list(cache_off_workloads)
     job = _paper_job(selection, group, label, backend=backend,
                      value_size=value_size, mode="case", entries=entries,
                      writes_per_thread=entries // PARALLEL_FILL_THREADS, **paper)
-    job.update(fair_question="parallel", fair_label=label,
+    job["frame_packing"] = frame_packing
+    if coordinator_cache_bytes is not None:
+        job["coordinator_cache_bytes"] = coordinator_cache_bytes
+    job.update(fair_question=fair_question, fair_label=label,
                fair_role="source", fair_family=kind)
     return job
 
@@ -377,7 +424,8 @@ def make_jobs(selection):
     return jobs
 
 
-def parallel_rehearsal_jobs(selection, *, owner_count=1, group="PARREH"):
+def parallel_rehearsal_jobs(selection, *, owner_count=1, group="PARREH",
+                           frame_packing="off"):
     """The cheap distributed rehearsal: open/fill/reuse x3 plus the digest pair.
 
     Two hosts (coordinator plus one owner) prove the distributed paper path
@@ -405,6 +453,7 @@ def parallel_rehearsal_jobs(selection, *, owner_count=1, group="PARREH"):
     for job in jobs:
         job.update(fair_question="parallel", fair_role="source",
                    fair_family="rehearsal")
+        job["frame_packing"] = frame_packing
     return jobs
 
 
@@ -787,6 +836,20 @@ def _nvme_sectors_read(snapshot):
     return total
 
 
+def _nvme_sectors_written(snapshot):
+    """Sectors written by the data NVMe devices in one telemetry snapshot."""
+    total = 0
+    for line in (snapshot or {}).get("diskstats_nvme", ()):
+        fields = line.split()
+        if len(fields) < 10:
+            continue
+        try:
+            total += int(fields[9])
+        except (IndexError, ValueError):
+            continue
+    return total
+
+
 def _host_read_bytes(controller, job, indices):
     """Bytes read by the named fleet hosts so far, from the guest telemetry RPC.
 
@@ -807,6 +870,45 @@ def _host_read_bytes(controller, job, indices):
     return values
 
 
+def _host_write_bytes(controller, job, indices):
+    """Bytes written by the named fleet hosts so far (same hosts as reads)."""
+    values = {}
+    for index in indices:
+        try:
+            snapshot = controller.request(
+                index, {"action": "case_telemetry", "case_id": job["case_id"],
+                        "phase": "start"},
+                case=job["case_id"], timeout=20)
+            values[index] = _nvme_sectors_written(snapshot) * 512
+        except Exception:
+            values[index] = None
+    return values
+
+
+def _owner_cache_bytes(snapshot):
+    """Resident page-cache KiB of one owner host in one telemetry snapshot."""
+    meminfo = (snapshot or {}).get("meminfo") or {}
+    try:
+        return int(meminfo["Cached"]) * 1024
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _host_cache_bytes(controller, job, indices):
+    """Owner page-cache residency bytes at one instant, per host."""
+    values = {}
+    for index in indices:
+        try:
+            snapshot = controller.request(
+                index, {"action": "case_telemetry", "case_id": job["case_id"],
+                        "phase": "start"},
+                case=job["case_id"], timeout=20)
+            values[index] = _owner_cache_bytes(snapshot)
+        except Exception:
+            values[index] = None
+    return values
+
+
 def _read_delta(before, after):
     """Per-host read-byte deltas; None where either sample is missing."""
     if before is None or after is None:
@@ -818,7 +920,7 @@ def _read_delta(before, after):
 
 def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               db_label=None, owner_anon_samples=0, owner_count=0,
-              diskstats_hosts=None, read_fraction=None):
+              diskstats_hosts=None, read_fraction=None, cache_off=False):
     """Run one client invocation to a confirmed clean exit; collect evidence.
 
     The client's stdout goes to `log_path` (never a pipe that can block it).
@@ -843,6 +945,10 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     timed_out = False
     reads_before = (_host_read_bytes(controller, job, diskstats_hosts)
                     if diskstats_hosts else None)
+    writes_before = (_host_write_bytes(controller, job, diskstats_hosts)
+                     if diskstats_hosts else None)
+    caches_before = (_host_cache_bytes(controller, job, diskstats_hosts)
+                     if diskstats_hosts else None)
     rate_path = directory / "phase-rate.jsonl"
     with open(rate_path, "w") as rate_log, open(log_path, "wb") as log:
         last_flush = time.monotonic()
@@ -1025,6 +1131,30 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     hit_ratio = None
     if expected and owner_bytes is not None:
         hit_ratio = max(0.0, min(1.0, 1.0 - owner_bytes / expected))
+    # E8/parallel-pack: the realised owner footprint per value byte and the
+    # value bytes resident on the owner page cache at the measured shape. The
+    # footprint is the device bytes written per value byte the caller asked to
+    # be written; a read-only shape has no denominator and records None.
+    disk_write_bytes = _read_delta(writes_before, _host_write_bytes(
+        controller, job, diskstats_hosts) if diskstats_hosts else None)
+    owner_write_bytes = (sum(value for value in disk_write_bytes.values()
+                             if value is not None) if disk_write_bytes else None)
+    if disk_write_bytes is not None and None in disk_write_bytes.values():
+        owner_write_bytes = None
+    written = None
+    if (read_fraction is not None and raw is not None
+            and raw.get("ops") and paper.get("value_size")):
+        written = raw["ops"] * (1.0 - read_fraction) * paper["value_size"]
+    footprint = (owner_write_bytes / written
+                 if written and owner_write_bytes is not None else None)
+    served = (expected * hit_ratio
+              if expected and hit_ratio is not None else None)
+    caches_after = (_host_cache_bytes(controller, job, diskstats_hosts)
+                    if diskstats_hosts else None)
+    owner_caches = (sum(value for value in caches_after.values()
+                        if value is not None) if caches_after else None)
+    if caches_after is not None and None in caches_after.values():
+        owner_caches = None
     kernel_oom = []
     if status != 0:
         dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10).stdout
@@ -1048,7 +1178,16 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "disk_read_bytes": disk_read_bytes,
               "owner_read_bytes": owner_bytes,
               "value_bytes_expected": expected,
+              "value_bytes_written": written,
               "owner_hit_ratio": hit_ratio,
+              "disk_write_bytes": disk_write_bytes,
+              "owner_write_bytes": owner_write_bytes,
+              "owner_footprint_bytes_per_value_byte": footprint,
+              "owner_cache_served_bytes": served,
+              "owner_cache_residency_bytes": owner_caches,
+              "owner_cache_bytes": caches_after,
+              "coordinator_cache_bytes":
+                  0 if cache_off else job.get("coordinator_cache_bytes"),
               **parsed}
     if not clean:
         # A client that failed is a measurement failure of this case; the
@@ -1260,7 +1399,8 @@ def run_harness_case(controller, job, paper, binary, directory, api):
                                                       + PAPER_OPEN_ALLOWANCE_SECONDS),
                               db_label=db_label, owner_count=job.get("owner_count", 0),
                               diskstats_hosts=diskstats_hosts,
-                              read_fraction=workload["read_percentage"] / 100.0)
+                              read_fraction=workload["read_percentage"] / 100.0,
+                              cache_off=True)
             _measurement_columns(phase, workload, paper)
             phase["workload"] = workload
             result["phases"].append(phase)
@@ -1479,12 +1619,18 @@ def run_paper_case(controller, job, api):
 # is linear in vCPU (3 x -16), the same rule that prices -32 at exactly 2 x.
 PARALLEL_MACHINE_RATES = {"z4m-highmem-16": 3287109973,
                           "z4m-highmem-48": 9861329919}
+# The footprint column counts every device write the owner made during the row,
+# WAL, snapshot and index included, not only frame payload bytes. The residency
+# column is the sum of the owners' /proc/meminfo Cached at the row end; the
+# served column is expected value bytes times the owner hit ratio.
 PARALLEL_REPORT_COLUMNS = (
     "source", "backend", "value_size", "workload", "callers", "ops_per_second",
     "mean_latency_micros", "engine_share", "client_cpu_utilisation", "verdict",
     "p50_micros", "p99_micros", "p999_micros",
     "reopen_seconds", "fill_ops_per_second", "hosts",
-    "per_host_ops_per_second", "ops_per_usd", "owner_hit_ratio")
+    "per_host_ops_per_second", "ops_per_usd", "owner_hit_ratio",
+    "owner_footprint_bytes_per_value_byte", "owner_cache_served_bytes",
+    "owner_cache_residency_bytes", "coordinator_cache_bytes")
 
 
 def _verdict(engine_share, utilisation):
@@ -1545,6 +1691,12 @@ def _paper_phase_rows(result, spec, job):
             "hosts": hosts, "per_host_ops_per_second": per_host,
             "ops_per_usd": per_usd,
             "owner_hit_ratio": phase.get("owner_hit_ratio"),
+            "owner_footprint_bytes_per_value_byte":
+                phase.get("owner_footprint_bytes_per_value_byte"),
+            "owner_cache_served_bytes": phase.get("owner_cache_served_bytes"),
+            "owner_cache_residency_bytes":
+                phase.get("owner_cache_residency_bytes"),
+            "coordinator_cache_bytes": phase.get("coordinator_cache_bytes"),
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):

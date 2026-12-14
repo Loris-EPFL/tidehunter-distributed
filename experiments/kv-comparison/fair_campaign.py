@@ -240,6 +240,14 @@ PROFILES = {
         "replay_repetitions": CONCURRENT_REPLAY_REPETITIONS,
         "windows": {"default": None},
     },
+    "parallel-pack": {
+        "name": "parallel-pack",
+        "launchable": True,
+        "repeats": 1,
+        "owners": (5,),
+        "builder": "parallel-pack",
+        "windows": {"default": None},
+    },
     "cloud": {
         "name": "cloud",
         "launchable": True,
@@ -1662,6 +1670,9 @@ def matrix(profile_name, *, include_pack=True):
     if profile_name == "parallel":
         import parallel_campaign
         return parallel_campaign.matrix(include_pack=include_pack)
+    if profile_name == "parallel-pack":
+        import parallel_pack_campaign
+        return parallel_pack_campaign.matrix(include_pack=include_pack)
     profile = profile_for(profile_name)
     omitted = set(profile.get("omit_questions", ()))
     jobs = []
@@ -2283,6 +2294,9 @@ def fleet_cells(selection):
     if profile_name == "parallel":
         import parallel_campaign
         return parallel_campaign.fleet_cells(selection)
+    if profile_name == "parallel-pack":
+        import parallel_pack_campaign
+        return parallel_pack_campaign.fleet_cells(selection)
     jobs = [job for job in matrix(profile_name) if job["selection"] == selection]
     if not jobs:
         raise ValueError("fair selection has no cells: " + selection)
@@ -2379,6 +2393,9 @@ def cloud_spec(selection):
     if selection_profile(selection) == "parallel":
         import parallel_campaign
         return parallel_campaign.cloud_spec(selection)
+    if selection_profile(selection) == "parallel-pack":
+        import parallel_pack_campaign
+        return parallel_pack_campaign.cloud_spec(selection)
     cells = fleet_cells(selection)
     fleet = next(item for item in ordered_fleets(selection_profile(selection))
                  if item["selection"] == selection)
@@ -2427,6 +2444,9 @@ def admit_spec(spec):
     if selection_profile(selection) == "parallel":
         import parallel_campaign
         return parallel_campaign.admit_spec(spec)
+    if selection_profile(selection) == "parallel-pack":
+        import parallel_pack_campaign
+        return parallel_pack_campaign.admit_spec(spec)
     base = cloud_spec(selection)
     hours = spec.get("reservation_hours")
     if type(hours) is not int or not WINDOW_MIN_HOURS <= hours <= WINDOW_MAX_HOURS:
@@ -2861,6 +2881,9 @@ def plan(profile_name="cloud", *, value=None, include_pack=True,
     if profile_name == "parallel":
         import parallel_campaign
         return parallel_campaign.plan(value=value, spent_cents=spent_cents)
+    if profile_name == "parallel-pack":
+        import parallel_pack_campaign
+        return parallel_pack_campaign.plan(value=value, spent_cents=spent_cents)
     profile = profile_for(profile_name)
     jobs = matrix(profile_name, include_pack=include_pack)
     validate_matrix(profile_name, jobs)
@@ -2979,6 +3002,9 @@ def format_plan(document):
     if document.get("profile") == "parallel":
         import parallel_campaign
         return parallel_campaign.format_plan(document)
+    if document.get("profile") == "parallel-pack":
+        import parallel_pack_campaign
+        return parallel_pack_campaign.format_plan(document)
     lines = [f"fair campaign plan: profile {document['profile']}, "
              f"{document['cells']} cells, {document['launchable_windows']} windows",
              ""]
