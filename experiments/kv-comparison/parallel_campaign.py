@@ -47,10 +47,10 @@ PLAN_FLEET_OVERHEAD_SECONDS = 45 * 60
 # ranks applied: 23 cells per paper window, 31 with the eight native replay
 # cells; each dropped rank removes its cells from all three windows.
 PLAN_WORKLOADS = {
-    (): {"dist": 23, "native": 31, "native48": 23},
-    (1,): {"dist": 22, "native": 30, "native48": 22},
-    (1, 2): {"dist": 21, "native": 29, "native48": 21},
-    (1, 2, 3): {"dist": 17, "native": 25, "native48": 17},
+    (): {"dist": 27, "native": 31, "native48": 23},
+    (1,): {"dist": 26, "native": 30, "native48": 22},
+    (1, 2): {"dist": 25, "native": 29, "native48": 21},
+    (1, 2, 3): {"dist": 21, "native": 25, "native48": 17},
 }
 PLAN_WORKLOAD_SECONDS = {
     ("dist", "read"): 246, ("dist", "mix50"): 306, ("dist", "write"): 306,
@@ -65,7 +65,7 @@ FLEETS = (
      "backend": "tidehunter_nvme_rdma", "client_backend": "dist",
      "mode": "standard-with-live-nvmeof", "group": "PARD",
      "value_sizes": paper_campaign.PARALLEL_VALUE_SIZES,
-     "replays": (), "window": 1,
+     "replays": ((4, 8), (4, 64), (16, 8), (16, 64)), "window": 1,
      "host_setup": {"owner_page_cache_bytes": paper_campaign.PARALLEL_OWNER_CACHE_BYTES,
                     "coordinator_page_cache_bytes":
                         paper_campaign.PARALLEL_COORDINATOR_CACHE_BYTES,
@@ -109,11 +109,10 @@ LAUNCH_ORDER = ("dist", "native48", "native")
 
 
 def _replay_job(fleet, depth, callers):
-    """One native Sui replay cell: 6,144 repetitions, gate 2 s (H5)."""
+    """One Sui replay cell: 6,144 repetitions, native or distributed (H5)."""
+    native = fleet["backend"] == "native"
     job = {
-        "backend": "native",
         "case_kind": "mainnet_replay",
-        "native_durability": "page_cache",
         # The replay fixture is tiny; the small geometry keeps its WAL files
         # bounded on the guest local SSD.
         "native_wal_geometry": "small",
@@ -126,9 +125,6 @@ def _replay_job(fleet, depth, callers):
         "measurement_seconds": 0,
         "warmup_seconds": 0,
         "repetitions": fair_campaign.CONCURRENT_REPLAY_REPETITIONS,
-        "minimum_measurement_seconds": fair_campaign.CONCURRENT_REPLAY_NATIVE_SECONDS,
-        "replay_source_minimum_seconds":
-            fair_campaign.CONCURRENT_REPLAY_DISTRIBUTED_SECONDS,
         "replay_node_db_id": 0,
         "measurement_sizing": {"case_deadline_seconds": 600},
         "cohort": "q6",
@@ -150,8 +146,25 @@ def _replay_job(fleet, depth, callers):
         "fair_family": fleet["key"],
         "fair_replay_cell_seconds": PLAN_REPLAY_SECONDS,
     }
+    if native:
+        job.update(
+            backend="native", native_durability="page_cache",
+            minimum_measurement_seconds=
+                fair_campaign.CONCURRENT_REPLAY_NATIVE_SECONDS,
+            replay_source_minimum_seconds=
+                fair_campaign.CONCURRENT_REPLAY_DISTRIBUTED_SECONDS)
+        prefix = "PARRS"
+    else:
+        job.update(
+            backend=fleet["backend"], owner_count=fleet["owners"],
+            durability_tier=fair_campaign.DURABILITY_TIER,
+            history_persistence="wal_replay",
+            nvmeof_route="live", nvmeof_target="kernel",
+            minimum_measurement_seconds=
+                fair_campaign.CONCURRENT_REPLAY_DISTRIBUTED_SECONDS)
+        prefix = "PARRD"
     return cloud_campaign._clone_job(
-        [], fleet["selection"], job, "PARRS",
+        [], fleet["selection"], job, prefix,
         case_label=f"replay-k{depth}-c{callers}",
         profile=f"{fleet['selection']}-replay-k{depth}-c{callers}-r0",
         repeat=0)

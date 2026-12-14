@@ -107,7 +107,7 @@ PARALLEL_GAP_SECONDS = 30
 # client-bound on 16 vCPU, and the derived in-flight check names it.
 # The plan's drop ranks in one switch. Rank 1 drops the 64 KiB read c256 cell,
 # rank 2 the 64 KiB mix50 c1 cell, rank 3 the 1 KiB read repetitions 2-3.
-PARALLEL_DROPPED_RANKS = (1,)
+PARALLEL_DROPPED_RANKS = ()
 
 
 def _parallel_caller_sets(dropped):
