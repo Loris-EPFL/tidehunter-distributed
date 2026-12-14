@@ -80,8 +80,13 @@ PAPER_SELECTIONS = ("campaign_b_w4_paper_native", "campaign_b_w4_paper_dist",
 
 
 def is_parallel_selection(selection):
-    """True for one of the three parallel-regime fair windows."""
-    if not (isinstance(selection, str) and selection.startswith("fair_parallel_")):
+    """True for a parallel or parallel-pack fair window."""
+    if not isinstance(selection, str):
+        return False
+    if selection.startswith("fair_parallelpack_"):
+        import parallel_pack_campaign
+        return selection in parallel_pack_campaign.SELECTIONS
+    if not selection.startswith("fair_parallel_"):
         return False
     import parallel_campaign
     return selection in parallel_campaign.SELECTIONS

@@ -857,6 +857,19 @@ def _reviewed_parallel_specs():
 
 
 REVIEWED_SPECS.update(_reviewed_parallel_specs())
+
+
+# Parallel-pack windows (the fit-73 plan): the same harness with the packing
+# arm and 360 GB fills, 2.5 h on the priced fleets and 1 h for the rehearsal.
+# The window documents own the machine type, caps and cell list; the review
+# table must not describe a different fleet.
+def _reviewed_parallel_pack_specs():
+    import parallel_pack_campaign
+    return {selection: parallel_pack_campaign.cloud_spec(selection)
+            for selection in parallel_pack_campaign.SELECTIONS}
+
+
+REVIEWED_SPECS.update(_reviewed_parallel_pack_specs())
 # W4-K: the kv-research decomposition and A/B on the leased six-host fleet.
 # Every cell runs the P-default binary except the explicit D-arm overrides;
 # the window dataset is 64 GiB at 1 KiB and the owners are capped so their
