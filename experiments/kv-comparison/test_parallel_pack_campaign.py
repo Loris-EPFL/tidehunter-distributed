@@ -82,9 +82,43 @@ class ParallelPackProfileTest(unittest.TestCase):
                          112 * 1024**3)
         cells = parallel_pack_campaign.admit_spec(spec)
         self.assertEqual(len(cells), 3)
+        self.assertEqual([job["value_size"] for job in cells], [1024, 4096, 16384])
         tampered = dict(spec, drops=[])
         with self.assertRaisesRegex(ValueError, "exact reviewed"):
             parallel_pack_campaign.admit_spec(tampered)
+
+    def test_every_window_passes_the_launcher_admission(self):
+        document = fair_campaign.plan("parallel-pack", spent_cents=32696)
+        for window in document["windows"]:
+            jobs = manual_campaign._reviewed_jobs(window["spec"])
+            self.assertEqual(len(jobs), window["case_count"])
+            duration, _, _ = manual_campaign.reservation_quote(
+                window["spec"], window["machine"])
+            self.assertEqual(duration,
+                             int(round(window["reservation_hours"] * 3600)))
+        dist_spec = next(window["spec"] for window in document["windows"]
+                         if window["fleet"] == parallel_pack_campaign.DIST)
+        with self.assertRaises(ValueError):
+            manual_campaign._reviewed_jobs(dict(dist_spec, drops=[]))
+
+    def test_the_plan_margin_and_unmeasured_rates_are_explicit(self):
+        document = fair_campaign.plan("parallel-pack", spent_cents=32696)
+        dist = next(window for window in document["windows"]
+                    if window["fleet"] == parallel_pack_campaign.DIST)
+        self.assertGreaterEqual(
+            dist["reservation_hours"] - dist["modeled_hours_with_overhead"],
+            0.05)
+        self.assertIn("planning bounds", document["fill_rate_basis"])
+        self.assertIn(["dist", 4096], document["unmeasured_fill_rates"])
+
+    def test_owner_cache_residency_reads_meminfo(self):
+        class Controller:
+            def request(self, index, request, case, timeout):
+                return {"meminfo": {"Cached": 1024}}
+
+        self.assertEqual(
+            paper_campaign._host_cache_bytes(Controller(), {"case_id": "c"}, [0]),
+            {0: 1024 * 1024})
 
     def test_rehearsal_proves_packing_before_the_priced_windows(self):
         cells = parallel_pack_campaign.fleet_cells(

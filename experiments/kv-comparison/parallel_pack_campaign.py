@@ -365,6 +365,13 @@ def _build(drops, *, value, spent_cents):
     estimated = sum(row["budget"]["estimated_cents"] for row in planned)
     return {
         "profile": "parallel-pack",
+        "fill_rate_basis": (
+            "1 KiB distributed is the measured parallel fill; the 4 KiB and "
+            "16 KiB rates are planning bounds. The rehearsal records the real "
+            "pack fill rate before window 1."),
+        "unmeasured_fill_rates": [
+            [kind, value] for (kind, value) in PACK_FILL_RATES
+            if (kind, value) != ("dist", 1024)],
         "applied_drops": list(_drop_names(drops)),
         "drop_notes": {name: note for name, note in DROPS if name in _drop_names(drops)},
         "windows": planned,
@@ -452,6 +459,7 @@ def format_plan(document):
         if not row["launchable"]:
             lines.append("  REFUSED: " + str(row["budget"].get("error")))
     lines += ["",
+              "fill rates: " + str(document.get("fill_rate_basis")),
               f"budget: cap USD {document['budget']['cap_usd']:.2f}, "
               f"stop USD {document['budget']['stop_usd']:.2f}, "
               f"spent before USD {document['budget']['spent_before_usd']:.2f}, "
