@@ -53,8 +53,9 @@ class ParallelPackProfileTest(unittest.TestCase):
         one_kib = next(job for job in pack if job["value_size"] == 1024)
         shapes = [workload["name"] for workload in one_kib["paper"]["workloads"]]
         self.assertEqual(shapes,
-                         ["read-c1", "read-c16", "read-c64", "write-c64",
-                          "mix50-c16"])
+                         ["read-c16", "read-c64", "write-c64", "mix50-c16",
+                          "read-c1"])
+        self.assertEqual(one_kib["paper"]["cache_off_after_workloads"], 2)
         self.assertEqual([workload["name"] for workload
                           in one_kib["paper"]["cache_off_workloads"]],
                          ["read-c16-cacheoff", "read-c64-cacheoff"])
@@ -119,6 +120,104 @@ class ParallelPackProfileTest(unittest.TestCase):
         self.assertEqual(
             paper_campaign._host_cache_bytes(Controller(), {"case_id": "c"}, [0]),
             {0: 1024 * 1024})
+
+    def test_a_forced_dist16k_drop_removes_that_fill(self):
+        document = fair_campaign.plan(
+            "parallel-pack", spent_cents=32696, forced_drops=("dist-16k",))
+        self.assertEqual(document["applied_drops"],
+                         ["dist-16k", "native-16k", "dist-4k-off"])
+        dist = next(window for window in document["windows"]
+                    if window["fleet"] == parallel_pack_campaign.DIST)
+        sizes = [next(part for part in case.split("-")
+                      if part in ("1024", "4096"))
+                 for case in dist["cases"]]
+        self.assertEqual(sizes, ["1024", "4096"])
+        self.assertEqual(dist["workloads"], 12)
+        self.assertTrue(document["budget"]["fits"])
+
+    def test_cache_off_rows_run_after_the_two_priority_reads(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        workloads = paper_campaign.parallel_pack_workloads()
+        paper = {"client_backend": "dist", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 4096, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0,
+                 "measure_open": False, "fill_rate": 100000, "parallel": True,
+                 "workloads": workloads,
+                 "cache_off_workloads":
+                     paper_campaign.parallel_pack_cache_off_workloads(),
+                 "cache_off_after_workloads": 2}
+        job = {"case_id": "PPD-case-r0-order",
+               "selection": parallel_pack_campaign.DIST,
+               "backend": "tidehunter_nvme_rdma", "owner_count": 5,
+               "value_size": 4096}
+        controller = mock.MagicMock()
+        controller.prepare_tide.side_effect = lambda jb, directory: {
+            "external_remote_config":
+                dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
+            "path": str(Path(directory) / "database")}
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        api.dump.side_effect = lambda path, value: Path(path).write_text(
+            json.dumps(value, default=str))
+        order = []
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text("")
+            order.append((kwargs.get("cache_off"), "".join(argv)))
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 1.0,
+                    "coordinator_cache_bytes":
+                        0 if kwargs.get("cache_off") else 1 << 30}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", Path(tmp), api)
+        names = [phase["workload"]["name"] for phase in result["phases"]]
+        self.assertEqual(names, ["read-c16", "read-c64", "read-c16-cacheoff",
+                                 "read-c64-cacheoff", "write-c64", "mix50-c16",
+                                 "read-c1"])
+        off = [phase for phase in result["phases"]
+               if phase["workload"]["name"].endswith("-cacheoff")]
+        self.assertTrue(all(phase["coordinator_cache_bytes"] == 0 for phase in off))
+        self.assertTrue(all(phase["coordinator_cache_bytes"] != 0
+                            for phase in result["phases"]
+                            if not phase["workload"]["name"].endswith("-cacheoff")))
+
+    def test_lifecycle_records_the_pack_fill_rate(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(
+                    paper_campaign, "_prepared_document",
+                    return_value=(None, {"path": str(Path(tmp) / "db")})), \
+                    mock.patch.object(paper_campaign, "run_phase",
+                                      return_value={"ops_per_second": 12345.0}):
+                controller = mock.MagicMock()
+                controller.root = tmp
+                api = mock.MagicMock()
+                api.digest.return_value = "sha"
+                result = paper_campaign.run_lifecycle(
+                    controller,
+                    {"case_id": "PPREH-lifecycle", "selection": "s", "backend": "b"},
+                    {"client_backend": "dist", "threads": 12,
+                     "write_threads": 12, "writes_per_thread": 10,
+                     "value_size": 64, "key_len": 32, "max_maps": 3,
+                     "entries": 1000, "fill_rate": 100000, "cycles": 2},
+                    "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual(result["fill_ops_per_second"], 12345.0)
 
     def test_rehearsal_proves_packing_before_the_priced_windows(self):
         cells = parallel_pack_campaign.fleet_cells(
